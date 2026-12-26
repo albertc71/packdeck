@@ -373,6 +373,12 @@ function unquoteShellWord(word: string): string {
   return word.replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? "");
 }
 
+// A generated plugin holds an apostrophe inside a quoted word as '\'', which the readers here take for shell syntax, so a
+// hook is compared with it respelled as '"'"'. No other \' is, since on Windows that \ can end a folder's name.
+function plainApostrophes(command: string): string {
+  return command.replace(/\\[^]|"(?:[^"\\]|\\[^])*(?:"|\\?$)|'[^']*'(?:\\''[^']*')*/g, (part) => (part.startsWith("'") ? part.replaceAll("'\\''", `'"'"'`) : part));
+}
+
 const SHELL_KEYWORDS = new Set([
   "if",
   "then",
@@ -1578,18 +1584,15 @@ export function resolveLocalScriptBytes(
   return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
 }
 
-// The command with the home folder in its program and its script written out, so one named through ~ or $HOME compares
-// as its full path does. The arguments after them stay as written, on both sides alike.
+// The command with its apostrophes spelled plainly and each home folder it names written out, so a hook that uses ~ or
+// $HOME compares as one that gives the full path does, and as a pack's hook, whose words Packdeck writes out when it reads
+// them. The live watcher finds the scripts to follow in the same text, or it would miss one the comparison reads.
 export function homeWrittenOut(command: string, home: HomeReader | null | undefined, options?: { posixBlanks?: boolean }): string {
-  if (!home) return command;
-  const words = quotedShellWords(command, options);
-  const paths = words.length >= 2 && isInterpreterName(unquoteShellWord(words[0])) ? 2 : 1;
+  const plain = plainApostrophes(command);
+  if (!home) return plain;
+  const words = quotedShellWords(plain, options);
   let at = 0;
-  return command.replace(shellWord(options), (word) => {
-    const read = at < paths ? home(words, at) : null;
-    at++;
-    return read ?? word;
-  });
+  return plain.replace(shellWord(options), (word) => home(words, at++) ?? word);
 }
 
 // What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report
@@ -2189,7 +2192,7 @@ export function buildProfileItems(
             hook.event ?? "",
             entry?.matcher ?? "",
             hookType,
-            target,
+            plainApostrophes(target),
             null,
             scriptBytes,
             scriptArgs,

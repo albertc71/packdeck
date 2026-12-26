@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Homes } from "./types.ts";
 
@@ -21,7 +22,7 @@ function inPosixShell(home: string): HomeReader {
   const bare = (text: string) => (/[ \t\n*?[]/.test(home) ? text : named(text, quoted(home)));
   return (words, at) => words[at].includes("\\") ? null
     : words[at].replace(/"([^"]*)"|'([^']*)'|[^"']+/g, (part, dq: string | undefined, sq: string | undefined, start: number) =>
-      dq !== undefined ? named(part, `"${quoted(home)}"`) : sq !== undefined ? part : start === 0 && part.startsWith("~/") ? quoted(home) + bare(part.slice(1)) : bare(part));
+      dq !== undefined ? named(part, `"${quoted(home)}"`) : sq !== undefined ? part : start === 0 && (part.startsWith("~/") || words[at] === "~") ? quoted(home) + bare(part.slice(1)) : bare(part));
 }
 
 // A word every PowerShell hands to a program as it stands. It drops an empty one, splits -a.b in two, and reads @a, {a}
@@ -72,10 +73,12 @@ function claudeEnv(homes: Homes): Record<string, string> | null {
 }
 
 // Git Bash takes home from the first of these that is set, and PowerShell from the last two, so home is known only when
-// all that are set name one folder.
+// all that are set name one folder, whatever folder and drive a program starts in: \Users\lee is on the current drive.
 function windowsHome(env: Record<string, string>): string | null {
-  const named = [env.HOME, env.HOMEDRIVE && env.HOMEPATH && env.HOMEDRIVE + env.HOMEPATH, env.USERPROFILE].filter(Boolean).map((folder) => path.resolve(folder));
-  return new Set(named.map((folder) => folder.toLowerCase())).size === 1 ? named[0] : null;
+  const named = [env.HOME, env.HOMEDRIVE && env.HOMEPATH && env.HOMEDRIVE + env.HOMEPATH, env.USERPROFILE].filter(Boolean);
+  if (!named.every((folder) => path.isAbsolute(folder) && (process.platform !== "win32" || path.parse(folder).root.length > 1))) return null;
+  const folders = named.map((folder) => path.resolve(folder));
+  return new Set(folders.map((folder) => folder.toLowerCase())).size === 1 ? folders[0] : null;
 }
 
 // Claude Code uses the bash its variable names, else looks for the one beside the git on PATH; its documentation does not
@@ -90,6 +93,15 @@ function startsInGitBash(env: Record<string, string>, isFile: (file: string) => 
   return gits.length > 0 && gits.every((folder) => ["..", "../.."].some((up) => isGitBash(path.join(folder, up, "bin", "bash.exe"))));
 }
 
+// The folder a shell puts in place of ~ in a pack's hook, or null when it cannot be told. Forward slashes, because a
+// program takes them in every shell that agents use on Windows. It is read from this process, as the programs a hook
+// names are, so every reading of one part gives the same words and the same hash.
+export function shellHome(): string | null {
+  if (process.platform === "win32") return windowsHome(shellVariables(process.env))?.replaceAll("\\", "/") ?? null;
+  const home = os.homedir();
+  return path.isAbsolute(home) ? home : null;
+}
+
 // How the shell that runs an agent's own hook reads its home folder. On Windows the agents use different shells, so
 // Packdeck reads it only for Claude Code, and only when it can tell the hook will start: a pack's copy left out for a
 // hook that starts nothing would run nowhere, which is worse than running twice. isFile is asked about each file that tells
@@ -102,6 +114,6 @@ export function readHookHome(homes: Homes, isFile = isPlainFile): HookHome {
   const env = claudeEnv(homes);
   const home = env && windowsHome(env);
   if (!home) return { everywhere: null, claude: () => null };
-  const gitBash = startsInGitBash(env, isFile) ? inPosixShell(home) : null, powershell = inPowerShell(home);
+  const gitBash = startsInGitBash(env, isFile) ? inPosixShell(home.replaceAll("\\", "/")) : null, powershell = inPowerShell(home);
   return { everywhere: null, claude: (shell) => (shell === "powershell" ? powershell : shell === undefined || shell === "bash" ? gitBash : null) };
 }

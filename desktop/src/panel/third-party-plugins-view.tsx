@@ -4,7 +4,7 @@ import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
 import { InfoIcon, LockIcon, PuzzleIcon, ShieldAlertIcon, TriangleAlertIcon } from "@/components/icons"
-import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -126,7 +126,7 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
         <p className="text-xs leading-relaxed text-muted-foreground">{plugin.description}</p>
       ) : null}
 
-      {parts.length > 0 || !plugin.unopenedFolders?.length ? (
+      {parts.length > 0 || (!plugin.unopenedFolders?.length && !plugin.installationUnknown) ? (
         <div className="flex flex-wrap items-center gap-1.5">
           {parts.length > 0 ? (
             parts.map((part) => (
@@ -182,7 +182,7 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
           <div><span className="font-medium text-foreground">State:</span> {plugin.stateDetail}</div>
           <div>
             <span className="font-medium text-foreground">Path:</span>{" "}
-            <span className="font-mono text-[11px] break-all">{plugin.installPath ?? "Not recorded on disk"}</span>
+            <span className="font-mono text-[11px] break-all">{plugin.installPath ?? (plugin.installationUnknown ? "Could not check" : "Not recorded on disk")}</span>
           </div>
           {plugin.unopenedFolders?.length ? (
             <div className="flex flex-col gap-0.5">
@@ -375,9 +375,10 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           </div>
 
           {data.warnings.length > 0 ? (
-            <Alert variant="warning">
+            <Alert variant="warning" className="shrink-0">
               <InfoIcon className="size-4" />
-              <AlertDescription className="flex flex-col gap-1 text-xs">
+              {data.incomplete ? <AlertTitle>Plugin list may be incomplete. Restore access, then choose Refresh.</AlertTitle> : null}
+              <AlertDescription className="flex min-w-0 flex-col gap-1 text-xs [overflow-wrap:anywhere]">
                 {data.warnings.map((w, i) => <span key={i}>{w}</span>)}
               </AlertDescription>
             </Alert>
@@ -386,6 +387,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           {filtered.length === 0 ? (() => {
             const noOtherFilters = agentFilter === "all" && stateFilter === "all" && !onlyOverlaps && !search.trim()
             const onlyPackdeckExists = data.summary.thirdParty === 0 && data.summary.packdeckGenerated > 0 && !showPackdeck && noOtherFilters
+            if (data.incomplete && (data.plugins.length === 0 || onlyPackdeckExists)) return null
             return (
               <Empty className="my-6 max-w-[420px] self-center">
                 <EmptyHeader>
