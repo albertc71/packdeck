@@ -15,7 +15,7 @@ import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, res
 import { COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
-import { discoverSkills, linksBefore } from "./skills.ts";
+import { discoverSkills, isGone, linksBefore } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
@@ -667,13 +667,7 @@ export function canonicalFileIdentity(
     hashField(hash, bytes);
     return { realPath, sha256: hash.digest("hex"), isSymlink, ...(symlinkTarget ? { symlinkTarget } : {}) };
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    pushWarningOnce(warnings, {
-      code: isSymlink && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
-      harness,
-      path: filePath,
-      message: isSymlink && code === "ENOENT" ? `${filePath} is a broken symbolic link` : `${filePath} could not be read (${code ?? "error"})`,
-    });
+    pushLinkWarning(warnings, filePath, error, harness, isSymlink);
     return null;
   }
 }
@@ -713,17 +707,11 @@ export function canonicalSkillIdentity(
       return null;
     }
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    pushWarningOnce(warnings, {
-      code: isSymlink && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
-      harness,
-      path: directory,
-      message: isSymlink && code === "ENOENT" ? `${directory} is a broken symbolic link` : `${directory} could not be read (${code ?? "error"})`,
-    });
+    pushLinkWarning(warnings, directory, error, harness, isSymlink);
     return null;
   }
 
-  const files: Array<{ rel: string; real: string }> = [];
+  const files: Array<{ rel: string; real: string; full: string; isSymlink: boolean }> = [];
   const activeAncestors = new Set<string>([normalizePath(realRoot)]);
   let limitHit = false;
   const parked = parkedNames();
@@ -753,7 +741,7 @@ export function canonicalSkillIdentity(
         walk(full, rel);
         activeAncestors.delete(key);
       } else if (entry.isFile()) {
-        files.push({ rel, real: full });
+        files.push({ rel, real: full, full, isSymlink: false });
         if (files.length > MAX_DIR_FILES) {
           limitHit = true;
           pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
@@ -766,8 +754,8 @@ export function canonicalSkillIdentity(
         try {
           target = fs.realpathSync(ledTo(full));
           stat = fs.statSync(target);
-        } catch {
-          pushWarningOnce(warnings, { code: "broken-symlink", harness, path: full, message: `${full} is a broken symbolic link` });
+        } catch (error) {
+          pushLinkWarning(warnings, full, error, harness);
           continue;
         }
         if (stat.isDirectory()) {
@@ -780,7 +768,7 @@ export function canonicalSkillIdentity(
           walk(target, rel);
           activeAncestors.delete(key);
         } else if (stat.isFile()) {
-          files.push({ rel, real: target });
+          files.push({ rel, real: target, full, isSymlink: true });
           if (files.length > MAX_DIR_FILES) {
             limitHit = true;
             pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
@@ -815,7 +803,7 @@ export function canonicalSkillIdentity(
     try {
       bytes = fs.readFileSync(item.real);
     } catch (error) {
-      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: item.real, message: `${item.real} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+      pushLinkWarning(warnings, item.full, error, harness, item.isSymlink);
       return null;
     }
     totalBytes += bytes.length;
@@ -1003,6 +991,25 @@ function pushWarningOnce(warnings: DedupeWarning[] | undefined, warning: DedupeW
   warnings.push(warning);
 }
 
+// Only a link whose target does not exist (ENOENT or ENOTDIR) is broken; any other error, such as EACCES or ELOOP,
+// means the target could not be read.
+function pushLinkWarning(
+  warnings: DedupeWarning[] | undefined,
+  target: string,
+  error: unknown,
+  harness?: HarnessId,
+  isSymlink = true,
+): void {
+  const broken = isSymlink && isGone(error);
+  const code = (error as NodeJS.ErrnoException)?.code;
+  pushWarningOnce(warnings, {
+    code: broken ? "broken-symlink" : "unreadable-path",
+    harness,
+    path: target,
+    message: broken ? `${target} is a broken symbolic link` : `${target} could not be read (${code ?? "error"})`,
+  });
+}
+
 function switchedOffSkills(home: string, warnings: DedupeWarning[]): QuarantineEntry[] {
   return readableQuarantine(home, (record, error) => pushWarningOnce(warnings, {
     code: "unreadable-path",
@@ -1032,13 +1039,7 @@ function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], 
     }
     return readSettings ? readSettings(grokConfigPath) : fs.readFileSync(grokConfigPath, "utf8");
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    pushWarningOnce(warnings, {
-      code: lstat.isSymbolicLink() && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
-      harness: "grok",
-      path: grokConfigPath,
-      message: lstat.isSymbolicLink() && code === "ENOENT" ? `${grokConfigPath} is a broken symbolic link` : `${grokConfigPath} could not be read (${code ?? "error"})`,
-    });
+    pushLinkWarning(warnings, grokConfigPath, error, "grok", lstat.isSymbolicLink());
     return "";
   }
 }
@@ -1435,25 +1436,18 @@ export function isInterpreterName(token: string): boolean {
 function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string): Record<string, unknown> | null {
   const lstat = within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
   if (!lstat) return null;
-  if (lstat.isSymbolicLink()) {
-    try {
-      fs.statSync(filePath);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      warnings.push({
-        code: code === "ENOENT" ? "broken-symlink" : "unreadable-path",
-        harness,
-        path: filePath,
-        message: code === "ENOENT" ? `${filePath} is a broken symbolic link` : `${filePath} could not be read (${code ?? "error"})`,
-      });
-      return null;
-    }
+  let text: string;
+  try {
+    text = fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
+    return null;
   }
   try {
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const raw = JSON.parse(text);
     return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
   } catch (error) {
-    warnings.push({ code: "unreadable-path", harness, path: filePath, message: `${filePath} is not valid JSON (${(error as Error).message})` });
+    pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} is not valid JSON (${(error as Error).message})` });
     return null;
   }
 }
@@ -1629,8 +1623,8 @@ function scanAgentDirectory(
   if (dirLstat.isSymbolicLink()) {
     try {
       fs.statSync(dir);
-    } catch {
-      warnings.push({ code: "broken-symlink", harness, path: dir, message: `${dir} is a broken symbolic link` });
+    } catch (error) {
+      pushLinkWarning(warnings, dir, error, harness);
       return;
     }
   }
@@ -1669,8 +1663,8 @@ function scanAgentDirectory(
           scanNestedAgent(full, entry.name);
           continue;
         }
-      } catch {
-        warnings.push({ code: "broken-symlink", harness, path: full, message: `${full} is a broken symbolic link` });
+      } catch (error) {
+        pushLinkWarning(warnings, full, error, harness);
         continue;
       }
     }
@@ -1704,8 +1698,8 @@ function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harn
   if (rootLstat.isSymbolicLink()) {
     try {
       fs.statSync(rootPath);
-    } catch {
-      warnings.push({ code: "broken-symlink", harness, path: rootPath, message: `${rootPath} is a broken symbolic link` });
+    } catch (error) {
+      pushLinkWarning(warnings, rootPath, error, harness);
       return;
     }
   }
@@ -1721,8 +1715,8 @@ function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harn
     const full = path.join(rootPath, entry.name);
     try {
       fs.statSync(full);
-    } catch {
-      warnings.push({ code: "broken-symlink", harness, path: full, message: `${full} is a broken symbolic link` });
+    } catch (error) {
+      pushLinkWarning(warnings, full, error, harness);
     }
   }
 }
@@ -1882,7 +1876,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         if (view.quarantined) continue;
         if (view.unreadable) {
           const file = path.join(view.directory, "SKILL.md");
-          warnings.push({ code: "unreadable-path", harness: view.harnesses[0], path: file, message: `${file} could not be read (${view.unreadable})` });
+          pushWarningOnce(warnings, { code: "unreadable-path", harness: view.harnesses[0], path: file, message: `${file} could not be read (${view.unreadable})` });
           continue;
         }
         const rootSpec = homes.skillRoots.find((r) => r.id === view.rootId);
