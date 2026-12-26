@@ -778,7 +778,9 @@ function listedProgramTarget(program: string): string {
   if (READS_AS_LINE.test(program)) return extractHookCommandTarget(program);
   // The Windows form also splits at /, so a project's settings written on Windows show no folder on another system.
   const name = path.win32.basename(program);
-  // Words after an interpreter are a line too, whether it opens the text or comes after its own folder.
+  // Words after an interpreter are a line too, when it opens the text or its last path part. A full interpreter path
+  // before a relative script path, such as /usr/bin/python3 hooks/check.py word, is still taken as one path and shows
+  // check.py word: it reads the same as a program in a folder with a space.
   const interpreted = [program, name].map((text) => text.split(/\s+/)).find(([word, ...more]) => more.length > 0 && !/[\\/]/.test(word) && isInterpreterName(word));
   return interpreted ? interpreted[0] : name;
 }
