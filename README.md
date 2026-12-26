@@ -617,7 +617,7 @@ You cannot disable Grok hooks enforced by policy (`requirements.toml` or `manage
 
 Tags on commands in agent settings follow the command as written, including quotes and separate arguments. Even a change in quoting can give the program different arguments. Restoring the original command brings its tags back. Older versions saved only the hook id, so on upgrade the desktop app keeps each old tag with the first matching command it sees. If another command had already taken that id, Packdeck cannot tell which one you originally tagged.
 
-If [an old plugin copy in Antigravity](docs/plugin-parts.md#antigravity-copies) still runs your hook, `packdeck hooks` marks your settings hook `active-duplicate` and the Hooks page shows **Duplicate load**, even after you change or delete the pack. Antigravity's own plugin setting decides whether that copy runs, not the profile switch.
+If [an old plugin copy in Antigravity](docs/plugin-parts.md#antigravity-copies) still runs your hook, `packdeck hooks` marks your settings hook `active-duplicate` and the Hooks page shows **Duplicate load**, even after you change or delete the pack. Antigravity's plugin setting and the hook's own `enabled` switch in the copy's `hooks.json` decide whether it runs, not the profile switch.
 
 #### Testing a hook
 

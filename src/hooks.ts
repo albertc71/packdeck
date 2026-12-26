@@ -20,6 +20,7 @@ import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEn
 import {
   canonicalHookIdentity,
   comparableMatcher,
+  enabledAntigravityGroup,
   grokPolicyFiles,
   hookClashName,
   isGrokHookDisabled,
@@ -1566,7 +1567,7 @@ interface LoadedPackHooks {
   held: Map<HarnessId, { slug: string; identity: CanonicalIdentity }[]>;
 }
 
-// The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
+// The agents that load a plugin holding each pack hook. A yes alone loads nothing: a profile leaves out a hook
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
 // same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
 function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): LoadedPackHooks {
@@ -1600,7 +1601,7 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
       if (known) return known;
       const full = path.join(folder, file);
       const value = file === config ? installed ?? json(full) : { hooks: gateFrontMatter(Buffer.from(safeReadText(full) ?? ""))?.values.get("hooks") };
-      const events = form === "antigravity" ? value : isRecord(value.hooks) ? value.hooks : {};
+      const events = isRecord(value.hooks) ? value.hooks : {};
       const read = new Map(Object.entries(events).map(([key, groups]): [string, string[]] => [key, Array.isArray(groups) ? groups.map((group) => JSON.stringify(group)) : []]));
       uncounted.set(file, read);
       return read;
@@ -1611,7 +1612,7 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
       if (!hook || row.hash !== hook.part.hash) continue;
       const holds = (asks = false) => {
         // Antigravity's file names each hook by its id.
-        if (form === "antigravity") return eventsIn(config).has(hook.part.id);
+        if (form === "antigravity") return enabledAntigravityGroup(installed?.[hook.part.id]);
         const entry = targetEntry(hook.part, form, asks);
         if ("reason" in entry) return false;
         const text = JSON.stringify({ ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}), hooks: [entry.entry] });
@@ -1638,7 +1639,7 @@ export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", 
 // Returns each hook as its pack declares it and what the agents load of them.
 function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
-  const approved = new Map<string, { part: ExecPart; skill?: string }>();
+  const tracked = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
@@ -1673,10 +1674,10 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
         const normEvent = displayHookEvent(hook.event ?? "Hook");
         const matcher = entry?.matcher ?? hook.matcher ?? "";
         const argv = hook.launch ?? (command ? splitShellWords(command) : []);
-        if (on) {
+        if (on || activeFor.includes("antigravity")) {
           const declaredIn = path.resolve(parts.root, hook.config);
           const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
-          approved.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
+          tracked.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
         }
         const harnesses = [...LIBRARY_HOOK_HARNESSES];
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
@@ -1729,7 +1730,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       }
     }
   }
-  return { parts: declared, ...loadedPackHooks(home, homes, approved) };
+  return { parts: declared, ...loadedPackHooks(home, homes, tracked) };
 }
 
 function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): void {
@@ -1838,11 +1839,14 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
-  // A yes alone runs nothing, so a pack hook's "allowed" state counts only where a written plugin holds the hook.
+  // A yes alone runs nothing. After withdrawal the audit also names copies Antigravity keeps but has switched off.
   // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
   const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
   const runsIn = (hook: HookRecord) =>
-    hook.states.filter((s) => (s.status === "allowed" ? copiesIn(hook, s.harness).some((copy) => !copy.standsBy) : isActiveStatus(s.status))).map((s) => s.harness);
+    hook.states.filter((s) => {
+      if (s.status === "allowed" || (s.status === "still-active" && s.harness === "antigravity")) return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
+      return isActiveStatus(s.status);
+    }).map((s) => s.harness);
   const active = records.filter(isActive);
   // Two agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
   // loads those hooks too. Antigravity has only the events in ANTIGRAVITY_EVENTS and names tools differently, so there a

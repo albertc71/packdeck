@@ -402,7 +402,7 @@ test("a copy of the plugin installed in Antigravity earlier runs the hook twice 
 });
 
 // The Hooks list missed a personal hook beside an old Antigravity copy after its pack changed or went away.
-// As in docs/plugin-parts.md, Antigravity's config decides whether the installed copy runs, not the profile switch.
+// Antigravity's plugin setting and the group's own enabled flag decide whether the installed hook runs, not the profile switch.
 test("Antigravity reports the old hook twice exactly while both its installed copy and the matching personal hook run", (t) => {
   const { home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
   const script = "process.exit(0);\n";
@@ -414,24 +414,33 @@ test("Antigravity reports the old hook twice exactly while both its installed co
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   fs.cpSync(plugin, copy, { recursive: true });
   const [part] = list("library");
-  write(path.join(part.pluginRoot!, "guard.mjs"), "process.exit(1);\n");
+  const hooksFile = path.join(copy, "hooks.json");
+  const installed = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
   const command = process.platform === "win32" ? `node "${file}"` : "node ~/guard.mjs";
-  for (const pack of ["changed", "deleted"]) {
+  for (const pack of ["approved", "withdrawn", "changed", "deleted"]) {
+    if (pack === "withdrawn") panel["packdeck.part.deny"]({ id: part.id });
+    if (pack === "changed") {
+      panel["packdeck.part.allow"]({ id: part.id, hash: part.approvalHash! });
+      write(path.join(part.pluginRoot!, "guard.mjs"), "process.exit(1);\n");
+    }
     if (pack === "deleted") {
       panel["packdeck.profile.remove"]({ name: "Work", pack: part.packId! });
       panel["packdeck.pack.remove"]({ pack: part.packId! });
     }
     for (const profile of [true, false]) {
       panel["packdeck.profile.switch"]({ name: "Work", enabled: profile });
-      for (const disabled of [false, true]) for (const enabled of [true, false]) for (const matcher of ["run_command", "Bash"]) {
+      for (const disabled of [false, true]) for (const groupOff of [false, true]) {
         write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: disabled ? { "pd-work": false } : {} }));
-        write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled, PreToolUse: [{ matcher, hooks: [{ type: "command", command }] }] } }));
-        const [own] = list("installed");
-        const twice = !disabled && enabled && matcher === "run_command";
-        const where = JSON.stringify({ pack, profile, disabled, enabled, matcher });
-        assert.deepEqual(reported(), twice ? ["antigravity"] : [], where);
-        assert.deepEqual([own.duplicateStatus.status, own.duplicateStatus.harnesses], twice ? ["active-duplicate", ["antigravity"]] : ["unique", undefined], where);
-        if (twice) assert.match(own.duplicateStatus.detail!, /Antigravity.*pd-work/, where);
+        write(hooksFile, JSON.stringify(groupOff ? { [part.id]: { ...installed[part.id], enabled: false } } : installed));
+        for (const enabled of [true, false]) for (const matcher of ["run_command", "Bash"]) {
+          write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled, PreToolUse: [{ matcher, hooks: [{ type: "command", command }] }] } }));
+          const [own] = list("installed");
+          const twice = !disabled && !groupOff && enabled && matcher === "run_command";
+          const where = JSON.stringify({ pack, profile, disabled, groupOff, enabled, matcher });
+          assert.deepEqual(reported(), twice ? ["antigravity"] : [], where);
+          assert.deepEqual([own.duplicateStatus.status, own.duplicateStatus.harnesses], twice ? ["active-duplicate", ["antigravity"]] : ["unique", undefined], where);
+          if (twice && (pack === "changed" || pack === "deleted")) assert.match(own.duplicateStatus.detail!, /Antigravity.*pd-work/, where);
+        }
       }
     }
   }

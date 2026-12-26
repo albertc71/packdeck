@@ -1608,12 +1608,16 @@ function extractHooksFromObject(
   }
 }
 
+export function enabledAntigravityGroup(group: unknown): group is Record<string, unknown> {
+  return !!group && typeof group === "object" && !Array.isArray(group) && (group as Record<string, unknown>).enabled !== false;
+}
+
 // Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
 export function pluginHooks(
   declared: Record<string, unknown>, file: string, pluginRoot: string, harness: CopyHarness, slug: string, anyLauncher = false,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
-  const maps = harness === "antigravity" ? Object.values(declared) : [declared.hooks];
+  const maps = harness === "antigravity" ? Object.values(declared).filter(enabledAntigravityGroup) : [declared.hooks];
   for (const hooks of maps) extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
   return items;
 }
@@ -1980,10 +1984,8 @@ function extractAntigravityHooksFromObject(
     extractHooksFromObject(obj, rootId, filePath, items, baseDir, hookHome);
     return;
   }
-  for (const [groupName, rawGroup] of Object.entries(obj)) {
-    if (!rawGroup || typeof rawGroup !== "object" || Array.isArray(rawGroup)) continue;
-    const group = rawGroup as Record<string, unknown>;
-    if (group.enabled === false) continue;
+  for (const [groupName, group] of Object.entries(obj)) {
+    if (!enabledAntigravityGroup(group)) continue;
     const before = items.length;
     extractHooksFromObject({ hooks: group }, rootId, filePath, items, baseDir, hookHome);
     for (let i = before; i < items.length; i++) {
