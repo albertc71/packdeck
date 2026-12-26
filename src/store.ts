@@ -731,10 +731,20 @@ function insidePack(directory: string, folder: string): string {
   return root;
 }
 
+// Even an existence check can reach outside the pack. Name the link in the requested path, not its target.
+function packEntry(directory: string, file: string): fs.BigIntStats | null {
+  let link: string | undefined;
+  const leaf = routeLeaf(file, directory, (place, stat) => {
+    if (stat?.isSymbolicLink()) link = place;
+  });
+  if (link) throw new PackdeckError(`${path.relative(directory, link) || "files"} is a link; use a plain file or folder instead`);
+  return leaf;
+}
+
 function readNamedSkillFolders(directory: string, packId: string, author: string, folders: string[], check?: () => void): ReturnType<typeof discoverSkills> {
   return folders.flatMap((folder) => {
     const root = insidePack(directory, folder);
-    if (!fs.existsSync(root)) throw new PackdeckError(`no skill folder ${folder}`);
+    if (!packEntry(directory, root)?.isDirectory()) throw new PackdeckError(`no skill folder ${folder}`);
     return discoverSkills(root, packId, author, false, check);
   });
 }
@@ -748,10 +758,11 @@ type Attribution = { name?: string; author?: string };
 // fields attribution reads, and the scan's own check, called at every folder level walked.
 interface PluginScan { manifests: Map<string, Attribution | null>; check?: () => void }
 
-function manifestAt(file: string, scan: PluginScan): Attribution | null {
+function manifestAt(directory: string, file: string, scan: PluginScan): Attribution | null {
   if (scan.manifests.has(file)) return scan.manifests.get(file)!;
   let manifest: Attribution | null = null;
-  if (fs.existsSync(file)) {
+  // Attribution is optional: a linked manifest must not hide another plain one or block a plain skill folder.
+  if (routeLeaf(file, directory)?.isFile()) {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { name?: string; author?: { name?: string } } | null;
       if (parsed && typeof parsed === "object") manifest = { name: parsed.name, author: parsed.author?.name };
@@ -768,7 +779,7 @@ function pluginAt(directory: string, folder: string, scan: PluginScan): { name?:
   while (true) {
     scan.check?.();
     for (const relative of manifestFiles) {
-      const parsed = manifestAt(path.join(current, relative), scan);
+      const parsed = manifestAt(base, path.join(current, relative), scan);
       if (!parsed) continue;
       if (!name && parsed.name) name = parsed.name;
       if (parsed.author) return { name: name ?? parsed.name, author: parsed.author };
@@ -934,6 +945,7 @@ type LocatedSource = {
   id: string;
   git: string | null;
   subpath: string | null;
+  requestedPath?: string | null;
   branch: string | null;
   commit: boolean;
   refKind?: GitRefKind;
@@ -961,6 +973,7 @@ function located(source: string): LocatedSource {
     id: subpath ? `${repoId}/${subpath}` : repoId,
     git: parsed.git,
     subpath,
+    requestedPath: resolved.subpath,
     branch: resolved.ref,
     commit: resolved.commit,
     refKind: resolved.refKind,
@@ -1003,12 +1016,18 @@ function withoutLookup(parsed: ReturnType<typeof parseSource>): LocatedSource {
 
 function storedSubpath(parsed: ReturnType<typeof parseSource>, branch: string | null): string | null {
   if (!parsed.refpath || !branch) return parsed.subpath;
-  const stripped = parsed.refpath.replace(/^refs\/(?:heads|tags)\//, "");
+  const stripped = parsed.refpath.split("/").filter(Boolean).join("/").replace(/^refs\/(?:heads|tags)\//, "");
   if (stripped !== branch && !stripped.startsWith(`${branch}/`)) return parsed.subpath;
-  const rest = stripped.slice(branch.length).replace(/^\//, "");
-  let subpath = rest || null;
-  if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) subpath = skillFolder(subpath);
-  return subpath;
+  return stripped.slice(branch.length).replace(/^\//, "") || null;
+}
+
+// A GitHub SKILL.md URL selects the enclosing folder, but the file named in the URL must not be a link either.
+function checkGitSubpath(directory: string, source: string, subpath: string | null): void {
+  if (!subpath) return;
+  const entry = packEntry(directory, insidePack(directory, subpath));
+  if (entry?.isFile() && path.posix.basename(subpath).toLowerCase() !== "skill.md") {
+    throw new PackdeckError(`${source} is a file, not a skill`);
+  }
 }
 
 function sameVersion(existing: PackRecord, parsed: ReturnType<typeof parseSource>, branch: string | null, commit: boolean): boolean {
@@ -1202,16 +1221,16 @@ function existingPack(
   parsed: ReturnType<typeof parseSource>,
   resolved: LocatedSource | undefined,
   skillFolders: string[],
-  reopenSubpath: string | null,
   matchedBySource = false,
 ): PackRecord {
   const reopenPresent = () => {
-    if (matchedBySource) return reopen(home, existing, skillFolders, reopenSubpath);
-    const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
-    if (locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
+    if (!matchedBySource && resolved?.git && !sameVersion(existing, parsed, resolved.branch, resolved.commit)) {
       throw new PackdeckError(`${existing.id} is already added`);
     }
-    return reopen(home, existing, skillFolders, reopenSubpath);
+    const requested = resolved ? resolved.requestedPath ?? resolved.subpath : storedSubpath(parsed, existing.branch);
+    if (parsed.git) checkGitSubpath(packFilesRoot(home, existing.id), source, requested);
+    const subpath = requested && path.posix.basename(requested).toLowerCase() === "skill.md" ? skillFolder(requested) : requested;
+    return reopen(home, existing, skillFolders, subpath);
   };
   if (packStorage(home, existing) !== "copy") return reopenPresent();
   const filesState = inspectCopyFiles(home, existing);
@@ -1241,10 +1260,7 @@ function stagePackCopyWithRefs(
   if (locatedSource.git) {
     try {
       cloneGit(locatedSource.git, directory, locatedSource.branch, locatedSource.commit, locatedSource.fullRef);
-      const linked = locatedSource.subpath ? path.join(directory, locatedSource.subpath) : directory;
-      if (fs.existsSync(linked) && fs.statSync(linked).isFile()) {
-        throw new PackdeckError(`${source} is a file, not a skill`);
-      }
+      checkGitSubpath(directory, source, locatedSource.requestedPath ?? locatedSource.subpath);
     } catch (error) {
       // The cause keeps Git's exit status and error output for whoever reads the stack, not the panel.
       throw discardAdded(home, id, error instanceof PackdeckError ? error : new PackdeckError(`cannot add ${source}`, { cause: error }));
@@ -1289,14 +1305,14 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   const packs = loadPacks(home);
   const sameSource = packs.find((pack) => pack.source === source
     || (parsed.local !== null && path.isAbsolute(pack.source) && sameFolderIdentity(path.resolve(pack.source), parsed.local)));
-  if (sameSource) return existingPack(home, sameSource, source, parsed, resolved, skillFolders, storedSubpath(parsed, sameSource.branch), true);
+  if (sameSource) return existingPack(home, sameSource, source, parsed, resolved, skillFolders, true);
   if (parsed.local) {
     const byLocal = packs.find((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local!));
-    if (byLocal) return existingPack(home, byLocal, source, parsed, resolved, skillFolders, null, true);
+    if (byLocal) return existingPack(home, byLocal, source, parsed, resolved, skillFolders, true);
   }
   const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
   const existing = packs.find((pack) => pack.id === locatedSource.id);
-  if (existing) return existingPack(home, existing, source, parsed, locatedSource, skillFolders, locatedSource.subpath);
+  if (existing) return existingPack(home, existing, source, parsed, locatedSource, skillFolders);
   return stagePackCopy(home, locatedSource.id, source, parsed, locatedSource, skillFolders);
 }
 
