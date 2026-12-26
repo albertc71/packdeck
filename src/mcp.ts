@@ -922,12 +922,13 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
         ? others.filter((other) => realPaths.get(other) === currentReal && other.rootId !== current.rootId)
         : [];
       const loading = loadingAgents(current);
-      // An unused pack can warn about a potential clash on its own row, but not on the installed server.
-      // An old copy still loading in one agent counts only there, not in every agent the pack targets.
+      // Only an unused pack previews potential clashes with other packs. Even a disabled installed
+      // server must not warn about a pack that its agent does not load.
+      const unusedPack = current.sourceKind === "library" && !current.effectiveActive;
       const targets = current.effectiveActive ? loading : current.harnesses;
       const sharedAgents = (other: McpServerRecord) => {
-        const configured = other.sourceKind === "installed" ? other.harnesses : loadingAgents(other);
-        return configured.filter((h) => targets.includes(h));
+        const agents = unusedPack || other.sourceKind === "installed" ? other.harnesses : loadingAgents(other);
+        return agents.filter((h) => targets.includes(h));
       };
       const overlappingOthers = others.filter((other) => sharedAgents(other).length > 0);
       const loadedToo = others
@@ -946,7 +947,7 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
           detail: `Active in ${loadedToo.length + 1} sources for overlapping agents (${loadedToo.map(({ agents, file }) => `${agents.join("/")}: ${file}`).join("; ")})`,
         };
       } else if (overlappingOthers.length > 0) {
-        const approvedInactive = current.sourceKind === "library" && current.approvalStatus === "allowed" && !current.effectiveActive;
+        const approvedInactive = unusedPack && current.approvalStatus === "allowed";
         current.duplicateStatus = {
           status: "shadowed",
           harnesses: [...new Set(overlappingOthers.flatMap(sharedAgents))],

@@ -219,7 +219,7 @@ test("same-name MCP server configured once per agent across all 9 agents shows n
   }
 });
 
-test("refused, partial still-active, and omitted library pack copies never mark a healthy Codex or winning pack server Shadowed", (t) => {
+test("unused packs warn about each other without marking a healthy Codex or winning pack server Shadowed", (t) => {
   const root = scratchFolder(t, "packdeck-mcp-pack-row-only-");
   const homes = { ...defaultHomes(root), grokSystem: path.join(root, "grok-system") };
   for (const dir of [homes.packdeck, homes.claude, homes.codex, homes.grok, homes.gemini]) {
@@ -270,9 +270,13 @@ test("refused, partial still-active, and omitted library pack copies never mark 
   writeLibraryPack(homes.packdeck, "pack-b", {
     winner: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/srv.mjs"] },
   });
-  for (const s of engine.mcpServers().filter((m) => m.name === "winner")) {
-    engine.allowPart(s.id, s.approvalHash!);
-  }
+  // A profile uses the first pack's server, so the name clash matters before either pack is approved.
+  const offered = engine.mcpServers().filter((s) => s.name === "winner");
+  assert.deepEqual(Object.fromEntries(offered.map((s) => [s.packId, s.duplicateStatus.status])), {
+    "pack-a": "shadowed",
+    "pack-b": "shadowed",
+  });
+  for (const s of offered) engine.allowPart(s.id, s.approvalHash!);
   engine.createProfile("Dual");
   engine.addToProfile("Dual", "pack-a");
   engine.addToProfile("Dual", "pack-b");
