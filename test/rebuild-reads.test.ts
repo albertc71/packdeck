@@ -495,6 +495,80 @@ test("a script behind its program's options, or named like a program, is reporte
   assert.deepEqual([...reported].sort(), [...files].sort());
 });
 
+// Intent: for a hook written as a command plus separate arguments, Packdeck reads the script the arguments name, spaces
+// included, and never opens a path cut at the space. Its command has the arguments joined, so each path the joined text
+// could be read as holds a file here, which nothing may look at.
+test("bounded check: only the script that a hook's separate arguments name is read, shown and followed, whatever spaces its path holds (5 settings files, on and off, 9 spellings)", (t) => {
+  const settings: Record<string, "json" | "groups" | "toml"> = {
+    ".claude/settings.json": "json", ".codex/hooks.json": "json", ".gemini/config/hooks.json": "groups", ".grok/config.toml": "toml", ".kimi/config.toml": "toml",
+  };
+  type Spelling = { script: string; full?: false; command?: "node"; after?: string[] };
+  const spellings: Spelling[] = [
+    { command: "node", script: "my checks/guard.mjs" },
+    { command: "node", script: "my checks/guard.mjs", full: false },
+    { command: "node", script: "my  checks/guard.mjs", after: ["--strict"] },
+    { command: "node", script: "checks/guard one.mjs", after: ["--rules", "my rules.txt"] },
+    { command: "node", script: "my checks/on each stop/guard.mjs" },
+    { command: "node", script: "it's my checks/guard.mjs" },
+    { script: "my checks/guard.sh" },
+    { script: "my checks/guard.sh", after: ["--strict"] },
+    // Cut at its space, this one reads as an interpreter with a script beside the settings.
+    { script: "bash checks/guard.sh", after: ["--strict"] },
+  ];
+  let tried = 0;
+  for (const [file, form] of Object.entries(settings)) for (const enabled of [true, false]) {
+    const home = scratchFolder(t, "packdeck-arguments-");
+    liveIn(t, home);
+    const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0" };
+    fs.mkdirSync(path.join(home, ".packdeck"));
+    const at = path.join(home, file);
+    const cuts = new Set<string>();
+    const cases = spellings.map(({ script, full, command, after = [] }, index) => {
+      const named = `own/${index}/${script}`;
+      const written = full === false ? named : path.join(path.dirname(at), named);
+      for (const space of written.matchAll(/ +/g)) for (const part of [written.slice(0, space.index), written.slice(space.index + space[0].length)]) {
+        const cut = path.resolve(path.dirname(at), part);
+        // A space in the temporary folder's own path cuts it outside this home, where the test may write nothing.
+        if (inside(cut, home)) cuts.add(cut);
+      }
+      const words = [...(command ? [command] : []), written, ...after];
+      return { matcher: `Tool${index}`, hook: { type: "command", command: words[0], args: words.slice(1) }, script: path.join(path.dirname(at), named) };
+    });
+    const scripts = cases.map(({ script }) => script);
+    for (const script of scripts) put(script, "first\n");
+    for (const cut of cuts) put(cut, "not this one\n");
+    const PreToolUse = cases.map(({ matcher, hook }) => ({ matcher, hooks: [hook] }));
+    put(at, form === "json" ? JSON.stringify({ hooks: { PreToolUse } }) : form === "groups" ? JSON.stringify({ guard: { PreToolUse } })
+      : cases.map(({ matcher, hook }) => `[[hooks]]\nevent = "PreToolUse"\nmatcher = "${matcher}"\ncommand = ${JSON.stringify(hook.command)}\nargs = ${JSON.stringify(hook.args)}\n`).join("\n"));
+    const requests = createPanelRequests(engineFromEnv(env));
+    const list = () => cases.map(({ matcher }) => requests["packdeck.hooks.list"]().find((hook) => hook.matcher === matcher)!);
+    if (!enabled) for (const { matcher } of cases) requests["packdeck.hooks.toggle"]({ id: list().find((hook) => hook.matcher === matcher)!.id, enabled: false });
+    const label = `${file}, ${enabled ? "on" : "off"}`;
+
+    let hooks!: ReturnType<typeof list>, shown!: (string | undefined)[], reads!: RebuildReads;
+    const { seen, opened } = traced(() => {
+      hooks = list();
+      shown = hooks.map(({ id }) => requests["packdeck.hooks.read"]({ id }).scriptPath);
+      requests["packdeck.dedupe"]({});
+      reads = readsForWatchEnv(env);
+    });
+    assert.deepEqual([...cuts].filter((cut) => seen.has(cut)), [], `a cut path looked at: ${label}`);
+    assert.deepEqual(scripts.filter((script) => !opened.has(script)), [], `not read: ${label}`);
+    // A hook taken out of its settings file shows its declaration alone.
+    assert.deepEqual(shown, hooks.map(({ stashed }, index) => (stashed ? undefined : scripts[index])), `shown: ${label}`);
+    assert.deepEqual([...reads.scripts].sort(), [...scripts].sort(), `followed: ${label}`);
+
+    const prints = () => list().map(({ sha256 }) => sha256);
+    const before = prints();
+    for (const cut of cuts) fs.writeFileSync(cut, "edited\n");
+    assert.deepEqual(prints(), before, `the fingerprint follows a cut path: ${label}`);
+    for (const script of scripts) fs.writeFileSync(script, "edited\n");
+    assert.deepEqual(prints().filter((print) => before.includes(print)), [], `the fingerprint misses an edit of the script: ${label}`);
+    tried += cases.length;
+  }
+  assert.equal(tried, 5 * 2 * 9);
+});
+
 test("adding and removing the plugin manifest that decides which script the open hook's screen shows is reported, an edit in it is not, and the script then shown is followed", { skip: process.platform === "win32" && "Windows looks beside the settings file whatever manifests are there" }, async (t) => {
   const home = scratchFolder(t, "packdeck-marker-");
   liveIn(t, home);
