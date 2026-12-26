@@ -255,3 +255,45 @@ test("a swap applies as reviewed when the new agent spells the folder in other c
   engine.plugins.apply(set, review.digest);
   assert.deepEqual(sorted(engine.installed({ harness: "orbit" }).map(({ name, directory }) => ({ name, folder: directory }))), expected);
 });
+
+// A reported swap failed after Switch off anyway moved a skill whose folder links to another skill. The link may
+// resolve differently in quarantine, and a skill also visible beside the moved one must be listed only once.
+test("a swap reviews the skills reached through a moved folder's links where they will return, applies and undoes", (t) => {
+  for (const relative of [false, true]) for (const depth of [0, 1]) for (const state of ["present", "missing", "shared"]) {
+    const { root, homes, engine, skills, steps, files } = setup(t, FOLDERS["Claude Code's"]);
+    if (relative && process.platform === "win32" && !canLinkFiles(t, root)) continue;
+    const deploy = path.join(skills, "deploy-checks");
+    const parent = depth ? path.join(deploy, "tools") : deploy;
+    const target = path.join(root, "team", "release");
+    const link = path.join(parent, "checks");
+    write(deploy, "deploy-checks");
+    write(target, "release-checks");
+    write(path.join(target, "rollback"), "rollback");
+    fs.mkdirSync(parent, { recursive: true });
+    if (relative) fs.symlinkSync(path.relative(parent, target), link, "dir");
+    else linkTo(target, link);
+    const shared = path.join(skills, "all-checks");
+    if (state === "shared") linkTo(target, shared);
+    engine.scan();
+    engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "deploy-checks", harness: "kimi", enabled: false, anyway: true });
+    if (relative) write(path.join(homes.packdeck, "team", "release"), "unrelated");
+    if (state === "missing") fs.rmSync(target, { recursive: true });
+    engine.scan();
+    const before = files();
+    const folder = state === "shared" ? shared : link;
+    const expected = [{ name: "deploy-checks", folder: deploy }];
+    if (state !== "missing") expected.push({ name: "release-checks", folder }, { name: "rollback", folder: path.join(folder, "rollback") });
+    for (const order of ordersOf(["remove Kimi", "add Orbit"])) {
+      const label = `${relative ? "relative" : "absolute"} at depth ${depth}, ${state}: ${order.join(", ")}`;
+      const set = { operations: order.map((step) => steps[step]) };
+      const review = engine.plugins.check(set);
+      assert.deepEqual(review.refusals, [], label);
+      assert.deepEqual(review.steps.find((step) => step.op.op === "add")!.agent!.skills, expected, `review, ${label}`);
+      const applied = engine.plugins.apply(set, review.digest);
+      const installed = engine.installed({ harness: "orbit" }).map(({ name, directory }) => ({ name, folder: directory }));
+      assert.deepEqual(installed, expected, `installed, ${label}`);
+      engine.plugins.undo(applied.id);
+      assert.deepEqual(files(), before, `after Undo, ${label}`);
+    }
+  }
+});

@@ -2,10 +2,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isLeftOut } from "./closed-folders.ts";
-import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
+import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
 import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
-import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readHead, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
+import { discoverSkills, isDeletedSkill, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -1414,9 +1414,8 @@ export function skillRealFolder(skill: SkillRecord): string {
   try { return realPath(named); } catch { return named; }
 }
 
-// What a skill folder's scan lists once the moved skills in back are in it again. A moved folder still holds what its
-// record says, or it is not put back. What a link leads to can have changed since: a moved link, which is only its record,
-// or a SKILL.md in a moved folder.
+// A switch moves a whole folder but not what its links lead to. Scan it as Apply will find it, including any skills
+// reached through those links, without putting it back during review.
 function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[], onDisk: SkillRecord[]): SkillRecord[] {
   const folder = path.resolve(root.path);
   const ledTo = linksBefore(back);
@@ -1426,29 +1425,17 @@ function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[]
     const rest = entry.originalPath.slice(folder.length);
     if (!rest.startsWith(path.sep) || (start !== folder && !sameFolderSpelledPlainly(start, folder))) return [];
     const place = folder + rest;
-    const inFolder = (directory: string) => path.relative(folder, directory).split(path.sep).join("/");
-    const inLinked = (target: string, link: string, name?: string) => discoverSkills(target, entry.packId, INSTALLED_AUTHOR, true, undefined, {
+    const source = entry.isSymlink ? entry.symlinkTarget! : entry.quarantinePath;
+    return discoverSkills(source, entry.packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
       keepUnreadable: true,
-      place: link,
-      knownName: (relativePath) => (relativePath === "." ? name : undefined),
-    }).map((skill) => ({ ...skill, relativePath: inFolder(skill.directory), symlinkTarget: path.join(target, path.relative(link, skill.directory)) }));
-    if (!entry.isSymlink) {
-      const file = path.join(entry.quarantinePath, "SKILL.md");
-      const textFile = ledTo(file);
-      let name = entry.name;
-      if (textFile !== file) try {
-        // Only a regular file is this skill's text to a scan, which looks for skills in a folder and passes over anything
-        // else. A read of a pipe would wait until something writes to it.
-        const info = fs.statSync(textFile);
-        if (info.isDirectory()) return inLinked(textFile, path.join(place, "SKILL.md"));
-        if (!info.isFile()) return [];
-        name = frontMatterText(readFrontMatter(readHead(textFile, SKILL_MD_BYTES)), "name") ?? path.basename(place);
-      } catch (error) {
-        if (isGone(error)) return [];
-      }
-      return [{ packId: entry.packId, name, author: INSTALLED_AUTHOR, directory: place, relativePath: inFolder(place) }];
-    }
-    return inLinked(entry.symlinkTarget!, place, entry.name);
+      place,
+      readAt: entry.isSymlink ? undefined : ledTo,
+      knownName: (relativePath) => (relativePath === "." ? entry.name : undefined),
+    }).map((skill) => ({
+      ...skill,
+      relativePath: path.relative(folder, skill.directory).split(path.sep).join("/"),
+      ...(entry.isSymlink ? { symlinkTarget: path.join(source, path.relative(place, skill.directory)) } : {}),
+    }));
   });
   if (!returning.length) return onDisk;
   // A scan lists a folder it reaches by two names once, by the name it meets first: names in order, and a folder's own
