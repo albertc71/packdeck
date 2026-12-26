@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
-import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
+import { buildApplyDedupePlan, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
@@ -25,7 +25,7 @@ import { skillsKeptByPlugins } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settings-access.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
 
 const GROK_NAME = agentName("grok");
@@ -369,6 +369,7 @@ export function apply(
       ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings)));
       assertCheckedAgents();
       rememberHomes(state, options.homes);
+      rememberCopies(state, dedupePlan.installed);
       saveState(home, state);
       if (pending?.keepSwitches) saveSwitches(home, pending.keepSwitches);
       for (const line of settingsReloads(options.homes, writeOptions[writes]!.map(({ file }) => file))) reloads.add(line);
@@ -1075,6 +1076,8 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     }
     changedFiles.push(...writeOptions[writes]!.map(({ file }) => file));
     state.files = moved;
+    // Restore may have switched one of an agent's own copies on or off, and only the next switch reads them all again.
+    rememberCopies(state, copiesOutOfSight(options.homes, state.installedCopies));
     saveState(home, state);
   });
   // Settings Restore could not reach still declare the marketplace, and Claude Code would list it again from them.
@@ -6238,6 +6241,11 @@ export function keepStoppedWrite(home: string, options: ApplyOptions, book: File
 function rememberHomes(state: StateFile, homes: Homes): void {
   const add = (list: string[] = [], item: string) => (!isFolder(item) || list.includes(placeKey(item)) ? list : [...list, placeKey(item)]);
   state.agentHomes = { codex: add(state.agentHomes?.codex, homes.codex), gemini: add(state.agentHomes?.gemini, homes.gemini), grok: add(state.agentHomes?.grok, homes.grok), claude: add(state.agentHomes?.claude, homes.claude) };
+}
+
+function rememberCopies(state: StateFile, installed: InstalledCopy[]): void {
+  if (installed.length > 0) state.installedCopies = installed;
+  else delete state.installedCopies;
 }
 
 // Two spellings of one file, such as a relative and an absolute path, by the identity the file system gives it.

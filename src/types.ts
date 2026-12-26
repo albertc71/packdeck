@@ -529,6 +529,21 @@ export interface StateFile {
   // Each Grok Build plugin folder Packdeck published, by its full path, as its publish left it. A folder not recorded
   // here, or one that no longer matches, is not Packdeck's to replace or remove.
   grokPlugins?: Record<string, { identity: string; hash: string }>;
+  installedCopies?: InstalledCopy[];
+}
+
+// A skill or subagent in an agent's own folder, as the last switch that could open the folder left it. While the folder is
+// closed, a plugin written again goes by this, so an agent that has the copy itself is not given a second one. A hook has
+// no record: its command can hold a secret, and one that runs twice is better than one that never runs.
+export interface InstalledCopy {
+  kind: "skill" | "agent";
+  name: string;
+  root: string;
+  path: string;
+  realPath: string;
+  sha256: string;
+  // An agent's own settings can switch a copy off for it, and they are closed together with its folder.
+  loadedBy: AgentId[];
 }
 
 export type AgentId = "claude" | "codex" | "antigravity" | "grok";
