@@ -1,20 +1,23 @@
 // Needs you: the one list of what waits for the person, and the dialog that settles a skill that two profiles hold.
 import * as React from "react"
 
-import { GitCompareIcon, RefreshCwIcon, ShieldCheckIcon, TriangleAlertIcon } from "@/components/icons"
+import { ChevronDownIcon, GitCompareIcon, RefreshCwIcon, ShieldCheckIcon, TriangleAlertIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 
 import { DedupeDetails } from "./dedupe-details"
+import { HealthDetails } from "./health-details"
 import { clashChoice, nameList, type ClashNeed, type Need } from "./home-model"
 import { ReloadSteps, Refusal, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
 import { isWholePackMember, packTitle } from "./model"
 import { acting, applyChecked, useDescription, usePanel, viewOn } from "./panel-state"
 
-const ICONS = { clash: TriangleAlertIcon, approval: ShieldCheckIcon, duplicates: GitCompareIcon, reload: RefreshCwIcon }
+const ICONS = { clash: TriangleAlertIcon, approval: ShieldCheckIcon, duplicates: GitCompareIcon, reload: RefreshCwIcon, unseen: TriangleAlertIcon, secret: ShieldCheckIcon, clipped: TriangleAlertIcon, unread: TriangleAlertIcon, unchecked: TriangleAlertIcon }
+type Row = Exclude<Need, { kind: "smaller" }>
 
 export function NeedsYou() {
   const { state, set, needs, actions } = usePanel()
   const [open, setOpen] = React.useState("")
+  const [folded, setFolded] = React.useState(true)
   const [clash, setClash] = React.useState<ClashNeed | null>(null)
   if (!needs.length) return null
   const review = (need: Extract<Need, { kind: "approval" }>) => {
@@ -23,30 +26,48 @@ export function NeedsYou() {
     else if (part.kind === "hook") actions.openHookInspector(part.id!)
     else actions.openMcpInspector(part.id!)
   }
-  const button = (need: Need) => {
+  const button = (need: Row) => {
     if (need.kind === "clash") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={need.versions === 1 ? `Choose which profile keeps ${need.clash.name}` : `Choose a version of ${need.clash.name}`}
       onClick={() => ((need.clash.kind ?? "skill") === "skill" ? setClash(need) : actions.openProfile(need.clash.profiles[0]))}>Choose</Button>
     if (need.kind === "approval") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Review ${need.title}`} onClick={() => review(need)}>Review</Button>
     if (need.kind === "duplicates") return <Button variant="outline" className={SMALL} data-focus-key="dedupe-details-toggle" aria-label="Show duplicates" aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
+    if (need.kind === "unchecked" || (need.kind === "unread" && need.files.length === 1)) return <Button variant="outline" className={SMALL} data-focus-key={need.id} disabled={state.busy} onClick={actions.refresh}>Check again</Button>
+    if (need.kind === "secret" && need.servers.length === 1 && need.servers[0].id && viewOn(state.data, "inspector")) return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Open the ${need.servers[0].server} tool server`} onClick={() => actions.openMcpInspector(need.servers[0].id!, "config")}>Open</Button>
+    if (need.kind !== "reload") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Show details: ${need.title}`} aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
     return open === need.id
       ? <Button variant="outline" className={SMALL} data-focus-key="reload-steps" onClick={() => { setOpen(""); set({ reload: [] }) }}>Done</Button>
       : <Button variant="outline" className={SMALL} data-focus-key="reload-steps" aria-label="Show how to tell your agents" onClick={() => setOpen(need.id)}>Show how</Button>
   }
+  const row = (need: Row) => {
+    const Icon = ICONS[need.kind]
+    return (
+      <li key={need.id} data-need={need.kind} className="flex flex-wrap items-center gap-3 py-[11px] pr-3 pl-3.5">
+        <span className={`grid size-[30px] shrink-0 place-items-center rounded-[9px] ${need.kind === "reload" ? "bg-brand-soft text-brand-foreground" : "bg-warning-soft text-warning-foreground"}`}><Icon className="size-4" /></span>
+        <p className="min-w-[150px] flex-1 font-medium [overflow-wrap:anywhere]">{need.title}{need.detail ? <span className="block text-[13px] font-normal text-muted-foreground">{need.detail}</span> : null}</p>
+        {button(need)}
+        {open === need.id && need.kind !== "clash" && need.kind !== "approval" ? (
+          <div className="basis-full pb-1 pl-[42px]">
+            {need.kind === "reload" ? <ReloadSteps steps={need.steps} /> : need.kind === "duplicates" ? <DedupeDetails /> : <HealthDetails need={need} />}
+          </div>
+        ) : null}
+      </li>
+    )
+  }
   return (
     <>
       <ul aria-label="Needs you" className="mb-7 list-none divide-y overflow-hidden rounded-xl border bg-card p-0">
-        {needs.map((need) => {
-          const Icon = ICONS[need.kind]
-          return (
-            <li key={need.id} data-need={need.kind} className="flex flex-wrap items-center gap-3 py-[11px] pr-3 pl-3.5">
-              <span className={`grid size-[30px] shrink-0 place-items-center rounded-[9px] ${need.kind === "reload" ? "bg-brand-soft text-brand-foreground" : "bg-warning-soft text-warning-foreground"}`}><Icon className="size-4" /></span>
-              <p className="min-w-[150px] flex-1 font-medium [overflow-wrap:anywhere]">{need.title}{need.detail ? <span className="block text-[13px] font-normal text-muted-foreground">{need.detail}</span> : null}</p>
-              {button(need)}
-              {open === need.id && need.kind === "reload" ? <div className="basis-full pb-1 pl-[42px]"><ReloadSteps steps={need.steps} /></div> : null}
-              {open === need.id && need.kind === "duplicates" ? <div className="basis-full pb-1 pl-[42px]"><DedupeDetails /></div> : null}
+        {needs.map((need) => need.kind === "smaller" ? (
+          <React.Fragment key={need.id}>
+            <li data-need={need.kind}>
+              <button type="button" data-focus-key={need.id} aria-expanded={!folded} onClick={() => setFolded(!folded)}
+                className="flex w-full items-center gap-3 py-[13px] pr-[18px] pl-3.5 text-left font-medium transition-colors outline-none hover:bg-surface focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset">
+                <span className="flex-1">{need.title}</span>
+                <ChevronDownIcon className={`size-4 text-muted-foreground transition-transform ${folded ? "" : "rotate-180"}`} />
+              </button>
             </li>
-          )
-        })}
+            {folded ? null : need.rows.map(row)}
+          </React.Fragment>
+        ) : row(need))}
       </ul>
       {clash ? <ClashDialog need={clash} onClose={() => setClash(null)} /> : null}
     </>

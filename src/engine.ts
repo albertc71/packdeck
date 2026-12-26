@@ -27,6 +27,7 @@ import {
   type BindingView,
 } from "./bindings.ts";
 import { computeSnapshotDrift } from "./doctor.ts";
+import { computeHealth, type HealthReport } from "./health.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, couldNotOpen, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
@@ -3388,6 +3389,9 @@ export function openEngine(options: EngineOptions) {
     },
     snapshotDrift(installed: InstalledSkillView[]) {
       return computeSnapshotDrift(registry().homes, installed);
+    },
+    health(only: { folders?: boolean } = {}): HealthReport {
+      return computeHealth(options.homes, options.home, only);
     },
     mcpServers(filters?: { harness?: HarnessId; sourceKind?: McpServerRecord["sourceKind"]; transport?: McpServerRecord["transport"] }): McpServerRecord[] {
       const all = scanMcpServers(options.homes, options.home);

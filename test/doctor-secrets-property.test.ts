@@ -4,7 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { healthNeeds } from "../desktop/src/panel/health-needs.ts";
 import { formatDoctorText, runDoctor } from "../src/doctor.ts";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 
 // Intent: the goal "flags plaintext MCP keys (never printing values) ... without editing settings". Rules checked
@@ -13,6 +16,9 @@ import { defaultHomes } from "../src/paths.ts";
 //    the value, in text or JSON.
 // 2. A field that only refers to an environment variable is never named.
 // 3. The doctor leaves every file under the home byte-identical.
+// The approved plan for health problems on Home adds, for the answer Home and every other screen draw from:
+// 4. Whatever the settings hold, readable or damaged, neither that answer nor Home's rows hold any part of a value, each
+//    damaged file is named, and no file changes.
 const SEED = 0x5eed_d0c7;
 const CASES = 250;
 
@@ -151,7 +157,8 @@ function toml(value: unknown): string {
 
 // Codex reads a nested table written inline, as dotted keys under the server's header, or as its own [table].
 function codexServer(server: Server, next: () => number): string {
-  const head = [`[mcp_servers.${server.name}]`];
+  // A number written the way only TOML allows is no damage.
+  const head = [`[mcp_servers.${server.name}]`, "tool_timeout_sec = 3_600"];
   const dotted: string[] = [];
   const tables: string[] = [];
   for (const [key, inner] of Object.entries(server.entry)) {
@@ -194,6 +201,16 @@ function digest(dir: string): string {
   return rows.join("\n");
 }
 
+function printsNoPart(printed: string, servers: Map<Harness, Server[]>, where: string): void {
+  for (const secret of [...servers.values()].flat().flatMap((server) => server.values)) {
+    for (const form of new Set([secret, encodeURIComponent(secret)])) {
+      for (let start = 0; start + 8 <= form.length; start += 1) {
+        assert.equal(printed.includes(form.slice(start, start + 8)), false, `${where} printed part of a planted value`);
+      }
+    }
+  }
+}
+
 test(`property (seed ${SEED}, ${CASES} cases): each planted credential's field is named, no part of a value is printed, references are not named and nothing is written`, (t) => {
   const next = random(SEED);
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-doctor-property-")));
@@ -212,13 +229,37 @@ test(`property (seed ${SEED}, ${CASES} cases): each planted credential's field i
     const expected = [...servers.values()].flat().flatMap((server) => server.expected.map((field) => `${server.name}:${field}`)).sort();
     assert.deepEqual(found, expected, where);
 
-    for (const secret of [...servers.values()].flat().flatMap((server) => server.values)) {
-      for (const form of new Set([secret, encodeURIComponent(secret)])) {
-        for (let start = 0; start + 8 <= form.length; start += 1) {
-          assert.equal(printed.includes(form.slice(start, start + 8)), false, `${where} printed part of a planted value`);
-        }
-      }
-    }
+    printsNoPart(printed, servers, where);
     assert.equal(digest(home), before, `${where} changed the home`);
   }
+});
+
+const FILES: Record<Harness, string> = { claude: ".claude.json", cursor: ".cursor/mcp.json", codex: ".codex/config.toml", opencode: ".config/opencode/opencode.json" };
+
+test(`property (seed ${SEED}, ${CASES} cases): the answer Home draws from holds no part of a planted value, damaged settings included, and names each damaged file`, (t) => {
+  const next = random(SEED);
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-health-property-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let unquoted = 0;
+  for (let index = 0; index < CASES; index += 1) {
+    const home = path.join(root, `case-${index}`), where = `case ${index}`;
+    fs.mkdirSync(home);
+    const servers = generate(next);
+    writeHome(home, servers, next);
+    // A person's slip while editing. JSON.parse quotes the text around the first unquoted value in its error.
+    const damaged = [...servers].filter(() => next() < 0.4).map(([harness, list]) => {
+      const file = path.join(home, FILES[harness]), text = fs.readFileSync(file, "utf8");
+      const quoted = list.flatMap((server) => server.values).map((value) => JSON.stringify(value)).find((value) => text.includes(value));
+      if (quoted) unquoted += 1;
+      fs.writeFileSync(file, quoted ? text.replace(quoted, quoted.slice(1, -1)) : `${text.trimEnd().slice(0, -1)}\n[[`);
+      return `~/${FILES[harness]}`;
+    });
+    const before = digest(home), homes = defaultHomes(home);
+    const requests = createPanelRequests(openEngine({ home: path.join(root, `packdeck-${index}`), homes, allowRoots: [], registerWithCli: false }));
+    const report = requests["packdeck.doctor"]({ folders: false });
+    printsNoPart(`${JSON.stringify(report)}\n${JSON.stringify(healthNeeds({ health: { report, error: "" }, mcpServers: [] }))}`, servers, where);
+    assert.deepEqual(report.unread.map(({ file }) => file.replaceAll("\\", "/")).sort(), damaged.sort(), where);
+    assert.equal(digest(home), before, `${where} changed the home`);
+  }
+  assert.ok(unquoted > CASES / 5, `${unquoted} files hold an unquoted value`);
 });

@@ -577,6 +577,88 @@ test("reload steps wait in Needs you until Done, and the sidebar's count follows
   assert.equal(count(), undefined);
 });
 
+// The approved plan for health problems on Home gives the two tests below: Needs you says what the doctor and the blind
+// spots find, each row with one next step, without a value on screen and without slowing the opening.
+async function withProblems(t: TestContext, answer?: Answer) {
+  const asked: string[] = [];
+  const panel = await setup(t, (name, result, input) => {
+    asked.push(name);
+    return answer ? answer(name, result, input) : result;
+  }, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    for (const home of [homes.claude, homes.codex, homes.pi!, homes.copilot!]) fs.mkdirSync(home, { recursive: true });
+    writeSkill(path.join(homes.claude, "skills"), "commit-message");
+    fs.mkdirSync(path.join(homes.claude, "skills", "test-first"));
+    fs.writeFileSync(path.join(homes.claude, "skills", "test-first", "SKILL.md"), `---\nname: test-first\ndescription: ${"Write the failing test first. ".repeat(60).trim()}\n---\n\nRead the staged changes first.\n`);
+    fs.writeFileSync(path.join(dir, "home", ".claude.json"), JSON.stringify({ mcpServers: { github: { command: "github-mcp-server", env: { PASSWORD: "offline-example-2386" } } } }));
+    return { homes };
+  });
+  panel.requests["packdeck.profile.create"]({ name: "Daily" });
+  panel.refresh();
+  await waitForDom(panel.doc, "Home", () => panel.doc.querySelector('#app[aria-busy=false] [data-focus-key="profile:Daily"]'));
+  const rows = () => [...panel.doc.querySelectorAll("[data-need]")].map((row) => row.getAttribute("data-need"));
+  const press = async (kind: string, name: string) => {
+    const found = [...panel.doc.querySelectorAll<HTMLButtonElement>(`[data-need="${kind}"] button`)].find((item) => item.textContent === name);
+    assert.ok(found, `${name} on the ${kind} row`);
+    found.click();
+    await tick();
+  };
+  return { ...panel, asked, rows, press, count: () => panel.doc.querySelector('[data-testid="needs-count"]')?.textContent };
+}
+
+test("Home is drawn before it looks for problems, then lists each with one next step and never a saved password", async (t) => {
+  const { dir, doc, asked, rows, press, count } = await withProblems(t);
+  assert.deepEqual(rows(), []);
+  assert.ok(!asked.includes("packdeck.doctor"), "the first screen does not wait for the look");
+  const before = tree(path.join(dir, "home"));
+
+  await waitForDom(doc, "the problems", () => rows().length);
+  assert.deepEqual(rows(), ["unseen", "secret", "clipped", "smaller"]);
+  assert.equal(count(), "4");
+  const text = (kind: string) => doc.querySelector(`[data-need="${kind}"]`)!.textContent!;
+  assert.match(text("unseen"), /^Codex cannot see 2 skills/);
+  assert.match(text("secret"), /^A password is saved in a file.*github tool server, Claude Code/);
+  assert.match(text("clipped"), /^A description is cut short.*test-first, in Claude Code/);
+
+  await press("unseen", "Show");
+  assert.match(text("unseen"), /commit-message and test-first.*Add them to a profile that is on, and Codex gets them too\./);
+  await press("clipped", "Show");
+  assert.match(text("clipped"), /1,799 characters.*reads the first 1,536\. Shorten the description/);
+  assert.ok(!/commit-message and test-first/.test(text("unseen")), "one row is open at a time");
+  await press("clipped", "Hide");
+  assert.ok(!/1,799 characters/.test(text("clipped")));
+
+  await press("smaller", "2 smaller things");
+  assert.deepEqual(rows(), ["unseen", "secret", "clipped", "smaller", "unseen", "unseen"]);
+  assert.equal(count(), "4", "opening the fold adds nothing to what waits");
+  await press("smaller", "2 smaller things");
+  assert.equal(rows().length, 4);
+
+  await press("secret", "Open");
+  await waitForDom(doc, "the tool server's settings", () => doc.querySelector('[data-testid="mcp-config"] [role="alert"]'));
+  assert.match(doc.querySelector('[data-testid="mcp-config"] [role="alert"]')!.textContent!, /env\.PASSWORD is written out in ~\/\.claude\.json\. Put it in an environment variable/);
+  assert.ok(!doc.documentElement.outerHTML.includes("offline-example-2386"));
+  assert.equal(asked.filter((name) => name === "packdeck.doctor").length, 1, "opening rows asks nothing again");
+  assert.deepEqual(tree(path.join(dir, "home")), before, "no file of the person's agents changed");
+});
+
+test("a failed look for problems says so, and Check again asks once more", async (t) => {
+  let failing = true;
+  const { doc, asked, rows, press, count } = await withProblems(t, (name, result) => {
+    if (name === "packdeck.doctor" && failing) throw new Error("Packdeck's files are being changed. Try again.");
+    return result;
+  });
+  await waitForDom(doc, "the failed look", () => rows().length);
+  assert.deepEqual(rows(), ["unchecked"]);
+  assert.match(doc.querySelector('[data-need="unchecked"]')!.textContent!, /^Packdeck could not look for problemsPackdeck's files are being changed\. Try again\./);
+  assert.equal(count(), "1");
+  failing = false;
+  await press("unchecked", "Check again");
+  await waitForDom(doc, "the problems", () => rows().includes("secret"));
+  assert.deepEqual(rows(), ["unseen", "secret", "clipped", "smaller"]);
+  assert.equal(asked.filter((name) => name === "packdeck.doctor").length, 2);
+});
+
 test("Restore says settings are back only when nothing was left undone", async (t) => {
   const left = "Packdeck could not restore stashed MCP servers: the file changed";
   let trouble = true;

@@ -812,6 +812,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ...(typeof workspaceDir === "string" && workspaceDir.trim() ? { workspaceDir } : {}),
         ...(Array.isArray(pendingReloads) ? { pendingReloads: pendingReloads.filter((item): item is string => typeof item === "string") } : {}),
       }), { partial: true }),
+    // The one read of the doctor's report and the blind spots, for every screen that shows either. folders: false leaves
+    // out what the doctor finds in the agents' folders, for a screen that shows none of it.
+    "packdeck.doctor": ({ folders }: { folders?: boolean } = {}) =>
+      reads.during(() => engine.health({ folders: folders !== false }), { partial: true }),
     "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
       withSkillDetails(engine.read(pack, skill, file, relativePath, studioKey), file),
     "packdeck.restore": () => ({ restored: true, effects: engine.restore(true) }),

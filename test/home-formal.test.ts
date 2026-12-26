@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { clashChoice, homeNeeds, impactSwitches, undoSwitches, type ProfileSwitch } from "../desktop/src/panel/home-model.ts";
-import type { Clash, Member, Pack, PartItem, Profile, Reload } from "../desktop/src/panel/model.ts";
+import type { HealthNeed, HealthRow } from "../desktop/src/panel/health-needs.ts";
+import type { Clash, HealthReport, Member, Pack, PartItem, Profile, Reload } from "../desktop/src/panel/model.ts";
 import { needsPreview, switchClashes } from "../src/profile-preview-rule.ts";
 
 // Bounded checks of the rules the approved plan for a calmer app gives Home: first, changed and risky switches still
@@ -97,6 +98,50 @@ test("bounded check: each thing that needs the person is in exactly one row, and
     assert.equal(needs.length, new Set(someClashes.map((clash) => clash.kind ?? "skill")).size + Number(waiting.some((id) => id !== "3")) + Number(waiting.includes("3")) + Number(reload.length > 0 && !reloadShown));
   }
   assert.equal(cases, 8 * 64 * 4);
+});
+
+// Intent: the approved plan for health problems on Home. "Each row says the problem, the agent and one next step; the rest
+// folds into one row", and tool servers and warnings stay visible.
+test("bounded check: each health problem is in exactly one row, and a credential, an unread file or anything Home listed before is never folded", () => {
+  const missed = (harness: HealthReport["skippedFolders"][number]["harness"], display: string, folder: string, skills: string[]) =>
+    ({ harness, display, rootId: folder, folder, skills, skillCount: skills.length, readBy: ["Claude Code"] });
+  const folders = [
+    missed("codex", "Codex", "~/.claude/skills", ["docs", "tdd"]), missed("codex", "Codex", "~/.pi/agent/skills", ["TDD"]),
+    missed("pi", "Pi", "~/.claude/skills", ["docs", "tdd"]), missed("copilot", "GitHub Copilot CLI", "~/.pi/agent/skills", ["TDD"]),
+  ];
+  const cut = (harness: HealthReport["clippedDescriptions"][number]["harness"], display: string, skill: string) => ({ harness, display, skill, source: "", chars: 1799, capChars: 1536, effect: "" });
+  const descriptions = [cut("claude", "Claude Code", "docs"), cut("claude", "Claude Code", "tdd"), cut("codex", "Codex", "docs")];
+  const secret = (server: string, field: string, project?: string) => ({ kind: "secret" as const, severity: "warning" as const, message: "", harnesses: ["claude"], file: "~/.claude.json", server, field, ...(project ? { project } : {}) });
+  const secrets = [secret("github", "env.PASSWORD"), secret("github", "env.TOKEN"), secret("github", "env.TOKEN", "/work/api")];
+  const unread = [{ file: "~/.codex/config.toml", path: "/home/me/.codex/config.toml" }, { file: "~/.cursor/mcp.json", path: "/home/me/.cursor/mcp.json" }];
+  const before = { clashes: [{ name: "tdd", profiles: ["Daily", "Work"] }], parts: [{ id: "1", kind: "hook", packId: "guard", status: "needs-yes" }] as PartItem[], reload: [{ agent: "Claude Code", step: "Run /reload-plugins" }] };
+  const none = { clashes: [], parts: [], reload: [] };
+  const text = (items: unknown[]) => items.map((item) => JSON.stringify(item)).sort();
+  let cases = 0;
+  for (const skippedFolders of subsets(folders)) for (const clippedDescriptions of subsets(descriptions)) for (const findings of subsets(secrets)) for (const files of subsets(unread)) for (const named of [[], ["/home/me/.codex"]]) for (const already of [none, before]) {
+    cases++;
+    const report: HealthReport = { readOnly: true, scanned: { mcpServers: 0, skills: 0, linkFolders: 0 }, summary: { error: 0, warning: 0, info: 0 }, findings, skippedFolders, clippedDescriptions, unread: files };
+    const shared = { ...already, dedupe: undefined, packTitle: () => undefined };
+    const listed = homeNeeds(shared);
+    const needs = homeNeeds({ ...shared, health: { report, error: "" }, named });
+    assert.deepEqual(needs.slice(0, listed.length), listed, "what Home listed before stays first and in the open");
+    const added = needs.slice(listed.length) as HealthNeed[];
+    const open = added.filter((need): need is HealthRow => need.kind !== "smaller"), folds = added.flatMap((need) => (need.kind === "smaller" ? [need.rows] : []));
+    const rows = [...open, ...folds.flat()];
+    assert.equal(new Set([...listed, ...added, ...folds.flat()].map((need) => need.id)).size, listed.length + added.length + folds.flat().length, "no row is shown twice");
+
+    assert.deepEqual(text(rows.flatMap((need) => (need.kind === "unseen" ? need.folders : []))), text(skippedFolders));
+    assert.deepEqual(text(rows.flatMap((need) => (need.kind === "clipped" ? need.skills : []))), text(clippedDescriptions));
+    assert.deepEqual(text(open.flatMap((need) => (need.kind === "secret" ? need.servers.flatMap(({ server, project, fields }) => fields.map((field) => ({ server, field, project }))) : []))),
+      text(findings.map(({ server, field, project }) => ({ server, field, project }))));
+    assert.deepEqual(open.flatMap((need) => (need.kind === "unread" ? need.files : [])), files.filter(({ file }) => !(named.length && file.startsWith("~/.codex/"))).map(({ file }) => file));
+
+    // One row an agent and problem: the first of each kind in the open, and the fold only when it hides two or more.
+    const further = Math.max(0, new Set(skippedFolders.map((item) => item.harness)).size - 1) + Math.max(0, new Set(clippedDescriptions.map((item) => item.harness)).size - 1);
+    assert.deepEqual(folds.map((fold) => fold.length), further > 1 ? [further] : []);
+    assert.ok(folds.flat().every((need) => need.kind === "unseen" || need.kind === "clipped"));
+  }
+  assert.equal(cases, 16 * 8 * 8 * 4 * 2 * 2);
 });
 
 test("bounded check: settling a clash leaves the skill only in the kept profile and takes nothing else away", () => {

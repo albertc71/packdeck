@@ -8,9 +8,10 @@ import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HealthReport, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
+import { covers, type Health } from "./health-needs"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
@@ -73,6 +74,7 @@ export type ReaderTarget =
 export type LinkedSkillOff = { pack: string; path: string; name: string; harness?: HarnessId | "all"; reason: string; warning: string }
 // How long Undo stays, and the longest a held one stays once let go.
 export const UNDO_MS = 6000
+export const HEALTH_SETTLE_MS = 1000
 // The opposite switch goes through the same actions as any switch, so it meets the same preview and refusals.
 // until is set once the switch is done, so the time runs on when the message moves in or out of an open skill panel.
 export type Undo = { text: string; until?: number; back?: { profiles: ProfileSwitch[] } | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean } }
@@ -146,6 +148,8 @@ export type State = {
   // The profile the first minute just saved and turned on, until its last screen is done with.
   firstDone: { name: string; skills: string[] } | null
   restoreOpen: boolean
+  // What the doctor's report and the blind spots say, or why they could not be read; both empty until the first answer.
+  health: Health
   // The refusals a screen or dialog is showing itself. A screen can show two at once: why its reading failed, and why
   // the last press was refused.
   refusalsShown: string[]
@@ -255,7 +259,7 @@ const initial: State = {
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false, focusAgents: false,
-  profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, refusalsShown: [],
+  profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, clipboardFailed: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
@@ -736,6 +740,21 @@ function usePanelState() {
 
   React.useEffect(() => { if (!state.busy) void readDescription() }, [state.busy, readDescription])
 
+  // The engine answers one request at a time and this one can take longer than a snapshot, so it is asked for once a
+  // checked library is on screen and has settled: neither the opening nor a switch pressed at once waits for it. An
+  // answer older than the library on screen is dropped, and the rows it would replace stay until the next one.
+  React.useEffect(() => {
+    if (state.busy || !state.data) return
+    let current = true
+    const timer = setTimeout(() => {
+      request("packdeck.doctor", { folders: false }).then(
+        (report: HealthReport) => { if (current) keep({ health: { report, error: "" } }) },
+        (error: unknown) => { if (current) keep({ health: { report: null, error: (error as Error)?.message || String(error) } }) },
+      )
+    }, HEALTH_SETTLE_MS)
+    return () => { current = false; clearTimeout(timer) }
+  }, [state.busy, state.data, keep])
+
   // The routes check runs Claude Code, so Create reuses the last answer; Settings, a sign-in and Disconnect ask
   // again. A second ask while one is in flight waits on that one, and a failed check is forgotten so the next ask
   // tries again.
@@ -1019,7 +1038,6 @@ function usePanelState() {
   const dedupe = React.useMemo(() => {
     const found = state.data?.dedupe
     const unread = [...installed.filter((skill) => skill.unreadable).map(skillFile), ...(unopened ?? []).map((folder) => folder.path)]
-    const covers = (name: string, path: string) => path === name || path.startsWith(name + (name.includes("\\") ? "\\" : "/"))
     return found && (unread.length || switchesError)
       ? { ...found, warnings: found.warnings.filter(({ path, message }) => !(path && unread.some((name) => covers(name, path))) && !(switchesError && message === switchesError)) }
       : found
@@ -1050,9 +1068,12 @@ function usePanelState() {
   const firstDoneShown = Boolean(state.firstDone && profileFor(state.firstDone.name)?.on)
   // The first minute's last screen lists the reload steps itself, so they are not counted a second time.
   const needs = React.useMemo(() => homeNeeds({
-    clashes: state.data?.clashes ?? [], parts, dedupe, reload: state.reload, packTitle: (id) => { const pack = packMap.get(id); return pack && packTitle(pack) }, reloadShown: firstDoneShown,
+    clashes: state.data?.clashes ?? [], parts, dedupe, reload: state.reload, health: state.health, mcpServers,
+    // The notices above every screen name these already.
+    named: (unopened ?? []).filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder).map((folder) => folder.path),
+    packTitle: (id) => { const pack = packMap.get(id); return pack && packTitle(pack) }, reloadShown: firstDoneShown,
     versions: (clash) => clashVersions(clash, profiles, { memberSkills, hooks, subagents, mcpServers, commands, parts }),
-  }), [state.data, parts, dedupe, state.reload, firstDoneShown, packMap])
+  }), [state.data, parts, dedupe, state.reload, state.health, firstDoneShown, packMap])
   const undoOf = (text: string, switches: ProfileSwitch[]): Undo | undefined => {
     const back = undoSwitches(switches, profiles)
     return back.length ? { text, back: { profiles: back } } : undefined
