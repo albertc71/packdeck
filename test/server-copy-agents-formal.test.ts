@@ -16,12 +16,12 @@ const byAgent = (rows: [string, string][]) => Object.fromEntries([...rows].sort(
 // The rule, in 128 cases: a tool server whose yes was taken back, whose files changed since its yes, or whose changed files
 // have a new yes with its profile on or off, with an old copy in every combination of the five places Packdeck looks in. An
 // agent is marked still active exactly when a copy it loads holds the old server, and otherwise shows the server's own
-// status, also under Check in agent on the server's page and in the
-// list of same-name sources there. Antigravity, which Packdeck writes no pack's tool server for, is
-// listed exactly when its own copy holds one: that copy would otherwise be shown beside no agent. An installed server of the
-// same name is a duplicate load only in an agent that loads the pack's too, and the note names no other agent.
+// status, also under Check it in your agent in the server's panel and in the list of same-name sources there. Antigravity,
+// which Packdeck writes no pack's tool server for, is listed exactly when its own copy holds one: that copy would otherwise
+// be shown beside no agent. An installed server of the same name is a duplicate load only in an agent that loads the pack's
+// too, and the note names no other agent.
 // Source for Claude Code's cache marking no agent: the choice made when that copy was first named, to show the part's own
-// status and name the copy on its page.
+// status and name the copy in its panel.
 for (const { why, own, on } of [
   { why: "whose yes was taken back", own: "needs-yes", on: true },
   { why: "changed since its yes", own: "changed", on: true },
