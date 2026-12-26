@@ -584,7 +584,12 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
     selectedId = pickDefaultTerminalHarness(opts.targetInfo.harnesses, terminalEnv.harnesses);
   }
 
-  const harness = terminalEnv.harnesses.find((item) => item.id === selectedId)!;
+  // The dialog switches agents before its next preview arrives. Keep each hint with its own choice.
+  const harnesses = terminalEnv.harnesses.map((item) => ({
+    ...item,
+    inactiveHint: opts.inactiveHintForHarness?.(item.id) ?? (item.id === selectedId ? opts.targetInfo.inactiveHint : null),
+  }));
+  const harness = harnesses.find((item) => item.id === selectedId)!;
   const terminal = opts.terminalId
     ? (terminalEnv.terminals.find((item) => item.id === opts.terminalId) ?? null)
     : (terminalEnv.terminals[0] ?? null);
@@ -619,7 +624,7 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
     throw new PackdeckError(`Command exceeds the ${MAX_COMMAND_CHARS} character limit.`);
   }
 
-  const inactiveHint = opts.inactiveHintForHarness?.(selectedId) ?? opts.targetInfo.inactiveHint ?? null;
+  const inactiveHint = harness.inactiveHint ?? null;
   const warnings: string[] = [];
   if (!harness.detected) {
     warnings.push(`${harness.label} (${harness.binary}) was not found on PATH or in standard install folders. Install it to launch directly, or use Copy command.`);
@@ -658,7 +663,7 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
       inactiveHint,
     },
     harness,
-    harnesses: terminalEnv.harnesses,
+    harnesses,
     terminal,
     terminals: terminalEnv.terminals,
     cwd: workspace.cwd,
