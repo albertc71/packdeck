@@ -34,8 +34,7 @@ import { stripAgentEnv } from "../../test/agent-env.ts";
 import { denyRead, readsEverything } from "../../test/deny-read.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 import { plainFolder } from "../../test/scratch-folder.ts";
-import { nodeLaunchLines } from "../../test/hook-stand-ins.ts";
-import { standInTerminal } from "../../test/terminal-stand-ins.ts";
+import { assertTerminalWrapper, standInTerminal, standInTerminalWithShell } from "../../test/terminal-stand-ins.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = path.resolve(desktop, "..", "test", "fixtures");
@@ -4895,21 +4894,7 @@ test("Test in terminal detects ~/.local/bin and Homebrew fallback agents under a
   );
   fs.writeFileSync(path.join(brewBin, "grok"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
-  // Stand-in terminal that executes the bash wrapper payload so we verify child PATH reaches ~/.local/bin.
-  const fakeTerm = path.join(termBin, "fake-terminal");
-  fs.writeFileSync(
-    fakeTerm,
-    `${nodeLaunchLines}import { spawnSync } from "node:child_process";
-import fs from "node:fs";
-const argv = process.argv.slice(2);
-const ran = spawnSync(argv[1], ["-c", 'cd -- "$1" && eval "$2"', "_", argv[5], argv[6]], { env: process.env, encoding: "utf8" });
-const tmp = ${JSON.stringify(`${launchLog}.tmp`)};
-fs.writeFileSync(tmp, JSON.stringify({ envPath: process.env.PATH, status: ran.status, stderr: ran.stderr }));
-fs.renameSync(tmp, ${JSON.stringify(launchLog)});
-`,
-    { mode: 0o755 },
-  );
-  env.PACKDECK_TERMINAL = fakeTerm;
+  env.PACKDECK_TERMINAL = standInTerminalWithShell(termBin, launchLog);
   env.PACKDECK_CLI_SYSTEM_DIRS = brewBin;
   // Login shell returns a minimal PATH that omits ~/.local/bin, brewBin, and host /usr/bin CLIs.
   const shortShell = path.join(root, "short-login-shell");
@@ -4950,11 +4935,7 @@ fs.renameSync(tmp, ${JSON.stringify(launchLog)});
   } else {
     await page.locator('[data-testid="terminal-launch-submit"]').click();
     await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
-    for (let i = 0; i < 200 && !fs.existsSync(launchLog); i += 1) await delay(50);
-    assert.equal(fs.existsSync(launchLog), true, "stand-in terminal did not record launch");
-    const rec = JSON.parse(fs.readFileSync(launchLog, "utf8"));
-    assert.equal(rec.status, 0, `expected agy command to exit 0, stderr: ${rec.stderr}`);
-    assert.ok(rec.envPath.split(":").includes(bin));
+    await assertTerminalWrapper(launchLog);
     assert.equal(fs.readFileSync(agentRanLog, "utf8").trim(), `${workspace}|-i Short path desktop launch`);
   }
 });

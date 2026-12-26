@@ -128,36 +128,11 @@ function windowsPathExts(env: NodeJS.ProcessEnv): string[] {
 const MACOS_HOMEBREW_BIN_DIRS: readonly string[] = ["/opt/homebrew/bin", "/usr/local/bin"];
 const LINUX_SYSTEM_BIN_DIRS: readonly string[] = ["/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/local/bin"];
 
-function posixHomeForFallback(env: NodeJS.ProcessEnv): string | null {
-  const fromEnv = env.HOME;
-  const raw = fromEnv !== undefined ? fromEnv.trim() : os.homedir();
-  return raw && path.posix.isAbsolute(raw) ? raw : null;
-}
-
-function posixSystemFallbackDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): readonly string[] {
-  // PACKDECK_CLI_SYSTEM_DIRS overrides fixed host Homebrew/local bin folders so tests stay deterministic
-  // on machines with real agent binaries in /opt/homebrew/bin, /home/linuxbrew/.linuxbrew/bin, or /usr/local/bin.
-  const override = env.PACKDECK_CLI_SYSTEM_DIRS;
-  if (override !== undefined) {
-    return override
-      .split(":")
-      .map((entry) => entry.trim())
-      .filter((entry) => Boolean(entry) && path.posix.isAbsolute(entry));
-  }
-  return platform === "darwin" ? MACOS_HOMEBREW_BIN_DIRS : LINUX_SYSTEM_BIN_DIRS;
-}
-
-// Standard macOS/Linux user-local and Homebrew/local bin folders searched after PATH when the app opens with a short PATH.
-export function posixHarnessFallbackDirs(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): string[] {
-  if (platform === "win32") return [];
-  const dirs: string[] = [];
-  const home = posixHomeForFallback(env);
-  if (home) dirs.push(path.posix.join(home, ".local", "bin"));
-  dirs.push(...posixSystemFallbackDirs(env, platform));
-  return dirs;
+function posixHarnessFallbackDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  // Tests override the fixed system folders so an installed host agent cannot satisfy a missing-agent check.
+  const systemDirs = env.PACKDECK_CLI_SYSTEM_DIRS?.split(":").map((dir) => dir.trim())
+    ?? (platform === "darwin" ? MACOS_HOMEBREW_BIN_DIRS : LINUX_SYSTEM_BIN_DIRS);
+  return [path.posix.join((env.HOME ?? os.homedir()).trim(), ".local", "bin"), ...systemDirs];
 }
 
 export function findBinaryOnPath(
@@ -174,17 +149,7 @@ export function findBinaryOnPath(
     return check(binary) ? binary : null;
   }
 
-  const rawDirs = [...(opts.extraDirs ?? []), ...pathEntries(env, windows), ...(opts.fallbackDirs ?? [])];
-  const dirs: string[] = [];
-  const seen = new Set<string>();
-  for (const dir of rawDirs) {
-    if (!dir || !pathLib.isAbsolute(dir)) continue;
-    const resolved = pathLib.resolve(dir);
-    const key = windows ? resolved.toLowerCase() : resolved;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    dirs.push(dir);
-  }
+  const dirs = [...(opts.extraDirs ?? []), ...pathEntries(env, windows), ...(opts.fallbackDirs ?? [])];
   const hasExt = windows && /\.[A-Za-z0-9]+$/.test(binary);
   const candidates = windows
     ? hasExt
@@ -193,6 +158,7 @@ export function findBinaryOnPath(
     : [binary];
 
   for (const dir of dirs) {
+    if (!pathLib.isAbsolute(dir)) continue;
     for (const fileName of candidates) {
       const candidate = pathLib.join(dir, fileName);
       if (check(candidate)) return candidate;
@@ -433,6 +399,7 @@ export function buildNativeTerminalSpawnPlan(
     env?: NodeJS.ProcessEnv;
     terminals?: readonly NativeTerminalInfo[];
     isExecutable?: (filePath: string) => boolean;
+    fallbackBinDir?: string;
   } = {},
 ): NativeTerminalSpawnPlan {
   const platform = opts.platform ?? terminal.platform;
@@ -476,12 +443,13 @@ export function buildNativeTerminalSpawnPlan(
     };
   }
 
+  // AppleScript and terminal servers may open the shell in an existing process, not inherit Packdeck's PATH.
+  // Export there, and avoid introducing a current-directory entry if that shell starts with an empty PATH.
+  const fallbackDir = opts.fallbackBinDir && quotePosixArg(opts.fallbackBinDir);
+  const shellSetup = fallbackDir ? `test -n "$PATH" && export PATH="$PATH":${fallbackDir} || export PATH=${fallbackDir}; ` : "";
   if (platform === "darwin") {
-    // Pass the shell line strictly via osascript `on run argv` so cwd and command never interpolate
-    // into AppleScript source code.
-    const shellLine = /[\r\n]/.test(command)
-      ? `cd -- ${quotePosixArg(cwd)} && eval ${quotePosixArg(command)}`
-      : `cd -- ${quotePosixArg(cwd)} && ${command}`;
+    // Pass cwd and command through AppleScript argv, never through its source code.
+    const shellLine = `${shellSetup}cd -- ${quotePosixArg(cwd)} && ${/[\r\n]/.test(command) ? `eval ${quotePosixArg(command)}` : command}`;
 
     if (terminal.id === "iterm2") {
       return {
@@ -533,7 +501,7 @@ export function buildNativeTerminalSpawnPlan(
     ? userShellRaw
     : posixShell;
   const wrapper = 'cd -- "$1" && eval "$2"; status=$?; printf "\\n[Packdeck] Command exited with status %s.\\n" "$status"; exec "$3"';
-  const shellCmd = [posixShell, "-c", wrapper, "_", cwd, command, interactiveShell];
+  const shellCmd = [posixShell, "-c", shellSetup + wrapper, "_", cwd, command, interactiveShell];
 
   const baseName = path.posix.basename(terminal.executable);
   const kind = terminal.id === "packdeck-terminal" || terminal.id === "env-terminal" ? baseName : terminal.id;
@@ -716,22 +684,11 @@ export interface ExecuteLaunchOptions extends BuildPreviewOptions {
   spawnFn?: TerminalSpawnFn;
 }
 
-// On POSIX, Linux's non-login wrapper shell does not source login rc files; append the detected
-// fallback binary's directory to PATH (using cleaned absolute entries so trailing colons never
-// introduce an empty CWD entry) when it is not already on PATH.
-function envWithBinaryDirOnPosixPath(
-  env: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform,
-  binaryPath: string | null,
-): NodeJS.ProcessEnv {
-  if (platform === "win32" || !binaryPath || !path.posix.isAbsolute(binaryPath)) return env;
-  const binDir = path.posix.dirname(binaryPath);
-  if (!binDir || binDir.includes(":")) return env;
-  const existing = pathEntries(env, false);
-  const resolvedTarget = path.posix.resolve(binDir);
-  if (existing.some((entry) => path.posix.resolve(entry) === resolvedTarget)) return env;
-  const baseEntries = env.PATH === undefined ? ["/usr/bin", "/bin"] : existing;
-  return { ...env, PATH: [...baseEntries, binDir].join(":") };
+function fallbackBinDir(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, binaryPath: string | null): string | undefined {
+  if (platform === "win32" || !binaryPath) return;
+  const dir = path.posix.dirname(binaryPath);
+  if (dir.includes(":") || pathEntries(env, false).some((entry) => path.posix.resolve(entry) === dir)) return;
+  return dir;
 }
 
 // Launches the native OS terminal detached with the exact previewed command and cwd.
@@ -755,12 +712,12 @@ export async function executeTerminalLaunch(opts: ExecuteLaunchOptions): Promise
   }
 
   const env = opts.env ?? process.env;
-  const spawnEnv = envWithBinaryDirOnPosixPath(env, preview.platform, preview.harness.binaryPath);
   const plan = buildNativeTerminalSpawnPlan(preview.terminal, preview.cwd, preview.command, {
     platform: preview.platform,
-    env: spawnEnv,
+    env,
     terminals: preview.terminals,
     isExecutable: opts.isExecutable,
+    fallbackBinDir: fallbackBinDir(env, preview.platform, preview.harness.binaryPath),
   });
 
   const runSpawn: TerminalSpawnFn = opts.spawnFn ?? ((exe, args, spawnOpts) => spawn(exe, args, spawnOpts));
@@ -771,7 +728,7 @@ export async function executeTerminalLaunch(opts: ExecuteLaunchOptions): Promise
     try {
       child = runSpawn(plan.executable, plan.args, {
         cwd: plan.cwd,
-        env: spawnEnv,
+        env,
         detached: true,
         stdio: "ignore",
         windowsHide: plan.windowsHide,

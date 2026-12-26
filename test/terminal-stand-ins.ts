@@ -64,6 +64,30 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.sl
   return { SystemRoot: process.env.SystemRoot };
 }
 
+export function standInTerminalWithShell(bin: string, log: string): string {
+  return makeExecutable(bin, "fake-terminal", `${nodeLaunchLines}import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+const [flag, shell, ...args] = process.argv.slice(2);
+if (flag !== "-e" || args[0] !== "-c") throw new Error("expected a terminal command");
+// Use Packdeck's entire wrapper; only replace the interactive shell it execs at the end.
+args[args.length - 1] = "/bin/true";
+const { status, stdout, stderr } = spawnSync(shell, args, { encoding: "utf8" });
+const log = ${JSON.stringify(log)};
+fs.writeFileSync(log + ".tmp", JSON.stringify({ status, stdout, stderr, cwd: process.cwd(), args, path: process.env.PATH }));
+fs.renameSync(log + ".tmp", log);
+`);
+}
+
+export async function assertTerminalWrapper(log: string): Promise<void> {
+  for (const deadline = Date.now() + 10_000; !fs.existsSync(log); ) {
+    if (Date.now() > deadline) throw new Error("the stand-in terminal did not record a launch");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const { status, stdout, stderr } = JSON.parse(fs.readFileSync(log, "utf8"));
+  assert.equal(status, 0, `the terminal shell failed: ${stderr}`);
+  assert.match(stdout, /\[Packdeck\] Command exited with status 0\./, stderr);
+}
+
 type Launch = { argv: string[]; cwd: string; pid: number; parent: number };
 
 function running(pid: number): boolean {
