@@ -30,6 +30,7 @@ import {
   splitShellWords,
   writtenHookIdentity,
   type CanonicalIdentity,
+  type DedupeOmission,
 } from "./dedupe.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
@@ -1533,17 +1534,19 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[]): void 
   }
 }
 
-// The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
+type LoadedHook = { harness: HarnessId; slug: string };
+
+// The plugins holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
 // same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
-function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): Map<string, HarnessId[]> {
-  const loaded = new Map<string, HarnessId[]>();
+function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): Map<string, LoadedHook[]> {
+  const loaded = new Map<string, LoadedHook[]>();
   if (hooks.size === 0) return loaded;
   const json = (file: string): Record<string, unknown> => {
     const value = parseJsonOrJsonc(safeReadText(file) ?? "")?.value;
     return isRecord(value) ? value : {};
   };
-  for (const { harness, folder } of loadedPlugins(home, homes, loadProfiles(home)).plugins) {
+  for (const { harness, slug, folder } of loadedPlugins(home, homes, loadProfiles(home)).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const uncounted = new Map<string, Map<string, string[]>>();
@@ -1577,14 +1580,13 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
           return at >= 0;
         });
       };
-      if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), harness]);
+      if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug }]);
     }
   }
   return loaded;
 }
 
-// Returns each hook as its pack declares it and the agents that load each approved one.
-function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): { parts: Map<string, ExecPart>; loaded: Map<string, HarnessId[]> } {
+function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]) {
   const declared = new Map<string, ExecPart>();
   const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
@@ -1779,13 +1781,20 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: ReturnType<typeof scanLibraryHooks>, homes: Homes, omissions: readonly DedupeOmission[]): void {
+  // A profile may already omit a hook that another profile still loads. Antigravity's installed copy is never replaced.
+  const removable = new Set<string>();
+  for (const { kind, harness, slug, partId } of omissions) {
+    if (kind !== "hook" || !partId || harness === "antigravity") continue;
+    if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug)) removable.add(`${harness}:${partId}`);
+  }
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
   // A yes alone runs nothing, so a pack hook's "allowed" state counts only where a written plugin holds the hook.
-  const runsIn = (hook: HookRecord) =>
-    hook.states.filter((s) => (s.status === "allowed" ? loaded.get(hook.id)?.includes(s.harness) : isActiveStatus(s.status))).map((s) => s.harness);
+  const runsIn = (hook: HookRecord) => hook.states.filter(({ status, harness }) =>
+    status === "allowed" ? loaded.get(hook.id)?.some((copy) => copy.harness === harness) : isActiveStatus(status),
+  ).map((s) => s.harness);
   const active = records.filter(isActive);
   // Three agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
   // loads those hooks too. Codex and Antigravity lack some events, and there a pack's hook on one matches nothing, though
@@ -1858,10 +1867,16 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
     const hookIds = [...new Set([...same.values()].flat().map((other) => other.id))];
     const alsoIn = (mine: HarnessId[]) => {
       const found = mine.map((harness) => ({ harness, from: same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)) })).filter(({ from }) => from.length > 0);
-      return { harnesses: found.map(({ harness }) => harness), from: [...new Set(found.flatMap(({ from }) => from.map((other) => other.rootId)))].join(", ") };
+      return { found, harnesses: found.map(({ harness }) => harness), from: [...new Set(found.flatMap(({ from }) => from.map((other) => other.rootId)))].join(", ") };
     };
     const running = runsIn(hook);
     const twice = alsoIn(running);
+    // hookIds combines matches across agents, so it cannot tell us which copies contribute to this agent's warning.
+    if (removable.size && twice.found.some(({ harness, from }) =>
+      [hook, ...from].some(({ id }) => removable.has(`${harness}:${id}`)),
+    )) {
+      hook.canDeduplicate = true;
+    }
     const elsewhere = alsoIn(hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness));
     hook.duplicateStatus = twice.harnesses.length > 0
       ? { status: "active-duplicate", harnesses: twice.harnesses, hookIds, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
@@ -1871,7 +1886,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
   }
 }
 
-export function scanHooks(homes: Homes, home: string): HookRecord[] {
+export function scanHooks(homes: Homes, home: string, omissions: readonly DedupeOmission[] = []): HookRecord[] {
   const records: HookRecord[] = [];
   const seenIds = new Map<string, number>();
   const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
@@ -2144,7 +2159,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
 
   const library = scanLibraryHooks(homes, home, records);
   appendQuarantinedAndStashedHooks(home, records);
-  annotateHookDuplicates(records, library, homes);
+  annotateHookDuplicates(records, library, homes, omissions);
 
   return records;
 }

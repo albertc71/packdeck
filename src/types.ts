@@ -203,6 +203,8 @@ export interface HookRecord {
   unsupportedConditions?: string[];
   sha256: string;
   duplicateStatus: DuplicateStatus;
+  // Only the panel snapshot includes the omission plan needed to offer this action.
+  canDeduplicate?: boolean;
 }
 
 export interface StashedHookEntry {

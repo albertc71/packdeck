@@ -322,7 +322,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         packs,
         installed,
         unopenedFolders: [...unopened.values()],
-        hooks: engine.hooks(),
+        hooks: engine.hooks(undefined, dedupe.omissions),
         subagents: engine.agents(),
         mcpServers: mcpServers.map((server) => ({ ...server, reach: mcpReach(server) })),
         partSummaries,
