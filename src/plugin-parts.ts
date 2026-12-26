@@ -148,7 +148,7 @@ export interface PluginParts {
   // Folders of commands or subagents, relative to the pack's files, that refused listing. Their readable neighbours
   // are still read, so only what such a folder holds is left out, and the caller names it.
   unlisted: string[];
-  // Commands and subagents that are there but could not be read, for the caller to name.
+  // Commands and subagents that are there but could not be read or used, for the caller to name.
   unread: UnreadPart[];
   // Manifests and configs that are there but could not be read or used, for the caller to name.
   unreadConfigs: UnreadConfig[];
@@ -184,6 +184,12 @@ export const couldNotRead = ({ place, error }: Pick<UnreadConfig, "place" | "err
 // The files among these that may hold parts of the kinds wanted, each with those kinds alone.
 export const unreadFor = <T extends UnreadConfig>(configs: readonly T[], wanted: (kind: PartKind) => boolean): T[] =>
   configs.map((found) => ({ ...found, kinds: found.kinds.filter(wanted) })).filter(({ kinds }) => kinds.length > 0);
+
+// Whether a file that gave no bytes may be a picked part that was not found. A subagent picked by name may have that name
+// in its front matter, so any subagent file may be it. A command is picked by its path or its file's name, so another
+// command's file never is.
+export const unreadMayBe = (part: Pick<UnreadPart, "kind">, member: { kind?: string; memberName?: string }): boolean =>
+  part.kind === "agent" && member.kind === "agent" && Boolean(member.memberName);
 
 // Whether an entry in unreadConfigs may hold a picked library member of this kind. A command's libraryCommandId names
 // its exact plugin root and file path, so a linked folder of commands elsewhere in the pack cannot hold it.
@@ -335,6 +341,12 @@ export class PackReader {
     return this.bytes.get(full)!;
   }
 
+  // Why a file that is or may be there gives no bytes, or null. A link is left to linkFault.
+  fault(file: string): unknown {
+    const full = path.resolve(file);
+    return this.unread.get(full) ?? (this.tooLarge.has(full) ? `it is larger than ${LIMITS.fileBytes / 1024 / 1024} MB` : null);
+  }
+
   // Why Packdeck does not follow a link to full, inside or leading to the plugin at root; null when no link is on its way
   // or a linked folder leads to one without it.
   linkFault(root: string, full: string): string | null {
@@ -348,20 +360,17 @@ export class PackReader {
     return `${link === this.filesRoot ? "the pack's files folder" : `its folder ${posix(path.relative(this.filesRoot, link))}`} ${NOT_FOLLOWED}`;
   }
 
-  // Why Packdeck does not use the manifest or config at full, of the plugin at root, though it can be opened; null when it
-  // is used or is not there.
-  private unused(root: string, full: string): string | null {
+  // Why Packdeck does not use the manifest or config at full, of the plugin at root; null when it is used or is not there.
+  private unused(root: string, full: string): unknown {
     const bytes = this.read(full);
     if (bytes) return objectFault(bytes);
-    if (this.tooLarge.has(full)) return `it is larger than ${LIMITS.fileBytes / 1024 / 1024} MB`;
-    return this.linkFault(root, full);
+    return this.fault(full) ?? this.linkFault(root, full);
   }
 
   // The manifest or config at file, of the plugin at root, as one to name when it is or may be there but gives nothing.
   unreadConfig(root: string, file: string, kinds: readonly PartKind[]): UnreadConfig | null {
     const full = path.resolve(root, file);
-    const unused = this.unused(root, full);
-    const error = this.unread.get(full) ?? unused;
+    const error = this.unused(root, full);
     if (!error) return null;
     const closed = this.closed.get(full);
     const hidden = closed !== undefined && !closed.startsWith(path.resolve(root) + path.sep);
@@ -1240,7 +1249,7 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
   const failed = new Map<string, UnreadPart>();
   const plainFolders: string[] = [];
   const deferredFolderLinks: { target: string; error: string }[] = [];
-  const errorOf = (file: string) => context.reader.unread.get(path.resolve(context.root, file));
+  const errorOf = (file: string) => context.reader.fault(path.resolve(context.root, file));
   const noteFolderLink = (target: string, error: string) => {
     const relRoot = posix(path.relative(context.root, target)) || ".";
     if (!context.keeps.takes(relRoot)) return;
