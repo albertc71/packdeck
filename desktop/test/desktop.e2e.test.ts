@@ -4872,8 +4872,8 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
   await page.locator('[data-focus-key="close-inspector"]').click();
 });
 
-// Intent: on macOS and Linux, Test in terminal finds agents in ~/.local/bin and Homebrew fallback
-// folders even when the desktop app's login shell returns a short PATH, and launches cleanly.
+// Intent: Test in terminal finds fallback agents under a short login PATH on macOS and Linux.
+// Only Linux launches here: the macOS fallback launch test covers the shell line without opening a terminal window.
 test("Test in terminal detects ~/.local/bin and Homebrew fallback agents under a short login-shell PATH", { skip: windows && "POSIX fallback folders", timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-short-path-term-");
   const env = scratch(root);
