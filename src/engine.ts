@@ -29,7 +29,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, whyLeftOut, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, couldNotOpen, foldersToLeaveOut, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -969,7 +969,6 @@ export function openEngine(options: EngineOptions) {
       input.signal?.removeEventListener("abort", cancel);
     }
   };
-  const couldNotOpen = (folder: ClosedFolder) => `Packdeck ${whyLeftOut(folder)}`;
   // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
   const closedFolders = () => {
     const { homes } = registry();
@@ -983,11 +982,13 @@ export function openEngine(options: EngineOptions) {
     const { agents, subagents } = closedFolders();
     const closed = [...agents, ...subagents];
     if (!closed.length) return run(closed);
-    const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}`);
+    const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}${folder.record ? ` If it will not come back, move ${folder.record} elsewhere, and Packdeck goes on without it.` : ""}`);
     return name(leavingOut(closed, () => run(closed)), [...lines(agents, outcome), ...lines(subagents, subagentOutcome)]);
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
+  // Switching a hook, subagent, command or tool server beside a folder that is gone or replaced. A closed one refuses by itself.
+  const besideLost = <T,>(run: () => T): T => leavingOut(foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record), run);
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
@@ -3879,47 +3880,47 @@ export function openEngine(options: EngineOptions) {
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
-      const result = engine.toggleHook(...args);
+      const result = besideLost(() => engine.toggleHook(...args));
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "hook", `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
-      const result = engine.toggleHooksMany(...args);
+      const result = besideLost(() => engine.toggleHooksMany(...args));
       recordDirectReceipt(options.home, "hook", `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
-      const result = engine.toggleAgent(...args);
+      const result = besideLost(() => engine.toggleAgent(...args));
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
       return result;
     }),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => {
-      const result = engine.toggleAgentsMany(...args);
+      const result = besideLost(() => engine.toggleAgentsMany(...args));
       recordDirectReceipt(options.home, "subagent", `Switch ${args[0].length} subagent${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those subagents back, or use Restore agent settings.");
       return result;
     }),
     applyMcpTranslation: (...args: Parameters<typeof engine.applyMcpTranslation>) => locked(() => engine.applyMcpTranslation(...args)),
     toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => {
-      const result = engine.toggleMcpServer(...args);
+      const result = besideLost(() => engine.toggleMcpServer(...args));
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => {
-      const result = engine.toggleMcpServersMany(...args);
+      const result = besideLost(() => engine.toggleMcpServersMany(...args));
       recordDirectReceipt(options.home, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => {
-      const result = engine.toggleCommand(...args);
+      const result = besideLost(() => engine.toggleCommand(...args));
       const [id, on] = args;
       recordDirectReceipt(options.home, "command", `Switch command ${id} ${on ? "on" : "off"}`, result.effects, "Toggle the command back, or use Restore agent settings.");
       return result;
     }),
     toggleCommandsMany: (...args: Parameters<typeof engine.toggleCommandsMany>) => locked(() => {
-      const result = engine.toggleCommandsMany(...args);
+      const result = besideLost(() => engine.toggleCommandsMany(...args));
       recordDirectReceipt(options.home, "command", `Switch ${args[0].length} command${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those commands back, or use Restore agent settings.");
       return result;
     }),

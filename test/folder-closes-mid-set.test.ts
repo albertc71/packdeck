@@ -27,6 +27,9 @@ function prepared(t: TestContext, hook = false) {
   const { home, homes, engine, write, skill } = world;
   skill("team/skills/sprint-notes", "Writes the notes of a sprint");
   skill("bugs/skills/triage", "Sorts new bugs by area");
+  write(".claude/commands/ship.md", "---\ndescription: Ships a release\n---\n\nRun the release checklist.\n");
+  write(".codex/hooks.json", `${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "npm run types" }] }] } }, null, 2)}\n`);
+  write(".gemini/config/mcp_config.json", `${JSON.stringify({ mcpServers: { tickets: { command: "tickets-server" } } }, null, 2)}\n`);
   if (hook) {
     write("team/.claude-plugin/plugin.json", `${JSON.stringify({ name: "team", version: "1.0.0", description: "The team's skills" }, null, 2)}\n`);
     write("team/hooks/hooks.json", `${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "git diff --stat" }] }] } }, null, 2)}\n`);
@@ -167,34 +170,67 @@ for (const { name, how, refuse, folders = agents } of closes) {
 // Grok Build's two lists of plugins stand in the order they were first written.
 const sorted = (files: Map<string, string>) => new Map([...files].map(([file, text]) => [file, text.split("\n").sort().join("\n")]));
 
+// Until they are switched on again or restored, only Packdeck's own folder holds these.
+function switchOff({ engine, snapshot }: World) {
+  const { commands, hooks, mcpServers, subagents } = snapshot();
+  const agent = subagents.find((item) => item.name === "reviewer")!;
+  const command = commands.find((item) => item.name === "ship")!;
+  const hook = hooks.find((item) => item.command === "npm run types")!;
+  const server = mcpServers.find((item) => item.name === "tickets")!;
+  const switches: { folder: string; name: string; to: (enabled: boolean) => unknown }[] = [
+    { folder: ".claude", name: "code-review", to: (enabled) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled }) },
+    { folder: ".claude", name: "reviewer", to: (enabled) => engine.toggleAgent(agent.id, enabled, "claude") },
+    { folder: ".claude", name: "ship", to: (enabled) => engine.toggleCommand(command.id, enabled) },
+    { folder: ".codex", name: "npm run types", to: (enabled) => engine.toggleHook(hook.id, enabled) },
+    { folder: ".gemini", name: "tickets", to: (enabled) => engine.toggleMcpServer(server.id, enabled) },
+  ];
+  for (const { to } of switches) to(false);
+  return switches;
+}
+
 for (const [how, close] of Object.entries(ways)) test(`change sets, single switches and Restore go on for the other agents while the folder that stopped a set ${how}`, { skip }, (t) => {
   const clean = prepared(t);
+  switchOff(clean);
   apply(clean);
   const switched = shown(clean);
+  clean.engine.restore();
+  const restored = agentFiles(clean.home);
+  assert.deepEqual([...restored.keys()].sort(), [...clean.original.keys()].sort());
   for (const [folder, file] of [[".claude", ".claude/settings.json"], [".codex", ".codex/config.toml"], [".gemini", ".gemini/config/config.json"], [".grok", ".grok/plugins/pd-release"]]) {
     for (const restores of [false, true]) {
       const world = prepared(t);
+      const itsOwn = switchOff(world).filter((item) => item.folder === folder);
+      const place = path.join(world.home, folder);
       const { refused, open } = closing(t, world, folder, close, written(world, file));
       assert.ok(refused, folder);
+      // Antigravity made its list of tool servers anew in the empty folder, but not the settings that wait for Packdeck.
+      if (how === "is empty" && folder === ".gemini") world.write(".gemini/config/mcp_config.json", '{ "mcpServers": {} }\n');
       const others = () => sorted(without(filesOf(world.home, [folder]), folder));
+      // What the folder in the place of the lost one holds, if there is one: Packdeck adds and changes nothing there.
+      const standIn = () => how !== "cannot be opened" && fs.existsSync(place) && fs.readdirSync(place, { recursive: true, encoding: "utf8" }).map((name) => [name, fs.statSync(path.join(place, name)).mtimeMs]);
+      const stood = standIn();
       const { effects } = apply(world);
-      assert.ok(effects.some((line) => line.includes(path.join(world.home, folder))), `${folder} is named: ${effects.join("\n")}`);
+      assert.ok(effects.some((line) => line.includes(place)), `${folder} is named: ${effects.join("\n")}`);
       assert.deepEqual([others(), on(world)], [sorted(without(switched.files, folder)), ["Release"]], folder);
       if (restores) {
-        world.engine.restore();
-        assert.deepEqual(without(agentFiles(world.home, [folder]), folder), without(world.original, folder), folder);
+        const said = world.engine.restore();
+        assert.deepEqual(without(agentFiles(world.home, [folder]), folder), without(restored, folder), folder);
+        assert.deepEqual(standIn(), stood, `${folder} after Restore`);
+        for (const { name } of itsOwn) assert.ok(said.some((line) => line.includes(name) && line.includes(place)), `Restore names ${name}: ${said.join("\n")}`);
         open();
       } else {
         world.engine.off("Release");
         assert.deepEqual(on(world), [], folder);
         world.engine.on("Release");
+        for (const { name, to } of itsOwn) assert.throws(() => to(true), (error: Error) => error.message.includes(place), name);
         assert.deepEqual([others(), on(world)], [sorted(without(switched.files, folder)), ["Release"]], folder);
+        assert.deepEqual(standIn(), stood, folder);
         open();
         world.engine.on("Release");
         assert.deepEqual(sorted(filesOf(world.home)), sorted(switched.files), `${folder} once open`);
       }
       world.engine.restore();
-      assert.deepEqual([agentFiles(world.home), owed(world)], [world.original, []], folder);
+      assert.deepEqual([agentFiles(world.home), owed(world)], [restored, []], folder);
     }
   }
 });

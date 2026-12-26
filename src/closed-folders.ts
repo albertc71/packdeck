@@ -61,15 +61,21 @@ function resolvedPlace(folder: ClosedFolder): ClosedFolder[] {
   }
 }
 
-// Why folder is left out, worded to follow the name Packdeck in a message.
-export const whyLeftOut = (folder: ClosedFolder): string => folder.record
-  ? `still has to put back what a stopped change wrote in ${folder.path}, and that folder is gone or is another one now`
-  : `could not open ${folder.path} (${folder.error.code})`;
+export const couldNotOpen = (folder: ClosedFolder): string => folder.record
+  ? `Packdeck still has to put back what a stopped change wrote in ${folder.path}, and that folder is gone or is another one now`
+  : `Packdeck could not open ${folder.path} (${folder.error.code})`;
 
 export const isLeftOut = (target: string): boolean => leftOut.length > 0 && insideClosed(leftOut, target);
 
 // The folder left out that holds target, for a message that has to name it.
 export const leftOutAt = (target: string): ClosedFolder | undefined => leftOut.find((folder) => insideClosed([folder], target));
+
+// For whatever puts something of the person's back at target. A closed folder refuses that by itself, but the folder that
+// stands in for one that is gone would take it, and hide it once the agent's own is back.
+export function refuseLeftOut(target: string): void {
+  const folder = leftOutAt(target);
+  if (folder) throw new Error(couldNotOpen(folder));
+}
 
 export const closedWhileShowing = (folder: string): boolean => showing && closedBy(folder) !== undefined;
 

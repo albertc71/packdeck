@@ -16,7 +16,7 @@ import {
   type ApplyOptions,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
-import { closedBy, folderEntries, outermostClosed, reportClosedEntry } from "./closed-folders.ts";
+import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   canonicalHookIdentity,
   comparableMatcher,
@@ -846,6 +846,7 @@ export function unstashInlineHook(
   const entry = all.find((item) => item.id === id);
   if (!entry) throw new PackdeckError(`no stashed hook found for ${id}`);
 
+  refuseLeftOut(entry.sourceFile);
   const place = settingsPlace(entry.sourceFile, allowRoots);
   const existed = fs.existsSync(place);
   const currentText = existed ? fs.readFileSync(place, "utf8") : "";
