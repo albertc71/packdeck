@@ -290,7 +290,8 @@ test("while a folder or a pipe is in the place of the file that holds a skill's 
   put(path.join(installed, "code-review", "SKILL.md"), text("code-review", 0));
   // Kimi Code reads Claude Code's folder and has no skill switch of its own, so switching a skill off moves its folder.
   fs.mkdirSync(homes.kimi!, { recursive: true });
-  const putPipe = servePipe(t, root, text("pipe", 1));
+  // Different bytes at each read make Confirm reject the preview if either step reads the pipe instead of omitting it.
+  const putPipe = servePipe(t, root, text("pipe", 1), true);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   engine.scan();
   for (const profile of ["Daily", "Weekly", "Empty"]) engine.createProfile(profile);
@@ -328,8 +329,10 @@ test("while a folder or a pipe is in the place of the file that holds a skill's 
     ["All off", () => engine.allProfilesOff().effects],
   ];
   const restore: Action = ["restore", () => engine.restore()];
+  const turnOff = { operations: [{ op: "switch", id: "profile:Daily", enabled: false }] };
   // The window's load between two actions scans, so each action on skills that are switched on has a round of its own.
   const rounds: ["on" | "off", Action[]][] = [
+    ["off", [["confirm the preview", () => engine.plugins.apply(turnOff, engine.plugins.check(turnOff).digest).effects]]],
     ["off", others],
     ["off", [["switch them on", () => switchThem(true), "off"]]],
     ["off", [restore]],

@@ -1341,7 +1341,7 @@ export const UNREAD_SKILL = "unreadable";
 // other file it can read with its permissions, since a script keeps its own.
 function skillFilesDigest(skill: SkillRecord): string {
   const hash = createHash("sha256");
-  try { hash.update(digest(fs.readFileSync(skillTextFile(skill)))); }
+  try { hash.update(digest(readSkillText(skill))); }
   catch { return UNREAD_SKILL; }
   for (const file of listSkillFiles(skill.directory, undefined, () => {})) {
     if (file === "SKILL.md") continue;
