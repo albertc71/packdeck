@@ -95,6 +95,8 @@ export interface DedupeOverlap {
   kind: DedupeKind;
   name: string;
   items: [DedupeItem, DedupeItem];
+  // The pack hook Deduplicate can put on standby, not a copy already standing by.
+  standbyPartId?: string;
   sameContent: boolean;
   sameRealPath: boolean;
   detail: string;
@@ -177,6 +179,7 @@ export interface DedupeReport {
   shadowed: DedupeOverlap[];
   symlinkAliases: DedupeOverlap[];
   omissions: DedupeOmission[];
+  // Only the fallbacks the agents load. Each harness's selection plans the next write, which can differ after a failed install.
   standbys: DedupeStandby[];
   grokFallbacks: GrokFallbackStatus[];
   warnings: DedupeWarning[];
@@ -1603,11 +1606,12 @@ function extractHooksFromObject(
   }
 }
 
-// What the hooks in a plugin's hooks file are compared by in the Hooks list.
+// A fallback cannot run beside the matching direct start. Stripping its guard for comparison would mark the
+// settings hook as running twice even after Codex installed the replacement.
 export function pluginHookIdentities(declared: Record<string, unknown>, file: string, pluginRoot: string): CanonicalIdentity[] {
   const items: DedupeItem[] = [];
   extractHooksFromObject(declared, "", file, items, path.dirname(file), undefined, pluginRoot, true, true);
-  return items.map(({ identity }) => identity);
+  return items.filter((item) => !item.asksFirst).map(({ identity }) => identity);
 }
 
 type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; file: string; fileName?: string };
@@ -3136,10 +3140,12 @@ export function runDedupeCheck(
       for (const pub of [...publishedItems.filter((item) => !item.declaredBySkill), ...publishedItems.filter((item) => item.declaredBySkill)]) {
         // A copy written before the settings started the same script does not ask first yet, so both run. One that asks
         // never runs beside that settings hook, only beside another plugin's copy where the agent lacks the program.
-        const source = pub.kind === "hook" && !pub.declaredBySkill && !pub.asksFirst
+        const source = pub.kind === "hook" && !pub.declaredBySkill
           ? profileItems.find(({ slug, asks, hookMeta }) => slug === pub.slug && asks?.plain[copyHarness] === pub.hookMeta!.target && hookMeta!.event === pub.hookMeta!.event && hookMeta!.matcher === pub.hookMeta!.matcher)
           : undefined;
-        const standby = source && selection.standbys.find(({ slug, partId }) => slug === source.slug && partId === source.partId);
+        const planned = source && selection.standbys.find(({ slug, partId }) => slug === source.slug && partId === source.partId);
+        if (planned && pub.asksFirst) standbys.push(planned);
+        const standby = pub.asksFirst ? undefined : planned;
         const rootMatch = selection.activeItems.find(
           (active) =>
             active.kind === pub.kind &&
@@ -3158,6 +3164,7 @@ export function runDedupeCheck(
           kind: pub.kind,
           name: pub.name,
           items: [twin, pub],
+          ...(standby ? { standbyPartId: standby.partId } : {}),
           sameContent: sameContentIn(copyHarness, twin, pub) || twin.id === standby?.coveredBy,
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
           detail: publishedTwinDetail(copyHarness, twin, pub, mine.some(({ slug, installedInCodex }) => installedInCodex && slug === pub.slug)),
@@ -3170,7 +3177,6 @@ export function runDedupeCheck(
     shadowed.push(...selection.shadowed);
     symlinkAliases.push(...selection.symlinkAliases);
     omissions.push(...selection.omissions);
-    standbys.push(...selection.standbys);
     warnings.push(...selection.warnings);
   }
 

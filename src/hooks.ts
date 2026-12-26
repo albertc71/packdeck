@@ -1562,7 +1562,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
 
 interface LoadedPackHooks {
   loaded: Map<string, { harness: HarnessId; standsBy?: string }[]>;
-  // Every hook in the copies Codex runs, also one whose pack has since changed or gone.
+  // Hooks that run unconditionally in Codex's copies, even if their pack has since changed or gone.
   codexHeld: { slug: string; identity: CanonicalIdentity }[];
 }
 
