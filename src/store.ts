@@ -1416,33 +1416,38 @@ export function skillRealFolder(skill: SkillRecord): string {
 
 // A switch moves a whole folder but not what its links lead to. Scan it as Apply will find it, including any skills
 // reached through those links, without putting it back during review.
-function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[], onDisk: SkillRecord[]): SkillRecord[] {
+function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[], onDisk: SkillRecord[], readAt: NonNullable<DiscoverOptions["readAt"]>): SkillRecord[] {
   const folder = path.resolve(root.path);
-  const ledTo = linksBefore(back);
   const returning = back.flatMap((entry): SkillRecord[] => {
     // The folder can be spelled in other capitals than when the skill was moved, and its scan uses the folder's own.
     const start = entry.originalPath.slice(0, folder.length);
     const rest = entry.originalPath.slice(folder.length);
     if (!rest.startsWith(path.sep) || (start !== folder && !sameFolderSpelledPlainly(start, folder))) return [];
     const place = folder + rest;
-    const source = entry.isSymlink ? entry.symlinkTarget! : entry.quarantinePath;
+    const source = entry.isSymlink ? readAt(entry.symlinkTarget!) : entry.quarantinePath;
     return discoverSkills(source, entry.packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
       keepUnreadable: true,
       place,
-      readAt: entry.isSymlink ? undefined : ledTo,
+      readAt,
       knownName: (relativePath) => (relativePath === "." ? entry.name : undefined),
     }).map((skill) => ({
       ...skill,
       relativePath: path.relative(folder, skill.directory).split(path.sep).join("/"),
-      ...(entry.isSymlink ? { symlinkTarget: path.join(source, path.relative(place, skill.directory)) } : {}),
+      ...(entry.isSymlink && !skill.symlinkTarget ? { symlinkTarget: path.join(source, path.relative(place, skill.directory)) } : {}),
     }));
   });
-  if (!returning.length) return onDisk;
   // A scan lists a folder it reaches by two names once, by the name it meets first: names in order, and a folder's own
   // skill before those inside it, which the lowest character in place of "/" gives.
   const met = ({ relativePath }: SkillRecord) => relativePath!.replaceAll("/", "\0");
   const listed = new Map<string, SkillRecord>();
   for (const skill of [...onDisk, ...returning].sort((left, right) => (met(left) < met(right) ? -1 : met(left) > met(right) ? 1 : 0))) {
+    // The same folder can be reached through a link into quarantine and directly at its restored path. Both must
+    // compare as the restored folder, here and when Apply checks the review against the installed skills.
+    if (skill.symlinkTarget) {
+      const target = skill.symlinkTarget;
+      const moved = back.find((entry) => !entry.isSymlink && insideSource(target, entry.quarantinePath));
+      if (moved) skill.symlinkTarget = path.join(moved.originalPath, path.relative(moved.quarantinePath, target));
+    }
     const real = skillRealFolder(skill);
     if (!listed.has(real)) listed.set(real, skill);
   }
@@ -1452,13 +1457,16 @@ function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[]
 export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "knownName" | "unopened">, back: QuarantineEntry[] = []): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const harnesses = root.harnesses ?? harnessesForRoot(root.id);
-  const onDisk = withReturned(root, back, discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
+  const readAt = back.length ? linksBefore(back) : undefined;
+  const found = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
     rootId: root.id,
     systemRoot: root.system,
     harnesses,
     keepUnreadable: true,
+    readAt,
     ...scan,
-  }));
+  });
+  const onDisk = readAt ? withReturned(root, back, found, readAt) : found;
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
   const ledTo = linksBefore(quarantine);
   const quarantinedForRoot: SkillRecord[] = quarantine
