@@ -143,7 +143,7 @@ test("whatever has become of the skills of two saved profiles, every switch goes
     const gone = [...places.keys()].filter((_, index) => chosen[index] !== "there");
     for (const [profile, names] of Object.entries(holds)) {
       const there = names.filter((name) => !gone.includes(name));
-      // Restore adds nothing to a published plugin, so a copy for an agent that lacked one waits for the next switch.
+      // Restore updates existing skill copies; adding a copy for an agent that lacked one waits for the next switch.
       if (what === "restore") assert.deepEqual(published(profile).filter((name) => !there.includes(name)), [], `${profile}, ${label}`);
       else assert.deepEqual(published(profile), there, `${profile}, ${label}`);
       for (const [name, folder] of places) {

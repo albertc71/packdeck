@@ -460,7 +460,7 @@ test("when a published helper file becomes a link, Restore removes it and names 
   );
 });
 
-function hookedProfile(t: TestContext) {
+function hookedProfile(t: TestContext, secondProfile?: string) {
   const { root, homes, engine, pluginDir } = setup(t);
   const packCopy = path.join(root, "toolkit-copy");
   fs.cpSync(toolkit, packCopy, { recursive: true });
@@ -473,6 +473,10 @@ function hookedProfile(t: TestContext) {
   const pack = engine.add(packCopy);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
+  if (secondProfile) {
+    engine.createProfile(secondProfile);
+    engine.addToProfile(secondProfile, pack.id);
+  }
   const part = engine.parts().find((item) => "hash" in item && item.label === "hook on PostToolUse matching Edit|Write") as { id: string; hash: string };
   const libSkill = pack.skills.find((skill) => skill.name === "release-notes")!.directory;
   const plugin = pluginDir("Work");
@@ -485,7 +489,7 @@ function hookedProfile(t: TestContext) {
   // Keep parsed pack parts cached across refusals; never cache the generated plugin, record or route observations.
   const inventory: Inventory = new Map();
 
-  const hooksExist = () => ["hooks/hooks.json", "hooks/codex-hooks.json", "hooks.json"].some((rel) => fs.existsSync(path.join(plugin, rel)));
+  const hooksExist = (folder = plugin) => ["hooks/hooks.json", "hooks/codex-hooks.json", "hooks.json"].some((rel) => fs.existsSync(path.join(folder, rel)));
   const publishThenMutate = () => {
     fs.rmSync(libSkill, { recursive: true, force: true });
     writeFile(path.join(libSkill, "SKILL.md"), skillText("release-notes", "toolkit v1"));
@@ -499,7 +503,7 @@ function hookedProfile(t: TestContext) {
     writeFile(path.join(libSkill, "new-dir", "sub", "new.md"), "brand new nested\n");
   };
 
-  return { homes, engine, plugin, published, recordPath, inventory, libSkill, publishThenMutate, hooksExist };
+  return { homes, engine, plugin, pluginDir, published, recordPath, inventory, libSkill, publishThenMutate, hooksExist };
 }
 
 // Cleaning a published plugin: a helper limit must not turn an otherwise verifiable plugin into a refusal.
@@ -533,25 +537,38 @@ test("Restore removes hooks and names the skipped helper update when its record,
   }
 });
 
-// Cleaning a published plugin takes precedence over helper updates, even if there is no room for a new copy.
-test("Restore cleans hooks before a helper write can fail on a full disk", (t) => {
-  const { engine, plugin, publishThenMutate, hooksExist } = hookedProfile(t);
+// A full disk on a helper write must not strand hooks in later profiles or prevent settings cleanup.
+test("Restore cleans hooks before a helper write fails and still updates Codex, later profiles and agent settings", (t) => {
+  const { homes, engine, plugin, pluginDir, publishThenMutate, hooksExist } = hookedProfile(t, "Weekly");
   publishThenMutate();
+  const weekly = pluginDir("Weekly");
+  const settings = path.join(homes.claude, "settings.json");
+  const manifest = () => JSON.parse(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"));
+  const version = manifest().version;
+  assert.ok(manifest().hooks);
+  assert.ok(hooksExist(weekly));
+  assert.ok(JSON.parse(fs.readFileSync(settings, "utf8")).enabledPlugins["pd-work@packdeck"]);
   const original = fs.openSync;
   const helper = path.join(plugin, "skills", "release-notes", "edited.md");
   fs.openSync = ((file: fs.PathLike, ...args: unknown[]) => {
     if (String(file).startsWith(`${helper}.`) && String(file).endsWith(".restore")) {
+      assert.equal(hooksExist(), false);
       throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
     }
     return (original as (...args: unknown[]) => number)(file, ...args);
   }) as typeof fs.openSync;
   try {
-    assert.throws(() => engine.restore(), { code: "ENOSPC" });
+    const notices = engine.restore();
+    assert.ok(notices.some((line) => line.includes("pd-work") && line.includes("no space left on device") && line.includes("next switch")), notices.join("\n"));
   } finally {
     fs.openSync = original;
   }
-  assert.equal(hooksExist(), false);
   assert.equal(fs.readFileSync(helper, "utf8"), "v1\n");
+  assert.equal(manifest().hooks, undefined);
+  assert.notEqual(manifest().version, version);
+  assert.equal(hooksExist(weekly), false);
+  assert.equal(fs.readFileSync(path.join(weekly, "skills", "release-notes", "edited.md"), "utf8"), "v2\n");
+  assert.equal(fs.existsSync(settings), false);
 });
 
 // Bounded check of Restore's route-order and crash-recovery guarantees while updating helper files and subfolders:
