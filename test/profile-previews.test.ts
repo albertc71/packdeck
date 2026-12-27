@@ -196,7 +196,7 @@ test("an ambiguous skill in an off profile leaves the snapshot and other clash p
   assert.deepEqual(api["packdeck.snapshot"]().clashes, snapshot.allClashes);
 });
 
-// Regression: an omitted skill nested inside another member used to get published as that member's helper files.
+// An omitted skill's files are not helpers of its parent, even when both are members of the same profile.
 test("an ambiguous skill nested in another member stays out of Restore, Apply and the files bound by the preview", async (t) => {
   const root = scratchFolder(t, "packdeck-nested-copy-");
   const homes = defaultHomes(root);
