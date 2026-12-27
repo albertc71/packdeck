@@ -154,9 +154,14 @@ function copyChanges(was: Bound, now: Bound, agents: { was: Set<string>; now: Se
   const unlessTold = ({ profile, agent, kind, name }: ProfileOutcome["omitted"][number], line: string) =>
     agents.was.has(agent) !== agents.now.has(agent) || files(was, profile, name) !== files(now, profile, name)
       || (kind === "agent" && !same(heldBy(was, profile)?.own, heldBy(now, profile)?.own)) ? [] : [line];
-  return comings(was.outcome?.omitted ?? [], now.outcome?.omitted ?? [],
+  const omissions = comings(was.outcome?.omitted ?? [], now.outcome?.omitted ?? [],
     (item) => unlessTold(item, `${agentName(item.agent)} now loads its own copy of ${item.name}, so ${item.profile} leaves it out there`),
     (item) => unlessTold(item, `${agentName(item.agent)} no longer loads its own copy of ${item.name}, so ${item.profile} brings it there`)).flat();
+  const inBoth = ({ agent }: { agent: string }) => agents.was.has(agent) === agents.now.has(agent);
+  const standby = comings((was.outcome?.standby ?? []).filter(inBoth), (now.outcome?.standby ?? []).filter(inBoth),
+    ({ profile, agent }) => `a hook in ${profile} would now run only if ${agentName(agent)} cannot find its program`,
+    ({ profile, agent }) => `a hook in ${profile} would no longer be on standby in ${agentName(agent)}`);
+  return [...omissions, ...standby];
 }
 
 function settingsChanges(was: Bound, now: Bound, agents: { was: Set<string>; now: Set<string> }): string[] {

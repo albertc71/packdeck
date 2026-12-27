@@ -44,7 +44,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
@@ -1561,8 +1561,8 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
 }
 
 interface LoadedPackHooks {
-  loaded: Map<string, HarnessId[]>;
-  // Every hook in the copies Codex runs, also one whose pack has since changed or gone.
+  loaded: Map<string, { harness: HarnessId; standsBy?: string }[]>;
+  // Hooks that run unconditionally in Codex's copies, even if their pack has since changed or gone.
   codexHeld: { slug: string; identity: CanonicalIdentity }[];
 }
 
@@ -1570,7 +1570,7 @@ interface LoadedPackHooks {
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
 // same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
 function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): LoadedPackHooks {
-  const loaded = new Map<string, HarnessId[]>();
+  const loaded: LoadedPackHooks["loaded"] = new Map();
   const codexHeld: LoadedPackHooks["codexHeld"] = [];
   const profiles = loadProfiles(home);
   if (hooks.size === 0 && !profiles.some((profile) => profile.on)) return { loaded, codexHeld };
@@ -1596,10 +1596,10 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
     for (const row of Array.isArray(written) ? written : []) {
       const hook = isRecord(row) && typeof row.id === "string" ? hooks.get(row.id) : undefined;
       if (!hook || row.hash !== hook.part.hash) continue;
-      const holds = () => {
+      const holds = (asks = false) => {
         // Antigravity's file names each hook by its id.
         if (form === "antigravity") return eventsIn(config).has(hook.part.id);
-        const entry = targetEntry(hook.part, form);
+        const entry = targetEntry(hook.part, form, asks);
         if ("reason" in entry) return false;
         const text = JSON.stringify({ ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}), hooks: [entry.entry] });
         // Claude Code alone reads the hooks a skill's front matter declares, from the skill's own file: in skills/ when
@@ -1612,7 +1612,9 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
           return at >= 0;
         });
       };
-      if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), harness]);
+      const program = askedProgram(hook.part);
+      const plain = holds();
+      if (plain || (program && holds(true))) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, ...(plain ? {} : { standsBy: program! }) }]);
     }
     if (installedInCodex) codexHeld.push(...pluginHookIdentities(json(path.join(folder, config)), path.join(folder, config), folder).map((identity) => ({ slug, identity })));
   }
@@ -1825,8 +1827,10 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
   // A yes alone runs nothing, so a pack hook's "allowed" state counts only where a written plugin holds the hook.
+  // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
+  const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
   const runsIn = (hook: HookRecord) =>
-    hook.states.filter((s) => (s.status === "allowed" ? loaded.get(hook.id)?.includes(s.harness) : isActiveStatus(s.status))).map((s) => s.harness);
+    hook.states.filter((s) => (s.status === "allowed" ? copiesIn(hook, s.harness).some((copy) => !copy.standsBy) : isActiveStatus(s.status))).map((s) => s.harness);
   const active = records.filter(isActive);
   // Two agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
   // loads those hooks too. Antigravity has only the events in ANTIGRAVITY_EVENTS and names tools differently, so there a
@@ -1911,12 +1915,17 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
     };
     const running = runsIn(hook);
     const twice = alsoIn(running);
-    const elsewhere = alsoIn(hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness));
+    const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);
+    const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
+    const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));
+    const elsewhere = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length === 0));
     hook.duplicateStatus = twice.harnesses.length > 0
       ? { status: "active-duplicate", harnesses: twice.harnesses, hookIds, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
-      : elsewhere.harnesses.length > 0
-        ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
-        : { status: "unique" };
+      : standby.harnesses.length > 0
+        ? { status: "standby-duplicate", harnesses: standby.harnesses, hookIds, detail: `Stands by in ${standby.harnesses.join(", ")}, where the same hook is already active from ${standby.from}: runs only if the agent cannot find ${program}` }
+        : elsewhere.harnesses.length > 0
+          ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
+          : { status: "unique" };
   }
 }
 
