@@ -4,10 +4,11 @@ import path from "node:path";
 import { scanAgents } from "./agents.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, comparableMatcher, HOOK_ROOTS, isInterpreterName, normalizeHookEvent } from "./dedupe.ts";
+import { AGENT_ROOTS, comparableHookIdentity, comparableMatcher, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, profileCopiesHeldOff, type SettingsReader } from "./harness-state.ts";
+import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
@@ -807,11 +808,25 @@ function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; 
   return { name, summary };
 }
 
-function hookIdentityKey(event: string, matcher: string | undefined, kind: string, target: string): string {
+// Command hooks compare through dedupe's shell-word and home-path expansion so ~/ and its full home path match
+// as applying a profile does, without reading local script bytes (which would equate distinct programs that share bytes).
+function hookIdentityKey(
+  event: string,
+  matcher: string | undefined,
+  kind: string,
+  target: string,
+  command?: { home?: HomeReader | null; argv?: readonly string[] | null },
+): string {
   const normEvent = normalizeHookEvent(event || "hook");
   const normMatcher = comparableMatcher(matcher ?? "");
+  const normKind = (kind || "command").trim().toLowerCase();
+  if (normKind === "command" && command) {
+    const expanded = command.argv ? target : homeWrittenOut(target, command.home, { posixBlanks: process.platform !== "win32" });
+    const { sha256 } = comparableHookIdentity(normEvent, normMatcher, normKind, expanded, null, null, "", null, command.argv ?? null);
+    return `hook:${normEvent}:${normMatcher}:${normKind}:${sha256}`;
+  }
   const normTarget = target.trim().replace(/\s+/g, " ").toLowerCase();
-  return `hook:${normEvent}:${normMatcher}:${kind}:${normTarget}`;
+  return `hook:${normEvent}:${normMatcher}:${normKind}:${normTarget}`;
 }
 
 function walkFilesWithWarnings(
@@ -881,6 +896,7 @@ interface WorkspaceScan {
 function scanWorkspaceOverrides(
   workspaceDir: string,
   readSkillCost: ReturnType<typeof makeSkillCostReader>,
+  hookHome: HookHome,
 ): WorkspaceScan {
   const warnings: LoadoutWarning[] = [];
   const entriesByHarness = new Map<HarnessId, RawLoadoutEntry[]>();
@@ -1041,7 +1057,7 @@ function scanWorkspaceOverrides(
         if (!hooksObj) continue;
         for (const h of cmdReaders) addDir(dirsByHarness, h, relDir);
         const rank = hf === "settings.local.json" ? 9 : workspaceConfigRank("claude", relDir);
-        addWorkspaceHooksFromObject(hooksObj, relDir, hf, filePath, rank, cmdReaders, entriesByHarness);
+        addWorkspaceHooksFromObject(hooksObj, relDir, hf, filePath, rank, cmdReaders, entriesByHarness, hookHome);
       }
 
       // Claude Code reads project MCP servers from repo-root .mcp.json (handled below), not .claude/mcp.json.
@@ -1155,6 +1171,7 @@ function addWorkspaceHooksFromObject(
   precedenceRank: number,
   readers: HarnessId[],
   entriesByHarness: Map<HarnessId, RawLoadoutEntry[]>,
+  hookHome: HookHome,
 ): void {
   for (const [event, value] of Object.entries(hooksObj)) {
     if (!Array.isArray(value)) continue;
@@ -1167,18 +1184,35 @@ function addWorkspaceHooksFromObject(
         if (!item || typeof item !== "object" || Array.isArray(item)) return;
         const h = item as Record<string, unknown>;
         const kind = typeof h.type === "string" ? h.type : typeof h.url === "string" ? "http" : "command";
+        const normKind = kind.trim().toLowerCase();
         const command = typeof h.command === "string" ? h.command : undefined;
+        const explicitArgs = Array.isArray(h.args)
+          ? h.args.filter((arg): arg is string => typeof arg === "string")
+          : undefined;
+        const fullCommand = command && explicitArgs && explicitArgs.length > 0
+          ? [command, ...explicitArgs].join(" ")
+          : command;
+        const explicitArgv = normKind === "command" && command !== undefined && explicitArgs !== undefined
+          ? [command, ...explicitArgs]
+          : null;
         const url = typeof h.url === "string" ? h.url : undefined;
-        if (!command && !url) return;
+        if (!fullCommand && !url) return;
         const listed = command && Array.isArray(h.args) ? { argv: [command], explicitArgv: true } : {};
-        const display = safeHookDisplay({ kind, event, matcher, command, url, ...listed });
-        const target = command ?? (url ? redactUrlOrigin(url) : "");
-        const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((command ?? "").split(/\s+/)[0] ?? "") });
+        const display = safeHookDisplay({ kind, event, matcher, command: fullCommand, url, ...listed });
+        const target = fullCommand ?? (url ? redactUrlOrigin(url) : "");
+        const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((fullCommand ?? "").split(/\s+/)[0] ?? "") });
         const safeBytes = Buffer.byteLength(safeJson, "utf8");
         for (const harness of readers) {
+          const homeReader = harness === "claude" && relDir === ".claude" ? hookHome.claude(h.shell) : hookHome.everywhere;
           pushToMap(entriesByHarness, harness, {
             id: `ws:${harness}:hook:${relDir}:${fileName}:${event}:${gIdx}:${hIdx}`,
-            identityKey: hookIdentityKey(event, matcher, kind, target),
+            identityKey: hookIdentityKey(
+              event,
+              matcher,
+              kind,
+              target,
+              normKind === "command" && fullCommand !== undefined ? { home: homeReader, argv: explicitArgv } : undefined,
+            ),
             kind: "hook",
             name: display.name,
             scope: "workspace",
@@ -1501,10 +1535,24 @@ function execPartToHookEntry(
     host: hookPart.host,
   });
   const safeBytes = Buffer.byteLength(display.summary, "utf8");
-  const target = hookPart.host ?? hookPart.command;
+  const written = kind === "command" && (harness === "claude" || harness === "codex" || harness === "antigravity" || harness === "grok")
+    ? targetEntry(hookPart, harness === "grok" ? "claude" : harness)
+    : null;
+  const writtenCommand = written && !("reason" in written) && typeof written.entry.command === "string"
+    ? written.entry.command
+    : undefined;
+  const target = hookPart.host ?? writtenCommand ?? hookPart.command;
   return {
     id: `${profileName ? `profile:${profileName}` : `lib:${packId}`}:hook:${harness}:${hookPart.id}`,
-    identityKey: hookIdentityKey(hookPart.event ?? "Hook", matcher, kind, target),
+    identityKey: hookIdentityKey(
+      hookPart.event ?? "Hook",
+      matcher,
+      kind,
+      target,
+      // targetEntry already expanded unquoted ~/ via shellHome and quoted literal words, so pass home: null to
+      // avoid re-expanding quoted tildes while still normalizing shell-quoted apostrophes.
+      kind === "command" ? { home: null } : undefined,
+    ),
     kind: "hook",
     name: display.name,
     scope: "profile",
@@ -1644,7 +1692,8 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
   // The loadout counts no installed command, so this only names the folders of commands that could not be opened.
   installedCommandFiles(homes, unopened("a command folder"));
 
-  const workspace = options.workspaceDir ? scanWorkspaceOverrides(options.workspaceDir, readSkillCost) : null;
+  const hookHome = readHookHome(homes);
+  const workspace = options.workspaceDir ? scanWorkspaceOverrides(options.workspaceDir, readSkillCost, hookHome) : null;
   if (workspace) warnings.push(...workspace.warnings);
 
   const agents: AgentLoadout[] = [];
@@ -1726,9 +1775,17 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       const display = safeHookDisplay(hook);
       const safeBytes = Buffer.byteLength(display.summary, "utf8");
       const target = hook.command ?? (hook.url ? redactUrlOrigin(hook.url) : hook.sourceFile);
+      const isShellCommand = hook.kind === "command" && hook.command !== undefined && hook.storage !== "standalone-file";
+      const homeReader = harness === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
       baseRaw.push({
         id: `hook:${harness}:${hook.id}`,
-        identityKey: hookIdentityKey(hook.event, hook.matcher, hook.kind, target),
+        identityKey: hookIdentityKey(
+          hook.event,
+          hook.matcher,
+          hook.kind,
+          target,
+          isShellCommand ? { home: homeReader, argv: hook.explicitArgv && hook.argv ? hook.argv : null } : undefined,
+        ),
         kind: "hook",
         name: display.name,
         scope: hook.enforced ? "policy" : "installed",
