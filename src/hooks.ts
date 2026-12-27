@@ -48,7 +48,7 @@ import {
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
-import { isPlainFile, readHookHome, readShHome, type HomeReader, type HomeReading } from "./hook-home.ts";
+import { isPlainFile, readHookHome, readShHome, unknownHome, type HomeReader, type HomeReading } from "./hook-home.ts";
 import { isRecord, MAX_SCAN_FILE_BYTES, parseJsonOrJsonc } from "./hook-settings.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
@@ -422,7 +422,7 @@ function extractHookDetails(
   explicitArgv?: boolean;
   prompt?: true;
   shell?: string;
-  unknownHome?: true;
+  [unknownHome]?: true;
   url?: string;
   timeout?: number;
   failClosed?: boolean;
@@ -460,11 +460,11 @@ function extractHookDetails(
   const prompt = Boolean(command && (rawType === "agent" || typeof record.command !== "string"));
   const bg = parseHookBackground(record, prompt ? "prompt" : kind);
   const env = parseEnvRecord(record.env);
-  const unknownHome = (record.shell !== undefined && typeof record.shell !== "string")
+  const uncertain = (record.shell !== undefined && typeof record.shell !== "string")
     || (record.env !== undefined && (!isRecord(record.env) || record.env.HOME !== env?.HOME));
   return {
     kind,
-    ...(unknownHome ? { unknownHome: true } : {}),
+    ...(uncertain ? { [unknownHome]: true } : {}),
     ...(fullCommand !== undefined ? { command: fullCommand } : {}),
     ...(explicitArgs && command ? { argv: [command, ...explicitArgs], explicitArgv: true } : {}),
     ...(prompt ? { prompt: true } : {}),
@@ -1364,6 +1364,7 @@ function scanAntigravityHooksJson(
 }
 
 function scanTomlHookFile(
+  homes: Homes,
   filePath: string,
   opts: {
     rootId: string;
@@ -1387,7 +1388,7 @@ function scanTomlHookFile(
   noteReaders(opts.records, filePath, [opts.harness]);
   const text = safeReadText(filePath, true);
   if (!text) return;
-  const layout = settingsRead(filePath, () => parseTomlHookLayout(text), () => ({ hooks: [], groups: [], eventArrays: [] }));
+  const layout = settingsRead(filePath, () => parseTomlHookLayout(text, homes.userHome), () => ({ hooks: [], groups: [], eventArrays: [] }));
   const parsed = layout.hooks;
   if (parsed.length === 0) return;
   const grokNames = opts.grokDisabledPrefix ? grokTomlHookNames(layout, opts.grokDisabledPrefix) : null;
@@ -1411,7 +1412,7 @@ function scanTomlHookFile(
       : item.command;
     const listed = item.command && item.args ? [item.command, ...item.args] : undefined;
     if (!Array.isArray(opts.records)) {
-      opts.records.inSettings.push({ kind, command: fullCommand, env: item.env, shell: item.shell, ...(listed ? { argv: listed, explicitArgv: true } : {}), sourceFile: filePath });
+      opts.records.inSettings.push({ kind, command: fullCommand, env: item.env, [unknownHome]: item[unknownHome], ...(listed ? { argv: listed, explicitArgv: true } : {}), sourceFile: filePath });
       continue;
     }
     const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
@@ -1511,7 +1512,7 @@ function scanTomlHookFile(
       ...(item.async ? { async: true } : {}),
       ...(item.asyncRewake ? { asyncRewake: true } : {}),
       ...(item.env ? { env: item.env } : {}),
-      ...(item.shell !== undefined ? { shell: item.shell } : {}),
+      ...(item[unknownHome] ? { [unknownHome]: true } : {}),
       ...(grokHookName ? { grokHookName } : {}),
       groupIndex: item.groupIndex,
       hookIndex: item.hookIndex,
@@ -2422,7 +2423,7 @@ export function scanHooks(homes: Homes, home: string, { unopened, unopenedPlugin
 
 // The commands found in the agents' settings, taken where a scan would otherwise read and hash each script to build its
 // record. The live watcher asks around every refresh, and needs only where the scripts are.
-type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "prompt" | "shell" | "env" | "unknownHome" | "stashed" | "sourceFile">;
+type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "prompt" | "shell" | "env" | typeof unknownHome | "stashed" | "sourceFile">;
 class FoundCommands {
   readonly inSettings: FoundCommand[] = [];
   readonly scriptFiles: string[] = [];
@@ -2564,7 +2565,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   }
 
   if (homes.grokSystem) {
-    scanTomlHookFile(path.join(homes.grokSystem, "requirements.toml"), {
+    scanTomlHookFile(homes, path.join(homes.grokSystem, "requirements.toml"), {
       rootId: "grok-system",
       packId: "policy:grok-system",
       harness: "grok",
@@ -2575,7 +2576,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       seenIds,
       records,
     });
-    scanTomlHookFile(path.join(homes.grokSystem, "managed_config.toml"), {
+    scanTomlHookFile(homes, path.join(homes.grokSystem, "managed_config.toml"), {
       rootId: "grok-system",
       packId: "policy:grok-system",
       harness: "grok",
@@ -2593,7 +2594,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const userReqText = safeReadText(userReqFile, true);
   if (userReqText) {
     const signed = isSignedUserRequirements(homes.grok, userReqFile, userReqText);
-    scanTomlHookFile(userReqFile, {
+    scanTomlHookFile(homes, userReqFile, {
       rootId: "grok",
       packId: signed ? "policy:grok" : "installed:grok",
       harness: "grok",
@@ -2611,7 +2612,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
 
   // ~/.grok/managed_config.toml is synced from the organization server and checked against a signature;
   // never rewrite it.
-  scanTomlHookFile(path.join(homes.grok, "managed_config.toml"), {
+  scanTomlHookFile(homes, path.join(homes.grok, "managed_config.toml"), {
     rootId: "grok",
     packId: "installed:grok",
     harness: "grok",
@@ -2626,7 +2627,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     records,
   });
 
-  scanTomlHookFile(path.join(homes.grok, "config.toml"), {
+  scanTomlHookFile(homes, path.join(homes.grok, "config.toml"), {
     rootId: "grok",
     packId: "installed:grok",
     harness: "grok",
@@ -2715,7 +2716,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     ["kimi", resolved.kimi],
     ["kimi-code", resolved.kimiCode],
   ] as const) {
-    scanTomlHookFile(path.join(dir, "config.toml"), {
+    scanTomlHookFile(homes, path.join(dir, "config.toml"), {
       rootId,
       packId: `installed:${rootId}`,
       harness: "kimi",

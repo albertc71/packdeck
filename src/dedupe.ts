@@ -12,7 +12,7 @@ import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from 
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
-import { readHookHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
+import { readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PARTS_RECORD, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
@@ -2299,6 +2299,7 @@ function extractAntigravityHooksFromObject(
 }
 
 function extractTomlHooks(
+  homes: Homes,
   text: string,
   rootId: string,
   filePath: string,
@@ -2308,7 +2309,7 @@ function extractTomlHooks(
   disabledGrokNames?: ReadonlySet<string>,
   grokPrefix?: string,
 ): void {
-  const layout = settingsRead(filePath, () => parseTomlHookLayout(text), () => ({ hooks: [], groups: [], eventArrays: [] }));
+  const layout = settingsRead(filePath, () => parseTomlHookLayout(text, homes.userHome), () => ({ hooks: [], groups: [], eventArrays: [] }));
   const grokNames = disabledGrokNames && grokPrefix ? grokTomlHookNames(layout, grokPrefix) : null;
   let idx = 0;
   for (let i = 0; i < layout.hooks.length; i += 1) {
@@ -2322,7 +2323,7 @@ function extractTomlHooks(
     const explicitArgv = parsed.type === "command" && parsed.command && parsed.args !== undefined
       ? [parsed.command, ...parsed.args]
       : null;
-    const home = hookHome?.({ command: parsed.command, sourceFile: filePath, shell: parsed.shell, env: parsed.env, explicitArgv: explicitArgv !== null }).everywhere;
+    const home = hookHome?.({ command: parsed.command, sourceFile: filePath, [unknownHome]: parsed[unknownHome], env: parsed.env, explicitArgv: explicitArgv !== null }).everywhere;
     const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir, { home, plain: parsed.grouped !== undefined && alwaysRuns(parsed.grouped.group, parsed.grouped.hook) });
     const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
     items.push({
@@ -2541,7 +2542,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     }
   }
   const grokConfigText = readGrokConfigText(grokConfig, undefined, homeScope);
-  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, hookHome, grokDisabledHooks, "user");
+  if (grokConfigText) extractTomlHooks(homes, grokConfigText, "grok", grokConfig, items, homes.grok, hookHome, grokDisabledHooks, "user");
 
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
     const parsed = readJsonSafe(file, warnings, "claude", homeScope);
@@ -2584,7 +2585,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     if (!fs.existsSync(configFile)) continue;
     try {
       const stat = fs.statSync(configFile);
-      if (stat.isFile()) extractTomlHooks(fs.readFileSync(configFile, "utf8"), rootId, configFile, items, path.dirname(configFile), hookHome);
+      if (stat.isFile()) extractTomlHooks(homes, fs.readFileSync(configFile, "utf8"), rootId, configFile, items, path.dirname(configFile), hookHome);
     } catch (error) {
       warnings.push({ code: "unreadable-path", harness: "kimi", path: configFile, message: `${configFile} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     }

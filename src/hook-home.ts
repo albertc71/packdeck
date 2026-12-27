@@ -16,7 +16,9 @@ export interface HomeReader {
 
 // An unknown expansion is not a literal word: even a script with identical bytes may get different arguments.
 export type HomeReading = HomeReader | "unknown" | null;
-type HomeCommand = { command?: string; words?: readonly string[]; sourceFile: string; shell?: unknown; env?: unknown; unknownHome?: true; explicitArgv?: boolean; prompt?: boolean };
+// This comparison flag survives a record spread but stays out of saved snapshots and CLI JSON.
+export const unknownHome = Symbol("unknownHome");
+type HomeCommand = { command?: string; words?: readonly string[]; sourceFile: string; shell?: unknown; env?: unknown; [unknownHome]?: true; explicitArgv?: boolean; prompt?: boolean };
 export type HookHome = (hook: HomeCommand) => { everywhere: HomeReading; claude: HomeReading };
 
 const quoted = (text: string) => `'${text.replaceAll("'", `'"'"'`)}'`;
@@ -120,7 +122,7 @@ export function shellHome(): string | null {
   return path.isAbsolute(home) ? home : null;
 }
 
-const commentOrWord = /#.*|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\n;&|()<>'"\\])+/g;
+const commentOrWord = /#[^\n]*|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\n;&|()<>'"\\])+/g;
 
 // What sh reads of a command: all but its comments, or null when a quote is left open, since sh then refuses the command.
 // quotedShellWords knows neither: it takes a comment for words and drops an open quote.
@@ -128,12 +130,15 @@ export function withoutComments(command: string): string | null {
   return /['"]/.test(command.replace(commentOrWord, "")) ? null : command.replace(commentOrWord, (part) => (part.startsWith("#") ? "" : part));
 }
 
+export function keepsHome({ shell, env }: { shell?: unknown; env?: unknown }, home: string | undefined): boolean {
+  return (shell === undefined || shell === "bash") && (env === undefined || (isRecord(env) && (env.HOME === undefined || env.HOME === home)));
+}
+
 // A Claude Code hook can inherit HOME from either user settings file. Check both once per scan, only for a
 // shell command that could use it. A missing file sets nothing; an unreadable one cannot establish a match.
 export function readShHome(homes: Homes): (hook: HomeCommand) => HomeReading {
   const sh = process.platform !== "win32" && !homes.windowsEnv && homes.userHome ? inPosixShell(homes.userHome) : null;
   const files = ["settings.json", "settings.local.json"].map((name) => path.join(homes.claude, name));
-  const keepsHome = (env: unknown) => env === undefined || (isRecord(env) && (env.HOME === undefined || env.HOME === homes.userHome));
   const settingsKeepHome = (file: string) => {
     const text = safeReadText(file);
     if (text === null) {
@@ -144,20 +149,21 @@ export function readShHome(homes: Homes): (hook: HomeCommand) => HomeReading {
       }
     }
     const settings = parseJsonOrJsonc(text.trim() || "{}")?.value;
-    return isRecord(settings) && keepsHome(settings.env);
+    return isRecord(settings) && keepsHome({ env: settings.env }, homes.userHome);
   };
   let claudeKeepsHome: boolean | undefined;
-  return ({ command = "", words, sourceFile, shell, env, unknownHome, explicitArgv, prompt }) => {
+  return ({ command = "", words, sourceFile, shell, env, [unknownHome]: uncertain, explicitArgv, prompt }) => {
     if (!sh || explicitArgv || prompt) return null;
     if (words) {
       if (!words.some(usesHome)) return null;
     } else {
       if (!command.includes("~") && command.search(variable) === -1) return null;
       const text = withoutComments(command);
-      if (text === null) return "unknown";
+      // Blank lines and comments around one command are harmless. A newline between words starts another command.
+      if (text === null || text.replace(commentOrWord, "w").trim().includes("\n")) return "unknown";
       if (!text.match(commentOrWord)?.some(usesHome)) return null;
     }
-    if (unknownHome || (shell !== undefined && shell !== "bash") || !keepsHome(env)) return "unknown";
+    if (uncertain || !keepsHome({ shell, env }, homes.userHome)) return "unknown";
     // Grok inspect can name the Claude directory rather than the file it read.
     if ((sourceFile === homes.claude || files.includes(sourceFile)) && !(claudeKeepsHome ??= files.every(settingsKeepHome))) return "unknown";
     return sh;
