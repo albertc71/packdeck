@@ -421,7 +421,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           })() : (
             <div className="flex flex-col gap-2.5 pb-4">
               {filtered.map((plugin) => (
-                <PluginCard key={plugin.id} plugin={plugin} />
+                <PluginCard key={JSON.stringify([plugin.id, plugin.installPath])} plugin={plugin} />
               ))}
             </div>
           )}
