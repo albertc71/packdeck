@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { chooseFilter, setup, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, chooseMenu, setup, showDetails, waitForDom } from "./panel-setup.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { agentName } from "../src/harness-registry.ts";
@@ -707,6 +707,7 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
     const alert = () => doc.querySelector("#messages .error .text")?.textContent?.trim() ?? "";
     const idle = () => doc.querySelector('#app[aria-busy="false"]');
     try {
+      if (problem === "invalid JSON") await showDetails(doc);
       nav("skills");
       await waitForDom(doc, `Library names ${relative}`, () => idle() && alert());
       const message = alert();
@@ -714,18 +715,21 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
       assert.ok(message.includes(`${path.basename(relative)} could not be read`), message);
       assert.doesNotMatch(message, /was not written/i);
 
-      const row = (folder: string) => doc.querySelector(`[data-skill-key="installed:claude:${folder}"]`);
+      const row = (folder: string) => doc.querySelector<HTMLElement>(`[data-skill-key="installed:claude:${folder}"]`);
       assert.ok(row("workbench"), "Library keeps the readable skill beside the failed read");
       assert.ok(doc.querySelector('[data-skill-key="matt:skills/tdd"]'), "Skills from added packs stay visible too");
       if (problem === "invalid JSON") {
         assert.match(row("workbench")!.textContent!, /Locked/);
-        nav("library");
-        doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:installed:claude"]')!.click();
-        const control = button("Switch workbench");
-        assert.equal(control.disabled, true, "By agent / pack must respect the same lock as All Skills");
-        assert.equal(control.getAttribute("aria-checked"), "false");
-        assert.match(control.closest("tr")!.textContent!, /Locked/);
-        nav("installed");
+        const flatSwitch = row("workbench")!.querySelector<HTMLButtonElement>('[role="switch"]')!;
+        assert.equal(flatSwitch.disabled, true);
+        assert.equal(flatSwitch.getAttribute("aria-checked"), "false");
+        await chooseMenu(doc, "View", "Group by agent or pack");
+        await waitForDom(doc, "grouped installed:claude heading", () => doc.querySelector('[data-pack-heading="installed:claude"]'));
+        const groupedSwitch = row("workbench")!.querySelector<HTMLButtonElement>('[role="switch"]')!;
+        assert.equal(groupedSwitch.disabled, true, "Group by agent or pack must respect the same lock as the flat list");
+        assert.equal(groupedSwitch.getAttribute("aria-checked"), "false");
+        assert.match(row("workbench")!.textContent!, /Locked/);
+        await chooseMenu(doc, "View", "Group by agent or pack");
       }
       const skills = path.join(dir, "claude", "skills");
       // Only a new scan can show a renamed folder; redisplaying the previous snapshot would keep the old key.
@@ -741,7 +745,7 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
       if (problem === "invalid JSON") {
         button("Dismiss settings error").click();
         await waitForDom(doc, "Dismissing the notice keeps the skill", () => !alert() && row("review"));
-        button("Refresh").click();
+        await refresh();
         await waitForDom(doc, "Refresh checks even a dismissed failure", () => idle() && alert() === message);
       }
     } finally {
@@ -752,7 +756,7 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
   }
 });
 // Library can show these rows before their state is known, but Off requires a confirmed exclusion.
-for (const [tab, label, item] of [["hooks", "Filter hooks by status", "npm run verify"], ["agents", "Filter agents by status", "reviewer"]]) {
+for (const [tab, item] of [["hooks", "npm run verify"], ["agents", "reviewer"]]) {
   test(`Library excludes unknown ${tab} from Off and includes confirmed exclusions`, { skip: readsEverything }, async (t) => {
     const { doc, dir, nav, refresh } = await setup(t, undefined, (root) => {
       const grok = path.join(root, "grok");
@@ -765,35 +769,38 @@ for (const [tab, label, item] of [["hooks", "Filter hooks by status", "npm run v
     const reopen = denyRead(path.join(dir, "grok/config.toml"));
     const content = () => doc.querySelector("#content")!.textContent!;
     try {
+      await showDetails(doc);
       nav("skills");
-      refresh();
+      await refresh();
       await waitForDom(doc, "Read error", () => doc.querySelector("#messages .error"));
       doc.querySelector<HTMLButtonElement>(`[data-focus-key="hub-tab:${tab}"]`)!.click();
-      assert.ok(content().includes(item));
+      await waitForDom(doc, `${tab} item rendered`, () => content().includes(item));
       assert.match(content(), /Read-only/);
-      await chooseFilter(doc, label, "off");
+      await chooseFilter(doc, "Filter by status", "off");
       assert.ok(!content().includes(item), "Unknown is not off");
     } finally {
       reopen();
     }
-    refresh();
+    await refresh();
     await waitForDom(doc, "Refresh confirms the exclusion", () => content().includes(item) && !doc.querySelector("#messages .error"));
-    assert.match(content(), /External off/);
+    assert.match(content(), /Off in the agent's settings/);
   });
 }
 
 // A system skill is protected from bulk switches, not from its own supported Codex switch.
-test("Library keeps a readable system skill switch in By agent / pack", async (t) => {
-  const { doc, nav, button } = await setup(t, undefined, (root) => {
+test("Library keeps a readable system skill switch in Group by agent or pack", async (t) => {
+  const { doc, nav } = await setup(t, undefined, (root) => {
     const homes = defaultHomes(root);
     const dir = path.join(homes.codex, "skills/.system/review");
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "SKILL.md"), "---\nname: review\ndescription: Review the patch.\n---\n");
     return { homes };
   });
-  nav("library");
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:installed:codex"]')!.click();
-  const control = button("Switch review");
+  nav("skills");
+  await chooseMenu(doc, "View", "Group by agent or pack");
+  await waitForDom(doc, "grouped installed:codex heading", () => doc.querySelector('[data-pack-heading="installed:codex"]'));
+  const control = doc.querySelector<HTMLButtonElement>('[data-skill-key="installed:codex:.system/review"] [role="switch"]')!;
+  assert.ok(control);
   assert.equal(control.disabled, false);
   assert.equal(control.getAttribute("aria-checked"), "true");
 });

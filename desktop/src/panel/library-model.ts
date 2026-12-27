@@ -259,6 +259,8 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
   if (entry.kind === "commands" && status === "collision") return Boolean(entry.record.skillCollision)
   if ((entry.kind === "agents" || entry.kind === "commands") && status === "quarantined") return entry.record.quarantined
   if (status === "on") return entry.on && (agent === "all" || entry.kind === "mcp" || states.some((s) => isOnState(s.status)) || !states.length)
+  // An unreadable settings file leaves installed hooks and subagents read-only (unknown), never confirmed off.
+  if (entry.kind === "hooks" || (entry.kind === "agents" && entry.record.sourceKind !== "library")) return states.some((s) => isOffState(s.status))
   return !entry.on || states.some((s) => isOffState(s.status))
 }
 
