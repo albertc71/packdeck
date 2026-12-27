@@ -3113,7 +3113,7 @@ export function openEngine(options: EngineOptions) {
         if (closed.length) {
           const report = leavingOut(closed, () => check(withPresentAgents(registry().homes)));
           for (const folder of closed) report.warnings.push({
-            code: "unreadable-path", path: folder.path, message: `${couldNotOpen(folder)}, so it left that folder out of the duplicate check.`,
+            code: "unreadable-path", path: folder.path, message: `${folder.path} could not be read (${folder.error.code ?? "error"})`,
           });
           return { ...report, clean: false };
         }
