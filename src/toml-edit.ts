@@ -1521,7 +1521,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
     if (!isArray && segs[0] === "hooks" && segs.at(-1) === "env") {
       const parent = envParents.get(JSON.stringify(segs.slice(0, -1)));
       if (userHome && parent && !keepsHome({ env: parseTomlTableEntries(body) }, userHome)) parent[unknownHome] = true;
-      continue;
+      // Let the event reset below keep the next handler's saved indices and matcher.
     }
     const table = JSON.stringify(segs);
     if (isArray && segs[0] === "hooks") {

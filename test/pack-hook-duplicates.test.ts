@@ -418,6 +418,28 @@ test("Grok handler tables keep each HOME with its command in Source, the hook li
   assert.deepEqual(written.hooks.PreToolUse.map((group: Hook) => group.matcher).sort(), handlers.filter((item) => !item.matches).map((item) => item.matcher).sort());
 });
 
+// Grok's disabled list and saved guardrails depend on the handler indices and matcher, not just its command.
+test("checking a Grok child environment preserves the next hook's saved identity", { skip: process.platform === "win32" && "POSIX home paths" }, (t) => {
+  const { homes, panel, list } = open(t);
+  const saved = "config.toml:pre_tool_use[1].hooks[0]";
+  write(path.join(homes.grok, "disabled-hooks"), `${saved}\n`);
+  write(path.join(homes.claude, "check.sh"), "#!/bin/sh\necho checked\n");
+  write(path.join(homes.grok, "config.toml"), `[[hooks.pre_tool_use]]
+matcher = "Bash"
+[[hooks.pre_tool_use.hooks]]
+command = "sh ~/.claude/check.sh"
+[hooks.pre_tool_use.hooks.env]
+HOME = "/another"
+[[hooks.pre_tool_use.hooks]]
+command = "echo second"
+`);
+  const hooks = list("installed");
+  const second = hooks.find((hook) => hook.command === "echo second")!;
+  assert.deepEqual([second.id, second.matcher, second.states[0].status], [`grok:${saved}`, "", "off-external"]);
+  const first = hooks.find((hook) => hook.matcher === "Bash")!;
+  assert.equal(panel["packdeck.hooks.read"]({ id: first.id }).scriptPath, undefined);
+});
+
 // Reading a dotted key or child table to check HOME must not expose new configuration to the hook list or Test Hook.
 test("TOML home comparison keeps private settings out of hook JSON, previews and test processes", { skip: process.platform === "win32" && "uses the system sh" }, async (t) => {
   const { homes, home, list } = open(t);
