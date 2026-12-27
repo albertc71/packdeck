@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createLiveWatcher, readsForWatchEnv, type LiveWatcherOptions } from "../desktop/src/file-watcher.ts";
 import { createLastRead } from "../desktop/src/last-read.ts";
+import { comparableHookIdentity } from "../src/dedupe.ts";
 import { engineFromEnv } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { MANIFESTS } from "../src/plugin-parts.ts";
@@ -291,6 +292,36 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
     assert.deepEqual([home, path.dirname(kimi)].filter((folder) => listed.has(folder) || glanced.has(folder)), [], `folders that hold more than an agent's own: ${layout}`);
   }
   assert.deepEqual([...all].filter((entry) => !read.has(entry)), [], "on the list, and read in no layout");
+});
+
+// A Windows launcher is checked by name only. Even a local-looking path can reach a disconnected share through a junction.
+test("launcher lookups stay off the watch list and Windows comparison stops at a linked folder", (t) => {
+  const home = scratchFolder(t, "packdeck-launchers-");
+  liveIn(t, home);
+  const bash = path.join(home, "Git", "bin", "bash.exe");
+  const expanded = path.join(home, "own-tools", "node"), argued = path.join(home, "other tools", "node");
+  for (const file of [bash, path.join(home, "Git", "cmd", "git.exe"), expanded, argued]) put(file, "");
+  const hooks = [{ type: "command", command: "~/own-tools/node --check" }, { type: "command", command: argued, args: ["--check"] }];
+  put(path.join(home, ".claude", "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks }] } }));
+  const list = readsForWatchEnv({ HOME: home, USERPROFILE: home, CLAUDE_CODE_GIT_BASH_PATH: bash });
+  for (const file of [expanded, argued]) {
+    const lookup = process.platform === "win32" ? file : path.dirname(file);
+    assert.ok(list.unfollowed.some((entry) => entry.itself && entry.path === lookup), lookup);
+    assert.ok(!list.scripts.includes(file));
+  }
+
+  const link = path.join(home, "linked");
+  fs.symlinkSync(path.dirname(expanded), link, "junction");
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    const { seen } = traced(() => {
+      for (const file of [expanded, path.join(link, "node")]) comparableHookIdentity("Stop", "", "command", `'${file}' --check`);
+    });
+    assert.ok(seen.has(expanded));
+    assert.ok(seen.has(link));
+    assert.ok(!seen.has(path.join(link, "node")));
+  } finally { Object.defineProperty(process, "platform", platform); }
 });
 
 const DEBOUNCE_MS = 20;

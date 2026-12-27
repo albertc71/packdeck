@@ -43,6 +43,7 @@ import {
   normalizeHookEvent,
   pluginHooks,
   pluginSkillHooks,
+  programLookup,
   readGrokCompatState,
   readGrokDisabledHooksState,
   homeWrittenOut,
@@ -5371,15 +5372,15 @@ function linksIn(folder: string): string[] {
 // What a refresh looks up for the hooks in the agents' settings and those Packdeck took out of them, to tell equal hooks
 // apart, and what the open hook's screen reads again. scripts: each file one would start, whether or not it is there.
 // markers: the plugin manifests that, by being there, decide where that screen looks for one named without a full path.
-// programFolders: where a program named by its full path is, whose links are resolved. shells: the files that tell whether
-// Git Bash is there to start Claude Code's hooks on Windows.
-export function hookReads(homes: Homes, home: string): { scripts: string[]; markers: string[]; programFolders: string[]; shells: string[] } {
+// programLookups: the program itself on Windows and its folder on POSIX. shells: the files that tell whether Git Bash is
+// there to start Claude Code's hooks on Windows.
+export function hookReads(homes: Homes, home: string): { scripts: string[]; markers: string[]; programLookups: string[]; shells: string[] } {
   const found = new FoundCommands();
   scanInstalledHooks(homes, home, found);
   const takenOut = loadStashedHooks(home).map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile, stashed: true }));
   const scripts = new Set(found.scriptFiles);
   const markers = new Set<string>();
-  const programFolders = new Set<string>();
+  const programLookups = new Set<string>();
   const shells = new Set<string>();
   // Git Bash home expansion emits forward slashes on Windows; swap separators without collapsing ".." past links.
   const onHost = (file: string) => (process.platform === "win32" ? file.replaceAll("/", "\\") : file);
@@ -5401,7 +5402,8 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
     for (const words of ways) {
       const script = localScriptPlace(words, path.dirname(hook.sourceFile));
       if (script) scripts.add(onHost(script.file));
-      if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(onHost(path.dirname(words[0])));
+      const lookup = words.length && programLookup(words[0]);
+      if (lookup) programLookups.add(lookup);
     }
     for (const word of Object.values(shownScriptWords(hook, shownHome))) {
       const file = path.isAbsolute(word) ? onHost(word) : path.resolve(shownScriptBase(hook, realOf, around), word);
@@ -5410,7 +5412,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
       if (!path.isAbsolute(word) && process.platform !== "win32") for (const manifest of around(hook.sourceFile).lookedFor) markers.add(manifest);
     }
   }
-  return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders], shells: [...shells] };
+  return { scripts: [...scripts], markers: [...markers], programLookups: [...programLookups], shells: [...shells] };
 }
 
 function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], unopened: DiscoverOptions["unopened"], reject?: AntigravityRejectionReader): HookRecord[];

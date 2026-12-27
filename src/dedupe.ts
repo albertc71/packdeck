@@ -16,7 +16,7 @@ import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { antigravityPluginStates, type AntigravityPluginInspection, type AntigravityPluginState, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
-import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, readRegularBytes, readRegularText, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
+import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, readRegularBytes, readRegularText, resolveHarnessHomes, routeLeaf, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import type { PlannedFile, PlannedSkills } from "./planned-skills.ts";
 import { parkedNames } from "./plugin-writes.ts";
@@ -637,27 +637,37 @@ function posixWrittenWords(target: string): string {
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
 }
 
-// One file can be many programs told apart by the name that starts it. On POSIX only the folder's links are followed,
-// since /bin and /usr/bin are one folder on many systems.
+// The refresh inventory needs the same path the comparison probes. On POSIX only the folder's links are followed:
+// /bin and /usr/bin are often one folder, but one file can be many programs told apart by the name that starts it.
+export function programLookup(program: string): string | null {
+  if (!path.isAbsolute(program)) return null;
+  if (process.platform !== "win32") return path.dirname(program);
+  const file = path.resolve(program);
+  return /^[\\/]{2}/.test(program) || file.startsWith("\\\\") ? null : file;
+}
+
 function normalizeProgramPath(token: string): string {
   const resolved = !token.includes("/") && !token.includes("\\") ? installedAt(token) : null;
   const program = resolved ?? token;
+  const lookup = programLookup(program);
   if (process.platform === "win32") {
     const spelled = program.replaceAll("\\", "/");
-    // Looking up an unavailable share can take minutes. For a local file use the disk's spelling, not PATHEXT's
-    // echo.EXE or a blanket case fold: even on NTFS two different files can have names that lowercase alike.
-    if (!path.isAbsolute(program) || spelled.startsWith("//")) return spelled;
+    if (!lookup) return spelled;
+    // A link anywhere below the drive can lead to an unavailable share and stall the list for minutes.
+    const root = path.parse(lookup).root;
+    const first = lookup.slice(root.length).split(path.sep, 1)[0];
+    if (!first || !routeLeaf(lookup, path.join(root, first))?.isFile()) return spelled;
     try {
-      if (!fs.lstatSync(program).isFile()) return spelled;
-      const disk = fs.realpathSync.native(program).replaceAll("\\", "/");
+      // Use the disk's spelling, not PATHEXT's echo.EXE or a case fold that can merge two distinct NTFS names.
+      const disk = fs.realpathSync.native(lookup).replaceAll("\\", "/");
       return disk.toLowerCase() === spelled.toLowerCase() ? disk : spelled;
     } catch {
       return spelled;
     }
   }
-  if (!path.isAbsolute(program)) return program;
+  if (!lookup) return program;
   try {
-    return path.join(resolveLinks(path.dirname(program)), path.basename(program));
+    return path.join(resolveLinks(lookup), path.basename(program));
   } catch {
     return program;
   }
