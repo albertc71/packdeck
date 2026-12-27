@@ -205,11 +205,16 @@ function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) 
   const idle = !installed && item.isOn && !item.activeInProfile
   return (
     <AgentsPart everyAgent lines={item.states.map((s) => {
-      const omittedHere = !installed && item.isOn ? item.omissions?.filter((row) => row.missing.includes(s.harness)) ?? [] : []
-      const on = isUsing(s.status) && !omittedHere.length, agent = labels[s.harness] ?? s.harness, shared = movesSharedFolder(s)
-      const words = omittedHere.length ? omittedHere.map(omissionLabel).join(" · ") : idle && on ? "On once a profile that is on holds it" : STATUS_WORDS[s.status] ?? s.status
+      const on = isUsing(s.status), agent = labels[s.harness] ?? s.harness, shared = movesSharedFolder(s)
+      const omittedHere = !installed && on ? item.omissions?.filter((row) => row.missing.includes(s.harness)) ?? [] : []
+      const missingHere = !installed && on && Boolean(item.missingFor?.includes(s.harness))
+      const omissionText = omittedHere.map(omissionLabel).join(" · ")
+      const words = missingHere ? omissionText
+        : omittedHere.length ? `${STATUS_WORDS[s.status] ?? s.status} · ${omissionText}`
+        : idle && on ? "On once a profile that is on holds it"
+        : STATUS_WORDS[s.status] ?? s.status
       return {
-        harness: s.harness, on, idle: idle && on, warn: shared || omittedHere.length > 0,
+        harness: s.harness, on, idle: (idle || missingHere) && on, warn: shared || omittedHere.length > 0,
         // A kept skill's detail opens with what it is, so it needs no other word before it.
         text: item.kept.includes(s.harness) && s.detail ? s.detail : [words, s.detail].filter(Boolean).join(" · "),
         // This copy is already moved away, so for an agent that loads another one a switch would show the wrong state.

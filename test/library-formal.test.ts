@@ -30,8 +30,10 @@ const shared = (id: string, part: Part) => ({
 const hook = (id: string, part: Part) => ({ ...shared(id, part), kind: "command", storage: "inline-json", rootId: "claude", event: "PreToolUse", matcher: "Bash", command: "node guard.mjs", sourceFile: "/packs/guard/hooks/hooks.json", sha256: HASH }) as HookRecord;
 const server = (id: string, part: Part) => ({ ...shared(id, part), transport: "stdio", command: "node server.mjs", enabled: part.from === "installed", sourceFile: "/packs/guard/mcp.json" }) as McpServerRecord;
 
-// The rule: a type shows a dot exactly when a hook or tool server from a pack waits for a yes, "Needs your yes" in View then
-// lists exactly the parts the dot counts, and each of them can be allowed in its panel for the file with that fingerprint.
+// The rule: with no unread pack files, a type shows a dot exactly when a hook or tool server from a pack waits for a yes,
+// "Needs your yes" in View then lists exactly the parts the dot counts, and each of them can be allowed in its panel for
+// the file with that fingerprint. Unread pack files also show a dot and keep Hooks, Subagents, Tool servers and Commands
+// visible (checked in test/unread-pack-lists.test.ts).
 test("bounded check: the dot, the Needs your yes filter and Allow agree for every list of up to 3 hooks or tool servers (2,928 lists)", () => {
   const lists: Part[][] = [[]];
   for (let from = 0, length = 1; length <= 3; length++) {

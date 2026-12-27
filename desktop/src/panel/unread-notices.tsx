@@ -113,8 +113,8 @@ export function UnreadNotices() {
 
 const PACK_TAB_WORDS: Partial<Record<HubTab, { label: string; items: string }>> = {
   hooks: { label: "Pack hook files Packdeck could not read", items: "hooks" },
-  mcp: { label: "Pack MCP server files Packdeck could not read", items: "MCP servers" },
-  commands: { label: "Pack command files Packdeck could not read", items: "slash commands" },
+  mcp: { label: "Pack tool server files Packdeck could not read", items: "tool servers" },
+  commands: { label: "Pack command files Packdeck could not read", items: "commands" },
   agents: { label: "Pack subagent files Packdeck could not read", items: "subagents" },
 }
 
