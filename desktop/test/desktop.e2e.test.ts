@@ -5197,8 +5197,8 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   const options = page.locator('.command-palette [role="option"]');
   // The second agent name pushed a repeated collision warning past the edge of the palette.
   await search.fill("check-tests");
-  const warning = options.filter({ hasText: "/check-tests" }).getByText(/collides with skill/i);
-  assert.equal((await warning.innerText()).match(/collides with skill/gi)?.length, 1);
+  const warning = options.filter({ hasText: "/check-tests" }).getByText(/Same name as a skill/i);
+  assert.equal((await warning.innerText()).match(/Same name as a skill/gi)?.length, 1);
   assert.ok(await warning.evaluate((node) => node.scrollWidth <= node.clientWidth));
   await search.fill("review-patch");
   await options.filter({ hasText: "/review-patch" }).waitFor();
@@ -6790,7 +6790,7 @@ journey("unreadable library pack files stay visible on the matching tabs with am
 
     const tabs = [
       ["hooks", "Pack hook files Packdeck could not read", "Pack hook files could not be read", "No hooks yet"],
-      ["mcp", "Pack MCP server files Packdeck could not read", "Pack tool server files could not be read", "No tool servers here yet"],
+      ["mcp", "Pack tool server files Packdeck could not read", "Pack tool server files could not be read", "No tool servers here yet"],
       ["commands", "Pack command files Packdeck could not read", "Pack command files could not be read", "No commands here yet"],
       ["agents", "Pack subagent files Packdeck could not read", "Pack subagent files could not be read", "No subagents here yet"],
     ] as const;
@@ -6818,7 +6818,7 @@ journey("unreadable library pack files stay visible on the matching tabs with am
 
     await hubTab(page, "mcp").click();
     await page.locator("#content").getByText("notes").first().waitFor();
-    assert.equal(await page.getByRole("region", { name: "Pack MCP server files Packdeck could not read" }).count(), 0);
+    assert.equal(await page.getByRole("region", { name: "Pack tool server files Packdeck could not read" }).count(), 0);
 
     await hubTab(page, "commands").click();
     const cmdRegion = page.getByRole("region", { name: "Pack command files Packdeck could not read" });

@@ -88,6 +88,7 @@ export function Library() {
   const typeCounts = useTypeCounts()
   const ready = Boolean(state.data)
   const kind = isLibraryKind(hubTab) ? hubTab : null
+  const unreadLibrary = !ready && kind !== null
   const matrix = ready && kind !== null && layout === "matrix"
   const entries = useLibraryEntries(kind ?? "skills")
   const shown = React.useMemo(() => shownEntries(entries, { query: deferred, filters, onlyOn }), [entries, deferred, filters, onlyOn])
@@ -102,14 +103,15 @@ export function Library() {
     const files = unreadPackFilesForTab(unreadPackFiles, tab)
     return files.length ? unreadPackTitle(files) : ""
   }
+  const snapCount = (id: LibraryKind, n: number) => ready ? n : id === hubTab || id === "skills" || id === "hooks" ? null : 0
   const types = typeButtons({
     counts: {
-      // Without a snapshot, snapshot-backed counts are not known; Plugins and Instructions still read their own files.
-      skills: ready ? packs.reduce((n, pack) => n + pack.skills.length, 0) : null,
-      hooks: ready ? hooks.length : null,
-      agents: ready ? subagents.length : null,
-      mcp: ready ? mcpServers.length : null,
-      commands: ready ? commands.length : null,
+      // Without a snapshot, only Skills, Hooks and the open type stay (with unknown counts); Plugins and Instructions still read their own files.
+      skills: snapCount("skills", packs.reduce((n, pack) => n + pack.skills.length, 0)),
+      hooks: snapCount("hooks", hooks.length),
+      agents: snapCount("agents", subagents.length),
+      mcp: snapCount("mcp", mcpServers.length),
+      commands: snapCount("commands", commands.length),
       // Until they are read these two take no button, so none comes and goes.
       "native-plugins": typeCounts ? typeCounts.plugins : 0, instructions: typeCounts ? typeCounts.instructions : 0,
     },
@@ -140,10 +142,10 @@ export function Library() {
         <div className="mx-auto w-full max-w-[900px] px-8 pt-[26px] pb-3 max-[700px]:pr-4">
           <div className="flex items-center gap-2">
             <ScreenHeading className="mr-auto text-2xl">Library</ScreenHeading>
-            <Button id="open-add" variant="brand" className={MEDIUM} aria-label="Add link or folder" title="Review a link or local folder" onClick={actions.startAdd}><PlusIcon data-icon="inline-start" />Add</Button>
+            <Button id="open-add" variant={unreadLibrary ? "outline" : "brand"} className={MEDIUM} aria-label="Add link or folder" title="Review a link or local folder" onClick={actions.startAdd}><PlusIcon data-icon="inline-start" />Add</Button>
           </div>
           <div className="mt-4 flex gap-2">
-            <SearchBox kind={hubTab} pending={query !== deferred} />
+            {unreadLibrary ? null : <SearchBox kind={hubTab} pending={query !== deferred} />}
             <ViewMenu kind={kind} ready={ready} anyPackOn={() => packs.some((pack) => packSwitchState(pack, installed, enabled).onCount > 0)} />
           </div>
           <div className="mt-3 flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1.5">

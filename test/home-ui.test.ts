@@ -890,6 +890,12 @@ test("after a failed check the Library says it could not read the library, whate
 
     await failedCheck();
     assert.equal(doc.querySelector('[data-testid="library-unread"]')!.textContent, "Packdeck could not read your libraryYour skills, hooks and tool servers show here once it can.Try again", type);
+    assert.equal(Boolean(doc.querySelector("#skills-search")), false, `no unusable search box while snapshot failed under ${type}`);
+    const addButton = doc.querySelector<HTMLButtonElement>("#open-add");
+    assert.ok(addButton && !addButton.className.includes("bg-brand"), `Add stays outline beside filled Try again under ${type}`);
+    const shownTabs = [...doc.querySelectorAll('[data-focus-key^="hub-tab:"]')].map((node) => node.getAttribute("data-focus-key")!.slice("hub-tab:".length));
+    const expectedTabs = ["skills", "hooks", ...(type === "agents" || type === "mcp" || type === "commands" ? [type] : [])];
+    assert.deepEqual(shownTabs, expectedTabs, `only Skills, Hooks and the open type stay while snapshot failed under ${type}`);
     assert.equal([...doc.querySelectorAll('[data-focus-key^="hub-tab:"]')].some((node) => /\d/.test(node.textContent ?? "")), false, `no type button shows a count under ${type}`);
     assert.doesNotMatch(doc.querySelector("#content")!.textContent ?? "", /No (skills|hooks|subagents|tool servers|commands)|0 /, `no empty library or zero count under ${type}`);
     assert.ok(!itemPanel(doc), `no item stays open under ${type}`);

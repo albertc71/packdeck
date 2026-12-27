@@ -817,6 +817,7 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
       tab: "hooks" | "mcp" | "commands" | "agents";
       file: string;
       region: string;
+      items?: string;
       emptyHeading: string;
       forbiddenEmpty: string;
     }> = [
@@ -830,7 +831,8 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
       {
         tab: "mcp",
         file: ".mcp.json",
-        region: "Pack MCP server files Packdeck could not read",
+        region: "Pack tool server files Packdeck could not read",
+        items: "tool servers",
         emptyHeading: "Pack tool server files could not be read",
         forbiddenEmpty: "No tool servers here yet",
       },
@@ -838,6 +840,7 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
         tab: "commands",
         file: "commands/deploy.md",
         region: "Pack command files Packdeck could not read",
+        items: "commands",
         emptyHeading: "Pack command files could not be read",
         forbiddenEmpty: "No commands here yet",
       },
@@ -858,6 +861,7 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
       await waitForDom(doc, `${spec.tab} notice`, () => doc.querySelector(`section[aria-label="${spec.region}"]`));
       const region = doc.querySelector<HTMLElement>(`section[aria-label="${spec.region}"]`)!;
       assert.match(region.textContent ?? "", /1 pack file could not be read\./);
+      if ("items" in spec && spec.items) assert.ok(region.textContent?.includes(`Any ${spec.items} from it are missing here.`), `${spec.tab} notice uses Library item wording`);
       assert.ok(region.textContent?.includes("team-pack"), `${spec.tab} notice names pack`);
       assert.ok(region.textContent?.includes(spec.file), `${spec.tab} notice names file`);
       assert.match(region.textContent ?? "", /permission denied, (?:EACCES|EPERM)/);
@@ -882,7 +886,7 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
     assert.ok(doc.querySelector('section[aria-label="Pack hook files Packdeck could not read"]'), "Hooks still warns for hooks/hooks.json");
 
     for (const [tab, region, itemText] of [
-      ["mcp", "Pack MCP server files Packdeck could not read", "notes"],
+      ["mcp", "Pack tool server files Packdeck could not read", "notes"],
       ["commands", "Pack command files Packdeck could not read", "/deploy"],
       ["agents", "Pack subagent files Packdeck could not read", "tester"],
     ] as const) {
