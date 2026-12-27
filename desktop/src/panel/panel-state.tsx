@@ -75,6 +75,9 @@ export type LinkedSkillOff = { pack: string; path: string; name: string; harness
 // How long Undo stays, and the longest a held one stays once let go.
 export const UNDO_MS = 6000
 export const HEALTH_SETTLE_MS = 1000
+// Notices above every screen name these folders, unlike skill folders named only in the library.
+const namedFolders = (unopened: Snapshot["unopenedFolders"] = []) =>
+  unopened.filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder).map((folder) => folder.path)
 // The opposite switch goes through the same actions as any switch, so it meets the same preview and refusals.
 // until is set once the switch is done, so the time runs on when the message moves in or out of an open skill panel.
 export type Undo = { text: string; until?: number; back?: { profiles: ProfileSwitch[] } | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean } }
@@ -745,10 +748,11 @@ function usePanelState() {
   // answer older than the library on screen is dropped, and the rows it would replace stay until the next one.
   React.useEffect(() => {
     if (state.busy || !state.data) return
+    const namedAtRead = namedFolders(state.data.unopenedFolders)
     let current = true
     const timer = setTimeout(() => {
       request("packdeck.doctor", { folders: false }).then(
-        (report: HealthReport) => { if (current) keep({ health: { report, error: "" } }) },
+        (report: HealthReport) => { if (current) keep({ health: { report, error: "", namedAtRead } }) },
         (error: unknown) => { if (current) keep({ health: { report: null, error: (error as Error)?.message || String(error) } }) },
       )
     }, HEALTH_SETTLE_MS)
@@ -1069,8 +1073,7 @@ function usePanelState() {
   // The first minute's last screen lists the reload steps itself, so they are not counted a second time.
   const needs = React.useMemo(() => homeNeeds({
     clashes: state.data?.clashes ?? [], parts, dedupe, reload: state.reload, health: state.health, mcpServers, noProfile: !profiles.length,
-    // The notices above every screen name these already.
-    named: (unopened ?? []).filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder).map((folder) => folder.path),
+    named: namedFolders(unopened),
     packTitle: (id) => { const pack = packMap.get(id); return pack && packTitle(pack) }, reloadShown: firstDoneShown,
     versions: (clash) => clashVersions(clash, profiles, { memberSkills, hooks, subagents, mcpServers, commands, parts }),
   }), [state.data, parts, dedupe, state.reload, state.health, firstDoneShown, packMap])

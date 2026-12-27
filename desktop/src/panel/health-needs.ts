@@ -13,7 +13,7 @@ export type HealthRow =
   | { id: string; kind: "unchecked"; title: string; detail: string }
 export type HealthNeed = HealthRow | { id: string; kind: "smaller"; title: string; detail: string; rows: HealthRow[] }
 
-export type Health = { report: HealthReport | null; error: string }
+export type Health = { report: HealthReport | null; error: string; namedAtRead?: string[] }
 
 function grouped<T>(items: T[], key: (item: T) => string): T[][] {
   const groups = new Map<string, T[]>()
@@ -51,7 +51,7 @@ export const covers = (folder: string, file: string) => file === folder || file.
 // agent in the open: a credential or a file that was not checked is never behind a press. Before the first profile the
 // first screen's own grid shows which agent has which skill, and its button is the way to share them.
 export function healthNeeds({ health, mcpServers, named = [], noProfile = false }: { health: Health; mcpServers: McpServerRecord[]; named?: string[]; noProfile?: boolean }): HealthNeed[] {
-  const { report, error } = health
+  const { report, error, namedAtRead = [] } = health
   if (error) return [{ id: "unchecked", kind: "unchecked", title: "Packdeck could not look for problems", detail: error }]
   if (!report) return []
   const unseen = grouped(noProfile ? [] : report.skippedFolders, (item) => item.harness).map((folders) => {
@@ -71,7 +71,9 @@ export function healthNeeds({ health, mcpServers, named = [], noProfile = false 
   const largestFirst = <T extends { size: number }>(items: T[]) => [...items].sort((a, b) => b.size - a.size)
   const [firstUnseen, ...moreUnseen] = largestFirst(unseen).map(({ row }) => row)
   const [firstClipped, ...moreClipped] = largestFirst(clipped).map(({ row }) => row)
-  const files = report.unread.filter(({ path }) => !named.some((folder) => covers(folder, path))).map(({ file }) => file)
+  // While the next check runs, a folder that just reopened must not turn its old notice into a new warning.
+  const covered = [...named, ...namedAtRead]
+  const files = report.unread.filter(({ path }) => !covered.some((folder) => covers(folder, path))).map(({ file }) => file)
   const rows: HealthNeed[] = [
     ...(firstUnseen ? [firstUnseen] : []),
     ...secretRow(report, mcpServers),

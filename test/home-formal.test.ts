@@ -102,7 +102,8 @@ test("bounded check: each thing that needs the person is in exactly one row, and
 
 // Intent: the approved plan for health problems on Home. "Each row says the problem, the agent and one next step; the rest
 // folds into one row", and tool servers and warnings stay visible. The review of that change asked that skills an agent
-// cannot see wait for the first profile, since the first screen shows and settles the same.
+// cannot see wait for the first profile, since the first screen shows and settles the same. The closed-folder journey
+// also requires that reopening a folder never moves its old notice into the count while the next check is pending.
 test("bounded check: each health problem is in exactly one row, and a credential, an unread file or anything Home listed before is never folded", () => {
   const missed = (harness: HealthReport["skippedFolders"][number]["harness"], display: string, folder: string, skills: string[]) =>
     ({ harness, display, rootId: folder, folder, skills, skillCount: skills.length, readBy: ["Claude Code"] });
@@ -119,12 +120,13 @@ test("bounded check: each health problem is in exactly one row, and a credential
   const none = { clashes: [], parts: [], reload: [] };
   const text = (items: unknown[]) => items.map((item) => JSON.stringify(item)).sort();
   let cases = 0;
-  for (const skippedFolders of subsets(folders)) for (const clippedDescriptions of subsets(descriptions)) for (const findings of subsets(secrets)) for (const files of subsets(unread)) for (const named of [[], ["/home/me/.codex"]]) for (const already of [none, before]) for (const noProfile of [false, true]) {
+  for (const skippedFolders of subsets(folders)) for (const clippedDescriptions of subsets(descriptions)) for (const findings of subsets(secrets)) for (const files of subsets(unread))
+    for (const namedAtRead of [[], ["/home/me/.cursor"]]) for (const named of [[], ["/home/me/.codex"]]) for (const already of [none, before]) for (const noProfile of [false, true]) {
     cases++;
     const report: HealthReport = { readOnly: true, scanned: { mcpServers: 0, skills: 0, linkFolders: 0 }, summary: { error: 0, warning: 0, info: 0 }, findings, skippedFolders, clippedDescriptions, unread: files };
     const shared = { ...already, dedupe: undefined, packTitle: () => undefined };
     const listed = homeNeeds(shared);
-    const needs = homeNeeds({ ...shared, health: { report, error: "" }, named, noProfile });
+    const needs = homeNeeds({ ...shared, health: { report, error: "", namedAtRead }, named, noProfile });
     assert.deepEqual(needs.slice(0, listed.length), listed, "what Home listed before stays first and in the open");
     const added = needs.slice(listed.length) as HealthNeed[];
     const open = added.filter((need): need is HealthRow => need.kind !== "smaller"), folds = added.flatMap((need) => (need.kind === "smaller" ? [need.rows] : []));
@@ -135,14 +137,15 @@ test("bounded check: each health problem is in exactly one row, and a credential
     assert.deepEqual(text(rows.flatMap((need) => (need.kind === "clipped" ? need.skills : []))), text(clippedDescriptions));
     assert.deepEqual(text(open.flatMap((need) => (need.kind === "secret" ? need.servers.flatMap(({ server, project, fields }) => fields.map((field) => ({ server, field, project }))) : []))),
       text(findings.map(({ server, field, project }) => ({ server, field, project }))));
-    assert.deepEqual(open.flatMap((need) => (need.kind === "unread" ? need.files : [])), files.filter(({ file }) => !(named.length && file.startsWith("~/.codex/"))).map(({ file }) => file));
+    const visible = files.filter(({ file }) => !(named.length && file.startsWith("~/.codex/")) && !(namedAtRead.length && file.startsWith("~/.cursor/")));
+    assert.deepEqual(open.flatMap((need) => (need.kind === "unread" ? need.files : [])), visible.map(({ file }) => file));
 
     // One row an agent and problem: the first of each kind in the open, and the fold only when it hides two or more.
     const further = Math.max(0, new Set(noProfile ? [] : skippedFolders.map((item) => item.harness)).size - 1) + Math.max(0, new Set(clippedDescriptions.map((item) => item.harness)).size - 1);
     assert.deepEqual(folds.map((fold) => fold.length), further > 1 ? [further] : []);
     assert.ok(folds.flat().every((need) => need.kind === "unseen" || need.kind === "clipped"));
   }
-  assert.equal(cases, 16 * 8 * 8 * 4 * 2 * 2 * 2);
+  assert.equal(cases, 16 * 8 * 8 * 4 * 2 * 2 * 2 * 2);
 });
 
 test("bounded check: settling a clash leaves the skill only in the kept profile and takes nothing else away", () => {
