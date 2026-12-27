@@ -1517,13 +1517,7 @@ function execPartToHookEntry(
     host: hookPart.host,
   });
   const safeBytes = Buffer.byteLength(display.summary, "utf8");
-  const written = kind === "command" && (harness === "claude" || harness === "codex" || harness === "antigravity" || harness === "grok")
-    ? targetEntry(hookPart, harness === "grok" ? "claude" : harness)
-    : null;
-  const writtenCommand = written && !("reason" in written) && typeof written.entry.command === "string"
-    ? written.entry.command
-    : undefined;
-  const target = hookPart.host ?? writtenCommand ?? hookPart.command;
+  const target = hookPart.host ?? hookPart.command;
   return {
     id: `${profileName ? `profile:${profileName}` : `lib:${packId}`}:hook:${harness}:${hookPart.id}`,
     identityKey: hookIdentityKey(
@@ -1531,6 +1525,7 @@ function execPartToHookEntry(
       matcher,
       kind,
       target,
+      kind === "command" ? hookPart.launch : undefined,
     ),
     kind: "hook",
     name: display.name,
