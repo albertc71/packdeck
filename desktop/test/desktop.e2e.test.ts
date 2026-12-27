@@ -4586,6 +4586,39 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   await shot(page, "live-build-history");
 });
 
+// A long hook command left only a few pixels for its explanation on Home. Shadowed items and Grok plugin names use the same layout.
+journey("Home gives duplicate, shadowed and plugin explanations room below long names", { timeout: 90_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const command = "node ~/.local/share/engineering/automation/release/hooks/checkProductionDeploymentPermissions.mjs";
+  const hooks = { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] };
+  const enabledPlugins = { "pd-production-release-review@packdeck": true };
+  const folder = path.join(env.PACKDECK_GROK_HOME!, "hooks");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "guard.json"), JSON.stringify({ hooks }));
+  fs.writeFileSync(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), JSON.stringify({ hooks, enabledPlugins }));
+  const skill = "production-release-readiness-checklist-for-database-migrations";
+  writeSkill(env.PACKDECK_PI_SKILLS!, skill, "Review database changes before release.");
+  writeSkill(env.PACKDECK_AGENTS_SKILLS!, skill, "Check that migrations can be rolled back.");
+  engineFromEnv(env).createProfile("Work");
+
+  const { page } = await launch(root, env);
+  await click(page, "Show duplicates");
+  const details = page.getByTestId("dedupe-details");
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [1180, 760]) {
+    await page.setViewportSize({ width, height: 760 });
+    await settled(page);
+    const available = await details.evaluate(el => el.clientWidth);
+    for (const reason of [/is active in both/, /shadows .* for skill/, /Claude plugin slug/]) {
+      const explanation = await details.getByText(reason).boundingBox();
+      assert.ok(explanation && explanation.width > available / 2, `${reason} gets most of the row at ${width}px, not a narrow column`);
+    }
+    const needs = page.getByRole("list", { name: "Needs you" });
+    assert.ok(await needs.evaluate(el => el.scrollWidth <= el.clientWidth), `the full command fits at ${width}px`);
+  }
+});
+
 // Offline harness SVG icons (Copilot, Kimi, OpenCode), live-detected Infinitary harnesses
 // in Sidebar and Settings with plain-English switching and .agents sharing explanations, Grok dedupe mode setting,
 // Skills | Hooks | Subagents hub switcher with Deduplicate banner, Hook Inspector (Overview, hash-bound Approve/Deny,
