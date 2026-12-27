@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import type { TrayCommand } from "../desktop/src/tray.ts";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes } from "../src/paths.ts";
+import { passesThrough } from "./agent-folders.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
+import { fixtures, markProfileConfirmed, panelWindow, profileSwitch, waitForDom } from "./panel-setup.ts";
+
+// A direct switch once showed four ready beside the error about Codex closing. The first error must reflect the
+// remaining agents, whether or not the panel hears about the file change. VISION.md: failures are named, never guessed.
+for (const action of ["on", "off", "use only"]) {
+  for (const event of ["none", "during write", "during read"]) {
+    test(`direct profile ${action}: Home and the sidebar reflect the closed folder at refusal, notification: ${event}`, {
+      skip: readsEverything || passesThrough,
+    }, async (t) => {
+      const { dom, dir, mount } = panelWindow(t);
+      const doc = dom.window.document;
+      const homes = defaultHomes(dir);
+      for (const home of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(home, { recursive: true });
+      const settings = path.join(homes.codex, "config.toml");
+      let notify: (change: { paths: string[]; at: number }) => void;
+      let tray: (command: TrayCommand) => void;
+      dom.window.packdeckWatch = { onChange(listener) { notify = listener; return () => {}; } };
+      dom.window.packdeckTray = { onCommand(listener) { tray = listener; return () => {}; }, takePending: async () => [] };
+      let switching = false;
+      let reopen: (() => void) | undefined;
+      const engine = openEngine({
+        home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false,
+        beforeWrite(file) {
+          if (!switching || reopen || file !== settings) return;
+          reopen = denyRead(homes.codex);
+          if (event === "during write") notify({ paths: [file], at: Date.now() });
+        },
+      });
+      const requests = createPanelRequests(engine);
+      const pack = engine.add(path.join(fixtures, "matt"));
+      for (const [name, skill] of [["Daily", "tdd"], ["Release", "grill-with-docs"]]) {
+        engine.createProfile(name);
+        engine.addToProfile(name, pack.id, skill);
+        markProfileConfirmed(dom, requests, name);
+      }
+      engine.on("Daily");
+      if (action === "off") engine.on("Release");
+      let refusal = "";
+      mount(async (name, input) => {
+        if (name === "packdeck.profile.switch" || name === "packdeck.profile.use") {
+          switching = true;
+          try { return requests[name](input); }
+          catch (error) { refusal = (error as Error).message; throw error; }
+        }
+        if (name === "packdeck.snapshot" && switching && event === "during read") {
+          switching = false;
+          notify({ paths: [settings], at: Date.now() });
+        }
+        return requests[name](input);
+      });
+      const sidebar = () => doc.querySelector('[role="complementary"] button[aria-label*="agents ready"]')?.getAttribute("aria-label");
+      const home = () => doc.querySelector("#content h1 + p")?.textContent;
+      await waitForDom(doc, "Home with both switches", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="profile-switch:Release"]'));
+      assert.equal(sidebar(), "4 agents ready");
+      assert.match(home()!, /in all 4 agents/);
+      try {
+        if (action === "use only") tray!({ kind: "use", name: "Release", exclusive: true });
+        else profileSwitch(doc, "Release").click();
+        await waitForDom(doc, "the first error", () => {
+          const error = doc.querySelector("#messages .error .text");
+          if (!error) return false;
+          assert.ok(reopen && refusal.includes(homes.codex), refusal);
+          assert.equal(error.textContent, refusal);
+          assert.equal(sidebar(), "3 agents ready, 1 can't open: Codex");
+          assert.match(home()!, /in all 3 agents/);
+          assert.equal(profileSwitch(doc, "Daily").getAttribute("aria-checked"), "true");
+          assert.equal(profileSwitch(doc, "Release").getAttribute("aria-checked"), String(action === "off"));
+          assert.ok(!doc.querySelector('[data-testid="undo-message"]'));
+          return true;
+        });
+      } finally {
+        reopen?.();
+      }
+    });
+  }
+}
