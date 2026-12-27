@@ -13,7 +13,7 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { agentFiles, agentFolders } from "./agent-folders.ts";
-import { linearSpec } from "./mcp-translate-fixture.ts";
+import { linearSpec, linearUrl } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const inHome = (home: string, folder: string) => path.join(home, ...folder.split("/"));
@@ -173,6 +173,40 @@ test("a tool server translated into a folder that was then emptied is taken out 
   putBack();
   engine.restore();
   assert.deepEqual([...agentFiles(home)].filter(([file]) => file.startsWith(".codex/")), [...original].filter(([file]) => file.startsWith(".codex/")));
+});
+
+// A finding of the review of this change: a translation still made a settings file in the emptied folder, which then no
+// longer read as emptied, so the next switch or Restore lost the record of what is in the real one.
+test("a tool server translated for every agent is not written in an emptied folder, which the preview names, and Restore leaves nothing behind once its files are back", (t) => {
+  const targets: Record<string, string[]> = { ".claude": ["claude"], ".codex": ["codex"], ".grok": ["grok"], ".gemini": ["antigravity", "gemini-cli"], ".config/opencode": ["opencode"] };
+  const all = Object.values(targets).flat().sort();
+  for (const [folder, harnesses] of Object.entries(targets)) {
+    const { home, engine, original } = prepared(t);
+    const at = inHome(home, folder);
+    engine.toggleInstalledSkill({ packId: "installed:opencode", relativePath: "migrations", enabled: false });
+    const before = agentFiles(home, [folder]);
+    const putBack = dropOut(at);
+    const preview = engine.previewMcpTranslation(linearSpec);
+    assert.deepEqual(preview.skipped.filter(({ harness }) => harnesses.includes(harness)), harnesses.map((harness) => ({ harness, reason: `Packdeck found ${at} empty` })), folder);
+    engine.applyMcpTranslation(linearSpec, preview.sha256);
+    assert.deepEqual(preview.writes.map(({ harness }) => harness).sort(), all.filter((harness) => !harnesses.includes(harness)), folder);
+    assert.notDeepEqual(agentFiles(home, [folder]), before, `the other agents get the server beside ${folder}`);
+    assert.equal(saidEmpty(engine.on("Release").effects).length, 1, folder);
+    putBack();
+    engine.restore();
+    const own = (files: Map<string, string>) => [...files].filter(([file]) => file.startsWith(`${folder}/`));
+    const restored = agentFiles(home);
+    assert.deepEqual(own(restored), own(original), folder);
+    assert.deepEqual([...restored].filter(([, text]) => text.includes(linearUrl)), [], `the server is gone from the other agents beside ${folder}`);
+  }
+});
+
+test("a tool server is translated into an empty folder Packdeck has nothing in on record", (t) => {
+  const { home, engine } = prepared(t, false);
+  clear(path.join(home, ".codex"));
+  const { sha256 } = engine.previewMcpTranslation(linearSpec);
+  engine.applyMcpTranslation(linearSpec, sha256);
+  assert.deepEqual(fs.readdirSync(path.join(home, ".codex")), ["config.toml"]);
 });
 
 // The copy alone is on record: in Grok Build's folder when a switch published it and could go no further, and in
