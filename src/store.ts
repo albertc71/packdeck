@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { insideClosed, isLeftOut, type ClosedFolder } from "./closed-folders.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
+import { splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
 import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
@@ -769,6 +770,27 @@ function resolveRef(git: string, refpath: string): {
     return { ref: parts[0], subpath: rest || null, commit: true, refKind: "commit", refAmbiguous: false };
   }
   throw new PackdeckError(`no branch ${refpath}`);
+}
+
+// The source to add for a link that ends in a "#" part: GitHub's link to that version when the repository has it, and
+// otherwise the link without the part, which is named so the person can be told. A link that already names a version
+// keeps it. A source saved with its part was fetched without it, so giving that text again changes nothing.
+export function sourceWithVersion(home: string, source: string): { source: string; ignoredLinkPart?: string } {
+  const parsed = parseSource(source);
+  const { link, part } = splitLinkPart(source);
+  if (!parsed.git || part === undefined) return { source };
+  if (loadPacks(home).some((pack) => pack.source === source)) return { source, ignoredLinkPart: part };
+  if (!parsed.refpath) {
+    const version = versionInPart(part);
+    const named = () => {
+      const { heads, tags } = listedRefs(parsed.git!);
+      const [, kind, short] = /^refs\/(heads|tags)\/(.+)$/.exec(version) ?? [];
+      return kind ? (kind === "heads" ? heads : tags).has(short) : heads.has(version) || tags.has(version);
+    };
+    const saved = /^[0-9a-f]{40}$/i.test(version) || named() ? versionLink(repoIdOf(parsed.git), version) : null;
+    if (saved) return { source: saved };
+  }
+  return { source: link, ignoredLinkPart: part };
 }
 
 function skillFolder(subpath: string | null): string | null {

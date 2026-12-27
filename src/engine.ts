@@ -124,6 +124,7 @@ import {
   scanInstalled,
   collectingSettingsErrors,
   type LibraryReads,
+  sourceWithVersion,
   LinkedSkillKept,
   StopNotConfirmed,
   withoutGoneSkills,
@@ -1357,7 +1358,7 @@ export function openEngine(options: EngineOptions) {
   };
   const engine = {
     codePlugins: () => code.list(),
-    add(source: string, skillFolders: string[] = []) {
+    add(source: string, skillFolders: string[] = []): PackRecord & { ignoredLinkPart?: string } {
       if (isBuiltinSource(source)) {
         if (skillFolders.length > 0) throw new PackdeckError("a built-in pack is added whole; it takes no --skills");
         return addBuiltinPack(options.home, source);
@@ -1365,7 +1366,9 @@ export function openEngine(options: EngineOptions) {
       const parsed = parseSource(source);
       assertOn(`link-source:${parsed.local === null ? "github" : "folder"}`, "Links from this kind of source");
       checkImportSlot(options.home, parsed.id, reservedRoots, "locked");
-      return addPackAtomic(options.home, source, skillFolders);
+      const { source: chosen, ignoredLinkPart } = sourceWithVersion(options.home, source);
+      const pack = addPackAtomic(options.home, chosen, skillFolders);
+      return ignoredLinkPart === undefined ? pack : { ...pack, ignoredLinkPart };
     },
     stageMix(name: string, profiles: string[]) {
       return shownDraft(stageMix(options.home, options.homes.skillRoots, name, profiles));
