@@ -194,8 +194,8 @@ test("bounded check: every interpreter command rejected by sh for an unclosed qu
       null,
       anyLauncher ? null : [nodeProgram],
     );
-  const emitControls = [["hi"], [], ["hi\\"], ["hi", "#"], ["hi", "#", "dont\nhi"]].map((argv) => packFor(argv, false));
-  const listControls = [["hi"], [], ["hi\\"], ["hi", "#"], ["hi", "#", "dont\nhi"]].map((argv) => packFor(argv, true));
+  const emitControls = [["hi"], [], ["hi\\"], ["hi", "#", "dont\nhi"]].map((argv) => packFor(argv, false));
+  const listControls = [["hi"], [], ["hi\\"], ["hi", "#", "dont\nhi"]].map((argv) => packFor(argv, true));
 
   const unclosedCases = [
     `node ~/plain.mjs "hi`,
@@ -215,10 +215,19 @@ test("bounded check: every interpreter command rejected by sh for an unclosed qu
     `node ~/plain.mjs 'it'\\''s`,
     `node ~/plain.mjs "hi" "`,
     `node ~/plain.mjs hi # don't\n'hi`,
-    `node ~/plain.mjs hi #"`,
     `node ~/plain.mjs hi#"`,
   ];
-  for (const cmd of unclosedCases) {
+  const extraChecked = spawnSync(
+    "/bin/sh",
+    ["-c", 'for cmd do /bin/sh -nc "$cmd" >/dev/null 2>&1; printf "%d\\n" "$?"; done', "sh", ...unclosedCases],
+    { env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8" },
+  );
+  assert.equal(extraChecked.status, 0, extraChecked.stderr);
+  const extraCodes = extraChecked.stdout.trim().split("\n").map(Number);
+  assert.equal(extraCodes.length, unclosedCases.length);
+  for (let i = 0; i < unclosedCases.length; i += 1) {
+    assert.notEqual(extraCodes[i], 0, `expected sh -nc to reject ${JSON.stringify(unclosedCases[i])}`);
+    const cmd = unclosedCases[i];
     const emitId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: cmd, argv: null }, home, { home: hookHome });
     const listId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: cmd, argv: null }, home, { anyLauncher: true, home: hookHome });
     for (const pack of emitControls) assert.equal(sameContent(emitId, pack), false, `emission matched ${JSON.stringify(cmd)}`);
@@ -237,6 +246,18 @@ test("bounded check: every interpreter command rejected by sh for an unclosed qu
   ] as const) {
     const emitId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: cmd, argv: null }, home, { home: hookHome });
     assert.equal(sameContent(emitId, expected), true, `valid control ${JSON.stringify(cmd)} must still match`);
+  }
+
+  // A valid command with an apostrophe inside a # comment must still match its other home-folder spelling.
+  const tildeComment = `node ~/plain.mjs hi # don't skip`;
+  const fullComment = `node '${plainScript.replaceAll("'", `'\\''`)}' hi # don't skip`;
+  for (const cmd of [tildeComment, fullComment]) {
+    assert.equal(spawnSync("/bin/sh", ["-nc", cmd], { env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8" }).status, 0, `expected sh -nc to accept ${JSON.stringify(cmd)}`);
+  }
+  for (const anyLauncher of [false, true]) {
+    const left = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: tildeComment, argv: null }, home, { anyLauncher, home: hookHome });
+    const right = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: fullComment, argv: null }, home, { anyLauncher, home: hookHome });
+    assert.equal(sameContent(left, right), true, `comment apostrophe spellings must still match (anyLauncher=${anyLauncher})`);
   }
 });
 
