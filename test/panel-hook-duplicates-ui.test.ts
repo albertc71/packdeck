@@ -100,8 +100,8 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   assert.match(said(), /Deduplication applied\. 1 duplicate load and 0 shadowed items remain\. Open Home to see why\./);
 });
 
-test("the Hooks list and Inspector never mark a pack hook as active in Antigravity for an event Antigravity lacks", async (t) => {
-  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+test("the Library and hook panel never mark a pack hook as active in Antigravity for an event Antigravity lacks", async (t) => {
+  const { dir, requests, doc, refresh, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
   }));
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };
@@ -127,37 +127,34 @@ test("the Hooks list and Inspector never mark a pack hook as active in Antigravi
   const preHook = packHooks.find((item) => item.rawEvent === "PreToolUse")!;
   const promptHook = packHooks.find((item) => item.rawEvent === "UserPromptSubmit")!;
 
+  await showDetails(doc);
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
-  const known = ["Duplicate load", "Duplicate, not loaded"];
-  const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((badge) => badge.textContent!.trim()).filter((text) => known.includes(text));
-  const duplicateSection = () => [...doc.querySelectorAll(".inspector-drawer section")].find((item) => item.textContent!.includes("Duplicate / shadow status"));
+  const known = ["Loads twice", "Another copy runs instead"];
+  const row = (id: string) => doc.querySelector<HTMLElement>(`[data-hook-id="${id}"]`);
+  const says = (part: HTMLElement | null) => known.filter((words) => part?.textContent?.includes(words));
 
-  button("Refresh").click();
-  await until("supported PreToolUse hook shows Duplicate, not loaded", () => badges(`.hook-card[data-hook-id="${preHook.id}"]`).includes("Duplicate, not loaded"));
-  assert.deepEqual(badges(`.hook-card[data-hook-id="${promptHook.id}"]`), []);
+  await refresh();
+  await until("supported PreToolUse hook shows Another copy runs instead", () => says(row(preHook.id)).includes("Another copy runs instead"));
+  assert.deepEqual(says(row(promptHook.id)), []);
 
-  doc.querySelector<HTMLButtonElement>(`.hook-card[data-hook-id="${promptHook.id}"] [data-focus-key="hook-inspect:${promptHook.id}"]`)!.click();
-  await waitForDom(doc, "Inspector opens for UserPromptSubmit hook", () => doc.querySelector('[data-testid="hook-overview"]'));
-  assert.deepEqual(badges(".inspector-drawer"), []);
-  assert.ok(!duplicateSection(), "UserPromptSubmit Inspector should have no Duplicate / shadow status section");
-  button("Close inspector").click();
-  await waitForDom(doc, "Inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  const promptPanel = await openItem(doc, row(promptHook.id));
+  assert.deepEqual(says(promptPanel), []);
+  assert.doesNotMatch(promptPanel.textContent ?? "", /Not loaded in/);
+  await closePanel(doc);
 
   write(claude, JSON.stringify({
     hooks: {
       UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo prompt-ui" }] }],
     },
   }));
-  button("Refresh").click();
-  await until("UserPromptSubmit hook shows Duplicate, not loaded for Claude Code", () => badges(`.hook-card[data-hook-id="${promptHook.id}"]`).includes("Duplicate, not loaded"));
-  doc.querySelector<HTMLButtonElement>(`.hook-card[data-hook-id="${promptHook.id}"] [data-focus-key="hook-inspect:${promptHook.id}"]`)!.click();
-  await waitForDom(doc, "Inspector shows duplicate section for Claude Code", duplicateSection);
-  assert.deepEqual(badges(".inspector-drawer"), ["Duplicate, not loaded"]);
-  const detailText = duplicateSection()!.textContent!;
+  await refresh();
+  await until("UserPromptSubmit hook shows Another copy runs instead for Claude Code", () => says(row(promptHook.id)).includes("Another copy runs instead"));
+  const claudePanel = await openItem(doc, row(promptHook.id));
+  assert.deepEqual(says(claudePanel), ["Another copy runs instead"]);
+  const detailText = claudePanel.textContent ?? "";
   assert.match(detailText, /Not loaded in claude, grok, where the same hook is already active from claude/);
   assert.doesNotMatch(detailText, /\b(?:antigravity|gemini)\b/);
-  button("Close inspector").click();
-  await waitForDom(doc, "Inspector closes after Claude check", () => !doc.querySelector(".inspector-drawer"));
+  await closePanel(doc);
 });

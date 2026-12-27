@@ -889,7 +889,9 @@ test("after a failed check the Library says it could not read the library, whate
     assert.deepEqual(working.map((control) => control.getAttribute("aria-label") ?? control.textContent), [], `every switch and Allow waits for the check under ${type}`);
 
     await failedCheck();
-    assert.equal(doc.querySelector("#content")!.textContent, "Packdeck could not read your libraryYour skills, hooks and tool servers show here once it can.Try again", type);
+    assert.equal(doc.querySelector('[data-testid="library-unread"]')!.textContent, "Packdeck could not read your libraryYour skills, hooks and tool servers show here once it can.Try again", type);
+    assert.equal([...doc.querySelectorAll('[data-focus-key^="hub-tab:"]')].some((node) => /\d/.test(node.textContent ?? "")), false, `no type button shows a count under ${type}`);
+    assert.doesNotMatch(doc.querySelector("#content")!.textContent ?? "", /No (skills|hooks|subagents|tool servers|commands)|0 /, `no empty library or zero count under ${type}`);
     assert.ok(!itemPanel(doc), `no item stays open under ${type}`);
     pass();
     press("read-again");
