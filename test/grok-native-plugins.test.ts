@@ -130,6 +130,21 @@ test("Grok Build inherits Claude’s user settings by name only before import, e
   }
 });
 
+// The README promises a filename and reason even when Grok is the only reader of this settings file.
+test("Grok Build reports a broken Claude settings link once without invalidating explicit Grok names", (t) => {
+  const homes = defaultHomes(scratchFolder(t, "packdeck-grok-settings-link-"));
+  fs.mkdirSync(homes.claude);
+  fs.symlinkSync(path.join(homes.userHome, "pending"), path.join(homes.claude, "settings.json"), process.platform === "win32" ? "junction" : "file");
+  for (const name of ["docs", "notes", "review"]) write(path.join(homes.grok, "plugins", name, "plugin.json"), JSON.stringify({ name }));
+  write(path.join(homes.grok, "config.toml"), 'plugins.enabled = ["review"]\n');
+  for (const claude of [homes.claude, path.join(homes.userHome, "relocated")]) {
+    const { warnings, plugins } = scanNativePlugins({ ...homes, claude });
+    assert.equal(warnings.length, 1, claude);
+    assert.match(warnings[0], /settings\.json.*target not found/);
+    assert.deepEqual(plugins.map((p) => [p.name, p.state]), [["docs", "unknown"], ["notes", "unknown"], ["review", "on"]]);
+  }
+});
+
 // The list must not say On after losing a disable to TOML decoding or environment expansion. Environment values
 // are private and may not be the same in the terminal as in Packdeck.
 test("Grok Build handles continued strings, invalid lists and unresolved variables without exposing selectors", (t) => {
@@ -169,6 +184,21 @@ test("Grok Build does not reconsider a reserved directory through a later alias"
   assert.deepEqual(plugins.filter((p) => p.state === "on").map((p) => p.pluginId), []);
 });
 
+// Only directories can win a Grok name. Stale aliases sorted before the installation cannot shadow it.
+test("Grok Build keeps an enabled plugin after a missing or looping link", (t) => {
+  const homes = defaultHomes(scratchFolder(t, "packdeck-grok-stale-"));
+  const root = path.join(homes.grok, "plugins");
+  write(path.join(root, "manual", "plugin.json"), '{"name":"docs"}');
+  write(path.join(homes.grok, "config.toml"), 'plugins.enabled = ["docs"]\n');
+  for (const target of ["removed", "alias"]) {
+    const link = path.join(root, "alias");
+    fs.symlinkSync(path.join(root, target), link, process.platform === "win32" ? "junction" : "dir");
+    const installed = scanNativePlugins(homes).plugins.find((p) => p.pluginId === "manual");
+    assert.equal(installed?.state, "on", target);
+    fs.unlinkSync(link);
+  }
+});
+
 // Grok sorts by path bytes. A locale-based cutoff can hide the actual winner of a name collision.
 test("Grok Build keeps the first copy in path order when the inventory reaches its entry limit", (t) => {
   const homes = defaultHomes(scratchFolder(t, "packdeck-grok-order-"));
@@ -190,6 +220,8 @@ test("Grok Build distinguishes invalid manifest bytes and duplicate fields from 
   for (const invalid of [
     '{"name":"old","n\\u0061me":"docs"}',
     '{"name":"docs","author":{"name":"a","name":"b"}}',
+    '{"name":"docs","\\ud800":"ignored"}',
+    '{"name":"docs","author":{"\\ud800":"ignored"}}',
     '{"name":"docs","description":"\\ud800"}',
     '{"name":"docs","mcpServers":{"example":"\\ud800"}}',
     '{"name":',
@@ -197,7 +229,7 @@ test("Grok Build distinguishes invalid manifest bytes and duplicate fields from 
     write(first, invalid);
     assert.deepEqual(active(), ["manual"], invalid);
   }
-  write(first, '{"name":"docs","custom":"a","custom":"b"}');
+  write(first, '{"name":"docs","custom":"a","custom":"b","ignored":"\\ud800"}');
   assert.deepEqual(active(), ["archive"]);
   fs.writeFileSync(first, Buffer.from('{"name":"docs","description":"caf\xe9"}', "latin1"));
   assert.deepEqual(active(), ["manual"]);

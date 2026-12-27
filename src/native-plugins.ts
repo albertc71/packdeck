@@ -322,17 +322,26 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
   function directPlugins(folder: string, home: string, outside: string): Map<string, string> {
     const found = new Map<string, string>();
     if (!inside(folder, [home], outside)) return found;
+    const boundary = safeRealPath(folder);
     // Apply Grok's precedence before the entry cap so a later copy cannot displace the winner.
     for (const entry of readPluginDir(folder, record, agent === "grok" ? grokPathOrder : undefined) ?? []) {
       // Grok includes hidden plugins when deciding which directory wins a name collision.
       if (entry.name.startsWith(".") && agent !== "grok") continue;
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
       const plugin = path.join(folder, entry.name);
-      if (!insideBoundary(plugin, folder)) {
+      let target: string | undefined;
+      try {
+        target = fs.realpathSync(plugin);
+      } catch (error) {
+        // A broken link cannot supply a plugin, unlike a directory we are not allowed to inspect.
+        if (agent === "grok" && (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP")) continue;
+      }
+      if (!target || !boundary || !insideRoot(target, [boundary])) {
         if (agent === "grok") firstSkipped ??= entry.name;
         scan.warnings.push(`${label}: skipped plugin symlink outside plugins/: ${entry.name}`);
         continue;
       }
+      if (agent === "grok" && entry.isSymbolicLink() && safeLstat(target)?.isDirectory() === false) continue;
       found.set(entry.name, plugin);
     }
     return found;
@@ -593,6 +602,7 @@ const GROK_AUTHOR_FIELDS = new Set(["name", "email", "url"]);
 function validGrokFields(text: string, fields = GROK_FIELDS): boolean {
   const seen = new Set<string>();
   for (const { key, span } of jsonObjectEntries(text)) {
+    if (!key.isWellFormed()) return false;
     if (!fields.has(key)) continue;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -1501,13 +1511,22 @@ function grokConventionName(root: string, folder: string): string | null | undef
 
 // Before import, Grok consults the user's own Claude settings, even when Packdeck manages Claude elsewhere.
 // marketplace.rs strips marketplace suffixes and any false entry for a name wins.
-function grokClaudeSettings(userHome: string): Map<string, boolean> | null {
+function grokClaudeSettings({ userHome, claude }: ReturnType<typeof resolveHarnessHomes>, scan: PluginDiscovery): Map<string, boolean> | null {
   const settings = new Map<string, boolean>();
   if (!userHome) return settings;
   const warnings: string[] = [];
-  const file = path.join(userHome, ".claude", "settings.json");
-  const bytes = safeReadBytes(file, userHome, MAX_JSON_BYTES, warnings, "settings.json", "agent-settings");
-  if (!bytes) return warnings.length ? null : settings;
+  const original = path.join(userHome, ".claude");
+  const shared = path.relative(claude, original) === "";
+  const label = shared ? "settings.json" : "~/.claude/settings.json";
+  const bytes = safeReadBytes(path.join(original, "settings.json"), userHome, MAX_JSON_BYTES, warnings, label, "agent-settings");
+  if (!bytes) {
+    for (const warning of warnings) {
+      const message = `${shared ? AGENT_LABELS.claude : AGENT_LABELS.grok}: ${warning}`;
+      if (!scan.warnings.includes(message)) scan.warnings.push(message);
+    }
+    if (warnings.length) scan.incomplete = true;
+    return warnings.length ? null : settings;
+  }
   if (!isUtf8(bytes)) return settings;
   const enabled = parseJsonRecord(bytes.toString("utf8"), warnings, "settings.json")?.enabledPlugins;
   if (isRecord(enabled)) {
@@ -1533,7 +1552,8 @@ function grokSelectors(value: unknown) {
   return { entries, dynamic };
 }
 
-function grokPluginSettings(grokHome: string, userHome: string, scan: PluginDiscovery) {
+function grokPluginSettings(homes: ReturnType<typeof resolveHarnessHomes>, scan: PluginDiscovery) {
+  const { grok: grokHome, userHome } = homes;
   const file = path.join(grokHome, "config.toml");
   const boundary = userHome ? [grokHome, userHome] : [grokHome];
   const { value: parsedConfig, unread } = readAgentSettings("grok", scan, (warnings) => {
@@ -1559,7 +1579,7 @@ function grokPluginSettings(grokHome: string, userHome: string, scan: PluginDisc
     if (disabled.entries.has(name) || disabled.entries.has(id)) return ["off", "Disabled in config.toml [plugins].disabled"];
     const byName = enabled.entries.has(name);
     // Grok merges Claude settings by name before resolving IDs. An ID alone doesn't suppress the fallback.
-    if (!imported && !byName && claude === undefined) claude = grokClaudeSettings(userHome);
+    if (!imported && !byName && claude === undefined) claude = grokClaudeSettings(homes, scan);
     if (!byName && claude === null) return ["unknown", "Could not check Claude Code’s user plugin settings"];
     const inherited = byName ? undefined : claude?.get(name);
     const variable = "A plugin setting in config.toml depends on the terminal environment";
@@ -1574,16 +1594,15 @@ function grokPluginSettings(grokHome: string, userHome: string, scan: PluginDisc
 }
 
 function scanGrokPlugins(
-  grokHome: string,
-  userHome: string,
+  homes: ReturnType<typeof resolveHarnessHomes>,
   state: StateFile,
   scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
+  const grokHome = homes.grok;
   const folders = discoveryFolders("grok", grokHome, scan);
   if (!folders) return results;
-
-  const { status, disabled, remaining } = grokPluginSettings(grokHome, userHome, scan);
+  const { status, disabled, remaining } = grokPluginSettings(homes, scan);
   const ownedGrok = new Set(Object.keys(state.grokPlugins ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(grokHome, "plugins");
   const folderMap = folders.directPlugins(pluginsDir, grokHome, "skipped plugins symlink outside GROK_HOME");
@@ -1779,7 +1798,7 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
   const rawPlugins = [
     ...scanClaudePlugins(resolved.claude, resolved.userHome, discovery),
     ...scanCodexPlugins(resolved.codex, resolved.userHome, state, discovery),
-    ...scanGrokPlugins(resolved.grok, resolved.userHome, state, discovery),
+    ...scanGrokPlugins(resolved, state, discovery),
     ...scanAntigravityPlugins(resolved.gemini, resolved.userHome, state, discovery),
   ];
 
