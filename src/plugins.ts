@@ -11,7 +11,7 @@ import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
 import { forgetInstalls } from "./agent-installs.ts";
-import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
+import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, foldersAwaitingCleanup, replacePluginPath, waitingRecord, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { normalizePath } from "./harness-state.ts";
@@ -887,11 +887,14 @@ export function readHistory(home: string): HistoryFile {
 export function nothingLeftSince(home: string): () => boolean {
   const history = path.join(home, HISTORY_FILE);
   const before = readText(history);
+  const waiting = waitingRecord(home);
   return () => {
-    try { return !pluginRecoveryPending(home) && readText(history) === before; }
+    try { return !pluginRecoveryPending(home) && waitingRecord(home) === waiting && readText(history) === before; }
     catch { return false; }
   };
 }
+
+const awaitingCleanup = (home: string) => foldersAwaitingCleanup(home).map((folder) => `Packdeck could not open ${folder} to remove its recovery copies there; the next change after it opens removes them.`);
 
 function newId(): string {
   return `set-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1087,6 +1090,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   // Keep all recovery material while a pending record still names any of it.
   if (pluginRecoveryPending(home)) effects.add("Apply finished; the next Packdeck write will retry recovery cleanup.");
   else try { pruneSaves(home, history.sets, id); } catch { /* the next set tries again */ }
+  for (const line of awaitingCleanup(home)) effects.add(line);
   return { id, steps: checked.steps.map((step) => step.text), effects: [...effects], commands, ...(checked.note ? { note: checked.note } : {}) };
 }
 
@@ -1513,6 +1517,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     // A History with no set left is the state before the first set, which had no copies folder.
     if (earlier === null) fs.rmdirSync(historyDir(home));
   } catch { /* other copies remain */ }
+  effects.push(...awaitingCleanup(home));
   if (entry.touchesSettings) effects.push(...host.notices(restoredFiles));
   return { id: entry.id, steps: entry.summary, effects: [...new Set(effects)], commands: [] };
 }

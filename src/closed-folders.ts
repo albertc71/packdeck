@@ -2,12 +2,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { insideSource, resolveHarnessHomes } from "./paths.ts";
+import { filesInLostFolders, waitingPath } from "./plugin-writes.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import type { Homes } from "./types.ts";
 
 export interface ClosedFolder {
   path: string;
   error: NodeJS.ErrnoException;
+  // Where Packdeck keeps what it still has to put back there, for a folder that is not closed but gone or another one now.
+  record?: string;
 }
 
 let showing = false;
@@ -30,7 +33,7 @@ export function whileShowing<T>(work: () => T): T {
 
 export const isShowing = (): boolean => showing;
 
-// For a switch or Restore while an agent's own folder is closed. Only the folders found closed before it started read as
+// For a switch or Restore while an agent's own folder is closed or lost. Only the folders found so before it started read as
 // absent, for as long as it runs: one that opens meanwhile stays left out, since part of the work has already passed it
 // by, and one that closes meanwhile stops the work, which then rolls back. Whatever Packdeck has on record about a place
 // where isLeftOut is true must stay on record, because it cannot see whether that is still so.
@@ -58,10 +61,21 @@ function resolvedPlace(folder: ClosedFolder): ClosedFolder[] {
   }
 }
 
+export const couldNotOpen = (folder: ClosedFolder): string => folder.record
+  ? `Packdeck still has to put back what a stopped change wrote in ${folder.path}, and that folder is gone or is another one now`
+  : `Packdeck could not open ${folder.path} (${folder.error.code})`;
+
 export const isLeftOut = (target: string): boolean => leftOut.length > 0 && insideClosed(leftOut, target);
 
 // The folder left out that holds target, for a message that has to name it.
 export const leftOutAt = (target: string): ClosedFolder | undefined => leftOut.find((folder) => insideClosed([folder], target));
+
+// For whatever puts something of the person's back at target. A closed folder refuses that by itself, but the folder that
+// stands in for one that is gone would take it, and hide it once the agent's own is back.
+export function refuseLeftOut(target: string): void {
+  const folder = leftOutAt(target);
+  if (folder) throw new Error(couldNotOpen(folder));
+}
 
 export const closedWhileShowing = (folder: string): boolean => showing && closedBy(folder) !== undefined;
 
@@ -110,16 +124,36 @@ export function reportClosedEntry(folder: string, entry: fs.Dirent, file: RegExp
   if (error && error.code !== "ELOOP") unopened(full, error);
 }
 
+function agentFolders(homes: Homes): string[] {
+  const { userHome: _user, grokSystem: _system, ...agentHomes } = resolveHarnessHomes(homes);
+  return [...Object.values(agentHomes), ...homes.skillRoots.filter((root) => !root.custom).map((root) => path.dirname(root.path)), ...(homes.unresolvedParents ?? [])];
+}
+
 // Each folder is named once, by the outermost closed one: with ~/.config closed, nothing can say whether
 // ~/.config/opencode is there. A person's custom folders are not agents' own, and the skill scan names those itself.
 export function closedAgentFolders(homes: Homes): ClosedFolder[] {
-  const { userHome: _user, grokSystem: _system, ...agentHomes } = resolveHarnessHomes(homes);
   const closed = new Map<string, NodeJS.ErrnoException>();
-  for (const folder of [...Object.values(agentHomes), ...homes.skillRoots.filter((root) => !root.custom).map((root) => path.dirname(root.path)), ...(homes.unresolvedParents ?? [])]) {
+  for (const folder of agentFolders(homes)) {
     const found = outermostClosed(folder);
     if (found && !closed.has(found.path)) closed.set(found.path, found.error);
   }
   return [...closed].map(([at, error]) => ({ path: at, error }));
+}
+
+// The folders a switch, a change set and Restore leave out: the closed ones, and each agent's folder where Packdeck still has to
+// put back what a stopped change wrote but that is gone or another one now, such as the empty one a drive was mounted on. A
+// change made there would be lost, or undone, when the folder comes back.
+export function foldersToLeaveOut(home: string, homes: Homes): ClosedFolder[] {
+  const found = closedAgentFolders(homes);
+  const places = (folder: ClosedFolder) => [folder, ...resolvedPlace(folder)];
+  for (const file of filesInLostFolders(home)) {
+    if (insideClosed(found.flatMap(places), file)) continue;
+    const lost = (at: string): ClosedFolder => ({ path: at, error: Object.assign(new Error(`${at} is not the folder it was`), { code: "ENOENT" }), record: waitingPath(home) });
+    // The innermost one, since one agent's folder can hold another's.
+    const [own] = agentFolders(homes).map(lost).filter((folder) => insideClosed(places(folder), file)).sort((a, b) => b.path.length - a.path.length);
+    found.push(own ?? lost(path.dirname(file)));
+  }
+  return found;
 }
 
 // The skill scan also meets the folders inside a closed one, which its name covers.

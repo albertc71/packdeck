@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { activeCopies, discoverTakeovers, placesOf, unlistedParts, PARTS_RECORD, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, loadApprovals } from "./approvals.ts";
+import { refuseLeftOut } from "./closed-folders.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -390,6 +391,7 @@ function resolvedSourceFileForId(id: string, homes: Homes): string | null {
 }
 
 function assertStashMatchesResolvedSource(entry: StashedMcpEntry, homes: Homes, allowRoots: string[]): void {
+  refuseLeftOut(entry.sourceFile);
   const expected = resolvedSourceFileForId(entry.id, homes);
   if (!expected) {
     throw new PackdeckError(`MCP ownership record ${entry.id} does not match any supported source; leaving file and stash untouched`);

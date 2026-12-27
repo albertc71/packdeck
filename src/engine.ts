@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -29,7 +29,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, couldNotOpen, foldersToLeaveOut, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -146,7 +146,7 @@ import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
 import { createShownChecks } from "./shown-checks.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
-import { onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
+import { onChangedWhileWaiting, onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { ANTIGRAVITY_SENDS, findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
@@ -297,7 +297,16 @@ export function openEngine(options: EngineOptions) {
     options.allowRoots = current.allowRoots;
   };
   refreshAgents();
-  onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
+  // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
+  const closedFolders = (homes: Homes = registry().homes) => {
+    const agents = foldersToLeaveOut(options.home, homes);
+    return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
+  };
+  onWithdrawnRecovery(options.home, (withheld) => {
+    const { agents, subagents } = closedFolders(options.homes);
+    return leavingOut([...agents, ...subagents], () => refreshAfterWithdrawal(options.home, options, withheld));
+  }, (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
+  onChangedWhileWaiting(options.home, (book) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => keepStoppedWrite(options.home, options, book)));
   const promptCopies = () => pluginEffects(options.home).prompts;
   // The person's own copies of the texts a Send adds to a request are shown with it, and its sha256 covers them, so a
   // Send carries no text the person was not shown. Only some requests may go to Antigravity, which takes its own text.
@@ -864,11 +873,12 @@ export function openEngine(options: EngineOptions) {
       }
       return null;
     },
-    notices: (files) => [
+    // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
+    notices: (files) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => [
       ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
       ...stillActive(options.home, undoneHomes(), loadApprovals(options.home)),
-    ],
+    ]),
   });
   const crewEnv = options.crewEnv ?? process.env;
   const crewHome = baseHomes.userHome ?? os.homedir();
@@ -999,25 +1009,23 @@ export function openEngine(options: EngineOptions) {
       input.signal?.removeEventListener("abort", cancel);
     }
   };
-  const couldNotOpen = (folder: ClosedFolder) => `Packdeck could not open ${folder.path} (${folder.error.code})`;
-  // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
-  const closedFolders = () => {
-    const { homes } = registry();
-    const agents = closedAgentFolders(homes);
-    return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
-  };
   // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
   // folder or one of its subagents' is closed, and say so for each folder they left out. The result a receipt keeps is
   // this one, so it names the folders too.
-  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome) => {
-    const { agents, subagents } = closedFolders();
+  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
     const closed = [...agents, ...subagents];
     if (!closed.length) return run(closed);
-    const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}`);
+    const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}${folder.record ? ` If it will not come back, move ${folder.record} elsewhere, and Packdeck goes on without it.` : ""}`);
     return name(leavingOut(closed, () => run(closed)), [...lines(agents, outcome), ...lines(subagents, subagentOutcome)]);
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
+  // A hook, subagent, command or tool server switch, and a yes given or taken back, leave out only a folder that is gone or
+  // replaced: a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the line says
+  // what refreshes a pack's part instead.
+  const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named,
+    "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again or, for a pack's hook or tool server, switch its profile off and on.",
+    undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record), subagents: [] });
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
@@ -1043,7 +1051,7 @@ export function openEngine(options: EngineOptions) {
     const folder = closedRoot(packId);
     if (folder) throw new PackdeckError(`${couldNotOpen(folder)}, so it cannot switch the skills in it`);
   };
-  const leftOutFolders = () => closedAgentFolders(options.homes).filter((folder) => isLeftOut(folder.path));
+  const leftOutFolders = () => foldersToLeaveOut(options.home, options.homes).filter((folder) => isLeftOut(folder.path));
   const unseen = () => leftOutFolders().map((folder) => `; ${couldNotOpen(folder)}`).join("");
   const notFound = (harness: HarnessId) => {
     const spec = HARNESSES.find((item) => item.id === harness);
@@ -2777,7 +2785,7 @@ export function openEngine(options: EngineOptions) {
           const leftOut: string[] = [];
           try {
             // apply() wrote the profiles back while the folders were still moved.
-            leavingOut(closedAgentFolders(options.homes), () => {
+            leavingOut(foldersToLeaveOut(options.home, options.homes), () => {
               scanInstalled(options.homes, options.home);
               writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, options.homes, { only: changed, leftOut });
             });
@@ -3191,12 +3199,12 @@ export function openEngine(options: EngineOptions) {
           ((member.kind === "hook" || member.kind === "mcp") && member.memberId !== undefined && removedIds.has(member.memberId)),
         ),
       );
-      const refreshed = refreshWithdrawnApprovals(
+      const refreshed = besideLost(() => refreshWithdrawnApprovals(
         options,
         kept,
         holds,
         `Packdeck turned off package runners and withdrew ${removed.length} approval(s), but could not refresh the agents' copies`,
-      );
+      ));
       return { packageRunners: next, ...refreshed };
     },
     bindSettingsHookTags(hooks: HookRecord[], tags: Record<string, string[]>) {
@@ -3911,54 +3919,54 @@ export function openEngine(options: EngineOptions) {
       apply: (...args: Parameters<typeof engine.plugins.apply>) => locked(() => engine.plugins.apply(...args)),
       undo: (...args: Parameters<typeof engine.plugins.undo>) => locked(() => engine.plugins.undo(...args)),
     },
-    allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => engine.allowPart(...args)),
+    allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => besideLost(() => engine.allowPart(...args))),
     denyPart: (...args: Parameters<typeof engine.denyPart>) => {
       let trouble: string | null = null;
-      const result = locked(() => engine.denyPart(...args), (error) => { trouble = error instanceof Error ? error.message : String(error); });
+      const result = locked(() => besideLost(() => engine.denyPart(...args)), (error) => { trouble = error instanceof Error ? error.message : String(error); });
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
-      const result = engine.toggleHook(...args);
+      const result = besideLost(() => engine.toggleHook(...args));
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "hook", `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
-      const result = engine.toggleHooksMany(...args);
+      const result = besideLost(() => engine.toggleHooksMany(...args));
       recordDirectReceipt(options.home, "hook", `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
-      const result = engine.toggleAgent(...args);
+      const result = besideLost(() => engine.toggleAgent(...args));
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
       return result;
     }),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => {
-      const result = engine.toggleAgentsMany(...args);
+      const result = besideLost(() => engine.toggleAgentsMany(...args));
       recordDirectReceipt(options.home, "subagent", `Switch ${args[0].length} subagent${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those subagents back, or use Restore agent settings.");
       return result;
     }),
     applyMcpTranslation: (...args: Parameters<typeof engine.applyMcpTranslation>) => locked(() => engine.applyMcpTranslation(...args)),
     toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => {
-      const result = engine.toggleMcpServer(...args);
+      const result = besideLost(() => engine.toggleMcpServer(...args));
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => {
-      const result = engine.toggleMcpServersMany(...args);
+      const result = besideLost(() => engine.toggleMcpServersMany(...args));
       recordDirectReceipt(options.home, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => {
-      const result = engine.toggleCommand(...args);
+      const result = besideLost(() => engine.toggleCommand(...args));
       const [id, on] = args;
       recordDirectReceipt(options.home, "command", `Switch command ${id} ${on ? "on" : "off"}`, result.effects, "Toggle the command back, or use Restore agent settings.");
       return result;
     }),
     toggleCommandsMany: (...args: Parameters<typeof engine.toggleCommandsMany>) => locked(() => {
-      const result = engine.toggleCommandsMany(...args);
+      const result = besideLost(() => engine.toggleCommandsMany(...args));
       recordDirectReceipt(options.home, "command", `Switch ${args[0].length} command${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those commands back, or use Restore agent settings.");
       return result;
     }),
@@ -4477,7 +4485,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       const leftOut: string[] = [];
       try {
         // An agent's folder that closed during the write would stop this too, and leave the part in the other agents' plugins.
-        leavingOut(closedAgentFolders(options.homes), () => {
+        leavingOut(foldersToLeaveOut(options.home, options.homes), () => {
           const plugins = { only: changed, leftOut };
           if (holds) apply(options.home, options, { approvals: previous, plugins });
           else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes, plugins);
