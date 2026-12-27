@@ -44,7 +44,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
@@ -1561,8 +1561,8 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
 }
 
 interface LoadedPackHooks {
-  loaded: Map<string, HarnessId[]>;
-  // Every hook in the copies Codex runs, also one whose pack has since changed or gone.
+  loaded: Map<string, { harness: HarnessId; standsBy?: string }[]>;
+  // Hooks that run unconditionally in Codex's copies, even if their pack has since changed or gone.
   codexHeld: { slug: string; identity: CanonicalIdentity }[];
 }
 
@@ -1570,7 +1570,7 @@ interface LoadedPackHooks {
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
 // same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
 function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): LoadedPackHooks {
-  const loaded = new Map<string, HarnessId[]>();
+  const loaded: LoadedPackHooks["loaded"] = new Map();
   const codexHeld: LoadedPackHooks["codexHeld"] = [];
   const profiles = loadProfiles(home);
   if (hooks.size === 0 && !profiles.some((profile) => profile.on)) return { loaded, codexHeld };
@@ -1596,10 +1596,10 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
     for (const row of Array.isArray(written) ? written : []) {
       const hook = isRecord(row) && typeof row.id === "string" ? hooks.get(row.id) : undefined;
       if (!hook || row.hash !== hook.part.hash) continue;
-      const holds = () => {
+      const holds = (asks = false) => {
         // Antigravity's file names each hook by its id.
         if (form === "antigravity") return eventsIn(config).has(hook.part.id);
-        const entry = targetEntry(hook.part, form);
+        const entry = targetEntry(hook.part, form, asks);
         if ("reason" in entry) return false;
         const text = JSON.stringify({ ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}), hooks: [entry.entry] });
         // Claude Code alone reads the hooks a skill's front matter declares, from the skill's own file: in skills/ when
@@ -1612,7 +1612,9 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
           return at >= 0;
         });
       };
-      if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), harness]);
+      const program = askedProgram(hook.part);
+      const plain = holds();
+      if (plain || (program && holds(true))) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, ...(plain ? {} : { standsBy: program! }) }]);
     }
     if (installedInCodex) codexHeld.push(...pluginHookIdentities(json(path.join(folder, config)), path.join(folder, config), folder).map((identity) => ({ slug, identity })));
   }
@@ -1825,8 +1827,10 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
   // A yes alone runs nothing, so a pack hook's "allowed" state counts only where a written plugin holds the hook.
+  // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
+  const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
   const runsIn = (hook: HookRecord) =>
-    hook.states.filter((s) => (s.status === "allowed" ? loaded.get(hook.id)?.includes(s.harness) : isActiveStatus(s.status))).map((s) => s.harness);
+    hook.states.filter((s) => (s.status === "allowed" ? copiesIn(hook, s.harness).some((copy) => !copy.standsBy) : isActiveStatus(s.status))).map((s) => s.harness);
   const active = records.filter(isActive);
   // Two agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
   // loads those hooks too. Antigravity has only the events in ANTIGRAVITY_EVENTS and names tools differently, so there a
@@ -1911,12 +1915,17 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
     };
     const running = runsIn(hook);
     const twice = alsoIn(running);
-    const elsewhere = alsoIn(hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness));
+    const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);
+    const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
+    const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));
+    const elsewhere = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length === 0));
     hook.duplicateStatus = twice.harnesses.length > 0
       ? { status: "active-duplicate", harnesses: twice.harnesses, hookIds, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
-      : elsewhere.harnesses.length > 0
-        ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
-        : { status: "unique" };
+      : standby.harnesses.length > 0
+        ? { status: "standby-duplicate", harnesses: standby.harnesses, hookIds, detail: `Stands by in ${standby.harnesses.join(", ")}, where the same hook is already active from ${standby.from}: runs only if the agent cannot find ${program}` }
+        : elsewhere.harnesses.length > 0
+          ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
+          : { status: "unique" };
   }
 }
 
@@ -1997,7 +2006,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
       if (script) scripts.add(script.file);
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
     }
-    for (const word of Object.values(shownScriptWords(hook, shownHome(hook)))) {
+    for (const word of Object.values(shownScriptWords(hook, shownHome))) {
       const file = path.isAbsolute(word) ? word : path.resolve(shownScriptBase(hook, realOf, around), word);
       // The screen refuses a file outside the agents' folders, such as the installed node a command names by its path.
       if (!fs.existsSync(file) || insideRoot(realOf(file), roots)) scripts.add(file);
@@ -2622,11 +2631,119 @@ function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "c
   return process.platform === "win32" ? path.dirname(realOf(hook.sourceFile)) : (detectHookPluginRoot(hook, around) ?? path.dirname(hook.sourceFile));
 }
 
-// What sh reads of a command: all but its comments, or null when a quote is left open, since sh then refuses the command.
-// quotedShellWords knows neither: it takes a comment for words and drops an open quote.
-function withoutComments(command: string): string | null {
-  const commentOrWord = /#.*|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\n;&|()<>'"\\])+/g;
-  return /['"]/.test(command.replace(commentOrWord, "")) ? null : command.replace(commentOrWord, (part) => (part.startsWith("#") ? "" : part));
+// Returns the raw quoted words of the first simple command sh reads, keeping quotes and backslash escapes so home
+// expansion can still tell quoted text from bare ~ or $HOME. Stops collecting at the first operator, then finishes the
+// line only to catch an unclosed quote when the command holds no $(, $' or backtick (whose nested quoting sh parses
+// separately), and refuses a second semicolon right after the first.
+function posixFirstCommand(command: string): string[] | null {
+  const skipsOpenQuote = /\$\(|\$'|`/.test(command);
+  const words: string[] = [];
+  let collecting = true;
+  let i = 0;
+  let raw = "";
+  const appendQuoted = (): boolean => {
+    if (command[i] === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return false;
+      raw += command.slice(i, end + 1);
+      i = end + 1;
+      return true;
+    }
+    raw += '"';
+    i += 1;
+    while (i < command.length && command[i] !== '"') {
+      if (command[i] === "\\") {
+        if (i + 1 >= command.length) return false;
+        if (command[i + 1] === "\n") { i += 2; continue; }
+        raw += command.slice(i, i + 2);
+        i += 2;
+      } else {
+        raw += command[i];
+        i += 1;
+      }
+    }
+    if (i >= command.length) return false;
+    raw += '"';
+    i += 1;
+    return true;
+  };
+  while (i < command.length) {
+    const ch = command[i];
+    if (ch === " " || ch === "\t") { i += 1; continue; }
+    if (ch === "\\" && command[i + 1] === "\n") { i += 2; continue; }
+    if (ch === "\n") {
+      if (words.length > 0 || !collecting) break;
+      i += 1;
+      continue;
+    }
+    if (ch === "#") {
+      while (i < command.length && command[i] !== "\n") i += 1;
+      continue;
+    }
+    if (";&|()<>".includes(ch)) {
+      if (words.length === 0) return [];
+      if (collecting && ch === ";" && /^(?:[ \t]|\\\n)*;/.test(command.slice(i + 1))) return null;
+      collecting = false;
+      if (skipsOpenQuote) break;
+      i += 1;
+      continue;
+    }
+    raw = "";
+    while (i < command.length) {
+      const c = command[i];
+      if (c === "'" || c === '"') {
+        if (!appendQuoted()) return skipsOpenQuote ? words : null;
+      } else if (c === "$" && command[i + 1] === "(") {
+        // Keep a whole $(...) / $((...)) substitution inside its word so spaces or parens inside it never split an
+        // option value (such as --env-file=$(dirname .env)/.env) into a false script path.
+        raw += "$(";
+        i += 2;
+        for (let depth = 1; i < command.length && depth > 0; ) {
+          const s = command[i];
+          if (s === "'" || s === '"') { if (!appendQuoted()) return words; }
+          else if (s === "\\" && i + 1 < command.length) { raw += command.slice(i, i + 2); i += 2; }
+          else { if (s === "(") depth += 1; else if (s === ")") depth -= 1; raw += s; i += 1; }
+        }
+      } else if (c === "\\") {
+        if (command[i + 1] === "\n") { i += 2; continue; }
+        if (i + 1 < command.length) { raw += command.slice(i, i + 2); i += 2; }
+        else { raw += "\\"; i += 1; }
+      } else if (c === " " || c === "\t" || c === "\n" || ";&|()<>".includes(c)) {
+        break;
+      } else {
+        raw += c;
+        i += 1;
+      }
+    }
+    // Unquoted digits directly before < or > name a file descriptor for redirection, not a command argument.
+    if (/^\d+$/.test(raw) && (command[i] === "<" || command[i] === ">")) continue;
+    if (collecting) words.push(raw);
+  }
+  return words;
+}
+
+// Inside double quotes POSIX sh unescapes only ", \, $ and `; any other backslash stays literal.
+function unquotePosixWord(word: string): string {
+  let out = "";
+  for (let i = 0; i < word.length; i += 1) {
+    const ch = word[i];
+    if (ch === "'") {
+      const end = word.indexOf("'", i + 1);
+      if (end === -1) { out += word.slice(i + 1); break; }
+      out += word.slice(i + 1, end);
+      i = end;
+    } else if (ch === '"') {
+      for (i += 1; i < word.length && word[i] !== '"'; i += 1) {
+        if (word[i] === "\\" && i + 1 < word.length && '"\\$`'.includes(word[i + 1])) out += word[++i];
+        else out += word[i];
+      }
+    } else if (ch === "\\" && i + 1 < word.length) {
+      out += word[++i];
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 // How the open hook's screen, and the watcher that follows the script it shows, read the home folder in a hook's command: as
@@ -2644,11 +2761,8 @@ function homeInShownCommand(homes: Homes) {
     return isRecord(settings) && keepsHome(settings.env);
   });
   return (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">): HomeReader | null => {
-    const { command = "" } = hook;
     // A switched-off hook's screen shows its entry, never its script.
-    const readBySh = /~\/|\$\{?HOME/.test(command) && !hook.explicitArgv && hook.kind === "command" && !hook.prompt && hook.sourceKind !== "library"
-      && !hook.stashed && (hook.shell === undefined || hook.shell === "bash") && withoutComments(command) !== null;
-    if (!sh || !readBySh || !keepsHome(hook.env)) return null;
+    if (!sh || hook.stashed || !keepsHome(hook.env)) return null;
     return !claudeSettings.includes(hook.sourceFile) || claudeSettings.every(settingsKeepHome) ? sh : null;
   };
 }
@@ -2656,7 +2770,10 @@ function homeInShownCommand(homes: Homes) {
 // The words of a settings hook's command that the open hook's screen looks up as its script. own comes first: a script the
 // command starts by its path is what runs, also when it is named like an interpreter. A compiled program there, as in a
 // Python environment, is the interpreter itself, and a bare name is looked up on PATH.
-function shownScriptWords(hook: Pick<HookRecord, "command" | "argv" | "explicitArgv" | "pluginRoot">, home: HomeReader | null): { own?: string; named?: string } {
+function shownScriptWords(
+  hook: FoundCommand & Pick<Partial<HookRecord>, "pluginRoot" | "sourceKind">,
+  homeFor: (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">) => HomeReader | null,
+): { own?: string; named?: string } {
   const { pluginRoot } = hook;
   const expand = (text: string) => pluginRoot
     ? text.replaceAll("${CLAUDE_PLUGIN_ROOT}", () => pluginRoot).replaceAll("${PLUGIN_ROOT}", () => pluginRoot)
@@ -2664,10 +2781,17 @@ function shownScriptWords(hook: Pick<HookRecord, "command" | "argv" | "explicitA
   // A hook written with a list of arguments keeps them there; its command has them joined, where a space splits a path. No
   // shell reads that list, so a ~ or $HOME in it names no home folder.
   const command = hook.command ?? "";
-  const quoted = quotedShellWords(expand((home && withoutComments(command)) ?? command), { posixBlanks: process.platform !== "win32" });
-  const words = hook.explicitArgv && hook.argv
-    ? hook.argv.map(expand)
-    : quoted.map((word, at) => unquoteShellWord(home?.(quoted, at) ?? word));
+  let words: string[];
+  if (hook.explicitArgv && hook.argv) {
+    words = hook.argv.map(expand);
+  } else if (process.platform !== "win32" && hook.kind === "command" && !hook.prompt && hook.sourceKind !== "library" && (hook.shell === undefined || hook.shell === "bash")) {
+    const quoted = posixFirstCommand(command);
+    if (!quoted) return {};
+    const home = quoted.some((word) => /~\/|\$\{?HOME/.test(word)) ? homeFor(hook) : null;
+    words = quoted.map((word, at) => expand(unquotePosixWord(home?.(quoted, at) ?? word)));
+  } else {
+    words = quotedShellWords(expand(command), { posixBlanks: process.platform !== "win32" }).map(unquoteShellWord);
+  }
   const named = words[scriptWordIndex(words)];
   return { ...(/[\\/]/.test(words[0] ?? "") ? { own: words[0] } : {}), ...(named ? { named } : {}) };
 }
@@ -2727,7 +2851,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
 
   let script: ReturnType<typeof readScript> = null;
   if (hook.command && hook.storage !== "standalone-file") {
-    const { own, named } = shownScriptWords(hook, homeInShownCommand(homes)(hook));
+    const { own, named } = shownScriptWords(hook, homeInShownCommand(homes));
     const baseDir = shownScriptBase(hook, () => resolved);
     const read = (word: string | undefined, startsItself = false) => word ? readScript(path.resolve(baseDir, word), allowRoots, startsItself) : null;
     script = read(own, true) ?? read(named);
