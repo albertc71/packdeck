@@ -2586,53 +2586,49 @@ function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "c
   return process.platform === "win32" ? path.dirname(realOf(hook.sourceFile)) : (detectHookPluginRoot(hook, around) ?? path.dirname(hook.sourceFile));
 }
 
-// True when an unclosed quote appears before the next unquoted newline on the current line, ignoring lines that use
-// $( or backticks because they can nest quotes inside double quotes.
-function hasOpenQuoteOnLine(command: string, from: number, lineStart: number): boolean {
-  const lineEnd = command.indexOf("\n", from);
-  const line = command.slice(lineStart, lineEnd === -1 ? command.length : lineEnd);
-  if (line.includes("$(") || line.includes("`")) return false;
-  for (let i = from; i < command.length; ) {
-    const ch = command[i];
-    if (ch === "\n") return false;
-    if (ch === "'") {
-      const end = command.indexOf("'", i + 1);
-      if (end === -1) return true;
-      i = end + 1;
-    } else if (ch === '"') {
-      i += 1;
-      while (i < command.length && command[i] !== '"') {
-        if (command[i] === "\\") i += 2;
-        else i += 1;
-      }
-      if (i >= command.length) return true;
-      i += 1;
-    } else if (ch === "\\") {
-      i += 2;
-    } else if (ch === "#" && (i === from || " \t\n;&|()<>".includes(command[i - 1]))) {
-      return false;
-    } else {
-      i += 1;
-    }
-  }
-  return false;
-}
-
 // Returns the raw quoted words of the first simple command sh reads, keeping quotes and backslash escapes so home
-// expansion can still tell quoted text from bare ~ or $HOME. Stops at the operator that ends that command, refusing
-// only a leading semicolon, a second semicolon right after the first, or an unclosed quote on that command's own line
-// when the line holds no $( or backtick.
+// expansion can still tell quoted text from bare ~ or $HOME. Stops collecting at the first operator, then finishes the
+// line only to catch an unclosed quote when the command holds no $(, $' or backtick (whose nested quoting sh parses
+// separately), and refuses a second semicolon right after the first.
 function posixFirstCommand(command: string): string[] | null {
+  const skipsOpenQuote = /\$\(|\$'|`/.test(command);
   const words: string[] = [];
-  let lineStart = 0;
-  for (let i = 0; i < command.length; ) {
+  let collecting = true;
+  let i = 0;
+  let raw = "";
+  const appendQuoted = (): boolean => {
+    if (command[i] === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return false;
+      raw += command.slice(i, end + 1);
+      i = end + 1;
+      return true;
+    }
+    raw += '"';
+    i += 1;
+    while (i < command.length && command[i] !== '"') {
+      if (command[i] === "\\") {
+        if (i + 1 >= command.length) return false;
+        if (command[i + 1] === "\n") { i += 2; continue; }
+        raw += command.slice(i, i + 2);
+        i += 2;
+      } else {
+        raw += command[i];
+        i += 1;
+      }
+    }
+    if (i >= command.length) return false;
+    raw += '"';
+    i += 1;
+    return true;
+  };
+  while (i < command.length) {
     const ch = command[i];
     if (ch === " " || ch === "\t") { i += 1; continue; }
     if (ch === "\\" && command[i + 1] === "\n") { i += 2; continue; }
     if (ch === "\n") {
-      if (words.length > 0) break;
+      if (words.length > 0 || !collecting) break;
       i += 1;
-      lineStart = i;
       continue;
     }
     if (ch === "#") {
@@ -2640,50 +2636,29 @@ function posixFirstCommand(command: string): string[] | null {
       continue;
     }
     if (";&|()<>".includes(ch)) {
-      if (words.length === 0) return ch === ";" ? null : [];
-      if (ch === ";") {
-        let rest = i + 1;
-        while (rest < command.length) {
-          if (command[rest] === " " || command[rest] === "\t" || command[rest] === "\n") { rest += 1; continue; }
-          if (command[rest] === "\\" && command[rest + 1] === "\n") { rest += 2; continue; }
-          if (command[rest] === "#") {
-            while (rest < command.length && command[rest] !== "\n") rest += 1;
-            continue;
-          }
-          break;
-        }
-        if (command[rest] === ";") return null;
-      }
-      if (hasOpenQuoteOnLine(command, i + 1, lineStart)) return null;
-      break;
+      if (words.length === 0) return [];
+      if (collecting && ch === ";" && /^(?:[ \t\n]|\\\n|#[^\n]*)*;/.test(command.slice(i + 1))) return null;
+      collecting = false;
+      if (skipsOpenQuote) break;
+      i += 1;
+      continue;
     }
-    const lineEnd = command.indexOf("\n", lineStart);
-    const lineHasSubshell = command.slice(lineStart, lineEnd === -1 ? command.length : lineEnd).search(/\$\(|`/) !== -1;
-    let raw = "";
+    raw = "";
     while (i < command.length) {
       const c = command[i];
-      if (c === "'") {
-        const end = command.indexOf("'", i + 1);
-        if (end === -1) return lineHasSubshell ? words : null;
-        raw += command.slice(i, end + 1);
-        i = end + 1;
-      } else if (c === '"') {
-        raw += '"';
-        i += 1;
-        while (i < command.length && command[i] !== '"') {
-          if (command[i] === "\\") {
-            if (i + 1 >= command.length) return lineHasSubshell ? words : null;
-            if (command[i + 1] === "\n") { i += 2; continue; }
-            raw += command.slice(i, i + 2);
-            i += 2;
-          } else {
-            raw += command[i];
-            i += 1;
-          }
+      if (c === "'" || c === '"') {
+        if (!appendQuoted()) return skipsOpenQuote ? words : null;
+      } else if (c === "$" && command[i + 1] === "(") {
+        // Keep a whole $(...) / $((...)) substitution inside its word so spaces or parens inside it never split an
+        // option value (such as --env-file=$(dirname .env)/.env) into a false script path.
+        raw += "$(";
+        i += 2;
+        for (let depth = 1; i < command.length && depth > 0; ) {
+          const s = command[i];
+          if (s === "'" || s === '"') { if (!appendQuoted()) return words; }
+          else if (s === "\\" && i + 1 < command.length) { raw += command.slice(i, i + 2); i += 2; }
+          else { if (s === "(") depth += 1; else if (s === ")") depth -= 1; raw += s; i += 1; }
         }
-        if (i >= command.length) return lineHasSubshell ? words : null;
-        raw += '"';
-        i += 1;
       } else if (c === "\\") {
         if (command[i + 1] === "\n") { i += 2; continue; }
         if (i + 1 < command.length) { raw += command.slice(i, i + 2); i += 2; }
@@ -2697,7 +2672,7 @@ function posixFirstCommand(command: string): string[] | null {
     }
     // Unquoted digits directly before < or > name a file descriptor for redirection, not a command argument.
     if (/^\d+$/.test(raw) && (command[i] === "<" || command[i] === ">")) continue;
-    words.push(raw);
+    if (collecting) words.push(raw);
   }
   return words;
 }
