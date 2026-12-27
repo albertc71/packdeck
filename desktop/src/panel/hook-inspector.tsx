@@ -165,7 +165,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
         ]} />
       </Part>
       {read?.reach ? <Part id="check" title="Safety check" note={reachNote(read.reach)}><CapabilityReach reach={read.reach} scope="This check reads the hook's settings and any script shown under Read the file." /></Part> : null}
-      <TagsPart tagKey={hookTagKey(hookId)} />
+      <TagsPart tagKey={hookTagKey(hook)} />
       <SourcePart packId={hook.packId}>
         <Facts rows={[
           ["File", <Path key="file">{hook.sourceFile}</Path>],
