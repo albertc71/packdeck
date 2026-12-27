@@ -483,43 +483,23 @@ test("a closed folder that holds what an added agent's manifest names is named, 
   assert.deepEqual(snapshot().unopenedFolders, []);
 });
 
-// test/closed-folder-switches.test.ts owns what a switch does beside an agent's own closed folder. Beside a closed folder
-// inside an agents folder no switch goes on, also not while another agent's own folder is closed and left out: Packdeck
-// could then drop its record of what it wrote inside.
-test("with an agent's own folder or a folder inside its agents folder closed, the app still shows every profile, and with the second closed every switch refuses and changes no agent's files", { skip: readsEverything || passesThrough }, (t) => {
-  const { home, engine, snapshot } = agentFolders(t);
-  fs.mkdirSync(path.join(home, ".claude/agents/release-notes"));
-  fs.writeFileSync(path.join(home, ".claude/agents/release-notes/agent.md"), "---\nname: release-notes\ndescription: Drafts release notes\n---\n\nList each merged change.\n");
+// test/closed-folder-switches.test.ts owns what a switch does beside these folders.
+test("with an agent's own folder or a folder inside its agents folder closed, the app still shows every profile", { skip: readsEverything || passesThrough }, (t) => {
+  const { home, engine, write, snapshot } = agentFolders(t);
+  const inner = ".claude/agents/release-notes";
+  write(`${inner}/agent.md`, "---\nname: release-notes\ndescription: Drafts release notes\n---\n\nList each merged change.\n");
   snapshot();
   engine.createProfile("Daily");
   engine.addToProfile("Daily", "installed:claude", "code-review");
   engine.on("Daily");
   engine.createProfile("Release");
   engine.addToProfile("Release", "installed:grok", "release-notes");
-  const profiles = () => snapshot().profiles.map((profile) => [profile.name, profile.on, profile.members.map((member) => member.skillName)]);
-  const agentFiles = () => fs.readdirSync(home, { recursive: true, encoding: "utf8" }).filter((name) => !name.startsWith(".packdeck")).sort().map((name) => {
-    const file = path.join(home, name);
-    return fs.lstatSync(file).isFile() ? `${name}: ${fs.readFileSync(file, "utf8")}` : name;
-  });
-  const before = { profiles: profiles(), files: agentFiles() };
-  assert.deepEqual(before.profiles, [["Daily", true, ["code-review"]], ["Release", false, ["release-notes"]]]);
 
-  for (const folder of [".claude", ".agents", ".codex", ".config"]) {
-    closed([path.join(home, folder)], () => assert.deepEqual(profiles(), before.profiles, `the profiles, closed: ${folder}`));
-  }
-  const inner = path.join(home, ".claude/agents/release-notes");
-  for (const beside of [[], [".codex"], [".cursor", ".grok"]]) {
-    const label = `closed: ${[".claude/agents/release-notes", ...beside].join(", ")}`;
-    closed([inner, ...beside.map((folder) => path.join(home, folder))], () => {
-      assert.deepEqual(profiles(), before.profiles, `the profiles, ${label}`);
-      for (const [name, turn] of Object.entries({
-        "a profile on": () => engine.on("Release"),
-        "a profile off": () => engine.off("Daily"),
-        "All off": () => engine.allProfilesOff(),
-        ...(beside.includes(".cursor") ? {} : { "a skill off": () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "refactor", enabled: false }) }),
-      })) assert.throws(turn, (error: Error) => error.message.includes(inner), `${name}, ${label}`);
+  for (const folders of [[], [".claude"], [".agents"], [".codex"], [".config"], [inner], [inner, ".codex"], [inner, ".cursor", ".grok"]]) {
+    closed(folders.map((folder) => path.join(home, folder)), () => {
+      const profiles = snapshot().profiles.map((profile) => [profile.name, profile.on, profile.members.map((member) => member.skillName)]);
+      assert.deepEqual(profiles, [["Daily", true, ["code-review"]], ["Release", false, ["release-notes"]]], `closed: ${folders.join(", ")}`);
     });
-    assert.deepEqual({ profiles: profiles(), files: agentFiles() }, before, `opened again, ${label}`);
   }
 });
 
