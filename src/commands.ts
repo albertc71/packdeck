@@ -11,7 +11,7 @@ import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, codexPluginSkillFile, codexPluginSkillName } from "./harness-state.ts";
 import type { LoadoutWarning } from "./loadout.ts";
 import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
-import { COMMANDS_RECORD, packParts, type Inventory } from "./plugin-parts.ts";
+import { COMMANDS_RECORD, gateFrontMatter, packParts, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
@@ -22,6 +22,7 @@ import type {
   HarnessEntityState,
   HarnessId,
   Homes,
+  PackRecord,
   Profile,
   SlashCommandRecord,
 } from "./types.ts";
@@ -153,23 +154,27 @@ function collectSkillsForCollisions(homes: Homes, home: string): Array<{ name: s
   return out;
 }
 
-function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], deliveries: Map<string, HarnessId[]>, homes: Homes, home: string): void {
+type Delivery = { agent: HarnessId; name: string };
+
+function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], deliveries: Map<string, Delivery[]>, homes: Homes, home: string): void {
   const byName = new Map<string, SlashCommandRecord[]>();
+  // A profile can change an installed filename or flatten a command path into a skill name.
+  // Count each delivered name, not the source row that supplies it.
+  const key = ({ agent, name }: Delivery) => `${agent}\0${name.toLowerCase()}`;
+  const counts = new Map<string, number>();
   for (const cmd of commands) {
-    const key = cmd.name.toLowerCase();
-    const list = byName.get(key) ?? [];
+    const name = cmd.name.toLowerCase();
+    const list = byName.get(name) ?? [];
     list.push(cmd);
-    byName.set(key, list);
+    byName.set(name, list);
+    const copies = deliveries.get(cmd.id) ?? [];
+    if (cmd.sourceKind === "installed" && !cmd.quarantined && cmd.sha256) {
+      for (const agent of cmd.harnesses) copies.push({ agent, name: cmd.slashName });
+    }
+    deliveries.set(cmd.id, copies);
+    for (const copy of copies) counts.set(key(copy), (counts.get(key(copy)) ?? 0) + 1);
   }
   for (const group of byName.values()) {
-    // One row can supply its own installed command and one copy in each of several enabled profiles.
-    const counts = new Map<HarnessId, number>();
-    for (const item of group) {
-      const agents = deliveries.get(item.id) ?? [];
-      if (item.sourceKind === "installed" && !item.quarantined && item.sha256) agents.push(...item.harnesses);
-      deliveries.set(item.id, agents);
-      for (const agent of agents) counts.set(agent, (counts.get(agent) ?? 0) + 1);
-    }
     const realPaths = group.map((item) => (item.sourceKind === "installed" && !item.isSymlink ? safeRealPath(item.sourceFile) : null));
     for (let i = 0; i < group.length; i++) {
       const current = group[i];
@@ -177,7 +182,8 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], del
       const sameReal =
         realPaths[i] !== null &&
         others.some((other) => other.sourceKind === "installed" && !other.isSymlink && safeRealPath(other.sourceFile) === realPaths[i] && other.rootId !== current.rootId);
-      const overlappingLive = [...new Set(deliveries.get(current.id))].filter((agent) => counts.get(agent)! > 1).sort();
+      const repeated = deliveries.get(current.id)!.filter((copy) => counts.get(key(copy))! > 1);
+      const overlappingLive = [...new Set(repeated.map(({ agent }) => agent))].sort();
       const overlapping = [...new Set(others.flatMap((o) => o.harnesses.filter((h) => current.harnesses.includes(h))))];
       if (others.length && (sameReal || current.isSymlink)) {
         current.duplicateStatus = {
@@ -189,7 +195,10 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], del
         current.duplicateStatus = {
           status: "active-duplicate",
           harnesses: overlappingLive,
-          detail: `Duplicate ${current.slashName} on ${overlappingLive.map(agentName).join(", ")}.`,
+          detail: [...new Set(repeated.map((copy) => copy.name))].map((name) => {
+            const agents = overlappingLive.filter((agent) => repeated.some((copy) => copy.name === name && copy.agent === agent));
+            return `Duplicate ${name} on ${agents.map(agentName).join(", ")}.`;
+          }).join(" "),
         };
       } else if (others.length) {
         current.duplicateStatus = {
@@ -415,34 +424,48 @@ function libraryCommandStates(unavailableProfiles: string[]): HarnessEntityState
   }));
 }
 
-function commandActivity(homes: Homes, home: string, profiles: Profile[], backups: EntityQuarantineEntry[]) {
-  const backupHashes = new Map(backups.map((entry) => [entry.id, entry.sha256]));
-  const deliveries = new Map<string, HarnessId[]>();
-  const read = commandPublications(homes, home);
+// A re-created file shares the command ID with its backup, but the publication contains only the gated bytes.
+type Conflict = { backup?: string; live?: string };
+function conflictHashes(home: string, entry: EntityQuarantineEntry, live: Buffer | null): Conflict {
+  const backup = safeReadPlainBytes(entry.quarantinePath, path.join(home, "disabled"), MAX_COMMAND_BYTES);
+  const hash = (bytes: Buffer | null) => {
+    const gated = bytes && gateFrontMatter(bytes);
+    return gated ? sha256Buffer(gated.bytes) : undefined;
+  };
+  return { backup: backup && sha256Buffer(backup) === entry.sha256 ? hash(backup) : undefined, live: hash(live) };
+}
+
+function commandActivity(homes: Homes, home: string, profiles: Profile[], packs: PackRecord[]) {
+  const deliveries = new Map<string, Delivery[]>();
+  const read = commandPublications(homes, home, packs);
   const publications = profiles.filter((p) => p.on).map((profile) => {
-    const active = new Map<string, Map<HarnessId, string>>();
+    const active = new Map<string, Map<HarnessId, { hash: string; name: string }>>();
     const unverified = new Map<string | undefined, HarnessId[]>();
-    read(profile, (agent, { id, commandHash }) => {
+    read(profile, (agent, { id, commandHash, name }) => {
       let copies = active.get(id);
       if (!copies) active.set(id, copies = new Map());
-      copies.set(agent, commandHash);
+      copies.set(agent, { hash: commandHash, name: commandDisplayName(name).slashName });
     }, (agent, id) => unverified.set(id, [...unverified.get(id) ?? [], agent]));
     return { profile, active, unverified };
   });
-  const activity = (id: string, packId: string, recordId = id, conflict = false) => {
+  const activity = (id: string, packId: string, recordId = id, conflict?: Conflict) => {
     const activeProfiles: string[] = [];
     const agents = new Set<HarnessId>();
     const unavailableProfiles: string[] = [];
     for (const { profile, active, unverified } of publications) {
-      for (const [agent, hash] of active.get(id) ?? []) {
-        // Recreating a quarantined path splits its row, not the published copy. Attribute the original
-        // bytes to the backup until a switch publishes the replacement instead.
-        if (conflict && (recordId !== id) !== (backupHashes.get(id) === hash)) continue;
+      const uncertain = new Set(unverified.get(id));
+      for (const [agent, { hash, name }] of active.get(id) ?? []) {
+        if (conflict) {
+          if (!hash || (hash !== conflict.backup && hash !== conflict.live)) {
+            uncertain.add(agent);
+            continue;
+          }
+          if ((recordId !== id) !== (hash === conflict.backup)) continue;
+        }
         if (!activeProfiles.includes(profile.name)) activeProfiles.push(profile.name);
         agents.add(agent);
-        deliveries.set(recordId, [...deliveries.get(recordId) ?? [], agent]);
+        deliveries.set(recordId, [...deliveries.get(recordId) ?? [], { agent, name }]);
       }
-      const uncertain = new Set(unverified.get(id));
       if (profile.members.some((m) => isWholePackMember(m) ? m.packId === packId : m.kind === "command" && m.memberId === id)) {
         for (const agent of unverified.get(undefined) ?? []) uncertain.add(agent);
       }
@@ -556,16 +579,16 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
   const records: SlashCommandRecord[] = [];
   const roots = installedCommandRoots(homes);
   const quarantined = managedCommandQuarantine(home, roots);
-  const quarantinedIds = new Set(quarantined.map((item) => item.id));
-  const liveIds = new Set<string>();
-  const { activity, deliveries } = commandActivity(homes, home, loadProfiles(home), quarantined);
+  const backups = new Map(quarantined.map((entry) => [entry.id, entry]));
+  const conflicts = new Map<string, Conflict>();
+  const packs = loadPacks(home);
+  const { activity, deliveries } = commandActivity(homes, home, loadProfiles(home), packs);
 
   for (const { spec, found } of installedCommandFiles(homes, unopened)) {
     for (const file of found) {
       const { name, slashName } = commandDisplayName(file.rel);
       const id = `${spec.rootId}:command:${file.rel}`;
-      liveIds.add(id);
-      const hasQuarantineConflict = quarantinedIds.has(id);
+      const backup = backups.get(id);
       const relFromHome = path.relative(spec.relativeBase, file.full).split(path.sep).join("/");
       let bytes: Buffer | null = null;
       let description: string | undefined;
@@ -575,12 +598,13 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
         if (bytes) description = extractDescription(bytes.toString("utf8"));
         else readError = "Command file is unreadable, linked, or too large; metadata only";
       }
-      const emitted = activity(id, spec.packId, id, hasQuarantineConflict);
+      if (backup) conflicts.set(id, conflictHashes(home, backup, bytes));
+      const emitted = activity(id, spec.packId, id, conflicts.get(id));
       const activeInProfiles = emitted.activeProfiles;
       const pubUnknownNote = publicationUnknownNote(emitted.unavailableProfiles);
       const primaryDetail = file.isSymlink
         ? "Symbolic link metadata only; Packdeck does not read its target"
-        : hasQuarantineConflict
+        : backup
           ? QUARANTINE_CONFLICT_LIVE_DETAIL
           : readError;
       const detail = joinDetails(primaryDetail, pubUnknownNote);
@@ -588,7 +612,7 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
         {
           harness: spec.harness,
           status: "on",
-          canToggle: !file.isSymlink && !hasQuarantineConflict,
+          canToggle: !file.isSymlink && !backup,
           mode: file.isSymlink ? "read-only" : "quarantine",
           ...(detail ? { detail } : {}),
         },
@@ -622,10 +646,10 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
     const { name, slashName } = commandDisplayName(subRel);
     const harnesses = [spec.harness];
     const destState = installedCommandDestinationState(homes, entry.id, entry);
-    const hasLiveConflict = liveIds.has(entry.id) || destState.status === "occupied";
+    const hasLiveConflict = conflicts.has(entry.id) || destState.status === "occupied";
     const isRouteUnverified = !hasLiveConflict && destState.status === "unverified";
     const recordId = hasLiveConflict ? `${entry.id}#quarantined` : entry.id;
-    const emitted = activity(entry.id, entry.packId, recordId, liveIds.has(entry.id));
+    const emitted = activity(entry.id, entry.packId, recordId, conflicts.get(entry.id));
     const activeInProfiles = emitted.activeProfiles;
     const pubUnknownNote = publicationUnknownNote(emitted.unavailableProfiles);
     const primaryDetail = hasLiveConflict
@@ -664,7 +688,6 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
     });
   }
 
-  const packs = loadPacks(home);
   const allowPackageRunners = packageRunnersAllowed(home);
   const inventory: Inventory = new Map();
   for (const pack of packs) {

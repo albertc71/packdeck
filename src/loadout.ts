@@ -1909,7 +1909,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
 
   // An already-on profile contributes only copies we can see. Draft just the profiles a preview could
   // switch on, so flipping another switch cannot make a missing publication reappear in the totals.
-  const publications = commandPublications(homes, home);
+  const publications = commandPublications(homes, home, packs);
   const commandsByAgent = new Map<HarnessId, CommandEntries>();
   let preview: ReturnType<typeof profileFilePreview> | undefined;
   for (const profile of profiles) {
@@ -1927,7 +1927,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
     } else if (profile.members.some((m) => m.kind === "command" || (isWholePackMember(m) && partsByPack.get(m.packId)?.some((g) => g.commands.length)))) {
       try {
         preview ??= profileFilePreview(home, homes, profiles, packs, approvals, inventory, switches);
-        projectedCommands(profile, preview(profile), receive);
+        projectedCommands(homes, profile, preview(profile), receive);
       } catch {
         warnings.push({ scope: "library", message: `Could not preview the commands in ${profile.name}` });
       }
