@@ -4,7 +4,7 @@ import path from "node:path";
 import { scanAgents } from "./agents.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, HOOK_ROOTS, isInterpreterName, normalizeHookEvent } from "./dedupe.ts";
+import { AGENT_ROOTS, comparableHookIdentity, HOOK_ROOTS, isInterpreterName } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, profileCopiesHeldOff, type SettingsReader } from "./harness-state.ts";
@@ -13,7 +13,7 @@ import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
-import { commandSkill, packParts, PLAIN_WORD, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
+import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
@@ -814,16 +814,7 @@ function hookIdentityKey(
   target: string,
   argv?: readonly string[],
 ): string {
-  const normEvent = normalizeHookEvent(event || "hook");
-  const normMatcher = (matcher ?? "").trim().toLowerCase();
-  const normKind = kind.trim().toLowerCase() || "command";
-  // Joining a list loses empty arguments and the difference between one word with a space and two words.
-  // A plain command line like `node guard.js` can still match the same list without interpreting shell syntax.
-  const words = normKind === "command" ? (argv?.length ? argv : target.trim().split(/[ \t]+/)) : undefined;
-  const normTarget = words && (argv?.length || words.every((word) => PLAIN_WORD.test(word)))
-    ? words
-    : target.trim().replace(/\s+/g, " ").toLowerCase();
-  return `hook:${JSON.stringify([normEvent, normMatcher, normKind, normTarget])}`;
+  return `hook:${comparableHookIdentity(event || "hook", (matcher ?? "").toLowerCase(), kind, target, null, null, "", null, argv).sha256}`;
 }
 
 function walkFilesWithWarnings(

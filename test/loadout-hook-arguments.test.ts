@@ -26,19 +26,27 @@ const ARG_LISTS: string[][] = [
   ["--token=s3cret"],
 ];
 
-const COMMANDS = [
-  ...ARG_LISTS.map((args) => ({ hook: { type: "command", command: "node", args }, words: ["node", ...args] })),
-  { hook: { type: "command", command: "node" }, words: ["node"] },
-  { hook: { type: "command", command: "node a.js" }, words: ["node", "a.js"] },
-  { hook: { type: "command", command: "/opt/team tools/guard.sh", args: ["a.js"] }, words: ["/opt/team tools/guard.sh", "a.js"] },
-  { hook: { type: "command", command: "/opt/team tools/guard.sh", args: ["b.js"] }, words: ["/opt/team tools/guard.sh", "b.js"] },
-  { hook: { type: "command", command: "/opt/team", args: ["tools/guard.sh", "a.js"] }, words: ["/opt/team", "tools/guard.sh", "a.js"] },
+const COMMANDS: Array<{ hook: Record<string, unknown>; key: string | string[] }> = [
+  ...ARG_LISTS.map((args) => ({ hook: { type: "command", command: "node", args }, key: ["node", ...args] })),
+  { hook: { type: "command", command: "node" }, key: ["node"] },
+  { hook: { type: "command", command: "node a.js" }, key: ["node", "a.js"] },
+  { hook: { type: "command", command: 'node "a.js"' }, key: ["node", "a.js"] },
+  { hook: { type: "command", command: "node 'a.js b.js'" }, key: ["node", "a.js b.js"] },
+  { hook: { type: "command", command: "node 'a.js  b.js'" }, key: ["node", "a.js  b.js"] },
+  { hook: { type: "command", command: "grep 'a  b' x" }, key: ["grep", "a  b", "x"] },
+  { hook: { type: "command", command: "grep 'a b' x" }, key: ["grep", "a b", "x"] },
+  { hook: { type: "command", command: '"$CLAUDE_PROJECT_DIR"/check.sh -A' }, key: 'shell:"$CLAUDE_PROJECT_DIR"/check.sh -A' },
+  { hook: { type: "command", command: '"$CLAUDE_PROJECT_DIR"/check.sh -a' }, key: 'shell:"$CLAUDE_PROJECT_DIR"/check.sh -a' },
+  { hook: { type: "command", command: "${CLAUDE_PROJECT_DIR}/check.sh", args: ["-a"] }, key: ["${CLAUDE_PROJECT_DIR}/check.sh", "-a"] },
+  { hook: { type: "command", command: "/opt/team tools/guard.sh", args: ["a.js"] }, key: ["/opt/team tools/guard.sh", "a.js"] },
+  { hook: { type: "command", command: "/opt/team tools/guard.sh", args: ["b.js"] }, key: ["/opt/team tools/guard.sh", "b.js"] },
+  { hook: { type: "command", command: "/opt/team", args: ["tools/guard.sh", "a.js"] }, key: ["/opt/team", "tools/guard.sh", "a.js"] },
 ];
 
 const PAIRS = COMMANDS.flatMap((left, i) =>
   COMMANDS.map((right, j) => ({ left, right, matcher: `Tool_${i}_${j}` })),
 );
-const HIDDEN = /a\.js\b|b\.js\b|A\.js\b|--check|--fix|--token|s3cret|team tools/;
+const HIDDEN = /a\.js\b|b\.js\b|A\.js\b|--check|--fix|--token|s3cret|team tools|a  b/;
 
 for (const together of [true, false]) {
   const where = together ? "both in the project" : "one personal and one in the project";
@@ -64,7 +72,7 @@ for (const together of [true, false]) {
 
     for (const { left, right, matcher } of PAIRS) {
       const pair = hooks.filter((entry) => entry.matcher === matcher);
-      const repeat = isDeepStrictEqual(left.words, right.words);
+      const repeat = isDeepStrictEqual(left.key, right.key);
       if (repeat) expectedDuplicates += 1;
       const label = JSON.stringify([left.hook, right.hook]);
       assert.deepEqual(pair.map((entry) => entry.resolution).sort(), ["active", repeat ? "duplicate" : "active"], label);
@@ -86,7 +94,7 @@ for (const together of [true, false]) {
   });
 }
 
-test("Loadout preserves hook argument identity across local project settings, Cursor hooks, Grok TOML, mixed-case type, non-string args, and disabled personal hooks", (t) => {
+test("Loadout preserves hook argument identity across local project settings, Cursor hooks, Grok TOML, mixed-case type, non-string args, wildcard matcher, and disabled personal hooks", (t) => {
   const home = scratchFolder(t, "packdeck-loadout-hook-args-extra-");
   const homes = defaultHomes(home);
   const workspaceDir = path.join(home, "project");
@@ -106,6 +114,7 @@ test("Loadout preserves hook argument identity across local project settings, Cu
       hooks: {
         PreToolUse: [
           { matcher: "Stashed", hooks: [{ type: "command", command: "node", args: ["stashed.js"] }] },
+          { hooks: [{ type: "command", command: "node", args: ["any-tool.js"] }] },
         ],
       },
     }),
@@ -134,6 +143,7 @@ test("Loadout preserves hook argument identity across local project settings, Cu
           { matcher: "LocalSame", hooks: [{ type: "command", command: "node", args: ["shared.js", 42] }] },
           { matcher: "Write", hooks: [{ type: "command", command: "node", args: ["guard.js"] }] },
           { matcher: "Stashed", hooks: [{ type: "command", command: "node", args: ["stashed.js"] }] },
+          { matcher: "*", hooks: [{ type: "command", command: "node", args: ["any-tool.js"] }] },
         ],
       },
     }),
@@ -173,6 +183,12 @@ test("Loadout preserves hook argument identity across local project settings, Cu
   assert.equal(stashedEntries.find((e) => e.scope === "workspace")?.resolution, "active");
   assert.equal(stashedEntries.find((e) => e.scope === "installed")?.resolution, "disabled");
 
+  const wildcardEntries = claudeHooks.filter((e) => !e.matcher || e.matcher === "*");
+  assert.equal(wildcardEntries.find((e) => e.scope === "workspace")?.resolution, "active");
+  const wildcardPersonal = wildcardEntries.find((e) => e.scope === "installed")!;
+  assert.equal(wildcardPersonal.resolution, "duplicate");
+  assert.match(wildcardPersonal.winnerReason!, /\.claude\/settings\.json \(runs twice\)/);
+
   const cursorHooks = hooksOf("cursor");
   assert.deepEqual(cursorHooks.map((e) => e.resolution), ["active", "active"]);
 
@@ -182,5 +198,5 @@ test("Loadout preserves hook argument identity across local project settings, Cu
   assert.equal(grokPersonal.resolution, "duplicate");
   assert.match(grokPersonal.winnerReason!, /\.claude\/settings\.json \(runs twice\)/);
 
-  assert.doesNotMatch(JSON.stringify(report) + formatLoadoutText(report), /stashed\.js|shared\.js|guard\.js|a\.js|b\.js/);
+  assert.doesNotMatch(JSON.stringify(report) + formatLoadoutText(report), /stashed\.js|shared\.js|guard\.js|any-tool\.js|a\.js|b\.js/);
 });
