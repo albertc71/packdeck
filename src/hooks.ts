@@ -2586,36 +2586,85 @@ function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "c
   return process.platform === "win32" ? path.dirname(realOf(hook.sourceFile)) : (detectHookPluginRoot(hook, around) ?? path.dirname(hook.sourceFile));
 }
 
-type ShellToken = { kind: "word"; text: string } | { kind: "newline" } | { kind: "op"; text: string };
+// True when an unclosed quote appears before the next unquoted newline on the current line, ignoring lines that use
+// $( or backticks because they can nest quotes inside double quotes.
+function hasOpenQuoteOnLine(command: string, from: number, lineStart: number): boolean {
+  const lineEnd = command.indexOf("\n", from);
+  const line = command.slice(lineStart, lineEnd === -1 ? command.length : lineEnd);
+  if (line.includes("$(") || line.includes("`")) return false;
+  for (let i = from; i < command.length; ) {
+    const ch = command[i];
+    if (ch === "\n") return false;
+    if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return true;
+      i = end + 1;
+    } else if (ch === '"') {
+      i += 1;
+      while (i < command.length && command[i] !== '"') {
+        if (command[i] === "\\") i += 2;
+        else i += 1;
+      }
+      if (i >= command.length) return true;
+      i += 1;
+    } else if (ch === "\\") {
+      i += 2;
+    } else if (ch === "#" && (i === from || " \t\n;&|()<>".includes(command[i - 1]))) {
+      return false;
+    } else {
+      i += 1;
+    }
+  }
+  return false;
+}
 
-const SHELL_REDIRECTS = new Set(["<", ">", ">>", "<<", "<<-", "<&", ">&", "<>", ">|"]);
-
-// Keeps quotes and backslash escapes on each word so home expansion can still tell quoted text from bare ~ or $HOME.
-// Returns null on an unclosed quote, since sh refuses the whole command then.
-function tokenizePosixShell(command: string): ShellToken[] | null {
-  const tokens: ShellToken[] = [];
+// Returns the raw quoted words of the first simple command sh reads, keeping quotes and backslash escapes so home
+// expansion can still tell quoted text from bare ~ or $HOME. Stops at the operator that ends that command, refusing
+// only a leading semicolon, a second semicolon right after the first, or an unclosed quote on that command's own line
+// when the line holds no $( or backtick.
+function posixFirstCommand(command: string): string[] | null {
+  const words: string[] = [];
+  let lineStart = 0;
   for (let i = 0; i < command.length; ) {
     const ch = command[i];
     if (ch === " " || ch === "\t") { i += 1; continue; }
     if (ch === "\\" && command[i + 1] === "\n") { i += 2; continue; }
-    if (ch === "\n") { tokens.push({ kind: "newline" }); i += 1; continue; }
+    if (ch === "\n") {
+      if (words.length > 0) break;
+      i += 1;
+      lineStart = i;
+      continue;
+    }
     if (ch === "#") {
       while (i < command.length && command[i] !== "\n") i += 1;
       continue;
     }
     if (";&|()<>".includes(ch)) {
-      const two = command.slice(i, i + 2);
-      if (two === "<<" && command[i + 2] === "-") { tokens.push({ kind: "op", text: "<<-" }); i += 3; }
-      else if (two === ";;" || two === "&&" || two === "||" || SHELL_REDIRECTS.has(two)) { tokens.push({ kind: "op", text: two }); i += 2; }
-      else { tokens.push({ kind: "op", text: ch }); i += 1; }
-      continue;
+      if (words.length === 0) return ch === ";" ? null : [];
+      if (ch === ";") {
+        let rest = i + 1;
+        while (rest < command.length) {
+          if (command[rest] === " " || command[rest] === "\t" || command[rest] === "\n") { rest += 1; continue; }
+          if (command[rest] === "\\" && command[rest + 1] === "\n") { rest += 2; continue; }
+          if (command[rest] === "#") {
+            while (rest < command.length && command[rest] !== "\n") rest += 1;
+            continue;
+          }
+          break;
+        }
+        if (command[rest] === ";") return null;
+      }
+      if (hasOpenQuoteOnLine(command, i + 1, lineStart)) return null;
+      break;
     }
+    const lineEnd = command.indexOf("\n", lineStart);
+    const lineHasSubshell = command.slice(lineStart, lineEnd === -1 ? command.length : lineEnd).search(/\$\(|`/) !== -1;
     let raw = "";
     while (i < command.length) {
       const c = command[i];
       if (c === "'") {
         const end = command.indexOf("'", i + 1);
-        if (end === -1) return null;
+        if (end === -1) return lineHasSubshell ? words : null;
         raw += command.slice(i, end + 1);
         i = end + 1;
       } else if (c === '"') {
@@ -2623,7 +2672,7 @@ function tokenizePosixShell(command: string): ShellToken[] | null {
         i += 1;
         while (i < command.length && command[i] !== '"') {
           if (command[i] === "\\") {
-            if (i + 1 >= command.length) return null;
+            if (i + 1 >= command.length) return lineHasSubshell ? words : null;
             if (command[i + 1] === "\n") { i += 2; continue; }
             raw += command.slice(i, i + 2);
             i += 2;
@@ -2632,7 +2681,7 @@ function tokenizePosixShell(command: string): ShellToken[] | null {
             i += 1;
           }
         }
-        if (i >= command.length) return null;
+        if (i >= command.length) return lineHasSubshell ? words : null;
         raw += '"';
         i += 1;
       } else if (c === "\\") {
@@ -2648,65 +2697,8 @@ function tokenizePosixShell(command: string): ShellToken[] | null {
     }
     // Unquoted digits directly before < or > name a file descriptor for redirection, not a command argument.
     if (/^\d+$/.test(raw) && (command[i] === "<" || command[i] === ">")) continue;
-    tokens.push({ kind: "word", text: raw });
+    words.push(raw);
   }
-  return tokens;
-}
-
-// Returns only the first simple command's raw words so a script in a later command or redirection target is not mistaken
-// for an argument to an earlier option, and null when operator syntax leaves the whole command invalid for sh.
-function posixFirstCommand(command: string): string[] | null {
-  const tokens = tokenizePosixShell(command);
-  if (!tokens) return null;
-  let prev: "start" | "word" | "sep" | "continue" | "redir" = "start";
-  let parenDepth = 0;
-  let sawCase = false;
-  const words: string[] = [];
-  let collecting = true;
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token.kind === "newline") {
-      if (prev === "redir") return null;
-      if (prev !== "continue") prev = "start";
-      if (words.length > 0) collecting = false;
-      continue;
-    }
-    if (token.kind === "word") {
-      if (token.text === "case") sawCase = true;
-      if (collecting) words.push(token.text);
-      prev = "word";
-      continue;
-    }
-    collecting = false;
-    const op = token.text;
-    if (op === ";;") {
-      if (!sawCase) return null;
-      prev = "sep";
-    } else if (op === ";" || op === "&") {
-      if (prev !== "word") return null;
-      prev = "sep";
-    } else if (op === "&&" || op === "||" || op === "|") {
-      if (prev !== "word") return null;
-      prev = "continue";
-    } else if (SHELL_REDIRECTS.has(op)) {
-      if (prev === "redir") return null;
-      prev = "redir";
-    } else if (op === "(") {
-      const next = tokens[index + 1];
-      const functionPair = prev === "word" && next?.kind === "op" && next.text === ")";
-      if (!functionPair && (prev === "word" || prev === "redir")) return null;
-      parenDepth += 1;
-      prev = "start";
-    } else if (op === ")") {
-      if (prev === "continue" || prev === "redir") return null;
-      if (!sawCase) {
-        parenDepth -= 1;
-        if (parenDepth < 0) return null;
-      }
-      prev = "word";
-    }
-  }
-  if (prev === "continue" || prev === "redir" || (!sawCase && parenDepth !== 0)) return null;
   return words;
 }
 

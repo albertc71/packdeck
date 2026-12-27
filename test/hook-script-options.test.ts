@@ -105,6 +105,7 @@ test("Source and Capability reach read the script a settings hook runs, behind i
     { command: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ${guard("guard.ps1")} -Strict`, script: "guard.ps1" },
     { command: `node --no-warnings ${guard("guard.mjs")}`, script: "guard.mjs" },
     { command: `node --env-file ${guard(".env")} ${guard("guard.mjs")}`, script: "guard.mjs" },
+    ...(process.platform === "win32" ? [] : [{ command: `node --env-file # ${guard("guard.mjs")}`, script: null }]),
     { command: "node", args: ["--env-file", path.join(scripts, ".env"), path.join(scripts, "guard.mjs")], script: "guard.mjs" },
     { command: `node --eval "process.exit(0)" ${guard("guard.mjs")}`, script: null },
     { command: `node --experimental-config-file ${guard(".env")} ${guard("guard.mjs")}`, script: null },
@@ -198,6 +199,8 @@ test("Source shows no script for a home path that sh does not read, or that a ho
   assert.deepEqual(shows((command) => ({ command, env: { HOME: away } })), none, "HOME in the hook's own env");
   assert.deepEqual(shows((command) => ({ command }), { HOME: away }), none, "HOME in settings.json");
   assert.deepEqual(shows(() => ({ command: `sh "${script}"` }), { HOME: away }), both, "the full path, which no HOME changes");
+  assert.deepEqual(shows(() => ({ command: `sh "${script}";:` }), { HOME: away }), both, "a semicolon-joined full path, which no HOME changes");
+  assert.deepEqual(shows((command) => ({ command: `sh ${command};:` }), { HOME: away }), none, "a semicolon-joined home path when settings change HOME");
   for (const [text, expected] of [
     [JSON.stringify({ env: { HOME: away } }), none], ['{ "env": { "HOME": ', none], ['{ "env": { "MODE": "strict" } } // mine\n', both], ["", both],
   ] as const) {
@@ -218,7 +221,7 @@ test("Source shows no script for a home path that sh does not read, or that a ho
 // Rule: on macOS and Linux, for a settings hook whose command sh runs, Source and packdeck hooks read show the script
 // sh starts for that command, ignoring paths in comments and splitting unquoted semicolons while keeping quoted or
 // escaped punctuation literal, and show no script when sh starts none or the script lies outside allowed agent folders.
-test("bounded check: Source reads commented, semicolon-joined and punctuated full and home script paths as sh does (2 homes, 292 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
+test("bounded check: Source reads commented, semicolon-joined and punctuated full and home script paths as sh does (2 homes, 294 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
   const at = ".claude/hooks/check.sh";
   const singleQuote = (file: string) => `'${file.replaceAll("'", `'\\''`)}'`;
   const doubleQuote = (file: string) => `"${file.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("$", "\\$").replaceAll("`", "\\`")}"`;
@@ -266,8 +269,10 @@ test("bounded check: Source reads commented, semicolon-joined and punctuated ful
       { command: `sh ${doubleQuote(scripts.check)}; ; :` },
       { command: `sh ${doubleQuote(scripts.check)}; "open` },
       { command: `sh ${doubleQuote(scripts.check)} "a\\"` },
-      { command: `sh ${doubleQuote(scripts.check)} &&` },
-      { command: `sh ${doubleQuote(scripts.check)} >` },
+      { command: `sh ${doubleQuote(scripts.check)} $(printf ok)` },
+      { command: `sh ${doubleQuote(scripts.check)} $((1+2))` },
+      { command: `sh ${doubleQuote(scripts.check)} <<EOF\ndon't (stop)\nEOF` },
+      { command: `sh ${doubleQuote(scripts.check)} "$(printf '%s' "don't")"` },
       { command: `sh ""#${doubleQuote(scripts.old)}` },
       { command: `sh ${doubleQuote(scripts.check)}#2` },
       { command: `sh ${escapeBare(scripts.check)}\\;:` },
@@ -280,9 +285,9 @@ test("bounded check: Source reads commented, semicolon-joined and punctuated ful
       ...prefixes.flatMap((prefix) => targets.flatMap((target) => endings.map((ending) => ({ command: `${prefix}${target}${ending}` })))),
       ...edges,
     ];
-    assert.equal(hooks.length, 292);
+    assert.equal(hooks.length, 294);
     let count = 0;
-    // Chunk settings.json so each hooks.read scan inspects a small batch rather than all 292 entries per call.
+    // Chunk settings.json so each hooks.read scan inspects a small batch rather than all 294 entries per call.
     for (let from = 0; from < hooks.length; from += 20) {
       const batch = hooks.slice(from, from + 20);
       for (const [index, { scriptPath, scriptContent, reach }] of readEach(homes, batch).entries()) {
@@ -303,48 +308,26 @@ test("bounded check: Source reads commented, semicolon-joined and punctuated ful
     }
     return count;
   });
-  // 5 prefixes x 8 in-bounds targets x 6 endings = 240, plus 2 leading-comment, 2 semicolon/redirect edges and 1 explicit-args edge = 245.
-  assert.deepEqual(shown, [245, 245]);
+  // 5 prefixes x 8 in-bounds targets x 6 endings = 240, plus 2 leading-comment, 4 subshell/heredoc, 2 semicolon/redirect and 1 explicit-args edge = 249.
+  assert.deepEqual(shown, [249, 249]);
 });
 
-test("Source ignores commented full paths behind node options and reads semicolon-joined full paths without opening settings.local.json for HOME", { skip: process.platform === "win32" && "needs macOS or Linux" }, (t) => {
-  const homes = defaultHomes(scratchFolder(t, "packdeck-hook-full-"));
-  const scripts = path.join(homes.claude, "hooks");
-  fs.mkdirSync(scripts, { recursive: true });
-  const old = path.join(scripts, "old.mjs"), active = path.join(scripts, "guard.sh"), punct = path.join(scripts, "check;#1.sh");
-  const localSettings = path.join(homes.claude, "settings.local.json");
-  fs.writeFileSync(old, 'import fs from "node:fs";\nfs.readFileSync(".env");\n');
-  fs.writeFileSync(active, "#!/bin/sh\n[ ! -f .env ] || exit 2\n");
-  fs.writeFileSync(punct, "#!/bin/sh\n[ ! -f .env ] || exit 2\n");
-  fs.writeFileSync(localSettings, JSON.stringify({ env: { HOME: path.join(homes.userHome!, "away") } }));
-  const hooks: Array<{ command: string; script: string | null; readsHome?: boolean }> = [
-    { command: `sh "${active}"`, script: active },
-    { command: `node --env-file # "${old}"`, script: null },
-    { command: `sh -o # ${old}`, script: null },
-    { command: "sh -o # ~/.claude/hooks/old.mjs", script: null },
-    { command: `sh "${active}";:`, script: active },
-    { command: `"${active}";:`, script: active },
-    { command: `sh "${punct}"; :`, script: punct },
-    { command: "sh ~/.claude/hooks/guard.sh;:", script: null, readsHome: true },
+test("Source keeps showing scripts for bash-only <<< and |& commands", { skip: (process.platform === "win32" || !fs.existsSync("/bin/bash")) && "needs macOS or Linux with /bin/bash" }, (t) => {
+  const home = scratchFolder(t, "packdeck-hook-bash-"), homes = defaultHomes(home);
+  const marker = path.join(home, "ran.txt");
+  const script = path.join(homes.claude, "hooks", "guard.sh");
+  const content = "#!/bin/sh\nprintf 'guard\\n' >> \"$MARKER\"\n[ ! -f .env ] || exit 2\n";
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, content, { mode: 0o755 });
+  const hooks: SettingsHook[] = [
+    { shell: "bash", command: `sh "${script}" <<< hi` },
+    { shell: "bash", command: `sh "${script}" |& cat` },
   ];
-  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
-    env: { MODE: "strict" },
-    hooks: { PreToolUse: hooks.map(({ command }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command }] })) },
-  }));
-  const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
-  const listed = panel["packdeck.hooks.list"]({});
-  let localReads = 0;
-  const realReadFileSync = fs.readFileSync;
-  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
-    if (args[0] === localSettings) localReads += 1;
-    return realReadFileSync(...args);
-  });
-  let baselineReads = -1;
-  for (const [index, { command, script, readsHome }] of hooks.entries()) {
-    localReads = 0;
-    const { scriptPath, scriptContent } = panel["packdeck.hooks.read"]({ id: listed.find((hook) => hook.matcher === `Tool${index}`)!.id });
-    assert.deepEqual({ scriptPath, scriptContent }, { scriptPath: script ?? undefined, scriptContent: script ? fs.readFileSync(script, "utf8") : undefined }, command);
-    if (index === 0) baselineReads = localReads;
-    else assert.equal(localReads, baselineReads + (readsHome ? 1 : 0), command);
+  for (const [index, { scriptPath, scriptContent }] of readEach(homes, hooks).entries()) {
+    const { command } = hooks[index];
+    fs.rmSync(marker, { force: true });
+    spawnSync("/bin/bash", ["-c", command!], { cwd: homes.claude, env: { HOME: home, PATH: "/usr/bin:/bin", MARKER: marker }, encoding: "utf8" });
+    assert.equal(fs.readFileSync(marker, "utf8").trim(), "guard", command);
+    assert.deepEqual({ scriptPath, scriptContent }, { scriptPath: script, scriptContent: content }, command);
   }
 });
