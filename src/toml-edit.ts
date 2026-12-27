@@ -1614,8 +1614,11 @@ function parseTomlScalar(raw: string, allowDottedInline = false, whole = false):
     return allowDottedInline ? parseTomlInlineTableObject(trimmed, whole) : Object.fromEntries(parseTomlInlineTable(trimmed));
   }
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-    const items = splitTomlTopLevel(trimmed.slice(1, -1), whole).map((item) => parseTomlScalar(item, allowDottedInline, whole));
-    return whole && items.includes(undefined) ? undefined : items.filter((item) => item !== undefined);
+    // The MCP reader allows dotted inline keys and normally keeps partial tables. Its argument lists must stay
+    // whole: joining or dropping one malformed item can separate a credential from the flag that hides it.
+    const requireAll = whole || allowDottedInline;
+    const items = splitTomlTopLevel(trimmed.slice(1, -1), requireAll).map((item) => parseTomlScalar(item, allowDottedInline, requireAll));
+    return requireAll && items.includes(undefined) ? undefined : items.filter((item) => item !== undefined);
   }
   if (!whole || !tomlBareValue.test(trimmed)) return undefined;
   const number = Number(trimmed.replaceAll("_", ""));

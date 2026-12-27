@@ -57,6 +57,35 @@ test("the one doctor request answers with skipped folders, clipped descriptions,
   assert.equal(part.findings.some((finding) => finding.kind === "broken-link"), false);
 });
 
+// The first-open check found a key in the snapshot when a missing comma joined it to its flag. Losing the comma
+// before the flag can instead leave the key on its own, so neither the list nor the preview may use a partial array.
+test("bounded check: a missing comma on either side of a tool server flag never exposes its key in Home's snapshot or the Config preview", (t) => {
+  const value = "offline-example-7741";
+  const forms = [
+    (args: string) => `[mcp_servers.search]\ncommand = "search"\nargs = ${args}`,
+    (args: string) => `mcp_servers.search.command = "search"\nmcp_servers.search.args = ${args}`,
+    (args: string) => `mcp_servers.search = { command = "search", args = ${args} }`,
+  ];
+  let cases = 0;
+  for (const format of forms) for (const quote of ['"', "'"]) for (const missing of [1, 0, -1]) {
+    const args = ["server.js", "--api-key", value].map((arg, i) => `${quote}${arg}${quote}${i === 2 || i === missing ? "" : ","}`).join(" ");
+    const text = `${format(`[${args}]`)}\n`;
+    const { requests } = someone(t, { ".codex/config.toml": text, ".grok/config.toml": text });
+    const snapshot = requests["packdeck.snapshot"]();
+    assert.equal(JSON.stringify(snapshot).includes(value), false, "the library contains no key");
+    for (const agent of ["codex", "grok"]) {
+      const id = `${agent}:mcp:search`;
+      const server = snapshot.mcpServers.find((item) => item.id === id);
+      assert.equal(server?.command, "search", "the server stays listed");
+      const preview = requests["packdeck.mcp.read"]({ id });
+      assert.equal(JSON.stringify(preview).includes(value), false, `${id} preview contains no key`);
+      if (missing === -1) assert.deepEqual(server.args?.slice(0, 2), ["server.js", "--api-key"]);
+      cases++;
+    }
+  }
+  assert.equal(cases, 3 * 2 * 3 * 2);
+});
+
 const report = (parts: Partial<HealthReport>): HealthReport => ({ readOnly: true, findings: [], scanned: { mcpServers: 0, skills: 0, linkFolders: 0 }, summary: { error: 0, warning: 0, info: 0 }, skippedFolders: [], clippedDescriptions: [], unread: [], ...parts });
 const missed = (harness: "codex" | "copilot" | "pi", display: string, skills: string[], folder = "~/.claude/skills") => ({ harness, display, rootId: folder, folder, skills, skillCount: skills.length, readBy: ["Claude Code"] });
 const cut = (name: string) => ({ harness: "claude" as const, display: "Claude Code", skill: name, source: "claude skills", chars: 1799, capChars: 1536, effect: "past the default per-skill cap" });
