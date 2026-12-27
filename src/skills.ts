@@ -26,6 +26,8 @@ export interface DiscoverOptions {
   // Where the scanned folder will be, when that is not where it is read from. Folders, and names taken from them, are of
   // that place.
   place?: string;
+  // In a moved folder a relative link may still work but lead somewhere else. Read through it as it will resolve at place.
+  readAt?: (path: string) => string;
   // Told of each folder the scan met but could not look inside, the root included. A skill in one is not listed, so
   // whoever shows the list names the folder.
   unopened?: (directory: string, error: NodeJS.ErrnoException) => void;
@@ -71,7 +73,7 @@ export function discoverSkills(
     let skillAuthor = author;
     let unreadable: string | undefined;
     try {
-      const text = readHead(file, SKILL_MD_BYTES);
+      const text = readHead(options?.readAt?.(file) ?? file, SKILL_MD_BYTES);
       const known = options?.parsed?.last.get(file);
       const matter = known?.text === text ? known.matter : readFrontMatter(text);
       options?.parsed?.next.set(file, { text, matter });
@@ -85,7 +87,7 @@ export function discoverSkills(
       unreadable = code;
       name = options.knownName?.(relativePath) ?? folderName;
     }
-    const link = linkInfo(root, found);
+    const link = linkInfo(root, found, options?.readAt);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
     // Only a skill installed in a root is ever moved, and switching a linked one off takes away its link alone.
     // Its folder is walked by itself, because the walk above reports a folder that two skills reach under only one of them.
@@ -181,7 +183,7 @@ function linkAbove(root: string): string | undefined {
 
 // Looked at afresh for every skill: a switch moves the folder by what this says, and a parent can become a link
 // between two reads.
-function linkInfo(root: string, directory: string): { isSymlink: boolean; symlinkTarget?: string; linkedParent?: string } {
+function linkInfo(root: string, directory: string, readAt?: DiscoverOptions["readAt"]): { isSymlink: boolean; symlinkTarget?: string; linkedParent?: string } {
   const base = path.resolve(root);
   const full = path.resolve(directory);
   const rel = path.relative(base, full);
@@ -202,7 +204,7 @@ function linkInfo(root: string, directory: string): { isSymlink: boolean; symlin
   if (!linked) return { isSymlink: false };
   const parent = current === full ? {} : { linkedParent: current };
   try {
-    return { isSymlink: true, symlinkTarget: fs.realpathSync(full), ...parent };
+    return { isSymlink: true, symlinkTarget: fs.realpathSync(readAt?.(full) ?? full), ...parent };
   } catch {
     return { isSymlink: true, ...parent };
   }
@@ -264,9 +266,8 @@ export function isDeletedSkill(skill: SkillRecord, error: unknown): boolean {
   return isGone(error) && !isLink(path.join(skill.directory, "SKILL.md"));
 }
 
-// Answers where a file led before switches moved skill folders or removed the links to them. A relative link in a moved
-// folder starts from the old place, even where a file is found from the new one, and a path into an old place leads into
-// the folder that was there. The answer can itself be a link, or missing or closed, so that reading it says why.
+// A relative link in a moved folder starts from the old place, even if it still resolves in quarantine. A link can lead
+// to another moved folder itself or to a file inside it. The answer can still be a link, or missing or closed.
 export function linksBefore(switchedOff: readonly QuarantineEntry[]): (file: string) => string {
   // Longest original path first so a link targeting a nested skill maps to that skill rather than its outer folder.
   const folders = switchedOff
@@ -284,6 +285,11 @@ export function linksBefore(switchedOff: readonly QuarantineEntry[]): (file: str
       const from = within && link ? within.before + link.slice(within.now.length) : undefined;
       if (!link) {
         if (lookAt(target, fs.statSync) !== "missing") break;
+        const into = folders.find((folder) => target === folder.before || inside(target, folder.before));
+        if (into) {
+          target = into.now + target.slice(into.before.length);
+          continue;
+        }
         // The deepest part that is there: a link that leads nowhere, or else the folder that lacks the file.
         link = target;
         while (lookAt(link, fs.lstatSync) === "missing" && link !== path.dirname(link)) link = path.dirname(link);
@@ -292,8 +298,6 @@ export function linksBefore(switchedOff: readonly QuarantineEntry[]): (file: str
       // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
       const start = from ? path.dirname(from) : fs.realpathSync(path.dirname(link));
       target = path.resolve(start, fs.readlinkSync(link), path.relative(link, target));
-      const into = lookAt(target, fs.statSync) === "missing" ? folders.find((folder) => inside(target, folder.before)) : undefined;
-      if (into) target = into.now + target.slice(into.before.length);
     }
     return target;
   };
@@ -363,7 +367,7 @@ function walk(
   root: string,
   followLinks = false,
   check?: () => void,
-  { observeDirectory, keepUnreadable, unopened, passedOver, folders }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened"> & {
+  { observeDirectory, keepUnreadable, unopened, readAt, passedOver, folders }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "readAt"> & {
     passedOver?: (link: string) => void;
     // Filled with every folder walked, by path.dirname of the files listed in it: the root may be given another way.
     folders?: Map<string, MetFolder>;
@@ -373,9 +377,11 @@ function walk(
   const visited = new Map<string, MetFolder>();
   const parked = parkedNames();
   const visit = (directory: string, outer?: MetFolder["outer"][number], knownReal?: string) => {
+    let source: string;
     let real: string;
     try {
-      real = knownReal ?? fs.realpathSync(directory);
+      source = readAt?.(directory) ?? directory;
+      real = knownReal ?? fs.realpathSync(source);
     } catch (error) {
       if (!isGone(error)) unopened?.(directory, error as NodeJS.ErrnoException);
       return;
@@ -390,7 +396,7 @@ function walk(
     observeDirectory?.(directory);
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(directory, { withFileTypes: true });
+      entries = fs.readdirSync(source, { withFileTypes: true });
     } catch (error) {
       // Only ENOENT, a folder removed since it was listed, is passed over: ENOTDIR here is a file in a skills folder's place.
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") unopened?.(directory, error as NodeJS.ErrnoException);
@@ -408,7 +414,7 @@ function walk(
       else if (followLinks && entry.isSymbolicLink()) {
         let stat: fs.Stats;
         try {
-          stat = fs.statSync(full);
+          stat = fs.statSync(readAt?.(full) ?? full);
         } catch (error) {
           if (isGone(error)) continue;
           // A SKILL.md link into a folder that cannot be entered is still that skill's file. Any other link there may lead
