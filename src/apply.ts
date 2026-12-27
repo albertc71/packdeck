@@ -16,7 +16,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
@@ -1400,19 +1400,25 @@ export function profileOutcome(home: string, base: ApplyOptions, homes: Homes, p
   const installed = new Set(packs.filter((pack) => pack.origin === "installed").map((pack) => pack.id));
   const contents = new Map<string, string>();
   const names = new Map<string, string>();
+  let blocked = false;
   const skills = profiles.map((profile): ProfileOutcome["skills"][number] => {
     try {
       const present = writable(profile, packs);
-      const held = profileSkills(present.profile, present.packs);
+      // A new ambiguity must be explained as such, not as a deleted folder. The rest of the plugin still binds Apply.
+      const choices: string[] = [];
+      const held = pluginSkills(present.profile, present.packs, (name, _, folders) => choices.push(`${name} is in ${folders.join(" and ")} with different text`));
       for (const skill of held) names.set(path.resolve(skill.directory), skill.name);
-      return { profile: profile.name, skills: held.filter((skill) => installed.has(skill.packId)).map((skill) => {
+      return { profile: profile.name, ...(choices.length ? { trouble: choices.join("; ") } : {}), skills: held.filter((skill) => installed.has(skill.packId)).map((skill) => {
         const files = contents.get(skill.directory) ?? skillFilesDigest(skill);
         contents.set(skill.directory, files);
         return { packId: skill.packId, name: skill.name, files, shownAt: skill.directory };
       }), own: present.profile.members.flatMap(({ kind, packId, relativePath: at, memberName }) =>
         (kind === "agent" || kind === "command") && at && packId.startsWith("installed:")
           ? [{ kind: kind === "agent" ? "subagent" as const : kind, packId, at, name: memberName ?? at, files: ownFileText(kind, home, homes, packId, at, base.allowRoots) }] : []) };
-    } catch (error) { return { profile: profile.name, skills: [], own: [], trouble: errorMessage(error) }; }
+    } catch (error) {
+      blocked = true;
+      return { profile: profile.name, skills: [], own: [], trouble: errorMessage(error) };
+    }
   });
   const options = { ...base, homes };
   const state = loadState(home);
@@ -1429,7 +1435,7 @@ export function profileOutcome(home: string, base: ApplyOptions, homes: Homes, p
   });
   const omitted: ProfileOutcome["omitted"] = [];
   // A profile whose skills could not be told stops the switch itself, with that reason.
-  if (skills.some(({ trouble }) => trouble !== undefined)) return { skills, omitted, switched };
+  if (blocked) return { skills, omitted, switched };
   const { bySlug } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, new Map(), switches, mode, next);
   for (const profile of profiles) {
     const plan = bySlug.get(pluginSlug(profile.name));
@@ -1973,7 +1979,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     };
     // A profile can list one pack twice; each skill folder is written once, since every file in the plugin is created afresh.
     const listed = new Set<string>();
-    const skills = profileSkills(profile, packs).flatMap<{ skill: SkillRecord; harnesses: readonly (typeof COPY_HARNESSES)[number][]; text: Buffer }>((skill) => {
+    const skills = pluginSkills(profile, packs, (name, packId, folders) =>
+      leaveOut(`the skill ${name}`, packId, `the copies in ${folders.join(" and ")} differ. The profile keeps the skill by name`),
+    ).flatMap<{ skill: SkillRecord; harnesses: readonly (typeof COPY_HARNESSES)[number][]; text: Buffer }>((skill) => {
       const key = path.resolve(skill.directory);
       if (listed.has(key)) return [];
       listed.add(key);
@@ -3159,7 +3167,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
   const active = profile.on ? profile : availableMembers(profile, packs, true);
   const skills: SkillRecord[] = [];
   const seenDirs = new Set<string>();
-  for (const skill of profileSkills(active, packs)) {
+  for (const skill of pluginSkills(active, packs)) {
     const key = path.resolve(skill.directory);
     if (seenDirs.has(key)) continue;
     seenDirs.add(key);
@@ -3815,7 +3823,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const packs = loadPacks(home);
   const { switches, error: switchesError } = readSwitches(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
-  // Auditing copies can skip an unresolved off profile. A write must instead refuse before rollback is armed.
+  // An audit can skip an off profile that still cannot be listed after ambiguous names are left out.
   const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode, readSettings, inventorySkills);
   const eligible = new Set<string>();
   const agreed = new Set<string>();
@@ -6943,7 +6951,7 @@ function jsonAbsentCanDelete(text: string, keyPath: string[], key: string): bool
 }
 
 function describe(profile: Profile, packs: PackRecord[]): string {
-  return `Packdeck profile ${profile.name}: ${profileSkills(profile, packs).map((skill) => skill.name).join(", ")}`;
+  return `Packdeck profile ${profile.name}: ${pluginSkills(profile, packs).map((skill) => skill.name).join(", ")}`;
 }
 
 function readIf(file: string): string {

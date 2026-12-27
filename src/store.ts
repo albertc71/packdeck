@@ -950,10 +950,9 @@ function folderToName(root: string, skill: SkillRecord, relativePath: string | u
   return candidate === ".." || candidate.startsWith("../") || path.isAbsolute(candidate) ? folder : candidate;
 }
 
-// Every switch resolves the skills each profile holds by name, so a second, different copy of one would stop them all, a
-// skill gone from the path its profile recorded would stop that profile, and leaving out the held skill's folder for a
-// different copy of the same name would swap it silently. A path the pack already lacked, as an imported profile can hold,
-// is not lost here. Both records' skill folders lie inside filesRoot.
+// A second, different copy of a skill held by name or a skill gone from its recorded path would prevent turning that
+// profile on. Leaving out the held folder for a different copy of the same name would swap it silently. A path the pack
+// already lacked, as an imported profile can hold, is not lost here. Both records' skill folders lie inside filesRoot.
 function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord, filesRoot: string): void {
   const root = path.join(filesRoot, after.sourceSubpath ?? "");
   for (const profile of loadProfiles(home)) {
@@ -1737,33 +1736,44 @@ export function librarySkills(profile: Profile, packs: PackRecord[]): SkillRecor
   return profileSkills({ ...profile, members: profile.members.filter((member) => there.has(member.packId)) }, packs);
 }
 
-// A scan can leave a saved name pointing at two different copies. An off profile then has no reliable inventory,
-// but must not hide the rest of the library. Switching it on still calls profileSkills directly and refuses it.
+// An off profile whose contents cannot be listed must not hide the rest of the library.
 export function inventorySkills(profile: Profile, packs: PackRecord[]): SkillRecord[] | undefined {
-  try { return profileSkills(profile, packs); }
+  try { return pluginSkills(profile, packs); }
   catch (error) {
     if (!profile.on && error instanceof PackdeckError) return undefined;
     throw error;
   }
 }
 
+type AmbiguousSkill = (name: string, packId: string, folders: string[]) => void;
+type SkillSelection = { within?: (packId: string) => string; leaveOut?: AmbiguousSkill };
+
+// Every switch rebuilds even the plugins that stay off. Omit only the ambiguous name from the generated copy,
+// never from the saved profile. Activation and edits still need the strict selection even when the profile starts off.
+export function pluginSkills(profile: Profile, packs: PackRecord[], leaveOut: AmbiguousSkill = () => {}): SkillRecord[] {
+  return selectSkills(profile, packs, profile.on ? {} : { leaveOut });
+}
+
 // With within, a copy reached through a link from its pack's boundary is never read to compare duplicates; it
 // counts as a different copy.
 export function profileSkills(profile: Profile, packs: PackRecord[], within?: (packId: string) => string): SkillRecord[] {
+  return selectSkills(profile, packs, { within });
+}
+
+function selectSkills(profile: Profile, packs: PackRecord[], selection: SkillSelection): SkillRecord[] {
   const chosen: SkillRecord[] = [];
   for (const member of profile.members) {
     if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") continue;
     const pack = packs.find((item) => item.id === member.packId);
     if (!pack) throw new PackdeckError(`unknown pack ${member.packId}`);
     if (pack.libraryOnly) throw new PackdeckError(`${pack.id} is library-only and cannot be switched on`);
-    // A named skill keeps one copy when the pack has two folders with that name.
-    const skills = member.skillName ? copiesOf(pack, member.skillName, within, member.relativePath) : pack.skills;
+    const skills = member.skillName ? copiesOf(pack, member.skillName, selection, member.relativePath) : pack.skills;
     chosen.push(...skills);
   }
   return chosen;
 }
 
-function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string) => string, relativePath?: string): SkillRecord[] {
+function copiesOf(pack: PackRecord, skillName: string, { within, leaveOut }: SkillSelection = {}, relativePath?: string): SkillRecord[] {
   const named = pack.skills.filter((skill) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath));
   if (named.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
   if (named.length === 1) return named;
@@ -1773,6 +1783,10 @@ function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string)
   if (matches.length === 0) return [named[0]];
   if (matches.length === 1 || sameSkillText(matches, boundary)) return [matches[0]];
   const folders = matches.map((skill) => skill.directory.split(path.sep).slice(-3).join("/"));
+  if (leaveOut && !relativePath) {
+    leaveOut(skillName, pack.id, folders);
+    return [];
+  }
   throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);
 }
 
