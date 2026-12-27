@@ -1357,13 +1357,14 @@ export function profileSettingsFiles(homes: Homes): SettingsDestination[] {
 }
 
 // Edits settings in memory only: texts keeps each file's text under its place, and read gives it to whoever asks next.
-function draftSettings(options: ApplyOptions, texts = new Map<string, string>()): { read: SettingsReader; edit: EditAgentSettings } {
-  const read: SettingsReader = (file) => texts.get(bookKey(file)) ?? readIf(file);
+function draftSettings(options: ApplyOptions, texts = new Map<string, string>(), readSettings: SettingsReader = readIf): { read: SettingsReader; edit: EditAgentSettings } {
+  const read: SettingsReader = (file) => texts.get(bookKey(file)) ?? readSettings(file);
   return {
     read,
     edit: (file, mutate) => {
       const place = settingsPlace(file, options.allowRoots);
-      texts.set(bookKey(place), settingsEdit(file, () => mutate(read(place), place)));
+      // readSettings can know a file by its home's own spelling, which a linked home does not share with its place.
+      texts.set(bookKey(place), settingsEdit(file, () => mutate(read(file), place)));
       return place;
     },
   };
@@ -1371,8 +1372,8 @@ function draftSettings(options: ApplyOptions, texts = new Map<string, string>())
 
 // The agents' settings with these skill switches in them, made by the code that writes them, with nothing written. It is
 // given no profile or published plugin, whose settings do not change which skills an agent loads from its own folders.
-function settingsAfterSwitches(home: string, options: ApplyOptions, state: StateFile, packs: PackRecord[], switches: SkillSwitch[], grokMode: GrokDedupeMode, texts = new Map<string, string>()): SettingsReader {
-  const { read, edit } = draftSettings(options, texts);
+function settingsAfterSwitches(home: string, options: ApplyOptions, state: StateFile, packs: PackRecord[], switches: SkillSwitch[], grokMode: GrokDedupeMode, texts = new Map<string, string>(), readSettings?: SettingsReader): SettingsReader {
+  const { read, edit } = draftSettings(options, texts, readSettings);
   const draft: EditAgentSettings = (file, mutate) => {
     try { return edit(file, mutate); }
     // The write that follows meets the same text with the same edit, so it refuses the file and puts the plugins back.
@@ -3174,14 +3175,14 @@ export function publishedPluginReader(home: string, slug: string) {
 export type ProfileFilePreview = { files: Map<string, Buffer>; enabled: (agent: "claude" | "codex" | "grok") => boolean };
 
 // Use the publisher's name claims, command selection and skill exclusions for a switch preview, without publishing it.
-export function profileFilePreview(home: string, homes: Homes, profiles: Profile[], packs: PackRecord[], approvals: Approval[], inventory: Inventory, switches: SkillSwitch[]) {
+export function profileFilePreview(home: string, homes: Homes, profiles: Profile[], packs: PackRecord[], approvals: Approval[], inventory: Inventory, switches: SkillSwitch[], readSettings?: SettingsReader) {
   const settings = loadSettings(home);
   const mode = settings.grokDedupeMode ?? "smart-omission";
   const options = { homes: withoutBlockedHomes(homes), allowRoots: entityAllowRoots(homes) };
   const state = loadState(home);
-  const next = settingsAfterSwitches(home, options, state, packs, switches, mode);
+  const next = settingsAfterSwitches(home, options, state, packs, switches, mode, undefined, readSettings);
   const { bySlug, claudePdSlugs } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, mode, next);
-  const takeovers = discoverTakeovers(options.homes, packs);
+  const takeovers = discoverTakeovers(options.homes, packs, readSettings);
   // Grok decides each on slug independently. Audit existing folders once, not once per candidate switch.
   const grok = !options.homes.inactiveAgents?.includes("grok") && isFolder(homes.grok)
     ? draftGrokEnabled(options, state, profiles.map((p) => ({ ...p, on: true })), claudePdSlugs)

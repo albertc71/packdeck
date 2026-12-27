@@ -1,17 +1,26 @@
 // Commands in the Skills hub and Loadout: only verified profile deliveries count, and a shared name alone is not an active duplicate.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { buildMatrixRows, filterMatrixRows, matrixColumns } from "../desktop/src/panel/coverage-matrix.ts";
 import { commandIsOn } from "../desktop/src/panel/hub-shared.ts";
+import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
 import { agentName, HARNESSES } from "../src/harness-registry.ts";
+import { auditSettingsReader } from "../src/harness-state.ts";
+import { computeLoadout } from "../src/loadout.ts";
 import { defaultHomes, pluginSlug } from "../src/paths.ts";
 import { COMMANDS_RECORD } from "../src/plugin-parts.ts";
 import { loadEntityQuarantine } from "../src/store.ts";
+import { computeTriggerTest } from "../src/trigger-test.ts";
+import { fileOnlyEnv } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+
+const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 
 function notes(t: TestContext, name = "draft-notes") {
   const root = scratchFolder(t, "packdeck-command-activity-");
@@ -465,4 +474,57 @@ test("Grok switch previews share one folder check per Loadout read", (t) => {
   assert.equal(reads, 1);
   fs.rmSync(grok, { recursive: true });
   assert.deepEqual(projected(), ["Meeting", "Notes", "Release"]);
+});
+
+// README: both audits name what they cannot read and still report the rest. A profile that is off must not stall them on
+// Codex settings, or lose what its switch would give each agent. Antigravity gets the profile's skill but no command.
+test("both audits preview an off profile's commands beside Codex settings they cannot use", (t) => {
+  const { homes, engine } = notes(t);
+  engine.off("Notes");
+  const writing = path.join(homes.userHome!, "writing");
+  for (const base of [writing, homes.codex]) {
+    const folder = path.join(base, "skills", "draft-notes");
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: draft-notes\ndescription: Draft release notes.\n---\nWrite a summary.\n");
+  }
+  engine.addToProfile("Notes", engine.add(writing).id);
+  const place = path.join(homes.userHome!, "codex-settings");
+  fs.renameSync(homes.codex, place);
+  fs.symlinkSync(place, homes.codex, "junction");
+  const config = path.join(homes.codex, "config.toml");
+  // Only a reader without the audits' size limit sees this switch, and then predicts the skill instead of the command.
+  const oversized = `[[skills.config]]\npath = ${JSON.stringify(path.join(homes.codex, "skills/draft-notes/SKILL.md"))}\nenabled = false\n# ${"x".repeat(1024 * 1024)}\n`;
+  const cases: [string, () => void][] = [
+    ["directory", () => fs.mkdirSync(config)],
+    ["malformed header", () => fs.writeFileSync(config, '["\\q"]\n')],
+    ["oversized", () => fs.writeFileSync(config, oversized)],
+  ];
+  if (process.platform !== "win32") {
+    if (process.getuid?.() !== 0) cases.push(["unreadable", () => fs.writeFileSync(config, "", { mode: 0 })]);
+    cases.push(["named pipe", () => assert.equal(spawnSync("mkfifo", [config]).status, 0)]);
+  }
+  for (const [kind, write] of cases) {
+    fs.rmSync(config, { recursive: true, force: true });
+    write();
+    // A regression blocks on the pipe in a synchronous read, so the commands meet it first in processes with a deadline.
+    if (kind === "named pipe") {
+      const env = fileOnlyEnv(homes.userHome!);
+      for (const command of [["blind-spots"], ["trigger", "test", "draft the release notes"]]) {
+        const result = spawnSync(process.execPath, [bin, ...command], { env, encoding: "utf8", timeout: 30_000 });
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr);
+      }
+    }
+    const audits = [
+      computeBlindSpots(homes, homes.packdeck).warnings.map((warning) => warning.message),
+      computeTriggerTest(homes, homes.packdeck, "draft the release notes").warnings,
+    ];
+    for (const warnings of audits) {
+      assert.ok(warnings.some((warning) => /Could not (?:read|parse) config\.toml/.test(warning)), kind);
+      assert.deepEqual(warnings.filter((warning) => warning.includes("Could not preview")), [], kind);
+    }
+    const { agents } = computeLoadout(homes, homes.packdeck, { readSettings: auditSettingsReader(homes) });
+    const gains = agents.flatMap((a) => a.profileImpacts.filter((p) => p.deltaLoadedCount > 0).map((p) => `${a.harness}:${p.name}:${p.deltaLoadedCount}`));
+    assert.deepEqual(gains.sort(), ["antigravity:Notes:1", "claude:Notes:2", "codex:Notes:1", "grok:Notes:2"], kind);
+  }
 });
