@@ -28,6 +28,7 @@ import {
   loadedPlugins,
   normalizeHookEvent,
   pluginHooks,
+  pluginSkillHooks,
   readGrokCompatState,
   readGrokDisabledHookNames,
   homeWrittenOut,
@@ -49,7 +50,7 @@ import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skill
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
-import { discoverSkills, isGone, type DiscoverOptions } from "./skills.ts";
+import { isGone, type DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -1604,29 +1605,7 @@ function loadedPackHooks(
     const written = pluginJson(path.join(folder, PARTS_RECORD)).parts;
     const pluginItems = pluginHooks(configJson, hooksFile, folder, harness, slug, true);
     // Claude Code alone reads hooks from a published skill's front matter; skip walking skills when the plugin recorded no parts.
-    if (harness === "claude" && Array.isArray(written) && written.length > 0) {
-      const manifest = pluginJson(path.join(folder, ".claude-plugin", "plugin.json"));
-      const rawSkillRoots = manifest.skills;
-      const skillRoots = typeof rawSkillRoots === "string"
-        ? [rawSkillRoots]
-        : Array.isArray(rawSkillRoots)
-          ? rawSkillRoots.filter((entry): entry is string => typeof entry === "string")
-          : ["./skills/"];
-      const seenSkillDirs = new Set<string>();
-      for (const relRoot of skillRoots) {
-        const absRoot = path.resolve(folder, relRoot);
-        if (!insideRoot(absRoot, [folder]) || !fs.existsSync(absRoot)) continue;
-        for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, { keepUnreadable: true })) {
-          const resolved = normalizePath(skill.directory);
-          if (seenSkillDirs.has(resolved) || skill.unreadable) continue;
-          seenSkillDirs.add(resolved);
-          const skillFile = path.join(skill.directory, "SKILL.md");
-          const text = safeReadText(skillFile);
-          const frontHooks = text ? gateFrontMatter(Buffer.from(text))?.values.get("hooks") : undefined;
-          if (frontHooks) pluginItems.push(...pluginHooks({ hooks: frontHooks }, skillFile, folder, "claude", slug, true));
-        }
-      }
-    }
+    if (harness === "claude" && Array.isArray(written) && written.length > 0) pluginItems.push(...pluginSkillHooks(folder, slug, true));
     if (pluginItems.length) {
       const copies = held.get(harness) ?? [];
       for (const { identity, asksFirst, hookMeta } of pluginItems) {

@@ -698,6 +698,43 @@ test("a changed skill front-matter hook still held in Claude Code's published pl
   assert.equal(list("installed")[0].duplicateStatus.status, "unique");
 });
 
+// Intent: when two packs in one profile declare the same hook and the plugin holds it once with no settings copy,
+// changing a sibling file in one pack or in both must still count that single held hook for one pack only so neither
+// pack row is falsely marked active-duplicate.
+test("one held hook shared by two packs in a profile counts for one pack only after sibling-file edits in one or both packs", (t) => {
+  const script = "process.exit(0);\n";
+  const { add, allowAll, profileOn, held, list, reported } = open(t);
+  add("first", [{ matcher: "Bash", command: `node "${ROOT}/scripts/guard.mjs"` }], { "scripts/guard.mjs": script });
+  add("second", [{ matcher: "Bash", command: `node "${ROOT}/scripts/guard.mjs"` }], { "scripts/guard.mjs": script });
+  allowAll();
+  profileOn();
+  assert.equal(held("claude", "guard.mjs"), 1);
+  assert.equal(held("grok", "guard.mjs"), 1);
+  assert.deepEqual(reported(), []);
+
+  const packs = () => list("library");
+  const first = packs().find((hook) => hook.packId === "first")!;
+  const second = packs().find((hook) => hook.packId === "second")!;
+
+  write(path.join(second.pluginRoot!, "scripts", "options.json"), "{}\n");
+  assert.notEqual(packs().find((hook) => hook.packId === "second")!.approvalHash, second.approvalHash);
+  assert.deepEqual(reported(), []);
+  assert.deepEqual(
+    packs().filter((hook) => hook.duplicateStatus.status === "active-duplicate"),
+    [],
+    "changing one pack's sibling file must not count the approved pack's single plugin hook a second time",
+  );
+
+  write(path.join(first.pluginRoot!, "scripts", "options.json"), "{}\n");
+  assert.notEqual(packs().find((hook) => hook.packId === "first")!.approvalHash, first.approvalHash);
+  assert.deepEqual(reported(), []);
+  assert.deepEqual(
+    packs().filter((hook) => hook.duplicateStatus.status === "active-duplicate"),
+    [],
+    "changing both packs' sibling files must not count the single still-active plugin hook for both packs",
+  );
+});
+
 test("a plugin that holds the hook is not counted once its profile or its agent is switched off, nor for Grok Build once its config disables it", (t) => {
   const script = "process.exit(0);\n";
   const both = ["claude", "grok"];
