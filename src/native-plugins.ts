@@ -1082,11 +1082,91 @@ function scanClaudePlugins(
     }
   }
 
+  const remainingIds = new Set([...Object.keys(enabledMap), ...catalogEntries.keys()]);
+  // A settings-only ID can supply a local plugin's state without implying a catalog install.
+  const skillsDir = path.join(claudeHome, "skills");
+  if (folders.inside(skillsDir, [claudeHome])) {
+    for (const entry of readPluginDir(skillsDir, folders.record) ?? []) {
+      if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
+      const folder = path.join(skillsDir, entry.name);
+      if (entry.isSymbolicLink() && !insideBoundary(folder, skillsDir)) {
+        globalWarnings.push(`Claude Code: skipped skills/${entry.name} symlink outside skills folder`);
+        continue;
+      }
+      const directSkillProbe = probeLstat(path.join(folder, "SKILL.md"));
+      if (directSkillProbe.ok || !directSkillProbe.gone) continue;
+      const manifestDir = path.join(folder, ".claude-plugin");
+      const manifestFile = path.join(manifestDir, "plugin.json");
+      const manifestProbe = probeLstat(manifestFile);
+      if (!manifestProbe.ok && manifestProbe.gone) continue;
+      const folderReal = safeRealPath(folder);
+      if (!folderReal) continue;
+      const warnings: string[] = [];
+      let manifest: Record<string, unknown> | null = null;
+      const initialUnopened: Array<{ folder: string; error: NodeJS.ErrnoException }> = [];
+      if (manifestProbe.ok) {
+        const fileResolved = resolveWithinPlugin(manifestFile, folder, folderReal);
+        if (fileResolved.status === "inside") {
+          manifest = safeReadJson(manifestFile, folderReal, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
+        } else if (fileResolved.status === "closed") {
+          initialUnopened.push({ folder: fileResolved.folder, error: fileResolved.error });
+        } else if (fileResolved.status === "outside") {
+          manifest = safeReadJson(manifestFile, skillsDir, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
+        }
+      } else {
+        const dirResolved = resolveWithinPlugin(manifestDir, folder, folderReal);
+        if (dirResolved.status === "inside") {
+          initialUnopened.push({ folder: manifestDir, error: manifestProbe.error });
+        } else if (dirResolved.status === "closed") {
+          initialUnopened.push({ folder: dirResolved.folder, error: dirResolved.error });
+        } else {
+          continue;
+        }
+      }
+      const manifestName = typeof manifest?.name === "string" ? manifest.name.trim() : "";
+      const pluginId = `${manifestName || entry.name}@skills-dir`;
+      if (catalogEntries.has(pluginId)) continue;
+      remainingIds.delete(pluginId);
+      const explicitSetting = Object.hasOwn(enabledMap, pluginId) ? enabledMap[pluginId] : undefined;
+      let state: NativePluginState = "on";
+      let stateDetail = "Enabled by presence in ~/.claude/skills";
+      if (settingsUnread) {
+        state = "unknown";
+        stateDetail = unreadSettingsDetail;
+      } else if (typeof explicitSetting === "boolean") {
+        state = explicitSetting ? "on" : "off";
+        stateDetail = explicitSetting ? "Enabled in settings.json enabledPlugins" : "Disabled in settings.json enabledPlugins";
+      } else if (explicitSetting !== undefined) {
+        warnings.push("Non-boolean value in settings.json enabledPlugins");
+        state = "unknown";
+        stateDetail = "Unrecognized enabledPlugins value";
+      }
+      const inspected = inspectPluginDirectory(folder, warnings, { preloadedManifest: manifest, initialUnopened });
+      results.push({
+        id: `claude:${pluginId}`,
+        agent: "claude",
+        agentLabel: AGENT_LABELS.claude,
+        pluginId,
+        name: safeString(manifestName, 100) ?? entry.name,
+        marketplace: "skills-dir",
+        ...(safeString(manifest?.version, 64) ? { version: safeString(manifest?.version, 64) } : {}),
+        ...(safeString(manifest?.description, 240) ? { description: safeString(manifest?.description, 240) } : {}),
+        origin: "third-party",
+        state,
+        stateDetail,
+        source: "skills-dir",
+        installPath: folder,
+        scopes: [{ scope: "user", installPath: folder }],
+        parts: inspected.parts,
+        warnings,
+        ...(inspected.unopenedFolders.length > 0 ? { unopenedFolders: inspected.unopenedFolders } : {}),
+      });
+    }
+  }
+
   const allowedInstallRoots = boundaryRoots([pluginsDir, ...settingsBoundary]);
 
-  const allIds = new Set<string>([...Object.keys(enabledMap), ...catalogEntries.keys()]);
-  const sortedIds = [...allIds].sort((a, b) => a.localeCompare(b));
-  for (const pluginId of sortedIds) {
+  for (const pluginId of [...remainingIds].sort((a, b) => a.localeCompare(b))) {
     const warnings: string[] = [];
     const { name, marketplace } = parsePluginRef(pluginId);
     const scopes = catalogEntries.get(pluginId) ?? [];
@@ -1159,79 +1239,6 @@ function scanClaudePlugins(
       warnings,
       ...(unopenedFolders.length > 0 ? { unopenedFolders } : {}),
     });
-  }
-
-  // Also detect Claude skills-dir plugins (folders with .claude-plugin/plugin.json and no SKILL.md).
-  const skillsDir = path.join(claudeHome, "skills");
-  if (folders.inside(skillsDir, [claudeHome])) {
-    for (const entry of readPluginDir(skillsDir, folders.record) ?? []) {
-      if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
-      const folder = path.join(skillsDir, entry.name);
-      if (entry.isSymbolicLink() && !insideBoundary(folder, skillsDir)) {
-        globalWarnings.push(`Claude Code: skipped skills/${entry.name} symlink outside skills folder`);
-        continue;
-      }
-      const directSkillProbe = probeLstat(path.join(folder, "SKILL.md"));
-      if (directSkillProbe.ok || !directSkillProbe.gone) continue;
-      const manifestDir = path.join(folder, ".claude-plugin");
-      const manifestFile = path.join(manifestDir, "plugin.json");
-      const manifestProbe = probeLstat(manifestFile);
-      if (!manifestProbe.ok && manifestProbe.gone) continue;
-      const folderReal = safeRealPath(folder);
-      if (!folderReal) continue;
-      const warnings: string[] = [];
-      let manifest: Record<string, unknown> | null = null;
-      const initialUnopened: Array<{ folder: string; error: NodeJS.ErrnoException }> = [];
-      if (manifestProbe.ok) {
-        const fileResolved = resolveWithinPlugin(manifestFile, folder, folderReal);
-        if (fileResolved.status === "inside") {
-          manifest = safeReadJson(manifestFile, folderReal, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
-        } else if (fileResolved.status === "closed") {
-          initialUnopened.push({ folder: fileResolved.folder, error: fileResolved.error });
-        } else if (fileResolved.status === "outside") {
-          manifest = safeReadJson(manifestFile, skillsDir, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
-        }
-      } else {
-        const dirResolved = resolveWithinPlugin(manifestDir, folder, folderReal);
-        if (dirResolved.status === "inside") {
-          initialUnopened.push({ folder: manifestDir, error: manifestProbe.error });
-        } else if (dirResolved.status === "closed") {
-          initialUnopened.push({ folder: dirResolved.folder, error: dirResolved.error });
-        } else {
-          continue;
-        }
-      }
-      const name = safeString(manifest?.name, 100) ?? entry.name;
-      const pluginId = `${name}@skills-dir`;
-      if (allIds.has(pluginId)) continue;
-      const explicitSetting = Object.hasOwn(enabledMap, pluginId) ? enabledMap[pluginId] : undefined;
-      const state: NativePluginState = settingsUnread ? "unknown" : explicitSetting === false ? "off" : "on";
-      const stateDetail = settingsUnread
-        ? unreadSettingsDetail
-        : explicitSetting === false
-          ? "Disabled in settings.json enabledPlugins"
-          : "Enabled by presence in ~/.claude/skills";
-      const inspected = inspectPluginDirectory(folder, warnings, { preloadedManifest: manifest, initialUnopened });
-      results.push({
-        id: `claude:${pluginId}`,
-        agent: "claude",
-        agentLabel: AGENT_LABELS.claude,
-        pluginId,
-        name,
-        marketplace: "skills-dir",
-        ...(safeString(manifest?.version, 64) ? { version: safeString(manifest?.version, 64) } : {}),
-        ...(safeString(manifest?.description, 240) ? { description: safeString(manifest?.description, 240) } : {}),
-        origin: "third-party",
-        state,
-        stateDetail,
-        source: "skills-dir",
-        installPath: folder,
-        scopes: [{ scope: "user", installPath: folder }],
-        parts: inspected.parts,
-        warnings,
-        ...(inspected.unopenedFolders.length > 0 ? { unopenedFolders: inspected.unopenedFolders } : {}),
-      });
-    }
   }
 
   return results;
@@ -1659,7 +1666,8 @@ export function skillsKeptByPlugins(homes: Homes, packs: PackRecord[], switches:
   ].filter((plugin) => plugin.state === "on");
   return off.flatMap(({ agent, pluginId, skill }) => {
     const folder = skill.folderName ?? path.basename(skill.directory);
-    const plugin = plugins.find((item) => item.agent === agent && item.pluginId === pluginId);
-    return plugin?.parts.skills.some((name) => name === folder || name === skill.name) ? [{ harness: agent, pluginId, packId: skill.packId, name: skill.name }] : [];
+    const kept = plugins.some((plugin) => plugin.agent === agent && plugin.pluginId === pluginId
+      && plugin.parts.skills.some((name) => name === folder || name === skill.name));
+    return kept ? [{ harness: agent, pluginId, packId: skill.packId, name: skill.name }] : [];
   });
 }
