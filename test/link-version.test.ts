@@ -37,6 +37,7 @@ async function repository(t: TestContext) {
   const branched = advance("Write the failing test first.");
   for (const branch of ["feature/fix-#12", "both"]) runGit(repo, ["branch", branch]);
   const head = advance("Keep each step small.");
+  runGit(repo, ["tag", "main", tagged]);
   const transport = localGitTransport(repo);
   const env = { GIT_ALLOW_PROTOCOL: transport.protocol, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`, GIT_CONFIG_VALUE_0: `${repoLink}.git`, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
   for (const [key, value] of Object.entries(env)) {
@@ -129,13 +130,39 @@ test("a pack saved with its # part keeps the branch it was fetched from through 
 });
 
 test("asking for a version of a pack already saved from another one is refused, never answered with the saved copy", async (t) => {
-  const { commits, library } = await repository(t);
-  for (const route of routeNames) {
-    const { routes, saved } = library();
-    await routes[route](packId);
-    await assert.rejects(routes[route](`${packId}#v1.2`), /already (added|exists)/);
-    assert.equal(saved().commit, commits.head);
+  const { library } = await repository(t);
+  // A branch and a tag of one name are two versions: "both" is a branch and a tag, and so is the default branch's name.
+  const asks: [saved: string, asked: string, same: boolean][] = [
+    [packId, `${packId}#v1.2`, false],
+    [packId, `${packId}#refs/tags/main`, false],
+    [`${packId}#refs/tags/main`, packId, false],
+    [`${packId}#both`, `${packId}#refs/tags/both`, false],
+    [`${packId}#both`, `${repoLink}/tree/refs/tags/both`, false],
+    [`${packId}#refs/tags/both`, `${packId}#both`, false],
+    [`${packId}#refs/tags/both`, `${packId}#refs/heads/both`, false],
+    [packId, `${packId}#main`, true],
+    [`${packId}#refs/tags/v1.2`, `${packId}#v1.2`, true],
+    [`${packId}#both`, `${packId}#refs/heads/both`, true],
+  ];
+  for (const route of routeNames) for (const [first, second, same] of asks) {
+    const { engine, routes, saved } = library();
+    await routes[route](first);
+    const before = saved();
+    // Add link refuses any pack already saved, so a link to the same version is given to packdeck add.
+    if (same) assert.equal(engine.add(second).commit, before.commit, `${second} after ${route} ${first}`);
+    else await assert.rejects(routes[route](second), /already (added|exists)/, `${route} ${second} after ${first}`);
+    assert.deepEqual(saved(), before);
   }
+});
+
+test("a pack pinned by its commit alone is not given back for another version", async (t) => {
+  const { commits: { tagged, head }, library } = await repository(t);
+  const { engine, saved, record } = library();
+  engine.add(packId);
+  // As a marketplace entry with a sha is saved: the commit, with no branch name.
+  fs.writeFileSync(record, JSON.stringify({ ...saved(), branch: null, refKind: "commit" }));
+  for (const version of ["v1.2", tagged]) assert.throws(() => engine.add(`${packId}#${version}`), /already added/, version);
+  assert.equal(engine.add(`${packId}#${head}`).commit, head);
 });
 
 test("packdeck add names an ignored # part on standard error and keeps its JSON as it was", async (t) => {

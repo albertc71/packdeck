@@ -1105,11 +1105,15 @@ function checkGitSubpath(directory: string, source: string, subpath: string | nu
   }
 }
 
-function sameVersion(existing: PackRecord, parsed: ReturnType<typeof parseSource>, branch: string | null, commit: boolean): boolean {
-  if (!existing.branch) return true;
-  if (commit) return existing.branch === branch;
-  if (!parsed.refpath) return existing.branch === existing.defaultBranch;
-  return existing.branch === branch;
+// Whether a link asks for the version already saved. A branch and a tag can share a name, so their kind counts too.
+function sameVersion(existing: PackRecord, source: string, parsed: ReturnType<typeof parseSource>, asked: LocatedSource): boolean {
+  if (!parsed.refpath) return !existing.branch || (existing.branch === existing.defaultBranch && existing.refKind !== "tag");
+  // A marketplace entry pinned by its commit is saved with no branch name.
+  const saved = existing.branch ?? (existing.refKind === "commit" ? existing.commit : null);
+  if (saved !== asked.branch) return !saved;
+  // A bare name is the branch when the repository has both, so only a saved tag has to ask which one it is.
+  const kind = asked.refKind ?? (existing.refKind === "tag" ? located(source).refKind : undefined);
+  return !existing.refKind || !kind || kind === existing.refKind;
 }
 
 export function gitSkillTrees(directory: string, pack: PackRecord): NonNullable<NonNullable<PackRecord["refresh"]>["gitTrees"]> | undefined {
@@ -1299,7 +1303,7 @@ function existingPack(
   matchedBySource = false,
 ): PackRecord {
   const reopenPresent = () => {
-    if (!matchedBySource && resolved?.git && !sameVersion(existing, parsed, resolved.branch, resolved.commit)) {
+    if (!matchedBySource && resolved?.git && !sameVersion(existing, source, parsed, resolved)) {
       throw new PackdeckError(`${existing.id} is already added`);
     }
     const requested = resolved ? resolved.requestedPath ?? resolved.subpath : storedSubpath(parsed, existing.branch);
