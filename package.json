@@ -21,6 +21,7 @@
     "typescript": "5.9.3"
   },
   "dependencies": {
-    "saxes": "6.0.0"
+    "saxes": "6.0.0",
+    "smol-toml": "1.9.1"
   }
 }
