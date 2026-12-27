@@ -1029,7 +1029,7 @@ export function openEngine(options: EngineOptions) {
     outcome: Outcome = (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again.`,
     subagentOutcome = outcome,
     { agents, subagents, geminiCliFiles } = closedFolders(),
-    fileOutcome = "it could not check whether Gemini CLI is on this computer and changed nothing for Gemini CLI.",
+    fileOutcome = "it changed nothing for Gemini CLI.",
   ) => {
     const closed = [...agents, ...subagents];
     if (!closed.length && !geminiCliFiles.length) return run(closed);
@@ -1066,7 +1066,7 @@ export function openEngine(options: EngineOptions) {
     return leavingClosed(check, (checked, lines) => ({ ...checked, note: [checked.note, ...lines].filter(Boolean).join("\n") }),
       (once) => `this changes nothing there and keeps its record of what it wrote there. ${once}, switch again.`,
       undefined, undefined,
-      "it could not check whether Gemini CLI is on this computer and this changes nothing for Gemini CLI.");
+      "this changes nothing for Gemini CLI.");
   };
   const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
     const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest, shownChecks);
@@ -3995,7 +3995,7 @@ export function openEngine(options: EngineOptions) {
             (once) => `it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${once}, run Restore again.`,
             (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`,
             closedFolders(registry().homes, true),
-            "it could not check whether Gemini CLI is on this computer and restored nothing for Gemini CLI.");
+            "it restored nothing for Gemini CLI.");
           recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
