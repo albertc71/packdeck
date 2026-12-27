@@ -5,7 +5,7 @@ import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { loadQuarantine, readSwitches } from "./store.ts";
+import { loadQuarantine, PackdeckError, readSwitches } from "./store.ts";
 import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   HarnessId,
@@ -500,14 +500,16 @@ export function profileCopiesHeldOff(homes: Homes): (harness: HarnessId, name: s
     : harness === "antigravity" && excludes.some((entry) => isExactExcludeMatch(entry, skillLinkName(name)));
 }
 
-function readGrokDisabled(file: string, read: SettingsReader): { disabled: Set<string>; ignored: Set<string> } {
+export function readGrokDisabled(file: string, read: SettingsReader = readIf): { disabled: Set<string>; ignored: Set<string> } {
   const text = read(file);
-  const out = { disabled: new Set<string>(), ignored: new Set<string>() };
-  if (!text.trim()) return out;
-  for (const [key, set] of [["disabled", out.disabled], ["ignore", out.ignored]] as const) {
-    for (const { value } of tomlStringArrayItems(text, "skills", key)) set.add(value);
-  }
-  return out;
+  return settingsRead(file, () => {
+    const out = { disabled: new Set<string>(), ignored: new Set<string>() };
+    if (!text.trim()) return out;
+    for (const [key, set] of [["disabled", out.disabled], ["ignore", out.ignored]] as const) {
+      for (const { value } of tomlStringArrayItems(text, "skills", key)) set.add(value);
+    }
+    return out;
+  });
 }
 
 // Pi's settings.json skills list switches a skill off with a "-<folder>" entry.
@@ -536,6 +538,18 @@ export function normalizePath(target: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+export function settingsRead<T>(file: string, read: () => T): T {
+  try { return read(); }
+  catch (error) {
+    if (error instanceof PackdeckError) throw error;
+    // A JSON parser can quote part of the settings, including credentials, in its error.
+    const reason = error instanceof SyntaxError ? `invalid JSON${error.message.match(/ \(line \d+ column \d+\)$/)?.[0] ?? ""}`
+      : error instanceof Error ? error.message : String(error);
+    const named = reason.includes(file) ? path.basename(file) : file;
+    throw new PackdeckError(`${named} could not be read: ${reason}`, { cause: error });
+  }
+}
+
 function readIf(file: string): string {
-  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  return settingsRead(file, () => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : ""));
 }

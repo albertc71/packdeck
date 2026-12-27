@@ -654,3 +654,55 @@ test("Instructions tab shows closed agent folders as Unreadable with rules warni
     reopenAll();
   }
 });
+
+// Regression: Library blamed a write or showed only the system error on open and on Refresh.
+test("Library names a failed read on open and Refresh, then clears the alert once the file is readable", { skip: readsEverything }, async (t) => {
+  for (const [relative, problem] of [
+    ["claude/plugins/installed_plugins.json", "unreadable"],
+    ["codex/config.toml", "unreadable"],
+    ["claude/settings.json", "invalid JSON"],
+    ["codex/config.toml", "folder"],
+  ]) {
+    let restore: () => void;
+    const { doc, nav, button, dir } = await setup(t, undefined, (root) => {
+      const file = path.join(root, relative);
+      if (relative.endsWith("installed_plugins.json")) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify({ version: 2, plugins: {} }));
+      }
+      if (problem === "unreadable") {
+        restore = denyRead(file);
+      } else {
+        const original = fs.readFileSync(file);
+        if (problem === "folder") {
+          fs.unlinkSync(file);
+          fs.mkdirSync(file);
+        } else fs.writeFileSync(file, "{ invalid json");
+        restore = () => {
+          if (problem === "folder") fs.rmdirSync(file);
+          fs.writeFileSync(file, original);
+        };
+      }
+      return {};
+    });
+    const alert = () => doc.querySelector("#messages .error .text")?.textContent?.trim() ?? "";
+    const idle = () => doc.querySelector('#app[aria-busy="false"]');
+    try {
+      nav("skills");
+      await waitForDom(doc, `Library names ${relative}`, () => idle() && alert());
+      const message = alert();
+      assert.ok(message.includes(path.join(dir, relative)), message);
+      assert.ok(message.includes(`${path.basename(relative)} could not be read`), message);
+      assert.doesNotMatch(message, /was not written/i);
+
+      button("Refresh").click();
+      assert.equal(alert(), "", "the previous error must not count as a fresh result");
+      await waitForDom(doc, `Refresh reports ${relative} again`, () => idle() && alert());
+      assert.equal(alert(), message);
+    } finally {
+      restore!();
+    }
+    button("Refresh").click();
+    await waitForDom(doc, `Refresh recovers after fixing ${relative}`, () => idle() && !alert());
+  }
+});

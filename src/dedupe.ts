@@ -9,7 +9,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
-import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
+import { buildInstalledInventory, normalizePath, settingsRead, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
@@ -1052,7 +1052,8 @@ function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], 
 }
 
 export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWarning[], within?: string, readSettings?: SettingsReader): GrokCompatState {
-  return readGrokCompatStateFromText(readGrokConfigText(grokConfigPath, warnings, within, readSettings));
+  const text = readGrokConfigText(grokConfigPath, warnings, within, readSettings);
+  return settingsRead(grokConfigPath, () => readGrokCompatStateFromText(text));
 }
 
 // A dotted key (claude.skills = false under [compat]), inline table ([compat] claude = { ... } or compat = { ... }),
@@ -1830,7 +1831,7 @@ export function isGrokHookDisabled(disabledSet: ReadonlySet<string>, grokHookNam
 
 export function readGrokSubagentTogglesFromFile(grokConfigPath: string, warnings?: DedupeWarning[], within?: string): Record<string, boolean> {
   const text = readGrokConfigText(grokConfigPath, warnings, within);
-  return text ? readTomlTableBooleans(text, ["subagents", "toggle"]) : {};
+  return text ? settingsRead(grokConfigPath, () => readTomlTableBooleans(text, ["subagents", "toggle"])) : {};
 }
 
 function extractAntigravityHooksFromObject(

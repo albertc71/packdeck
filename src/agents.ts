@@ -11,7 +11,7 @@ import {
 } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
-import { normalizePath } from "./harness-state.ts";
+import { normalizePath, settingsRead } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
@@ -276,7 +276,7 @@ function scanCodexInlineAgents(configFile: string, records: AgentRecord[]): void
     return;
   }
   const seen = new Set<string>();
-  for (const header of tomlTableHeaders(text)) {
+  for (const header of settingsRead(configFile, () => [...tomlTableHeaders(text)])) {
     const match = /^\[agents\.([^.\]]+)\]$/.exec(header);
     if (!match) continue;
     const rawName = match[1].replace(/^["']|["']$/g, "");
