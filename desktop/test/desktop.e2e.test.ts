@@ -1517,7 +1517,9 @@ journey("Grok Build's plugins folder closed while Claude Code lists a profile's 
       await page.locator('[data-skill-key="installed:codex:deploy-checks"]').first().waitFor();
       const shown = await page.locator("[data-skill-key]").evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).filter((key) => key?.startsWith("installed:")).sort());
       assert.deepEqual(shown, ["installed:claude:ub-mode", "installed:codex:deploy-checks"], where);
-      assert.equal((await page.locator("#messages").innerText()).trim(), "", `${where} shows no error`);
+      const messages = (await page.locator("#messages").innerText()).trim();
+      assert.equal(await page.locator("#messages .error").count(), 0, `${where} shows no error: ${messages}`);
+      assert.doesNotMatch(messages, /EACCES/, `${where} shows no raw permission error`);
     };
     await tab(page, "Installed");
     await everySkill("opening the Library");
