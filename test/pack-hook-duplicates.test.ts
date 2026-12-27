@@ -19,6 +19,7 @@ import { closed } from "./agent-folders.ts";
 import { readsEverything } from "./deny-read.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { canLinkFiles, contents } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const ROOT = "${CLAUDE_PLUGIN_ROOT}";
@@ -493,6 +494,162 @@ for (const change of ["a profile rename after withdrawal", "a change beside the 
     }
   });
 }
+
+// Intent: when Antigravity's config.json is a link, packdeck hooks and packdeck dedupe still agree on whether a retained
+// copy runs a hook, including after withdrawal, a pack change, or a profile rename (docs/plugin-parts.md, Antigravity copies).
+test("bounded check: linked Antigravity config.json matches plain config.json across hooks and dedupe (198 cases)", (t) => {
+  type Setting = "absent" | true | false | { enabled: true } | { enabled: false };
+  type ConfigCase = { kind: "plain"; setting: Setting } | { kind: "link"; setting: Setting } | { kind: "broken-link" };
+  const settingsValues: Setting[] = ["absent", true, false, { enabled: true }, { enabled: false }];
+  const configText = (setting: Setting) => (setting === "absent" ? "{}\n" : `${JSON.stringify({ plugins: { "pd-work": setting } })}\n`);
+  const pluginEnabledFor = (config: ConfigCase) =>
+    config.kind === "broken-link" || (config.setting !== false && (typeof config.setting !== "object" || config.setting.enabled !== false));
+
+  const placeConfig = (homes: ReturnType<typeof open>["homes"], home: string, config: ConfigCase) => {
+    const settings = path.join(homes.gemini, "config.json");
+    const target = path.join(home, "dotfiles", "antigravity.json");
+    const missing = path.join(home, "dotfiles", "missing.json");
+    fs.rmSync(settings, { force: true });
+    fs.rmSync(missing, { force: true });
+    if (config.kind === "plain") {
+      const text = configText(config.setting);
+      write(settings, text);
+      return { verify: () => assert.equal(fs.readFileSync(settings, "utf8"), text) };
+    }
+    if (config.kind === "broken-link") {
+      const link = path.relative(homes.gemini, missing);
+      fs.symlinkSync(link, settings, "file");
+      return { verify: () => assert.equal(fs.readlinkSync(settings), link) };
+    }
+    const text = configText(config.setting);
+    write(target, text);
+    const link = path.relative(homes.gemini, target);
+    fs.symlinkSync(link, settings, "file");
+    return {
+      verify: () => {
+        assert.equal(fs.readlinkSync(settings), link);
+        assert.equal(fs.readFileSync(target, "utf8"), text);
+      },
+    };
+  };
+
+  let checked = 0;
+  const first = open(t);
+  const linkable = canLinkFiles(t, first.root);
+  const configCases: ConfigCase[] = [
+    ...settingsValues.map((setting): ConfigCase => ({ kind: "plain", setting })),
+    ...(linkable ? [...settingsValues.map((setting): ConfigCase => ({ kind: "link", setting })), { kind: "broken-link" as const }] : []),
+  ];
+
+  {
+    const { home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = first;
+    const script = "process.exit(0);\n";
+    const own = path.join(home, "guard.mjs");
+    write(own, script);
+    add("guard", [{ matcher: "Bash", command: `node "${ROOT}/scripts/guard.mjs"` }], { "scripts/guard.mjs": script });
+    allowAll();
+    profileOn();
+    const copy = path.join(homes.gemini, "plugins", "pd-work");
+    fs.cpSync(plugin, copy, { recursive: true });
+    const [part] = list("library");
+    const hooksFile = path.join(copy, "hooks.json");
+    const installedHooks = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
+    const command = process.platform === "win32" ? `node "${own}"` : "node ~/guard.mjs";
+    write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ "Shell guard": { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command }] }] } }));
+    const settings = path.join(homes.gemini, "config.json");
+
+    for (const pack of ["approved", "withdrawn", "changed-beside", "deleted"] as const) {
+      fs.rmSync(settings, { force: true });
+      if (pack === "withdrawn") panel["packdeck.part.deny"]({ id: part.id });
+      if (pack === "changed-beside") {
+        panel["packdeck.part.allow"]({ id: part.id, hash: part.approvalHash! });
+        write(path.join(part.pluginRoot!, "scripts", "options.json"), "{}\n");
+        assert.notEqual(list("library")[0].approvalHash, part.approvalHash);
+      }
+      if (pack === "deleted") {
+        panel["packdeck.profile.remove"]({ name: "Work", pack: part.packId! });
+        panel["packdeck.pack.remove"]({ pack: part.packId! });
+      }
+      for (const profile of [true, false]) {
+        fs.rmSync(settings, { force: true });
+        panel["packdeck.profile.switch"]({ name: "Work", enabled: profile });
+        for (const config of configCases) {
+          const checkConfig = placeConfig(homes, home, config);
+          for (const groupOn of [true, false]) {
+            write(hooksFile, JSON.stringify(groupOn ? installedHooks : { ...installedHooks, [part.id]: { ...installedHooks[part.id], enabled: false } }));
+            const beforeCopy = contents(copy);
+            const twice = pluginEnabledFor(config) && groupOn;
+            const where = JSON.stringify({ pack, profile, config, groupOn });
+            assert.deepEqual(reported(), twice ? ["antigravity"] : [], where);
+            const all = panel["packdeck.hooks.list"]({});
+            const personal = all.find((hook) => hook.sourceKind === "installed")!;
+            assert.deepEqual([personal.duplicateStatus.status, personal.duplicateStatus.harnesses], twice ? ["active-duplicate", ["antigravity"]] : ["unique", undefined], where);
+            if (pack !== "deleted") {
+              const library = all.find((hook) => hook.sourceKind === "library")!;
+              const expectedLibrary = twice
+                ? ["active-duplicate", ["antigravity"]]
+                : pack === "approved"
+                  ? ["inactive-duplicate", ["antigravity"]]
+                  : ["unique", undefined];
+              assert.deepEqual([library.duplicateStatus.status, library.duplicateStatus.harnesses], expectedLibrary, where);
+              if (pack === "withdrawn" || pack === "changed-beside") {
+                assert.equal(library.states.find((s) => s.harness === "antigravity")?.status, "still-active", where);
+              }
+            }
+            checkConfig.verify();
+            assert.deepEqual(contents(copy), beforeCopy, where);
+            checked += 1;
+          }
+        }
+      }
+    }
+  }
+
+  // A renamed profile leaves the old copy outside loadedPlugins, so dedupe does not count it; only the hooks audit checks its switches here.
+  {
+    const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+    const script = "process.exit(0);\n";
+    const own = path.join(home, "guard.mjs");
+    write(own, script);
+    add("guard", [{ matcher: "Bash", command: `node "${ROOT}/scripts/guard.mjs"` }], { "scripts/guard.mjs": script });
+    allowAll();
+    profileOn();
+    const [part] = list("library");
+    const copy = path.join(homes.gemini, "plugins", "pd-work");
+    fs.cpSync(plugin, copy, { recursive: true });
+    const { key, custody } = grokCustodyOf(homes.packdeck, copy);
+    assert.ok(custody);
+    saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+    fs.renameSync(copy, path.join(home, "original"));
+    fs.cpSync(plugin, copy, { recursive: true });
+    panel["packdeck.part.deny"]({ id: part.id });
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+    const command = process.platform === "win32" ? `node "${own}"` : "node ~/guard.mjs";
+    write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ "Shell guard": { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command }] }] } }));
+    const hooksFile = path.join(copy, "hooks.json");
+    const installedHooks = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
+    for (const config of configCases) {
+      const checkConfig = placeConfig(homes, home, config);
+      for (const groupOn of [true, false]) {
+        write(hooksFile, JSON.stringify(groupOn ? installedHooks : { ...installedHooks, [part.id]: { ...installedHooks[part.id], enabled: false } }));
+        const beforeCopy = contents(copy);
+        const twice = pluginEnabledFor(config) && groupOn;
+        const where = JSON.stringify({ pack: "renamed-after-withdrawal", config, groupOn });
+        const all = panel["packdeck.hooks.list"]({});
+        const marks = all.filter((hook) => hook.duplicateStatus.status === "active-duplicate");
+        assert.deepEqual(marks.map((hook) => hook.sourceKind).sort(), twice ? ["installed", "library"] : [], where);
+        const library = all.find((hook) => hook.sourceKind === "library")!;
+        assert.equal(library.states.find((s) => s.harness === "antigravity")?.status, "still-active", where);
+        checkConfig.verify();
+        assert.deepEqual(contents(copy), beforeCopy, where);
+        checked += 1;
+      }
+    }
+  }
+
+  assert.equal(checked, linkable ? 198 : 90);
+});
 
 test("a plugin that holds the hook is not counted once its profile or its agent is switched off, nor for Grok Build once its config disables it", (t) => {
   const script = "process.exit(0);\n";
