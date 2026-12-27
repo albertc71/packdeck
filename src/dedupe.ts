@@ -1362,7 +1362,8 @@ export interface GrokPdGuardInput {
 export function planGrokPdGuard(input: GrokPdGuardInput): Map<string, boolean> {
   const result = new Map<string, boolean>();
   const foreign = new Set(input.foreignGrokSlugs);
-  const recorded = new Set(input.recordedSlugs);
+  // A copy Packdeck set aside is on record too, under a name that is no plugin's.
+  const recorded = new Set(input.recordedSlugs.filter(isPluginSlug));
   const claudePd = new Set(input.claudeEnabledPdSlugs.filter(isPluginSlug));
   const currentEnabled = new Set(input.currentlyEnabledInGrok ?? []);
 
@@ -2464,6 +2465,7 @@ export function evaluateGrokFallbacks(
   const grokDisabled = safeArray("plugins", "disabled");
   const claudePd = readClaudePdPlugins(homes.claude);
 
+  const recordedSet = new Set(recordedSlugs.filter(isPluginSlug));
   const sourcesBySlug = new Map<string, Set<GrokFallbackStatus["sources"][number]>>();
   const addSource = (slug: string, source: GrokFallbackStatus["sources"][number]) => {
     const set = sourcesBySlug.get(slug) ?? new Set();
@@ -2476,11 +2478,10 @@ export function evaluateGrokFallbacks(
     addSource(slug, "profile");
     if (profile.on) activeProfileSlugs.add(slug);
   }
-  for (const slug of recordedSlugs) addSource(slug, "recorded");
+  for (const slug of recordedSet) addSource(slug, "recorded");
   for (const slug of claudePd.enabled) addSource(slug, "claude-enabled");
   for (const slug of claudePd.installed) addSource(slug, "claude-installed");
 
-  const recordedSet = new Set(recordedSlugs);
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const out: GrokFallbackStatus[] = [];
   for (const [slug, sources] of [...sourcesBySlug].sort(([a], [b]) => a.localeCompare(b))) {
