@@ -1016,22 +1016,26 @@ export function openEngine(options: EngineOptions) {
     }
   };
   // Skill and profile switches, All off, the duplicate fix, the Grok setting and Restore go on for everything else while
-  // an agent's own folder or one of its subagents' is closed, and say so for each folder they left out. The result a
-  // receipt keeps is this one, so it names the folders too.
-  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
+  // an agent's own folder or one of its subagents' is closed or emptied, and say so for each folder they left out. The
+  // result a receipt keeps is this one, so it names the folders too.
+  type Outcome = (once: string) => string;
+  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome: Outcome = (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again.`, subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
     const closed = [...agents, ...subagents];
     if (!closed.length) return run(closed);
-    const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}${folder.record ? ` If it will not come back, move ${folder.record} elsewhere, and Packdeck goes on without it.` : ""}`);
-    return name(leavingOut(closed, () => run(closed)), [...lines(agents, outcome), ...lines(subagents, subagentOutcome)]);
+    const line = (folder: ClosedFolder, said: Outcome) => {
+      if (folder.emptied) return `${couldNotOpen(folder)}, so ${said("Once its files are back")} If you emptied it yourself, put any file in it first.`;
+      return `${couldNotOpen(folder)}, so ${said("Once you can open that folder")}${folder.record ? ` If it will not come back, move ${folder.record} elsewhere, and Packdeck goes on without it.` : ""}`;
+    };
+    return name(leavingOut(closed, () => run(closed)), [...agents.map((folder) => line(folder, outcome)), ...subagents.map((folder) => line(folder, subagentOutcome))]);
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
-  // A hook, subagent, command or tool server switch, and a yes given or taken back, leave out only a folder that is gone or
-  // replaced: a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the line says
-  // what refreshes a pack's part instead.
+  // A hook, subagent, command or tool server switch, and a yes given or taken back, leave out only a folder that is gone,
+  // replaced or emptied: a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the
+  // line says what refreshes a pack's part instead.
   const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named,
-    "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again or, for a pack's hook or tool server, switch its profile off and on.",
-    undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record), subagents: [] });
+    (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again or, for a pack's hook or tool server, switch its profile off and on.`,
+    undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record || folder.emptied), subagents: [] });
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
@@ -1041,7 +1045,7 @@ export function openEngine(options: EngineOptions) {
     const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary(), shownChecks);
     if (!onlySwitches(set)) return check();
     return leavingClosed(check, (checked, lines) => ({ ...checked, note: [checked.note, ...lines].filter(Boolean).join("\n") }),
-      "this changes nothing there and keeps its record of what it wrote there. Once you can open that folder, switch again.");
+      (once) => `this changes nothing there and keeps its record of what it wrote there. ${once}, switch again.`);
   };
   const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
     const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest, shownChecks);
@@ -3105,7 +3109,7 @@ export function openEngine(options: EngineOptions) {
         saveSettings(options.home, { ...before, grokDedupeMode: mode });
         try {
           return leavingClosed(() => apply(options.home, options), named,
-            "it saved the setting but changed nothing there. Once you can open that folder, run packdeck dedupe --fix.");
+            (once) => `it saved the setting but changed nothing there. ${once}, run packdeck dedupe --fix.`);
         } catch (error) {
           saveSettings(options.home, before);
           throw error;
@@ -3136,7 +3140,7 @@ export function openEngine(options: EngineOptions) {
       const applied = locked(() => leavingClosed((closed) => {
         left = closed;
         return apply(options.home, options);
-      }, named, "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again."));
+      }, named, (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, run packdeck dedupe --fix again.`));
       // Only the folders the fix named are left out, so one that closed since then stops the check by name. The writer
       // can omit recorded duplicates for a closed agent, but the report cannot check what that agent currently loads.
       return { ...leavingOut(left, () => check(registry().homes)), applied };
@@ -3929,8 +3933,8 @@ export function openEngine(options: EngineOptions) {
       try {
         notices = locked(() => {
           const result = leavingClosed(() => engine.restore(includeReloads), (notices, lines) => [...notices, ...lines],
-            "it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.",
-            "it restored nothing there and kept its record of what it wrote there. Once you can open that folder, run Restore again.");
+            (once) => `it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${once}, run Restore again.`,
+            (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`);
           recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {

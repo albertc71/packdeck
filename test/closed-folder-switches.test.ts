@@ -3,8 +3,11 @@
 // the folder left out and keep Packdeck's record of what it wrote there. VISION.md: "When a file cannot be read or matched
 // to Packdeck's record, Packdeck leaves it alone and says so." A later finding: a closed folder of subagents inside an
 // agent's own, such as ~/.claude/agents/reviewer, made all of them and packdeck dedupe --fix refuse in the same way.
+// A third: with an agent's folder empty, as a drive that drops out leaves it, a switch or Restore dropped the record of
+// what was in it, so once the files were back Restore left Packdeck's entries there and reported success.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
@@ -26,9 +29,10 @@ const subagent = "release-checks";
 const outer = folders.filter((folder) => !folders.some((other) => folder.startsWith(`${other}/`)));
 
 // Two library packs in a profile each, the first on, with a hook a person said yes to, and something of each kind Packdeck
-// takes out of an agent's folder and puts back on Restore. A third pack was switched off. The linked folders are kept in one folder of settings, as many
-// people keep theirs, with a link to each.
-function prepared(t: TestContext, linked: string[] = []) {
+// takes out of an agent's folder and puts back on Restore. A third pack was switched off. The linked folders are kept in one
+// folder of settings, as many people keep theirs, with a link to each. With everywhere, Packdeck took something out of each
+// of the other agents' folders too.
+function prepared(t: TestContext, linked: string[] = [], everywhere = false) {
   const { home, homes, engine, write, skill, snapshot } = agentFolders(t);
   for (const folder of subagentFolders) write(`${folder}/${subagent}/agent.md`, `---\nname: ${subagent}\ndescription: Runs the checks a release needs, from ${folder}\n---\n\nReport each check that fails.\n`);
   for (const folder of linked) {
@@ -58,6 +62,10 @@ function prepared(t: TestContext, linked: string[] = []) {
   engine.toggleMcpServer(snapshot().mcpServers.find((server) => server.name === "docs")!.id, false);
   engine.toggleAgent(snapshot().subagents.find((agent) => agent.name === "reviewer")!.id, false, "claude");
   engine.toggleInstalledSkill({ packId: "installed:copilot", relativePath: "issue-triage", enabled: false });
+  if (everywhere) {
+    for (const [root, relativePath] of [["pi", "changelog"], ["kimi", "translate"], ["kimi-code", "benchmarks"], ["config-agents", "onboarding"], ["opencode", "migrations"]]) engine.toggleInstalledSkill({ packId: `installed:${root}`, relativePath, enabled: false });
+    engine.toggleAgent(snapshot().subagents.find((agent) => agent.name === "researcher")!.id, false);
+  }
   engine.packSwitch(writing, false);
   // The agents each skill of the pack is recorded as off for.
   const recordedOff = () => loadSwitches(homes.packdeck).filter((item) => item.packId === writing && !item.enabled)
@@ -113,27 +121,43 @@ const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, s
 // profile here holds a skill or subagent that an agent already has. Separate tests cover omissions based on recorded
 // copies and the fallback when only one subagent's directory is closed.
 type Closed = { shut: string[]; linked?: string[]; hidden?: string[]; deny?: typeof denyRead };
+
+// Leaves the empty folder a drive was mounted on. Putting the files back fails if anything was written there meanwhile.
+function dropOut(folder: string): () => void {
+  const drive = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-drive-"));
+  fs.renameSync(folder, path.join(drive, "files"));
+  fs.mkdirSync(folder);
+  return () => {
+    fs.rmdirSync(folder);
+    fs.renameSync(path.join(drive, "files"), folder);
+    fs.rmdirSync(drive);
+  };
+}
+
 function goesOnBeside(t: TestContext, cases: Closed[]): void {
   // The same steps with every folder open, for each choice of switches and selected skills a case leaves out.
   const everyFolderOpen = new Map<string, Array<{ said: string[]; files: Map<string, string> }>>();
   for (const { shut, linked, hidden = linked ? ["dotfiles"] : shut, deny } of cases) {
-    const label = `closed: ${shut.join(", ")}${linked ? ` through links to ${hidden.join(", ")}` : ""}`;
+    const emptied = deny === dropOut;
+    const label = `${emptied ? "emptied" : "closed"}: ${shut.join(", ")}${linked ? ` through links to ${hidden.join(", ")}` : ""}`;
     const run = switches.filter(({ needs }) => !needs?.some((folder) => inside(folder, shut)));
-    const key = [...run.map(({ name }) => name), ...Object.keys(selected).filter((folder) => inside(folder, shut)), ...linked ?? []].join();
+    const key = [...run.map(({ name }) => name), ...Object.keys(selected).filter((folder) => inside(folder, shut)), ...linked ?? [], emptied].join();
     const again = run.filter((item) => item.again);
     const steps: Array<(engine: World["engine"], writing: string) => string[]> = [...run.map((item): typeof item.run => (engine, writing) => item.run(engine, writing, shut)), ...again.map((item) => item.run)];
     steps.push((engine) => engine.on("Release").effects, (engine) => engine.restore());
     if (!everyFolderOpen.has(key)) {
-      const { home, engine, writing } = prepared(t, linked);
+      const { home, engine, writing } = prepared(t, linked, emptied);
       everyFolderOpen.set(key, steps.map((step) => ({ said: step(engine, writing).map((line) => line.replaceAll(home, "~")), files: filesOf(home) })));
     }
     const expected = everyFolderOpen.get(key)!;
     const [later, restored] = expected.slice(-2);
 
-    const { home, engine, original, writing, recordedOff } = prepared(t, linked);
+    const { home, engine, original, writing, recordedOff } = prepared(t, linked, emptied);
     const at = hidden.map((folder) => path.join(home, folder));
     const kept = () => new Map([...filesOf(home)].filter(([name]) => inside(name, hidden)));
-    const lines = (what: string, ofSubagents = what) => shut.map((folder) => `Packdeck could not open ~/${folder} (EACCES), ${folders.includes(folder) ? what : ofSubagents}`);
+    const lines = (what: string, ofSubagents = what) => shut.map((folder) => emptied
+      ? `Packdeck found ~/${folder} empty, ${what.replace("Once you can open that folder", "Once its files are back")} If you emptied it yourself, put any file in it first.`
+      : `Packdeck could not open ~/${folder} (EACCES), ${folders.includes(folder) ? what : ofSubagents}`);
     const before = kept();
     closed(at, () => {
       for (const [index, { name, moves, left = LEFT.switch, run: step }] of run.entries()) {
@@ -157,8 +181,8 @@ function goesOnBeside(t: TestContext, cases: Closed[]): void {
     const on = kept();
     closed(at, () => {
       const more = engine.restore().map((line) => line.replaceAll(home, "~")).filter((line) => !restored.said.includes(line));
-      assert.deepEqual(more.filter((line) => line.endsWith("run Restore again.")).sort(), lines(LEFT.Restore, LEFT.subagents).sort(), `Restore names, ${label}`);
-      assert.deepEqual(more.filter((line) => !shut.some((folder) => line.includes(folder) && /EACCES|cannot be read/.test(line))), [], `Restore gives the reason for what it did not put back, ${label}`);
+      assert.deepEqual(more.filter((line) => line.includes("run Restore again.")).sort(), lines(LEFT.Restore, LEFT.subagents).sort(), `Restore names, ${label}`);
+      assert.deepEqual(more.filter((line) => !shut.some((folder) => line.includes(folder) && (emptied ? /found \S+ empty/ : /EACCES|cannot be read/).test(line))), [], `Restore gives the reason for what it did not put back, ${label}`);
       assert.deepEqual(agentFiles(home, hidden), new Map([...original].filter(([file]) => !inside(file, hidden))), `Restore, ${label}`);
     }, deny);
     assert.deepEqual(kept(), on, `inside the closed folders after Restore, ${label}`);
@@ -175,6 +199,18 @@ test("whichever agents' own folders cannot be opened, every switch and Restore g
     ...[".claude", ".codex", ".grok", ".gemini"].map((open) => ({ shut: outer.filter((folder) => folder !== open) })),
     { shut: [".codex", ".grok"], linked: [".codex", ".grok"] },
   ];
+  assert.equal(cases.length, 20);
+  goesOnBeside(t, cases);
+});
+
+// The same bound with each folder emptied instead, and with the one folder two links lead into. Packdeck has something in
+// each of them on record; test/emptied-folders.test.ts has the empty folders it has nothing in.
+test("whichever agents' own folders are empty though Packdeck has something in them on record, every switch and Restore goes on for the other agents, names those folders and leaves nothing behind once the files are back", { skip }, (t) => {
+  const cases: Closed[] = [
+    ...folders.map((folder) => ({ shut: [folder] })),
+    ...[".claude", ".codex", ".grok", ".gemini"].map((open) => ({ shut: outer.filter((folder) => folder !== open) })),
+    { shut: [".codex", ".grok"], linked: [".codex", ".grok"] },
+  ].map((item) => ({ ...item, deny: dropOut }));
   assert.equal(cases.length, 20);
   goesOnBeside(t, cases);
 });

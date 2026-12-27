@@ -11,7 +11,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { foldersToLeaveOut, isLeftOut, leavingOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
@@ -312,6 +312,10 @@ export function apply(
   const state = loadState(home);
   // Read before the switch is worked out, which reads Grok's folder too: one emptied meanwhile held something when it began.
   const held = readGrokHeld(options, state);
+  // A switch leaves a folder it found emptied out before it comes here. Any other change stops, as at a closed folder, and so
+  // does a switch whose folder was emptied since.
+  const emptied = emptiedAgentFolders(home, options.homes).find((folder) => !isLeftOut(folder.path));
+  if (emptied) throw new PackdeckError(`${couldNotOpen(emptied)}, so it stopped and kept its record of what it wrote there. Try again once its files are back. If you emptied it yourself, put any file in it first`);
   checkProfileOwnership(home, options, profiles, state);
   rememberHomes(state, options.homes);
   // The yeses to write with are passed here by a switch, which has already saved them: a yes given is on record before
@@ -1516,10 +1520,11 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
   };
   // Grok's own file cannot be looked at in a folder left out. A link that leads there fails to resolve, and a hard link
   // to it shows only as a second name.
-  if (isLeftOut(options.homes.grok)) {
+  const leftOutGrok = leftOutAt(options.homes.grok);
+  if (leftOutGrok) {
     for (const file of files) {
       identity(file);
-      if ((stat(file)?.nlink ?? 1n) > 1n) throw new PackdeckError(`Grok settings are protected; ${file} has a second name on disk, and Packdeck could not open ${options.homes.grok} to check that it is not Grok's settings file`);
+      if ((stat(file)?.nlink ?? 1n) > 1n) throw new PackdeckError(`Grok settings are protected; ${file} has a second name on disk. ${couldNotOpen(leftOutGrok)}, so it cannot check that it is not Grok's settings file`);
     }
     return;
   }
