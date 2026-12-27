@@ -365,11 +365,11 @@ function shellWord(options?: { posixBlanks?: boolean }): RegExp {
   return options?.posixBlanks ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+)/g : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
 }
 
-function quotedShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
+export function quotedShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
   return command.match(shellWord(options)) ?? [];
 }
 
-function unquoteShellWord(word: string): string {
+export function unquoteShellWord(word: string): string {
   return word.replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? "");
 }
 
