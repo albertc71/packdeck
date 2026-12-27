@@ -19,6 +19,7 @@ import { SwitchOffAnyway } from "./switch-off-anyway"
 import { TerminalLaunchDialog } from "./terminal-launch-dialog"
 
 import { agentName } from "../../../src/harness-registry"
+import { librarySkillText, omissionLabel, profileActivity } from "./hub-shared"
 import {
   frontMatter,
   grokOnly,
@@ -213,14 +214,16 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
   const offFor = enabled.agents.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
   const installedMatch = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
   const locked = installedMatch && !installedMatch.system ? lockReasons(installedMatch, labels) : []
-  const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
+  const skill = p?.skills.find((s) => s.name === r.skill && (!r.relativePath || s.relativePath === r.relativePath) && (!r.studioKey || s.studioKey === r.studioKey))
+  const packSkillRel = skill?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
   const skillTags = tags[key] ?? []
   const duplicate = getSkillDuplicates().get(key)
   const info = p ? installedPackInfo(p) : null
   const librarySkill = Boolean(p && !r.draft && !p.libraryOnly && !p.id.startsWith("installed:"))
   const skillEnabled = enabled(r.pack, r.skill, undefined, r.relativePath)
-  const activeInProfile = librarySkill && skillEnabled && holders.some((q) => q.on)
+  const activity = librarySkill && skillEnabled && skill ? profileActivity(holders, skill) : undefined
+  const activeInProfile = Boolean(activity?.activeInProfile)
   const reach = librarySkill ? enabled.reach(r.pack, r.skill, enabled.agents, !skillEnabled) : []
   const kept = librarySkill ? enabled.kept(r.pack, r.skill) : []
   const stillHas = kept.length ? `, but ${agentList(kept)} still ${kept.length === 1 ? "has" : "have"} ${r.skill}` : ""
@@ -289,7 +292,11 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {r.draft ? null : <SharedSwitchBadge pack={r.pack} name={r.skill} copies={switchedCopies(p, r.skill)} reach={reach} />}
-            {librarySkill ? <Badge variant={activeInProfile ? "success" : "secondary"}>{skillEnabled ? (activeInProfile ? "Active in profile" : "In library") : "Excluded"}</Badge> : null}
+            {librarySkill ? (
+              <Badge variant={activity?.missingFor?.length ? "warning" : activeInProfile ? "success" : "secondary"} title={activity?.omissions?.map(omissionLabel).join("; ")}>
+                {librarySkillText({ isOn: skillEnabled, ...activity })}
+              </Badge>
+            ) : null}
             {r.draft ? null : <PanelSwitch
               checked={installedMatch && locked.length ? installedOn(installedMatch) : skillEnabled}
               allowedOnly={librarySkill && skillEnabled && !activeInProfile}
