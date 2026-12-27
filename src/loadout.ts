@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scanAgents } from "./agents.ts";
+import { previewProfileFiles } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
+import { commandPublications, projectedCommands, type ProfileCommand } from "./command-publication.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { AGENT_ROOTS, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
+import { agentName, HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
@@ -14,8 +16,8 @@ import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, ty
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
-import { antigravityHookGrouped, antigravityMatcher, commandSkill, isPackInterpreter, packParts, ROOT_WORD, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
-import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
+import { antigravityHookGrouped, antigravityMatcher, isPackInterpreter, packParts, ROOT_WORD, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target } from "./plugin-parts.ts";
+import { isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
 
@@ -443,6 +445,11 @@ export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): L
               winnerReason: `Left out of the profile; ${first.sourceLabel} already has that name`,
             }),
           );
+          continue;
+        }
+        if (candidate.kind === "command" && candidate.scope === "profile") {
+          // The files establish a shared command name, not which one the agent would run.
+          resolved.push(toResolvedEntry(candidate, "duplicate", true, { winnerReason: `Same command name as ${winner.sourceLabel}` }));
           continue;
         }
         if (winner.kind === "hook") {
@@ -1345,9 +1352,12 @@ function profilePartSelection(profile: Profile): ProfilePartSelection {
   return { wholePackIds, selectedHookIds, selectedAgentMembers, candidatePackIds };
 }
 
+type CommandEntries = Map<string, Omit<RawLoadoutEntry, "reloadStatus">[]>;
+
 function buildProfileEntriesForHarness(
   harness: HarnessId,
   profiles: readonly Profile[],
+  commands: CommandEntries,
   packsById: Map<string, PackRecord>,
   partsByPack: Map<string, PluginParts[]>,
   given: ReturnType<typeof givenHarnesses>,
@@ -1365,6 +1375,8 @@ function buildProfileEntriesForHarness(
 
   for (const profile of profiles) {
     if (!profile.on) continue;
+
+    for (const command of commands.get(profile.name) ?? []) out.push({ ...command, reloadStatus: reloadText });
 
     // 1. Skills from profile members
     let skills: SkillRecord[] = [];
@@ -1385,7 +1397,6 @@ function buildProfileEntriesForHarness(
         skills.push(...matches);
       }
     }
-    const profileSkillNames = new Set<string>();
     const listedSkillDirs = new Set<string>();
     for (const skill of skills) {
       const dirKey = path.resolve(skill.directory);
@@ -1394,9 +1405,6 @@ function buildProfileEntriesForHarness(
       const rel = skill.relativePath ?? path.basename(skill.directory);
       const costs = readSkillCost(skillTextFile(skill), skill.name, "library");
       const switchedOff = !(given(skill) as readonly HarnessId[]).includes(harness);
-      // The plugin is written without a skill that is switched off or whose SKILL.md cannot be read, so that skill keeps no
-      // command's name either.
-      if (!switchedOff && !costs.unreadable) profileSkillNames.add(costs.name.toLowerCase());
       const heldBack = switchedOff ? "Switched off in Packdeck" : costs.unreadable ? "SKILL.md could not be read"
         : heldOff(harness, skill.name) ? "Switched off in the agent's own settings" : null;
       out.push({
@@ -1430,8 +1438,6 @@ function buildProfileEntriesForHarness(
     // 2. Parts contributed by whole-pack members or explicit kind:"hook"/kind:"agent" members,
     // filtered by target agent and deduplicated by apply.ts's per-profile name claims.
     const takenServer = new Set<string>();
-    const takenCommand = new Set<string>();
-    const takenCommandSkill = new Set<string>();
     const takenAgent = new Set<string>();
     const sel = profilePartSelection(profile);
     for (const packId of sel.candidatePackIds) {
@@ -1455,28 +1461,6 @@ function buildProfileEntriesForHarness(
           if (!partTargetsHarness(hookPart, harness)) continue;
           claimedPartIds.add(hookPart.id);
           out.push(execPartToHookEntry(hookPart, harness, profile.name, packId, approvals, reloadText));
-        }
-        if (isWhole && (harness === "claude" || harness === "codex" || harness === "antigravity")) {
-          for (const cmd of group.commands) {
-            const cmdKey = cmd.name.toLowerCase();
-            const published = !takenCommand.has(cmdKey);
-            if (published) takenCommand.add(cmdKey);
-            let codexCost: PromptCost | null = null;
-            if (harness === "claude") {
-              if (!published) continue;
-            } else {
-              const offered = cmd.written ? commandSkill({ ...cmd, bytes: cmd.written }) : null;
-              if (!offered || profileSkillNames.has(offered.name.toLowerCase())) continue;
-              const skillKey = offered.name.toLowerCase();
-              if (takenCommandSkill.has(skillKey)) continue;
-              takenCommandSkill.add(skillKey);
-              if (harness === "codex") {
-                const description = frontMatterText(readFrontMatter(offered.text), "description");
-                codexCost = codex.inProfile({ name: offered.name, description }, profile.name, "command-skills");
-              }
-            }
-            out.push({ ...textPartToCommandEntry(cmd, harness, profile.name, packId, reloadText), ...codexCost });
-          }
         }
         if (harness === "claude" || harness === "antigravity" || harness === "grok") {
           for (const agentPart of group.agents) {
@@ -1636,29 +1620,24 @@ function execPartToHookEntry(
   };
 }
 
-function textPartToCommandEntry(
-  cmd: TextPart,
-  harness: HarnessId,
-  profileName: string | undefined,
-  packId: string,
-  reloadText: string,
-): RawLoadoutEntry {
+function profileCommandEntry(cmd: ProfileCommand, harness: HarnessId, profileName: string, codex: CodexListing): Omit<RawLoadoutEntry, "reloadStatus"> {
+  const { packId } = cmd;
   const cmdName = cmd.name.replace(/\.md$/i, "").split("/").join(":");
   const text = cmd.bytes.toString("utf8");
   const costs = markdownPartCosts(text, cmd.bytes.byteLength, cmdName);
   return {
-    id: `${profileName ? `profile:${profileName}` : `lib:${packId}`}:command:${harness}:${cmd.name}`,
+    id: `profile:${profileName}:command:${harness}:${cmd.name}`,
     identityKey: `command:${cmdName.toLowerCase()}`,
     kind: "command",
     name: cmdName,
     scope: "profile",
-    sourceLabel: profileName ? `profile:${profileName} (${packId})` : `library:${packId}`,
+    sourceLabel: `profile:${profileName} (${packId})`,
     sourcePath: `${packId}/${cmd.file}`,
-    rootId: profileName ? `profile:${profileName}` : `library:${packId}`,
+    rootId: `profile:${profileName}`,
     precedenceRank: 40,
     eligible: true,
     contentHash: costs.contentHash,
-    ...(profileName ? { profileName } : {}),
+    profileName,
     packId,
     costKind: "prompt-description",
     descriptionBytes: costs.descriptionBytes,
@@ -1666,7 +1645,7 @@ function textPartToCommandEntry(
     totalFileBytes: costs.totalFileBytes,
     totalFileTokens: costs.totalFileTokens,
     costSource: costs.costSource,
-    reloadStatus: reloadText,
+    ...(harness === "codex" ? codex.inProfile(costs, profileName, "command-skills") : {}),
   };
 }
 
@@ -1757,6 +1736,31 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
   const hookHome = readHookHome(homes);
   const workspace = options.workspaceDir ? scanWorkspaceOverrides(options.workspaceDir, readSkillCost, hookHome, codex) : null;
   if (workspace) warnings.push(...workspace.warnings);
+
+  // An already-on profile contributes only copies we can see. Draft just the profiles a preview could
+  // switch on, so flipping another switch cannot make a missing publication reappear in the totals.
+  const publications = commandPublications(homes, home);
+  const commandsByAgent = new Map<HarnessId, CommandEntries>();
+  for (const profile of profiles) {
+    const receive = (agent: HarnessId, cmd: ProfileCommand) => {
+      let byProfile = commandsByAgent.get(agent);
+      if (!byProfile) commandsByAgent.set(agent, byProfile = new Map());
+      let entries = byProfile.get(profile.name);
+      if (!entries) byProfile.set(profile.name, entries = []);
+      entries.push(profileCommandEntry(cmd, agent, profile.name, codex));
+    };
+    if (profile.on) {
+      const uncertain = new Set<HarnessId>();
+      publications(profile, receive, (agent) => uncertain.add(agent));
+      if (uncertain.size) warnings.push({ scope: "library", message: `Could not verify command publication for ${profile.name} on ${[...uncertain].map(agentName).join(", ")}` });
+    } else if (profile.members.some((m) => m.kind === "command" || (isWholePackMember(m) && partsByPack.get(m.packId)?.some((g) => g.commands.length)))) {
+      try {
+        projectedCommands(profile, previewProfileFiles(home, homes, profile, packs, approvals, inventory, switches), receive);
+      } catch {
+        warnings.push({ scope: "library", message: `Could not preview the commands in ${profile.name}` });
+      }
+    }
+  }
 
   const agents: AgentLoadout[] = [];
   for (const report of reports) {
@@ -1930,7 +1934,8 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       return list;
     };
 
-    const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, warnings);
+    const commands: CommandEntries = report.folderFound && !isPaused ? commandsByAgent.get(harness) ?? new Map() : new Map();
+    const current = buildProfileEntriesForHarness(harness, profiles, commands, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, warnings);
     // A closed folder holds the settings that decide what its agent loads, also from ~/.agents, a project or a profile that
     // is on, so nothing is listed for that agent.
     const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
@@ -1940,7 +1945,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
     const profileImpacts: LoadoutProfileImpact[] = !report.folderClosed && harnessSupportsProfiles(harness)
       ? profiles.map((profile) => {
           const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
-          const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, []);
+          const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, commands, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, []);
           const projected = resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
           const projectedTotals = summarizeLoadoutEntries(projected);
           return computeProfileImpact(profile.name, profile.on, entries, totals, projected, projectedTotals);

@@ -512,8 +512,8 @@ export function canAddMcpToProfile(mcp: McpServerRecord, profile: Profile | unde
   return !profile.members.some((m) => m.kind === "mcp" && (m.memberId ? m.memberId === mcp.id : m.packId === mcp.packId && m.memberName === mcp.name))
 }
 
-export function commandIsOn(cmd: SlashCommandRecord): boolean {
-  if (cmd.sourceKind === "library") return true
+export function commandIsOn(cmd: SlashCommandRecord, harness = "all"): boolean {
+  if (cmd.sourceKind === "library") return Boolean(cmd.activeHarnesses?.some((id) => harness === "all" || id === harness))
   return !cmd.quarantined
 }
 

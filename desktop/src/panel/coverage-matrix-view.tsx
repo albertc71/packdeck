@@ -147,7 +147,7 @@ function MatrixCellView({
 
   const style = CELL_STYLES[cell.state]
   const tooltipText = [
-    `${row.name} · ${harnessDisplay}: ${MATRIX_STATE_META[cell.state].label}`,
+    `${row.name} · ${harnessDisplay}: ${row.kind === "command" && cell.state === "shadowed" ? cell.label : MATRIX_STATE_META[cell.state].label}`,
     cell.detail,
     cell.sharedFolder ? SHARED_FOLDER_WARNING : "",
     cell.canToggle && row.toggle ? `Click to turn ${cell.nextEnabled ? "on" : "off"}` : cell.state === "needs-approval" || cell.state === "refused" ? "Click to inspect" : "",

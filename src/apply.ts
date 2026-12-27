@@ -3150,6 +3150,30 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   return notices;
 }
 
+// A command and its Codex translation can survive independently. Match just the requested files to the
+// publication, rather than losing both agents when the other one's file has changed.
+export function publishedPluginReader(home: string, slug: string) {
+  const folder = path.join(home, "generated", "marketplace", "plugins", slug);
+  const check = plainUnder(home);
+  const record = loadPublished(home, slug, check);
+  const stat = routeLeaf(folder, home);
+  if (!record || !stat || !sameInstance(record.instance, stat)) throw new PackdeckError(`Cannot verify the published plugin ${slug}`);
+  return (file: string): Buffer | undefined => {
+    const versions = record.files.get(file);
+    if (!versions) return undefined;
+    const [wrote] = versions;
+    if (versions.length !== 1 || !isWrote(wrote) || wrote.len > SOURCE_LIMITS.bytes) throw new PackdeckError(`Cannot verify ${file} in ${slug}`);
+    return readChecked(path.join(folder, file), wrote, check);
+  };
+}
+
+// Use the publisher's name claims, command selection and skill exclusions for a switch preview, without publishing it.
+export function previewProfileFiles(home: string, homes: Homes, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory, switches: SkillSwitch[]) {
+  const files = new Map<string, Buffer>();
+  writeProfilePlugin(home, { ...profile, on: true }, packs, approvals, inventory, files, undefined, undefined, home, undefined, switches, undefined, undefined, undefined, homes);
+  return files;
+}
+
 // A file's bytes, read only as the very file the record lists and only when they are what it says. The bytes returned are
 // the very bytes whose digest was checked, read once, from a version of the file the handle saw unchanged before and after
 // the read, and the name still leads to that version after they are read; a change to it after that look is not seen.
@@ -4827,7 +4851,7 @@ function dropGrokAside(state: StateFile, folder: string, aside: string, custody:
   recordGrok(state, aside, null);
   return ours ? null : `Packdeck left ${aside}: it is no longer the earlier copy it set aside`;
 }
-const sameCustody = (a: Custody | null, b: Custody | null): boolean => a !== null && b !== null && a.identity === b.identity && a.hash === b.hash;
+export const sameCustody = (a: Custody | null, b: Custody | null): boolean => a !== null && b !== null && a.identity === b.identity && a.hash === b.hash;
 
 function pathExists(target: string): boolean {
   try {
@@ -6555,7 +6579,7 @@ const codexMarketplace = (marketplace: string) => ({
 
 // Codex installs a plugin from the marketplace its settings name, so add is sent only while Packdeck's marketplace table
 // is exactly as the switch wrote it: one table, only its two assignments, no tables under it. Other settings may change.
-function marketplaceAsWritten(text: string, marketplace: string): boolean {
+export function marketplaceAsWritten(text: string, marketplace: string): boolean {
   const headers = [...tomlTableHeaders(text)];
   if (headers.filter((header) => header === CODEX_MARKETPLACE).length !== 1) return false;
   if (headers.some((header) => header.startsWith("[marketplaces.packdeck.") || header.startsWith("[[marketplaces.packdeck"))) return false;

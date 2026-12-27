@@ -613,11 +613,17 @@ function commandRow(cmd: SlashCommandRecord, labels: Record<string, string>): Ma
       canToggle: Boolean(cmd.sourceKind === "installed" && s.canToggle),
       mode: s.mode,
       detail: [s.detail, collisionDetail].filter(Boolean).join(" · ") || undefined,
-      duplicateStatus: cmd.duplicateStatus,
+      duplicateStatus: cmd.duplicateStatus.status === "shadowed" ? undefined : cmd.duplicateStatus,
       quarantined: cmd.quarantined && s.status === "quarantined",
     })
   }
   const { cells, hasIssue } = buildCells(perHarness, labels)
+  const duplicate = cmd.duplicateStatus.status === "active-duplicate"
+  if (duplicate) {
+    for (const agent of cmd.duplicateStatus.harnesses ?? []) {
+      if (cells[agent]?.state === "read-only") cells[agent].label = "Duplicate"
+    }
+  }
   return {
     id: cmd.id,
     kind: "command",
@@ -628,7 +634,7 @@ function commandRow(cmd: SlashCommandRecord, labels: Record<string, string>): Ma
     inspect: { kind: "command", commandId: cmd.id },
     ...(cmd.sourceKind === "installed" ? { toggle: { kind: "command" as const, id: cmd.id } } : {}),
     cells,
-    hasIssue: hasIssue || Boolean(cmd.skillCollision),
+    hasIssue: hasIssue || duplicate || Boolean(cmd.skillCollision),
   }
 }
 
