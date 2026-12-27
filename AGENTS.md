@@ -19,6 +19,13 @@ Never send SIGTERM to the process group first: losing GPU helpers while Electron
 
 A script or test never passes the whole environment on to `packdeck`, the engine or the app; use `stripAgentEnv` (or `fileOnlyEnv`) from `test/agent-env.ts`, or a cleared environment (`env -i` / `bwrap --clearenv`), and set a disposable `HOME` (and `USERPROFILE` on Windows). Run one test file with `node test/run-tests.mjs <file>`; plain `node --test` skips `test/run-tests.mjs`, leaving inherited variables open in test files that do not call the helper.
 
+Before pushing a new or changed root test (`test/*.test.ts`) whose result can depend on inherited environment variables, file ownership or groups, or outside tools such as `getfacl`, run its file in the Linux launcher's `root` mode. The batch check runs the root suite in that sandbox, which sets `PACKDECK_REGISTER_CLI=0`, maps one group and offers few tools, so such a test can pass on your computer and hold a batch. Use it for one focused pass you already owe, not as an extra full run; native runs, required repeats, live proof, review and the full batch check all stay. It needs a Linux x64 computer with Bubblewrap and Node 24 on PATH, and runs what you committed. Keep the cache outside the checkout and reuse it until `package-lock.json` changes:
+
+```sh
+python3 -B platform/prepare.py <new-cache> --cli
+python3 -B platform/check.py <new-cache> root test/<name>.test.ts
+```
+
 For a non-breaking fix rated low on every risk dimension, keep type checks, focused tests, required repeats and live proof before pushing. Keep all isolation rules and checks specifically required before push. If only a duplicate full Linux run remains queued, the independent reviewer may accept the equivalent mandatory GitHub batch check instead. Confirm coverage and the merge requirement first. State which suites still await GitHub. Require the full check to pass on the final batch before merge. If coverage differs, a check failed or the reviewer disagrees, keep the local check.
 
 The approved vision of what Packdeck is for is in VISION.md; a change should align with it, or be resisted by it.

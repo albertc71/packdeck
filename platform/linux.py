@@ -78,11 +78,13 @@ def command(work, node, kind, mode):
         source = Path('/usr/bin') / tool
         if source.is_file():
             args.extend(['--ro-bind', str(source.resolve()), str(source)])
-    if mode not in ('cli', 'guards'):
+    # Only the desktop stages run under strace, so a root round needs none on the host.
+    if mode not in ('cli', 'guards', 'root'):
         trace = Path('/usr/bin/strace')
         if not trace.is_file():
             trace = work / 'cache/strace'
         args.extend(['--ro-bind', str(trace), '/usr/bin/strace'])
+    if mode not in ('cli', 'guards'):
         timeout, backport = gnu_timeout()
         args.extend(['--ro-bind', timeout, '/usr/bin/timeout'])
         if backport:
