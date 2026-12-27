@@ -20,6 +20,7 @@ import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEn
 import {
   canonicalHookIdentity,
   comparableMatcher,
+  grokPolicyFiles,
   hookClashName,
   isGrokHookDisabled,
   loadedPlugins,
@@ -46,8 +47,8 @@ import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skill
 import { ANTIGRAVITY_EVENTS, antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
-import type { DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError, settingsRead } from "./store.ts";
+import { isGone, type DiscoverOptions } from "./skills.ts";
+import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
@@ -126,12 +127,16 @@ function safeRealPath(target: string): string | null {
   }
 }
 
-function safeReadText(filePath: string): string | null {
+function safeReadText(filePath: string, settings = false): string | null {
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) return null;
+    if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) {
+      if (settings) unreadSetting(filePath, new Error(!stat.isFile() ? "not a regular file" : `exceeds the ${MAX_SCAN_FILE_BYTES} byte scan limit`));
+      return null;
+    }
     return fs.readFileSync(filePath, "utf8");
-  } catch {
+  } catch (error) {
+    if (settings && !isGone(error)) unreadSetting(filePath, error);
     return null;
   }
 }
@@ -264,35 +269,26 @@ function isDedicatedHooksJson(sourceFile: string): boolean {
 
 function readPiExtensionExclusions(piHome: string): string[] {
   const settingsFile = path.join(piHome, "settings.json");
-  const text = safeReadText(settingsFile);
+  const text = safeReadText(settingsFile, true);
   if (!text) return [];
   try {
     const parsed = JSON.parse(text) as { extensions?: unknown };
     if (!Array.isArray(parsed.extensions)) return [];
     return parsed.extensions.filter((item): item is string => typeof item === "string" && item.startsWith("-"));
-  } catch {
+  } catch (error) {
+    unreadSetting(settingsFile, error);
     return [];
   }
 }
 
-function readAllowManagedHooksOnly(homes: Homes): boolean {
-  const tomlFiles = [
-    path.join(homes.grok, "config.toml"),
-    path.join(homes.grok, "managed_config.toml"),
-    path.join(homes.grok, "requirements.toml"),
-    ...(homes.grokSystem
-      ? [
-          path.join(homes.grokSystem, "requirements.toml"),
-          path.join(homes.grokSystem, "managed_config.toml"),
-        ]
-      : []),
-  ];
-  for (const file of tomlFiles) {
-    const text = safeReadText(file);
-    if (!text) continue;
-    if (settingsRead(file, () => managedHooksOnly(text))) return true;
+function readAllowManagedHooksOnly(homes: Homes): boolean | null {
+  let unknown = false;
+  for (const file of grokPolicyFiles(homes)) {
+    const text = safeReadText(file, true);
+    if (text && settingsRead(file, () => managedHooksOnly(text), () => false)) return true;
+    if (unreadInLibrary(file)) unknown = true;
   }
-  return false;
+  return unknown ? null : false;
 }
 
 function managedHooksOnly(text: string): boolean {
@@ -307,7 +303,7 @@ function managedHooksOnly(text: string): boolean {
   return false;
 }
 
-function isSignedUserRequirements(grokHome: string, reqFile: string, text: string): boolean {
+function isSignedUserRequirements(grokHome: string, reqFile: string, text: string): boolean | null {
   if (fs.existsSync(`${reqFile}.sig`)) return true;
   const cacheFile = path.join(grokHome, "managed_config_cache.json");
   const cacheText = safeReadText(cacheFile);
@@ -319,9 +315,8 @@ function isSignedUserRequirements(grokHome: string, reqFile: string, text: strin
       // Malformed managed_config_cache.json provides no signature proof.
     }
   }
-  const top = settingsRead(reqFile, () => readTomlTopLevel(text));
-  if (top.enforced === true || top.signed === true) return true;
-  return false;
+  const top = settingsRead(reqFile, () => readTomlTopLevel(text), () => null);
+  return top && (top.enforced === true || top.signed === true);
 }
 
 function makeStableInlineId(
@@ -913,6 +908,10 @@ export function restoreAllStashedHooks(
   return { restored, effects, notices };
 }
 
+function unknownPolicy(): HarnessEntityState {
+  return { harness: "grok", status: "read-only", canToggle: false, mode: "read-only", detail: "Packdeck could not read the hook policy." };
+}
+
 function scanStandardJsonHookFile(
   filePath: string,
   opts: {
@@ -926,16 +925,18 @@ function scanStandardJsonHookFile(
     grokDisabled?: Set<string>;
     grokDisabledFile?: string;
     state: StateFile;
-    allowManagedOnly?: boolean;
+    allowManagedOnly?: boolean | null;
     relativeBase: string;
     seenIds: Map<string, number>;
     reservedIds?: ReadonlySet<string>;
     records: HookRecord[] | FoundCommands;
   },
 ): void {
-  const text = safeReadText(filePath);
+  const settings = opts.rootId === "claude" && opts.storage === "inline-json";
+  const text = safeReadText(filePath, settings);
   if (!text) return;
   const parsed = parseJsonOrJsonc(text);
+  if (settings && !parsed && text.trim()) unreadSetting(filePath, new SyntaxError());
   if (!parsed || !isRecord(parsed.value)) return;
   const doc = parsed.value;
   if (!isRecord(doc.hooks)) return;
@@ -987,6 +988,7 @@ function scanStandardJsonHookFile(
         const name = `${normEvent}:${matcher || "*"}:${(details.command ?? details.url ?? "").trim()}`;
         const states: HarnessEntityState[] = opts.harnesses.map((harness) => {
           if (harness === "grok" && grokHookName) {
+            if (opts.allowManagedOnly === null) return unknownPolicy();
             const disabledByExact = opts.grokDisabled?.has(grokHookName) ?? false;
             const disabledByStem = Boolean(
               opts.grokDisabled &&
@@ -1203,15 +1205,15 @@ function scanTomlHookFile(
     state: StateFile;
     enforced?: boolean;
     policyReason?: string;
-    allowManagedOnly?: boolean;
+    allowManagedOnly?: boolean | null;
     seenIds: Map<string, number>;
     reservedIds?: ReadonlySet<string>;
     records: HookRecord[] | FoundCommands;
   },
 ): void {
-  const text = safeReadText(filePath);
+  const text = safeReadText(filePath, true);
   if (!text) return;
-  const parsed = settingsRead(filePath, () => parseTomlHooks(text));
+  const parsed = settingsRead(filePath, () => parseTomlHooks(text), () => []);
   if (parsed.length === 0) return;
   const baseDir = path.dirname(filePath);
   const fileName = path.basename(filePath);
@@ -1252,6 +1254,8 @@ function scanTomlHookFile(
         canToggle: false,
         mode: "read-only",
       };
+    } else if (opts.allowManagedOnly === null) {
+      state = unknownPolicy();
     } else if (opts.harness === "grok" && grokHookName) {
       const disabledByList = opts.grokDisabled ? isGrokHookDisabled(opts.grokDisabled, grokHookName) : false;
       const suppressedByManaged = Boolean(opts.allowManagedOnly && opts.grokSource === "config.toml");
@@ -1323,7 +1327,7 @@ function scanStandaloneHookDirectory(
     grokDisabled?: Set<string>;
     grokDisabledFile?: string;
     state: StateFile;
-    allowManagedOnly?: boolean;
+    allowManagedOnly?: boolean | null;
     seenIds: Map<string, number>;
     reservedIds?: ReadonlySet<string>;
     records: HookRecord[] | FoundCommands;
@@ -1440,14 +1444,9 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
       sourceFile: targetPath,
       relativePath: path.relative(piHome, targetPath).split(path.sep).join("/"),
       harnesses: ["pi"],
-      states: [
-        {
-          harness: "pi",
-          status,
-          canToggle: true,
-          mode: "config",
-        },
-      ],
+      states: [unreadInLibrary(piSettingsFile)
+        ? { harness: "pi", status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." }
+        : { harness: "pi", status, canToggle: true, mode: "config" }],
       sha256: sha256Buffer(bytes),
       duplicateStatus: { status: "unique" },
     });
@@ -2021,7 +2020,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const allowManagedOnly = readAllowManagedHooksOnly(homes);
   const grokExists = isOpenFolder(homes.grok);
 
-  const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && !allowManagedOnly
+  const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && allowManagedOnly === false
     ? ["claude", "grok"]
     : ["claude"];
   for (const name of ["settings.json", "settings.local.json"]) {
@@ -2067,7 +2066,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   }
 
   const userReqFile = path.join(homes.grok, "requirements.toml");
-  const userReqText = safeReadText(userReqFile);
+  const userReqText = safeReadText(userReqFile, true);
   if (userReqText) {
     const signed = isSignedUserRequirements(homes.grok, userReqFile, userReqText);
     scanTomlHookFile(userReqFile, {
@@ -2079,7 +2078,8 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       grokDisabled,
       grokDisabledFile,
       state,
-      enforced: signed,
+      enforced: signed === true,
+      ...(signed === null ? { allowManagedOnly: null } : {}),
       ...(signed ? { policyReason: "Enforced by signed requirements.toml; cannot be disabled" } : {}),
       seenIds,
       records,
@@ -2234,7 +2234,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   }
   if (Array.isArray(records)) scanOpenCodePlugins(resolved.opencode, records, unopened);
 
-  const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && !allowManagedOnly
+  const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && allowManagedOnly === false
     ? ["cursor", "grok"]
     : ["cursor"];
   scanStandardJsonHookFile(path.join(resolved.cursor, "hooks.json"), {

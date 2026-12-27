@@ -95,6 +95,7 @@ export function hookStatusLabel(hook: HookRecord): string {
   if (toggleable.length > 1 && onCount > 0 && onCount < toggleable.length) return `${onCount}/${toggleable.length} on`
   if (hookIsOn(hook)) return "On"
   if (hook.states.some((s) => s.status === "off-external")) return "External off"
+  if (hook.states.some((s) => s.status === "read-only")) return "Read-only"
   return "Off"
 }
 
@@ -117,6 +118,7 @@ export function agentStatusLabel(agent: AgentRecord): string {
   if (toggleable.length > 1 && onCount > 0 && onCount < toggleable.length) return `${onCount}/${toggleable.length} on`
   if (agentIsOn(agent)) return "On"
   if (agent.states.some((s) => s.status === "off-external")) return "External off"
+  if (agent.states.some((s) => s.status === "read-only")) return "Read-only"
   return "Off"
 }
 

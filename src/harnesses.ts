@@ -80,7 +80,7 @@ export function geminiCliFound(homes: Homes): boolean {
   const folder = geminiCliFolder(homes);
   return isOpenFolder(folder) && ["settings.json", "GEMINI.md"].some((name) => {
     const file = path.join(folder, name);
-    return settingsRead(file, () => fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false);
+    return settingsRead(file, () => fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false, () => false);
   });
 }
 
