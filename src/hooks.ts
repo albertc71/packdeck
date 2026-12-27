@@ -2637,7 +2637,7 @@ function posixFirstCommand(command: string): string[] | null {
     }
     if (";&|()<>".includes(ch)) {
       if (words.length === 0) return [];
-      if (collecting && ch === ";" && /^(?:[ \t\n]|\\\n|#[^\n]*)*;/.test(command.slice(i + 1))) return null;
+      if (collecting && ch === ";" && /^(?:[ \t]|\\\n)*;/.test(command.slice(i + 1))) return null;
       collecting = false;
       if (skipsOpenQuote) break;
       i += 1;

@@ -221,7 +221,7 @@ test("Source shows no script for a home path that sh does not read, or that a ho
 // Rule: on macOS and Linux, for a settings hook whose command sh runs, Source and packdeck hooks read show the script
 // sh starts for that command, ignoring paths in comments and splitting unquoted semicolons while keeping quoted or
 // escaped punctuation literal, and show no script when sh starts none or the script lies outside allowed agent folders.
-test("bounded check: Source reads commented, semicolon-joined and punctuated full and home script paths as sh does (2 homes, 297 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
+test("bounded check: Source reads commented, semicolon-joined and punctuated full and home script paths as sh does (2 homes, 300 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
   const at = ".claude/hooks/check.sh";
   const singleQuote = (file: string) => `'${file.replaceAll("'", `'\\''`)}'`;
   const doubleQuote = (file: string) => `"${file.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("$", "\\$").replaceAll("`", "\\`")}"`;
@@ -272,6 +272,9 @@ test("bounded check: Source reads commented, semicolon-joined and punctuated ful
       { command: `; sh ${doubleQuote(scripts.check)}` },
       { command: `sh ${doubleQuote(scripts.check)};;` },
       { command: `sh ${doubleQuote(scripts.check)}; ; :` },
+      { command: `sh ${doubleQuote(scripts.check)}; # check files; then stop` },
+      { command: `sh ${doubleQuote(scripts.check)} ; # check files; then stop` },
+      { command: `sh ${doubleQuote(scripts.check)}; ${"#".repeat(40)}` },
       { command: `sh ${doubleQuote(scripts.check)}; "open` },
       { command: `sh ${doubleQuote(scripts.check)} "a\\"` },
       { command: `sh ${doubleQuote(scripts.check)} $(printf ok)` },
@@ -293,10 +296,10 @@ test("bounded check: Source reads commented, semicolon-joined and punctuated ful
       ...prefixes.flatMap((prefix) => targets.flatMap((target) => endings.map((ending) => ({ command: `${prefix}${target}${ending}` })))),
       ...edges,
     ];
-    assert.equal(hooks.length, 297);
+    assert.equal(hooks.length, 300);
     const shellPath = `${path.dirname(process.execPath)}:/usr/bin:/bin`;
     let count = 0;
-    // Chunk settings.json so each hooks.read scan inspects a small batch rather than all 297 entries per call.
+    // Chunk settings.json so each hooks.read scan inspects a small batch rather than all 300 entries per call.
     for (let from = 0; from < hooks.length; from += 20) {
       const batch = hooks.slice(from, from + 20);
       for (const [index, { scriptPath, scriptContent, reach }] of readEach(homes, batch).entries()) {
@@ -317,8 +320,8 @@ test("bounded check: Source reads commented, semicolon-joined and punctuated ful
     }
     return count;
   });
-  // 5 prefixes x 8 in-bounds targets x 6 endings = 240, plus 2 leading-comment, 7 subshell/heredoc, 2 semicolon/redirect and 1 explicit-args edge = 252.
-  assert.deepEqual(shown, [252, 252]);
+  // 5 prefixes x 8 in-bounds targets x 6 endings = 240, plus 2 leading-comment, 3 commented-semicolon/divider, 7 subshell/heredoc, 2 semicolon/redirect and 1 explicit-args edge = 255.
+  assert.deepEqual(shown, [255, 255]);
 });
 
 test("Source keeps showing scripts for bash-only <<< and $'...' commands", { skip: (process.platform === "win32" || !fs.existsSync("/bin/bash")) && "needs macOS or Linux with /bin/bash" }, (t) => {
