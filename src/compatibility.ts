@@ -2,10 +2,10 @@ import { agentName } from "./harness-registry.ts";
 import type { AgentId } from "./types.ts";
 
 // Bump when a rule below changes, so a stored draft says which rules it was judged by.
-export const COMPATIBILITY_VERSION = 7;
+export const COMPATIBILITY_VERSION = 8;
 
 export type PartKind = "skills" | "commands" | "agents" | "hooks" | "mcpServers" | "lspServers";
-export type Support = "loads" | "as-skill" | "desktop-only" | "unconfirmed" | "no";
+export type Support = "loads" | "as-skill" | "no";
 
 interface Rule {
   support: Support;
@@ -24,8 +24,9 @@ export const AGENTS: { id: AgentId; label: string; manifest: string }[] = [
 
 // Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04; Antigravity's rows
 // and Codex's manifest order as agy plugin validate 1.5 and codex 0.174 read a plugin.
-// Grok Build's manifest order follows MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build).
-// "unconfirmed" marks what the documentation does not settle; it is never treated as loading.
+// Grok Build's manifest order follows MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build), and
+// its commands row the plugin parts listed in that repository's user guide (09-plugins.md), which grok 2.0.15 loads as
+// slash commands; xAI's documentation site leaves commands out of its own list.
 export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   claude: {
     skills: { support: "loads" },
@@ -53,7 +54,7 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   },
   grok: {
     skills: { support: "loads" },
-    commands: { support: "unconfirmed", note: `${agentName("grok")} reads a commands folder, not plugin commands.` },
+    commands: { support: "loads" },
     agents: { support: "loads" },
     hooks: { support: "loads", runsCode: true },
     mcpServers: { support: "loads", runsCode: true },

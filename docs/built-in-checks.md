@@ -100,8 +100,7 @@ Each draft also stores compatibility rules for Claude Code, Codex, Antigravity a
 
 - loads it;
 - loads it as a skill;
-- does not load it;
-- or is unconfirmed.
+- or does not load it.
 
 It also records whether each kind runs code. An import draft counts the kinds Save keeps and the language servers it lists; a mix draft counts the kinds in the skill folders it offers. In an import draft, hooks only a skill's front matter declares are shown as loaded by Claude Code alone, and hooks or tool servers no agent runs from front matter are not counted; when a config declares that kind too, its rule stands with a note that those in front matter run only in Claude Code, and an agent that cannot load them fits only partly.
 

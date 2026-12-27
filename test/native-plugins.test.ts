@@ -206,6 +206,37 @@ function seedAllAgents(root: string) {
   return { homes, engine };
 }
 
+// The ask: the list reads a Grok Build terminal plugin's manifest in Grok Build's own order. The order, the lookup for a
+// file and the stop at a broken one are load_manifest's in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build);
+// it never looks in .codex-plugin.
+test("a Grok Build plugin is listed by the first manifest Grok Build finds, for every mix of manifests", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const places = ["plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json"];
+  const states = ["absent", "sound", "broken", "folder"] as const;
+  const mixes = states.flatMap((a) => states.flatMap((b) => states.flatMap((c) => states.map((d) => [a, b, c, d]))));
+  const expected = mixes.map((mix, index) => {
+    const folder = `mix-${index}`;
+    const plugin = path.join(homes.grok, "plugins", folder);
+    writeText(path.join(plugin, "commands", "draft-notes.md"), "Draft the release notes.\n");
+    for (const [at, state] of mix.entries()) {
+      const file = path.join(plugin, ...places[at].split("/"));
+      if (state === "sound") writeJson(file, { name: `named-${at}`, version: `${at}.0.0`, mcpServers: { [`server-${at}`]: { command: "node" } } });
+      if (state === "broken") writeText(file, `{ "name": "named-${at}",`);
+      if (state === "folder") fs.mkdirSync(file, { recursive: true });
+    }
+    const first = [0, 1, 2].find((at) => mix[at] === "sound" || mix[at] === "broken");
+    if (first === undefined) return [folder, folder, undefined, [], []];
+    if (mix[first] === "broken") return [folder, folder, undefined, [], [`Invalid JSON in ${places[first]}`]];
+    return [folder, `named-${first}`, `${first}.0.0`, [`server-${first}`], []];
+  });
+  const listed = new Map(scanNativePlugins(homes, homes.packdeck).plugins.map((plugin) => [plugin.pluginId, plugin]));
+  assert.equal(listed.size, 256);
+  for (const [index, row] of expected.entries()) {
+    const plugin = listed.get(`mix-${index}`)!;
+    assert.deepEqual([plugin.pluginId, plugin.name, plugin.version, plugin.parts.mcpServers, plugin.warnings], row, mixes[index].join(", "));
+  }
+});
+
 test("scanNativePlugins lists Claude, Codex, Grok Build, and Antigravity plugins with parts and overlaps without leaking secrets", (t) => {
   const root = makeTemp(t);
   const { homes } = seedAllAgents(root);
@@ -653,11 +684,11 @@ test("closed plugin folders are named across all four agents, permission modes, 
   writeText(path.join(outsideVault, "secret-skill", "SKILL.md"), `---\nname: secret\n---\n${SECRET}\n`);
   writeJson(path.join(outsideVault, "outside-manifest", "plugin.json"), { name: "stolen-manifest", version: "9.9.9" });
   const grokPlugin = path.join(homes.grok, "plugins", "grok-sym");
-  writeJson(path.join(grokPlugin, ".grok-plugin", "plugin.json"), { name: "grok-sym", version: "1.0.0" });
+  writeJson(path.join(grokPlugin, ".claude-plugin", "plugin.json"), { name: "grok-sym", version: "1.0.0" });
   writeText(path.join(grokPlugin, "shared", "local-skill", "SKILL.md"), "---\nname: local-skill\n---\n");
   writeText(path.join(grokPlugin, "agents", "triager.md"), "# Triager\n");
   fs.mkdirSync(path.join(grokPlugin, "skills"), { recursive: true });
-  fs.symlinkSync(path.join(outsideVault, "outside-manifest"), path.join(grokPlugin, ".claude-plugin"), "dir");
+  fs.symlinkSync(path.join(outsideVault, "outside-manifest"), path.join(grokPlugin, ".grok-plugin"), "dir");
   fs.symlinkSync(path.join(outsideVault, "secret-skill"), path.join(grokPlugin, "skills", "escape"), "dir");
   fs.symlinkSync(path.join("..", "shared", "local-skill"), path.join(grokPlugin, "skills", "linked"), "dir");
   fs.symlinkSync(path.join("..", "missing-inside"), path.join(grokPlugin, "skills", "broken"), "dir");
@@ -727,7 +758,7 @@ test("closed plugin folders are named across all four agents, permission modes, 
     // Open escaping manifest-dir symlink still warns and falls through to the plugin's own manifest.
     const openGrokSym = report.plugins.find((p) => p.id === "grok:grok-sym");
     assert.equal(openGrokSym?.name, "grok-sym");
-    assert.ok(openGrokSym?.warnings.includes("Skipped .claude-plugin/ symlink outside plugin root"));
+    assert.ok(openGrokSym?.warnings.includes("Skipped .grok-plugin/ symlink outside plugin root"));
   } finally {
     fs.chmodSync(path.join(claudeMain, "skills"), 0o755);
     fs.chmodSync(path.join(claudeMain, "skills", "tidy"), 0o755);
@@ -819,7 +850,7 @@ test("closed plugin folders are named across all four agents, permission modes, 
       const grokSym = ipcReport.plugins.find((p) => p.id === "grok:grok-sym");
       assert.ok(grokSym);
       assert.equal(grokSym.name, "grok-sym");
-      assert.ok(grokSym.warnings.includes("Skipped .claude-plugin/ symlink outside plugin root"));
+      assert.ok(grokSym.warnings.includes("Skipped .grok-plugin/ symlink outside plugin root"));
       assert.ok(grokSym.warnings.some((w) => /Skipped skill symlink outside plugin root: escape/.test(w)));
       assert.equal(grokSym.warnings.some((w) => /symlink outside plugin root: linked/.test(w)), false);
       assert.deepEqual(grokSym.unopenedFolders?.map((u) => u.folder), ["shared"]);
