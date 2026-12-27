@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PREFIX } from "./agent-plugin-format.ts";
 import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
@@ -599,8 +600,7 @@ const ANTIGRAVITY_MANIFEST_ORDER = [".antigravity-plugin/plugin.json", ".gemini-
 // DISCOVERABLE_PLUGIN_MANIFEST_PATHS in codex-rs/exec-server-protocol/src/protocol.rs (openai/codex) and
 // find_plugin_manifest_path in codex-rs/utils/plugins/src/plugin_namespace.rs, checked with codex-cli 0.180.0.
 const CODEX_LEGACY_MANIFEST_ORDER = [".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"];
-const CODEX_AGENT_PLUGIN_SCHEMA_PREFIX = "https://agent-plugins.org/schemas/";
-const CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS = new Set(["https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"]);
+const CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS = new Set([AGENT_PLUGIN_SCHEMA_1_0]);
 
 // Grok deserializes a typed manifest and author, but accepts repeated unknown fields and arbitrary server JSON.
 const GROK_FIELDS = new Set(["name", "version", "description", "author", "homepage", "repository", "license", "keywords",
@@ -629,20 +629,35 @@ function inspectCodexManifest(
   warnings: string[],
   recordUnopened: UnopenedRecorder,
 ): { manifest: Record<string, unknown> | null; status: ManifestStatus } {
-  let skipped = false;
-  const rootFile = path.join(root, "plugin.json");
-  const rootProbe = probeLstat(rootFile);
-  if (rootProbe.ok) {
-    if (rootProbe.stat.isSymbolicLink()) {
-      const resolved = resolveWithinPlugin(rootFile, root, realRoot);
+  const checkEntry = (
+    target: string,
+    parent: string,
+    kind: "file" | "dir",
+    outsideWarning: string,
+  ): "found" | "absent" | "rejected" | "unknown" => {
+    const probe = probeLstat(target);
+    if (!probe.ok) {
+      if (probe.gone) return "absent";
+      recordUnopened(parent, probe.error);
+      return "unknown";
+    }
+    if (probe.stat.isSymbolicLink()) {
+      const resolved = resolveWithinPlugin(target, root, realRoot);
       if (resolved.status === "closed") {
         recordUnopened(resolved.folder, resolved.error);
-        return { manifest: null, status: "unknown" };
+        return "unknown";
       }
-      if (resolved.status === "outside") warnings.push("Skipped symlink outside boundary: plugin.json");
-      return { manifest: null, status: "rejected" };
+      if (resolved.status === "outside") warnings.push(outsideWarning);
+      return "rejected";
     }
-    if (!rootProbe.stat.isFile()) return { manifest: null, status: "rejected" };
+    return (kind === "file" ? probe.stat.isFile() : probe.stat.isDirectory()) ? "found" : "rejected";
+  };
+
+  let skipped = false;
+  const rootFile = path.join(root, "plugin.json");
+  const rootStatus = checkEntry(rootFile, root, "file", "Skipped symlink outside boundary: plugin.json");
+  if (rootStatus === "rejected" || rootStatus === "unknown") return { manifest: null, status: rootStatus };
+  if (rootStatus === "found") {
     const text = safeReadText(rootFile, realRoot, MAX_JSON_BYTES, warnings, "plugin.json");
     if (text === null) {
       skipped = true;
@@ -650,8 +665,18 @@ function inspectCodexManifest(
       try {
         const parsed: unknown = JSON.parse(text);
         if (isRecord(parsed) && typeof parsed.$schema === "string") {
-          if (CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS.has(parsed.$schema)) return { manifest: parsed, status: "checked" };
-          if (parsed.$schema.startsWith(CODEX_AGENT_PLUGIN_SCHEMA_PREFIX)) {
+          if (CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS.has(parsed.$schema)) {
+            // Codex drops skills, hooks and mcpServers from Agent Plugins root plugin.json (AGENT_PLUGIN_FIELDS).
+            return {
+              manifest: {
+                ...(parsed.name !== undefined ? { name: parsed.name } : {}),
+                ...(parsed.version !== undefined ? { version: parsed.version } : {}),
+                ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+              },
+              status: "checked",
+            };
+          }
+          if (parsed.$schema.startsWith(AGENT_PLUGIN_SCHEMA_PREFIX)) {
             warnings.push(`Unsupported Agent Plugins schema in plugin.json: ${parsed.$schema}`);
             return { manifest: null, status: "rejected" };
           }
@@ -660,48 +685,19 @@ function inspectCodexManifest(
         // Codex treats non-JSON or non-Agent-Plugins root plugin.json as unrelated and falls through.
       }
     }
-  } else if (!rootProbe.gone) {
-    recordUnopened(root, rootProbe.error);
-    return { manifest: null, status: "unknown" };
   }
 
   for (const rel of CODEX_LEGACY_MANIFEST_ORDER) {
     const [dir, fileName] = rel.split("/");
     const dirPath = path.join(root, dir);
-    const dirProbe = probeLstat(dirPath);
-    if (!dirProbe.ok) {
-      if (dirProbe.gone) continue;
-      recordUnopened(root, dirProbe.error);
-      return { manifest: null, status: "unknown" };
-    }
-    if (dirProbe.stat.isSymbolicLink()) {
-      const dirResolved = resolveWithinPlugin(dirPath, root, realRoot);
-      if (dirResolved.status === "closed") {
-        recordUnopened(dirResolved.folder, dirResolved.error);
-        return { manifest: null, status: "unknown" };
-      }
-      if (dirResolved.status === "outside") warnings.push(`Skipped ${dir}/ symlink outside plugin root`);
-      return { manifest: null, status: skipped ? "unknown" : "rejected" };
-    }
-    if (!dirProbe.stat.isDirectory()) return { manifest: null, status: skipped ? "unknown" : "rejected" };
+    const dirStatus = checkEntry(dirPath, root, "dir", `Skipped ${dir}/ symlink outside plugin root`);
+    if (dirStatus === "absent") continue;
+    if (dirStatus !== "found") return { manifest: null, status: skipped ? "unknown" : dirStatus };
 
     const filePath = path.join(dirPath, fileName);
-    const fileProbe = probeLstat(filePath);
-    if (!fileProbe.ok) {
-      if (fileProbe.gone) continue;
-      recordUnopened(dirPath, fileProbe.error);
-      return { manifest: null, status: "unknown" };
-    }
-    if (fileProbe.stat.isSymbolicLink()) {
-      const resolved = resolveWithinPlugin(filePath, root, realRoot);
-      if (resolved.status === "closed") {
-        recordUnopened(resolved.folder, resolved.error);
-        return { manifest: null, status: "unknown" };
-      }
-      if (resolved.status === "outside") warnings.push(`Skipped symlink outside boundary: ${rel}`);
-      return { manifest: null, status: skipped ? "unknown" : "rejected" };
-    }
-    if (!fileProbe.stat.isFile()) return { manifest: null, status: skipped ? "unknown" : "rejected" };
+    const fileStatus = checkEntry(filePath, dirPath, "file", `Skipped symlink outside boundary: ${rel}`);
+    if (fileStatus === "absent") continue;
+    if (fileStatus !== "found") return { manifest: null, status: skipped ? "unknown" : fileStatus };
     const text = safeReadText(filePath, realRoot, MAX_JSON_BYTES, warnings, rel);
     if (text === null) return { manifest: null, status: "unknown" };
     const manifest = parseJsonRecord(text, warnings, rel);

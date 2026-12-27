@@ -277,7 +277,16 @@ test("a Codex plugin is listed by the first manifest Codex reads, for every mix 
 
     const rootFile = path.join(plugin, "plugin.json");
     if (mix.rootState === "agent-supported") {
-      writeJson(rootFile, { $schema: supportedSchema, name: "named-root", version: "9.0.0", description: "agent root" });
+      writeJson(rootFile, {
+        $schema: supportedSchema,
+        name: "named-root",
+        version: "9.0.0",
+        description: "agent root",
+        skills: "./ignored-root-skills/",
+        hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo no" }] }] },
+        mcpServers: { "server-root": { command: "node" } },
+      });
+      writeText(path.join(plugin, "ignored-root-skills", "root-only-skill", "SKILL.md"), "---\nname: root-only-skill\n---\n");
     } else if (mix.rootState === "agent-unsupported") {
       writeJson(rootFile, { $schema: unsupportedSchema, name: "named-unsup", version: "9.9.9" });
     } else if (mix.rootState === "plain") {
@@ -315,18 +324,19 @@ test("a Codex plugin is listed by the first manifest Codex reads, for every mix 
       }
     }
 
-    if (mix.rootState === "folder") return [pluginId, folder, undefined, undefined, [], []];
-    if (mix.rootState === "agent-supported") return [pluginId, "named-root", "9.0.0", "agent root", [], []];
+    const noHooks = { count: 0, events: [] as string[] };
+    if (mix.rootState === "folder") return [pluginId, folder, undefined, undefined, [], noHooks, [], []];
+    if (mix.rootState === "agent-supported") return [pluginId, "named-root", "9.0.0", "agent root", [], noHooks, [], []];
     if (mix.rootState === "agent-unsupported") {
-      return [pluginId, folder, undefined, undefined, [], [`Unsupported Agent Plugins schema in plugin.json: ${unsupportedSchema}`]];
+      return [pluginId, folder, undefined, undefined, [], noHooks, [], [`Unsupported Agent Plugins schema in plugin.json: ${unsupportedSchema}`]];
     }
     const first = hiddenList.findIndex((state) => state !== "absent");
-    if (first === -1) return [pluginId, folder, undefined, undefined, [], []];
-    if (hiddenList[first] === "folder") return [pluginId, folder, undefined, undefined, [], []];
+    if (first === -1) return [pluginId, folder, undefined, undefined, [], noHooks, [], []];
+    if (hiddenList[first] === "folder") return [pluginId, folder, undefined, undefined, [], noHooks, [], []];
     if (hiddenList[first] === "broken") {
-      return [pluginId, folder, undefined, undefined, [], [`Invalid JSON in ${hiddenPlaces[first]}`]];
+      return [pluginId, folder, undefined, undefined, [], noHooks, [], [`Invalid JSON in ${hiddenPlaces[first]}`]];
     }
-    return [pluginId, `named-${first}`, `${first + 1}.0.0`, `desc-${first}`, [`server-${first}`], []];
+    return [pluginId, `named-${first}`, `${first + 1}.0.0`, `desc-${first}`, [], noHooks, [`server-${first}`], []];
   });
 
   const report = scanNativePlugins(homes, homes.packdeck);
@@ -337,7 +347,7 @@ test("a Codex plugin is listed by the first manifest Codex reads, for every mix 
     const pluginId = row[0] as string;
     const plugin = listed.get(pluginId)!;
     assert.deepEqual(
-      [plugin.pluginId, plugin.name, plugin.version, plugin.description, plugin.parts.mcpServers, plugin.warnings],
+      [plugin.pluginId, plugin.name, plugin.version, plugin.description, plugin.parts.skills, plugin.parts.hooks, plugin.parts.mcpServers, plugin.warnings],
       row,
       JSON.stringify(mixes[index]),
     );
