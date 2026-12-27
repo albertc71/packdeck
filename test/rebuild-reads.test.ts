@@ -476,18 +476,21 @@ test("a script behind its program's options, or named like a program, is reporte
     { matcher: "Read", hook: { command: "node", args: ["--no-warnings", at("my guard.mjs")] }, shows: at("my guard.mjs") },
     { matcher: "Glob", hook: { command: `"${at("python")}" -u "${at("next.mjs")}"` }, shows: at("python") },
     { matcher: "Grep", hook: { command: `"${node}" --no-warnings "${at("strict.mjs")}"` }, shows: at("strict.mjs") },
-    // Packdeck reads the home folder in these on macOS and Linux only.
+    // Packdeck reads the home folder, shell comments and semicolons in these on macOS and Linux only.
     ...(process.platform === "win32" ? [] : [
       { matcher: "Task", hook: { command: "node --no-warnings ~/.codex/checks/tilde.mjs" }, shows: at("tilde.mjs") },
       { matcher: "WebFetch", hook: { command: 'node --no-warnings "$HOME/.codex/checks/variable.mjs"' }, shows: at("variable.mjs") },
+      { matcher: "NotebookEdit", hook: { command: "sh checks/semi.sh;:" }, shows: at("semi.sh") },
+      { matcher: "TodoWrite", hook: { command: `sh "${at("check;#1.sh")}"; :` }, shows: at("check;#1.sh") },
     ]),
   ];
-  // The screen shows no script for a home path that a shell other than sh reads, nor for a hook that is switched off.
+  // The screen shows no script for a home path that a shell other than sh reads, a commented full path, nor a hook that is switched off.
   const inPowerShell = { matcher: "Agent", hook: { shell: "powershell", command: 'node --no-warnings "$HOME/.codex/checks/powershell.mjs"' } };
   const switchedOff = { matcher: "Skill", hook: { command: 'node --no-warnings "$HOME/.codex/checks/off.mjs"' } };
-  const notShown = [at(".env"), node, at("powershell.mjs"), at("off.mjs")];
+  const commented = process.platform === "win32" ? [] : [{ matcher: "LS", hook: { command: `sh -o # "${at("commented.sh")}"` } }];
+  const notShown = [at(".env"), node, at("powershell.mjs"), at("off.mjs"), ...(process.platform === "win32" ? [] : [at("commented.sh")])];
   for (const file of [...cases.map(({ shows }) => shows), at("next.mjs"), ...notShown]) put(file, "first\n");
-  put(path.join(codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [...cases, inPowerShell, switchedOff].map(({ matcher, hook }) => ({ matcher, hooks: [{ type: "command", ...hook }] })) } }));
+  put(path.join(codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [...cases, inPowerShell, switchedOff, ...commented].map(({ matcher, hook }) => ({ matcher, hooks: [{ type: "command", ...hook }] })) } }));
   fs.mkdirSync(path.join(home, ".packdeck"));
   const requests = createPanelRequests(engineFromEnv(env));
   const idOf = (matcher: string) => requests["packdeck.hooks.list"]().find((hook) => hook.matcher === matcher)!.id;
@@ -496,7 +499,7 @@ test("a script behind its program's options, or named like a program, is reporte
   const { watcher, reported, arrive } = watching(t, () => readsForWatchEnv(env));
   watcher.start();
   for (const file of notShown) fs.writeFileSync(file, "edited\n");
-  for (const { matcher } of [inPowerShell, switchedOff]) assert.equal(shown(matcher).scriptPath, undefined, matcher);
+  for (const { matcher } of [inPowerShell, switchedOff, ...commented]) assert.equal(shown(matcher).scriptPath, undefined, matcher);
   for (const { matcher, shows } of cases) {
     assert.equal(shown(matcher).scriptPath, fs.realpathSync(shows), matcher);
     fs.writeFileSync(shows, "edited\n");
