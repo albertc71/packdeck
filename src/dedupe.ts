@@ -387,13 +387,13 @@ export function comparableMatcher(matcher: string): string {
 
 // Splits a POSIX-style command line into words while joining adjacent quoted/unquoted segments
 // (such as `"$PLUGIN_ROOT"'/parts/abc/guard.sh'` emitted by posixCommand).
-// Pass posixBlanks: true to split unquoted words on ASCII space, tab, CR, and LF rather than /\s/.
+// In a POSIX command a carriage return belongs to the word, even immediately before a line feed.
 export function splitShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
   return quotedShellWords(command, options).map(unquoteShellWord);
 }
 
 function shellWord(options?: { posixBlanks?: boolean }): RegExp {
-  return options?.posixBlanks ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+)/g : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
+  return options?.posixBlanks ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\n"'])+)/g : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
 }
 
 export function quotedShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
@@ -613,8 +613,8 @@ function windowsComparisonWords(target: string): string | null {
 // preserving argument boundaries, mid-word # after non-blank whitespace, and U+00A0 for emission deduplication.
 function posixComparisonWords(target: string): string | null {
   if (hasShellSyntax(target, "linux", true)) return null;
-  const written = target.match(/(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+/g);
-  if (!written || written.some((word) => markedShellWord(word).includes("\0"))) return null;
+  const written = quotedShellWords(target, { posixBlanks: true });
+  if (!written.length || written.some((word) => markedShellWord(word).includes("\0"))) return null;
   const [first, ...rest] = splitShellWords(target, { posixBlanks: true });
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
 }

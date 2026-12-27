@@ -422,6 +422,7 @@ function extractHookDetails(
   explicitArgv?: boolean;
   prompt?: true;
   shell?: string;
+  unknownHome?: true;
   url?: string;
   timeout?: number;
   failClosed?: boolean;
@@ -459,8 +460,11 @@ function extractHookDetails(
   const prompt = Boolean(command && (rawType === "agent" || typeof record.command !== "string"));
   const bg = parseHookBackground(record, prompt ? "prompt" : kind);
   const env = parseEnvRecord(record.env);
+  const unknownHome = (record.shell !== undefined && typeof record.shell !== "string")
+    || (record.env !== undefined && (!isRecord(record.env) || record.env.HOME !== env?.HOME));
   return {
     kind,
+    ...(unknownHome ? { unknownHome: true } : {}),
     ...(fullCommand !== undefined ? { command: fullCommand } : {}),
     ...(explicitArgs && command ? { argv: [command, ...explicitArgs], explicitArgv: true } : {}),
     ...(prompt ? { prompt: true } : {}),
@@ -1157,7 +1161,7 @@ function scanStandardJsonHookFile(
         opts.records.push({
           id,
           name,
-          kind: details.kind,
+          ...details,
           storage: effectiveStorage,
           sourceKind: "installed",
           rootId: opts.rootId,
@@ -1165,18 +1169,8 @@ function scanStandardJsonHookFile(
           event: normEvent,
           rawEvent,
           matcher,
-          ...(details.command !== undefined ? { command: details.command } : {}),
-          ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
-          ...(details.explicitArgv ? { explicitArgv: true } : {}),
-          ...(details.prompt ? { prompt: true } : {}),
-          ...(details.shell !== undefined ? { shell: details.shell } : {}),
-          ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
-          ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
-          ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
-          ...(details.onFailure !== undefined ? { onFailure: details.onFailure } : {}),
-          ...(details.async ? { async: true } : {}),
-          ...(details.asyncRewake ? { asyncRewake: true } : {}),
-          ...(details.env ? { env: details.env } : {}),
+          ...(!details.argv && identity.argv ? { argv: identity.argv } : {}),
+          ...(details.url !== undefined ? { host: parseHost(details.url) } : {}),
           ...(grokHookName ? { grokHookName } : {}),
           groupIndex,
           hookIndex,
@@ -1336,7 +1330,7 @@ function scanAntigravityHooksJson(
       records.push({
         id,
         name,
-        kind: details.kind,
+        ...details,
         storage: "inline-json",
         sourceKind: "installed",
         rootId: "gemini",
@@ -1344,18 +1338,8 @@ function scanAntigravityHooksJson(
         event: normEvent,
         rawEvent,
         matcher,
-        ...(details.command !== undefined ? { command: details.command } : {}),
-        ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
-        ...(details.explicitArgv ? { explicitArgv: true } : {}),
-        ...(details.prompt ? { prompt: true } : {}),
-        ...(details.shell !== undefined ? { shell: details.shell } : {}),
-        ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
-        ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
-        ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
-        ...(details.onFailure !== undefined ? { onFailure: details.onFailure } : {}),
-        ...(details.async ? { async: true } : {}),
-        ...(details.asyncRewake ? { asyncRewake: true } : {}),
-        ...(details.env ? { env: details.env } : {}),
+        ...(!details.argv && identity.argv ? { argv: identity.argv } : {}),
+        ...(details.url !== undefined ? { host: parseHost(details.url) } : {}),
         groupName,
         groupIndex,
         hookIndex,
@@ -2438,7 +2422,7 @@ export function scanHooks(homes: Homes, home: string, { unopened, unopenedPlugin
 
 // The commands found in the agents' settings, taken where a scan would otherwise read and hash each script to build its
 // record. The live watcher asks around every refresh, and needs only where the scripts are.
-type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "prompt" | "shell" | "env" | "stashed" | "sourceFile">;
+type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "prompt" | "shell" | "env" | "unknownHome" | "stashed" | "sourceFile">;
 class FoundCommands {
   readonly inSettings: FoundCommand[] = [];
   readonly scriptFiles: string[] = [];

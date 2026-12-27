@@ -244,6 +244,8 @@ export interface HookRecord {
   prompt?: true;
   // The shell the hook's own entry asks for.
   shell?: string;
+  // Malformed shell or HOME fields cannot be passed to a runner, but are not evidence of the default home.
+  unknownHome?: true;
   url?: string;
   host?: string | null;
   timeout?: number;

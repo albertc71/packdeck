@@ -1348,6 +1348,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
   if (!text.trim()) return { hooks: results, groups, eventArrays };
   const blocks = [...tableBlocks(text)];
   const eventGroupCounts = new Map<string, number>();
+  const envParents = new Map<string, ParsedTomlHook>();
   let kimiIndex = 0;
 
   type EventGroupBlock = {
@@ -1509,7 +1510,22 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
     const inner = block.header.replace(/^\[+|\]+$/g, "");
     const segs = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
     const body = text.slice(block.headerEnd, block.end);
-    const fields = readBlockFields(body);
+    const fields = parseTomlTableEntries(body);
+    // A child table belongs to the most recent element of its array, even across other tables.
+    if (!isArray && segs[0] === "hooks" && segs.at(-1) === "env") {
+      const parent = envParents.get(JSON.stringify(segs.slice(0, -1)));
+      if (parent && isStringRecord(fields)) parent.env = fields;
+      continue;
+    }
+    const table = JSON.stringify(segs);
+    if (isArray && segs[0] === "hooks") {
+      envParents.delete(table);
+      if (segs.length === 2) envParents.delete(JSON.stringify([...segs, "hooks"]));
+    }
+    const addHandler = (hook: ParsedTomlHook) => {
+      envParents.set(table, hook);
+      results.push(hook);
+    };
     const contentEnd = blockContentEnd(text, block.headerEnd, block.end);
 
     // [hooks] table with <Event> = [{ matcher = ..., hooks = [...] }]
@@ -1578,7 +1594,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         canSpliceBlock: true,
         splice: { kind: "block", start: block.start, end: contentEnd },
       };
-      results.push(parsedKimi);
+      addHandler(parsedKimi);
       lastKimiHook = parsedKimi;
       lastHookRawEnd = block.end;
       kimiIndex += 1;
@@ -1735,7 +1751,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           canSpliceBlock: true,
           splice: { kind: "block", start: block.start, end: contentEnd },
         };
-        results.push(parsedDirect);
+        addHandler(parsedDirect);
         currentEventBlock.groupResults.push(parsedDirect);
         lastHookRawEnd = block.end;
       }
@@ -1832,7 +1848,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
             }
           : {}),
       };
-      results.push(parsedHook);
+      addHandler(parsedHook);
       lastHookRawEnd = block.end;
       if (ownerBlock) ownerBlock.groupResults.push(parsedHook);
       continue;
@@ -2613,27 +2629,4 @@ export function stashedTomlHookText(entry: StashedTomlHookReinsert): string | nu
     return `${entry.tomlBlock.trimEnd()}\n`;
   }
   return null;
-}
-
-function readBlockFields(body: string): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  let lex: Lex = { quote: null, depth: 0 };
-  for (let start = 0; start <= body.length; ) {
-    const lineEnd = body.indexOf("\n", start);
-    const line = body.slice(start, lineEnd < 0 ? body.length : lineEnd);
-    if (!inValue(lex)) {
-      const found = assignmentStart.exec(line);
-      if (found) {
-        const key = keyName(found[2]);
-        if (key !== null) {
-          const value = parseTomlValueAt(body, start + found[0].length);
-          if (value !== undefined) out[key] = value;
-        }
-      }
-    }
-    lex = lexAfter(line, lex);
-    if (lineEnd < 0) break;
-    start = lineEnd + 1;
-  }
-  return out;
 }
