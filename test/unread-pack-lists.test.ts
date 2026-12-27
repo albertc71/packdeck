@@ -16,7 +16,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, packFilesRoot } from "../src/paths.ts";
 import type { PartKind } from "../src/plugin-parts.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -295,6 +295,77 @@ test("bounded check: whichever combination of a pack's manifest, hooks, MCP, com
   assert.equal(tried, 32);
   assert.deepEqual(snapshot().unreadPackFiles, []);
   t.diagnostic(`${tried} subsets checked`);
+});
+
+// Regression: a library skill can declare a hook even without a plugin manifest. VISION.md requires naming read
+// failures, and docs/plugin-parts.md says agents run skill hooks but not tool servers from the same front matter.
+test("bounded check: unreadable library skills are named as possible hook sources in hooks, the Hooks tab and parts", async (t) => {
+  const sql = "plugins/db/skills/sql-tuning/SKILL.md";
+  const watch = "skills/watch-tests/SKILL.md";
+  const files: Record<string, string> = {
+    "plugins/db/.claude-plugin/plugin.json": JSON.stringify({ name: "database" }),
+    "plugins/db/scripts/guard.js": SCRIPTS["scripts/guard.js"],
+    [sql]: SQL.replace("\n---\n", `\nhooks: ${JSON.stringify(JSON.parse(GUARD).hooks)}\n---\n`),
+    [watch]: fs.readFileSync(path.join(REPO_ROOT, "test/fixtures/embedded", watch), "utf8"),
+  };
+  const { root, engine, at, snapshot, env, pack } = setupLibrary(t, files);
+  engine.createProfile("Guard");
+  engine.addToProfile("Guard", pack.id, undefined, undefined, { kind: "hook", memberName: "hook on PreToolUse matching Bash in skills/sql-tuning/SKILL.md" });
+  const modes = ["readable"];
+  if (!readsEverything) modes.push("closed", "unlisted parent");
+  modes.push("oversized", "linked folder");
+  if (canLinkFiles(t, root)) modes.push("linked");
+  for (const db of modes) for (const tests of modes) {
+    const label = `database: ${db}, watch-tests: ${tests}`;
+    const events: string[] = [];
+    const readable: string[] = [];
+    const warnings: Array<{ file: string; reason: string }> = [];
+    const restore: Array<() => void> = [];
+    try {
+      for (const [file, event, mode] of [[sql, "PreToolUse", db], [watch, "PostToolUse", tests]]) {
+        if (mode === "readable") {
+          events.push(event);
+          readable.push(file);
+          continue;
+        }
+        let why = "";
+        if (mode === "closed" || mode === "unlisted parent") {
+          restore.push(denyRead(at(file)));
+          // The skill remains reachable by name even when listing its parent fails. No manifest need be there to warn about.
+          if (mode === "unlisted parent") restore.push(denyList(path.dirname(path.dirname(at(file)))));
+        } else if (mode === "oversized") {
+          fs.truncateSync(at(file), LIMITS.fileBytes + 1);
+          restore.push(() => fs.writeFileSync(at(file), files[file]));
+          why = " (it is larger than 5 MB)";
+        } else {
+          const folder = mode === "linked folder";
+          const place = folder ? path.dirname(at(file)) : at(file);
+          const moved = linkOutside(place, root);
+          restore.push(() => { fs.unlinkSync(place); fs.renameSync(moved, place); });
+          why = ` (${folder ? `its folder ${path.posix.dirname(file)}` : "it"} is a link, which Packdeck does not follow)`;
+        }
+        warnings.push({ file, reason: `any hooks declared in ${file} cannot be shown; Packdeck could not read ${file}${why}` });
+      }
+      const cli = await runCli(env, ["hooks", "--json"]);
+      assert.equal(cli.status, 0, cli.stderr);
+      assert.deepEqual(JSON.parse(cli.stdout).map((hook) => hook.event).sort(), events.sort(), label);
+      assert.deepEqual(cli.stderr.trim().split(/\r?\n/).filter(Boolean).map(stripCode), warnings.map(({ reason }) => `warning: ${pack.id}: ${reason}`), label);
+      const snap = snapshot();
+      assert.deepEqual(snap.hooks.map((hook) => hook.event).sort(), events, label);
+      assert.deepEqual(unreadPackFilesForTab(snap.unreadPackFiles, "hooks").map((item) => item.file), warnings.map(({ file }) => file), label);
+      assert.deepEqual(unreadPackFilesForTab(snap.unreadPackFiles, "mcp"), [], label);
+      const rows = engine.parts();
+      assert.deepEqual(rows.flatMap((row) => row.kind === "hook" ? [path.posix.join(row.root, row.config)] : []).sort(), readable, label);
+      assert.deepEqual(unreadRows(rows), warnings.map((item) => ({ kind: "unread", packId: pack.id, ...item })), label);
+      const picked = unreadRows(engine.parts("Guard"));
+      if (db === "readable") assert.deepEqual(picked, [], label);
+      else assert.ok(picked.some((row) => row.file === sql), label);
+    } finally {
+      for (const reset of restore) reset();
+    }
+  }
+  assert.deepEqual(snapshot().unreadPackFiles, []);
+  t.diagnostic(`${modes.length ** 2} combinations of ${modes.join(", ")}`);
 });
 
 // Intent: real CLI lists (hooks, mcp, commands, agents, parts) must suppress "No ... found." while an unread pack file
