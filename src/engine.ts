@@ -3957,7 +3957,7 @@ export function openEngine(options: EngineOptions) {
     setPackageRunners: (...args: Parameters<typeof engine.setPackageRunners>) => locked(() => engine.setPackageRunners(...args)),
     setAskPanel: (...args: Parameters<typeof engine.setAskPanel>) => locked(() => engine.setAskPanel(...args)),
     restorePlan: (): RestorePlan => listRestore(viewsAllowed(options.home)),
-    // expect is the sha256 of a list the person was shown: when Restore would now do anything else, it writes nothing.
+    // expect is the sha256 of a list the person was shown: when Restore would now do anything else, it puts nothing back and names what it had already done.
     // done is told what this Restore did, in the list's words.
     restore: (includeReloads = false, held: { expect?: string; done?: (plan: RestorePlan) => void } = {}) => {
       let trouble: string | null = null;

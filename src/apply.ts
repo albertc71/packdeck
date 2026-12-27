@@ -3695,13 +3695,13 @@ export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProf
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     const why = error instanceof RouteChanged ? ROUTE_CAUSES[error.cause] : errorMessage(error);
-    run?.note("kept", "plugins of deleted profiles", plugins, why);
+    run?.note("kept", "plugins of deleted or renamed profiles", plugins, why);
     return [`Packdeck did not look for plugins of deleted profiles in ${plugins}: ${why}`];
   }
   const used = new Set(profiles.map((profile) => pluginSlug(profile.name)));
   const orphans = names.filter((name) => isPluginSlug(name) && !used.has(name));
   if (orphans.length === 0) return [];
-  const named = (slug: string) => `Packdeck's plugin ${slug}, left from a deleted profile`;
+  const named = (slug: string) => `Packdeck's plugin ${slug}, left from a deleted or renamed profile`;
   const removing = (slug: string) => run?.note("removed", named(slug), path.join(plugins, slug));
   const keeping = (slug: string, why: string) => run?.note("kept", named(slug), path.join(plugins, slug), `${why}, so it may still hold hooks or tool servers`);
   const leftLine = (slug: string, cause: RouteCause) => {

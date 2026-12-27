@@ -820,7 +820,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
       withSkillDetails(engine.read(pack, skill, file, relativePath, studioKey), file),
     "packdeck.restore.plan": () => engine.restorePlan(),
-    // expect is the list the window showed: Restore changes nothing once it would do anything else.
+    // expect is the list the window showed: Restore puts nothing back once it would do anything else.
     "packdeck.restore": ({ expect }: { expect?: string } = {}) => ({ restored: true, effects: engine.restore(true, expect === undefined ? {} : { expect }) }),
     // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
     // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.

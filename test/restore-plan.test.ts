@@ -176,7 +176,7 @@ test("a plugin left from a renamed profile is listed, removed or left with why",
     const plan = made.open().restorePlan();
     made.open().restore(false, { expect: plan.sha256 });
     const orphan = plan.changes.filter((change) => change.file === folder);
-    assert.deepEqual(orphan.map(({ group, name }) => ({ group, name })), [{ group: edited ? "kept" : "removed", name: "Packdeck's plugin pd-daily, left from a deleted profile" }]);
+    assert.deepEqual(orphan.map(({ group, name }) => ({ group, name })), [{ group: edited ? "kept" : "removed", name: "Packdeck's plugin pd-daily, left from a deleted or renamed profile" }]);
     if (edited) assert.match(orphan[0].reason!, /, so it may still hold hooks or tool servers$/);
     assert.equal(fs.existsSync(folder), edited);
   }
@@ -260,7 +260,7 @@ test("translated tool servers are listed as removed, and one the person changed 
   assert.equal(fs.readFileSync(files.claude, "utf8"), edited);
 });
 
-test("Restore held to a list writes nothing once it would do anything else", (t) => {
+test("Restore held to a list writes nothing once an edit changes what it would do", (t) => {
   const made = library(t, new Set<Feature>(["profile", "skillOff", "hooksOff"]));
   const plan = made.open().restorePlan();
   const value = JSON.parse(fs.readFileSync(made.settings, "utf8")) as { enabledPlugins: Record<string, boolean> };
@@ -313,8 +313,8 @@ const LATER_EDITS: ReadonlyArray<{ name: string; applies: (features: ReadonlySet
 ];
 
 // Bounded check of three rules on every library the features above can make, each with every later edit that applies:
-// listing changes no file; Restore does every change its list names and no other; and once it would do anything else it
-// writes nothing.
+// listing changes no file; Restore does every change its list names and no other; and once an edit changes what it would
+// do it writes nothing.
 test("for every combination of library state and later edit, the list and Restore agree or Restore writes nothing", (t) => {
   for (let bits = 0; bits < 1 << FEATURES.length; bits++) {
     const features = new Set<Feature>(FEATURES.filter((_, index) => bits & (1 << index)));
