@@ -528,3 +528,24 @@ test("both audits preview an off profile's commands beside Codex settings they c
     assert.deepEqual(gains.sort(), ["antigravity:Notes:1", "claude:Notes:2", "codex:Notes:1", "grok:Notes:2"], kind);
   }
 });
+
+// A switch writes settings and copies through a link at an agent's own folder, such as one a dotfile manager makes, so
+// those copies count as delivered.
+test("commands published through a linked agent folder still count", (t) => {
+  const { homes, engine, current } = notes(t);
+  const agents = ["claude", "codex", "grok"] as const;
+  const delivered = agents.map((agent) => `${agent}:Notes:draft-notes`);
+  for (const folder of agents.map((agent) => homes[agent])) {
+    engine.off("Notes");
+    fs.renameSync(folder, `${folder}-dotfiles`);
+    fs.symlinkSync(`${folder}-dotfiles`, folder, "junction");
+    const gains = engine.loadout().agents.filter((a) => a.profileImpacts.some((p) => p.deltaLoadedCount > 0));
+    assert.deepEqual(gains.map((a) => a.harness).sort(), agents, folder);
+    engine.on("Notes");
+    assert.deepEqual(current(), delivered, folder);
+    assert.deepEqual(engine.commands().find((c) => c.sourceKind === "library")!.activeHarnesses, agents, folder);
+  }
+  // Grok takes a name its own settings do not list from Claude Code's.
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+  assert.deepEqual(current(), delivered);
+});
