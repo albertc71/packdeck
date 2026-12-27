@@ -16,7 +16,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, packFilesRoot } from "../src/paths.ts";
 import type { PartKind } from "../src/plugin-parts.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -312,8 +312,8 @@ test("bounded check: unreadable library skills are named as possible hook source
   engine.createProfile("Guard");
   engine.addToProfile("Guard", pack.id, undefined, undefined, { kind: "hook", memberName: "hook on PreToolUse matching Bash in skills/sql-tuning/SKILL.md" });
   const modes = ["readable"];
-  if (!readsEverything) modes.push("closed");
-  modes.push("oversized");
+  if (!readsEverything) modes.push("closed", "unlisted parent");
+  modes.push("oversized", "linked folder");
   if (canLinkFiles(t, root)) modes.push("linked");
   for (const db of modes) for (const tests of modes) {
     const label = `database: ${db}, watch-tests: ${tests}`;
@@ -328,15 +328,22 @@ test("bounded check: unreadable library skills are named as possible hook source
           readable.push(file);
           continue;
         }
-        if (mode === "closed") restore.push(denyRead(at(file)));
-        else if (mode === "oversized") {
+        let why = "";
+        if (mode === "closed" || mode === "unlisted parent") {
+          restore.push(denyRead(at(file)));
+          // The skill remains reachable by name even when listing its parent fails. No manifest need be there to warn about.
+          if (mode === "unlisted parent") restore.push(denyList(path.dirname(path.dirname(at(file)))));
+        } else if (mode === "oversized") {
           fs.truncateSync(at(file), LIMITS.fileBytes + 1);
           restore.push(() => fs.writeFileSync(at(file), files[file]));
+          why = " (it is larger than 5 MB)";
         } else {
-          const moved = linkOutside(at(file), root);
-          restore.push(() => { fs.unlinkSync(at(file)); fs.renameSync(moved, at(file)); });
+          const folder = mode === "linked folder";
+          const place = folder ? path.dirname(at(file)) : at(file);
+          const moved = linkOutside(place, root);
+          restore.push(() => { fs.unlinkSync(place); fs.renameSync(moved, place); });
+          why = ` (${folder ? `its folder ${path.posix.dirname(file)}` : "it"} is a link, which Packdeck does not follow)`;
         }
-        const why = mode === "closed" ? "" : mode === "oversized" ? " (it is larger than 5 MB)" : " (it is a link, which Packdeck does not follow)";
         warnings.push({ file, reason: `any hooks declared in ${file} cannot be shown; Packdeck could not read ${file}${why}` });
       }
       const cli = await runCli(env, ["hooks", "--json"]);

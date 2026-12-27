@@ -362,6 +362,11 @@ export class PackReader {
     return this.unread.get(full) ?? (this.tooLarge.has(full) ? `it is larger than ${LIMITS.fileBytes / 1024 / 1024} MB` : null);
   }
 
+  // The link itself, not its destination: two files behind the same linked folder can share one warning.
+  linkOnWay(file: string): string | undefined {
+    return this.links.get(path.resolve(file));
+  }
+
   // Why Packdeck does not follow a link to full, inside or leading to the plugin at root; null when no link is on its way
   // or a linked folder leads to one without it.
   linkFault(root: string, full: string): string | null {
@@ -1628,14 +1633,20 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
   const configs = onePerPlace([...unreadConfigs, ...parts.flatMap((group) => group.unreadConfigs)]);
+  const fullPath = (place: string) => path.join(reader.filesRoot, place);
   // Only skill hooks run from front matter. A switch names the skill itself, so keep these warnings out of configs.
-  // A blocked plugin folder is accounted for above. Test the cached read first so Markdown is never judged as JSON.
+  // A failed folder listing need not hide a manifest. Omit the skill only if a manifest already names the same link.
+  const namedLinks = new Set(configs
+    .filter(({ is, kinds }) => is === "manifest" && kinds.includes("hook"))
+    .map(({ place }) => reader.linkOnWay(fullPath(place))));
   const unreadSkills = pack.skills.flatMap(({ directory }) => {
-    if (reader.read(path.join(directory, "SKILL.md")) || !reader.folder(directory)) return [];
+    const file = path.join(directory, "SKILL.md");
+    if (reader.read(file)) return []; // Never judge readable Markdown as a JSON config.
+    const link = reader.linkOnWay(file);
+    if (link && namedLinks.has(link)) return [];
     return reader.unreadConfig(directory, "SKILL.md", ["hook"]) ?? [];
   });
   const places = onePerPlace([...configs, ...unmarkedLinks, ...unreadSkills]);
-  const fullPath = (place: string) => path.join(reader.filesRoot, place);
   // Two plugins of one pack can name the same command or subagent file, which is one entry in every list.
   const partFiles = new Map<string, UnreadPackFile>();
   const unreadParts = [...parts.flatMap((group) => group.unread.map((part) => ({ root: group.root, part }))), ...unmarkedParts].map(({ root, part }) => {
