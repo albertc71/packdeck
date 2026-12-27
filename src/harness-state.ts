@@ -3,10 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
-import { skillLinkName, skillRootMeta } from "./paths.ts";
+import { readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, readSwitches } from "./store.ts";
-import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
+import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   HarnessId,
   HarnessSkillState,
@@ -88,7 +88,7 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
 }
 
 // absent names agents whose folder Packdeck did not find: a skill lists, and can be switched for, only the agents found.
-// read is given by a switch that has yet to write the agents' settings, to list each skill as those settings will leave it.
+// A switch supplies pending settings so inventory reflects the switch; the audits bound reads of the current Codex config.
 export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set(), read: SettingsReader = readIf): InstalledSkillView[] {
   const blocked = blockedSettingsAgents(homes);
   const paused = new Set([...(homes.inactiveAgents ?? []), ...blocked]);
@@ -405,6 +405,65 @@ function quarantineState(
     canToggle: true,
     mode: "quarantine",
   };
+}
+
+const CODEX_CONFIG_MAX_BYTES = 1024 * 1024;
+
+export interface CodexSkillDescriptionSetting {
+  // Codex 0.176.0+ omits skill descriptions from the model's initial list by default, showing only names and
+  // locations unless [features] omit_skill_descriptions = false is set in config.toml.
+  showDescriptions: boolean;
+  // Present when config.toml exists but could not be read or parsed cleanly; path is kept separate so callers do not
+  // print it twice.
+  warning?: { path: string; message: string };
+}
+
+export function codexShowsSkillDescriptions(text: string): boolean {
+  return readCodexOmitSkillDescriptions(text) === false;
+}
+
+// The audits name failures through readCodexSkillDescriptions; inventory must not stop before that check runs.
+export function auditSettingsReader(homes: Homes): SettingsReader {
+  const codexConfig = path.join(homes.codex, "config.toml");
+  return (file) => {
+    if (file !== codexConfig) return readIf(file);
+    try {
+      const text = decodeCodexConfig(readBoundedFile(file, CODEX_CONFIG_MAX_BYTES));
+      // Takeover discovery needs decodable headers, but a malformed value elsewhere need not hide a skill switch.
+      for (const _ of tomlTableHeaders(text)) {}
+      return text;
+    } catch {
+      return "";
+    }
+  };
+}
+
+function decodeCodexConfig(bytes: Buffer): string {
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+export function readCodexSkillDescriptions(codexHome: string): CodexSkillDescriptionSetting {
+  const file = path.join(codexHome, "config.toml");
+  const fail = (message: string): CodexSkillDescriptionSetting => ({ showDescriptions: false, warning: { path: file, message } });
+  let bytes: Buffer;
+  try {
+    bytes = readBoundedFile(file, CODEX_CONFIG_MAX_BYTES);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { showDescriptions: false };
+    return fail(`Could not read config.toml: ${code ?? (error instanceof Error ? error.message : String(error))}`);
+  }
+  let text: string;
+  try {
+    text = decodeCodexConfig(bytes);
+  } catch {
+    return fail("Could not read config.toml: not valid UTF-8");
+  }
+  try {
+    return { showDescriptions: codexShowsSkillDescriptions(text) };
+  } catch (error) {
+    return fail(`Could not parse config.toml: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 export function readClaudeOverrides(file: string, read: SettingsReader = readIf): Record<string, unknown> {

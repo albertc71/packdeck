@@ -5,11 +5,15 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { scanAgents } from "../src/agents.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
 import { SKILL_MD_BYTES } from "../src/front-matter.ts";
+import { computeLoadout } from "../src/loadout.ts";
 import type { Homes } from "../src/types.ts";
+import { computeTriggerTest } from "../src/trigger-test.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
@@ -142,14 +146,215 @@ test("descriptions are reported only past each agent's own cap, and an agent wit
 
   const audit = computeBlindSpots(homes, homes.packdeck);
 
+  // Codex omits descriptions by default (0.176.0+), so its 1,025-char description is not clipped until turned back on.
   assert.deepEqual(
     audit.clippedDescriptions.map(({ display, skill, chars, capChars }) => ({ display, skill, chars, capChars })),
+    [
+      { display: "Claude Code", skill: "review-on-request", chars: 1540, capChars: 1536 },
+      { display: "Claude Code", skill: "review-1537", chars: 1537, capChars: 1536 },
+    ],
+  );
+
+  writeFile(path.join(homes.codex, "config.toml"), "[features]\nomit_skill_descriptions = false\n");
+  const withDescriptions = computeBlindSpots(homes, homes.packdeck);
+  assert.deepEqual(
+    withDescriptions.clippedDescriptions.map(({ display, skill, chars, capChars }) => ({ display, skill, chars, capChars })),
     [
       { display: "Claude Code", skill: "review-on-request", chars: 1540, capChars: 1536 },
       { display: "Claude Code", skill: "review-1537", chars: 1537, capChars: 1536 },
       { display: "Codex", skill: "review-1025", chars: 1025, capChars: 1024 },
     ],
   );
+});
+
+// Intent: PACK-1050 — Codex 0.176.0+ omits skill descriptions from its initial list by default, showing only names and
+// locations unless [features] omit_skill_descriptions = false is set in Codex config.toml.
+test("Codex budgets names and locations by default, and adds descriptions when Codex settings turn them back on", (t) => {
+  const { homes } = makeFixture(t);
+  const prefix = "Review a pull request for regressions and check all changed tests. ".repeat(8);
+  const desc500 = `${prefix.slice(0, 499)}.`;
+  const desc1025 = `${prefix.repeat(3).slice(0, 1024)}.`;
+  const names: string[] = [];
+  for (let index = 0; index < 20; index++) {
+    const name = `check-${String(index).padStart(2, "0")}`;
+    names.push(name);
+    writeSkill(path.join(homes.agents, "skills", name), name, desc500);
+  }
+  names.push("review-1025");
+  writeSkill(path.join(homes.agents, "skills", "review-1025"), "review-1025", desc1025);
+
+  const expectedLocationTotal = names.reduce(
+    (sum, name) => sum + name.length + path.join(homes.agents, "skills", name, "SKILL.md").length,
+    0,
+  );
+  const expectedWithDescriptionsTotal = expectedLocationTotal + 20 * 500 + 1024;
+
+  // Default Codex: stays well under the 8,000-character fallback budget and reports no clipped descriptions.
+  const defaultFallback = computeBlindSpots(homes, homes.packdeck);
+  assert.equal(defaultFallback.clippedDescriptions.filter((item) => item.harness === "codex").length, 0);
+  assert.equal(defaultFallback.listingBudgets.filter((item) => item.harness === "codex").length, 0);
+
+  // Under a tight context window (10,000 tokens -> 2% = 200 tokens = 800 chars), Codex overflows from names + paths alone.
+  const tightDefault = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 10_000 });
+  const codexTight = tightDefault.listingBudgets.find((item) => item.harness === "codex");
+  assert.deepEqual(
+    codexTight && { totalChars: codexTight.totalChars, budgetChars: codexTight.budgetChars, overBy: codexTight.overBy, budgetBasis: codexTight.budgetBasis },
+    {
+      totalChars: expectedLocationTotal,
+      budgetChars: 800,
+      overBy: expectedLocationTotal - 800,
+      budgetBasis: "2% of a 10000-token window at about 4 characters per token; names and locations only",
+    },
+  );
+
+  // Enlarging a description changes nothing while Codex omits descriptions.
+  writeSkill(path.join(homes.agents, "skills", "review-1025"), "review-1025", "x".repeat(4000));
+  const afterLongerDesc = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 10_000 });
+  assert.equal(afterLongerDesc.listingBudgets.find((item) => item.harness === "codex")?.totalChars, expectedLocationTotal);
+  assert.equal(afterLongerDesc.clippedDescriptions.filter((item) => item.harness === "codex").length, 0);
+
+  // Turning descriptions back on in config.toml restores the 1,024-char cap and counts descriptions in the budget.
+  writeSkill(path.join(homes.agents, "skills", "review-1025"), "review-1025", desc1025);
+  writeFile(path.join(homes.codex, "config.toml"), "[features]\nomit_skill_descriptions = false\n");
+  const enabledFallback = computeBlindSpots(homes, homes.packdeck);
+  assert.deepEqual(
+    enabledFallback.clippedDescriptions.map(({ harness, skill, chars, capChars }) => ({ harness, skill, chars, capChars })),
+    [{ harness: "codex", skill: "review-1025", chars: 1025, capChars: 1024 }],
+  );
+  const codexEnabled = enabledFallback.listingBudgets.find((item) => item.harness === "codex");
+  assert.deepEqual(
+    codexEnabled && { totalChars: codexEnabled.totalChars, budgetChars: codexEnabled.budgetChars, overBy: codexEnabled.overBy, budgetBasis: codexEnabled.budgetBasis },
+    {
+      totalChars: expectedWithDescriptionsTotal,
+      budgetChars: 8000,
+      overBy: expectedWithDescriptionsTotal - 8000,
+      budgetBasis: "Codex fallback when the context window is unknown; descriptions enabled in Codex config.toml",
+    },
+  );
+});
+
+// Codex sees the versioned cache path, not the library copy. A duplicate in Claude makes only that skill agent-specific.
+test("Codex profile skill locations count both shared and agent-specific subfolders", (t) => {
+  const { homes, tmp } = makeFixture(t);
+  const packDir = path.join(tmp, "pack");
+  writeSkill(path.join(packDir, "skills", "changelog"), "changelog", "Draft release notes");
+  for (const root of [packDir, homes.claude]) writeSkill(path.join(root, "skills", "review"), "review", "Review changes");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [tmp], registerWithCli: false });
+  const pack = engine.add(packDir, []);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+
+  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const { version } = JSON.parse(fs.readFileSync(path.join(generated, ".codex-plugin", "plugin.json"), "utf8"));
+  const listing = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 500 }).listingBudgets.find((item) => item.harness === "codex");
+  for (const [folder, name] of [["skills", "changelog"], ["codex-skills", "review"]]) {
+    const file = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", version, folder, name, "SKILL.md");
+    assert.equal(listing?.largest.find((item) => item.skill === name)?.chars, name.length + Array.from(file).length, folder);
+  }
+});
+
+// README: switched-off skills are never picked, even when another setting cannot be parsed.
+test("both audits keep a Codex skill switched off beside a malformed setting", (t) => {
+  const { homes } = makeFixture(t);
+  const review = path.join(homes.agents, "skills", "review");
+  writeSkill(review, "review", "Review changes");
+  writeSkill(path.join(homes.agents, "skills", "changelog"), "changelog", "Draft release notes");
+  const config = path.join(homes.codex, "config.toml");
+  writeFile(config, `model = gpt-5\n[[skills.config]]\npath = ${JSON.stringify(path.join(review, "SKILL.md"))}\nenabled = false\n`);
+  const trigger = computeTriggerTest(homes, homes.packdeck, "review", { agent: "codex", expect: "review" });
+  const audit = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 100 });
+  const listed = audit.listingBudgets.find((item) => item.harness === "codex")?.largest.map((item) => item.skill);
+  assert.deepEqual({ picked: trigger.agents[0].skills, listed }, { picked: [], listed: ["changelog"] });
+  assert.deepEqual(trigger.agents[0].unread, ["config.toml"]);
+  assert.equal(trigger.expected?.passed, false);
+  assert.ok(audit.warnings.some((warning) => warning.path === config && warning.message.includes("Could not parse")));
+});
+
+// VISION.md: the inline agent scan must not silently drop agents on a malformed header.
+test("loadout warns when a Codex inline agent header cannot be decoded", (t) => {
+  const { homes } = makeFixture(t);
+  const config = path.join(homes.codex, "config.toml");
+  writeFile(config, '[agents."review\\q"]\n');
+  const loadout = computeLoadout(homes, homes.packdeck);
+  assert.ok(loadout.warnings.some(({ message }) => message.includes(config) && message.includes("invalid TOML escape")));
+  assert.throws(() => scanAgents(homes, homes.packdeck), /invalid TOML escape/);
+});
+
+// PACK-1050 and VISION.md: both estimates name unreadable settings instead of treating them as known.
+test("both audits name an unreadable, malformed, or non-UTF-8 Codex config.toml", (t) => {
+  const cases: Array<{ label: string; setup: (configPath: string) => void; cleanup?: (configPath: string) => void; skip?: boolean; pattern: RegExp }> = [
+    {
+      label: "non-UTF-8",
+      setup: (file) => fs.writeFileSync(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("\n[features]\nomit_skill_descriptions = false\n")])),
+      pattern: /not valid UTF-8/,
+    },
+    {
+      label: "directory",
+      setup: (file) => fs.mkdirSync(file, { recursive: true }),
+      pattern: /Could not read config\.toml/,
+    },
+    {
+      label: "bad TOML header escape",
+      setup: (file) => fs.writeFileSync(file, '["\\q"]\nomit_skill_descriptions = false\n'),
+      pattern: /Could not parse config\.toml/,
+    },
+    {
+      label: "unclosed table header",
+      setup: (file) => fs.writeFileSync(file, "[features\nomit_skill_descriptions = false\n"),
+      pattern: /Could not parse config\.toml/,
+    },
+    {
+      label: "unreadable EACCES",
+      skip: process.platform === "win32" || process.getuid?.() === 0,
+      setup: (file) => {
+        fs.writeFileSync(file, "[features]\nomit_skill_descriptions = false\n");
+        fs.chmodSync(file, 0);
+      },
+      cleanup: (file) => fs.chmodSync(file, 0o600),
+      pattern: /Could not read config\.toml: EACCES/,
+    },
+  ];
+  for (const item of cases) {
+    if (item.skip) continue;
+    const { homes } = makeFixture(t);
+    writeSkill(path.join(homes.agents, "skills", "review"), "review", "Review changes for bugs and missing tests. ".repeat(40).trimEnd());
+    const configFile = path.join(homes.codex, "config.toml");
+    item.setup(configFile);
+    try {
+      const audit = computeBlindSpots(homes, homes.packdeck);
+      assert.equal(audit.clippedDescriptions.length, 0, item.label);
+      assert.ok(
+        audit.warnings.some((warning) => warning.path === configFile && item.pattern.test(warning.message)),
+        `${item.label}: ${JSON.stringify(audit.warnings)}`,
+      );
+      const trigger = computeTriggerTest(homes, homes.packdeck, "review the changes", { agent: "codex", expect: "review" });
+      assert.deepEqual(trigger.agents[0]?.unread, ["config.toml"], item.label);
+      assert.equal(trigger.expected?.passed, false, item.label);
+      assert.ok(trigger.warnings.some((warning) => warning.includes(configFile) && item.pattern.test(warning)), item.label);
+    } finally {
+      item.cleanup?.(configFile);
+    }
+  }
+});
+
+// A regression blocks in a synchronous read; run the commands out of process so the failure has a deadline.
+test("both audits return when Codex config.toml is a named pipe", (t) => {
+  if (process.platform === "win32") return;
+  const { homes, tmp } = makeFixture(t);
+  const config = path.join(homes.codex, "config.toml");
+  const fifo = spawnSync("mkfifo", [config], { encoding: "utf8" });
+  assert.equal(fifo.status, 0, fifo.stderr);
+  writeSkill(path.join(homes.agents, "skills", "review"), "review", "Review changes for bugs and missing tests.");
+  for (const [command, expectedExit] of [
+    [["blind-spots"], 0],
+    [["trigger", "test", "review the changes", "--agent", "codex", "--expect", "review"], 2],
+  ] as const) {
+    const result = spawnSync(process.execPath, [bin, ...command], { env: fixtureEnv(homes, tmp), encoding: "utf8", timeout: 30_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, expectedExit, `${command[0]}: ${result.stderr}`);
+    assert.match(result.stdout, /Could not read config\.toml: not a regular file/);
+  }
 });
 
 test("a SKILL.md longer than the read limit is still measured by its front matter", (t) => {
@@ -328,7 +533,7 @@ test("library servers that reach Grok Build only through its generated plugin co
 
 // The platform check exports PACKDECK_*_SKILLS for the whole suite, and the spawned audit would read those folders instead of this fixture's.
 function fixtureEnv(homes: Homes, tmp: string): NodeJS.ProcessEnv {
-  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^PACKDECK_.+_SKILLS$/.test(key)));
+  const inherited = stripAgentEnv();
   return {
     ...inherited,
     ...Object.fromEntries(homes.skillRoots.map((root) => [`PACKDECK_${root.id.toUpperCase().replace(/-/g, "_")}_SKILLS`, root.path])),

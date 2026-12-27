@@ -36,7 +36,7 @@ import {
   type CanonicalIdentity,
 } from "./dedupe.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
-import { normalizePath } from "./harness-state.ts";
+import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
@@ -1608,13 +1608,13 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
 }
 
 // Returns each hook as its pack declares it and what the agents load of them.
-function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): LoadedPackHooks & { parts: Map<string, ExecPart> } {
+function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
   const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
-  const audited = activeCopies(home, homes, approvals, inventory).filter((item) => !item.kept);
+  const audited = activeCopies(home, homes, approvals, inventory, undefined, readSettings).filter((item) => !item.kept);
 
   const allowPackageRunners = packageRunnersAllowed(home);
   for (const pack of packs) {
@@ -1902,9 +1902,9 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
 }
 
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
-export function scanHooks(homes: Homes, home: string, { unopened }: Pick<DiscoverOptions, "unopened"> = {}): HookRecord[] {
+export function scanHooks(homes: Homes, home: string, { unopened, readSettings }: Pick<DiscoverOptions, "unopened"> & { readSettings?: SettingsReader } = {}): HookRecord[] {
   const records = scanInstalledHooks(homes, home, [], unopened);
-  const library = scanLibraryHooks(homes, home, records);
+  const library = scanLibraryHooks(homes, home, records, readSettings);
   appendQuarantinedAndStashedHooks(home, records);
   annotateHookDuplicates(records, library, homes);
   return records;
