@@ -1713,6 +1713,38 @@ export function antigravityHookGrouped(event: string | undefined): boolean {
 export const PLAIN_WORD = /^[A-Za-z0-9_./:@%+=,-]+$/;
 const shellWord = (word: string) => (PLAIN_WORD.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);
 
+// The program a hook's script asks env for, when the system starts that script the way Packdeck read it: Linux and macOS
+// read a first line only up to a length, keep a carriage return in its last word, and split it at spaces and tabs alone.
+// Only then does a settings hook that starts the script directly run wherever a shell finds the program. Null for any
+// other hook, and on Windows, where the agent's own shell picks the program. The name needs no quoting.
+export function envProgram(bytes: Buffer | undefined): string | null {
+  if (!bytes || process.platform === "win32") return null;
+  const head = bytes.subarray(0, 127).toString("latin1");
+  const line = /^#![ \t]*((?:\/usr)?\/bin\/env)[ \t]+([\w/][\w.+/-]*)[ \t]*\n/.exec(head);
+  return line && installedAt(line[1]) ? line[2] : null;
+}
+
+export function askedProgram(part: ExecPart): string | null {
+  return part.kind === "hook" && part.runWith && part.entryPoints.length === 1 ? envProgram(part.support.get(part.entryPoints[0])) : null;
+}
+
+// Beside a settings hook that starts the same script directly, the pack's copy ends here when env finds the script's
+// program, since the settings' copy runs then, and starts with the program Packdeck found when it does not. The question
+// looks as env does, for a file that can run in each folder of PATH in turn, because a shell's own lookup also names a
+// function, an alias, a builtin or a file that cannot run, and env starts none of those. PATH is split by hand since zsh
+// leaves a variable in one piece, and in a subshell so that p and d never reach the hook.
+const askingFor = (program: string): string =>
+  program.includes("/")
+    ? `[ -f ${program} ] && [ -x ${program} ] || `
+    : `(p="\${PATH}:"; while [ "$p" ]; do d=\${p%%:*}; p=\${p#*:}; [ -f "\${d:-.}/${program}" ] && [ -x "\${d:-.}/${program}" ] && exit; done; exit 1) || `;
+
+// A hook command without the question askingFor puts before it, or the same command when it asks nothing.
+export function withoutQuestion(command: string): string {
+  const program = /^(?:\[ -f |\(p=[^/]*\/)([\w/][\w.+/-]*)/.exec(command)?.[1];
+  const question = program === undefined ? "" : askingFor(program);
+  return command.startsWith(question) ? command.slice(question.length) : command;
+}
+
 export type Written = { entry: Record<string, unknown>; matcher?: string } | { reason: string };
 
 // The entry Packdeck writes for one agent, built from the words it checked rather than copied from the pack, with only
@@ -1722,8 +1754,8 @@ export type Written = { entry: Record<string, unknown>; matcher?: string } | { r
 // from the environment it gives a hook and starts a server in the folder its cwd names; Antigravity runs hooks in the
 // plugin folder and gives servers ${PLUGIN_ROOT}. Codex and Antigravity reach an address only as streamable HTTP
 // (checked with codex exec 0.174 and agy plugin validate 1.5), so an SSE server is written for Claude Code alone; Codex
-// reads headers as http_headers.
-export function targetEntry(part: ExecPart, target: Target): Written {
+// reads headers as http_headers. asks writes a hook that has an askedProgram so that it asks for the program first.
+export function targetEntry(part: ExecPart, target: Target, asks = false): Written {
   const place = `parts/${part.alias}`;
   if (part.inText && target !== "claude") return { reason: `${target === "codex" ? "Codex" : "Antigravity"} reads no hooks or tool servers from a command's, subagent's or skill's front matter` };
   const name = target === "codex" ? "Codex" : "Antigravity";
@@ -1763,8 +1795,9 @@ export function targetEntry(part: ExecPart, target: Target): Written {
     if (!placed.every((word) => PLAIN_WORD.test(word))) return { reason: "its command has words that need quoting, and Packdeck does not know which shell Antigravity reads them with" };
     return { entry: { type: "command", command: placed.join(" "), ...timeout }, ...(translated ? { matcher: translated } : {}) };
   }
+  const program = asks ? askedProgram(part) : null;
   const posixCommand = (root: string) =>
-    spelled
+    (program ? askingFor(program) : "") + spelled
       .map((word) => (word === "" ? "''" : word.split(ROOT_WORD).map((piece, at) => (at > 0 ? `/${place}${piece}` : piece)).map((piece) => (piece === "" ? "" : shellWord(piece))).join(root)))
       .join(" ");
   if (target === "claude") return { entry: { type: "command", command: posixCommand(`"${ROOT_WORD}"`), ...timeout }, ...matcher };
@@ -1821,9 +1854,15 @@ const TOO_BIG = "nested too deep or too wide for Packdeck to read";
 // before the server's own arguments, so a copy's list may hold that many more than the source limit allows.
 const audited = (value: unknown) => beyondLimits(value, () => {}, DEEPEST, WIDEST + 2);
 const unverifiedAs = (kind: ExecPart["kind"], what: string): Declaration => ({ kind, name: "", text: "", unverified: what });
+// Whether a hook asks first follows the agent's settings, which can change after a copy is written, and it starts the
+// same program and script either way, so a yes to the hook covers both.
+const withoutAsking = (form: Target, entry: unknown): unknown => {
+  const command = form !== "antigravity" && entry && typeof entry === "object" ? (entry as Record<string, unknown>).command : undefined;
+  return typeof command === "string" ? { ...(entry as Record<string, unknown>), command: withoutQuestion(command) } : entry;
+};
 // A matcher is classified once for its group, not once for each hook in it.
 const hookDeclaration = (form: Target, event: string, matcher: unknown, entry: unknown): Declaration =>
-  audited(entry) ? { kind: "hook", name: `hook on ${event}`, text: "", unverified: `a hook on ${event} ${TOO_BIG}` } : { kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry }) };
+  audited(entry) ? { kind: "hook", name: `hook on ${event}`, text: "", unverified: `a hook on ${event} ${TOO_BIG}` } : { kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry: withoutAsking(form, entry) }) };
 const serverDeclaration = (form: Target, name: string, entry: unknown): Declaration =>
   audited(entry) ? { kind: "server", name: `tool server ${name}`, text: "", unverified: `a tool server ${name} ${TOO_BIG}` } : { kind: "server", name: `tool server ${name}`, text: canonical({ form, kind: "server", name, entry }) };
 

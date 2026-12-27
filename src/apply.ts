@@ -1362,6 +1362,8 @@ export interface ProfileOutcome {
   skills: { profile: string; skills: { packId: string; name: string; files: string; shownAt: string }[]; own: { kind: "subagent" | "command"; packId: string; at: string; name: string; files: string }[]; trouble?: string }[];
   // What a profile's plugin leaves out for an agent that loads a copy of its own.
   omitted: { profile: string; agent: string; kind: "skill" | "hook" | "agent"; name: string }[];
+  // The hook stays in the plugin in both cases, but the fallback writes a different command.
+  standby?: { profile: string; agent: string; hook: string }[];
   // The lines the saved skill switches would put in an agent's settings file or take out of it.
   switched: { file: string; put: string[]; taken: string[] }[];
 }
@@ -1428,18 +1430,20 @@ export function profileOutcome(home: string, base: ApplyOptions, homes: Homes, p
     return put.length || taken.length ? [{ file, put, taken }] : [];
   });
   const omitted: ProfileOutcome["omitted"] = [];
+  const standby: NonNullable<ProfileOutcome["standby"]> = [];
   // A profile whose skills could not be told stops the switch itself, with that reason.
   if (skills.some(({ trouble }) => trouble !== undefined)) return { skills, omitted, switched };
   const { bySlug } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, new Map(), switches, mode, next);
   for (const profile of profiles) {
     const plan = bySlug.get(pluginSlug(profile.name));
     if (!plan) continue;
+    for (const [hook, agents] of plan.askHooks) for (const agent of agents) standby.push({ profile: profile.name, agent, hook });
     for (const [kind, found] of [["skill", plan.omitSkills], ["hook", plan.omitHooks], ["agent", plan.omitAgents]] as const) {
       for (const [key, agents] of found) for (const agent of agents) omitted.push({ profile: profile.name, agent, kind, name: names.get(key) ?? key });
     }
   }
   const order = (item: ProfileOutcome["omitted"][number]) => JSON.stringify([item.profile, item.agent, item.kind, item.name]);
-  return { skills, omitted: omitted.sort((a, b) => (order(a) < order(b) ? -1 : 1)), switched };
+  return { skills, omitted: omitted.sort((a, b) => (order(a) < order(b) ? -1 : 1)), ...(standby.length ? { standby } : {}), switched };
 }
 
 export function checkProfileOwnership(home: string, options: ApplyOptions, profiles: Profile[], state = loadState(home)): void {
@@ -1875,8 +1879,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           }
           for (const file of part.entryPoints) partFiles.get(`parts/${part.alias}/${file}`)!.executable = true;
           written.push({ id: part.id, hash: part.hash });
-          const forAgent = (target: Target, into: (entry: { entry: Record<string, unknown>; matcher?: string }) => void) => {
-            const result = targetEntry(part, target);
+          const forAgent = (target: Target, into: (entry: { entry: Record<string, unknown>; matcher?: string }) => void, asks = false) => {
+            const result = targetEntry(part, target, asks);
             if ("reason" in result) {
               if (!part.inText || target === "claude") notices.push(`${target === "claude" ? "Claude Code" : target === "codex" ? "Codex" : "Antigravity"}: left out the ${part.label} from ${pack.id}; ${result.reason}`);
             } else into(result);
@@ -1897,15 +1901,12 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           const omittedHooks = dedupe?.omitHooks.get(part.id);
           const wantClaudeHook = !omittedHooks?.has("claude");
           const wantGrokHook = !omittedHooks?.has("grok");
-          if (wantClaudeHook || wantGrokHook) {
-            forAgent("claude", (result) => {
-              const grouped = group(result);
-              if (wantClaudeHook) addGroup(hooks, part.event!, grouped);
-              if (wantGrokHook) addGroup(grokHooks, part.event!, grouped);
-            });
-          }
-          if (wantClaudeHook !== wantGrokHook) grokHookDiffers = true;
-          if (!omittedHooks?.has("codex")) forAgent("codex", (result) => addGroup(codexHooks, part.event!, group(result)));
+          const asking = dedupe?.askHooks.get(part.id);
+          const claudeAsks = asking?.has("claude") ?? false, grokAsks = asking?.has("grok") ?? false;
+          if (wantClaudeHook) forAgent("claude", (result) => addGroup(hooks, part.event!, group(result)), claudeAsks);
+          if (wantGrokHook) forAgent("claude", (result) => addGroup(grokHooks, part.event!, group(result)), grokAsks);
+          if (wantClaudeHook !== wantGrokHook || claudeAsks !== grokAsks) grokHookDiffers = true;
+          if (!omittedHooks?.has("codex")) forAgent("codex", (result) => addGroup(codexHooks, part.event!, group(result)), asking?.has("codex"));
           if (!omittedHooks?.has("antigravity")) forAgent("antigravity", (result) => {
             const grouped = antigravityHookGrouped(part.event);
             antigravityHooks.set(part.id, { [part.event!]: grouped ? [group(result)] : [result.entry] });
@@ -3327,7 +3328,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
     }
   }
   const previousOmissions = new Map(record.leftOut?.map((item) => [item.directory, item]));
-  return { dedupe: { omitHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills, previousOmissions } };
+  return { dedupe: { omitHooks: new Map(), askHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills, previousOmissions } };
 }
 
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.

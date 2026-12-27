@@ -166,6 +166,38 @@ for (const { sets, set, setUp, changes: cases, leaves } of RUNS) test(`bounded c
   t.diagnostic(JSON.stringify(verdicts));
 });
 
+// The checked-version rule in docs/plugins.md also covers a change from running the pack hook to keeping it on standby.
+test("Confirm refuses exactly the changes to a direct hook's standby command (2 preview states × 2 confirmation states)", { skip: process.platform === "win32" }, (t) => {
+  for (const before of [false, true]) for (const after of [false, true]) {
+    const root = scratchFolder(t, "packdeck-switch-standby-");
+    const { engine, at, homes, codex } = library(root);
+    const script = "#!/usr/bin/env node\nconsole.log('checked')\n";
+    const declared = (command: string) => JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] } });
+    fs.mkdirSync(at("guard", "hooks"), { recursive: true });
+    fs.mkdirSync(at("guard", ".claude-plugin"));
+    fs.writeFileSync(at("guard", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+    fs.writeFileSync(at("guard", "hooks", "hooks.json"), declared('"${CLAUDE_PLUGIN_ROOT}/check.mjs"'));
+    for (const file of [at("guard", "check.mjs"), at("check.mjs")]) fs.writeFileSync(file, script, { mode: 0o755 });
+    const pack = engine.add(at("guard"));
+    const [hook] = engine.hooks({ sourceKind: "library" });
+    engine.allowPart(hook.id, hook.approvalHash!);
+    engine.addToProfile("Daily", pack.id);
+    const settings = (on: boolean) => fs.writeFileSync(codex("hooks.json"), on ? declared("~/check.mjs") : "{}");
+    settings(before);
+    const shown = engine.plugins.check(SWITCH_ON).digest;
+    settings(after);
+    if (before !== after) {
+      const kept = files(homes.packdeck);
+      const why = after ? /a hook in Daily would now run only if Codex cannot find its program/ : /a hook in Daily would no longer be on standby in Codex/;
+      assert.throws(() => engine.plugins.apply(SWITCH_ON, shown), why);
+      assert.deepEqual(files(homes.packdeck), kept);
+    }
+    engine.plugins.apply(SWITCH_ON, before === after ? shown : engine.plugins.check(SWITCH_ON).digest);
+    assert.equal(engine.status().profiles.find(({ name }) => name === "Daily")?.on, true);
+    assert.deepEqual(engine.dedupe().standbys.map(({ harness }) => harness), after ? ["codex"] : []);
+  }
+});
+
 // The refusal says what changed in words a person can check against their own folders.
 test("a refused switch names what changed since the check", (t) => {
   const scratch = scratchFolder(t, "packdeck-refusal-words-");
