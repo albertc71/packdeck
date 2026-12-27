@@ -28,6 +28,7 @@ import {
 } from "../src/settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
+import { assignableSecondaryGid } from "./assignable-gid.ts";
 import { scratch as harnessScratch } from "./harness-fixture.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder } from "./scratch-folder.ts";
@@ -77,32 +78,6 @@ function expectedVersions(root: string) {
     piInit: '{"skills":[]}\n',
     piOff: `{"skills":[${JSON.stringify(`-${piSkill}`)}]}\n`,
   };
-}
-
-// Inside an unprivileged Linux user namespace with single-GID mapping (such as bwrap --unshare-all), supplementary
-// groups from the outer namespace appear in process.getgroups() as overflowgid (65534), which chown(2) rejects with
-// EINVAL. Probe a scratch file so tests only select a supplementary group this process can actually assign.
-function assignableSecondaryGid(dir: string): number | undefined {
-  if (!posix) return undefined;
-  const primary = process.getgid?.();
-  const candidates = [...new Set((process.getgroups?.() ?? []).filter((gid) => gid !== primary))];
-  if (candidates.length === 0) return undefined;
-  const probe = path.join(dir, ".gid-probe");
-  try {
-    fs.writeFileSync(probe, "x");
-    for (const gid of candidates) {
-      try {
-        fs.chownSync(probe, -1, gid);
-        if (fs.lstatSync(probe).gid === gid) return gid;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (!["EINVAL", "EPERM", "EACCES", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"].includes(code ?? "")) throw error;
-      }
-    }
-    return undefined;
-  } finally {
-    fs.rmSync(probe, { force: true });
-  }
 }
 
 function linuxPosixAclAvailable(dir: string): boolean {

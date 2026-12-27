@@ -22,8 +22,8 @@ import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirector
 import { ownFileText } from "./profile-previews.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { skillsKeptByPlugins } from "./native-plugins.ts";
-import { assertPlainWritableSettingsTarget, captureSettingsAccess, verifySettingsAclExternal, verifySettingsFastStat, type SettingsAccess } from "./settings-access.ts";
-import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
+import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settings-access.ts";
+import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
@@ -5538,37 +5538,16 @@ function commitRemove(
   checkPresent?: () => void,
 ): void {
   options.beforeWrite?.(file);
-  samePlace(file, place, options);
-  checkPresent?.();
-  confirm?.();
-  samePlace(file, place, options);
-  checkPresent?.();
-  const initial = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-  if (!initial) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
-  assertPlainWritableSettingsTarget(place, initial);
-  const access = captureSettingsAccess(place, initial);
-  // Run slow external ACL check first, then cheap content, path, and stat checks immediately before removal.
-  const finalRemoveGuard = () => {
-    verifySettingsAclExternal(place, access);
+  const checkRead = () => {
     samePlace(file, place, options);
     checkPresent?.();
     confirm?.();
     samePlace(file, place, options);
     checkPresent?.();
-    const now = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-    if (!now) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
-    verifySettingsFastStat(place, access, initial, now);
-    const current = fs.readFileSync(place, "utf8");
-    if (current !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
-  };
-  if (pluginWriteActive()) {
     const current = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
     if (current !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
-    replacePluginPath(place, undefined, { confirm: finalRemoveGuard, settingsAccess: access });
-  } else {
-    finalRemoveGuard();
-    fs.rmSync(place, { force: true });
-  }
+  };
+  const access = atomicRemoveSettings(place, { confirm: checkRead });
   options[writes]?.push({ file: place, before: read, after: null, confirm, access });
 }
 
