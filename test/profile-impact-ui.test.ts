@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { setup, profileSwitch, confirmButton, type Answer } from './panel-setup.ts';
+import { setup, profileSwitch, confirmButton, confirmProfileImpact, openProfile, chooseMenu, waitForDom, type Answer } from './panel-setup.ts';
 
 // PACK-391: the first profile switch shows its impact before changing files and leaves a History receipt.
 test('profile switch previews before applying and records the change', async t => {
@@ -131,4 +131,105 @@ test('a refusal keeps its reason when the library cannot be read again after it'
   await until('the press is answered', () => /Daily now holds grill-with-docs from matt/.test(dialog()));
   await checked();
   assert.doesNotMatch(dialog(), /checked again/, 'the preview still counts the skills it held before');
+});
+
+// Intent: turning on a profile whose skill clashes with one already on shows the preview and names the clash before
+// anything is written, both on the first switch and after that profile was confirmed before.
+test('turning on a clashing off profile opens the preview and names the clash before writing, also when confirmed before', async t => {
+  const { requests, doc, button, until, dir, refresh } = await setup(t);
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
+  requests['packdeck.profile.create']({ name: 'Review' });
+  requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack', skill: 'tdd' });
+  requests['packdeck.profile.create']({ name: 'Work' });
+  requests['packdeck.profile.add']({ name: 'Work', pack: 'matt', skill: 'grill-with-docs' });
+  refresh();
+  await until('profiles are ready', () => doc.querySelector('[data-focus-key="profile-switch:Review"]') && doc.querySelector('#app[aria-busy=false]'));
+
+  const profilesFile = path.join(dir, 'packdeck', 'profiles.json');
+  const claudeSettings = path.join(dir, 'claude', 'settings.json');
+  const readState = () => [fs.readFileSync(profilesFile, 'utf8'), fs.readFileSync(claudeSettings, 'utf8')];
+
+  // Turn Daily on and confirm its preview.
+  profileSwitch(doc, 'Daily').click();
+  await confirmProfileImpact(doc, until);
+
+  // First switch of off Review while Daily is on: preview must open and name Daily and tdd before writing.
+  const beforeFirst = readState();
+  profileSwitch(doc, 'Review').click();
+  await until('first clashing preview is ready', () => confirmButton(doc)?.disabled === false);
+  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\./);
+  assert.deepEqual(readState(), beforeFirst, 'first clashing preview writes nothing before Turn on');
+  button('Cancel').click();
+  await until('dialog closes after Cancel', () => !doc.querySelector('[role="dialog"]'));
+  assert.deepEqual(readState(), beforeFirst);
+  assert.equal(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Review')?.on, false);
+
+  // Confirm Review once with Daily off so Review is remembered as confirmed.
+  profileSwitch(doc, 'Daily').click();
+  await until('Daily turns off quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on === false);
+  profileSwitch(doc, 'Review').click();
+  await confirmProfileImpact(doc, until);
+  assert.equal(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Review')?.on, true);
+  profileSwitch(doc, 'Review').click();
+  await until('Review turns off quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Review')?.on === false);
+
+  // Turn Daily back on (already confirmed, no clash -> stays quiet).
+  profileSwitch(doc, 'Daily').click();
+  await until('Daily turns back on quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on === true);
+  assert.ok(!doc.querySelector('[role="dialog"]'), 'non-clashing confirmed Daily turns on without preview');
+
+  // Repeat switch of confirmed Review while Daily is on: MUST still open preview and name the clash before writing.
+  const beforeRepeat = readState();
+  profileSwitch(doc, 'Review').click();
+  await until('repeat clashing preview opens', () => confirmButton(doc)?.disabled === false);
+  assert.match(doc.querySelector('[role="dialog"] h2')?.textContent ?? '', /Turn on Review\?/);
+  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\./);
+  assert.deepEqual(readState(), beforeRepeat, 'repeat clashing preview writes nothing before Turn on');
+
+  // Cancel writes nothing and keeps Review off.
+  button('Cancel').click();
+  await until('repeat dialog closes on Cancel', () => !doc.querySelector('[role="dialog"]'));
+  assert.deepEqual(readState(), beforeRepeat);
+  assert.equal(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Review')?.on, false);
+
+  // Confirming turns Review on and Home shows the clash.
+  profileSwitch(doc, 'Review').click();
+  await until('repeat clashing preview opens again', () => confirmButton(doc)?.disabled === false);
+  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\./);
+  await confirmProfileImpact(doc, until);
+  assert.equal(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Review')?.on, true);
+  await waitForDom(doc, 'Home shows clash after confirm', () => doc.querySelector('[data-need="clash"]'));
+
+  // Confirm Work once, then use Use only Work (exclusive) and verify Undo restoring clashing Daily + Review previews.
+  profileSwitch(doc, 'Work').click();
+  await confirmProfileImpact(doc, until);
+  profileSwitch(doc, 'Work').click();
+  await until('Work turns off quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Work')?.on === false);
+
+  await openProfile(doc, 'Work');
+  await chooseMenu(doc, 'More for this profile', 'Use only this profile');
+  await until('Use only Work completes quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Work')?.on === true && !doc.querySelector('[role="dialog"]'));
+  assert.equal(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on, false);
+  assert.equal(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Review')?.on, false);
+
+  const beforeUndo = readState();
+  await waitForDom(doc, 'Undo button appears', () => doc.querySelector('[data-focus-key="undo"]'));
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
+  await until('Undo restoring clashing Daily + Review opens preview', () => confirmButton(doc)?.disabled === false);
+  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /tdd\./);
+  assert.deepEqual(readState(), beforeUndo, 'Undo clash preview writes nothing before confirm');
+  button('Cancel').click();
+  await until('Undo dialog closes', () => !doc.querySelector('[role="dialog"]'));
+
+  // Exclusive switch onto confirmed Review while Daily is on stays quiet, and Undo swapping back to Daily alone stays quiet.
+  await openProfile(doc, 'Daily');
+  await chooseMenu(doc, 'More for this profile', 'Use only this profile');
+  await until('Use only Daily finishes quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on === true && !doc.querySelector('[role="dialog"]'));
+  await openProfile(doc, 'Review');
+  await chooseMenu(doc, 'More for this profile', 'Use only this profile');
+  await until('Use only Review finishes quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Review')?.on === true && !doc.querySelector('[role="dialog"]'));
+  await waitForDom(doc, 'Undo button for exclusive Review', () => doc.querySelector('[data-focus-key="undo"]'));
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
+  await until('Undo back to Daily alone finishes quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on === true && !doc.querySelector('[role="dialog"]'));
 });
