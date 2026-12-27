@@ -2367,10 +2367,15 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
 
   // 3. User-root agents across supported harnesses.
   const agentsStart = items.length;
-  for (const { folder, rootId, harness } of subagentFolders(homes)) scanAgentDirectory(folder, rootId, items, warnings, harness, homeScope);
+  const agentRoots = subagentFolders(homes);
+  for (const { folder, rootId, harness } of agentRoots) scanAgentDirectory(folder, rootId, items, warnings, harness, homeScope);
   const foundAgents = new Set(items.slice(agentsStart).map((item) => item.path));
   for (const copy of unseen) {
     if (copy.kind !== "agent" || foundAgents.has(copy.path)) continue;
+    // If only one subagent's directory is closed, the profile may be its only usable copy. Check the root the agent
+    // reads, not the target of a link inside it.
+    const root = agentRoots.find(({ folder, rootId }) => rootId === copy.root && insideSource(copy.path, folder));
+    if (!root || !(isLeftOut(root.folder) || closedBy(root.folder))) continue;
     items.push({ id: `root:${copy.root}:agent:${copy.name}`, kind: "agent", name: copy.name, root: copy.root, sourceKind: "root", path: copy.path, identity: recordedIdentity(copy) });
   }
 
