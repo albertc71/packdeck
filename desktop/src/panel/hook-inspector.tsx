@@ -42,6 +42,7 @@ import {
   firstToggleableHookHarness,
   hookCanDirectToggle,
   hookIsOn,
+  hookStatusLabel,
   hookTagKey,
   hookTestInputKey,
   hookTitle,
@@ -118,7 +119,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
     <PanelShell name={title}>
       <Said>{hookLine(hook)}.</Said>
       {library ? <HookApproval hook={hook} activeIn={profiles.filter((profile) => profile.on && holds(profile)).map((profile) => profile.name)}>{runs}</HookApproval> : (
-        <StateBox tone={hook.enforced ? "warn" : "plain"} title={hook.enforced ? "Always on" : isOn ? "On" : "Off"} testId="hook-state"
+        <StateBox tone={hook.enforced ? "warn" : "plain"} title={hook.enforced ? "Always on" : isOn ? "On" : hookStatusLabel(hook) === "Read-only" ? "Read-only" : "Off"} testId="hook-state"
           detail={hook.enforced ? hook.policyReason ?? "This hook is enforced by system policy and cannot be disabled by Packdeck."
             : hook.stashed || hook.quarantined ? "Packdeck moved its files aside. Its switch puts them back."
             : hookCanDirectToggle(hook) ? undefined : hook.states.find((s) => s.detail)?.detail ?? "Packdeck cannot switch this hook."}>
