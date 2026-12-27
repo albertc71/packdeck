@@ -1743,8 +1743,11 @@ export function writtenHookIdentity(
   // own script whose first line agrees with that program can be read as a direct start this way.
   if (options?.within && hook.hookType === "command" && !hook.argv && script?.launcher.length !== 0 && process.platform !== "win32") {
     const [program, file, ...argv] = splitShellWords(target, { posixBlanks: true });
-    if (program && file && path.isAbsolute(program) && path.isAbsolute(file)) {
-      const bytes = script?.bytes ?? resolveLocalScriptBytesFromTokens([file], null, options.within)?.bytes;
+    // Only Antigravity's copy names its script from the plugin's folder, where its hooks.json stands. The others keep
+    // theirs in hooks/ and run from the folder the agent works in, so a relative path there leads to no known file.
+    const from = baseDir === options.within ? baseDir : null;
+    if (program && file && path.isAbsolute(program) && (from !== null || path.isAbsolute(file))) {
+      const bytes = script?.bytes ?? resolveLocalScriptBytesFromTokens([file], from, options.within)?.bytes;
       const name = envProgram(bytes);
       if (name && (name === path.basename(program) || (path.isAbsolute(name) && normalizeProgramPath(name) === normalizeProgramPath(program)))) {
         const direct = comparableHookIdentity(hook.event, hook.matcher, hook.hookType, target, null, bytes, argv.join(" "), argv, null, options.anyLauncher ? null : []);
