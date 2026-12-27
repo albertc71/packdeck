@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
+import { keepsHome, unknownHome } from "./hook-home.ts";
 import type { HookFailureAction } from "./types.ts";
 
 export function upsertTable(text: string, header: string, assignments: Record<string, string> | null): string {
@@ -899,7 +900,7 @@ export interface ParsedTomlHook {
   matcher: string;
   type: string;
   command?: string;
-  shell?: string;
+  [unknownHome]?: true;
   args?: string[];
   url?: string;
   timeout?: number;
@@ -1341,7 +1342,7 @@ export function tomlMcpServerDefinition(text: string, serverName: string): TomlM
 // Parses TOML hooks and their group structure in one pass for Grok Build styles
 // ([[hooks.<Event>]] with inline hooks=[{...}] or nested [[hooks.<Event>.hooks]], [hooks] table event arrays,
 // and top-level dotted hooks.<Event> = [...]) and Kimi Code style ([[hooks]]).
-export function parseTomlHookLayout(text: string): TomlHookLayout {
+export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLayout {
   const results: ParsedTomlHook[] = [];
   const groups: TomlHookGroup[] = [];
   const eventArrays: Array<{ event: string; arrStart: number; arrEnd: number }> = [];
@@ -1349,6 +1350,11 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
   const blocks = [...tableBlocks(text)];
   const eventGroupCounts = new Map<string, number>();
   const envParents = new Map<string, ParsedTomlHook>();
+  // Dotted fields inform comparison only. They must not add variables or HTTP headers to Test Hook.
+  const addInline = (raw: string, hook: ParsedTomlHook) => {
+    if (userHome && !keepsHome(parseTomlInlineTableObject(raw) ?? {}, userHome)) hook[unknownHome] = true;
+    results.push(hook);
+  };
   let kimiIndex = 0;
 
   type EventGroupBlock = {
@@ -1446,7 +1452,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         const headers = isStringRecord(rec.headers) ? rec.headers : isStringRecord(rec.http_headers) ? rec.http_headers : undefined;
         const itemStart = hooksArrStart + iSpan.start;
         const itemEnd = hooksArrStart + iSpan.end;
-        results.push({
+        addInline(itemRaw, {
           style: "grok-table-array",
           event,
           matcher,
@@ -1510,11 +1516,11 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
     const inner = block.header.replace(/^\[+|\]+$/g, "");
     const segs = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
     const body = text.slice(block.headerEnd, block.end);
-    const fields = parseTomlTableEntries(body);
+    const fields = readBlockFields(body);
     // A child table belongs to the most recent element of its array, even across other tables.
     if (!isArray && segs[0] === "hooks" && segs.at(-1) === "env") {
       const parent = envParents.get(JSON.stringify(segs.slice(0, -1)));
-      if (parent && isStringRecord(fields)) parent.env = fields;
+      if (userHome && parent && !keepsHome({ env: parseTomlTableEntries(body) }, userHome)) parent[unknownHome] = true;
       continue;
     }
     const table = JSON.stringify(segs);
@@ -1523,6 +1529,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
       if (segs.length === 2) envParents.delete(JSON.stringify([...segs, "hooks"]));
     }
     const addHandler = (hook: ParsedTomlHook) => {
+      if (userHome && !keepsHome(parseTomlTableEntries(body), userHome)) hook[unknownHome] = true;
       envParents.set(table, hook);
       results.push(hook);
     };
@@ -1575,7 +1582,6 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         matcher,
         type: hookType,
         ...(command !== undefined ? { command } : {}),
-        ...(typeof fields.shell === "string" ? { shell: fields.shell } : {}),
         ...(args ? { args } : {}),
         ...(url !== undefined ? { url } : {}),
         ...(timeout !== undefined ? { timeout } : {}),
@@ -1675,7 +1681,6 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
             matcher,
             type: hookType,
             ...(command !== undefined ? { command } : {}),
-            ...(typeof rec.shell === "string" ? { shell: rec.shell } : {}),
             ...(args ? { args } : {}),
             ...(url !== undefined ? { url } : {}),
             ...(timeout !== undefined ? { timeout } : {}),
@@ -1710,7 +1715,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
                 }
               : {}),
           };
-          results.push(parsedInline);
+          addInline(itemRaw, parsedInline);
           currentEventBlock.groupResults.push(parsedInline);
           lastHookRawEnd = block.end;
         }
@@ -1732,7 +1737,6 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           matcher,
           type: hookType,
           ...(command !== undefined ? { command } : {}),
-          ...(typeof fields.shell === "string" ? { shell: fields.shell } : {}),
           ...(args ? { args } : {}),
           ...(url !== undefined ? { url } : {}),
           ...(timeout !== undefined ? { timeout } : {}),
@@ -1815,7 +1819,6 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         matcher,
         type: hookType,
         ...(command !== undefined ? { command } : {}),
-        ...(typeof fields.shell === "string" ? { shell: fields.shell } : {}),
         ...(args ? { args } : {}),
         ...(url !== undefined ? { url } : {}),
         ...(timeout !== undefined ? { timeout } : {}),
@@ -2629,4 +2632,27 @@ export function stashedTomlHookText(entry: StashedTomlHookReinsert): string | nu
     return `${entry.tomlBlock.trimEnd()}\n`;
   }
   return null;
+}
+
+function readBlockFields(body: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  let lex: Lex = { quote: null, depth: 0 };
+  for (let start = 0; start <= body.length; ) {
+    const lineEnd = body.indexOf("\n", start);
+    const line = body.slice(start, lineEnd < 0 ? body.length : lineEnd);
+    if (!inValue(lex)) {
+      const found = assignmentStart.exec(line);
+      if (found) {
+        const key = keyName(found[2]);
+        if (key !== null) {
+          const value = parseTomlValueAt(body, start + found[0].length);
+          if (value !== undefined) out[key] = value;
+        }
+      }
+    }
+    lex = lexAfter(line, lex);
+    if (lineEnd < 0) break;
+    start = lineEnd + 1;
+  }
+  return out;
 }

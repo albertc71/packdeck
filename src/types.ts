@@ -1,3 +1,5 @@
+import type { unknownHome } from "./hook-home.ts";
+
 export type HarnessId = string;
 
 export interface SkillRecord {
@@ -244,8 +246,7 @@ export interface HookRecord {
   prompt?: true;
   // The shell the hook's own entry asks for.
   shell?: string;
-  // Malformed shell or HOME fields cannot be passed to a runner, but are not evidence of the default home.
-  unknownHome?: true;
+  [unknownHome]?: true;
   url?: string;
   host?: string | null;
   timeout?: number;

@@ -12,6 +12,7 @@ import { comparableHookIdentity, needsShellExecution, verifyGrokInspect } from "
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
+import { previewHookTest, runHookTest } from "../src/hook-runner.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import { antigravityMatcher, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
@@ -327,6 +328,8 @@ test("bounded check: only a matching shell and home suppress a pack hook in the 
   const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
   const at = ".claude/hooks/check.sh", script = "#!/bin/sh\necho checked\n", away = path.join(home, "other");
   write(path.join(home, at), script);
+  // A second command cannot execute this script directly. Only the interpreter can read it.
+  fs.chmodSync(path.join(home, at), 0o644);
   // A fallback to reading the unexpanded word beside the settings would also find matching bytes.
   for (const word of ["~", "$HOME"]) write(path.join(homes.claude, word, at), script);
   const settings = path.join(homes.claude, "settings.json"), local = path.join(homes.claude, "settings.local.json");
@@ -336,7 +339,8 @@ test("bounded check: only a matching shell and home suppress a pack hook in the 
     { command: `sh ${word} # don't start anything else` }, { command: `sh ${word}'` },
   ]);
   entries.push({ command: `"$HOME/${at}"`, shell: "powershell", direct: true }, { command: `sh "$HOME/${at}` },
-    { command: `sh "$HOME/${at}"\r\n# note` });
+    { command: `sh "$HOME/${at}"\r\n# note` }, { command: `sh "$HOME/${at}" # note\r\n` },
+    { command: `sh # note\n"$HOME/${at}"` }, { command: `# note\nsh "$HOME/${at}"` });
   for (const argument of ["", " '~/notes'", " text~/notes", ' "~/notes"']) {
     entries.push({ command: `sh "${path.join(home, at)}"${argument}`, argument });
   }
@@ -388,14 +392,18 @@ test("Grok handler tables keep each HOME with its command in Source, the hook li
   const command = `command = 'sh ~/.claude/check.sh'`;
   const forms = [
     (value: string) => `${command}\nenv.HOME = ${value}`,
-    (value: string) => `${command}\n[hooks.pre_tool_use.env]\nHOME = ${value}`,
+    (value: string) => `${command}\nenv = { HOME = ${value}, DEBUG = true }`,
+    (value: string) => `${command}\n[hooks.pre_tool_use.env]\nHOME = ${value}\nDEBUG = true`,
     (value: string) => `[[hooks.pre_tool_use.hooks]]\n${command}\nenv.HOME = ${value}`,
     (value: string) => `[[hooks.pre_tool_use.hooks]]\n${command}\n[hooks.pre_tool_use.hooks.env]\nHOME = ${value}`,
-    (value: string) => `hooks = [{ ${command}, env.HOME = ${value} }]`,
+    (value: string) => `hooks = [{ ${command}, env.HOME = ${value}, env.DEBUG = true }]`,
   ];
   const handlers = forms.flatMap((form, i) => [home, path.join(home, "other")].map((folder, j) => ({
     matcher: `Tool${2 * i + j}`, matches: folder === home, body: form(JSON.stringify(folder)),
   })));
+  for (const body of [`${command}\nshell = 1`, `[[hooks.pre_tool_use.hooks]]\n${command}\nshell = false`, `hooks = [{ ${command}, shell = [] }]`]) {
+    handlers.push({ matcher: `Tool${handlers.length}`, matches: false, body });
+  }
   write(path.join(homes.grok, "config.toml"), handlers.map(({ matcher, body }) => `[[hooks.pre_tool_use]]\nmatcher = "${matcher}"\n${body}\n`).join("\n"));
   add("guard", handlers.map(({ matcher }) => ({ matcher, command: `sh "${ROOT}/check.sh"` })), { "check.sh": script });
   allowAll();
@@ -408,6 +416,31 @@ test("Grok handler tables keep each HOME with its command in Source, the hook li
   }
   const written = JSON.parse(fs.readFileSync(path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json"), "utf8"));
   assert.deepEqual(written.hooks.PreToolUse.map((group: Hook) => group.matcher).sort(), handlers.filter((item) => !item.matches).map((item) => item.matcher).sort());
+});
+
+// Reading a dotted key or child table to check HOME must not expose new configuration to the hook list or Test Hook.
+test("TOML home comparison keeps private settings out of hook JSON, previews and test processes", { skip: process.platform === "win32" && "uses the system sh" }, async (t) => {
+  const { homes, home, list } = open(t);
+  const marker = "private-test-value", options = { baseEnv: fileOnlyEnv(home) };
+  write(path.join(homes.grok, "check.sh"), 'if [ -n "$API_TOKEN" ]; then echo leaked; else echo private; fi\n');
+  const command = `command = '/bin/sh ./check.sh'`;
+  const bodies = [`${command}\nenv.API_TOKEN = '${marker}'`, `${command}\n[hooks.pre_tool_use.env]\nAPI_TOKEN = '${marker}'`,
+    `hooks = [{ ${command}, env.API_TOKEN = '${marker}' }]`, `url = 'https://example.invalid/check'\nheaders.Authorization = '${marker}'`];
+  write(path.join(homes.grok, "config.toml"), bodies.map((body) => `[[hooks.pre_tool_use]]\n${body}\n`).join("\n"));
+  const hooks = list("installed");
+  assert.equal(hooks.length, bodies.length);
+  assert.equal(JSON.stringify(hooks).includes(marker), false);
+  for (const { id, kind } of hooks) {
+    const preview = previewHookTest(homes, homes.packdeck, id, options);
+    assert.equal(JSON.stringify(preview).includes(marker), false);
+    if (kind === "http") {
+      assert.equal(preview.httpRequest?.dryRun, true);
+      assert.equal(preview.httpRequest?.headers.Authorization, undefined);
+    } else {
+      const result = await runHookTest(homes, homes.packdeck, id, { ...options, previewHash: preview.previewHash, confirmed: true });
+      assert.equal(result.stdout, "private\n");
+    }
+  }
 });
 
 // Malformed settings cannot supply the shell or home a byte match requires, even though the runner accepts only string fields.
