@@ -4,7 +4,7 @@ import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { liveText } from "./live-text.ts";
 import { AskRequestChanged } from "./conversation.ts";
-import { PackdeckError, StopNotConfirmed } from "./store.ts";
+import { collectingSettingsErrors, PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
 import { AGENT_LABELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
 import type { RequestAsk } from "./threads.ts";
@@ -309,8 +309,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error", ...holds });
     };
     // Outside the shared reads, because taking the write lock can first finish an interrupted write.
-    const installed = engine.installed(undefined, named({}));
-    const snapshot = reads.during(() => {
+    const library = { errors: new Map<string, string>(), closed };
+    const installed = engine.installed(undefined, named({}), library);
+    const snapshot = reads.during(() => collectingSettingsErrors(library, () => {
       const subagents = engine.agents(undefined, named({ subagentFolder: true }));
       const hooks = engine.hooks(undefined, named({ hookFolder: true }));
       const commands = engine.commands(undefined, named({ commandFolder: true }));
@@ -340,7 +341,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         return leftOut.length ? { ...profile, leftOut } : profile;
       });
       const keptByPlugin = engine.skillsKeptByPlugins();
-      const skillsLoaded = Object.fromEntries(harnesses.map(({ harness, activeItems, emittedProfileItems, publishedSkills = [] }) =>
+      const unknown = new Set(agents.filter((agent) => agent.settingsFile && library.errors.has(agent.settingsFile)).map((agent) => agent.id));
+      // The duplicate scan can quote malformed JSON. The named read notice already covers the file.
+      if (library.errors.size) dedupe.warnings = dedupe.warnings.filter((warning) =>
+        warning.code !== "unreadable-path" || !warning.path || !library.errors.has(warning.path));
+      const skillsLoaded = Object.fromEntries(harnesses.filter(({ harness }) => !unknown.has(harness)).map(({ harness, activeItems, emittedProfileItems, publishedSkills = [] }) =>
         [harness, [...new Set([
           ...activeItems.flatMap((item) => item.kind === "skill" ? [item.name] : []),
           ...[...emittedProfileItems.flatMap((item) => item.kind === "skill" ? [item.name] : []), ...publishedSkills].filter((name) => !heldOff(harness, name)),
@@ -363,6 +368,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),
         agents,
+        ...(library.errors.size ? { settingsError: [...library.errors.values()].join("\n") } : {}),
         pluginsOff,
         bindings,
         ...(bindingsError ? { bindingsError } : {}),
@@ -370,7 +376,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         profiles,
         grokSkillsOff,
       };
-    });
+    }));
     // A first read of older hook tags may need the write lock. Use fresh reads under it, not the snapshot cache.
     snapshot.tags = engine.bindSettingsHookTags(snapshot.hooks, snapshot.tags);
     return snapshot;
