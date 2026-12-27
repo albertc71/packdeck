@@ -13,10 +13,10 @@ import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, m
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { isLeftOut, whileShowing } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
-import { normalizePath, type SettingsReader } from "./harness-state.ts";
+import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
@@ -341,7 +341,7 @@ export function apply(
       ...dedupePlan.notices,
     ];
     settingsTransaction(home, options, (writeOptions) => {
-      state.takeovers = discoverTakeovers(options.homes, packs);
+      state.takeovers = discoverTakeovers(options.homes, packs, readIf, settingsEdit);
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => editOwned(home, state, file, writeOptions, mutate, confirm, agent);
       if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
         releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
@@ -1309,7 +1309,7 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
       if (!destinations.has(place) || agentSettings) destinations.set(place, agentSettings);
       return place;
     };
-    state.takeovers = discoverTakeovers(options.homes, packs, read);
+    state.takeovers = discoverTakeovers(options.homes, packs, read, settingsEdit);
     const single = loadSettings(home).singleSkillSwitch === "on";
     const gemini = placeKey(options.homes.gemini);
     const mayChange = (slug: string) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null;
@@ -5096,12 +5096,11 @@ function ownGrokNames(entries: FileJournal["entries"]): Set<string> {
 export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name: string; packdeck: boolean }> {
   if (options.homes.inactiveAgents?.includes("grok")) return [];
   const file = grokConfigFile(options);
-  const text = readIf(file);
+  const { disabled, ignored } = readGrokDisabled(file);
   const book = Object.values(loadState(home).files).find((journal) => sameFile(journal.path, file));
-  const ignored = new Set(tomlStringArrayItems(text, "skills", "ignore").map((item) => item.value));
   const own = ownGrokNames(withoutGrokLeftovers(book?.entries ?? []));
   const off = new Map<string, boolean>();
-  for (const { value } of tomlStringArrayItems(text, "skills", "disabled")) off.set(value, own.has(value));
+  for (const value of disabled) off.set(value, own.has(value));
   // An ignore entry keeps its name off whatever disabled lists, so switching the skill on cannot turn it back on.
   for (const name of ignored) off.set(name, false);
   return [...off].map(([name, packdeck]) => ({ name, packdeck }));
@@ -5443,7 +5442,12 @@ function desiredPlugins(
   return desired;
 }
 
-export function discoverTakeovers(homes: Homes, packs: PackRecord[], read = readIf): StateFile["takeovers"] {
+export function discoverTakeovers(
+  homes: Homes,
+  packs: PackRecord[],
+  read = readIf,
+  checkSettings = settingsRead,
+): StateFile["takeovers"] {
   const found: StateFile["takeovers"] = [];
   const add = (agent: AgentId, pluginId: string) => {
     const name = pluginId.split("@")[0];
@@ -5453,17 +5457,25 @@ export function discoverTakeovers(homes: Homes, packs: PackRecord[], read = read
     if (!pack || found.some((item) => item.agent === agent && item.pluginId === pluginId)) return;
     found.push({ agent, pluginId, packId: pack.id });
   };
-  const keys = (file: string, key: string) => settingsEdit(file, () => {
+  const keys = (file: string, key: string, check = checkSettings) => check(file, () => {
     const text = read(file);
-    return text.trim() ? Object.keys(JSON.parse(text)[key] ?? {}) : [];
+    if (!text.trim()) return [];
+    const parsed = JSON.parse(text);
+    if (parsed === null) throw new Error("expected a JSON object");
+    return Object.keys(parsed[key] ?? {});
   });
   if (!homes.inactiveAgents?.includes("claude")) {
     for (const id of keys(path.join(homes.claude, "settings.json"), "enabledPlugins")) add("claude", id);
-    for (const id of keys(path.join(homes.claude, "plugins", "installed_plugins.json"), "plugins")) add("claude", id);
+    // Packdeck never writes Claude Code's installed_plugins.json, even during a switch.
+    for (const id of keys(path.join(homes.claude, "plugins", "installed_plugins.json"), "plugins", settingsRead)) add("claude", id);
   }
-  if (!homes.inactiveAgents?.includes("codex")) for (const header of tomlTableHeaders(read(path.join(homes.codex, "config.toml")))) {
-    const match = /^\[plugins\."([^"]+)"\]$/.exec(header);
-    if (match) add("codex", match[1]);
+  if (!homes.inactiveAgents?.includes("codex")) {
+    const file = path.join(homes.codex, "config.toml");
+    // The iterator decodes quoted headers lazily, so reading the text alone can miss a parse failure.
+    for (const header of settingsRead(file, () => [...tomlTableHeaders(read(file))])) {
+      const match = /^\[plugins\."([^"]+)"\]$/.exec(header);
+      if (match) add("codex", match[1]);
+    }
   }
   if (!homes.inactiveAgents?.includes("antigravity")) for (const id of keys(path.join(homes.gemini, "config.json"), "plugins")) add("antigravity", id);
   return found;

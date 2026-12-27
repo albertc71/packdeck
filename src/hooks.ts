@@ -47,7 +47,7 @@ import { antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, pack
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import type { DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError, settingsRead } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
@@ -290,14 +290,19 @@ function readAllowManagedHooksOnly(homes: Homes): boolean {
   for (const file of tomlFiles) {
     const text = safeReadText(file);
     if (!text) continue;
-    for (const stmt of tomlStatements(text)) {
-      if ("header" in stmt || !stmt.keys || stmt.keys.length === 0) continue;
-      const lastKey = stmt.keys[stmt.keys.length - 1];
-      if (lastKey !== "allow_managed_hooks_only" && lastKey !== "allowManagedHooksOnly") continue;
-      const lineEnd = text.indexOf("\n", stmt.valueStart);
-      const rawLine = text.slice(stmt.valueStart, lineEnd < 0 ? text.length : lineEnd);
-      if (rawLine.replace(/#.*$/, "").trim() === "true") return true;
-    }
+    if (settingsRead(file, () => managedHooksOnly(text))) return true;
+  }
+  return false;
+}
+
+function managedHooksOnly(text: string): boolean {
+  for (const stmt of tomlStatements(text)) {
+    if ("header" in stmt || !stmt.keys || stmt.keys.length === 0) continue;
+    const lastKey = stmt.keys[stmt.keys.length - 1];
+    if (lastKey !== "allow_managed_hooks_only" && lastKey !== "allowManagedHooksOnly") continue;
+    const lineEnd = text.indexOf("\n", stmt.valueStart);
+    const rawLine = text.slice(stmt.valueStart, lineEnd < 0 ? text.length : lineEnd);
+    if (rawLine.replace(/#.*$/, "").trim() === "true") return true;
   }
   return false;
 }
@@ -314,7 +319,7 @@ function isSignedUserRequirements(grokHome: string, reqFile: string, text: strin
       // Malformed managed_config_cache.json provides no signature proof.
     }
   }
-  const top = readTomlTopLevel(text);
+  const top = settingsRead(reqFile, () => readTomlTopLevel(text));
   if (top.enforced === true || top.signed === true) return true;
   return false;
 }
@@ -1205,7 +1210,7 @@ function scanTomlHookFile(
 ): void {
   const text = safeReadText(filePath);
   if (!text) return;
-  const parsed = parseTomlHooks(text);
+  const parsed = settingsRead(filePath, () => parseTomlHooks(text));
   if (parsed.length === 0) return;
   const baseDir = path.dirname(filePath);
   const fileName = path.basename(filePath);

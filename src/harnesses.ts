@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { closedBy, closedWhileShowing, isLeftOut, isShowing } from "./closed-folders.ts";
 import { blockedByPlainFile } from "./paths.ts";
+import { settingsRead } from "./store.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
 import { HARNESSES, type HarnessSpec } from "./harness-registry.ts";
@@ -77,7 +78,10 @@ const geminiCliFolder = (homes: Homes): string => homes.geminiCli ?? path.join(h
 // here; Gemini CLI's own settings.json or GEMINI.md beside it does.
 export function geminiCliFound(homes: Homes): boolean {
   const folder = geminiCliFolder(homes);
-  return isOpenFolder(folder) && ["settings.json", "GEMINI.md"].some((name) => fs.statSync(path.join(folder, name), { throwIfNoEntry: false })?.isFile() ?? false);
+  return isOpenFolder(folder) && ["settings.json", "GEMINI.md"].some((name) => {
+    const file = path.join(folder, name);
+    return settingsRead(file, () => fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false);
+  });
 }
 
 // Harness-owned home directories outside settings-backed harnesses so hook-only or agent-only

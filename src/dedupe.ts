@@ -16,7 +16,7 @@ import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, 
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, SWITCHES_FILE } from "./store.ts";
+import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, settingsRead, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
@@ -1052,7 +1052,8 @@ function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], 
 }
 
 export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWarning[], within?: string, readSettings?: SettingsReader): GrokCompatState {
-  return readGrokCompatStateFromText(readGrokConfigText(grokConfigPath, warnings, within, readSettings));
+  const text = readGrokConfigText(grokConfigPath, warnings, within, readSettings);
+  return settingsRead(grokConfigPath, () => readGrokCompatStateFromText(text));
 }
 
 // A dotted key (claude.skills = false under [compat]), inline table ([compat] claude = { ... } or compat = { ... }),
@@ -1830,7 +1831,7 @@ export function isGrokHookDisabled(disabledSet: ReadonlySet<string>, grokHookNam
 
 export function readGrokSubagentTogglesFromFile(grokConfigPath: string, warnings?: DedupeWarning[], within?: string): Record<string, boolean> {
   const text = readGrokConfigText(grokConfigPath, warnings, within);
-  return text ? readTomlTableBooleans(text, ["subagents", "toggle"]) : {};
+  return text ? settingsRead(grokConfigPath, () => readTomlTableBooleans(text, ["subagents", "toggle"])) : {};
 }
 
 function extractAntigravityHooksFromObject(
@@ -1874,7 +1875,7 @@ function extractTomlHooks(
   grokPrefix?: string,
 ): void {
   let idx = 0;
-  for (const parsed of parseTomlHooks(text)) {
+  for (const parsed of settingsRead(filePath, () => parseTomlHooks(text))) {
     const grokName = grokPrefix ? `${grokPrefix}:${parsed.event}[${parsed.groupIndex}].hooks[${parsed.hookIndex}]` : undefined;
     if (disabledGrokNames && grokName && isGrokHookDisabled(disabledGrokNames, grokName)) continue;
     const rawTarget = parsed.command
@@ -3064,7 +3065,7 @@ export function runDedupeCheck(
     for (const section of GROK_COMPAT_SECTIONS) {
       const header = `[${section}]`;
       for (const key of GROK_COMPAT_KEYS) {
-        const current = assignmentValue(configText, header, key);
+        const current = settingsRead(grokConfig, () => assignmentValue(configText, header, key));
         const val = current === "absent" ? "absent" : tomlScalarParts(current).value;
         if (val === "false") continue;
         const pointer = `toml-key:${header}/${key}`;
