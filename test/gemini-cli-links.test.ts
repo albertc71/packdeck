@@ -1,6 +1,5 @@
 // Regression: an unreadable symlink at ~/.gemini/settings.json or ~/.gemini/GEMINI.md (a link to itself or into a
-// closed folder) threw a raw statSync error from geminiCliFound, blanking the app, stopping packdeck dedupe, and
-// stopping every switch.
+// closed folder) threw out of geminiCliFound, stopping packdeck dedupe and stopping every switch.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -79,11 +78,11 @@ const codeFor = (state: MarkerState): "ELOOP" | "EACCES" | null =>
 
 // Rule (bounded check): for every pair of states of ~/.gemini/settings.json and ~/.gemini/GEMINI.md among absent,
 // plain file, folder, broken link, link through a plain file, self-loop link, and link into a closed folder, the app
-// still loads the library with accurate Gemini CLI presence, packdeck dedupe still reports, switches and Restore still
-// update other agents (including Antigravity under ~/.gemini/config) and name every unreadable marker file checked
-// before a regular file is found (settings.json whenever unreadable, and GEMINI.md whenever unreadable and
-// settings.json is not a plain file), and MCP translation refuses with a PackdeckError naming those files instead of a
-// raw statSync error.
+// still loads the library with accurate Gemini CLI presence and names every unreadable marker file checked before a
+// regular file in settingsError, packdeck dedupe still reports, switches and Restore still update other agents
+// (including Antigravity under ~/.gemini/config) and name every unreadable marker file checked before a regular file is
+// found (settings.json whenever unreadable, and GEMINI.md whenever unreadable and settings.json is not a plain file),
+// and MCP translation and engine.installed() refuse with a PackdeckError naming the unreadable file via settingsRead.
 test("bounded check: across all 49 pairs of settings.json and GEMINI.md states, showing, dedupe, switches, Restore and MCP translation behave consistently", (t) => {
   const { home, homes, engine, snapshot } = setupHome(t);
   if (!canLinkFiles(t, home)) return t.skip("this account cannot make file links");
@@ -115,6 +114,18 @@ test("bounded check: across all 49 pairs of settings.json and GEMINI.md states, 
         const geminiCli = app.agents.find((agent) => agent.id === "gemini-cli")!;
         assert.equal(geminiCli.folderFound, expectedFound, `${label}: snapshot folderFound`);
         assert.equal(geminiCli.folderClosed, undefined, `${label}: open ~/.gemini is not folderClosed`);
+        if (expectedUnreadable.length === 0) {
+          assert.equal(app.settingsError, undefined, `${label}: snapshot settingsError`);
+        } else {
+          for (const { file, code } of expectedUnreadable) {
+            assert.ok(
+              app.settingsError?.includes(`${path.basename(file)} could not be read:`) &&
+                app.settingsError.includes(file) &&
+                app.settingsError.includes(code),
+              `${label}: snapshot settingsError should name ${file} (${code}), got: ${app.settingsError}`,
+            );
+          }
+        }
         assert.ok(app.installed.some((skill) => skill.key === "installed:gemini:screenshots"), `${label}: Antigravity skill shown`);
         assert.ok(app.installed.some((skill) => skill.key === "installed:claude:code-review"), `${label}: Claude skill shown`);
 
@@ -155,13 +166,14 @@ test("bounded check: across all 49 pairs of settings.json and GEMINI.md states, 
         assert.deepEqual(geminiLines(restoreNotices), expectedRestoreLines, `${label}: restore notices`);
 
         if (expectedUnreadable.length > 0) {
-          const expectedNamed = expectedUnreadable.map(({ file, code }) => `${file} (${code})`).join(" or ");
-          const expectedMessage = `Packdeck could not open ${expectedNamed}, so it could not check Gemini CLI`;
-          assert.throws(
-            () => engine.previewMcpTranslation(linearSpec),
-            (error: unknown) => error instanceof PackdeckError && error.message === expectedMessage,
-            `${label}: mcp translate refusal`,
-          );
+          const first = expectedUnreadable[0]!;
+          const matchesReadError = (error: unknown) =>
+            error instanceof PackdeckError &&
+            error.message.includes(`${path.basename(first.file)} could not be read:`) &&
+            error.message.includes(first.file) &&
+            error.message.includes(first.code);
+          assert.throws(() => engine.previewMcpTranslation(linearSpec), matchesReadError, `${label}: mcp translate refusal`);
+          assert.throws(() => engine.installed(), matchesReadError, `${label}: installed refusal`);
         } else if (settingsState === "absent" || settingsState === "plain") {
           const preview = engine.previewMcpTranslation(linearSpec);
           const skipped = preview.skipped.find((item) => item.harness === "gemini-cli")?.reason;
@@ -249,8 +261,10 @@ test("CLI dedupe, switches, Restore, and MCP translation handle self-loop and cl
 
       const mcpRes = run(["mcp", "translate", specFile]);
       assert.equal(mcpRes.status, 1, `${label} mcp translate should refuse`);
-      assert.ok(mcpRes.stderr.includes(`Packdeck could not open ${badLink} (${code})`), `${label} mcp translate stderr: ${mcpRes.stderr}`);
-      assert.doesNotMatch(mcpRes.stderr, /, stat '/, `${label} mcp translate must not emit raw stat error`);
+      assert.ok(
+        mcpRes.stderr.includes(`${name} could not be read:`) && mcpRes.stderr.includes(badLink) && mcpRes.stderr.includes(code),
+        `${label} mcp translate stderr: ${mcpRes.stderr}`,
+      );
 
       const restoreRes = run(["restore"]);
       assert.equal(restoreRes.status, 0, `${label} restore: ${restoreRes.stderr}`);
@@ -279,7 +293,12 @@ test("previewed profile switches name a bad Gemini CLI link, non-switch sets ref
   const editSet = { operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:installed:claude", skill: "code-review" }] };
   const checkedEdit = engine.plugins.check(editSet);
   assert.equal(checkedEdit.ok, false);
-  assert.ok(checkedEdit.refusals.some((refusal) => refusal.text.includes(`Packdeck could not open ${badSettings} (ELOOP)`)), JSON.stringify(checkedEdit.refusals));
+  assert.ok(
+    checkedEdit.refusals.some(
+      (refusal) => refusal.text.includes("settings.json could not be read:") && refusal.text.includes(badSettings) && refusal.text.includes("ELOOP"),
+    ),
+    JSON.stringify(checkedEdit.refusals),
+  );
 
   // Redirecting ~/.gemini/settings.json at ~/.claude/settings.json (also a loop) must never leave out Claude's file:
   // Restore checks isLeftOut(journal.path) before restoreTrouble, so a resolved target would hide Claude's notice.
@@ -329,7 +348,11 @@ test("previewed profile switches name a bad Gemini CLI link, non-switch sets ref
   try {
     assert.throws(
       () => engine.off("Daily"),
-      (error: unknown) => error instanceof PackdeckError && error.message.includes(path.join(home, ".gemini", "GEMINI.md")) && error.message.includes("ELOOP"),
+      (error: unknown) =>
+        error instanceof PackdeckError &&
+        error.message.includes("GEMINI.md could not be read:") &&
+        error.message.includes(path.join(home, ".gemini", "GEMINI.md")) &&
+        error.message.includes("ELOOP"),
     );
     assert.equal(broke, true);
     assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeBefore);
@@ -347,7 +370,7 @@ test("previewed profile switches name a bad Gemini CLI link, non-switch sets ref
       assert.equal(effects.some((line) => line.includes("settings.json") || line.includes("GEMINI.md")), false, effects.join("\n"));
       assert.throws(
         () => geminiCliFound(homes),
-        (error: unknown) => error instanceof PackdeckError && error.message.includes(`Packdeck could not open ${geminiDir} (EACCES)`),
+        (error: unknown) => error instanceof PackdeckError && error.message.includes("settings.json could not be read:") && error.message.includes("EACCES"),
       );
     });
   }
