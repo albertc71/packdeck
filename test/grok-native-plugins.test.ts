@@ -99,3 +99,120 @@ test("Grok Build never marks skipped plugin candidates On, even with matching se
     [".team", "team-tools"], ["Check_Repo", "check-repo"],
   ]));
 });
+
+// README’s Claude fallback and add_unlisted_claude_plugins: only an explicit name supersedes the user setting.
+test("Grok Build inherits Claude’s user settings by name only before import, even with an ID in either list", (t) => {
+  const homes = defaultHomes(scratchFolder(t, "packdeck-grok-compat-"));
+  const folder = path.join(homes.grok, "plugins", "manual");
+  write(path.join(folder, "plugin.json"), '{"name":"docs"}');
+  const id = `user/${hash("sha256", folder).slice(0, 8)}/docs`;
+  const userSettings = path.join(homes.claude, "settings.json");
+  homes.claude = path.join(homes.userHome, "other-claude");
+  for (const imported of [false, true]) {
+    for (const [setting, inherited] of [
+      [{ "docs@team": true }, "on"],
+      [{ "docs@team": false }, "off"],
+      [{ "docs@team": false, "docs@office": true }, "off"],
+    ] as const) {
+      write(userSettings, JSON.stringify({ enabledPlugins: setting }));
+      for (const [list, expected] of [
+        ["", imported ? "off" : inherited],
+        ['enabled = ["docs"]', "on"],
+        ['disabled = ["docs"]', "off"],
+        [`enabled = ["${id}"]`, imported ? "on" : inherited],
+        [`disabled = ["${id}"]`, "off"],
+      ]) {
+        write(path.join(homes.grok, "config.toml"), `claude_compat.imported = ${imported}\n[plugins]\n${list}\n`);
+        const grok = scanNativePlugins(homes).plugins.filter((p) => p.agent === "grok");
+        assert.deepEqual(grok.map((p) => [p.name, p.state]), [["docs", expected]], JSON.stringify({ imported, setting, list }));
+      }
+    }
+  }
+});
+
+// The list must not say On after losing a disable to TOML decoding or environment expansion. Environment values
+// are private and may not be the same in the terminal as in Packdeck.
+test("Grok Build handles continued strings, invalid lists and unresolved variables without exposing selectors", (t) => {
+  const homes = defaultHomes(scratchFolder(t, "packdeck-grok-toml-"));
+  write(path.join(homes.grok, "plugins", "docs", "plugin.json"), '{"name":"docs"}');
+  for (const [text, expected] of [
+    ['[plugins]\nenabled=["docs"]\ndisabled=["""do\\\n  cs"""]', "off"],
+    ['plugins.enabled = ["""do\\\r\ncs"""]', "on"],
+    ['[plugins]\nenabled=["docs"]\ndisabled=[docs]', "unknown"],
+    ['plugins.enabled=["docs"]\nplugins.disabled=[,"docs"]', "unknown"],
+    ['plugins.enabled=["docs"]\nplugins.disabled=[false,"docs"]', "off"],
+    ['plugins={enabled=["docs"], disabled=[docs]}', "unknown"],
+    ['plugins={enabled=["docs"], disabled=["${PLUGIN_OVERRIDE}"]}', "unknown"],
+    ['plugins.enabled=["$PLUGIN_OVERRIDE"]', "unknown"],
+    ['[plugins]\nenabled=["docs", "$PLUGIN_OVERRIDE"]', "on"],
+    ['[plugins]\nenabled=["docs"]\ndisabled=["$PLUGIN_OVERRIDE", "docs"]', "off"],
+  ]) {
+    write(path.join(homes.grok, "config.toml"), `${text}\n`);
+    const report = scanNativePlugins(homes);
+    assert.deepEqual(report.plugins.map((p) => p.state), [expected], text);
+    assert.doesNotMatch(JSON.stringify(report), /PLUGIN_OVERRIDE/);
+  }
+});
+
+// Discovery reserves a path even if its first spelling is discarded as a duplicate name or has no usable name.
+test("Grok Build does not reconsider a reserved directory through a later alias", (t) => {
+  const homes = defaultHomes(scratchFolder(t, "packdeck-grok-alias-"));
+  const root = path.join(homes.grok, "plugins");
+  write(path.join(root, "archive", "plugin.json"), '{"name":"docs"}');
+  for (const [alias, folder] of [["docs", "manual"], [".---", "notes"]]) {
+    const stored = path.join(root, folder);
+    write(path.join(stored, "commands", "review.md"), "Review the changes.\n");
+    fs.symlinkSync(stored, path.join(root, alias), process.platform === "win32" ? "junction" : "dir");
+  }
+  write(path.join(homes.grok, "config.toml"), '[plugins]\nenabled=["manual", "notes"]\n');
+  const { plugins } = scanNativePlugins(homes);
+  assert.deepEqual(plugins.filter((p) => p.state === "on").map((p) => p.pluginId), []);
+});
+
+// Grok sorts by path bytes. A locale-based cutoff can hide the actual winner of a name collision.
+test("Grok Build keeps the first copy in path order when the inventory reaches its entry limit", (t) => {
+  const homes = defaultHomes(scratchFolder(t, "packdeck-grok-order-"));
+  const root = path.join(homes.grok, "plugins");
+  for (const folder of ["Zipped", "backup"]) write(path.join(root, folder, "plugin.json"), '{"name":"docs"}');
+  for (let i = 0; i < 499; i++) write(path.join(root, `archive-${i}.zip`), "");
+  write(path.join(homes.grok, "config.toml"), '[plugins]\nenabled=["docs"]\n');
+  assert.deepEqual(scanNativePlugins(homes).plugins.filter((p) => p.state === "on").map((p) => p.pluginId), ["Zipped"]);
+});
+
+// A rejected manifest frees a name; a manifest Packdeck cannot read may still win that name in the terminal.
+test("Grok Build distinguishes invalid manifest bytes and duplicate fields from an unverified earlier copy", (t) => {
+  const homes = defaultHomes(scratchFolder(t, "packdeck-grok-priority-"));
+  const root = path.join(homes.grok, "plugins");
+  const first = path.join(root, "archive", "plugin.json");
+  write(path.join(root, "manual", "plugin.json"), '{"name":"docs"}');
+  write(path.join(homes.grok, "config.toml"), '[plugins]\nenabled=["docs"]\n');
+  const active = () => scanNativePlugins(homes).plugins.filter((p) => p.state === "on").map((p) => p.pluginId);
+  for (const invalid of [
+    '{"name":"old","n\\u0061me":"docs"}',
+    '{"name":"docs","author":{"name":"a","name":"b"}}',
+    '{"name":"docs","description":"\\ud800"}',
+    '{"name":"docs","mcpServers":{"example":"\\ud800"}}',
+    '{"name":',
+  ]) {
+    write(first, invalid);
+    assert.deepEqual(active(), ["manual"], invalid);
+  }
+  write(first, '{"name":"docs","custom":"a","custom":"b"}');
+  assert.deepEqual(active(), ["archive"]);
+  fs.writeFileSync(first, Buffer.from('{"name":"docs","description":"caf\xe9"}', "latin1"));
+  assert.deepEqual(active(), ["manual"]);
+  write(first, JSON.stringify({ name: "docs", description: "Guide. ".repeat(40000) }));
+  const report = scanNativePlugins(homes);
+  assert.deepEqual(report.plugins.map((p) => p.state), ["unknown", "unknown"]);
+  assert.match(report.plugins[1].stateDetail, /earlier/i);
+  fs.unlinkSync(first);
+  const outside = path.join(homes.grok, "shared");
+  write(path.join(outside, "plugin.json"), '{"name":"docs","description":"outside content"}');
+  fs.symlinkSync(outside, path.join(root, "archive", ".grok-plugin"), process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(active(), []);
+  assert.doesNotMatch(JSON.stringify(scanNativePlugins(homes)), /outside content/);
+  fs.rmSync(path.dirname(first), { recursive: true });
+  fs.symlinkSync(outside, path.dirname(first), process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(active(), []);
+  assert.doesNotMatch(JSON.stringify(scanNativePlugins(homes)), /outside content/);
+});

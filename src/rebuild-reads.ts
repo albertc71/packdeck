@@ -58,7 +58,9 @@ export function rebuildReads(
     ...inHome(at.opencode, "AGENTS.md", "opencode.json", "opencode.jsonc"),
     ...inHome(at.cursor, "hooks.json", "mcp.json"),
     ...inHome(at.agents, "AGENTS.md", "hooks.json"),
-    ...(crew ? inHome(path.join(at.userHome, ".claude"), "settings.json", path.join("plugins", "installed_plugins.json")) : []),
+    // Grok Build also checks the original user settings before Claude import, even with a relocated Claude home.
+    path.join(at.userHome, ".claude", "settings.json"),
+    ...(crew ? inHome(path.join(at.userHome, ".claude"), path.join("plugins", "installed_plugins.json")) : []),
   ];
   const folders = [
     libraryRoot(homes.packdeck),

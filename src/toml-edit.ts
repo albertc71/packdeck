@@ -801,44 +801,6 @@ export function readTomlTableBooleans(text: string, tablePath: readonly string[]
   return out;
 }
 
-// A read-only inventory can accept dotted keys and inline tables that the line-preserving array editor refuses.
-export function readTomlStringLists(text: string, section: string, keys: string[]): Map<string, Set<string>> {
-  const lists = new Map<string, Set<string>>();
-  const add = (key: string, source: string, start: number) => {
-    if (!keys.includes(key) || source[start] !== "[") return;
-    const raw = sliceTomlBalanced(source, start, "[", "]");
-    if (!raw || lists.has(key)) throw new Error(`Invalid [${section}].${key} list`);
-    const values = new Set<string>();
-    for (const item of splitTomlTopLevel(raw.slice(1, -1))) {
-      if (!/^["']/.test(item)) continue;
-      const value = parseTomlValueAt(item, 0);
-      if (typeof value !== "string") throw new Error(`Invalid [${section}].${key} string`);
-      values.add(value);
-    }
-    lists.set(key, values);
-  };
-  let header = "";
-  for (const statement of tomlStatements(text)) {
-    if ("header" in statement) {
-      header = statement.header;
-      continue;
-    }
-    if (!statement.keys || (header && header !== `[${section}]`)) continue;
-    const parts = header ? [section, ...statement.keys] : statement.keys;
-    if (parts[0] !== section) continue;
-    if (parts.length === 2) {
-      add(parts[1], text, statement.valueStart);
-    } else if (parts.length === 1) {
-      const table = sliceTomlBalanced(text, statement.valueStart, "{", "}");
-      for (const entry of splitTomlTopLevel(table.slice(1, -1))) {
-        const match = assignmentStart.exec(entry);
-        if (match) add(unquote(match[2]), entry, match[0].length);
-      }
-    }
-  }
-  return lists;
-}
-
 // Reads top-level scalar fields (strings, numbers, booleans, string arrays) from a flat TOML file such as a Grok persona.
 export function readTomlTopLevel(text: string): Record<string, unknown> {
   const out: Record<string, unknown> = {};
