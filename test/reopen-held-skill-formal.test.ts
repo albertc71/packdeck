@@ -13,8 +13,8 @@ import { localGitTransport } from "./local-git-transport.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // README Adding packs: re-adding a pack with --skills keeps every profile's held named skill switchable and never
-// silently swaps it for a different skill of the same name. Every switch resolves all profiles' named skills, so an
-// ambiguous copy breaks switching an unrelated profile (Other) as well as the holding one (Writing).
+// silently swaps it for a different skill of the same name. Writing must still turn on with its original choice;
+// switching Other alone would not detect an ambiguity in Writing while it is off.
 
 const API = "---\nname: api-design\ndescription: Design HTTP endpoints for the billing service.\n---\n\nUse plural nouns in paths.\n";
 const GRAPHQL = "---\nname: api-design\ndescription: Design GraphQL schemas for the web app.\n---\n\nPrefer connections over lists.\n";

@@ -1745,7 +1745,7 @@ export function inventorySkills(profile: Profile, packs: PackRecord[]): SkillRec
   }
 }
 
-type AmbiguousSkill = (name: string, packId: string, folders: string[]) => void;
+type AmbiguousSkill = (name: string, packId: string, folders: string[], copies: SkillRecord[]) => void;
 type SkillSelection = { within?: (packId: string) => string; leaveOut?: AmbiguousSkill };
 
 // Every switch rebuilds even the plugins that stay off. Omit only the ambiguous name from the generated copy,
@@ -1784,7 +1784,7 @@ function copiesOf(pack: PackRecord, skillName: string, { within, leaveOut }: Ski
   if (matches.length === 1 || sameSkillText(matches, boundary)) return [matches[0]];
   const folders = matches.map((skill) => skill.directory.split(path.sep).slice(-3).join("/"));
   if (leaveOut && !relativePath) {
-    leaveOut(skillName, pack.id, folders);
+    leaveOut(skillName, pack.id, folders, named);
     return [];
   }
   throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);

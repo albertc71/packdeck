@@ -163,9 +163,14 @@ test("an ambiguous skill in an off profile leaves the snapshot and other clash p
   const set = { operations: [{ op: "switch", id: "profile:Review", enabled: true }] };
   const initial = await api["packdeck.plugins.check"]({ set });
   install("pstack");
+  fs.appendFileSync(path.join(other, "SKILL.md"), "\nRun the checks.\n");
   api["packdeck.scan"]();
-  // The first folder is still there. A stale check must say the copies differ, not that the skill disappeared.
-  assert.throws(() => api["packdeck.plugins.apply"]({ set, digest: initial.digest }), /Unresolved: tdd is in .+ and .+/);
+  // The first folder is still there. The new ambiguity must not hide the edit to the skill still being copied.
+  assert.throws(() => api["packdeck.plugins.apply"]({ set, digest: initial.digest }), (error: Error) => {
+    assert.match(error.message, /Unresolved: tdd is in .+ and .+/);
+    assert.match(error.message, /the skill ub-mode in Unresolved has other text/);
+    return true;
+  });
   const snapshot = api["packdeck.snapshot"]();
   assert.deepEqual(snapshot.profiles.map(({ name }) => name).sort(), ["Daily", "Review", "Unresolved"]);
   assert.deepEqual(snapshot.clashes, []);
@@ -184,8 +189,47 @@ test("an ambiguous skill in an off profile leaves the snapshot and other clash p
   fs.appendFileSync(path.join(other, "SKILL.md"), "\nThen review the changes.\n");
   assert.throws(() => api["packdeck.plugins.apply"]({ set, digest: shown.digest }), /the skill ub-mode in Unresolved has other text/);
   const fresh = await api["packdeck.plugins.check"]({ set });
+  // A new folder label for a copy still left out changes nothing that Apply writes.
+  fs.renameSync(path.join(homes.claude, "skills", "pstack"), path.join(homes.claude, "skills", "renamed"));
+  api["packdeck.scan"]();
   api["packdeck.plugins.apply"]({ set, digest: fresh.digest });
   assert.deepEqual(api["packdeck.snapshot"]().clashes, snapshot.allClashes);
+});
+
+// Regression: an omitted skill nested inside another member used to get published as that member's helper files.
+test("an ambiguous skill nested in another member stays out of Restore, Apply and the files bound by the preview", async (t) => {
+  const root = scratchFolder(t, "packdeck-nested-copy-");
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const api = createPanelRequests(engine);
+  const parent = path.join(homes.claude, "skills", "ub-mode");
+  fs.cpSync(path.join(fixtures, "ub", "skills", "ub-mode"), parent, { recursive: true });
+  fs.writeFileSync(path.join(parent, "notes.md"), "Review each change.\n");
+  fs.cpSync(path.join(fixtures, "matt", "skills", "tdd"), path.join(homes.claude, "skills", "matt"), { recursive: true });
+  engine.scan();
+  engine.createProfile("Reading");
+  for (const skill of ["tdd", "ub-mode"]) engine.addToProfile("Reading", "installed:claude", skill);
+  engine.createProfile("Work");
+  engine.on("Work");
+  const nested = path.join(parent, "pstack");
+  fs.cpSync(path.join(fixtures, "pstack", "skills", "tdd"), nested, { recursive: true });
+  const helper = path.join(nested, "example.md");
+  fs.writeFileSync(helper, "Start with a failing test.\n");
+  engine.scan();
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-reading");
+  const parentOnly = () => {
+    const members = fs.readdirSync(plugin, { recursive: true, encoding: "utf8" });
+    assert.ok(members.some((file) => file.endsWith(path.join("ub-mode", "notes.md"))));
+    assert.deepEqual(members.filter((file) => file.split(path.sep).includes("pstack")), []);
+  };
+  engine.restore();
+  parentOnly();
+  const set = { operations: [{ op: "switch", id: "profile:Work", enabled: true }] };
+  const shown = await api["packdeck.plugins.check"]({ set });
+  fs.appendFileSync(helper, "Then write the code.\n");
+  api["packdeck.plugins.apply"]({ set, digest: shown.digest });
+  assert.equal(isOn({ api }, "Work"), true);
+  parentOnly();
 });
 
 // Profiles: a second, differing copy of a skill held by name must not block another switch or supply a guessed copy.

@@ -29,7 +29,8 @@ export interface Bound {
 }
 
 export function boundDigest(bound: Bound): string {
-  return createHash("sha256").update(JSON.stringify(bound, (key, value) => (key === "shownAt" ? undefined : value))).digest("hex");
+  // Folder labels explain a changed selection, but renaming a copy still left out changes no write.
+  return createHash("sha256").update(JSON.stringify(bound, (key, value) => (key === "shownAt" || key === "ambiguousSkills" ? undefined : value))).digest("hex");
 }
 
 const KEPT = 50;
@@ -110,7 +111,7 @@ function skillChanges(was: Bound, now: Bound): string[] {
   };
   // A skill that came or went with a saved member is told as that member. One the set itself adds is in neither list.
   const toldAsMember = (name: string, skill: Held) => named(was, name, skill) !== named(now, name, skill);
-  for (const { profile, skills, trouble } of now.outcome?.skills ?? []) {
+  for (const { profile, skills, ambiguousSkills, trouble } of now.outcome?.skills ?? []) {
     const old = heldBy(was, profile);
     if (!old) continue;
     if (trouble !== old.trouble) {
@@ -122,7 +123,12 @@ function skillChanges(was: Bound, now: Bound): string[] {
       told.set(key, { name, what, profiles: [...(told.get(key)?.profiles ?? []), profile] });
     };
     const [before, after] = [byName(old.skills), byName(skills)];
-    for (const [key, skill] of before) if (!after.has(key) && !toldAsMember(profile, skill)) say(skill, `is no longer in ${path.dirname(skill.shownAt)}`);
+    for (const [key, skill] of before) {
+      if (after.has(key) || toldAsMember(profile, skill)) continue;
+      const choice = ambiguousSkills?.find(({ name, packId }) => name === skill.name && packId === skill.packId);
+      if (choice) troubles.push(`${profile}: ${skill.name} is in ${choice.folders.join(" and ")} with different text`);
+      else say(skill, `is no longer in ${path.dirname(skill.shownAt)}`);
+    }
     for (const [key, skill] of after) {
       const last = before.get(key);
       if (!last) { if (!toldAsMember(profile, skill)) say(skill, `is now in ${path.dirname(skill.shownAt)}`); }
