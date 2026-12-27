@@ -62,7 +62,7 @@ export function unreadSetting(file: string, error: unknown): string {
 export const readingLibrary = () => library !== undefined;
 
 export function unreadInLibrary(file: string): boolean {
-  return library?.errors.has(file) ?? false;
+  return library !== undefined && (library.errors.has(file) || insideClosed(library.closed, file));
 }
 
 export function settingsRead<T>(file: string, read: () => T, unavailable?: () => T): T {

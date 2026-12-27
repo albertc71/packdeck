@@ -13,6 +13,8 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import { antigravityMatcher } from "../src/plugin-parts.ts";
+import { closed } from "./agent-folders.ts";
+import { readsEverything } from "./deny-read.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -384,6 +386,14 @@ test("a copy of the plugin installed in Antigravity earlier runs the hook twice 
   assert.deepEqual([marks(), reported()], [twice, ["antigravity"]], "Packdeck leaves that copy in place");
   write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: false } } }));
   assert.deepEqual([marks(), reported()], [[["inactive-duplicate", ["antigravity"]], ["unique", undefined]], []]);
+  // The disabled copy is still on disk. Losing access to the setting is not evidence that the copy began running.
+  if (!readsEverything) closed([path.join(homes.gemini, "config.json")], () => {
+    const { hooks, dedupe, settingsError } = panel["packdeck.snapshot"]();
+    assert.ok(settingsError?.includes(path.join(homes.gemini, "config.json")));
+    assert.equal(hooks.length, 2);
+    assert.ok(hooks.every((hook) => hook.duplicateStatus.status !== "active-duplicate"));
+    assert.ok(!dedupe.activeDuplicates.some((entry) => entry.harness === "antigravity"));
+  });
 });
 
 test("a plugin that holds the hook is not counted once its profile or its agent is switched off, nor for Grok Build once its config disables it", (t) => {

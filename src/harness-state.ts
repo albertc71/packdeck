@@ -479,7 +479,7 @@ export function readCodexSkillDescriptions(codexHome: string): CodexSkillDescrip
   }
 }
 
-function skillSettings(file: string, read: SettingsReader): Record<string, unknown> {
+export function readJsonSettings(file: string, read: SettingsReader = readIf): Record<string, unknown> {
   const text = read(file);
   if (!text.trim()) return {};
   try {
@@ -493,14 +493,14 @@ function skillSettings(file: string, read: SettingsReader): Record<string, unkno
 }
 
 export function readClaudeOverrides(file: string, read: SettingsReader = readIf): Record<string, unknown> {
-  const { skillOverrides } = skillSettings(file, read);
+  const { skillOverrides } = readJsonSettings(file, read);
   return skillOverrides && typeof skillOverrides === "object" ? skillOverrides as Record<string, unknown> : {};
 }
 
 // The entries of Antigravity's own list of excluded skills. Each names a skill folder, wherever that folder is.
 export function antigravityExcludes(homes: Homes, read: SettingsReader = readIf): string[] {
   if (homes.inactiveAgents?.includes("antigravity") || blockedSettingsAgents(homes).has("antigravity")) return [];
-  const { exclude } = skillSettings(path.join(homes.gemini, "skills.json"), read);
+  const { exclude } = readJsonSettings(path.join(homes.gemini, "skills.json"), read);
   return Array.isArray(exclude) ? exclude.filter((item): item is string => typeof item === "string") : [];
 }
 
@@ -528,7 +528,7 @@ export function readGrokDisabled(file: string, read: SettingsReader = readIf): {
 
 // Pi's settings.json skills list switches a skill off with a "-<folder>" entry.
 function readPiExcluded(file: string, read: SettingsReader): Set<string> {
-  const skills = file ? skillSettings(file, read).skills : undefined;
+  const skills = file ? readJsonSettings(file, read).skills : undefined;
   const list = Array.isArray(skills) ? skills : [];
   return new Set(list.filter((item): item is string => typeof item === "string" && item.startsWith("-")).map((item) => normalizePath(item.slice(1))));
 }

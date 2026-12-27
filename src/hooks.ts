@@ -16,7 +16,7 @@ import {
   type ApplyOptions,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
-import { closedBy, closedWhileShowing, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   canonicalHookIdentity,
   comparableMatcher,
@@ -136,7 +136,7 @@ function safeReadText(filePath: string, settings = false): string | null {
     }
     return fs.readFileSync(filePath, "utf8");
   } catch (error) {
-    if (settings && !isGone(error) && !closedWhileShowing(path.dirname(filePath))) unreadSetting(filePath, error);
+    if (settings && !isGone(error)) unreadSetting(filePath, error);
     return null;
   }
 }

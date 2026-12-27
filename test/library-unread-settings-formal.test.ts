@@ -265,6 +265,48 @@ test("bounded check: Library makes no shadowing or repair claims from an unreada
   assert.ok(dedupe.warnings.some((w) => w.code === "grok-compat-drift"));
 });
 
+// System policy lives outside the agent homes, so a named closed agent home cannot explain its absence.
+test("bounded check: Library names inaccessible system policy before inferring hook activity", { skip: readsEverything || passesThrough }, (t) => {
+  const home = scratchFolder(t, "packdeck-system-policy-");
+  const homes = { ...defaultHomes(home), grokSystem: path.join(home, "system") };
+  const read = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false }))["packdeck.snapshot"];
+  write(path.join(homes.grok, "hooks/verify.json"), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "npm run verify" }] }] } }));
+  const requirements = path.join(homes.grokSystem, "requirements.toml");
+  const managed = path.join(homes.grokSystem, "managed_config.toml");
+  write(requirements, "allow_managed_hooks_only = true\n");
+  write(managed, "# Managed hooks\n");
+  const before = agentTree(home);
+  closed([homes.grokSystem], () => {
+    const snapshot = read();
+    for (const file of [requirements, managed]) expectReadError(snapshot.settingsError ?? "", file);
+    assert.equal(snapshot.hooks[0].states[0].status, "read-only");
+  });
+  assert.equal(read().hooks[0].states[0].status, "off-external");
+  assert.deepEqual(agentTree(home), before);
+});
+
+// An installed Claude plugin can be explicitly disabled in either settings file. Only known leaks warrant repair.
+test("bounded check: Library keeps independent Grok findings when Claude overrides cannot be read", { skip: readsEverything }, (t) => {
+  const home = scratchFolder(t, "packdeck-claude-overrides-");
+  const homes = defaultHomes(home);
+  const read = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false }))["packdeck.snapshot"];
+  write(path.join(homes.grok, "config.toml"), '[plugins]\nenabled = ["pd-other"]\ndisabled = ["pd-other"]\n');
+  write(path.join(homes.claude, "plugins/installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "pd-review@packdeck": [{ scope: "user" }], "pd-other@packdeck": [{ scope: "user" }] } }));
+  const settings = ["settings.json", "settings.local.json"].map((name) => path.join(homes.claude, name));
+  for (const file of settings) {
+    write(settings[0], JSON.stringify({ enabledPlugins: { "pd-review@packdeck": true } }));
+    write(file, JSON.stringify({ enabledPlugins: { "pd-review@packdeck": false } }));
+    const before = agentTree(home);
+    closed([file], () => {
+      const snapshot = read();
+      expectReadError(snapshot.settingsError ?? "", file);
+      assert.deepEqual(snapshot.dedupe.grokFallbacks.filter((entry) => entry.leaked).map((entry) => entry.slug), ["pd-other"]);
+      assert.ok(!snapshot.dedupe.warnings.some((w) => w.code === "claude-fallback-plugin" && w.message.includes("pd-review")));
+    });
+    assert.deepEqual(agentTree(home), before);
+  }
+});
+
 // A moved copy is still on only when the same agent can be shown to load a second copy.
 test("bounded check: Library does not count a settings-locked copy as loading elsewhere", { skip: readsEverything }, (t) => {
   const home = scratchFolder(t, "packdeck-library-moved-");

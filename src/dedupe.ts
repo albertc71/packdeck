@@ -9,14 +9,14 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { buildInstalledInventory, normalizePath, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { buildInstalledInventory, normalizePath, readJsonSettings, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
@@ -1412,9 +1412,11 @@ export function readClaudePdPlugins(claudeHome: string): { enabled: Set<string>;
   const explicitlyFalse = new Set<string>();
 
   for (const settingsFile of [path.join(claudeHome, "settings.json"), path.join(claudeHome, "settings.local.json")]) {
-    if (!fs.existsSync(settingsFile)) continue;
+    if (!readingLibrary() && !fs.existsSync(settingsFile)) continue;
     try {
-      const parsed = JSON.parse(fs.readFileSync(settingsFile, "utf8")) as { enabledPlugins?: Record<string, unknown> };
+      const parsed: Record<string, unknown> = readingLibrary() ? readJsonSettings(settingsFile) : JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+      // Local settings can override the main file, so an earlier enablement cannot survive an unreadable override.
+      if (unreadInLibrary(settingsFile)) enabled.clear();
       if (parsed?.enabledPlugins && typeof parsed.enabledPlugins === "object") {
         for (const [id, value] of Object.entries(parsed.enabledPlugins)) {
           const slug = id.split("@")[0];
@@ -2493,6 +2495,7 @@ export function evaluateGrokFallbacks(
   const grokDisabled = safeArray("plugins", "disabled");
   const settingsUnknown = unreadInLibrary(grokConfig);
   const claudePd = readClaudePdPlugins(homes.claude);
+  const unknownOverrides = ["settings.json", "settings.local.json"].some((name) => unreadInLibrary(path.join(homes.claude, name)));
 
   const recordedSet = new Set(recordedSlugs.filter(isPluginSlug));
   const sourcesBySlug = new Map<string, Set<GrokFallbackStatus["sources"][number]>>();
@@ -2521,7 +2524,7 @@ export function evaluateGrokFallbacks(
     const foreign = !recordedSet.has(slug) && fs.lstatSync(grokFolder, { throwIfNoEntry: false }) !== undefined;
     // An unmanaged folder remains a confirmed finding, independent of the fallback lists.
     if (settingsUnknown && !foreign) continue;
-    const claudeCouldLeak = sources.has("claude-enabled") || sources.has("claude-installed");
+    const claudeCouldLeak = sources.has("claude-enabled") || (!unknownOverrides && sources.has("claude-installed"));
     const leaked = !foreign && (
       (desired === "disabled" && claudeCouldLeak && !inGrokDisabled) ||
       (inGrokEnabled && inGrokDisabled) ||
@@ -2786,13 +2789,15 @@ export function loadedPlugins(
     .map((dest) => path.basename(dest));
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
-  const agySettings = (readJsonSafe(path.join(homes.gemini, "config.json"), [], "antigravity", homes.userHome ?? "")?.plugins ?? {}) as Record<string, unknown>;
+  const config = path.join(homes.gemini, "config.json");
+  const agyConfig = readingLibrary() ? readJsonSettings(config) : readJsonSafe(config, [], "antigravity", homes.userHome ?? "");
+  const agySettings = (agyConfig?.plugins ?? {}) as Record<string, unknown>;
   const agyDisabled = (slug: string) => agySettings[slug] === false || (agySettings[slug] as { enabled?: unknown } | undefined)?.enabled === false;
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const places: Record<CopyHarness, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
     claude: { root: generated, loads: (_, on) => on },
     codex: { root: generated, loads: (_, on) => on },
-    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !agyDisabled(slug) },
+    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && !agyDisabled(slug) },
     grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
   };
   const plugins = COPY_HARNESSES

@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { chooseFilter, setup, waitForDom } from "./panel-setup.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
+import { defaultHomes } from "../src/paths.ts";
 import { agentName } from "../src/harness-registry.ts";
 
 test("Third-party plugins and Instructions tabs render read-only data, drift diffs, and palette links", async (t) => {
@@ -766,3 +767,19 @@ for (const [tab, label, item] of [["hooks", "Filter hooks by status", "npm run v
     assert.match(content(), /External off/);
   });
 }
+
+// A system skill is protected from bulk switches, not from its own supported Codex switch.
+test("Library keeps a readable system skill switch in By agent / pack", async (t) => {
+  const { doc, nav, button } = await setup(t, undefined, (root) => {
+    const homes = defaultHomes(root);
+    const dir = path.join(homes.codex, "skills/.system/review");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "SKILL.md"), "---\nname: review\ndescription: Review the patch.\n---\n");
+    return { homes };
+  });
+  nav("library");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:installed:codex"]')!.click();
+  const control = button("Switch review");
+  assert.equal(control.disabled, false);
+  assert.equal(control.getAttribute("aria-checked"), "true");
+});
