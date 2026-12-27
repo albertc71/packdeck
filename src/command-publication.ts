@@ -43,9 +43,13 @@ function grokId(folder: string, slug: string): string {
   return `user/${hash}/${slug}`;
 }
 
+// A switch writes through a link at an agent's own folder, so its settings and copies are read where that link leads.
+// readUnder still refuses a link below it.
+const ownFolder = (homes: Homes, agent: Recipient) => realPath(homes[agent]);
+
 function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string) => boolean {
   if (homes.inactiveAgents?.includes(agent)) return () => false;
-  const base = homes[agent];
+  const base = ownFolder(homes, agent);
   const settings = path.join(base, agent === "claude" ? "settings.json" : "config.toml");
   const text = decoder.decode(readUnder(base, settings, 8 << 20));
   const marketplace = path.join(home, "generated", "marketplace");
@@ -74,9 +78,8 @@ function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string
     if (enabled.has(slug)) return true;
     // Only an explicit name suppresses Claude inheritance. A full ID still loses to an inherited disable.
     if (!imported) {
-      const { userHome } = resolveHarnessHomes(homes);
-      const file = path.join(userHome, ".claude", "settings.json");
-      fallback ??= table(JSON.parse(decoder.decode(readUnder(userHome, file, 8 << 20)) || "{}").enabledPlugins);
+      const claude = realPath(path.join(resolveHarnessHomes(homes).userHome, ".claude"));
+      fallback ??= table(JSON.parse(decoder.decode(readUnder(claude, path.join(claude, "settings.json"), 8 << 20)) || "{}").enabledPlugins);
       const matches = Object.entries(fallback).filter(([key]) => key.split("@")[0] === slug).map(([, value]) => value);
       if (matches.includes(false)) return false;
       if (matches.includes(true)) return true;
@@ -109,10 +112,11 @@ function installedCodexReader(base: string, slug: string): ReadFile | undefined 
 }
 
 function grokReader(homes: Homes, home: string, slug: string): ReadFile {
-  const folder = path.join(homes.grok, "plugins", slug);
+  const base = ownFolder(homes, "grok");
+  const folder = path.join(base, "plugins", slug);
   const { custody, recorded } = grokCustodyOf(home, folder);
   if (!sameCustody(custody, recorded)) throw new Error("Unverified Grok publication");
-  return (file) => readUnder(homes.grok, path.join(folder, file), SOURCE_LIMITS.bytes);
+  return (file) => readUnder(base, path.join(folder, file), SOURCE_LIMITS.bytes);
 }
 
 // Only the publisher's record binds a command to the pack or individual member that won its name.
@@ -216,7 +220,7 @@ export function commandPublications(homes: Homes, home: string, packs: PackRecor
           settings.set(agent, enabled);
         }
         if (!enabled(slug)) continue;
-        const own = agent === "grok" ? grokReader(homes, home, slug) : agent === "codex" ? installedCodexReader(homes.codex, slug) : undefined;
+        const own = agent === "grok" ? grokReader(homes, home, slug) : agent === "codex" ? installedCodexReader(ownFolder(homes, "codex"), slug) : undefined;
         if (!selected && !own) continue;
         copies(profile, agent, own ?? (market ??= publishedPluginReader(home, slug)), receive, unverified, agent === "codex" && own ? retained : undefined);
       } catch {
@@ -232,9 +236,10 @@ export function projectedCommands(homes: Homes, profile: Profile, preview: Profi
     if (agent === "grok") {
       // The switch enables the name and removes its name disable, but never edits a full user ID.
       const slug = pluginSlug(profile.name);
-      const text = readUnder(homes.grok, path.join(homes.grok, "config.toml"), 8 << 20);
+      const base = ownFolder(homes, "grok");
+      const text = readUnder(base, path.join(base, "config.toml"), 8 << 20);
       const disabled = selectors(table(parse(decoder.decode(text)).plugins).disabled);
-      if (disabled.has(grokId(path.join(homes.grok, "plugins", slug), slug))) continue;
+      if (disabled.has(grokId(path.join(base, "plugins", slug), slug))) continue;
     }
     copies(profile, agent, (file) => preview.files.get(file), receive, () => { throw new Error("Incomplete command preview"); });
   }
