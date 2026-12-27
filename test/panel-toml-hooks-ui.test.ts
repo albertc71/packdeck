@@ -1,0 +1,178 @@
+// Intent: parted Grok Build and read-only Codex config.toml hooks show their true matcher across Card Grid,
+// Compact List, Coverage Matrix, and Hook Inspector, with no switch on read-only Codex entries and only the
+// selected declaration in Source.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { hookStatusLabel } from "../desktop/src/panel/hub-shared.ts";
+import type { HookRecord } from "../src/types.ts";
+import { chooseFilter, setup, waitForDom } from "./panel-setup.ts";
+
+function makeReadOnlyHook(status: HookRecord["states"][number]["status"]): HookRecord {
+  return {
+    id: "codex:config.toml:PreToolUse:12345678",
+    name: "PreToolUse:Read:npm run docs",
+    kind: "command",
+    storage: "inline-toml",
+    sourceKind: "installed",
+    rootId: "codex",
+    packId: "installed:codex",
+    event: "PreToolUse",
+    rawEvent: "PreToolUse",
+    matcher: "Read",
+    command: "npm run docs",
+    sourceFile: "/tmp/codex/config.toml",
+    relativePath: "config.toml",
+    harnesses: ["codex"],
+    states: [{ harness: "codex", status, canToggle: false, mode: "read-only" }],
+    sha256: "0".repeat(64),
+    duplicateStatus: { status: "unique" },
+  };
+}
+
+test("hookStatusLabel distinguishes Read-only from Off and External off", () => {
+  assert.equal(hookStatusLabel(makeReadOnlyHook("read-only")), "Read-only");
+  assert.equal(hookStatusLabel(makeReadOnlyHook("off-external")), "External off");
+  assert.equal(hookStatusLabel(makeReadOnlyHook("off-packdeck")), "Off");
+  assert.equal(hookStatusLabel(makeReadOnlyHook("on")), "On");
+});
+
+test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-only Codex config.toml hooks cleanly", async (t) => {
+  const { dir, doc, button, refresh } = await setup(t, undefined, (root) => ({
+    homes: {
+      packdeck: path.join(root, "packdeck"),
+      claude: path.join(root, "claude"),
+      codex: path.join(root, "codex"),
+      gemini: path.join(root, "gemini"),
+      grok: path.join(root, "grok"),
+      skillRoots: [],
+      userHome: root,
+    },
+  }));
+
+  const grokConfig = [
+    "[[hooks.PreToolUse]]",
+    'matcher = "Bash"',
+    "",
+    "[ui]",
+    'theme = "dark"',
+    "",
+    "[[hooks.PreToolUse.hooks]]",
+    'type = "command"',
+    'command = "npm run audit"',
+    "",
+    "[[hooks.PostToolUse]]",
+    'matcher = "Edit"',
+    "[[hooks.PostToolUse.hooks]]",
+    'type = "command"',
+    'command = "npm run lint"',
+    "",
+  ].join("\n");
+  const codexConfig = [
+    "[mcp_servers.secret]",
+    'command = "secret-mcp"',
+    "",
+    "[[hooks.PreToolUse]]",
+    'matcher = "Read"',
+    "",
+    "[ui]",
+    'theme = "dark"',
+    "",
+    "[[hooks.PreToolUse.hooks]]",
+    'type = "command"',
+    'command = "npm run docs"',
+    "",
+  ].join("\n");
+  const codexJson = JSON.stringify({
+    hooks: {
+      SessionStart: [{ hooks: [{ type: "command", command: "npm run start" }] }],
+    },
+  });
+
+  fs.writeFileSync(path.join(dir, "grok", "config.toml"), grokConfig);
+  fs.writeFileSync(path.join(dir, "codex", "config.toml"), codexConfig);
+  fs.writeFileSync(path.join(dir, "codex", "hooks.json"), codexJson);
+
+  refresh();
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  await waitForDom(doc, "parted hooks rendered", () => doc.querySelector('.hook-card[data-hook-id="grok:config.toml:PreToolUse[0].hooks[0]"]'));
+
+  // Card Grid: Grok parted hook has group 0 ID, Bash matcher, and a switch; Codex config hook is Read-only with no switch.
+  const grokCard = doc.querySelector<HTMLElement>('.hook-card[data-hook-id="grok:config.toml:PreToolUse[0].hooks[0]"]')!;
+  assert.match(grokCard.textContent!, /PreToolUse:Bash:npm run audit/);
+  assert.equal(grokCard.querySelectorAll('[role="switch"]').length, 1);
+
+  const codexTomlCard = [...doc.querySelectorAll<HTMLElement>(".hook-card")].find((el) => el.textContent?.includes("npm run docs"))!;
+  assert.ok(codexTomlCard, "Codex config.toml card rendered");
+  assert.match(codexTomlCard.textContent!, /PreToolUse:Read:npm run docs/);
+  assert.match(codexTomlCard.textContent!, /Read-only/);
+  assert.equal(codexTomlCard.querySelectorAll('[role="switch"]').length, 0);
+
+  const codexJsonCard = [...doc.querySelectorAll<HTMLElement>(".hook-card")].find((el) => el.textContent?.includes("npm run start"))!;
+  assert.ok(codexJsonCard, "Codex hooks.json card still rendered");
+  assert.equal(codexJsonCard.querySelectorAll('[role="switch"]').length, 1);
+
+  // Hook Inspector for Grok parted hook shows Matcher Bash.
+  grokCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
+  await waitForDom(doc, "Grok inspector overview", () => doc.querySelector('[data-testid="hook-overview"]'));
+  assert.match(doc.querySelector('[data-testid="hook-overview"]')!.textContent!.replace(/\s+/g, " "), /Matcher Bash/);
+  button("Close inspector").click();
+  await waitForDom(doc, "Grok inspector closed", () => !doc.querySelector(".inspector-drawer"));
+
+  // Hook Inspector for Codex config.toml hook shows Matcher Read, Read-only with no switch, and isolated Source.
+  codexTomlCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
+  await waitForDom(doc, "Codex inspector overview", () => doc.querySelector('[data-testid="hook-overview"]'));
+  const drawer = doc.querySelector(".inspector-drawer")!;
+  assert.match(doc.querySelector('[data-testid="hook-overview"]')!.textContent!.replace(/\s+/g, " "), /Matcher Read/);
+  assert.match(drawer.textContent!, /Read-only/);
+  assert.equal(drawer.querySelectorAll('[role="switch"]').length, 0);
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="inspector-tab:source"]')!.click();
+  await waitForDom(doc, "Codex hook source loaded", () => doc.querySelector(".inspector-drawer pre")?.textContent?.includes("npm run docs"));
+  const sourceText = doc.querySelector(".inspector-drawer pre")!.textContent!;
+  assert.match(sourceText, /matcher = "Read"/);
+  assert.match(sourceText, /npm run docs/);
+  assert.doesNotMatch(sourceText, /\[ui\]|mcp_servers/);
+  button("Close inspector").click();
+  await waitForDom(doc, "Codex inspector closed", () => !doc.querySelector(".inspector-drawer"));
+
+  // Compact List preserves titles and omits the switch on the read-only Codex config.toml row.
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
+  await waitForDom(doc, "compact list rendered", () => doc.querySelector('tr[data-hook-id="grok:config.toml:PreToolUse[0].hooks[0]"]'));
+  const codexRow = [...doc.querySelectorAll<HTMLElement>("tr[data-hook-id]")].find((el) => el.textContent?.includes("npm run docs"))!;
+  assert.ok(codexRow);
+  assert.match(codexRow.textContent!, /Read-only/);
+  assert.equal(codexRow.querySelectorAll('[role="switch"]').length, 0);
+
+  // Coverage Matrix lists the parted Grok hook and shows the Codex config.toml hook as Read-only.
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
+  await waitForDom(doc, "matrix rendered", () => doc.querySelector('[data-matrix-row="grok:config.toml:PreToolUse[0].hooks[0]"]'));
+  const codexMatrixRow = [...doc.querySelectorAll<HTMLElement>('[data-matrix-row-kind="hook"]')].find((el) => el.textContent?.includes("npm run docs"))!;
+  assert.ok(codexMatrixRow);
+  assert.match(codexMatrixRow.textContent!, /PreToolUse:Read:npm run docs/);
+  const codexMatrixCell = codexMatrixRow.querySelector<HTMLElement>('td[data-matrix-state="read-only"]')!;
+  assert.ok(codexMatrixCell, "Codex config.toml matrix cell has read-only state");
+  assert.equal(codexMatrixCell.querySelector("button"), null);
+  assert.equal(codexMatrixCell.textContent?.trim(), "Read");
+
+  // Filtering by Off status in Hooks view shows an off hook and hides the read-only Codex config.toml hook.
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:grid"]')!.click();
+  await waitForDom(doc, "grid restored", () => doc.querySelector(".hook-card"));
+  fs.writeFileSync(path.join(dir, "grok", "disabled-hooks"), "config.toml:PostToolUse[0].hooks[0]\n");
+  refresh();
+  await waitForDom(doc, "disabled Grok hook reflected", () => {
+    const lintCard = [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes("npm run lint"));
+    return doc.querySelector('#app[aria-busy="false"]') && lintCard?.textContent?.includes("External off");
+  });
+  await chooseFilter(doc, "Filter hooks by status", "off");
+  await waitForDom(doc, "Off filter shows only off hooks", () => {
+    const cards = [...doc.querySelectorAll(".hook-card")];
+    return cards.some((el) => el.textContent?.includes("npm run lint"))
+      && !cards.some((el) => el.textContent?.includes("npm run docs"));
+  });
+  const offCards = [...doc.querySelectorAll(".hook-card")];
+  assert.equal(offCards.some((el) => el.textContent?.includes("npm run lint")), true);
+  assert.equal(offCards.some((el) => el.textContent?.includes("npm run docs")), false);
+});

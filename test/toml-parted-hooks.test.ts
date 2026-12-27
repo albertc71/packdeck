@@ -1,0 +1,433 @@
+// Intent: a hook in Grok Build's or Codex's config.toml keeps its group's matcher and place when another table
+// stands between the group and the hook, and Codex inline config.toml hooks appear read-only alongside hooks.json
+// without switches, automatic deduplication, or exposing unrelated settings.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { hookReads } from "../src/hooks.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { parseTomlHooks } from "../src/toml-edit.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+function write(file: string, text: string, mode?: number): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text, mode !== undefined ? { mode } : undefined);
+}
+
+let restoreSearch = () => {};
+
+function openEnv(t: TestContext) {
+  const root = scratchFolder(t, "packdeck-toml-parted-");
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  for (const name of ["sh", "node", "echo"]) writeExecutableStandIn(bin, name);
+  restoreSearch();
+  restoreSearch = scopeExecutableSearch(bin);
+  t.after(restoreSearch);
+  const homes = defaultHomes(home);
+  for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+  const engine = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: entityAllowRoots(homes),
+    registerWithCli: false,
+  });
+  const panel = createPanelRequests(engine);
+  return { root, home, bin, homes, engine, panel };
+}
+
+function* interleavings<T>(streams: readonly (readonly T[])[]): Generator<T[]> {
+  const active = streams.map((stream, index) => ({ index, stream })).filter(({ stream }) => stream.length > 0);
+  if (active.length === 0) {
+    yield [];
+    return;
+  }
+  for (const { index, stream } of active) {
+    const next = streams.map((s, i) => (i === index ? s.slice(1) : s));
+    for (const rest of interleavings(next)) yield [stream[0]!, ...rest];
+  }
+}
+
+// Formal Rule 1 (bounded check, 168 interleavings):
+// For every TOML hook file interleaving two event group sequences (PreToolUse with two groups and sibling hooks,
+// PostToolUse with one group and hook) with an unrelated table, each nested hook keeps the matcher, enforced flag,
+// groupIndex, hookIndex, and group-key map of the most recent [[hooks.<Event>]] group for its event.
+test("bounded check: parseTomlHooks preserves group matcher, enforced, indices, and grouped keys across all 168 interleavings of two events and an unrelated table", () => {
+  const preStream = [
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\nenforced = true\n',
+    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run audit"\n',
+    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run test"\n',
+    '[[hooks.PreToolUse]]\nmatcher = "Edit"\n',
+    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run check"\n',
+  ];
+  const postStream = [
+    '[[hooks.PostToolUse]]\nmatcher = "Write"\n',
+    '[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "npm run lint"\n',
+  ];
+  const unrelatedStream = ['[ui]\ntheme = "dark"\n'];
+
+  const expected = new Map([
+    ["npm run audit", { event: "PreToolUse", matcher: "Bash", enforced: true, groupIndex: 0, hookIndex: 0 }],
+    ["npm run test", { event: "PreToolUse", matcher: "Bash", enforced: true, groupIndex: 0, hookIndex: 1 }],
+    ["npm run check", { event: "PreToolUse", matcher: "Edit", enforced: undefined, groupIndex: 1, hookIndex: 0 }],
+    ["npm run lint", { event: "PostToolUse", matcher: "Write", enforced: undefined, groupIndex: 0, hookIndex: 0 }],
+  ]);
+
+  let count = 0;
+  for (const sequence of interleavings([preStream, postStream, unrelatedStream])) {
+    count += 1;
+    const text = sequence.join("\n");
+    const parsed = parseTomlHooks(text);
+    assert.equal(parsed.length, 4, `case #${count}`);
+    for (const [cmd, want] of expected) {
+      const actual = parsed.find((item) => item.command === cmd);
+      assert.ok(actual, `missing ${cmd} in case #${count}`);
+      assert.deepEqual(
+        {
+          event: actual.event,
+          matcher: actual.matcher,
+          enforced: actual.enforced,
+          groupIndex: actual.groupIndex,
+          hookIndex: actual.hookIndex,
+        },
+        want,
+        `${cmd} in case #${count}`,
+      );
+      assert.ok(actual.grouped, `grouped missing for ${cmd} in case #${count}`);
+      assert.equal(actual.grouped.group.get("matcher"), want.matcher, `grouped.group matcher for ${cmd} in case #${count}`);
+      assert.equal(actual.grouped.hook.get("command"), cmd, `grouped.hook command for ${cmd} in case #${count}`);
+    }
+  }
+  assert.equal(count, 168);
+});
+
+test("bounded check: subtables under hooks.<Event> and hooks.<Event>.hooks bind to their TOML owner across intervening tables (23 placements)", () => {
+  const base = [
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
+    "[ui]\n",
+    '[[hooks.PreToolUse.hooks]]\ntype = "http"\nurl = "https://example.test/a"\n',
+    '[[hooks.PostToolUse]]\nmatcher = "Write"\n',
+    '[[hooks.PostToolUse.hooks]]\ntype = "http"\nurl = "https://example.test/p"\n',
+    "[tui]\n",
+    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run second"\n',
+    '[[hooks.PreToolUse]]\nmatcher = "Edit"\n',
+    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run third"\n',
+  ];
+
+  let cases = 0;
+  // Place [hooks.PreToolUse.env] at every valid spot after G0 (index 1..9); slots 1..7 belong to G0, slots 8..9 to G1.
+  for (let at = 1; at <= base.length; at += 1) {
+    cases += 1;
+    const parts = [...base.slice(0, at), '[hooks.PreToolUse.env]\nFOO = "1"\n', ...base.slice(at)];
+    const parsed = parseTomlHooks(parts.join("\n"));
+    const first = parsed.find((item) => item.url === "https://example.test/a")!;
+    const second = parsed.find((item) => item.command === "npm run second")!;
+    const third = parsed.find((item) => item.command === "npm run third")!;
+    const post = parsed.find((item) => item.url === "https://example.test/p")!;
+    const inG0 = at <= 7;
+    assert.equal(first.grouped!.group.has("env"), inG0, `group env at ${at}: first`);
+    assert.equal(second.grouped!.group.has("env"), inG0, `group env at ${at}: second`);
+    assert.equal(third.grouped!.group.has("env"), !inG0, `group env at ${at}: third`);
+    assert.equal(post.grouped!.group.has("env"), false, `group env at ${at}: post`);
+  }
+
+  // Place [hooks.PreToolUse.hooks.env] at every spot after H0a (index 3..9); slots 3..6 bind to H0a, slot 7 to H0b,
+  // slot 8 sits on G1 before H1a (recorded on G1's group map), and slot 9 binds to H1a.
+  for (let at = 3; at <= base.length; at += 1) {
+    cases += 1;
+    const parts = [...base.slice(0, at), '[hooks.PreToolUse.hooks.env]\nBAR = "2"\n', ...base.slice(at)];
+    const parsed = parseTomlHooks(parts.join("\n"));
+    const first = parsed.find((item) => item.url === "https://example.test/a")!;
+    const second = parsed.find((item) => item.command === "npm run second")!;
+    const third = parsed.find((item) => item.command === "npm run third")!;
+    const post = parsed.find((item) => item.url === "https://example.test/p")!;
+    assert.equal(first.grouped!.hook.has("env"), at <= 6, `hook env at ${at}: first`);
+    assert.equal(second.grouped!.hook.has("env"), at === 7, `hook env at ${at}: second`);
+    assert.equal(third.grouped!.group.has("hooks.env"), at === 8, `hook env at ${at}: third group`);
+    assert.equal(third.grouped!.hook.has("env"), at === 9, `hook env at ${at}: third`);
+    assert.equal(post.grouped!.hook.has("env"), false, `hook env at ${at}: post`);
+  }
+
+  // Place [hooks.PreToolUse.hooks.headers] after H0a across intervening [ui]/PostToolUse/[tui] (slots 3..6), after H0b (slot 7),
+  // before H1a on G1 (slot 8, no nested hook yet), and after H1a (slot 9).
+  for (let at = 3; at <= base.length; at += 1) {
+    cases += 1;
+    const parts = [...base.slice(0, at), '[hooks.PreToolUse.hooks.headers]\nX-Hook = "yes"\n', ...base.slice(at)];
+    const parsed = parseTomlHooks(parts.join("\n"));
+    const first = parsed.find((item) => item.url === "https://example.test/a")!;
+    const second = parsed.find((item) => item.command === "npm run second")!;
+    const third = parsed.find((item) => item.command === "npm run third")!;
+    const post = parsed.find((item) => item.url === "https://example.test/p")!;
+    assert.deepEqual(first.headers, at <= 6 ? { "X-Hook": "yes" } : undefined, `headers at ${at}: first`);
+    assert.deepEqual(second.headers, at === 7 ? { "X-Hook": "yes" } : undefined, `headers at ${at}: second`);
+    assert.deepEqual(third.headers, at === 9 ? { "X-Hook": "yes" } : undefined, `headers at ${at}: third`);
+    assert.equal(post.headers, undefined, `headers at ${at}: post`);
+  }
+  // Orphan [[hooks.PreToolUse.hooks]] before any [[hooks.PreToolUse]] stays ungrouped with sequential hookIndex.
+  const orphan = parseTomlHooks([
+    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo orphan-0"\n',
+    "[ui]\n",
+    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo orphan-1"\n',
+  ].join("\n"));
+  assert.equal(orphan.length, 2);
+  assert.deepEqual(
+    orphan.map((item) => [item.command, item.matcher, item.groupIndex, item.hookIndex, item.grouped]),
+    [
+      ["echo orphan-0", "", 0, 0, undefined],
+      ["echo orphan-1", "", 0, 1, undefined],
+    ],
+  );
+  assert.equal(cases, 9 + 7 + 7);
+});
+
+test("Grok Build parted config.toml hooks keep their IDs and toggle only their own disabled-hooks line", (t) => {
+  const { homes, engine } = openEnv(t);
+  const configFile = path.join(homes.grok, "config.toml");
+  const disabledFile = path.join(homes.grok, "disabled-hooks");
+  const savedDisabled = "# personal choices\nconfig.toml:PreToolUse[0].hooks[1]\n";
+  write(disabledFile, savedDisabled);
+
+  const a = '[[hooks.PreToolUse]]\nmatcher = "Bash"\n';
+  const h1 = '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run audit"\n';
+  const h2 = '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run test"\n';
+  const b = '[[hooks.PreToolUse]]\nmatcher = "Edit"\n';
+  const h3 = '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run check"\n';
+  const pg = '[[hooks.PostToolUse]]\nmatcher = "Write"\n';
+  const ph = '[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "npm run lint"\n';
+
+  const adjacentText = [a, h1, h2, b, h3, pg, ph, "[ui]\n", "[tui]\n"].join("\n");
+  const apartText = [a, "[ui]\n", h1, pg, h2, b, ph, "[tui]\n", h3].join("\n");
+
+  const summary = () =>
+    engine
+      .hooks({ harness: "grok" })
+      .map(({ id, event, matcher, groupIndex, hookIndex, command, states, sha256 }) => ({
+        id,
+        event,
+        matcher,
+        groupIndex,
+        hookIndex,
+        command,
+        states,
+        sha256,
+      }))
+      .sort((x, y) => (x.command ?? "").localeCompare(y.command ?? ""));
+
+  write(configFile, adjacentText);
+  const adjacent = summary();
+  write(configFile, apartText);
+  const apart = summary();
+  assert.deepEqual(apart, adjacent);
+  assert.equal(new Set(apart.map((row) => row.id)).size, 4);
+  assert.deepEqual(
+    apart.map((row) => [row.command, row.id, row.matcher, row.states[0].status]),
+    [
+      ["npm run audit", "grok:config.toml:PreToolUse[0].hooks[0]", "Bash", "on"],
+      ["npm run check", "grok:config.toml:PreToolUse[1].hooks[0]", "Edit", "on"],
+      ["npm run lint", "grok:config.toml:PostToolUse[0].hooks[0]", "Write", "on"],
+      ["npm run test", "grok:config.toml:PreToolUse[0].hooks[1]", "Bash", "off-external"],
+    ],
+  );
+
+  engine.toggleHook("grok:config.toml:PreToolUse[0].hooks[0]", false);
+  assert.equal(fs.readFileSync(disabledFile, "utf8"), `${savedDisabled}config.toml:PreToolUse[0].hooks[0]\n`);
+  assert.equal(fs.readFileSync(configFile, "utf8"), apartText);
+  const afterOff = summary();
+  assert.equal(afterOff.find((r) => r.id === "grok:config.toml:PreToolUse[0].hooks[0]")!.states[0].status, "off-packdeck");
+  assert.equal(afterOff.find((r) => r.id === "grok:config.toml:PreToolUse[0].hooks[1]")!.states[0].status, "off-external");
+  assert.equal(afterOff.find((r) => r.id === "grok:config.toml:PreToolUse[1].hooks[0]")!.states[0].status, "on");
+  assert.equal(afterOff.find((r) => r.id === "grok:config.toml:PostToolUse[0].hooks[0]")!.states[0].status, "on");
+
+  engine.toggleHook("grok:config.toml:PreToolUse[0].hooks[0]", true);
+  assert.equal(fs.readFileSync(disabledFile, "utf8"), savedDisabled);
+  assert.equal(fs.readFileSync(configFile, "utf8"), apartText);
+  assert.deepEqual(summary(), apart);
+});
+
+test("Grok Build parted direct-script hook stands by for its true matcher and stays plain when its group has an env subtable", { skip: process.platform === "win32" && "direct shebang standby is POSIX-only" }, (t) => {
+  const { root, homes, panel } = openEnv(t);
+  const scriptText = "#!/usr/bin/env node\nprocess.exit(0);\n";
+  const packDir = path.join(root, "guard");
+  write(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  write(
+    path.join(packDir, "hooks", "hooks.json"),
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: '"${CLAUDE_PLUGIN_ROOT}/check.mjs"' }] },
+          { hooks: [{ type: "command", command: '"${CLAUDE_PLUGIN_ROOT}/check.mjs"' }] },
+        ],
+      },
+    }),
+  );
+  write(path.join(packDir, "check.mjs"), scriptText, 0o755);
+  const ownScript = path.join(homes.userHome!, "check.mjs");
+  write(ownScript, scriptText, 0o755);
+
+  panel["packdeck.add"]({ source: packDir, folders: [] });
+  for (const { id, approvalHash } of panel["packdeck.hooks.list"]({ sourceKind: "library" })) {
+    panel["packdeck.part.allow"]({ id, hash: approvalHash! });
+  }
+  panel["packdeck.profile.create"]({ name: "Work" });
+  panel["packdeck.profile.add"]({ name: "Work", pack: "guard" });
+
+  // Parted Bash group in Grok config.toml stands by for Bash only, never for *.
+  write(
+    path.join(homes.grok, "config.toml"),
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n\n[ui]\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(`"${ownScript}"`)}\n`,
+  );
+  // Same parted hook in Codex config.toml is read-only and must not cause automatic deduplication or standby for Codex.
+  write(
+    path.join(homes.codex, "config.toml"),
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n\n[ui]\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(`"${ownScript}"`)}\n`,
+  );
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+  const libHooks = panel["packdeck.hooks.list"]({ sourceKind: "library" });
+  const bashHook = libHooks.find((h) => h.matcher === "Bash")!;
+  const anyHook = libHooks.find((h) => h.matcher === "")!;
+  assert.equal(bashHook.duplicateStatus.status, "standby-duplicate");
+  assert.deepEqual(bashHook.duplicateStatus.harnesses, ["grok"]);
+  assert.equal(anyHook.duplicateStatus.status, "unique");
+
+  // Adding [hooks.PreToolUse.env] between the group and hook keeps Grok's pack copy plain (alwaysRuns false).
+  write(
+    path.join(homes.grok, "config.toml"),
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[hooks.PreToolUse.env]\nPATH = "/nowhere"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(`"${ownScript}"`)}\n`,
+  );
+  panel["packdeck.dedupe"]({ fix: true });
+  const grokPlugin = JSON.parse(fs.readFileSync(path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json"), "utf8"));
+  const bashCmd = grokPlugin.hooks.PreToolUse.find((g: { matcher?: string }) => g.matcher === "Bash").hooks[0].command as string;
+  assert.equal(bashCmd.includes("&& exit;"), false);
+});
+
+// Formal Rule 2 (bounded check, 4 declaration shapes x 2 switch directions):
+// Every Codex config.toml inline hook beside hooks.json and unrelated settings is listed as read-only without
+// affecting hooks.json or deduplication, returns only that hook's declaration on readHook, and refuses both
+// switch directions while keeping config.toml and hooks.json byte-for-byte unchanged.
+test("bounded check: Codex config.toml inline hooks stay read-only, isolated on read, and separate from hooks.json across all 4 TOML declaration shapes", (t) => {
+  const { homes, engine } = openEnv(t);
+  const configFile = path.join(homes.codex, "config.toml");
+  const jsonFile = path.join(homes.codex, "hooks.json");
+  const localScript = path.join(homes.codex, "checks", "codex-guard.mjs");
+  write(localScript, "process.exit(0);\n");
+
+  const jsonText = `${JSON.stringify({
+    hooks: {
+      SessionStart: [{ hooks: [{ type: "command", command: "npm run start" }] }],
+    },
+  }, null, 2)}\n`;
+  write(jsonFile, jsonText);
+
+  const unrelatedPrefix = 'model = "gpt-5"\n\n[mcp_servers.secret]\ncommand = "secret-mcp"\n[mcp_servers.secret.env]\nAPI_KEY = "do-not-expose"\n\n';
+  const kimiEntry = '[[hooks]]\nevent = "PreToolUse"\nmatcher = "Bash"\ncommand = "echo kimi-ignored"\n\n';
+
+  const shapes: Array<{
+    name: string;
+    toml: string;
+    expected: Array<{ command: string; event: string; matcher: string; groupIndex: number; hookIndex: number; forbid: RegExp }>;
+  }> = [
+    {
+      name: "nested parted across [ui], [tui], and PostToolUse",
+      toml: [
+        unrelatedPrefix,
+        kimiEntry,
+        '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
+        '[ui]\ntheme = "dark"\n',
+        '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run audit:codex"\n',
+        '[[hooks.PostToolUse]]\nmatcher = "Write"\n',
+        '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run test:codex"\n',
+        '[[hooks.PreToolUse]]\nmatcher = "Edit"\n',
+        '[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "npm run lint:codex"\n',
+        '[tui]\ncompact = true\n',
+        '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run check:codex"\n',
+      ].join("\n"),
+      expected: [
+        { command: "npm run audit:codex", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|npm run test:codex|npm run lint:codex|npm run check:codex/ },
+        { command: "npm run test:codex", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 1, forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|npm run audit:codex|npm run lint:codex|npm run check:codex/ },
+        { command: "npm run check:codex", event: "PreToolUse", matcher: "Edit", groupIndex: 1, hookIndex: 0, forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|npm run audit:codex|npm run lint:codex/ },
+        { command: "npm run lint:codex", event: "PostToolUse", matcher: "Write", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|npm run audit:codex|npm run check:codex/ },
+      ],
+    },
+    {
+      name: "nested adjacent with local script",
+      toml: [
+        unrelatedPrefix,
+        '[[hooks.PreToolUse]]\nmatcher = "Read"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node checks/codex-guard.mjs"\n',
+        '[ui]\ntheme = "light"\n',
+      ].join("\n"),
+      expected: [
+        { command: "node checks/codex-guard.mjs", event: "PreToolUse", matcher: "Read", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|mcp_servers|do-not-expose/ },
+      ],
+    },
+    {
+      name: "inline multi-entry hooks array",
+      toml: [
+        unrelatedPrefix,
+        '[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [\n  { type = "command", command = "npm run inline-one" },\n  { type = "command", command = "npm run inline-two" },\n]\n',
+        '[ui]\ntheme = "dark"\n',
+      ].join("\n"),
+      expected: [
+        { command: "npm run inline-one", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|mcp_servers|do-not-expose|npm run inline-two/ },
+        { command: "npm run inline-two", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 1, forbid: /\[ui\]|mcp_servers|do-not-expose|npm run inline-one/ },
+      ],
+    },
+    {
+      name: "direct command on [[hooks.<Event>]]",
+      toml: [
+        unrelatedPrefix,
+        '[[hooks.Stop]]\nmatcher = "Done"\ntype = "command"\ncommand = "npm run finish"\n',
+        '[ui]\ntheme = "dark"\n',
+      ].join("\n"),
+      expected: [
+        { command: "npm run finish", event: "Stop", matcher: "Done", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|mcp_servers|do-not-expose/ },
+      ],
+    },
+  ];
+
+  for (const shape of shapes) {
+    write(configFile, shape.toml);
+    const allCodex = engine.hooks({ harness: "codex" });
+    assert.equal(allCodex.some((h) => h.command === "echo kimi-ignored"), false, `${shape.name}: ignores Kimi [[hooks]]`);
+    const jsonRow = allCodex.find((h) => h.relativePath === "hooks.json");
+    assert.ok(jsonRow, `${shape.name}: keeps hooks.json row`);
+    assert.equal(jsonRow.command, "npm run start");
+    assert.equal(jsonRow.states[0].canToggle, true);
+    assert.equal(jsonRow.duplicateStatus.status, "unique");
+
+    const tomlRows = allCodex.filter((h) => h.relativePath === "config.toml");
+    assert.equal(tomlRows.length, shape.expected.length, shape.name);
+    for (const want of shape.expected) {
+      const row = tomlRows.find((h) => h.command === want.command);
+      assert.ok(row, `${shape.name}: missing ${want.command}`);
+      assert.deepEqual(
+        [row.event, row.matcher, row.groupIndex, row.hookIndex, row.storage, row.sourceKind],
+        [want.event, want.matcher, want.groupIndex, want.hookIndex, "inline-toml", "installed"],
+        `${shape.name}: ${want.command}`,
+      );
+      assert.equal(row.states[0].status, "read-only");
+      assert.equal(row.states[0].canToggle, false);
+      assert.equal(row.states[0].mode, "read-only");
+      assert.equal(row.duplicateStatus.status, "unique");
+
+      const read = engine.readHook(row.id);
+      assert.ok(read.content.includes(want.command), `${shape.name}: readHook includes command`);
+      assert.ok(read.content.includes(`matcher = "${want.matcher}"`), `${shape.name}: readHook includes matcher`);
+      assert.doesNotMatch(read.content, want.forbid, `${shape.name}: readHook hides unrelated settings and siblings`);
+      if (want.command === "node checks/codex-guard.mjs") {
+        assert.equal(read.scriptPath, fs.realpathSync(localScript));
+        assert.ok(hookReads(homes, homes.packdeck).scripts.includes(localScript));
+      }
+
+      for (const nextEnabled of [false, true]) {
+        assert.throws(() => engine.toggleHook(row.id, nextEnabled), /read-only/i, `${shape.name}: toggle ${nextEnabled}`);
+        assert.equal(fs.readFileSync(configFile, "utf8"), shape.toml);
+        assert.equal(fs.readFileSync(jsonFile, "utf8"), jsonText);
+      }
+    }
+  }
+});

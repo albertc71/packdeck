@@ -1344,12 +1344,16 @@ function readHttpHeadersFromSource(homes: Homes, home: string, hook: HookRecord)
     || hook.storage === "policy"
     || hook.sourceFile.toLowerCase().endsWith(".toml");
   if (isToml) {
-    const parsedToml = parseTomlHooks(text);
+    const allToml = parseTomlHooks(text);
+    const parsedToml = hook.rootId === "codex"
+      ? allToml.filter((item) => item.style === "grok-event-table")
+      : allToml;
     const rawEvent = hook.rawEvent ?? hook.event;
     const match = parsedToml.find(
       (item) => item.event === rawEvent
         && item.groupIndex === (hook.groupIndex ?? 0)
-        && item.hookIndex === (hook.hookIndex ?? 0),
+        && item.hookIndex === (hook.hookIndex ?? 0)
+        && (!hook.url || item.url === hook.url),
     ) ?? parsedToml.find((item) => item.event === rawEvent && item.url === hook.url);
     return match?.headers ? { ...match.headers } : {};
   }

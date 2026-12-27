@@ -495,6 +495,17 @@ function HookSwitchControl({ hook }: { hook: HookRecord }) {
     )
   }
 
+  const canDenyApproved = hook.sourceKind === "library" && hook.approvalStatus === "allowed"
+  if (!canToggle && !canDenyApproved) {
+    return (
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        <span className={`text-xs font-medium ${isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
+          {statusText}
+        </span>
+      </div>
+    )
+  }
+
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1.5">
       <span className={`text-xs font-medium ${isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
@@ -504,9 +515,9 @@ function HookSwitchControl({ hook }: { hook: HookRecord }) {
         checked={isOn}
         focusKey={`hook-switch:${hook.id}`}
         label={`Toggle hook ${hook.name}`}
-        disabled={state.busy || (!canToggle && !(hook.sourceKind === "library" && hook.approvalStatus === "allowed"))}
+        disabled={state.busy}
         onChange={() => {
-          if (hook.sourceKind === "library" && hook.approvalStatus === "allowed") {
+          if (canDenyApproved) {
             actions.denyHookPart(hook.id, hook.name)
             return
           }
