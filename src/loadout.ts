@@ -1926,7 +1926,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       if (uncertain.size) warnings.push({ scope: "library", message: `Could not verify command publication for ${profile.name} on ${[...uncertain].map(agentName).join(", ")}` });
     } else if (profile.members.some((m) => m.kind === "command" || (isWholePackMember(m) && partsByPack.get(m.packId)?.some((g) => g.commands.length)))) {
       try {
-        preview ??= profileFilePreview(home, homes, profiles, packs, approvals, inventory, switches);
+        preview ??= profileFilePreview(home, homes, profiles, packs, approvals, inventory, switches, readSettings);
         projectedCommands(homes, profile, preview(profile), receive);
       } catch {
         warnings.push({ scope: "library", message: `Could not preview the commands in ${profile.name}` });
