@@ -4,7 +4,7 @@ import path from "node:path";
 import { scanAgents } from "./agents.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, HOOK_ROOTS, isInterpreterName, normalizeHookEvent } from "./dedupe.ts";
+import { AGENT_ROOTS, comparableHookIdentity, HOOK_ROOTS, isInterpreterName } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, profileCopiesHeldOff, type SettingsReader } from "./harness-state.ts";
@@ -807,11 +807,14 @@ function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; 
   return { name, summary };
 }
 
-function hookIdentityKey(event: string, matcher: string | undefined, kind: string, target: string): string {
-  const normEvent = normalizeHookEvent(event || "hook");
-  const normMatcher = (matcher ?? "").trim().toLowerCase();
-  const normTarget = target.trim().replace(/\s+/g, " ").toLowerCase();
-  return `hook:${normEvent}:${normMatcher}:${kind}:${normTarget}`;
+function hookIdentityKey(
+  event: string,
+  matcher: string | undefined,
+  kind: string,
+  target: string,
+  argv?: readonly string[],
+): string {
+  return `hook:${comparableHookIdentity(event || "hook", (matcher ?? "").toLowerCase(), kind, target, null, null, "", null, argv).sha256}`;
 }
 
 function walkFilesWithWarnings(
@@ -1166,19 +1169,22 @@ function addWorkspaceHooksFromObject(
       hookList.forEach((item, hIdx) => {
         if (!item || typeof item !== "object" || Array.isArray(item)) return;
         const h = item as Record<string, unknown>;
-        const kind = typeof h.type === "string" ? h.type : typeof h.url === "string" ? "http" : "command";
+        const rawType = typeof h.type === "string" ? h.type.trim().toLowerCase() : "";
+        const kind = rawType || (typeof h.url === "string" ? "http" : "command");
         const command = typeof h.command === "string" ? h.command : undefined;
         const url = typeof h.url === "string" ? h.url : undefined;
         if (!command && !url) return;
-        const listed = command && Array.isArray(h.args) ? { argv: [command], explicitArgv: true } : {};
-        const display = safeHookDisplay({ kind, event, matcher, command, url, ...listed });
+        const argv = command && Array.isArray(h.args)
+          ? [command, ...h.args.filter((arg): arg is string => typeof arg === "string")]
+          : undefined;
+        const display = safeHookDisplay({ kind, event, matcher, command, url, ...(argv ? { argv, explicitArgv: true } : {}) });
         const target = command ?? (url ? redactUrlOrigin(url) : "");
         const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((command ?? "").split(/\s+/)[0] ?? "") });
         const safeBytes = Buffer.byteLength(safeJson, "utf8");
         for (const harness of readers) {
           pushToMap(entriesByHarness, harness, {
             id: `ws:${harness}:hook:${relDir}:${fileName}:${event}:${gIdx}:${hIdx}`,
-            identityKey: hookIdentityKey(event, matcher, kind, target),
+            identityKey: hookIdentityKey(event, matcher, kind, target, argv),
             kind: "hook",
             name: display.name,
             scope: "workspace",
@@ -1717,7 +1723,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       const target = hook.command ?? (hook.url ? redactUrlOrigin(hook.url) : hook.sourceFile);
       baseRaw.push({
         id: `hook:${harness}:${hook.id}`,
-        identityKey: hookIdentityKey(hook.event, hook.matcher, hook.kind, target),
+        identityKey: hookIdentityKey(hook.event, hook.matcher, hook.kind, target, hook.explicitArgv ? hook.argv : undefined),
         kind: "hook",
         name: display.name,
         scope: hook.enforced ? "policy" : "installed",
