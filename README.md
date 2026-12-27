@@ -704,7 +704,9 @@ The desktop panel keeps one step per affected agent until you dismiss the notice
 
 ### Adding packs
 
-`--skills` limits an add to named folders inside the pack. Repeat it for more than one folder.
+`--skills` limits an add to named folders inside the pack. Repeat it for more than one folder. Packdeck refuses a symbolic link anywhere inside the pack on the way to a folder you name with `--skills` or a path you select in a GitHub URL. Use plain folders and files instead, even if the link points back inside the pack.
+
+When you add or update a pack, Packdeck skips a `plugin.json` that is a link or sits in a linked folder. It still adds the skills and looks for the plugin name and author in other plain manifests.
 
 | Link | What `add` reads |
 | --- | --- |
