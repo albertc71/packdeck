@@ -2006,7 +2006,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
       if (script) scripts.add(script.file);
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
     }
-    for (const word of Object.values(shownScriptWords(hook, shownHome(hook)))) {
+    for (const word of Object.values(shownScriptWords(hook, shownHome))) {
       const file = path.isAbsolute(word) ? word : path.resolve(shownScriptBase(hook, realOf, around), word);
       // The screen refuses a file outside the agents' folders, such as the installed node a command names by its path.
       if (!fs.existsSync(file) || insideRoot(realOf(file), roots)) scripts.add(file);
@@ -2631,11 +2631,119 @@ function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "c
   return process.platform === "win32" ? path.dirname(realOf(hook.sourceFile)) : (detectHookPluginRoot(hook, around) ?? path.dirname(hook.sourceFile));
 }
 
-// What sh reads of a command: all but its comments, or null when a quote is left open, since sh then refuses the command.
-// quotedShellWords knows neither: it takes a comment for words and drops an open quote.
-function withoutComments(command: string): string | null {
-  const commentOrWord = /#.*|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\n;&|()<>'"\\])+/g;
-  return /['"]/.test(command.replace(commentOrWord, "")) ? null : command.replace(commentOrWord, (part) => (part.startsWith("#") ? "" : part));
+// Returns the raw quoted words of the first simple command sh reads, keeping quotes and backslash escapes so home
+// expansion can still tell quoted text from bare ~ or $HOME. Stops collecting at the first operator, then finishes the
+// line only to catch an unclosed quote when the command holds no $(, $' or backtick (whose nested quoting sh parses
+// separately), and refuses a second semicolon right after the first.
+function posixFirstCommand(command: string): string[] | null {
+  const skipsOpenQuote = /\$\(|\$'|`/.test(command);
+  const words: string[] = [];
+  let collecting = true;
+  let i = 0;
+  let raw = "";
+  const appendQuoted = (): boolean => {
+    if (command[i] === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return false;
+      raw += command.slice(i, end + 1);
+      i = end + 1;
+      return true;
+    }
+    raw += '"';
+    i += 1;
+    while (i < command.length && command[i] !== '"') {
+      if (command[i] === "\\") {
+        if (i + 1 >= command.length) return false;
+        if (command[i + 1] === "\n") { i += 2; continue; }
+        raw += command.slice(i, i + 2);
+        i += 2;
+      } else {
+        raw += command[i];
+        i += 1;
+      }
+    }
+    if (i >= command.length) return false;
+    raw += '"';
+    i += 1;
+    return true;
+  };
+  while (i < command.length) {
+    const ch = command[i];
+    if (ch === " " || ch === "\t") { i += 1; continue; }
+    if (ch === "\\" && command[i + 1] === "\n") { i += 2; continue; }
+    if (ch === "\n") {
+      if (words.length > 0 || !collecting) break;
+      i += 1;
+      continue;
+    }
+    if (ch === "#") {
+      while (i < command.length && command[i] !== "\n") i += 1;
+      continue;
+    }
+    if (";&|()<>".includes(ch)) {
+      if (words.length === 0) return [];
+      if (collecting && ch === ";" && /^(?:[ \t]|\\\n)*;/.test(command.slice(i + 1))) return null;
+      collecting = false;
+      if (skipsOpenQuote) break;
+      i += 1;
+      continue;
+    }
+    raw = "";
+    while (i < command.length) {
+      const c = command[i];
+      if (c === "'" || c === '"') {
+        if (!appendQuoted()) return skipsOpenQuote ? words : null;
+      } else if (c === "$" && command[i + 1] === "(") {
+        // Keep a whole $(...) / $((...)) substitution inside its word so spaces or parens inside it never split an
+        // option value (such as --env-file=$(dirname .env)/.env) into a false script path.
+        raw += "$(";
+        i += 2;
+        for (let depth = 1; i < command.length && depth > 0; ) {
+          const s = command[i];
+          if (s === "'" || s === '"') { if (!appendQuoted()) return words; }
+          else if (s === "\\" && i + 1 < command.length) { raw += command.slice(i, i + 2); i += 2; }
+          else { if (s === "(") depth += 1; else if (s === ")") depth -= 1; raw += s; i += 1; }
+        }
+      } else if (c === "\\") {
+        if (command[i + 1] === "\n") { i += 2; continue; }
+        if (i + 1 < command.length) { raw += command.slice(i, i + 2); i += 2; }
+        else { raw += "\\"; i += 1; }
+      } else if (c === " " || c === "\t" || c === "\n" || ";&|()<>".includes(c)) {
+        break;
+      } else {
+        raw += c;
+        i += 1;
+      }
+    }
+    // Unquoted digits directly before < or > name a file descriptor for redirection, not a command argument.
+    if (/^\d+$/.test(raw) && (command[i] === "<" || command[i] === ">")) continue;
+    if (collecting) words.push(raw);
+  }
+  return words;
+}
+
+// Inside double quotes POSIX sh unescapes only ", \, $ and `; any other backslash stays literal.
+function unquotePosixWord(word: string): string {
+  let out = "";
+  for (let i = 0; i < word.length; i += 1) {
+    const ch = word[i];
+    if (ch === "'") {
+      const end = word.indexOf("'", i + 1);
+      if (end === -1) { out += word.slice(i + 1); break; }
+      out += word.slice(i + 1, end);
+      i = end;
+    } else if (ch === '"') {
+      for (i += 1; i < word.length && word[i] !== '"'; i += 1) {
+        if (word[i] === "\\" && i + 1 < word.length && '"\\$`'.includes(word[i + 1])) out += word[++i];
+        else out += word[i];
+      }
+    } else if (ch === "\\" && i + 1 < word.length) {
+      out += word[++i];
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 // How the open hook's screen, and the watcher that follows the script it shows, read the home folder in a hook's command: as
@@ -2653,11 +2761,8 @@ function homeInShownCommand(homes: Homes) {
     return isRecord(settings) && keepsHome(settings.env);
   });
   return (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">): HomeReader | null => {
-    const { command = "" } = hook;
     // A switched-off hook's screen shows its entry, never its script.
-    const readBySh = /~\/|\$\{?HOME/.test(command) && !hook.explicitArgv && hook.kind === "command" && !hook.prompt && hook.sourceKind !== "library"
-      && !hook.stashed && (hook.shell === undefined || hook.shell === "bash") && withoutComments(command) !== null;
-    if (!sh || !readBySh || !keepsHome(hook.env)) return null;
+    if (!sh || hook.stashed || !keepsHome(hook.env)) return null;
     return !claudeSettings.includes(hook.sourceFile) || claudeSettings.every(settingsKeepHome) ? sh : null;
   };
 }
@@ -2665,7 +2770,10 @@ function homeInShownCommand(homes: Homes) {
 // The words of a settings hook's command that the open hook's screen looks up as its script. own comes first: a script the
 // command starts by its path is what runs, also when it is named like an interpreter. A compiled program there, as in a
 // Python environment, is the interpreter itself, and a bare name is looked up on PATH.
-function shownScriptWords(hook: Pick<HookRecord, "command" | "argv" | "explicitArgv" | "pluginRoot">, home: HomeReader | null): { own?: string; named?: string } {
+function shownScriptWords(
+  hook: FoundCommand & Pick<Partial<HookRecord>, "pluginRoot" | "sourceKind">,
+  homeFor: (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">) => HomeReader | null,
+): { own?: string; named?: string } {
   const { pluginRoot } = hook;
   const expand = (text: string) => pluginRoot
     ? text.replaceAll("${CLAUDE_PLUGIN_ROOT}", () => pluginRoot).replaceAll("${PLUGIN_ROOT}", () => pluginRoot)
@@ -2673,10 +2781,17 @@ function shownScriptWords(hook: Pick<HookRecord, "command" | "argv" | "explicitA
   // A hook written with a list of arguments keeps them there; its command has them joined, where a space splits a path. No
   // shell reads that list, so a ~ or $HOME in it names no home folder.
   const command = hook.command ?? "";
-  const quoted = quotedShellWords(expand((home && withoutComments(command)) ?? command), { posixBlanks: process.platform !== "win32" });
-  const words = hook.explicitArgv && hook.argv
-    ? hook.argv.map(expand)
-    : quoted.map((word, at) => unquoteShellWord(home?.(quoted, at) ?? word));
+  let words: string[];
+  if (hook.explicitArgv && hook.argv) {
+    words = hook.argv.map(expand);
+  } else if (process.platform !== "win32" && hook.kind === "command" && !hook.prompt && hook.sourceKind !== "library" && (hook.shell === undefined || hook.shell === "bash")) {
+    const quoted = posixFirstCommand(command);
+    if (!quoted) return {};
+    const home = quoted.some((word) => /~\/|\$\{?HOME/.test(word)) ? homeFor(hook) : null;
+    words = quoted.map((word, at) => expand(unquotePosixWord(home?.(quoted, at) ?? word)));
+  } else {
+    words = quotedShellWords(expand(command), { posixBlanks: process.platform !== "win32" }).map(unquoteShellWord);
+  }
   const named = words[scriptWordIndex(words)];
   return { ...(/[\\/]/.test(words[0] ?? "") ? { own: words[0] } : {}), ...(named ? { named } : {}) };
 }
@@ -2736,7 +2851,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
 
   let script: ReturnType<typeof readScript> = null;
   if (hook.command && hook.storage !== "standalone-file") {
-    const { own, named } = shownScriptWords(hook, homeInShownCommand(homes)(hook));
+    const { own, named } = shownScriptWords(hook, homeInShownCommand(homes));
     const baseDir = shownScriptBase(hook, () => resolved);
     const read = (word: string | undefined, startsItself = false) => word ? readScript(path.resolve(baseDir, word), allowRoots, startsItself) : null;
     script = read(own, true) ?? read(named);
