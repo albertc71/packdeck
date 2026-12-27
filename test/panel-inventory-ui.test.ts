@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { chooseFilter, chooseMenu, setup, showDetails, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, chooseMenu, closePanel, openItem, setup, showDetails, waitForDom } from "./panel-setup.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { agentName } from "../src/harness-registry.ts";
@@ -723,6 +723,9 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
         const flatSwitch = row("workbench")!.querySelector<HTMLButtonElement>('[role="switch"]')!;
         assert.equal(flatSwitch.disabled, true);
         assert.equal(flatSwitch.getAttribute("aria-checked"), "false");
+        const panel = await openItem(doc, row("workbench"));
+        assert.match(panel.querySelector('[data-testid="skill-state"]')!.textContent!, /^Read-only/);
+        await closePanel(doc);
         await chooseMenu(doc, "View", "Group by agent or pack");
         await waitForDom(doc, "grouped installed:claude heading", () => doc.querySelector('[data-pack-heading="installed:claude"]'));
         const groupedSwitch = row("workbench")!.querySelector<HTMLButtonElement>('[role="switch"]')!;
@@ -776,6 +779,11 @@ for (const [tab, item] of [["hooks", "npm run verify"], ["agents", "reviewer"]])
       doc.querySelector<HTMLButtonElement>(`[data-focus-key="hub-tab:${tab}"]`)!.click();
       await waitForDom(doc, `${tab} item rendered`, () => content().includes(item));
       assert.match(content(), /Read-only/);
+      const selector = tab === "hooks" ? "[data-hook-id]" : "[data-agent-id]";
+      const stateId = tab === "hooks" ? "hook-state" : "agent-state";
+      const unknownPanel = await openItem(doc, doc.querySelector(selector));
+      assert.match(unknownPanel.querySelector(`[data-testid="${stateId}"]`)!.textContent!, /^Read-only/);
+      await closePanel(doc);
       await chooseFilter(doc, "Filter by status", "off");
       assert.ok(!content().includes(item), "Unknown is not off");
     } finally {
@@ -784,6 +792,11 @@ for (const [tab, item] of [["hooks", "npm run verify"], ["agents", "reviewer"]])
     await refresh();
     await waitForDom(doc, "Refresh confirms the exclusion", () => content().includes(item) && !doc.querySelector("#messages .error"));
     assert.match(content(), /Off in the agent's settings/);
+    const selector = tab === "hooks" ? "[data-hook-id]" : "[data-agent-id]";
+    const stateId = tab === "hooks" ? "hook-state" : "agent-state";
+    const offPanel = await openItem(doc, doc.querySelector(selector));
+    assert.match(offPanel.querySelector(`[data-testid="${stateId}"]`)!.textContent!, /^Off/);
+    await closePanel(doc);
   });
 }
 

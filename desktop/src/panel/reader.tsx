@@ -146,6 +146,7 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const omitted = !installed && item.isOn && item.omissions?.length ? item.omissions : null
   const omittedSummary = omitted ? omitted.map(omissionLabel).join(" · ") : ""
   const omittedDetail = omitted ? [...new Set(omitted.map(omissionReason))].join(" ") : ""
+  const readOnly = Boolean(installed && !item.isOn && !item.canToggle && item.states.some((s) => s.status === "read-only") && !item.states.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined"))
   const [title, detail] = held ? [`Still on in ${agentList(item.kept)}`, `${held.why}.`]
     : elsewhere.length ? [`Still on in ${wordList(elsewhere)}`, "Packdeck moved this copy aside, but another folder still holds one. Its switch puts this copy back."]
     : item.quarantined ? ["Off", "Packdeck moved its files aside. Its switch puts them back."]
@@ -154,7 +155,8 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
     : omitted && !item.activeInProfile ? [omittedSummary, omittedDetail]
     : idle ? ["No profile that is on uses it", howToTurnOn(holders)]
     : omitted ? [using ? `On in ${count(using, "agent")}` : "Partly active", `${omittedSummary}. ${omittedDetail}`]
-    : entry.on ? [using ? `On in ${count(using, "agent")}` : "On", where] : ["Off", where]
+    : entry.on ? [using ? `On in ${count(using, "agent")}` : "On", where]
+    : readOnly ? ["Read-only", where] : ["Off", where]
   const copies = switchedCopies(pack, r.skill)
   // Rows and this box ask the same questions, so they always offer the same switch.
   const locked = !(item.canToggle || kept) || (unread && !item.quarantined)
