@@ -512,9 +512,9 @@ function hasShellSyntax(
       if (ch === '"') {
         inDouble = false;
       } else if (ch === "\\") {
-        // splitShellWords does not unescape backslashes inside double quotes. When comparing, posixComparisonWords refuses
-        // the ones a shell removes. Test Hook hands every POSIX line that has one to the shell.
-        if (rawCommand[i + 1] === '"' || (platform !== "win32" && !comparing)) return true;
+        // splitShellWords does not unescape backslashes inside double quotes. Test Hook hands every POSIX line that has one
+        // to the shell, and plainlyQuoted leaves none in a line that is compared.
+        if (rawCommand[i + 1] === '"' || platform !== "win32") return true;
       } else if (ch === "`" || ch === "\n" || ch === "\r") {
         return true;
       } else if (platform === "win32" && ch === "%") {
@@ -615,14 +615,7 @@ function windowsComparisonWords(target: string): string | null {
 function posixComparisonWords(target: string): string | null {
   if (hasShellSyntax(target, "linux", true)) return null;
   const written = target.match(/(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+/g);
-  if (!written) return null;
-  for (const word of written) {
-    if (markedShellWord(word).includes("\0")) return null;
-    for (const [, double, , bare] of word.matchAll(/"([^"]*)"|'([^']*)'|([^"']+)/g)) {
-      if (bare !== undefined && bare.includes("$")) return null;
-      if (double !== undefined && /\$|\\([`"\\\n]|$)/.test(double)) return null;
-    }
-  }
+  if (!written || written.some((word) => markedShellWord(word).includes("\0"))) return null;
   const [first, ...rest] = splitShellWords(target, { posixBlanks: true });
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
 }
