@@ -63,6 +63,7 @@ export interface HarnessCliStatus {
   short: string;
   detected: boolean;
   binaryPath: string | null;
+  inactiveHint?: string | null;
 }
 
 export interface NativeTerminalInfo {
