@@ -1801,7 +1801,7 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
   };
   await tab(page, "Installed");
   await hubTab(page, "agents").click();
-  await page.getByRole("switch", { name: "Toggle agent planner" }).click();
+  await page.getByRole("switch", { name: "Toggle subagent planner" }).click();
   await idle(page);
   assert.equal(fs.existsSync(planner), false, "Packdeck moved the subagent out of the folder");
   await hubTab(page, "skills").click();
@@ -1811,7 +1811,7 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
   let reopen = denyRead(reviewer);
   try {
     // The folder notice moves the switch down. Let it appear before a click can land on the row above instead.
-    await click(page, "Refresh");
+    await rescan(page);
     await closedNotice(page, "Subagent").getByText(`${reviewer} (`).waitFor();
     const skill = page.locator("[data-skill-key]").getByRole("switch", { name: /^Toggle deploy-checks/ });
     await skill.click();
@@ -6831,10 +6831,10 @@ journey("unreadable library pack files stay visible on the matching tabs with am
     await tab(page, "Installed");
 
     const tabs = [
-      ["hooks", "Pack hook files Packdeck could not read", "Pack hook files could not be read", "No hooks discovered"],
-      ["mcp", "Pack MCP server files Packdeck could not read", "Pack MCP files could not be read", "No MCP servers found"],
-      ["commands", "Pack command files Packdeck could not read", "Pack command files could not be read", "No slash commands found"],
-      ["agents", "Pack subagent files Packdeck could not read", "Pack subagent files could not be read", "No subagents or personas discovered"],
+      ["hooks", "Pack hook files Packdeck could not read", "Pack hook files could not be read", "No hooks yet"],
+      ["mcp", "Pack MCP server files Packdeck could not read", "Pack tool server files could not be read", "No tool servers here yet"],
+      ["commands", "Pack command files Packdeck could not read", "Pack command files could not be read", "No commands here yet"],
+      ["agents", "Pack subagent files Packdeck could not read", "Pack subagent files could not be read", "No subagents here yet"],
     ] as const;
 
     for (const [id, regionLabel, heading, forbidden] of tabs) {

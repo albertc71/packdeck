@@ -27,7 +27,7 @@ test("Third-party plugins keeps the matching folder's Details open when filterin
   const docs = [...cards()].find((card) => card.textContent?.includes("review-docs"));
   assert.ok(docs);
   docs.querySelector("summary")!.click();
-  type(doc.querySelector<HTMLInputElement>('[aria-label="Search third-party plugins"]')!, "check-docs");
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Search plugins"]')!, "check-docs");
   await waitForResults(doc);
   assert.equal(cards().length, 1, "only the folder providing check-docs should be visible");
   assert.match(cards()[0].textContent ?? "", /review-docs/);
