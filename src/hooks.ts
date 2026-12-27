@@ -2788,7 +2788,8 @@ function shownScriptWords(
     const quoted = posixFirstCommand(command);
     if (!quoted) return {};
     const home = quoted.some((word) => /~\/|\$\{?HOME/.test(word)) ? homeFor(hook) : null;
-    words = quoted.map((word, at) => expand(unquotePosixWord(home?.(quoted, at) ?? word)));
+    // posixFirstCommand keeps raw backslash escapes that home.written does not parse, so skip home expansion on words with a backslash.
+    words = quoted.map((word, at) => expand(unquotePosixWord((word.includes("\\") ? null : home?.written(quoted, at)) ?? word)));
   } else {
     words = quotedShellWords(expand(command), { posixBlanks: process.platform !== "win32" }).map(unquoteShellWord);
   }
