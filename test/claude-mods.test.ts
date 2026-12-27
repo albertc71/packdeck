@@ -28,8 +28,7 @@ function writeTree(folder: string, files: Record<string, string>): void {
 }
 
 // A module that leaves a file behind if anything ever runs it, in the form claude plugin validate 2.1.358 accepts.
-const module_ = (marker: string) => `import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(marker)}, "ran");
+const module_ = (marker: string) => `globalThis.process?.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran");
 export function register(on) {
   on("session.start", async ($, e, next) => next(e));
 }
