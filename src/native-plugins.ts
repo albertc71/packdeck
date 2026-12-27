@@ -13,6 +13,7 @@ import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
 import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
+import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { isGone } from "./skills.ts";
 import { loadPacks, loadProfiles, loadState } from "./store.ts";
@@ -77,11 +78,19 @@ export interface NativePluginRecord {
   warnings: string[];
   unopenedFolders?: NativePluginUnopenedFolder[];
   installationUnknown?: true;
+  // Claude Code only, and only for a plugin that declares one or may: the mods of each installed copy.
+  mods?: NativeMod[];
+}
+
+export interface NativeMod extends Mod {
+  installPath: string;
 }
 
 interface PluginDiscovery {
   warnings: string[];
   incomplete?: true;
+  // The warnings that say a mod may be somewhere Packdeck does not look.
+  unseenMods?: string[];
 }
 
 export interface NativePluginReport extends PluginDiscovery {
@@ -557,7 +566,8 @@ function countHooksObject(value: unknown, events: Set<string>): number {
   const container = isRecord(value.hooks) ? value.hooks : value;
   let total = 0;
   for (const [event, entries] of Object.entries(container)) {
-    if (event === "description" || event === "version") continue;
+    // "modules" lists a hooks file's mods beside its events.
+    if (event === "description" || event === "version" || event === "modules") continue;
     if (Array.isArray(entries)) {
       if (entries.length > 0) events.add(event);
       for (const entry of entries) {
@@ -852,16 +862,51 @@ function resolveManifestSubpath(
   return resolved.status === "inside" ? { status: "inside", full, realPath: resolved.realPath } : resolved;
 }
 
+function claudeMods(installPath: string, realRoot: string, name: string): NativeMod[] {
+  // A file inside the plugin, why one may be there though Packdeck cannot read it, or null when none is.
+  const find = (relative: string): { file: string; size: number } | { fault: string } | null => {
+    const resolved = resolveWithinPlugin(path.join(installPath, relative), installPath, realRoot);
+    if (resolved.status === "gone") return null;
+    if (resolved.status === "outside") return { fault: "it leads outside the plugin folder" };
+    if (resolved.status === "closed") return { fault: errorReason(resolved.error) };
+    try {
+      const stat = fs.statSync(resolved.realPath);
+      return stat.isFile() ? { file: resolved.realPath, size: stat.size } : null;
+    } catch (error) {
+      return isGone(error) ? null : { fault: errorReason(error as NodeJS.ErrnoException) };
+    }
+  };
+  const folder: PluginFolder = {
+    config(relative) {
+      const found = find(relative);
+      if (!found || "fault" in found) return found;
+      if (found.size > MAX_JSON_BYTES) return { fault: `it is larger than ${MAX_JSON_BYTES / 1024} KB` };
+      try {
+        return { text: fs.readFileSync(found.file, "utf8") };
+      } catch (error) {
+        return { fault: errorReason(error as NodeJS.ErrnoException) };
+      }
+    },
+    moduleFault(relative) {
+      const found = find(relative);
+      return !found ? "there is no such file" : "fault" in found ? found.fault : null;
+    },
+  };
+  return pluginMods(folder, name).map((mod) => ({ ...mod, installPath }));
+}
+
 function inspectPluginDirectory(
   installPath: string,
   warnings: string[],
+  // modsFor asks for the plugin's Claude Code mods, naming the plugin when its manifest does not.
   options: {
     preloadedManifest?: Record<string, unknown> | null;
     initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
     manifestOrder?: readonly string[];
     readManifest?: typeof inspectCodexManifest;
+    modsFor?: string;
   } = {},
-): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
+): { mods?: NativeMod[]; manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
     if (rootProbe.gone) {
@@ -903,11 +948,14 @@ function inspectPluginDirectory(
     : options.readManifest
       ? { manifest: options.readManifest(installPath, realRoot, warnings, tracker.record), status: undefined }
       : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
-  const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
+  const mods = options.modsFor === undefined ? [] : claudeMods(installPath, realRoot, options.modsFor);
+  const declared = mods.filter((mod) => !mod.unknown).length;
+  const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker, declared);
 
   const finalized = tracker.finalize();
   for (const item of finalized) warnings.push(item.warning);
   return {
+    ...(mods.length > 0 ? { mods } : {}),
     manifest,
     parts,
     realRoot,
@@ -922,6 +970,7 @@ function inspectPluginParts(
   manifest: Record<string, unknown> | null,
   warnings: string[],
   tracker: ReturnType<typeof createUnopenedTracker>,
+  declaredMods: number,
 ): NativePluginParts {
   const parts = EMPTY_PARTS();
   const readPluginJson = (file: string, rel: string, seen?: Set<string>): Record<string, unknown> | null => {
@@ -1118,7 +1167,8 @@ function inspectPluginParts(
       }
     }
   }
-  if (hookCount === 0 && hooksDirInside && !tracker.has(hooksDir)) {
+  // Script files beside a mod are its module and what that imports, not hooks of their own.
+  if (hookCount === 0 && declaredMods === 0 && hooksDirInside && !tracker.has(hooksDir)) {
     const entries = readPluginDir(hooksDir, tracker.record);
     if (entries) {
       const scriptFiles = entries.filter(
@@ -1185,6 +1235,7 @@ function inspectPluginParts(
     if (parsed) collectMcpNames(parsed, lspNames);
     if (lspNames.size > 0) other.push({ kind: "lsp-servers", count: lspNames.size });
   }
+  if (declaredMods > 0) other.push({ kind: "mod", count: declaredMods });
   parts.other = other.sort((a, b) => a.kind.localeCompare(b.kind));
 
   return parts;
@@ -1329,10 +1380,17 @@ function scanClaudePlugins(
       const folder = path.join(skillsDir, entry.name);
       if (entry.isSymbolicLink() && !insideBoundary(folder, skillsDir)) {
         globalWarnings.push(`Claude Code: skipped skills/${entry.name} symlink outside skills folder`);
+        // Only that the files are there is looked at, so a mod behind the link is not passed over without a word.
+        if ([".claude-plugin/plugin.json", "hooks/hooks.json"].every((file) => fs.existsSync(path.join(folder, file)))) {
+          const unseen = `Claude Code: skills/${entry.name} leads to a plugin with hooks outside the skills folder, so Packdeck cannot tell whether it holds a mod`;
+          globalWarnings.push(unseen);
+          (scan.unseenMods ??= []).push(unseen);
+        }
         continue;
       }
+      // A folder with its own SKILL.md is listed as a skill; it is also listed here when it holds a mod.
       const directSkillProbe = probeLstat(path.join(folder, "SKILL.md"));
-      if (directSkillProbe.ok || !directSkillProbe.gone) continue;
+      const isSkill = directSkillProbe.ok || !directSkillProbe.gone;
       const manifestDir = path.join(folder, ".claude-plugin");
       const manifestFile = path.join(manifestDir, "plugin.json");
       const manifestProbe = probeLstat(manifestFile);
@@ -1379,7 +1437,8 @@ function scanClaudePlugins(
         state = "unknown";
         stateDetail = "Unrecognized enabledPlugins value";
       }
-      const inspected = inspectPluginDirectory(folder, warnings, { preloadedManifest: manifest, initialUnopened });
+      const inspected = inspectPluginDirectory(folder, warnings, { preloadedManifest: manifest, initialUnopened, modsFor: entry.name });
+      if (isSkill && !inspected.mods) continue;
       results.push({
         id: `claude:${pluginId}`,
         agent: "claude",
@@ -1398,6 +1457,7 @@ function scanClaudePlugins(
         parts: inspected.parts,
         warnings,
         ...(inspected.unopenedFolders.length > 0 ? { unopenedFolders: inspected.unopenedFolders } : {}),
+        ...(inspected.mods ? { mods: inspected.mods } : {}),
       });
     }
   }
@@ -1413,6 +1473,7 @@ function scanClaudePlugins(
     let manifest: Record<string, unknown> | null = null;
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
+    const mods: NativeMod[] = [];
     if (installPath) {
       // Check allowed roots before reporting closed-folder errors so paths outside userHome are always refused.
       const resolvedInstall = resolveWithinRoots(installPath, allowedInstallRoots);
@@ -1424,13 +1485,20 @@ function scanClaudePlugins(
         unopenedFolders = [{ folder: ".", path: installPath, code: errorCode(resolvedInstall.error) }];
         warnings.push(unopenedWarningText(".", resolvedInstall.error, installPath));
       } else {
-        const inspected = inspectPluginDirectory(installPath, warnings);
+        const inspected = inspectPluginDirectory(installPath, warnings, { modsFor: name });
         manifest = inspected.manifest;
         parts = inspected.parts;
         unopenedFolders = inspected.unopenedFolders;
+        mods.push(...inspected.mods ?? []);
       }
     } else if (Object.hasOwn(enabledMap, pluginId) && !installedUnread) {
       warnings.push("Listed in settings.json enabledPlugins without an installed_plugins.json entry");
+    }
+    // A project can hold another version than the one whose parts are listed, and its mod runs there.
+    for (const other of new Set(scopes.map((scope) => scope.installPath))) {
+      if (other === installPath || resolveWithinRoots(other, allowedInstallRoots).status !== "inside") continue;
+      const realRoot = safeRealPath(other);
+      if (realRoot) mods.push(...claudeMods(other, realRoot, name));
     }
 
     const explicitSetting = Object.hasOwn(enabledMap, pluginId) ? enabledMap[pluginId] : undefined;
@@ -1476,6 +1544,7 @@ function scanClaudePlugins(
       parts,
       warnings,
       ...(unopenedFolders.length > 0 ? { unopenedFolders } : {}),
+      ...(mods.length > 0 ? { mods } : {}),
     });
   }
 

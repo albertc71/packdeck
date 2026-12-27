@@ -14,6 +14,7 @@ import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
+import { modLeftOut, packMods } from "./mods.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, type LeaveOut, type PackdeckSettings } from "./store.ts";
@@ -1925,6 +1926,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const line = `${profile.name}: a plugin or part in ${pack.id} may be left out; Packdeck ${unsearchedFolders(roots.unsearched)}`;
       notices.push(line);
       unread?.notices.push(line);
+    }
+    // A skill or part picked alone brings its pack's mod no more than the whole pack does.
+    for (const pack of packs) {
+      if (!profile.members.some((member) => member.packId === pack.id)) continue;
+      for (const mod of packMods(packFilesRoot(home, pack.id), pack, inventory)) {
+        const { what, why } = modLeftOut(mod);
+        leaveOut(what, pack.id, why, false);
+      }
     }
     for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {

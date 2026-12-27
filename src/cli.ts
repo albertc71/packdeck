@@ -24,8 +24,10 @@ import type { HookDialect, HookExpectation, HookGuardrailInput, HookTestOptions,
 import { formatHookTimeout } from "./hook-timeouts.ts";
 import type { TerminalEnvironment, TerminalLaunchPreview, TerminalLaunchResult, TerminalTestTarget } from "./terminal-launch.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
+import type { DraftMod } from "./import-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
 import { literal, unreadPackFileReason } from "./plugin-parts.ts";
+import { listedModWords, MOD_WARNING, modWords } from "./mods.ts";
 import { packChoiceOption, previewPartNames, unchangedButPicked } from "./preview-part-names.ts";
 import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
@@ -184,6 +186,13 @@ function printUnreadPackFiles(items: readonly UnreadPackFile[], kind: "hook" | "
   for (const item of items) console.error(visible(`warning: ${item.packId}: ${unreadPackFileReason(item, [kind])}`));
 }
 
+// For commands whose own output has no place for the words: each mod and the warning go to the error output.
+function printModWarnings(lines: readonly string[]): void {
+  if (lines.length === 0) return;
+  for (const line of lines) console.error(visible(line));
+  console.error(MOD_WARNING);
+}
+
 async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   const [command, ...rest] = args;
   if (command === "stage" && rest[0] === "import") {
@@ -270,14 +279,18 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "confirm") {
     const id = required(rest[0], "confirm needs a draft id");
-    const draft = engine.inspectDraft(id) as { kind: string };
+    const draft = engine.inspectDraft(id) as { kind: string; mods?: DraftMod[] };
+    // Read before Save, which consumes the draft.
+    const notSaved = (draft.mods ?? []).filter((mod) => !mod.saved).map((mod) => `warning: not saved into the library: ${mod.words}`);
     if (draft.kind === "build" && (draft as BuildDraft).agentMade === true) {
       // With saving from a terminal off, nobody is asked: the engine refuses and says to use the app.
       const confirmation = engine.agentDraftSave() === "typed-name" ? await personConfirms(draft as BuildDraft) : { via: "typed-name" as const };
       emit(engine.confirmDraft(id, confirmation));
+      printModWarnings(notSaved);
       return;
     }
     emit(engine.confirmDraft(id));
+    printModWarnings(notSaved);
     return;
   }
   if (command === "check") {
@@ -384,11 +397,18 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "update") {
     if (rest.length !== 1) throw new PackdeckError("update needs one pack id");
     emit(await engine.update(rest[0]));
+    printModWarnings(engine.mods({ packId: rest[0] }).mods.map(listedModWords));
     return;
   }
   if (command === "add") {
     const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"), flags(rest, "--skills"));
-    emit({ id: pack.id, author: pack.author, skills: pack.skills.map(brief) });
+    const { mods } = engine.mods({ packId: pack.id });
+    emit({
+      id: pack.id,
+      author: pack.author,
+      skills: pack.skills.map(brief),
+      ...(mods.length > 0 ? { mods: mods.map((mod) => ({ ...mod, words: modWords(mod) })), modWarning: MOD_WARNING } : {}),
+    });
     if (pack.ignoredLinkPart !== undefined) console.error(visible(ignoredLinkPartNotice(pack.ignoredLinkPart, pack)));
     return;
   }
@@ -651,10 +671,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(harness ? { harness } : {}),
         ...(sourceKind ? { sourceKind } : {}),
       });
+      const { mods, unseen } = engine.mods({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}) });
+      // Which events a mod handles is written in its code, which Packdeck does not read, so an event filter cannot drop one.
+      const unfiltered = event && mods.length > 0 ? "Mods are listed whatever --event asks: which events one handles is in its code, which Packdeck does not read." : null;
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        if (unread.length === 0) console.log("No hooks found.");
+        if (unread.length === 0 && mods.length === 0 && unseen.length === 0) console.log("No hooks found.");
       } else {
         for (const hook of list) {
           const summary = hook.states.map((s) => `${s.harness}:${s.status}`).join(", ");
@@ -667,6 +690,16 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         }
       }
       printUnreadPackFiles(unread, "hook");
+      // The JSON answer stays the list of hooks, so beside it mods go to the error output.
+      if (asJson) {
+        printModWarnings([...mods.map(listedModWords), ...unfiltered ? [unfiltered] : []]);
+      } else if (mods.length > 0) {
+        console.log("Claude Code mods:");
+        for (const mod of mods) console.log(visible(`  ${listedModWords(mod)}`));
+        if (unfiltered) console.log(unfiltered);
+        console.log(MOD_WARNING);
+      }
+      for (const line of unseen) console.error(visible(`warning: ${line}`));
       return;
     }
     if (action === "on" || action === "off") {
@@ -1116,7 +1149,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "parts") {
-    emit(engine.parts(rest[0]));
+    const rows = engine.parts(rest[0]);
+    emit(rows);
+    if (rows.some((row) => row.kind === "mod")) console.error(MOD_WARNING);
     return;
   }
   if (command === "restore") {
@@ -1234,8 +1269,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "native-plugins") {
     const report = engine.nativePlugins();
+    const hasMods = report.plugins.some((plugin) => plugin.mods);
     if (asJson) {
       emit(report);
+      if (hasMods) console.error(MOD_WARNING);
       return;
     }
     console.log(`Read-only third-party agent plugins (${report.summary.thirdParty} third-party, ${report.summary.packdeckGenerated} Packdeck-generated)`);
@@ -1254,10 +1291,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         const overlap = p.overlaps.length ? ` · overlaps: ${[...new Set(p.overlaps.map((o) => o.profile))].join(", ")}` : "";
         const origin = p.origin === "packdeck-generated" ? " [Packdeck]" : "";
         console.log(`${p.agentLabel} · ${p.pluginId}${origin} · ${p.state}${parts ? ` · ${parts}` : ""}${overlap}`);
+        const copies = new Set(p.mods?.map((mod) => mod.installPath));
+        for (const mod of p.mods ?? []) console.log(visible(`  ${modWords(mod)}${copies.size > 1 ? `, in ${mod.installPath}` : ""}`));
         for (const w of p.warnings) console.log(`  warning: ${w}`);
       }
     }
     for (const w of report.warnings) console.log(`warning: ${w}`);
+    if (hasMods) console.log(MOD_WARNING);
     return;
   }
   if (command === "instructions") {
