@@ -13,7 +13,7 @@ import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PARTS_RECORD, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
@@ -3259,19 +3259,53 @@ export function antigravityPluginEnabled(plugins: unknown, slug: string): boolea
   return setting !== false && (setting as { enabled?: unknown } | undefined)?.enabled !== false;
 }
 
+interface LoadedPlugin {
+  harness: CopyHarness;
+  // Missing for a copy Antigravity keeps under the name of a profile since renamed or deleted.
+  profile?: Profile;
+  slug: string;
+  folder: string;
+  installedInCodex: boolean;
+}
+
+// The copies Antigravity holds under a name no profile has now. Another plugin's name can start with pd- too, so one of
+// three things must tie the copy to Packdeck. Its own list of parts is often the only one left: removing a pack takes the
+// generated plugin away, and a copy the person installed has no record.
+function formerAntigravityCopies(home: string, homes: Homes, current: ReadonlySet<string>, recorded: readonly string[], warnings?: DedupeWarning[]): { slug: string; folder: string }[] {
+  const root = path.join(homes.gemini, "plugins");
+  const generated = path.join(home, "generated", "marketplace", "plugins");
+  try {
+    // The record names each copy by where its folder really is, so a home reached through a link is resolved first.
+    const place = fs.realpathSync.native(root);
+    const known = new Set(recorded.map(normalizePath));
+    return fs.readdirSync(root).filter((slug) => isPluginSlug(slug) && !current.has(slug)).sort()
+      .map((slug) => ({ slug, folder: path.join(root, slug) }))
+      .filter(({ slug, folder }) => fs.existsSync(path.join(folder, "hooks.json")) &&
+        (known.has(normalizePath(path.join(place, slug))) || fs.existsSync(path.join(generated, slug)) || fs.existsSync(path.join(folder, PARTS_RECORD))));
+  } catch (error) {
+    // Whoever shows a closed Antigravity home names that folder itself.
+    if (!isGone(error) && !closedBy(homes.gemini)) {
+      pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: root, message: `${root} could not be listed (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+    }
+    return [];
+  }
+}
+
 // The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it
 // installed, which falls behind Packdeck's own when an install fails, so its copy counts wherever it holds one. Grok Build
 // loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
 // it writes for Antigravity runs nowhere: only a copy installed there earlier counts, whose setting Packdeck may have to
-// leave as it is, so Antigravity's config and not the profile's switch says whether that copy runs.
+// leave as it is, so Antigravity's config and not the profile's switch says whether that copy runs. Such a copy stays
+// under its old name when its profile is renamed or deleted, and still runs.
 export function loadedPlugins(
   home: string,
   homes: Homes,
   profiles: readonly Profile[],
   warnings?: DedupeWarning[],
-): { plugins: { harness: CopyHarness; profile: Profile; slug: string; folder: string; installedInCodex: boolean }[]; grokFallbacks: GrokFallbackStatus[] } {
+): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
-  const recordedGrokSlugs = Object.keys(loadState(home).grokPlugins ?? {})
+  const state = loadState(home);
+  const recordedGrokSlugs = Object.keys(state.grokPlugins ?? {})
     .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
     .map((dest) => path.basename(dest));
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
@@ -3285,7 +3319,7 @@ export function loadedPlugins(
     antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agySettings, slug) },
     grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
   };
-  const plugins = COPY_HARNESSES
+  const plugins: LoadedPlugin[] = COPY_HARNESSES
     .filter((harness) => !homes.inactiveAgents?.includes(harness))
     .flatMap((harness) => profiles.flatMap((profile) => {
       const slug = pluginSlug(profile.name);
@@ -3294,7 +3328,20 @@ export function loadedPlugins(
       const folder = installed ?? path.join(places[harness].root, slug);
       return fs.existsSync(folder) ? [{ harness, profile, slug, folder, installedInCodex: installed !== undefined }] : [];
     }));
+  if (!homes.inactiveAgents?.includes("antigravity")) {
+    const current = new Set(profiles.map(({ name }) => pluginSlug(name)));
+    for (const { slug, folder } of formerAntigravityCopies(home, homes, current, Object.keys(state.antigravityCopies ?? {}), warnings)) {
+      if (places.antigravity.loads(slug, false)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
+    }
+  }
   return { plugins, grokFallbacks };
+}
+
+function publishedHooks(
+  file: string, manifest: Record<string, unknown> | null, pluginDir: string, harness: CopyHarness, slug: string, warnings: DedupeWarning[], profile?: Profile,
+): DedupeItem[] {
+  const parsed = readJsonSafe(file, warnings, harness);
+  return parsed ? pluginHooks(parsed, manifest, file, pluginDir, harness, slug).map((hook) => ({ ...hook, sourceKind: "profile", profileName: profile?.name, slug, targetHarnesses: [harness] })) : [];
 }
 
 function scanPublishedPluginForHarness(
@@ -3341,13 +3388,7 @@ function scanPublishedPluginForHarness(
   // 2. Published hooks for this harness.
   const hooksRel = harness === "antigravity" ? "hooks.json"
     : harness === "codex" && typeof manifest?.hooks === "string" ? manifest.hooks : "hooks/hooks.json";
-  const hooksFile = path.resolve(pluginDir, hooksRel);
-  const parsed = readJsonSafe(hooksFile, warnings, harness);
-  if (parsed) {
-    for (const hook of pluginHooks(parsed, manifest, hooksFile, pluginDir, harness, slug)) {
-      items.push({ ...hook, sourceKind: "profile", profileName: profile.name, slug, targetHarnesses: [harness] });
-    }
-  }
+  items.push(...publishedHooks(path.resolve(pluginDir, hooksRel), manifest, pluginDir, harness, slug, warnings, profile));
 
   // 3. Published agents for harnesses that read plugin agents.
   if (harness === "claude" || harness === "antigravity" || harness === "grok") {
@@ -3453,6 +3494,11 @@ export function runDedupeCheck(
       const commandSkills = new Set<string>();
       const publishedItems = mine.flatMap(({ folder, profile, slug, installedInCodex }) => {
         try {
+          // A former profile's copy is compared by its hooks only, not by its skills or subagents.
+          if (!profile) {
+            const manifest = readJsonSafe(path.join(folder, "plugin.json"), warnings, copyHarness);
+            return publishedHooks(path.join(folder, "hooks.json"), manifest, folder, copyHarness, slug, warnings);
+          }
           const items = scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings);
           // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
           // skill. Where one of the two agents has the skill, the command sits among the other's skills.

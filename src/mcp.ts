@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeCopies, discoverTakeovers, placesOf, unlistedParts, PARTS_RECORD, settingsPlace, type ApplyOptions } from "./apply.ts";
+import { activeCopies, discoverTakeovers, placesOf, unlistedParts, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { refuseLeftOut } from "./closed-folders.ts";
 import { libraryCommandId } from "./commands.ts";
@@ -11,7 +11,7 @@ import type { SettingsReader } from "./harness-state.ts";
 import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
-import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { packParts, PARTS_RECORD, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError, settingsRead } from "./store.ts";
 import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, tomlMcpServerDefinition } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
