@@ -104,8 +104,6 @@ export function HookInspector({ hookId }: { hookId: string }) {
 
   const hook = state.data ? findOpenHook(hooks, hookId, state.openHook) : state.openHook
   const tab: InspectorTab = HOOK_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
-  const key = hookTagKey(hookId)
-  const hookTags = tags[key] ?? []
   const allLibraryTags = React.useMemo(
     () => (tab === "tags" ? [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b)) : []),
     [tab, tags],
@@ -128,6 +126,8 @@ export function HookInspector({ hookId }: { hookId: string }) {
     )
   }
 
+  const key = hookTagKey(hook)
+  const hookTags = tags[key] ?? []
   const isOn = hookIsOn(hook)
   const canToggle = hookCanDirectToggle(hook)
   const holders = profiles.filter((p) =>

@@ -346,7 +346,7 @@ function makeStableInlineId(
 // listed is the hook's own list of words, for one written with separate arguments. Its command has them joined, so where a
 // path holds a space the joined text names another file, which is never read. sha256 then follows the script the list
 // names, while idHash, which the hook's id is built from, leaves the script out: that is the id such a hook has always had
-// with no file at the shorter path, and saved tags and CLI references hold it.
+// with no file at the shorter path, and older tags and CLI references hold it.
 function buildHookIdentity(
   event: string,
   matcher: string,
@@ -377,7 +377,7 @@ function packHookFingerprint(hook: ExecPart, matcher: string, kind: HookKind, ro
 const isHookFile = (hook: HookRecord) => hook.storage === "standalone-file" || hook.storage === "extension";
 
 // What the list compares hooks by, as packdeck dedupe does. A hook's sha256 is not it: that tells one program under two
-// spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it. For hooks grouped
+// spellings apart, and keeps doing so because older tags and CLI references hold the id built from it. For hooks grouped
 // by each agent's tool names the matcher is already accounted for. Codex's installed hooks are not in those groups.
 function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeReader | null, matcher = ""): CanonicalIdentity {
   if (isHookFile(hook)) return { realPath: null, sha256: hook.sha256, isSymlink: false };
@@ -1793,6 +1793,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(entry.hookSnapshot.command !== undefined ? { command: entry.hookSnapshot.command } : {}),
       ...(entry.hookSnapshot.argv !== undefined ? { argv: entry.hookSnapshot.argv } : {}),
       ...(entry.hookSnapshot.explicitArgv ? { explicitArgv: true } : {}),
+      ...(typeof entry.entryJson?.shell === "string" ? { shell: entry.entryJson.shell } : {}),
       ...(entry.hookSnapshot.url !== undefined ? { url: entry.hookSnapshot.url, host: parseHost(entry.hookSnapshot.url) } : {}),
       ...(entry.hookSnapshot.timeout !== undefined ? { timeout: entry.hookSnapshot.timeout } : {}),
       ...(entry.hookSnapshot.failClosed !== undefined ? { failClosed: entry.hookSnapshot.failClosed } : {}),
@@ -1918,11 +1919,39 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
   }
 }
 
+// Keep the id used by switches and saved references. Its hash drops quotes and joins arguments, and Grok's id
+// names a position. Neither tells us which command was tagged. Hash the declaration without storing its text.
+function assignSettingsTagKeys(records: HookRecord[]): void {
+  const copies = new Map<string, HookRecord[]>();
+  for (const hook of records) {
+    if (hook.storage !== "inline-json" && hook.storage !== "inline-toml" && hook.storage !== "policy") continue;
+    // Even a Grok HTTP hook can hand its id to a command in the same position.
+    if (hook.kind !== "command" && !hook.grokHookName) continue;
+    // makeStableInlineId keeps the original file and event even in the stash, where relativePath is only a basename.
+    const source = hook.grokHookName ? hook.relativePath : hook.id.replace(/:[0-9a-f]{8}(?::\d+)?$/, "");
+    const key = sha256Text(JSON.stringify([
+      hook.rootId, source, hook.groupName, hook.rawEvent, hook.matcher, hook.shell,
+      hook.kind, hook.command, hook.explicitArgv ? hook.argv : null, hook.url,
+    ]));
+    const group = copies.get(key) ?? [];
+    group.push(hook);
+    copies.set(key, group);
+  }
+  // Stashed rows come last in the scan but keep their old occurrence numbers. Count only identical declarations,
+  // so inserting a different command with the same legacy hash cannot displace a tag.
+  const occurrence = (hook: HookRecord) => Number(/:[0-9a-f]{8}:(\d+)$/.exec(hook.id)?.[1] ?? 0);
+  for (const [key, group] of copies) {
+    group.sort((a, b) => occurrence(a) - occurrence(b));
+    group.forEach((hook, index) => { hook.tagKey = `hook:settings:${key}:${index}`; });
+  }
+}
+
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
 export function scanHooks(homes: Homes, home: string, { unopened, readSettings }: Pick<DiscoverOptions, "unopened"> & { readSettings?: SettingsReader } = {}): HookRecord[] {
   const records = scanInstalledHooks(homes, home, [], unopened);
   const library = scanLibraryHooks(homes, home, records, readSettings);
   appendQuarantinedAndStashedHooks(home, records);
+  assignSettingsTagKeys(records);
   annotateHookDuplicates(records, library, homes);
   return records;
 }
