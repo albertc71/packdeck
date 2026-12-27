@@ -105,10 +105,10 @@ const sourceColors = {
   comment: "text-muted-foreground",
 }
 
-const HookCode = React.memo(function HookCode({ source }: { source: string }) {
+const HookCode = React.memo(function HookCode({ source, path }: { source: string; path: string }) {
   return (
     <pre className="rounded-lg border bg-muted p-3 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
-      {hookSyntax(source).map(({ text, tone }, index) => tone === "plain" ? text : <span key={index} className={sourceColors[tone]}>{text}</span>)}
+      {hookSyntax(source, path).map(({ text, tone }, index) => tone === "plain" ? text : <span key={index} className={sourceColors[tone]}>{text}</span>)}
     </pre>
   )
 })
@@ -462,7 +462,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                     {copiedKey === "source" ? "Copied" : "Copy"}
                   </Button>
                 </div>
-                <HookCode source={state.hookRead.content} />
+                <HookCode path={state.hookRead.hook.sourceFile} source={state.hookRead.content} />
                 {state.hookRead.scriptPath && state.hookRead.scriptContent !== undefined ? (
                   <div className="flex flex-col gap-1.5">
                     <div className="flex items-center justify-between gap-2">
@@ -472,7 +472,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                         {copiedKey === "script" ? "Copied" : "Copy script"}
                       </Button>
                     </div>
-                    <HookCode source={state.hookRead.scriptContent} />
+                    <HookCode path={state.hookRead.scriptPath} source={state.hookRead.scriptContent} />
                   </div>
                 ) : null}
               </>
