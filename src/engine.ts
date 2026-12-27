@@ -2146,12 +2146,15 @@ export function openEngine(options: EngineOptions) {
         }
         const checked = profileHookMember(hook);
         if (!checked.ok) {
-          if (!hook.quarantined && !hook.stashed && hook.states.some((s) => s.status === "on")) {
+          if (!hook.quarantined && !hook.stashed && hook.states.some((s) => s.status === "on" || s.status === "read-only")) {
+            const readOnly = hook.states.every((s) => s.status === "read-only");
             omitted.push({
               reason: "installed-hook",
               kind: "hook",
               name: hook.name,
-              detail: "Installed hook stays local; toggle it directly in Hooks.",
+              detail: readOnly
+                ? "Read-only installed hook stays local; edit it in its config file."
+                : "Installed hook stays local; toggle it directly in Hooks.",
             });
           }
           continue;

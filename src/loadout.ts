@@ -1788,7 +1788,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       const state = hook.states.find((s) => s.harness === harness);
       if (!state && !hook.harnesses.includes(harness)) continue;
       const rank = hook.enforced ? 0 : 20 + (hookOrder.get(hook.rootId) ?? 5);
-      const eligible = hook.enforced ? true : (!hook.quarantined && !hook.stashed && state?.status === "on");
+      const eligible = hook.enforced ? true : (!hook.quarantined && !hook.stashed && (state?.status === "on" || state?.status === "read-only"));
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
