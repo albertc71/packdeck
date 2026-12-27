@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { refuseLeftOut } from "./closed-folders.ts";
 import { activeLinkTargets, liesInside, normalizePath } from "./harness-state.ts";
 import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, NESTED_QUARANTINE_DIR, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
@@ -513,6 +514,7 @@ export function checkQuarantineRestore(
 }
 
 export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[], reviewed?: string): MergeRestoreUndo | undefined {
+  refuseLeftOut(entry.originalPath);
   const journaled = pluginWriteActive();
   const manifest = loadQuarantine(home);
   const { stamp, copy, merge, present, existingDigest } = checkQuarantineRestore(entry, allowRoots, journaled, manifest);
@@ -936,6 +938,7 @@ export function assertEntityRestoreRoute(entry: EntityQuarantineEntry, allowRoot
 }
 
 export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
+  refuseLeftOut(entry.originalPath);
   assertEntityRestoreRoute(entry, allowRoots);
   if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);

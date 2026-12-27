@@ -11,14 +11,14 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { closedAgentFolders, isLeftOut, leavingOut, whileShowing } from "./closed-folders.ts";
+import { foldersToLeaveOut, isLeftOut, leavingOut, whileShowing } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
-import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
+import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { skillsKeptByPlugins } from "./native-plugins.ts";
@@ -384,7 +384,7 @@ export function apply(
       const saved = loadProfiles(home);
       const savedApprovals = loadApprovals(home);
       const savedSwitches = loadSwitches(home);
-      const closed = closedAgentFolders(options.homes).filter((folder) => !isLeftOut(folder.path));
+      const closed = foldersToLeaveOut(home, options.homes).filter((folder) => !isLeftOut(folder.path));
       leavingOut(closed, () => {
         const savedDedupe = buildApplyDedupePlan(home, options.homes, saved, packs, savedApprovals, new Map(), savedSwitches, loadSettings(home).grokDedupeMode ?? "smart-omission");
         writeMarketplace(home, saved, packs);
@@ -4942,8 +4942,9 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     const ours = staged !== null && now !== null && now.identity === madeId && sameCustody(now, staged);
     const unreachable = ours ? null : grokUnreachable(folder);
     if (unreachable || pathExists(stage)) {
-      // A set's recovery removes a half-made copy it can show is this one. One that was whole, or is another folder, was changed.
-      if (!ours && (staged !== null || now?.identity !== madeId)) leavePluginCopy(stage);
+      // A set's recovery removes a half-made copy it can show is this one. One that was whole, or is another folder, was changed;
+      // in a folder that closed neither can be seen, so recovery looks once it opens.
+      if (!ours && !unreachable && (staged !== null || now?.identity !== madeId)) leavePluginCopy(stage);
       if (unreachable && staged === null && madeId !== undefined) {
         // Nothing in it can be read now, so what the copy had made goes on record, for Restore to compare it with.
         const half: GrokProjection = { ...grok, hash: createHash("sha256"), holds: [], made };
@@ -5620,7 +5621,7 @@ function editOwned(
   if (existed) backupFirst(home, state, place, first, options);
   else markCreated(state, place);
   const write = commitWrite(file, place, next, options, existed ? first : null, confirm && (() => confirm(place)), checkPresent, !hadDir);
-  if (write) write.journal = structuredClone(journal(state, place));
+  if (write) keepWithWrite(place, write.journal = structuredClone(journal(state, place)));
   saveState(home, state);
   return place;
 }
@@ -5713,6 +5714,7 @@ function commitWrite(
   allowCreateDir = true,
 ): SettingsWrite | undefined {
   options.beforeWrite?.(file);
+  refuseWaiting(place);
   samePlace(file, place, options);
   checkPresent?.();
   confirm?.();
@@ -6136,6 +6138,15 @@ const placeKey = (target: string): string => resolvedPlace(target) ?? path.resol
 // A copy is keyed by its Antigravity home's place and its own name, so the key is the same however the home is spelled
 // and whether or not the copy is there.
 const copyKey = (copy: string) => path.join(placeKey(path.dirname(copy)), path.basename(copy));
+
+// Puts back on record what a settings file still holds of a stopped change set, whose own record went with the rest of the set.
+export function keepStoppedWrite(home: string, options: ApplyOptions, book: FileJournal): void {
+  const state = loadState(home);
+  // The set's own backup of the file was undone with it.
+  state.files[book.path] = { ...book, backup: book.backup && fs.existsSync(book.backup) ? book.backup : null };
+  rememberHomes(state, options.homes);
+  saveState(home, state);
+}
 
 // Each home is kept as the place it is once it is there, so a link later pointed elsewhere still leaves its copies
 // audited; one not made yet is recorded by a later call, after the writes and commands that make it.

@@ -21,6 +21,10 @@ export interface SettingsAccess {
   winOwner?: string;
 }
 
+// A file or its access rules are not what Packdeck expects there, as opposed to a check that could not be made, such as one whose
+// tool timed out.
+export class ChangedOutside extends Error {}
+
 export interface OwnedFileHandle {
   identity: fs.BigIntStats;
   parentStat: fs.BigIntStats;
@@ -42,8 +46,8 @@ export type DarwinApplyPlan =
 
 export function assertPlainWritableSettingsTarget(file: string, stat: fs.Stats | fs.BigIntStats | undefined): void {
   if (!stat) return;
-  if (!stat.isFile()) throw new Error(`${file} is not a plain settings file`);
-  if (Number(stat.nlink) > 1) throw new Error(`${file} has another hard link, so Packdeck cannot replace it without breaking the link`);
+  if (!stat.isFile()) throw new ChangedOutside(`${file} is not a plain settings file`);
+  if (Number(stat.nlink) > 1) throw new ChangedOutside(`${file} has another hard link, so Packdeck cannot replace it without breaking the link`);
   // rename(2) checks only parent directory write permission on POSIX, so enforce the target file's own write permission first.
   fs.accessSync(file, fs.constants.W_OK);
 }
@@ -541,13 +545,13 @@ export function verifySettingsAclExternalMany(items: Array<{ file: string; expec
     for (let i = 0; i < items.length; i++) {
       const { expected, errorMessage } = items[i];
       if (results[i].dacl !== expected.acl || (expected.winOwner !== undefined && !sameWindowsPrincipal(results[i].owner, expected.winOwner))) {
-        throw new Error(errorMessage);
+        throw new ChangedOutside(errorMessage);
       }
     }
     return;
   }
   for (const { file, expected, errorMessage } of items) {
-    if (settingsAclOps.readAcl(file) !== expected.acl) throw new Error(errorMessage);
+    if (settingsAclOps.readAcl(file) !== expected.acl) throw new ChangedOutside(errorMessage);
   }
 }
 
@@ -558,15 +562,15 @@ export function verifySettingsFastStat(
   now: fs.BigIntStats | undefined,
 ): void {
   assertPlainWritableSettingsTarget(file, now);
-  if (!now) throw new Error(`${file} disappeared while Packdeck was preparing to write it`);
+  if (!now) throw new ChangedOutside(`${file} disappeared while Packdeck was preparing to write it`);
   if (expectedStat && expectedStat.ino !== 0n && (now.dev !== expectedStat.dev || now.ino !== expectedStat.ino)) {
-    throw new Error(`${file} was replaced while Packdeck was preparing to write it`);
+    throw new ChangedOutside(`${file} was replaced while Packdeck was preparing to write it`);
   }
   // NTFS ChangeTime (ctimeNs) updates on any Owner or DACL change, just as POSIX ctime updates on chmod/chown/setfacl.
   if (expectedStat !== undefined && now.ctimeNs !== expectedStat.ctimeNs) {
-    throw new Error(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
+    throw new ChangedOutside(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
   }
   if (POSIX && (Number(now.uid) !== expected.uid || Number(now.gid) !== expected.gid || (Number(now.mode) & 0o777) !== expected.mode)) {
-    throw new Error(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
+    throw new ChangedOutside(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
   }
 }
