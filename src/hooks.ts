@@ -41,7 +41,7 @@ import {
   type CanonicalIdentity,
 } from "./dedupe.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
-import { normalizePath, type SettingsReader } from "./harness-state.ts";
+import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
@@ -50,7 +50,7 @@ import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedPr
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
@@ -1735,15 +1735,16 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
   const { loaded, held } = loadedPackHooks(home, homes, approved);
   // The audit can find an older hash or a profile's former name. Check the switches at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
-  const auditedJson = (file: string, within: string) => {
-    if (!files.has(file)) files.set(file, reachedThroughLink(file, within) ? {} : pluginJson(file));
+  const auditedJson = (file: string, within: string, read = pluginJson) => {
+    if (!files.has(file)) files.set(file, reachedThroughLink(file, within) ? {} : read(file));
     return files.get(file)!;
   };
   for (const { id, where, reader } of audited) {
     if (reader !== "antigravity" || !declared.has(id) || approved.has(id) || loaded.has(id)) continue;
     const agentHome = path.dirname(path.dirname(where));
-    const settings = auditedJson(path.join(agentHome, "config.json"), agentHome);
-    if (!antigravityPluginEnabled(settings.plugins, path.basename(where))) continue;
+    const config = path.join(agentHome, "config.json");
+    const settings = auditedJson(config, agentHome, readingLibrary() ? readJsonSettings : pluginJson);
+    if (unreadInLibrary(config) || !antigravityPluginEnabled(settings.plugins, path.basename(where))) continue;
     const groups = auditedJson(path.join(where, "hooks.json"), agentHome);
     if (enabledAntigravityGroup(groups[id])) loaded.set(id, [{ harness: "antigravity" }]);
   }

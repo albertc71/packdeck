@@ -484,6 +484,12 @@ for (const change of ["a profile rename after withdrawal", "a change beside the 
       write(file, JSON.stringify(hooks));
       const marks = panel["packdeck.hooks.list"]({}).filter((hook) => hook.duplicateStatus.status === "active-duplicate");
       assert.deepEqual(marks.map((hook) => hook.sourceKind).sort(), off === "neither" ? ["installed", "library"] : [], off);
+      // Packdeck cannot tell whether a copy runs while Antigravity's settings are unreadable.
+      if (!readsEverything) closed([path.join(homes.gemini, "config.json")], () => {
+        const { hooks: listed, settingsError } = panel["packdeck.snapshot"]();
+        assert.ok(settingsError?.includes(path.join(homes.gemini, "config.json")), off);
+        assert.deepEqual(listed.filter((hook) => hook.duplicateStatus.status === "active-duplicate").map((hook) => hook.sourceKind), [], off);
+      });
     }
   });
 }
