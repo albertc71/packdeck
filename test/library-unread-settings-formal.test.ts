@@ -8,7 +8,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
-import { passesThrough } from "./agent-folders.ts";
+import { closed, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles, contents } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -173,6 +173,126 @@ test("bounded check: Library names failed compatibility, hook policy and Gemini 
     }
     assert.deepEqual(agentTree(home), before, item.file);
   }
+});
+
+// A failed lookup behind a settings link must not be treated as a first run with no settings.
+test("bounded check: Library distinguishes denied settings lookups from absent files", { skip: readsEverything || passesThrough }, (t) => {
+  const home = scratchFolder(t, "packdeck-library-linked-");
+  if (!canLinkFiles(t, home)) return t.skip("Needs file links");
+  const homes = defaultHomes(home);
+  const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false }));
+  const read = requests["packdeck.snapshot"];
+  write(path.join(homes.codex, "skills/review/SKILL.md"), "---\nname: review\ndescription: Check a patch.\n---\n");
+  assert.equal(read().settingsError, undefined);
+  const folder = path.join(home, "dotfiles");
+  const files = [".claude/plugins/installed_plugins.json", ".claude/settings.json", ".codex/config.toml", ".pi/agent/settings.json",
+    ".gemini/config/config.json", ".gemini/config/skills.json", ".grok/config.toml"].map((relative) => {
+    const file = path.join(home, relative);
+    const target = path.join(folder, relative);
+    write(target, relative.endsWith(".json") ? "{}" : 'model = "gpt-5"\n');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.symlinkSync(target, file);
+    return file;
+  });
+  const before = agentTree(home);
+  closed([folder], () => {
+    const snapshot = read();
+    for (const file of files) expectReadError(snapshot.settingsError ?? "", file);
+    assert.equal(snapshot.installed[0].states.find((s) => s.harness === "codex")?.canToggle, false);
+  });
+  assert.equal(read().settingsError, undefined);
+  closed([homes.claude], () => {
+    const snapshot = read();
+    assert.ok(snapshot.unopenedFolders.some((folder) => folder.path === homes.claude));
+    assert.equal(snapshot.settingsError, undefined, "the closed home is already named");
+  });
+  assert.deepEqual(agentTree(home), before);
+});
+
+// Policy lookup may stop early on a confirmed restriction, but the hook list still reads user requirements.
+test("bounded check: Library reports skipped policy files without guessing hook activity", { skip: readsEverything }, (t) => {
+  for (const managed of [false, true]) for (const problem of ["denied", "folder", "too large"]) {
+    const home = scratchFolder(t, "packdeck-library-requirements-");
+    const homes = defaultHomes(home);
+    const read = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false }))["packdeck.snapshot"];
+    const file = path.join(homes.grok, "requirements.toml");
+    write(path.join(homes.grok, "config.toml"), `allow_managed_hooks_only = ${managed}\n`);
+    const hook = { hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "npm run check" }] }] } };
+    for (const name of ["build", "review"]) write(path.join(homes.grok, `hooks/${name}.json`), JSON.stringify(hook));
+    if (problem === "folder") fs.mkdirSync(file);
+    else write(file, problem === "denied" ? "signed = true\n" : "# Local requirements\n".repeat(60_000));
+    const before = agentTree(home);
+    closed(problem === "denied" ? [file] : [], () => {
+      const snapshot = read();
+      expectReadError(snapshot.settingsError ?? "", file);
+      assert.deepEqual(snapshot.hooks.map((row) => row.states[0].status), Array(2).fill(managed ? "off-external" : "read-only"));
+      assert.ok(!snapshot.dedupe.activeDuplicates.some((d) => d.harness === "grok" && d.kind === "hook"));
+    });
+    assert.deepEqual(agentTree(home), before);
+  }
+});
+
+// VISION.md: deciding which copies load needs positive evidence, not defaults from an unreadable configuration.
+test("bounded check: Library makes no shadowing or repair claims from an unreadable Grok configuration", { skip: readsEverything }, (t) => {
+  const home = scratchFolder(t, "packdeck-library-shadow-");
+  const homes = defaultHomes(home);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  const read = createPanelRequests(engine)["packdeck.snapshot"];
+  engine.setGrokDedupeMode("disable-compat");
+  for (const root of [homes.claude, homes.grok]) {
+    write(path.join(root, "agents/planner.md"), "---\nname: planner\ndescription: Plan a release.\n---\nRead the release notes.\n");
+    write(path.join(root, "skills/review/SKILL.md"), "---\nname: review\ndescription: Review the release notes.\n---\n");
+  }
+  write(path.join(homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { "pd-leaked@packdeck": true, "pd-foreign@packdeck": true } }));
+  fs.mkdirSync(path.join(homes.grok, "plugins/pd-foreign"), { recursive: true });
+  const file = path.join(homes.grok, "config.toml");
+  write(file, '[plugins]\ndisabled = ["pd-leaked"]\n[subagents.toggle]\nplanner = false\n');
+  const before = agentTree(home);
+  closed([file], () => {
+    const { subagents, dedupe } = read();
+    assert.equal(subagents.length, 2);
+    assert.ok(subagents.every((agent) => agent.duplicateStatus.status === "unique"), "No agent shadows an unverified copy");
+    assert.ok(![...dedupe.activeDuplicates, ...dedupe.shadowed].some((d) => d.harness === "grok"));
+    assert.ok(!dedupe.grokFallbacks.some((item) => item.leaked));
+    assert.ok(dedupe.warnings.some((w) => w.code === "grok-foreign-plugin"));
+    assert.ok(!dedupe.warnings.some((w) => w.code === "claude-fallback-plugin" || w.code === "grok-compat-drift"));
+  });
+  assert.deepEqual(agentTree(home), before);
+  write(file, "");
+  const { subagents, dedupe } = read();
+  assert.ok(subagents.some((agent) => agent.duplicateStatus.status === "shadowed"));
+  assert.ok(dedupe.grokFallbacks.some((item) => item.slug === "pd-leaked" && item.leaked));
+  assert.ok(dedupe.warnings.some((w) => w.code === "grok-compat-drift"));
+});
+
+// A moved copy is still on only when the same agent can be shown to load a second copy.
+test("bounded check: Library does not count a settings-locked copy as loading elsewhere", { skip: readsEverything }, (t) => {
+  const home = scratchFolder(t, "packdeck-library-moved-");
+  const homes = defaultHomes(home);
+  for (const root of [".agents", ".codex"]) write(path.join(home, root, "skills/review/SKILL.md"), "---\nname: review\ndescription: Review a patch.\n---\n");
+  fs.mkdirSync(path.join(home, ".cursor"));
+  const config = path.join(homes.codex, "config.toml");
+  write(config, 'model = "gpt-5"\n');
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  engine.scan();
+  const read = createPanelRequests(engine)["packdeck.snapshot"];
+  const doubled = () => {
+    const { activeDuplicates, shadowed } = read().dedupe;
+    return [...activeDuplicates, ...shadowed].filter((entry) => entry.name === "review").map((entry) => entry.harness);
+  };
+  assert.ok(doubled().includes("codex"));
+  closed([config], () => {
+    const agents = doubled();
+    assert.ok(!agents.includes("codex") && agents.includes("cursor"), "A second reader still sees both copies");
+  });
+  engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "review", harness: "cursor", enabled: false });
+  const moved = () => read().installed.find((row) => row.quarantined)?.states.find((state) => state.harness === "codex")?.status;
+  const before = agentTree(home);
+  closed([config], () => assert.equal(moved(), "quarantined"));
+  assert.equal(moved(), "on-elsewhere");
+  assert.deepEqual(agentTree(home), before);
+  write(config, '[plugins."lint\\q@team"]\nenabled = true\n');
+  assert.equal(moved(), "quarantined", "An undecodable header also leaves the other copy unverified");
 });
 
 // Library recovery: one or more failed reads must not hide independent files or reuse the last scan.

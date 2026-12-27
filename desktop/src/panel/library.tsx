@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { isUpdatablePack, omissionLabel, omissionReason, profileActivity } from "./hub-shared"
+import { installedOn, isUpdatablePack, lockReasons, omissionLabel, omissionReason, profileActivity } from "./hub-shared"
 import { agentName } from "../../../src/harness-registry"
 import { agentList, count, grokOnly, inProfile, installedPackInfo, isWholePackMember, keptWhy, NO_READER_NOTE, packSearchHaystack, packSwitchState, packTitle, readerless, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
@@ -105,7 +105,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   skills: Skill[]
   switchInfo: ReturnType<typeof packSwitchState>
 }) {
-  const { state, set, run, profiles, target, memberSkills, enabled, installed, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts, partsError } = usePanel()
+  const { state, set, run, labels, profiles, target, memberSkills, enabled, installed, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts, partsError } = usePanel()
   const busy = state.busy
   // Only the rows on screen are read; another pack, search or view replaces the list, and Refresh, Scan or Add
   // reads them afresh.
@@ -205,7 +205,8 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                 const kept = library ? enabled.kept(p.id, s.name) : []
                 const grokSettings = library ? enabled.grokSettingsOff(p.id, s.name) : undefined
                 const elsewhere = library ? enabled.offElsewhere(p.id, s.name, s.relativePath) : []
-                const isOn = enabled(p.id, s.name, undefined, s.relativePath)
+                const locked = folder ? lockReasons(folder, labels) : []
+                const isOn = folder && locked.length ? installedOn(folder) : enabled(p.id, s.name, undefined, s.relativePath)
                 const { activeInProfile: activeSkill, omissions } = profileActivity(profiles, s)
                 const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, enabled.agents, !isOn) : []
                 const offWhy = [
@@ -219,7 +220,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                         <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} onClick={() => actions.openReader(p.id, s.name, s.relativePath, "rendered", undefined, s.studioKey)}>{s.name}</Button>
                         {s.system ? <Badge variant="secondary">system</Badge> : null}
                         {noReader ? <Badge variant="secondary" title={NO_READER_NOTE}>No agent</Badge> : null}
-                        {!isOn ? <Badge variant="secondary">{library ? "Excluded" : "off"}</Badge> : library && activeSkill ? <Badge variant="success">Active in profile</Badge> : library ? <Badge variant="secondary">In library</Badge> : null}
+                        {locked.length ? <Badge variant="secondary" title={locked.join("\n")}>Locked</Badge> : !isOn ? <Badge variant="secondary">{library ? "Excluded" : "off"}</Badge> : library && activeSkill ? <Badge variant="success">Active in profile</Badge> : library ? <Badge variant="secondary">In library</Badge> : null}
                         {omissions?.map((row) => <Badge key={row.profile} variant="warning" className="h-auto max-w-full rounded-lg whitespace-normal [overflow-wrap:anywhere]" title={omissionReason(row)}>{omissionLabel(row)}</Badge>)}
                         {isOn && offFor.length ? (
                           <Badge variant="secondary" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
@@ -242,7 +243,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">
                       <div className="flex items-center justify-end gap-1.5">
                         <SharedSwitchBadge pack={p.id} name={s.name} copies={switchedCopies(p, s.name)} reach={reach} />
-                        <PanelSwitch checked={isOn} allowedOnly={library && isOn && !activeSkill} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), p.id, reach)} disabled={busy || (noReader && !folder!.quarantined)} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
+                        <PanelSwitch checked={isOn} allowedOnly={library && isOn && !activeSkill} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), p.id, reach)} disabled={busy || locked.length > 0 || Boolean(folder?.system) || (noReader && !folder!.quarantined)} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
                       </div>
                     </TableCell>
                   </TableRow>

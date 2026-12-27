@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { setup, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, setup, waitForDom } from "./panel-setup.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { agentName } from "../src/harness-registry.ts";
 
@@ -655,7 +655,6 @@ test("Instructions tab shows closed agent folders as Unreadable with rules warni
   }
 });
 
-// The Library failed-read regression covers the rows and the notice together, including a changed folder.
 test("Library names a failed read on open and Refresh, then clears the alert once the file is readable", { skip: readsEverything }, async (t) => {
   for (const [relative, problem] of [
     ["claude/plugins/installed_plugins.json", "unreadable"],
@@ -705,8 +704,18 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
       const row = (folder: string) => doc.querySelector(`[data-skill-key="installed:claude:${folder}"]`);
       assert.ok(row("workbench"), "Library keeps the readable skill beside the failed read");
       assert.ok(doc.querySelector('[data-skill-key="matt:skills/tdd"]'), "Skills from added packs stay visible too");
-      if (problem === "invalid JSON") assert.match(row("workbench")!.textContent!, /Locked/);
+      if (problem === "invalid JSON") {
+        assert.match(row("workbench")!.textContent!, /Locked/);
+        nav("library");
+        doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:installed:claude"]')!.click();
+        const control = button("Switch workbench");
+        assert.equal(control.disabled, true, "By agent / pack must respect the same lock as All Skills");
+        assert.equal(control.getAttribute("aria-checked"), "false");
+        assert.match(control.closest("tr")!.textContent!, /Locked/);
+        nav("installed");
+      }
       const skills = path.join(dir, "claude", "skills");
+      // Only a new scan can show a renamed folder; redisplaying the previous snapshot would keep the old key.
       fs.renameSync(path.join(skills, "workbench"), path.join(skills, "review"));
       button("Refresh").click();
       assert.equal(alert(), "", "the previous error must not count as a fresh result");
@@ -726,3 +735,34 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
     await waitForDom(doc, `Refresh recovers after fixing ${relative}`, () => idle() && !alert());
   }
 });
+
+// Library can show these rows before their state is known, but Off requires a confirmed exclusion.
+for (const [tab, label, item] of [["hooks", "Filter hooks by status", "npm run verify"], ["agents", "Filter agents by status", "reviewer"]]) {
+  test(`Library excludes unknown ${tab} from Off and includes confirmed exclusions`, { skip: readsEverything }, async (t) => {
+    const { doc, dir, nav, refresh } = await setup(t, undefined, (root) => {
+      const grok = path.join(root, "grok");
+      for (const folder of ["agents", "hooks"]) fs.mkdirSync(path.join(grok, folder));
+      fs.writeFileSync(path.join(grok, "config.toml"), 'allow_managed_hooks_only = true\n[subagents.toggle]\nreviewer = false\n');
+      fs.writeFileSync(path.join(grok, "agents/reviewer.md"), "---\nname: reviewer\ndescription: Check the release notes.\n---\nRead the patch.\n");
+      fs.writeFileSync(path.join(grok, "hooks/verify.json"), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "npm run verify" }] }] } }));
+      return {};
+    });
+    const reopen = denyRead(path.join(dir, "grok/config.toml"));
+    const content = () => doc.querySelector("#content")!.textContent!;
+    try {
+      nav("skills");
+      refresh();
+      await waitForDom(doc, "Read error", () => doc.querySelector("#messages .error"));
+      doc.querySelector<HTMLButtonElement>(`[data-focus-key="hub-tab:${tab}"]`)!.click();
+      assert.ok(content().includes(item));
+      assert.match(content(), /Read-only/);
+      await chooseFilter(doc, label, "off");
+      assert.ok(!content().includes(item), "Unknown is not off");
+    } finally {
+      reopen();
+    }
+    refresh();
+    await waitForDom(doc, "Refresh confirms the exclusion", () => content().includes(item) && !doc.querySelector("#messages .error"));
+    assert.match(content(), /External off/);
+  });
+}

@@ -309,9 +309,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error", ...holds });
     };
     // Outside the shared reads, because taking the write lock can first finish an interrupted write.
-    const settingsErrors = new Map<string, string>();
-    const installed = engine.installed(undefined, named({}), settingsErrors);
-    const snapshot = reads.during(() => collectingSettingsErrors(settingsErrors, () => {
+    const library = { errors: new Map<string, string>(), closed };
+    const installed = engine.installed(undefined, named({}), library);
+    const snapshot = reads.during(() => collectingSettingsErrors(library, () => {
       const subagents = engine.agents(undefined, named({ subagentFolder: true }));
       const hooks = engine.hooks(undefined, named({ hookFolder: true }));
       const commands = engine.commands(undefined, named({ commandFolder: true }));
@@ -341,22 +341,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         return leftOut.length ? { ...profile, leftOut } : profile;
       });
       const keptByPlugin = engine.skillsKeptByPlugins();
-      // Some settings are rejected only by a later reader, such as the Codex plugin header parser.
-      // Pi extensions and Grok subagents share their agent’s skill settings; Antigravity hooks do not.
-      const unknown = new Set(agents.filter((agent) => agent.settingsFile && settingsErrors.has(agent.settingsFile)).map((agent) => agent.id));
-      if (unknown.size) {
-        for (const row of [...installed, ...subagents, ...hooks.filter((hook) => hook.rootId === "pi")]) {
-          for (const state of row.states) {
-            if (state.mode !== "config" || !unknown.has(state.harness)) continue;
-            state.status = "read-only";
-            state.canToggle = false;
-            state.detail = "Packdeck could not read this agent’s settings.";
-          }
-        }
-      }
+      const unknown = new Set(agents.filter((agent) => agent.settingsFile && library.errors.has(agent.settingsFile)).map((agent) => agent.id));
       // The duplicate scan can quote malformed JSON. The named read notice already covers the file.
-      if (settingsErrors.size) dedupe.warnings = dedupe.warnings.filter((warning) =>
-        warning.code !== "unreadable-path" || !warning.path || !settingsErrors.has(warning.path));
+      if (library.errors.size) dedupe.warnings = dedupe.warnings.filter((warning) =>
+        warning.code !== "unreadable-path" || !warning.path || !library.errors.has(warning.path));
       const skillsLoaded = Object.fromEntries(harnesses.filter(({ harness }) => !unknown.has(harness)).map(({ harness, activeItems, emittedProfileItems, publishedSkills = [] }) =>
         [harness, [...new Set([
           ...activeItems.flatMap((item) => item.kind === "skill" ? [item.name] : []),
@@ -380,7 +368,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),
         agents,
-        ...(settingsErrors.size ? { settingsError: [...settingsErrors.values()].join("\n") } : {}),
+        ...(library.errors.size ? { settingsError: [...library.errors.values()].join("\n") } : {}),
         pluginsOff,
         bindings,
         ...(bindingsError ? { bindingsError } : {}),

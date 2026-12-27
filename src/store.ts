@@ -1,11 +1,11 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { isLeftOut } from "./closed-folders.ts";
+import { insideClosed, isLeftOut, type ClosedFolder } from "./closed-folders.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
 import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
-import { discoverSkills, isDeletedSkill, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
+import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -22,15 +22,30 @@ export class PackdeckError extends Error {
 // Refused only because the skill's folder links to another skill: the person may ask for the same switch anyway.
 export class LinkedSkillKept extends PackdeckError {}
 
-let libraryErrors: Map<string, string> | undefined;
+export type LibraryReads = { errors: Map<string, string>; closed: ClosedFolder[] };
+let library: LibraryReads | undefined;
 
 // Only synchronous Library reads can substitute a partial result. Recovery under the write lock,
 // switch previews and actual writes must never interpret an unreadable setting as an absent one.
-export function collectingSettingsErrors<T>(errors: Map<string, string> | undefined, read: () => T): T {
-  const outer = libraryErrors;
-  libraryErrors = errors;
+export function collectingSettingsErrors<T>(reads: LibraryReads | undefined, read: () => T): T {
+  const outer = library;
+  library = reads;
   try { return read(); }
-  finally { libraryErrors = outer; }
+  finally { library = outer; }
+}
+
+// existsSync hides a denied lookup behind a settings link. In Library, only an absent entry or
+// a folder already named by the scan can be skipped without a file notice.
+export function settingsText(file: string): string {
+  if (!library) return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  if (insideClosed(library.closed, file)) return "";
+  try {
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })) return "";
+  } catch (error) {
+    if (isGone(error)) return "";
+    throw error;
+  }
+  return fs.readFileSync(file, "utf8");
 }
 
 // Readers that already tolerate invalid input can still name it in the Library without changing
@@ -40,12 +55,14 @@ export function unreadSetting(file: string, error: unknown): string {
     : error instanceof Error ? error.message : String(error);
   const named = reason.includes(file) ? path.basename(file) : file;
   const message = `${named} could not be read: ${reason}`;
-  if (libraryErrors && !libraryErrors.has(file)) libraryErrors.set(file, message);
+  if (library && !library.errors.has(file) && !insideClosed(library.closed, file)) library.errors.set(file, message);
   return message;
 }
 
+export const readingLibrary = () => library !== undefined;
+
 export function unreadInLibrary(file: string): boolean {
-  return libraryErrors?.has(file) ?? false;
+  return library?.errors.has(file) ?? false;
 }
 
 export function settingsRead<T>(file: string, read: () => T, unavailable?: () => T): T {
@@ -53,7 +70,7 @@ export function settingsRead<T>(file: string, read: () => T, unavailable?: () =>
   catch (error) {
     if (error instanceof PackdeckError) throw error;
     const message = unreadSetting(file, error);
-    if (!libraryErrors || !unavailable) throw new PackdeckError(message, { cause: error });
+    if (!library || !unavailable) throw new PackdeckError(message, { cause: error });
     return unavailable();
   }
 }

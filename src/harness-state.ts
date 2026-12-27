@@ -5,7 +5,7 @@ import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { loadQuarantine, readSwitches, settingsRead, unreadSetting } from "./store.ts";
+import { loadQuarantine, readingLibrary, readSwitches, settingsRead, settingsText, unreadInLibrary, unreadSetting } from "./store.ts";
 import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   HarnessId,
@@ -99,6 +99,10 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
   const grokDisabled = paused.has("grok") ? { disabled: new Set<string>(), ignored: new Set<string>() } : readGrokDisabled(path.join(homes.grok, "config.toml"), read);
   const codexHasArrayTables = codexText.includes("[[");
   const piExcluded = readPiExcluded(homes.pi && !paused.has("pi") ? path.join(homes.pi, "settings.json") : "", read);
+  const unknown = new Set(HARNESSES.flatMap(({ id, settings }) => {
+    const dir = settings && homes[settings.home];
+    return settings && dir && unreadInLibrary(path.join(dir, settings.file)) ? [id] : [];
+  }));
   const { switches } = readSwitches(home);
   const quarantine = loadQuarantine(home);
   const quarantineByKey = new Map(quarantine.map((entry) => [skillKey(entry.packId, entry.relativePath), entry]));
@@ -120,6 +124,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
 
     const states = harnesses.map((harness) =>
       evaluateHarnessState({
+        settingsUnknown: unknown.has(harness),
         harness,
         harnesses,
         names: homes.agentNames ?? HARNESS_DISPLAY,
@@ -157,6 +162,9 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
   return views;
 }
 
+// Built-in skills can also be read-only, but that does not make their load state unknown.
+export const unknownSetting = (state: HarnessSkillState) => state.mode === "config" && state.status === "read-only";
+
 // Moving one copy away switches a skill off only for an agent that has no other copy left to load, so an agent that still
 // reads one in another folder is shown as having the skill on. Putting the moved copy back stays possible.
 function markOnElsewhere(views: InstalledSkillView[], homes: Homes): void {
@@ -171,7 +179,7 @@ function markOnElsewhere(views: InstalledSkillView[], homes: Homes): void {
     if (!view.quarantined) continue;
     const others = left.get(view.name.toLowerCase()) ?? [];
     view.states = view.states.map((state) => {
-      const copy = others.find((other) => other.states.some((s) => s.harness === state.harness && !s.status.startsWith("off-")));
+      const copy = others.find((other) => other.states.some((s) => s.harness === state.harness && !s.status.startsWith("off-") && !unknownSetting(s)));
       if (!copy) return state;
       const where = shownRoot(copy.rootId, homes);
       return {
@@ -191,6 +199,7 @@ function shownRoot(rootId: string, homes: Homes): string {
 }
 
 function evaluateHarnessState(ctx: {
+  settingsUnknown: boolean;
   harness: HarnessId;
   harnesses: HarnessId[];
   names: Map<HarnessId, string>;
@@ -222,6 +231,10 @@ function evaluateHarnessState(ctx: {
 
   // Several agents switch a skill by the name in its SKILL.md, which is only remembered or guessed here.
   if (skill.unreadable) return { harness, status: "read-only", detail: unreadableDetail(skill), canToggle: false };
+
+  if (usesConfig && ctx.settingsUnknown) {
+    return { harness, status: "read-only", mode: "config", canToggle: false, detail: "Packdeck could not read this agent’s settings." };
+  }
 
   const hasPackdeckSwitch = (targetHarness: HarnessId) =>
     ctx.switches.some(
@@ -277,7 +290,7 @@ function evaluateHarnessState(ctx: {
       }
     } catch (error) {
       const detail = error instanceof CodexSkillConfigError ? error.message : "the Codex skill setting could not be checked";
-      return { harness, status: "read-only", detail, canToggle: false };
+      return { harness, status: "read-only", detail, canToggle: false, ...(readingLibrary() ? { mode: "config" } : {}) };
     }
     if (codexVal === "false") {
       return {
@@ -534,5 +547,5 @@ export function normalizePath(target: string): string {
 }
 
 function readIf(file: string): string {
-  return settingsRead(file, () => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : ""), () => "");
+  return settingsRead(file, () => settingsText(file), () => "");
 }

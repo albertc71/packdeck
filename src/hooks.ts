@@ -20,6 +20,7 @@ import { closedBy, closedWhileShowing, folderEntries, outermostClosed, refuseLef
 import {
   canonicalHookIdentity,
   comparableMatcher,
+  grokPolicyFiles,
   hookClashName,
   isGrokHookDisabled,
   loadedPlugins,
@@ -129,7 +130,10 @@ function safeRealPath(target: string): string | null {
 function safeReadText(filePath: string, settings = false): string | null {
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) return null;
+    if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) {
+      if (settings) unreadSetting(filePath, new Error(!stat.isFile() ? "not a regular file" : `exceeds the ${MAX_SCAN_FILE_BYTES} byte scan limit`));
+      return null;
+    }
     return fs.readFileSync(filePath, "utf8");
   } catch (error) {
     if (settings && !isGone(error) && !closedWhileShowing(path.dirname(filePath))) unreadSetting(filePath, error);
@@ -265,31 +269,21 @@ function isDedicatedHooksJson(sourceFile: string): boolean {
 
 function readPiExtensionExclusions(piHome: string): string[] {
   const settingsFile = path.join(piHome, "settings.json");
-  const text = safeReadText(settingsFile);
+  const text = safeReadText(settingsFile, true);
   if (!text) return [];
   try {
     const parsed = JSON.parse(text) as { extensions?: unknown };
     if (!Array.isArray(parsed.extensions)) return [];
     return parsed.extensions.filter((item): item is string => typeof item === "string" && item.startsWith("-"));
-  } catch {
+  } catch (error) {
+    unreadSetting(settingsFile, error);
     return [];
   }
 }
 
 function readAllowManagedHooksOnly(homes: Homes): boolean | null {
-  const tomlFiles = [
-    path.join(homes.grok, "config.toml"),
-    path.join(homes.grok, "managed_config.toml"),
-    path.join(homes.grok, "requirements.toml"),
-    ...(homes.grokSystem
-      ? [
-          path.join(homes.grokSystem, "requirements.toml"),
-          path.join(homes.grokSystem, "managed_config.toml"),
-        ]
-      : []),
-  ];
   let unknown = false;
-  for (const file of tomlFiles) {
+  for (const file of grokPolicyFiles(homes)) {
     const text = safeReadText(file, true);
     if (text && settingsRead(file, () => managedHooksOnly(text), () => false)) return true;
     if (unreadInLibrary(file)) unknown = true;
@@ -1450,14 +1444,9 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
       sourceFile: targetPath,
       relativePath: path.relative(piHome, targetPath).split(path.sep).join("/"),
       harnesses: ["pi"],
-      states: [
-        {
-          harness: "pi",
-          status,
-          canToggle: true,
-          mode: "config",
-        },
-      ],
+      states: [unreadInLibrary(piSettingsFile)
+        ? { harness: "pi", status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." }
+        : { harness: "pi", status, canToggle: true, mode: "config" }],
       sha256: sha256Buffer(bytes),
       duplicateStatus: { status: "unique" },
     });
@@ -2077,7 +2066,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   }
 
   const userReqFile = path.join(homes.grok, "requirements.toml");
-  const userReqText = safeReadText(userReqFile);
+  const userReqText = safeReadText(userReqFile, true);
   if (userReqText) {
     const signed = isSignedUserRequirements(homes.grok, userReqFile, userReqText);
     scanTomlHookFile(userReqFile, {

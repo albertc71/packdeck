@@ -17,7 +17,7 @@ import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHa
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import type { DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError, settingsRead } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
@@ -185,6 +185,9 @@ function scanAgentDir(
         opts.agentKind === "agent" &&
         (opts.rootId === "grok" || opts.rootId === "claude" || opts.rootId === "cursor")
       ) {
+        if (unreadInLibrary(opts.grokConfigFile)) {
+          return { harness, status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." };
+        }
         const disabled = opts.grokToggles[meta.name] === false;
         const byPackdeck = disabled && journalHasPointer(
           opts.state,

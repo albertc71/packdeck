@@ -9,14 +9,14 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
+import { buildInstalledInventory, normalizePath, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, settingsRead, unreadInLibrary, SWITCHES_FILE } from "./store.ts";
+import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
@@ -1034,17 +1034,33 @@ function lstatIf(target: string): fs.Stats | undefined {
   }
 }
 
+export function grokPolicyFiles(homes: Homes): string[] {
+  return [
+    path.join(homes.grok, "config.toml"),
+    path.join(homes.grok, "managed_config.toml"),
+    path.join(homes.grok, "requirements.toml"),
+    ...(homes.grokSystem
+      ? [
+          path.join(homes.grokSystem, "requirements.toml"),
+          path.join(homes.grokSystem, "managed_config.toml"),
+        ]
+      : []),
+  ];
+}
+
 function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], _within?: string, readSettings?: SettingsReader): string {
   const lstat = lstatIf(grokConfigPath);
   if (!lstat) return readSettings?.(grokConfigPath) ?? "";
   try {
     const stat = fs.statSync(grokConfigPath);
     if (!stat.isFile()) {
+      unreadSetting(grokConfigPath, new Error("not a regular file"));
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "grok", path: grokConfigPath, message: `${grokConfigPath} is not a regular file` });
       return "";
     }
     return readSettings ? readSettings(grokConfigPath) : fs.readFileSync(grokConfigPath, "utf8");
   } catch (error) {
+    unreadSetting(grokConfigPath, error);
     pushLinkWarning(warnings, grokConfigPath, error, "grok", lstat.isSymbolicLink());
     return "";
   }
@@ -1958,7 +1974,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         if (!identity) continue;
         const passedOver = HARNESSES.filter((spec) => !loadsSkillAt(spec.id, view.rootId, view.relativePath)).map((spec) => spec.id);
         const disabledIn = [...passedOver, ...view.states
-          .filter((state) => state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined")
+          .filter((state) => state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined" || unknownSetting(state))
           .map((state) => state.harness)];
         items.push({
           id: `root:${view.rootId}:skill:${view.relativePath}`,
@@ -2102,6 +2118,11 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
   checkExecutableExtensions(path.join(resolvedHomes.pi, "extensions"), "pi", warnings);
   checkExecutableExtensions(path.join(resolvedHomes.opencode, "plugins"), "opencode", warnings);
 
+  // A standalone hook is not evidence of a duplicate load when policy may suppress it.
+  if (grokPolicyFiles(homes).some(unreadInLibrary)) {
+    for (const item of items) if (item.kind === "hook") item.disabledIn = [...(item.disabledIn ?? []), "grok"];
+  }
+
   // 3. User-root agents across supported harnesses.
   const agentsStart = items.length;
   for (const { folder, rootId, harness } of subagentFolders(homes)) scanAgentDirectory(folder, rootId, items, warnings, harness, homeScope);
@@ -2110,7 +2131,8 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
   for (let i = agentsStart; i < items.length; i += 1) {
     const item = items[i];
     if (item.kind !== "agent") continue;
-    if ((item.root === "grok" || item.root === "claude") && grokSubagentToggles[item.name] === false) {
+    const disabled = (item.root === "grok" || item.root === "claude") && grokSubagentToggles[item.name] === false;
+    if (disabled || unreadInLibrary(grokConfig)) {
       item.disabledIn = [...(item.disabledIn ?? []), "grok"];
     }
   }
@@ -2462,12 +2484,14 @@ export function evaluateGrokFallbacks(
     try {
       return new Set(tomlStringArrayItems(text, table, key).map((item) => item.value));
     } catch (error) {
+      unreadSetting(grokConfig, error);
       warnings?.push({ code: "unreadable-path", harness: "grok", path: grokConfig, message: `Could not parse [${table}].${key} in ${grokConfig} (${(error as Error).message})` });
       return new Set();
     }
   };
   const grokEnabled = safeArray("plugins", "enabled");
   const grokDisabled = safeArray("plugins", "disabled");
+  const settingsUnknown = unreadInLibrary(grokConfig);
   const claudePd = readClaudePdPlugins(homes.claude);
 
   const recordedSet = new Set(recordedSlugs.filter(isPluginSlug));
@@ -2495,6 +2519,8 @@ export function evaluateGrokFallbacks(
     const inGrokDisabled = grokDisabled.has(slug);
     const grokFolder = path.join(grokPluginsDir, slug);
     const foreign = !recordedSet.has(slug) && fs.lstatSync(grokFolder, { throwIfNoEntry: false }) !== undefined;
+    // An unmanaged folder remains a confirmed finding, independent of the fallback lists.
+    if (settingsUnknown && !foreign) continue;
     const claudeCouldLeak = sources.has("claude-enabled") || sources.has("claude-installed");
     const leaked = !foreign && (
       (desired === "disabled" && claudeCouldLeak && !inGrokDisabled) ||
@@ -3050,14 +3076,9 @@ export function runDedupeCheck(
   }
 
   // Surface un-applied disable-compat drift in Grok config.toml while respecting deliberate user hand-edits.
-  if (grokMode === "disable-compat" && isOpenFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict) {
-    const grokConfig = path.join(homes.grok, "config.toml");
-    let configText = "";
-    try {
-      configText = fs.existsSync(grokConfig) && fs.statSync(grokConfig).isFile() ? fs.readFileSync(grokConfig, "utf8") : "";
-    } catch {
-      configText = "";
-    }
+  const grokConfig = path.join(homes.grok, "config.toml");
+  if (grokMode === "disable-compat" && isOpenFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict && !unreadInLibrary(grokConfig)) {
+    const configText = readGrokConfigText(grokConfig);
     const resolveRealPath = (target: string): string => {
       try {
         return normalizePath(fs.realpathSync(target));
@@ -3081,7 +3102,7 @@ export function runDedupeCheck(
         missingDisable.push(`${section}.${key}`);
       }
     }
-    if (missingDisable.length > 0) {
+    if (missingDisable.length > 0 && !unreadInLibrary(grokConfig)) {
       warnings.push({
         code: "grok-compat-drift",
         harness: "grok",
