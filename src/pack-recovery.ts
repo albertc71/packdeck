@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { marketplaceRepository, parseLink } from "./link-source.ts";
+import { marketplaceRepository, matchesRecordedSource, parseLink } from "./link-source.ts";
 import { insideSource, packDir, packFilesRoot, readPlain, routeLeaf, sameFolderSpelledPlainly } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
 import { pluginWriteActive, replacePluginPath, watchPluginCopy, withPluginWrites, writeDigest, writeNode } from "./plugin-writes.ts";
@@ -319,14 +319,14 @@ export function assertCanRecoverPack(existing: PackRecord, target: RecoverySourc
     }
     return;
   }
+  const exactSource = matchesRecordedSource(existing, target.source);
   if (target.kind === "link") {
-    if (target.parser !== (existing.refresh?.kind === "parser") || (target.entry ?? undefined) !== (existing.refresh?.entry ?? undefined) || existing.source !== target.source) {
+    if (target.parser !== (existing.refresh?.kind === "parser") || (target.entry ?? undefined) !== (existing.refresh?.entry ?? undefined) || !exactSource) {
       throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
     }
     return;
   }
   const prev = existingGitRemote(existing.source);
-  const exactSource = existing.source === target.source;
   const sameRepo = Boolean(prev && sameGitRemote(prev.remote, target.remote));
   if (target.route === "add" && (exactSource || sameRepo) && isReviewedImport(existing)) {
     throw new PackdeckError(`${existing.id} was added through Add link or folder from ${existing.source}, and its files are gone; add it again from that same source through Add link or folder`);
