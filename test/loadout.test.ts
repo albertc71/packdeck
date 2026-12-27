@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -46,8 +45,7 @@ function treeDigest(baseDir: string): string {
 }
 
 function makeFixture(t: test.TestContext) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-loadout-test-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const tmp = scratchFolder(t, "packdeck-loadout-test-");
 
   const packdeck = path.join(tmp, "packdeck");
   const claude = path.join(tmp, "claude");
@@ -233,6 +231,9 @@ function makeFixture(t: test.TestContext) {
 // keeps prompt and config-only bytes apart, redacts secrets and previews one profile's switch.
 test("loadout matches apply/dedupe rules, redacts secrets including URL paths, moves hooks on profile flip, and never writes", (t) => {
   const { tmp, packdeck, homes, workspace, engine } = makeFixture(t);
+  // Commands need a publication, not just an on flag in the saved profile.
+  assert.ok(!engine.loadout().agents.some((a) => a.entries.some((e) => e.name === "deploy-check")));
+  engine.on("Alpha");
   const before = treeDigest(tmp);
 
   const report = computeLoadout(homes, packdeck, {
@@ -456,6 +457,8 @@ test("loadout deduplicates duplicate skill folders, servers, commands, and subag
   for (const p of profiles) p.on = p.name === "DupCheck";
   fs.writeFileSync(profilesPath, JSON.stringify(profiles, null, 2) + "\n", "utf8");
 
+  assert.ok(!engine.loadout().agents.some((a) => a.entries.some((e) => e.name === "shared-cmd")));
+  engine.on("DupCheck");
   const report = computeLoadout(homes, packdeck);
   const claude = report.agents.find((a) => a.harness === "claude")!;
   const profileEntries = claude.entries.filter((e) => e.profileName === "DupCheck");

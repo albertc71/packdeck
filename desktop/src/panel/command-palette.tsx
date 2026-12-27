@@ -427,19 +427,13 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     const cmdTags = tags[commandTagKey(cmd.id)] ?? []
     const harnessNames = cmd.harnesses.map((h) => labels[h] ?? h).join(", ")
     const status = commandStatusLabel(cmd)
-    const badgeTexts = commandStateBadgeTexts(cmd)
-    const flags = [
-      status,
-      ...badgeTexts,
-      cmd.quarantined ? "quarantined" : "",
-      cmd.duplicateStatus.status !== "unique" ? "duplicate" : "",
-    ].filter(Boolean)
+    const flags = [status, ...commandStateBadgeTexts(cmd)]
     allItems.push({
       id: `command:${cmd.id}`,
       kind: "command",
       title: cmd.slashName,
       subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames} · ${[...new Set(flags)].join(" · ")}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
-      words: oldAgentNames(cmd.harnesses).join(" "),
+      words: [...oldAgentNames(cmd.harnesses), cmd.duplicateStatus.status !== "unique" ? "duplicate" : ""].join(" "),
       badge: `Cmd · ${status}`,
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openCommandInspector(cmd.id, "overview") },

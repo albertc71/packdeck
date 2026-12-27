@@ -22,12 +22,12 @@ function tagOptionValue(tag: string) {
   return id === "all" || id === "__untagged__" || id.startsWith("#") ? `#${id}` : id
 }
 
-function matchesCommandStatus(cmd: SlashCommandRecord, status: CommandStatusFilter): boolean {
+function matchesCommandStatus(cmd: SlashCommandRecord, status: CommandStatusFilter, harness: string): boolean {
   if (status === "all") return true
   if (status === "quarantined") return cmd.quarantined
   if (status === "duplicate") return cmd.duplicateStatus.status !== "unique"
   if (status === "collision") return Boolean(cmd.skillCollision)
-  return commandIsOn(cmd)
+  return commandIsOn(cmd, harness)
 }
 
 function CommandBadges({ cmd }: { cmd: SlashCommandRecord }) {
@@ -71,7 +71,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
     const cmdTags = tags[commandTagKey(cmd.id)] ?? []
     if (commandHarness !== "all" && !cmd.harnesses.includes(commandHarness)) return false
     if (commandSource !== "all" && cmd.sourceKind !== commandSource) return false
-    if (!matchesCommandStatus(cmd, commandStatus)) return false
+    if (!matchesCommandStatus(cmd, commandStatus, commandHarness)) return false
     if (commandTag === "__untagged__" && cmdTags.length > 0) return false
     if (commandTag !== "all" && commandTag !== "__untagged__" && !cmdTags.some((t) => tagOptionValue(t) === commandTag)) return false
     if (!query) return true
