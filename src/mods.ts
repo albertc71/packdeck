@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { PackReader } from "./plugin-parts.ts";
+import { PackReader, packParts, pluginRootOf, type Inventory } from "./plugin-parts.ts";
 import { isGone } from "./skills.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -175,11 +175,25 @@ export function packMods(filesRoot: string, pack: PackRecord, once?: object): Pa
   return pack.origin === "installed" ? [] : treeMods(filesRoot, pack.id, once);
 }
 
-// For a list that also names what the pack's part reader could not read, so each such file is named once. That reader
-// reads nothing of a library-only pack.
-export function modsBesideParts(filesRoot: string, pack: PackRecord, once?: object): PackMod[] {
+const within = (file: string, folder: string): boolean => folder === "." || file === folder || file.startsWith(`${folder}/`);
+
+// For a list that also names what the pack's part reader could not read. In a plugin folder that reader read, and for a
+// file it names, it has said what is lost, so each is named once. It reads only some plugin folders of a pack with skills,
+// and of a skill folder with no manifest only its SKILL.md.
+export function modsBesideParts(filesRoot: string, pack: PackRecord, once?: Inventory): PackMod[] {
   const mods = packMods(filesRoot, pack, once);
-  return pack.libraryOnly ? mods : mods.filter((mod) => !mod.unknown);
+  if (!mods.some((mod) => mod.unknown)) return mods;
+  const parts = packParts(filesRoot, pack, once);
+  const readRoots = new Set(parts.filter(({ root }) => pluginRootOf(filesRoot, root) === root)
+    .map(({ root }) => path.relative(filesRoot, root).split(path.sep).join("/") || "."));
+  const named = parts.unreadFiles.map(({ file }) => file);
+  return mods.filter((mod) => {
+    if (!mod.unknown) return true;
+    // A folder that could not be searched has its own path in both, and a file named inside it names it too.
+    const folder = mod.declaredIn === mod.root;
+    const at = folder ? mod.root : path.posix.join(mod.root, mod.declaredIn);
+    return (folder || !readRoots.has(mod.root)) && !named.some((place) => within(at, place) || (folder && within(place, at)));
+  });
 }
 
 // The same for any copy of a pack's files, such as a staged draft's.

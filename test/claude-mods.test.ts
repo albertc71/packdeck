@@ -168,6 +168,27 @@ test("every command that lists a plugin names its mod, warns what a mod can do, 
   fs.writeFileSync(path.join(root, ".packdeck", "library", "only-mod", "files", "hooks", "hooks.json"), "{");
   assert.match((await run("hooks", "list")).stdout, /hooks\/hooks\.json of the plugin only-mod, which Packdeck cannot read \(it is not valid JSON\)/);
 
+  // The reader of a pack's parts looks only at the plugins above its skills, and at only the SKILL.md of a skill with no
+  // manifest above it, so the mod reader names the files of another plugin and of such a skill's folder.
+  const pair = path.join(root, "pair");
+  writeTree(pair, {
+    "alpha/.claude-plugin/plugin.json": JSON.stringify({ name: "alpha" }),
+    "alpha/skills/bow/SKILL.md": skill.replace("name: hello", "name: bow"),
+    ...Object.fromEntries(Object.entries(plugin("beta", {}, marker)).map(([file, text]) => [`beta/${file}`, file === "hooks/hooks.json" ? "{" : text])),
+    "gamma/SKILL.md": skill.replace("name: hello", "name: gamma"),
+    "gamma/hooks/hooks.json": "{",
+  });
+  await run("add", pair);
+  const unread = /hooks\/hooks\.json of the plugin beta, which Packdeck cannot read \(it is not valid JSON\)/;
+  const pairList = (await run("hooks", "list")).stdout;
+  assert.match(pairList, unread);
+  assert.match(pairList, /hooks\/hooks\.json of the plugin gamma, which Packdeck cannot read \(it is not valid JSON\)/);
+  const pairRows = (JSON.parse((await run("parts")).stdout) as Row[]).filter((row) => row.packId === "pair");
+  assert.deepEqual(pairRows.map((row) => [row.kind, row.plugin]), [["mod", "beta"], ["mod", "gamma"]]);
+  await run("profile", "add", "demo", "--pack", "pair");
+  const pairOn = (await run("on", "demo")).stdout;
+  assert.ok(pairOn.includes("demo: left out what hooks/hooks.json of the plugin beta may declare as a mod from pair; Packdeck cannot read it: it is not valid JSON"), pairOn);
+
   await run("off", "demo");
   assert.deepEqual(agentFiles(), before);
   assert.deepEqual(contents(staged), stagedBefore);
