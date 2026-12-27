@@ -796,6 +796,7 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     { pack: "echo ~/notes", own: { command: "echo '~/notes'" }, same: false },
     { pack: "echo '~/notes'", own: { command: "echo ~/notes" }, same: false },
     { pack: "echo '~/notes'", own: { command: 'echo "~/notes"' }, same: true },
+    { pack: "echo 'out=a:~/notes'", own: { command: "echo out=a:~/notes" }, same: false },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s'" }, same: true },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s not'" }, same: false },
     // A shell refuses these settings hooks, whose double quote is never closed.
@@ -808,10 +809,11 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     // Two installed programs with the same bytes, as the programs of a multi-call package are.
     { pack: `"${installed(bin, "echo")}" hi`, own: { command: `"${installed(bin, "true")}" hi` }, same: false },
     // sh gives the script the pattern itself from the first line, and the names that match it from the second. \*.ts and
-    // ~"lee"/a are text to sh, and so are braces and a [ that hold nothing to choose from.
+    // ~"lee"/a are text to sh, and so are braces and a [ that hold nothing to choose from. Some versions of bash, that of
+    // macOS among them, read a ~ after a : in name=a:~/b when they run as sh.
     ...(process.platform === "win32" ? [] : ([
       ["'*.ts'", "*.ts", false], ["'*.ts'", '"*.ts"', true], ["'*.ts'", String.raw`\*.ts`, true], ["'a?.ts'", "a?.ts", false],
-      ["'[ab].ts'", "[ab].ts", false], ["'a[1'", "a[1", true], ["'~lee/a'", "~lee/a", false], ["'~lee/a'", '~"lee"/a', true],
+      ["'[ab].ts'", "[ab].ts", false], ["'a[1'", "a[1", true], ["'~lee/a'", "~lee/a", false], ["'~lee/a'", '~"lee"/a', true], ["'out=~/b'", "out=~/b", true], ["'out=a:~/b'", "out=a:~/b", false],
       ["'{a,b}.ts'", "{a,b}.ts", false], ["'{}'", "{}", true], ["'&&' true", "&& true", false], ["'&&' true", "'&&' true", true],
     ] as const).map(([words, others, same]) => ({ pack: `"${ROOT}/check.sh" ${words}`, own: { command: `~/check.sh ${others}` }, same }))),
   ];

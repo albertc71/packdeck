@@ -157,7 +157,7 @@ test("bounded check: hooks that differ in the quotes round a pattern are one hoo
   for (const name of names) if (name) fs.writeFileSync(path.join(full, name), "");
   // Longer texts that every sh reads as plain words.
   const plain = [
-    "'[!a]'", '"["!a]', "[a/b]", "'[a/b]'", '"["a]b', "'[a]b'", '[a"]"', '~"root"/a', '~ro"ot"/a', '~root"/a"', "~ro'ot/a'", "'~root/a'", "a~root", "'~root:a'",
+    "'[!a]'", '"["!a]', "[a/b]", "'[a/b]'", '"["a]b', "'[a]b'", '[a"]"', '~"root"/a', '~ro"ot"/a', '~root"/a"', "~ro'ot/a'", "'~root/a'", "a~root", "'~root:a'", "~root:'a'", "out=~/a", "'out=~/a'", "'out=a:~root'", "a:~root", "--out=a:~root", "out=a':'~root",
     "{}", "'{}'", "{a}", "'{a}'", "{}a,b}", "'{}a,b}'", "{a..}", "'{a..}'", "'{a,b}'", '{a","b}', '"{"a,b}', '{a,b"}"', '{1".."3}', "'{1..3}'",
     "'a;b'", "'a&&b'", "'a|b'", "'a>b'", "'a<b'", "'(a)'", "a '#b'", "a#b", "'$HOME'", "'${HOME}a'", "'$NONE'", "'$(a)'", "'`a`'", "a'$HOME'", '"$"HOME', '"a$"', "'a$'", "a$", '"$/"', "$/", '"$ a"', "'$ a'",
   ];
@@ -166,21 +166,25 @@ test("bounded check: hooks that differ in the quotes round a pattern are one hoo
   // more than one word of the second, so only the first is here.
   const read = [
     '["!"a]', "[!a]", '[a"-"b]', "[a-b]", '["]"a]', "[]a]", '[a"]"b]', "~root", "~root/a", "~root:a", "{a,b}", '{"a",b}', "{a}b,c}", "{1..3}", "{,}",
-    "a;b", "a&&b", "a|b", "a>b", "a<b", "(a)", "a #b", "$HOME", "${HOME}a", 'a"$HOME"', "$'HOME'", '"$NONE"', '"$(a)"', '"`a`"',
+    "out=a:~root", "a;b", "a&&b", "a|b", "a>b", "a<b", "(a)", "a #b", "$HOME", "${HOME}a", 'a"$HOME"', "$'HOME'", '"$NONE"', '"$(a)"', '"`a`"',
   ];
   const texts = [...all, ...plain, ...read], inEmpty = wordsFromSh(texts, homes.userHome, empty), inFull = wordsFromSh(texts, homes.userHome, full);
   const reader = readHookHome(homes).everywhere;
   const quoted = (words: string[]) => words.map((word) => `'${word.replaceAll("'", `'"'"'`)}'`).join(" ");
   // The last is a plugin's own script, started with the program its first line names, as the Hooks list compares it.
   for (const [program, options] of [[script, {}], ['"$CHECKS/check.sh"', {}], [`/bin/sh "${script}"`, { within: root, anyLauncher: true }]] as const) {
-    const compared = (text: string) => writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, target: `${program} ${text}` }, root, { home: reader, ...options }).sha256;
+    const compared = (text: string) => writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, target: `${program} ${text}` }, root, { home: reader, ...options });
     const first = new Map<string, number>();
     for (const [index, text] of texts.entries()) {
-      const words = inEmpty[index], same = compared(text), alike = first.get(same) ?? index;
+      const words = inEmpty[index], { sha256, asWritten = sha256 } = compared(text);
       if (!words) continue;
-      first.set(same, alike);
-      assert.deepEqual([inEmpty[alike], inFull[alike]], [words, inFull[index]], `${program} ${text} and ${texts[alike]}`);
-      if (index < all.length + plain.length && JSON.stringify(words) === JSON.stringify(inFull[index])) assert.equal(compared(quoted(words)), same, `${program} ${text}`);
+      // Two hooks are one when either of these matches.
+      for (const same of [sha256, asWritten]) {
+        const alike = first.get(same) ?? index;
+        first.set(same, alike);
+        assert.deepEqual([inEmpty[alike], inFull[alike]], [words, inFull[index]], `${program} ${text} and ${texts[alike]}`);
+      }
+      if (index < all.length + plain.length && JSON.stringify(words) === JSON.stringify(inFull[index])) assert.equal(compared(quoted(words)).sha256, sha256, `${program} ${text}`);
     }
   }
 });
@@ -192,7 +196,12 @@ test("a settings hook that Git Bash starts is told apart by the quotes round a p
   const homes = { ...defaultHomes(home), windowsEnv: { PATH: path.join(root, "Git", "cmd"), USERPROFILE: home } };
   const same = (shell: string | undefined, one: string, other: string) => new Set([one, other].map((words) =>
     writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, target: `sh "${script}" ${words}` }, root, { home: readHookHome(homes, () => true).claude(shell) }).sha256)).size === 1;
-  for (const [one, other, inBash] of [["'*.ts'", "*.ts", false], ["'*.ts'", '"*.ts"', true], ["'~lee/a'", "~lee/a", false], ["'{}'", "{}", true]] as const) {
+  for (const [one, other, inBash] of [
+    ["'*.ts'", "*.ts", false], ["'*.ts'", '"*.ts"', true], ["'~lee/a'", "~lee/a", false], ["'{}'", "{}", true],
+    // bash puts a folder in place of a ~ after name= and after a : later in that word, and nowhere else inside a word.
+    ["'out=~/a'", "out=~/a", false], ["'out+=~/a'", "out+=~/a", false], ["'out[]=~/a'", "out[]=~/a", false], ["'out=a:~lee'", "out=a:~lee", false],
+    ["'--out=~/a'", "--out=~/a", true], ["'a:~/a'", "a:~/a", true], ["'out=a=~/a'", "out=a=~/a", true], ["'out=:~/a'", "out=':'~/a", true], ["'out=~lee/a'", "out=~'lee'/a", true], ["out=~lee:'a'", "out=~lee:a", true],
+  ] as const) {
     assert.equal(same(undefined, one, other), inBash, `${one} and ${other} in Git Bash`);
   }
   assert.equal(same("powershell", "'*.ts'", "*.ts"), true);
