@@ -114,10 +114,18 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
   assert.ok(codexJsonCard, "Codex hooks.json card still rendered");
   assert.equal(codexJsonCard.querySelectorAll('[role="switch"]').length, 1);
 
+  const overviewField = (label: string) => {
+    const overview = doc.querySelector('[data-testid="hook-overview"]')!;
+    const heading = [...overview.querySelectorAll("div")].find(
+      (el) => el.childElementCount === 0 && el.textContent?.trim() === label,
+    );
+    return heading?.nextElementSibling?.textContent?.trim();
+  };
+
   // Hook Inspector for Grok parted hook shows Matcher Bash.
   grokCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
   await waitForDom(doc, "Grok inspector overview", () => doc.querySelector('[data-testid="hook-overview"]'));
-  assert.match(doc.querySelector('[data-testid="hook-overview"]')!.textContent!.replace(/\s+/g, " "), /Matcher Bash/);
+  assert.equal(overviewField("Matcher"), "Bash");
   button("Close inspector").click();
   await waitForDom(doc, "Grok inspector closed", () => !doc.querySelector(".inspector-drawer"));
 
@@ -125,7 +133,7 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
   codexTomlCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
   await waitForDom(doc, "Codex inspector overview", () => doc.querySelector('[data-testid="hook-overview"]'));
   const drawer = doc.querySelector(".inspector-drawer")!;
-  assert.match(doc.querySelector('[data-testid="hook-overview"]')!.textContent!.replace(/\s+/g, " "), /Matcher Read/);
+  assert.equal(overviewField("Matcher"), "Read");
   assert.match(drawer.textContent!, /Read-only/);
   assert.equal(drawer.querySelectorAll('[role="switch"]').length, 0);
 
