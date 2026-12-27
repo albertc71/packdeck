@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
-import { buildApplyDedupePlan, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
+import { buildApplyDedupePlan, cannotCheckPlugins, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
@@ -16,7 +16,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
-import { discoverSkills, frontmatter, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
+import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
@@ -4902,6 +4902,17 @@ function grokPluginsFolder(options: ApplyOptions): { folder: string } | { refusa
   return { folder };
 }
 
+// Whether dest, a name taken in Grok's plugins folder, is a plain folder. With that folder closed nobody can tell whose
+// plugin it is, so a write stops there.
+function isPlainGrokFolder(options: ApplyOptions, dest: string): boolean {
+  try {
+    return fs.lstatSync(dest).isDirectory();
+  } catch (error) {
+    if (isGone(error)) throw error;
+    throw cannotCheckPlugins("grok", { path: path.join(options.homes.grok, "plugins"), error: error as NodeJS.ErrnoException });
+  }
+}
+
 export function grokCustodyOf(home: string, dest: string): { key: string; custody: Custody | null; recorded: Custody | null } {
   const key = copyKey(dest);
   return { key, custody: pathExists(dest) ? antigravityCopy(dest) : null, recorded: loadState(home).grokPlugins?.[key] ?? null };
@@ -5056,7 +5067,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
   let before: Custody | null = null;
   let observed: { digest: string; node: string | null } = { digest: "-", node: null };
   if (pathExists(dest)) {
-    if (pathIsLink(dest) || !fs.lstatSync(dest).isDirectory()) return `${GROK_NAME} has ${dest}, which is not a plain folder Packdeck made, so Packdeck left it and did not switch ${slug} for ${GROK_NAME}`;
+    if (!isPlainGrokFolder(options, dest)) return `${GROK_NAME} has ${dest}, which is not a plain folder Packdeck made, so Packdeck left it and did not switch ${slug} for ${GROK_NAME}`;
     before = antigravityCopy(dest);
     if (!sameCustody(before, state.grokPlugins?.[key] ?? null)) {
       return `${GROK_NAME} already has a plugin at ${dest} that Packdeck did not publish, so Packdeck left it and did not switch ${slug} for ${GROK_NAME}`;
@@ -5528,7 +5539,7 @@ function draftGrokEnabled(options: ApplyOptions, state: StateFile, profiles: Pro
   for (const slug of slugs) {
     const dest = path.join(checked.folder, slug);
     const recorded = state.grokPlugins?.[copyKey(dest)] ?? null;
-    if (pathExists(dest) && (pathIsLink(dest) || !fs.lstatSync(dest).isDirectory() || !sameCustody(antigravityCopy(dest), recorded))) {
+    if (pathExists(dest) && (!isPlainGrokFolder(options, dest) || !sameCustody(antigravityCopy(dest), recorded))) {
       foreignSlugs.push(slug);
     }
   }

@@ -44,6 +44,7 @@ export function ClosedAgentFolders() {
   // The Third-party plugins tab lists what is in this folder and names it itself.
   const plugins = state.hubTab === "native-plugins" ? [] : unopened.filter((folder) => folder.pluginFolder)
   const goesOn = (it: string, what: string, until = `you can open ${it} again`) => `Skill and profile switches, All off and Restore still work for ${what} and change nothing in ${it} until ${until}.`
+  const profilePlugins = unopened.filter((folder) => folder.profilePlugin)
   const them = (folders: unknown[]) => (folders.length === 1 ? "it" : "them")
   return (
     <>
@@ -95,13 +96,21 @@ export function ClosedAgentFolders() {
           items={plugins.map((folder) => ({ key: folder.path, ...folder }))}
         />
       ) : null}
+      {profilePlugins.length ? (
+        <UnreadNotice
+          label="Profile plugin folders Packdeck could not open"
+          title={`${count(profilePlugins.length, "profile plugin folder")} could not be opened.`}
+          detail={`What an agent loads from ${them(profilePlugins)} could not be checked, and Packdeck may refuse to deduplicate until you can open ${them(profilePlugins)} again.`}
+          items={profilePlugins.map((folder) => ({ key: folder.path, ...folder }))}
+        />
+      ) : null}
     </>
   )
 }
 
 export function UnreadNotices() {
   const { state, installed } = usePanel()
-  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder && !folder.subagentFolder && !folder.hookFolder && !folder.commandFolder && !folder.pluginFolder)
+  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder && !folder.subagentFolder && !folder.hookFolder && !folder.commandFolder && !folder.pluginFolder && !folder.profilePlugin)
   const skills = installed.filter((skill) => skill.unreadable)
   const held = installed.filter((skill) => keptInPlace(skill))
   return (

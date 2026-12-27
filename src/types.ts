@@ -49,6 +49,8 @@ export interface UnopenedFolder {
   commandFolder?: true;
   // An agent's plugins folder that Packdeck looks in for the profiles' plugins: ~/.grok/plugins.
   pluginFolder?: true;
+  // The folder of one profile's plugin that an agent loads, such as ~/.grok/plugins/pd-daily, or one inside it.
+  profilePlugin?: true;
 }
 
 export type GitRefKind = "branch" | "tag" | "commit";

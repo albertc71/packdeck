@@ -1956,6 +1956,8 @@ function loadedPackHooks(
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const installed = installedInCodex ? codexHooks(folder, slug) : undefined;
     const hooksFile = installed?.file ?? path.join(folder, config);
+    const closed = unopenedPlugins && outermostClosed(path.dirname(hooksFile));
+    if (closed) unopenedPlugins(closed.path, closed.error);
     const configJson = installed?.config ?? pluginJson(hooksFile);
     const written = pluginJson(path.join(folder, PARTS_RECORD)).parts;
     // Only Antigravity's form of hooks.json depends on plugin.json.
@@ -2482,8 +2484,9 @@ function assignSettingsTagKeys(records: HookRecord[]): void {
 }
 
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
-// unopenedPlugins hears of an agent's plugins folder that could not be checked for the profiles' plugins. The duplicate
-// check asks about the same folder, so whoever shows that check too names the folder from there.
+// unopenedPlugins hears of an agent's plugins folder, or a profile's plugin, that could not be checked for the hooks an
+// agent loads from it. The duplicate check asks about the same folders, so whoever shows that check too names them from
+// there.
 export function scanHooks(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings, rejectedAntigravityFile }: Pick<DiscoverOptions, "unopened"> & {
   unopenedPlugins?: DiscoverOptions["unopened"];
   readSettings?: SettingsReader;

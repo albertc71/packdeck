@@ -8,7 +8,7 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
@@ -18,7 +18,7 @@ import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstL
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
-import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHookLayout, readTomlTableBooleans, tomlStatements, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 
@@ -2991,6 +2991,17 @@ export function buildApplyDedupePlan(
   return { bySlug, grokMode, claudePdSlugs, omissions, warnings, notices, installed };
 }
 
+// What stops a check or a write that has to know what an agent's plugins folder, or one profile's plugin in it, holds. It
+// keeps the system's code, by which a caller can still tell a closed folder from a file in its place.
+export function cannotCheckPlugins(harness: HarnessId, folder: ClosedFolder, outcome = ""): PackdeckError {
+  const message = `${couldNotOpen(folder)}, so it cannot check what ${agentName(harness)} loads from there${outcome}. Once you can open that folder, try again.`;
+  return Object.assign(new PackdeckError(message), { code: folder.error.code });
+}
+
+const stopAt = (harness: HarnessId, outcome?: string): NonNullable<DiscoverOptions["unopened"]> => (folder, error) => {
+  throw cannotCheckPlugins(harness, { path: folder, error }, outcome);
+};
+
 function resolveGrokPluginsDir(grokHome: string): string {
   const raw = path.join(grokHome, "plugins");
   try {
@@ -3044,14 +3055,16 @@ export function evaluateGrokFallbacks(
   for (const slug of claudePd.installed) addSource(slug, "claude-installed");
 
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
-  // Whether something lies under a plugin's name. While only showing, a folder that keeps Packdeck from telling is named
-  // and the answer is undefined; anywhere else the work stops, because a write has to know whose plugin it would touch.
+  // Whether something lies under a plugin's name. While only showing, or for a caller that hears of it through unopened, a
+  // folder that keeps Packdeck from telling is named and the answer is undefined; anywhere else the work stops, because a
+  // write has to know whose plugin it would touch.
   const lookUp = (slug: string): boolean | undefined => {
     try {
       return fs.lstatSync(path.join(grokPluginsDir, slug), { throwIfNoEntry: false }) !== undefined;
     } catch (error) {
-      if (!isShowing()) throw error;
-      unopened?.(path.join(homes.grok, "plugins"), error as NodeJS.ErrnoException);
+      const folder = { path: path.join(homes.grok, "plugins"), error: error as NodeJS.ErrnoException };
+      if (!isShowing() && !unopened) throw cannotCheckPlugins("grok", folder);
+      unopened?.(folder.path, folder.error);
       return undefined;
     }
   };
@@ -3060,9 +3073,10 @@ export function evaluateGrokFallbacks(
     const desired = activeProfileSlugs.has(slug) ? "enabled" : "disabled";
     const inGrokEnabled = grokEnabled.has(slug);
     const inGrokDisabled = grokDisabled.has(slug);
-    // A recorded plugin is Packdeck's own, so only showing looks for it, to name a folder that hides it.
+    // A recorded plugin is Packdeck's own, so it is looked for only to name a folder that hides it: while showing, and for
+    // a caller that hears of such a folder and whose answer the plugin of a profile that is on is part of.
     const recorded = recordedSet.has(slug);
-    const found = recorded && !isShowing() ? true : lookUp(slug);
+    const found = recorded && !isShowing() && !(unopened && desired === "enabled") ? true : lookUp(slug);
     const foreign = !recorded && found === true;
     // An unmanaged folder remains a confirmed finding, independent of the fallback lists.
     if (settingsUnknown && !foreign) continue;
@@ -3545,6 +3559,30 @@ function scanPublishedPluginForHarness(
   return items;
 }
 
+// The closed folder that made a read of a plugin fail, or undefined when the error has another cause.
+function closedAround(error: unknown): ClosedFolder | undefined {
+  const { path: at } = error as NodeJS.ErrnoException;
+  return at === undefined ? undefined : outermostClosed(at);
+}
+
+// For the duplicate fix, before it writes anything: the check after it stops at a closed folder in a plugin an agent loads,
+// and by then the agents' files would have changed. The fix changes no setting of a copy it cannot read, so that check
+// meets the same copies. It writes Packdeck's own generated folders again, which opens a closed one, and the check passes
+// over the copy installed in Codex, so neither stops it here. Any other error is that check's, since the fix may mend it.
+export function assertPluginsOpen(home: string, registered: Homes): void {
+  const homes = whileShowing(() => withPresentAgents(registered));
+  const outcome = " and changed nothing";
+  for (const { harness, folder, profile, slug } of loadedPlugins(home, homes, loadProfiles(home), undefined, stopAt("grok", outcome)).plugins) {
+    if (harness !== "grok" && harness !== "antigravity") continue;
+    try {
+      scanPublishedPluginForHarness(folder, profile, slug, harness, []);
+    } catch (error) {
+      const closed = closedAround(error);
+      if (closed) throw cannotCheckPlugins(harness, closed, outcome);
+    }
+  }
+}
+
 function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean): string {
   const what = `${pub.kind} ${pub.name}`;
   if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} ${writtenAgain ? "declares" : "still declares"} ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; ${writtenAgain ? "Packdeck leaves both in place" : "run packdeck dedupe --fix to regenerate"}`;
@@ -3564,7 +3602,9 @@ function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: Dedupe
 export function runDedupeCheck(
   home: string,
   registered: Homes,
-  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"] },
+  // While showing, unopened hears of Grok Build's plugins folder and unopenedPlugin of a profile's plugin, or a folder in
+  // it, that could not be looked inside. A check that does not only show stops there instead.
+  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: DiscoverOptions["unopened"] },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
   // scan below names it, and still stops at an agent's own closed folder unless the caller is showing.
@@ -3585,7 +3625,7 @@ export function runDedupeCheck(
   const skillHooks: DedupeItem[] = [];
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes, pluginSkills, skillHooks);
 
-  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, options?.unopened);
+  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, isShowing() ? options?.unopened : stopAt("grok"));
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
@@ -3621,8 +3661,14 @@ export function runDedupeCheck(
           return items;
         } catch (error) {
           const { code } = error as NodeJS.ErrnoException;
-          if (!installedInCodex || code === undefined) throw error;
-          pushWarningOnce(warnings, { code: "unreadable-path", harness: copyHarness, path: folder, message: `${folder} could not be read (${code})` });
+          if (installedInCodex && code !== undefined) {
+            pushWarningOnce(warnings, { code: "unreadable-path", harness: copyHarness, path: folder, message: `${folder} could not be read (${code})` });
+            return [];
+          }
+          const closed = closedAround(error);
+          if (!closed) throw error;
+          if (!isShowing()) throw cannotCheckPlugins(copyHarness, closed);
+          options?.unopenedPlugin?.(closed.path, closed.error);
           return [];
         }
       });
