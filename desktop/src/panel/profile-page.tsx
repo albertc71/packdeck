@@ -10,8 +10,9 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
+import { omissionFor, omissionReason } from "./hub-shared"
 import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
-import { count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile } from "./model"
+import { agentList, count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile, type SkillOmission } from "./model"
 import { acting, useDescription, usePanel } from "./panel-state"
 import { PanelSwitch, switchLabel } from "./parts"
 
@@ -125,7 +126,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
           {all.skills.map((skill) => {
             const item = catalog.find((entry) => entry.packId === skill.packId && entry.name === skill.name && (!skill.relativePath || entry.relativePath === skill.relativePath))
             return (
-              <SkillRow key={`${skill.packId}\n${skill.relativePath ?? skill.name}`} name={skill.name} packId={skill.packId} relativePath={skill.relativePath} studioKey={skill.studioKey} item={item}
+              <SkillRow key={skill.studioKey ?? `${skill.packId}\n${skill.relativePath ?? skill.name}`} omission={omissionFor(p, skill)} name={skill.name} packId={skill.packId} relativePath={skill.relativePath} studioKey={skill.studioKey} item={item}
                 focusKey={`profile-reader:${p.name}:${skill.packId}:${skill.name}`} clash={clashIn("skill", skill.name)} off={!p.on} has={p.on ? loaded.get(skill.name) : undefined}
                 menu={menuFor(skill.packId, "skill", (m) => m.skillName === skill.name)} />
             )
@@ -173,12 +174,18 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
 
 const Kind = ({ children }: { children: string }) => <span className="shrink-0 text-[13px] text-muted-foreground">{children}</span>
 
-function ItemRow({ name, detail, clash, onOpen, focusKey, menu, children }: { name: string; detail?: React.ReactNode; clash?: string; onOpen?: () => void; focusKey?: string; menu: RowMenu; children?: React.ReactNode }) {
+function ItemRow({ name, detail, clash, omission, onOpen, focusKey, menu, children }: { name: string; detail?: React.ReactNode; clash?: string; omission?: SkillOmission; onOpen?: () => void; focusKey?: string; menu: RowMenu; children?: React.ReactNode }) {
   const { state } = usePanel()
   const words = (
     <>
       <span className="flex items-center gap-2"><span className="truncate font-semibold">{name}</span>{clash ? <Badge variant="warning">{clash}</Badge> : null}</span>
       <span className="block truncate text-[13px] text-muted-foreground">{detail}</span>
+      {omission ? (
+        <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+          <Badge variant="warning" className="h-auto max-w-full whitespace-normal">{omission.all ? "Left out" : `Left out for ${agentList(omission.missing)}`}</Badge>
+          {omissionReason(omission)}
+        </span>
+      ) : null}
     </>
   )
   return (
@@ -202,17 +209,17 @@ function ItemRow({ name, detail, clash, onOpen, focusKey, menu, children }: { na
   )
 }
 
-function SkillRow({ name, packId, relativePath, studioKey, item, focusKey, clash, off, has, menu }: { name: string; packId: string; relativePath?: string; studioKey?: string; item?: CatalogSkill; focusKey: string; clash?: string; off: boolean; has?: Set<string>; menu: RowMenu }) {
+function SkillRow({ name, packId, relativePath, studioKey, item, focusKey, clash, off, has, omission, menu }: { omission?: SkillOmission; name: string; packId: string; relativePath?: string; studioKey?: string; item?: CatalogSkill; focusKey: string; clash?: string; off: boolean; has?: Set<string>; menu: RowMenu }) {
   const { state, agents, actions } = usePanel()
   const description = useDescription(packId, name, relativePath, studioKey)
   const { reached } = agentReach(agents)
   const isOn = Boolean(item?.isOn)
   const kept = item?.installed && keptByLink(item.installed)
   return (
-    <ItemRow name={name} detail={description} clash={clash} focusKey={focusKey} menu={menu} onOpen={() => actions.openReader(packId, name, relativePath, "rendered", undefined, studioKey)}>
-      <span className="flex w-[90px] justify-end max-[560px]:hidden"><AgentStack agents={reached} off={off} has={has} /></span>
+    <ItemRow name={name} detail={description} clash={clash} omission={omission} focusKey={focusKey} menu={menu} onOpen={() => actions.openReader(packId, name, relativePath, "rendered", undefined, studioKey)}>
+      {!omission?.all ? <span className="flex w-[90px] justify-end max-[560px]:hidden"><AgentStack agents={omission ? reached.filter((agent) => !omission.missing.includes(agent.id)) : reached} off={off} has={has} /></span> : null}
       {item && (item.canToggle || !item.installed || kept) ? (
-        <PanelSwitch size="md" checked={isOn} allowedOnly={off && isOn && !item.installed} label={kept ? `Turn off ${name}. ${kept.detail}` : switchLabel(`Turn ${isOn ? "off" : "on"} ${name}`, item.copies, item.packId, item.reach)} focusKey={`profile-skill-switch:${item.key}`} disabled={state.busy}
+        <PanelSwitch size="md" checked={isOn} allowedOnly={(off || omission?.all) && isOn && !item.installed} label={kept ? `Turn off ${name}. ${kept.detail}` : switchLabel(`Turn ${isOn ? "off" : "on"} ${name}`, item.copies, item.packId, item.reach)} focusKey={`profile-skill-switch:${item.key}`} disabled={state.busy}
           onChange={() => (item.installed ? actions.toggleInstalled(item.packId, item.installed.relativePath, !isOn) : actions.toggleSkill(item.packId, item.name, item.relativePath))} />
       ) : null}
     </ItemRow>

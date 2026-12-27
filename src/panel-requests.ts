@@ -332,6 +332,13 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       const antigravityOff = engine.antigravityExcludes();
       const heldOff = (harness: string, name: string) =>
         harness === "grok" ? grokOff.has(name) : harness === "antigravity" && antigravityOff.some((entry) => isExactExcludeMatch(entry, skillLinkName(name)));
+      const agents = engine.harnesses();
+      const present = new Set(agents.filter((agent) => agent.folderFound && agent.profile !== "none" && !pluginsOff.includes(`agent:${agent.id}`)).map((agent) => agent.id));
+      const status = engine.status();
+      const profiles = status.profiles.map((profile) => {
+        const leftOut = engine.profileOmissions(profile, present);
+        return leftOut.length ? { ...profile, leftOut } : profile;
+      });
       const keptByPlugin = engine.skillsKeptByPlugins();
       const skillsLoaded = Object.fromEntries(harnesses.map(({ harness, activeItems, emittedProfileItems, publishedSkills = [] }) =>
         [harness, [...new Set([
@@ -354,11 +361,12 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         keptByPlugin,
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),
-        agents: engine.harnesses(),
+        agents,
         pluginsOff,
         bindings,
         ...(bindingsError ? { bindingsError } : {}),
-        ...engine.status(),
+        ...status,
+        profiles,
         grokSkillsOff,
       };
     });
