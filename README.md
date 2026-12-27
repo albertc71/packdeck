@@ -889,7 +889,7 @@ To add a harness Packdeck does not know, [review an Agent manifest](docs/plugins
 
 A profile that holds a whole pack also carries the pack's plugin parts. Packdeck delivers its generated plugin to Claude Code, Codex and the Grok Build terminal, but not to Antigravity.
 
-- Commands go to Claude Code as commands. Codex gets each command as a skill.
+- Claude Code and the Grok Build terminal get slash commands. Codex gets them as skills.
 - Subagents go to Claude Code and the Grok Build terminal.
 - Hooks and tool servers go to Claude Code, Codex and the Grok Build terminal, and only after each has its own yes.
 

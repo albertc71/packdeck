@@ -432,7 +432,6 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       status,
       ...badgeTexts,
       cmd.quarantined ? "quarantined" : "",
-      cmd.skillCollision ? "collides with skill" : "",
       cmd.duplicateStatus.status !== "unique" ? "duplicate" : "",
     ].filter(Boolean)
     allItems.push({
