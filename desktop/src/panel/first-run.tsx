@@ -63,12 +63,14 @@ const unreachedNote = (agents: AgentIdentity[]) => agents.length
   ? `Profiles do not reach ${nameList(agents.map((agent) => agent.display))}. ${agents.length === 1 ? "It keeps what it has" : "They keep what they have"}.` : ""
 
 // A library that could not be read is not an empty one, so nothing here says what the person has.
-export function Unread({ what = "skills and profiles" }: { what?: string }) {
+export function Unread({ what = "skills and profiles", embedded = false }: { what?: string; embedded?: boolean }) {
   const { state, actions } = usePanel()
   return (
-    <div className={page} data-testid="library-unread">
+    <div className={embedded ? "flex min-h-0 flex-1 overflow-auto px-8 py-10 max-[700px]:px-4" : page} data-testid="library-unread">
       <div className={column}>
-        <ScreenHeading className="text-[28px]">Packdeck could not read your library</ScreenHeading>
+        {embedded
+          ? <h2 className="leading-tight font-[650] tracking-[-.02em] text-[24px] [overflow-wrap:anywhere]">Packdeck could not read your library</h2>
+          : <ScreenHeading className="text-[28px]">Packdeck could not read your library</ScreenHeading>}
         <p className={sub}>Your {what} show here once it can.</p>
         <div className={acts}><Button variant="brand" className={BIG} data-focus-key="read-again" disabled={state.busy} onClick={actions.refresh}>Try again</Button></div>
       </div>

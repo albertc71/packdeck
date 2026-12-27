@@ -12,7 +12,6 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
 import type { PaletteResultsProps } from "./command-palette"
-import { Unread } from "./first-run"
 import { Home } from "./home"
 import { CreateProfileDialog, RestoreDialog } from "./home-dialogs"
 import { useKeyboardBack } from "./home-parts"
@@ -253,7 +252,7 @@ function Panel() {
           <main id="content" className="flex min-h-0 min-w-0 flex-1">
             {state.busy && !state.data ? (
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
-            ) : shown === "profiles" ? <Home /> : shown === "skills" ? state.data ? <Library /> : <Unread what="skills, hooks and tool servers" /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
+            ) : shown === "profiles" ? <Home /> : shown === "skills" ? <Library /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
           </main>
           {/* One panel stands beside the screen at a time: the open item, or Ask Packdeck. A failed check takes both away
               with the last library, as nothing fresh says what they show is still so. */}

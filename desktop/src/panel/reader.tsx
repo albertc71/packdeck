@@ -11,7 +11,7 @@ import { CommandInspector } from "./command-inspector"
 import { clashEffect, type ClashNeed } from "./home-model"
 import { MEDIUM, SMALL } from "./home-parts"
 import { HookInspector } from "./hook-inspector"
-import { movesSharedFolder } from "./hub-shared"
+import { movesSharedFolder, omissionLabel, omissionReason } from "./hub-shared"
 import { keptOn, skillEntry } from "./library-model"
 import { isMarkdown, Markdown } from "./markdown"
 import { McpInspector } from "./mcp-inspector"
@@ -136,25 +136,30 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const kept = keptByLink(item)
   const reasons = kept ? [kept.detail] : installed ? lockReasons(installed, labels) : []
   const unread = Boolean(installed && readerless(installed))
-  const using = entry.on ? item.states.filter((s) => isUsing(s.status)).length : 0
+  const using = entry.on ? item.states.filter((s) => isUsing(s.status) && !item.missingFor?.includes(s.harness)).length : 0
   const holders = profiles.filter((profile) => inProfile(profile, r.pack, r.skill, r.relativePath))
   const from = holders.filter((profile) => profile.on).map((profile) => profile.name)
   const idle = entry.control.type === "switch" && entry.control.idle
   const where = installed ? `Found in ${item.compactPath}` : from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : `From ${pack ? packTitle(pack) : r.pack}`
   const elsewhere = item.states.filter((s) => s.status === "on-elsewhere").map((s) => labels[s.harness] ?? s.harness)
   const held = item.isOn ? null : keptOn(item)
+  const omitted = !installed && item.isOn && item.omissions?.length ? item.omissions : null
+  const omittedSummary = omitted ? omitted.map(omissionLabel).join(" · ") : ""
+  const omittedDetail = omitted ? [...new Set(omitted.map(omissionReason))].join(" ") : ""
   const [title, detail] = held ? [`Still on in ${agentList(item.kept)}`, `${held.why}.`]
     : elsewhere.length ? [`Still on in ${wordList(elsewhere)}`, "Packdeck moved this copy aside, but another folder still holds one. Its switch puts this copy back."]
     : item.quarantined ? ["Off", "Packdeck moved its files aside. Its switch puts them back."]
     : unread ? ["No agent reads it", NO_READER_NOTE]
     : pack?.libraryOnly ? ["Only in your library", "No agent can use it from this pack."]
+    : omitted && !item.activeInProfile ? [omittedSummary, omittedDetail]
     : idle ? ["No profile that is on uses it", howToTurnOn(holders)]
+    : omitted ? [using ? `On in ${count(using, "agent")}` : "Partly active", `${omittedSummary}. ${omittedDetail}`]
     : entry.on ? [using ? `On in ${count(using, "agent")}` : "On", where] : ["Off", where]
   const copies = switchedCopies(pack, r.skill)
   // Rows and this box ask the same questions, so they always offer the same switch.
   const locked = !(item.canToggle || kept) || (unread && !item.quarantined)
   return (
-    <StateBox tone={held || elsewhere.length ? "warn" : "plain"} title={title} detail={<>{detail}{reasons.length ? <span data-testid="skill-lock" className="mt-1.5 flex gap-1.5"><LockIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /><span>{reasons.map((reason) => <span key={reason} className="block">{reason}</span>)}</span></span> : null}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
+    <StateBox tone={held || elsewhere.length || omitted ? "warn" : "plain"} title={title} detail={<>{detail}{reasons.length ? <span data-testid="skill-lock" className="mt-1.5 flex gap-1.5"><LockIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /><span>{reasons.map((reason) => <span key={reason} className="block">{reason}</span>)}</span></span> : null}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
       <PanelSwitch size="md" checked={item.isOn} allowedOnly={idle} focusKey="panel-switch" label={switchLabel(`Switch ${r.skill}`, copies, r.pack, item.reach)} disabled={state.busy || state.readerRefreshing || locked}
         onChange={() => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !item.isOn) : actions.toggleSkill(r.pack, r.skill, r.relativePath)} />
     </StateBox>
@@ -200,10 +205,11 @@ function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) 
   const idle = !installed && item.isOn && !item.activeInProfile
   return (
     <AgentsPart everyAgent lines={item.states.map((s) => {
-      const on = isUsing(s.status), agent = labels[s.harness] ?? s.harness, shared = movesSharedFolder(s)
-      const words = idle && on ? "On once a profile that is on holds it" : STATUS_WORDS[s.status] ?? s.status
+      const omittedHere = !installed && item.isOn ? item.omissions?.filter((row) => row.missing.includes(s.harness)) ?? [] : []
+      const on = isUsing(s.status) && !omittedHere.length, agent = labels[s.harness] ?? s.harness, shared = movesSharedFolder(s)
+      const words = omittedHere.length ? omittedHere.map(omissionLabel).join(" · ") : idle && on ? "On once a profile that is on holds it" : STATUS_WORDS[s.status] ?? s.status
       return {
-        harness: s.harness, on, idle: idle && on, warn: shared,
+        harness: s.harness, on, idle: idle && on, warn: shared || omittedHere.length > 0,
         // A kept skill's detail opens with what it is, so it needs no other word before it.
         text: item.kept.includes(s.harness) && s.detail ? s.detail : [words, s.detail].filter(Boolean).join(" · "),
         // This copy is already moved away, so for an agent that loads another one a switch would show the wrong state.

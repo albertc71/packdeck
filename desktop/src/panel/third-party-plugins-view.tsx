@@ -195,7 +195,7 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
 }
 
 export function ThirdPartyPluginsView({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {
-  const { state } = usePanel()
+  const { state, generation } = usePanel()
   const [data, setData] = React.useState<NativePluginReport | null>(null)
   const [error, setError] = React.useState("")
   const [loading, setLoading] = React.useState(true)
@@ -221,7 +221,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
       },
     )
     return () => { live = false }
-  }, [state.data])
+  }, [state.data, generation])
 
   const filtered = React.useMemo(() => {
     if (!data) return []
