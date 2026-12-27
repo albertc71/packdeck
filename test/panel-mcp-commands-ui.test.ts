@@ -385,8 +385,8 @@ test("commands view labels unverified installed backups Unverified and inspector
   const libAlerts = [...libOverview.querySelectorAll('[role="alert"]')].map((el) => el.textContent ?? "");
   assert.equal(libAlerts.filter((t) => /Publication status unverified/i.test(t)).length, 1);
   const agents = [...libOverview.querySelectorAll("section")].find((section) => section.firstElementChild?.textContent === "Agents");
-  const targetLine = [...(agents?.children ?? [])].find((row) => row.textContent?.startsWith("Loaded by: "));
-  assert.equal(targetLine?.textContent, `Loaded by: ${agentName("claude")}, ${agentName("grok")}`);
+  const targetLine = [...(agents?.children ?? [])].find((row) => row.textContent?.startsWith("Native targets: "));
+  assert.equal(targetLine?.textContent, `Native targets: ${agentName("claude")}, ${agentName("grok")}`);
   assert.doesNotMatch(agents?.textContent ?? "", /Codex|Antigravity/);
 });
 

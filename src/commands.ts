@@ -151,7 +151,7 @@ function collectSkillsForCollisions(homes: Homes, home: string): Array<{ name: s
   return out;
 }
 
-function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], homes: Homes, home: string): void {
+function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], deliveries: Map<string, HarnessId[]>, homes: Homes, home: string): void {
   const byName = new Map<string, SlashCommandRecord[]>();
   for (const cmd of commands) {
     const key = cmd.name.toLowerCase();
@@ -160,7 +160,14 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
     byName.set(key, list);
   }
   for (const group of byName.values()) {
-    if (group.length < 2) continue;
+    // One row can supply its own installed command and one copy in each of several enabled profiles.
+    const counts = new Map<HarnessId, number>();
+    for (const item of group) {
+      const agents = deliveries.get(item.id) ?? [];
+      if (item.sourceKind === "installed" && !item.quarantined && item.sha256) agents.push(...item.harnesses);
+      deliveries.set(item.id, agents);
+      for (const agent of agents) counts.set(agent, (counts.get(agent) ?? 0) + 1);
+    }
     const realPaths = group.map((item) => (item.sourceKind === "installed" && !item.isSymlink ? safeRealPath(item.sourceFile) : null));
     for (let i = 0; i < group.length; i++) {
       const current = group[i];
@@ -168,29 +175,21 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
       const sameReal =
         realPaths[i] !== null &&
         others.some((other) => other.sourceKind === "installed" && !other.isSymlink && safeRealPath(other.sourceFile) === realPaths[i] && other.rootId !== current.rootId);
-      const liveHarnessesFor = (item: SlashCommandRecord): HarnessId[] => {
-        if (item.sourceKind === "library") return item.activeHarnesses ?? [];
-        const set = new Set<HarnessId>(item.quarantined || !item.sha256 ? [] : item.harnesses);
-        for (const h of item.activeHarnesses ?? []) set.add(h);
-        return [...set];
-      };
-      const currentLiveHarnesses = liveHarnessesFor(current);
-      const liveOthers = others.map((o) => ({ item: o, live: liveHarnessesFor(o) })).filter((x) => x.live.length > 0);
-      const overlappingLive = [...new Set(liveOthers.flatMap((x) => x.live.filter((h) => currentLiveHarnesses.includes(h))))];
+      const overlappingLive = [...new Set(deliveries.get(current.id))].filter((agent) => counts.get(agent)! > 1).sort();
       const overlapping = [...new Set(others.flatMap((o) => o.harnesses.filter((h) => current.harnesses.includes(h))))];
-      if (sameReal || current.isSymlink) {
+      if (others.length && (sameReal || current.isSymlink)) {
         current.duplicateStatus = {
           status: "symlink-alias",
           harnesses: overlapping,
           detail: `Also reached through a symbolic link (${others.map((o) => o.relativePath).join(", ")})`,
         };
-      } else if (currentLiveHarnesses.length > 0 && overlappingLive.length > 0) {
+      } else if (overlappingLive.length > 0) {
         current.duplicateStatus = {
           status: "active-duplicate",
           harnesses: overlappingLive,
           detail: `Duplicate ${current.slashName} on ${overlappingLive.map(agentName).join(", ")}.`,
         };
-      } else {
+      } else if (others.length) {
         current.duplicateStatus = {
           status: "shadowed",
           detail: `Same command name also appears in ${others.map((o) => `${o.packId} (${o.relativePath})`).join(", ")}`,
@@ -248,24 +247,32 @@ function libraryCommandStates(unavailableProfiles: string[]): HarnessEntityState
   }));
 }
 
-function commandActivity(homes: Homes, home: string, profiles: Profile[]) {
+function commandActivity(homes: Homes, home: string, profiles: Profile[], backups: EntityQuarantineEntry[]) {
+  const backupHashes = new Map(backups.map((entry) => [entry.id, entry.sha256]));
+  const deliveries = new Map<string, HarnessId[]>();
   const read = commandPublications(homes, home);
   const publications = profiles.filter((p) => p.on).map((profile) => {
-    const active = new Map<string, HarnessId[]>();
+    const active = new Map<string, Map<HarnessId, string>>();
     const unverified = new Map<string | undefined, HarnessId[]>();
-    read(profile, (agent, { id }) => active.set(id, [...active.get(id) ?? [], agent]),
-      (agent, id) => unverified.set(id, [...unverified.get(id) ?? [], agent]));
+    read(profile, (agent, { id, commandHash }) => {
+      let copies = active.get(id);
+      if (!copies) active.set(id, copies = new Map());
+      copies.set(agent, commandHash);
+    }, (agent, id) => unverified.set(id, [...unverified.get(id) ?? [], agent]));
     return { profile, active, unverified };
   });
-  return (id: string, packId: string) => {
+  const activity = (id: string, packId: string, recordId = id, conflict = false) => {
     const activeProfiles: string[] = [];
     const agents = new Set<HarnessId>();
     const unavailableProfiles: string[] = [];
     for (const { profile, active, unverified } of publications) {
-      const found = active.get(id);
-      if (found) {
-        activeProfiles.push(profile.name);
-        for (const agent of found) agents.add(agent);
+      for (const [agent, hash] of active.get(id) ?? []) {
+        // Recreating a quarantined path splits its row, not the published copy. Attribute the original
+        // bytes to the backup until a switch publishes the replacement instead.
+        if (conflict && (recordId !== id) !== (backupHashes.get(id) === hash)) continue;
+        if (!activeProfiles.includes(profile.name)) activeProfiles.push(profile.name);
+        agents.add(agent);
+        deliveries.set(recordId, [...deliveries.get(recordId) ?? [], agent]);
       }
       const uncertain = new Set(unverified.get(id));
       if (profile.members.some((m) => isWholePackMember(m) ? m.packId === packId : m.kind === "command" && m.memberId === id)) {
@@ -275,6 +282,7 @@ function commandActivity(homes: Homes, home: string, profiles: Profile[]) {
     }
     return { activeProfiles, activeHarnesses: [...agents].sort(), unavailableProfiles };
   };
+  return { activity, deliveries };
 }
 
 const QUARANTINE_CONFLICT_LIVE_DETAIL =
@@ -382,7 +390,7 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
   const quarantined = managedCommandQuarantine(home, roots);
   const quarantinedIds = new Set(quarantined.map((item) => item.id));
   const liveIds = new Set<string>();
-  const activity = commandActivity(homes, home, loadProfiles(home));
+  const { activity, deliveries } = commandActivity(homes, home, loadProfiles(home), quarantined);
 
   for (const { spec, found } of installedCommandFiles(homes, unopened)) {
     for (const file of found) {
@@ -399,7 +407,7 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
         if (bytes) description = extractDescription(bytes.toString("utf8"));
         else readError = "Command file is unreadable, linked, or too large; metadata only";
       }
-      const emitted = activity(id, spec.packId);
+      const emitted = activity(id, spec.packId, id, hasQuarantineConflict);
       const activeInProfiles = emitted.activeProfiles;
       const pubUnknownNote = publicationUnknownNote(emitted.unavailableProfiles);
       const primaryDetail = file.isSymlink
@@ -445,12 +453,12 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
     const subRel = entry.relativePath.replace(/^(?:commands|prompts)\//, "");
     const { name, slashName } = commandDisplayName(subRel);
     const harnesses = [spec.harness];
-    const emitted = activity(entry.id, entry.packId);
-    const activeInProfiles = emitted.activeProfiles;
     const destState = installedCommandDestinationState(homes, entry.id, entry);
     const hasLiveConflict = liveIds.has(entry.id) || destState.status === "occupied";
     const isRouteUnverified = !hasLiveConflict && destState.status === "unverified";
     const recordId = hasLiveConflict ? `${entry.id}#quarantined` : entry.id;
+    const emitted = activity(entry.id, entry.packId, recordId, liveIds.has(entry.id));
+    const activeInProfiles = emitted.activeProfiles;
     const pubUnknownNote = publicationUnknownNote(emitted.unavailableProfiles);
     const primaryDetail = hasLiveConflict
       ? QUARANTINE_CONFLICT_BACKUP_DETAIL
@@ -527,7 +535,7 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
   }
 
   records.sort((a, b) => a.name.localeCompare(b.name) || a.sourceKind.localeCompare(b.sourceKind) || a.id.localeCompare(b.id));
-  assignDuplicateAndCollisionStatuses(records, homes, home);
+  assignDuplicateAndCollisionStatuses(records, deliveries, homes, home);
   return records;
 }
 
@@ -679,5 +687,6 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
   }
   if (!command) throw new PackdeckError(`no slash command found: ${id}`);
   if (!bytes) throw new PackdeckError(`command ${id} is missing, linked, or too large to preview`);
+  if (sha256Buffer(bytes) !== command.sha256) throw new PackdeckError(`command ${id} changed while it was being read`);
   return { command, content: bytes.toString("utf8") };
 }

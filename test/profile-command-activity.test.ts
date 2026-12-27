@@ -1,12 +1,13 @@
 // Commands in the Skills hub and Loadout: only verified profile deliveries count, and a shared name alone is not an active duplicate.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { buildMatrixRows } from "../desktop/src/panel/coverage-matrix.ts";
+import { buildMatrixRows, filterMatrixRows, matrixColumns } from "../desktop/src/panel/coverage-matrix.ts";
 import { commandIsOn } from "../desktop/src/panel/hub-shared.ts";
 import { openEngine } from "../src/engine.ts";
-import { agentName } from "../src/harness-registry.ts";
+import { agentName, HARNESSES } from "../src/harness-registry.ts";
 import { defaultHomes, pluginSlug } from "../src/paths.ts";
 import { COMMANDS_RECORD } from "../src/plugin-parts.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -73,6 +74,9 @@ test("a command counts only on its verified agents and warns both sides only on 
       assert.deepEqual(cells.map((cell) => cell.label).sort(), active.includes(agent) ? ["Duplicate", "Duplicate"] : ["On", "Read"], where);
       assert.equal(cells.filter((cell) => cell.canToggle).length, 1, where);
     }
+    const filtered = filterMatrixRows(matrix, matrixColumns(HARNESSES, matrix, true), { kind: "command", status: "shadowed", search: "" });
+    const native = active.filter((agent) => agent !== "codex");
+    assert.deepEqual(filtered.map((r) => r.id).sort(), native.length ? [library.id, ...native.map((a) => `${a}:command:draft-notes.md`)].sort() : [], where);
     assert.equal(list.length, 3);
     for (const item of [...list, read]) {
       const shared = active.filter((agent) => agent !== "codex" && (item === library || item === read || item.rootId === agent));
@@ -113,7 +117,9 @@ test("a saved command needs its own publication, independently of the marketplac
   assert.equal(library().activeHarnesses, undefined, "a plugin put there by hand is not the published folder");
   assert.deepEqual(current(), ["claude:Meeting:draft-notes", "codex:Meeting:draft-notes", "grok:Meeting:draft-notes"]);
   assert.equal(engine.loadout().agents.find((a) => a.harness === "grok")!.profileImpacts.find((p) => p.name === "Meeting")!.projectedLoadedCount, 0);
-  fs.writeFileSync(path.join(homes.grok, "config.toml"), "[plugins]\nenabled = [\"pd-notes\"]\n");
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), '[plugins]\nenabled = ["pd-notes"]\n');
+  assert.deepEqual(engine.readCommand(installed.id).command.activeHarnesses, ["claude", "codex", "grok"], "Meeting inherits Claude until import");
+  fs.appendFileSync(path.join(homes.grok, "config.toml"), "[claude_compat]\nimported = true\n");
   assert.deepEqual(engine.readCommand(installed.id).command.activeHarnesses, ["claude", "codex"]);
 });
 
@@ -131,4 +137,120 @@ test("an untranslated command has only native copies and a linked Grok plugin ca
   fs.unlinkSync(path.join(market, ".claude-plugin/plugin.json"));
   assert.equal(library().activeHarnesses, undefined);
   assert.deepEqual(current(), []);
+});
+
+// Grok Build's user plugin selectors: a name overrides Claude inheritance, a full ID does not, and disables win.
+test("Grok command delivery follows the terminal's selectors before and after Claude import", (t) => {
+  const { homes, grok, slug, engine, current } = notes(t);
+  const id = `user/${createHash("sha256").update(fs.realpathSync.native(grok)).digest("hex").slice(0, 8)}/${slug}`;
+  const file = path.join(homes.grok, "config.toml");
+  const claude = path.join(homes.claude, "settings.json");
+  const config = JSON.parse(fs.readFileSync(claude, "utf8"));
+  const library = () => engine.commands().find((c) => c.sourceKind === "library")!;
+  for (const imported of [true, false]) for (const fallback of [true, false, undefined]) {
+    config.enabledPlugins = { [`${slug}@packdeck`]: fallback };
+    fs.writeFileSync(claude, JSON.stringify(config));
+    for (const enable of [[], [slug], [id]]) for (const disable of [[], [slug], [id]]) {
+      const where = JSON.stringify({ imported, fallback, enable, disable });
+      fs.writeFileSync(file, `claude_compat.imported = ${imported}\n[plugins]\nenabled = ${JSON.stringify(enable)}\ndisabled = ${JSON.stringify(disable)}\n`);
+      const on = !disable.length && (enable.includes(slug) || (!imported && fallback !== undefined ? fallback : enable.includes(id)));
+      assert.equal(library().activeHarnesses?.includes("grok") ?? false, on, where);
+      assert.equal(current().includes("grok:Notes:draft-notes"), on, where);
+    }
+  }
+  fs.writeFileSync(file, `[plugins.${slug}]\nenabled = true\n`);
+  assert.ok(!library().activeHarnesses?.includes("grok"));
+  fs.writeFileSync(file, `[plugins]\nenabled = ["${slug}"]\n[plugins.${slug}]\nenabled = false\n`);
+  assert.ok(library().activeHarnesses?.includes("grok"));
+  fs.writeFileSync(file, `[plugins]\nenabled = ["${slug}"]\ndisabled = [`);
+  assert.ok(!library().activeHarnesses?.includes("grok"));
+  assert.match(library().states[0].detail!, /unverified.*Grok/);
+});
+
+test("Codex command activity uses its installed version before the marketplace and checks the selected skill", (t) => {
+  const { homes, engine, slug, market, current } = notes(t);
+  const cache = path.join(homes.codex, "plugins/cache/packdeck", slug);
+  const local = path.join(cache, "local");
+  const hasCommand = () => current().includes("codex:Notes:draft-notes");
+  const library = engine.commands().find((c) => c.sourceKind === "library")!;
+  const recipients = () => engine.readCommand(library.id).command.activeHarnesses;
+  engine.removeFromProfile("Notes", library.packId);
+  fs.cpSync(market, local, { recursive: true });
+  engine.addToProfile("Notes", library.packId);
+  const other = path.join(cache, JSON.parse(fs.readFileSync(path.join(market, ".codex-plugin/plugin.json"), "utf8")).version);
+  fs.cpSync(market, other, { recursive: true });
+  assert.deepEqual(recipients(), ["claude", "grok"]);
+  assert.equal(hasCommand(), false);
+  fs.rmSync(local, { recursive: true });
+  assert.equal(hasCommand(), true);
+  const skill = "command-skills/draft-notes/SKILL.md";
+  fs.unlinkSync(path.join(market, skill));
+  assert.deepEqual(recipients(), ["claude", "codex", "grok"]);
+  fs.writeFileSync(path.join(other, skill), "Edited translation\n");
+  assert.equal(hasCommand(), false);
+  assert.deepEqual(recipients(), ["claude", "grok"]);
+});
+
+test("command duplicates count separate deliveries from one source and never count a backup twice", (t) => {
+  const { engine, homes, command } = notes(t);
+  fs.unlinkSync(path.join(homes.claude, command));
+  fs.unlinkSync(path.join(homes.grok, command));
+  const library = () => engine.commands().find((c) => c.sourceKind === "library")!;
+  engine.createProfile("Release");
+  engine.addToProfile("Release", library().packId);
+  engine.on("Release");
+  assert.deepEqual(library().duplicateStatus.harnesses, ["claude", "codex", "grok"]);
+  engine.off("Release");
+  assert.equal(library().duplicateStatus.status, "unique");
+  engine.off("Notes");
+  const file = path.join(homes.grok, "commands", "minutes.md");
+  fs.writeFileSync(file, "List the meeting decisions.\n");
+  const id = "grok:command:minutes.md";
+  engine.createProfile("Minutes");
+  engine.addToProfile("Minutes", "installed:grok", undefined, undefined, { kind: "command", memberId: id });
+  engine.on("Minutes");
+  assert.deepEqual(engine.readCommand(id).command.duplicateStatus.harnesses, ["grok"]);
+  engine.toggleCommand(id, false);
+  assert.equal(engine.readCommand(id).command.duplicateStatus.status, "unique");
+  fs.writeFileSync(file, "Summarize actions for the team.\n");
+  const copies = engine.commands().filter((c) => c.name === "minutes");
+  assert.equal(copies.length, 2);
+  assert.equal(copies.filter((c) => c.activeInProfiles?.includes("Minutes")).length, 1);
+  for (const row of copies) assert.deepEqual(row.duplicateStatus.harnesses, ["grok"]);
+});
+
+test("the command preview accounts for a namesake profile skill omitted for Codex", (t) => {
+  const { homes, engine, current } = notes(t);
+  engine.off("Notes");
+  const extra = path.join(homes.userHome!, "writing");
+  for (const base of [extra, homes.codex]) {
+    const folder = path.join(base, "skills", "draft-notes");
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: draft-notes\ndescription: Draft release notes.\n---\nWrite a summary.\n");
+  }
+  engine.addToProfile("Notes", engine.add(extra).id);
+  const codex = () => engine.loadout().agents.find((a) => a.harness === "codex")!;
+  const preview = codex().profileImpacts.find((p) => p.name === "Notes")!;
+  assert.equal(preview.deltaLoadedCount, 1);
+  engine.on("Notes");
+  assert.ok(current().includes("codex:Notes:draft-notes"));
+  assert.equal(codex().totals.loaded, preview.projectedLoadedCount);
+});
+
+// A command edited while the rest of the inventory is being scanned must not be returned with the old digest.
+test("a command read never pairs new content with an earlier digest", (t) => {
+  const { engine, homes, command } = notes(t);
+  const other = fs.readFileSync(path.join(homes.grok, command));
+  const read = fs.readFileSync;
+  let edited = false;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+    const bytes = read(...args);
+    if (!edited && Buffer.isBuffer(bytes) && bytes.equals(other)) {
+      fs.writeFileSync(path.join(homes.claude, command), "Summarize the next meeting.\n");
+      edited = true;
+    }
+    return bytes;
+  });
+  assert.throws(() => engine.readCommand("claude:command:draft-notes.md"), /changed while it was being read/);
+  assert.ok(edited);
 });

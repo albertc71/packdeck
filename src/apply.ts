@@ -9,7 +9,7 @@ import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts"
 import { buildApplyDedupePlan, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
@@ -3168,10 +3168,16 @@ export function publishedPluginReader(home: string, slug: string) {
 }
 
 // Use the publisher's name claims, command selection and skill exclusions for a switch preview, without publishing it.
-export function previewProfileFiles(home: string, homes: Homes, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory, switches: SkillSwitch[]) {
-  const files = new Map<string, Buffer>();
-  writeProfilePlugin(home, { ...profile, on: true }, packs, approvals, inventory, files, undefined, undefined, home, undefined, switches, undefined, undefined, undefined, homes);
-  return files;
+export function profileFilePreview(home: string, homes: Homes, profiles: Profile[], packs: PackRecord[], approvals: Approval[], inventory: Inventory, switches: SkillSwitch[]) {
+  const mode = loadSettings(home).grokDedupeMode ?? "smart-omission";
+  const allowRoots = entityAllowRoots(homes);
+  const next = settingsAfterSwitches(home, { homes, allowRoots }, loadState(home), packs, switches, mode);
+  const { bySlug } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, mode, next);
+  return (profile: Profile) => {
+    const files = new Map<string, Buffer>();
+    writeProfilePlugin(home, { ...profile, on: true }, packs, approvals, inventory, files, undefined, undefined, home, undefined, switches, undefined, bySlug.get(pluginSlug(profile.name)), undefined, homes, allowRoots);
+    return files;
+  };
 }
 
 // A file's bytes, read only as the very file the record lists and only when they are what it says. The bytes returned are

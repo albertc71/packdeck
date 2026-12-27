@@ -5050,7 +5050,7 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   const overview = page.getByTestId("command-overview");
   await overview.waitFor();
   await shot(page, "native-command-inspector");
-  assert.match(await overview.innerText(), /Loaded by: Claude Code/);
+  assert.match(await overview.innerText(), /Native targets: Claude Code, Grok Build terminal/);
   assert.doesNotMatch(await overview.innerText(), /Codex|Antigravity/);
   await page.getByRole("button", { name: "Close inspector" }).click();
 

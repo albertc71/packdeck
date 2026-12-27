@@ -181,7 +181,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
                 ))}
               </div>
               {cmd.loadedBy?.length ? (
-                <div className="text-[11px] text-muted-foreground">Loaded by: {cmd.loadedBy.join(", ")}</div>
+                <div className="text-[11px] text-muted-foreground">Native targets: {cmd.loadedBy.join(", ")}</div>
               ) : null}
             </section>
 

@@ -621,7 +621,10 @@ function commandRow(cmd: SlashCommandRecord, labels: Record<string, string>): Ma
   const duplicate = cmd.duplicateStatus.status === "active-duplicate"
   if (duplicate) {
     for (const agent of cmd.duplicateStatus.harnesses ?? []) {
-      if (cells[agent]?.state === "read-only") cells[agent].label = "Duplicate"
+      if (cells[agent]?.state === "read-only") {
+        cells[agent].label = "Duplicate"
+        cells[agent].duplicateKind = "active-duplicate"
+      }
     }
   }
   return {
@@ -684,8 +687,9 @@ export function filterMatrixRows(
     if (filters.kind !== "all" && row.kind !== filters.kind) return false
     if (query && !row.searchText.includes(query)) return false
     if (filters.status !== "all") {
-      const match = colIds.some((id) => row.cells[id]?.state === filters.status)
-        || (colIds.length === 0 && Object.values(row.cells).some((cell) => cell.state === filters.status))
+      const matches = (cell: MatrixCell | undefined) => cell?.state === filters.status ||
+        (row.kind === "command" && filters.status === "shadowed" && cell?.duplicateKind === "active-duplicate")
+      const match = colIds.length ? colIds.some((id) => matches(row.cells[id])) : Object.values(row.cells).some(matches)
       if (!match) return false
     }
     return true

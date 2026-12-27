@@ -3239,11 +3239,15 @@ export function verifyGrokInspect(
 // The copy of a profile's plugin that Codex runs, or undefined when it holds none. Codex 0.179 and 0.180 pick it this
 // way: only a plain folder with a version's name counts, one named local comes first, and otherwise the highest version.
 // Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text.
+export function codexVersion(entries: fs.Dirent[]): string | undefined {
+  const versions = entries.filter((entry) => entry.isDirectory() && /^[\w.+-]+$/.test(entry.name)).map((entry) => entry.name).sort();
+  return versions.includes("local") ? "local" : versions.at(-1);
+}
+
 function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]): string | undefined {
   const cache = path.join(codexHome, "plugins", "cache", "packdeck", slug);
   try {
-    const versions = fs.readdirSync(cache, { withFileTypes: true }).filter((entry) => entry.isDirectory() && /^[\w.+-]+$/.test(entry.name)).map((entry) => entry.name).sort();
-    const version = versions.includes("local") ? "local" : versions.at(-1);
+    const version = codexVersion(fs.readdirSync(cache, { withFileTypes: true }));
     return version === undefined ? undefined : path.join(cache, version);
   } catch (error) {
     // Whoever shows a closed Codex home names that folder itself.

@@ -1623,19 +1623,25 @@ test("round-8: aliased home stash restore, JSONC comments beside separator and m
     const absentRec = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
     assert.match(absentRec.states[0].detail ?? "", /Publication status unverified/i);
 
-    // 3c. Malformed row beside a valid row preserves the valid copy AND keeps the warning visible.
+    // Editing the marketplace record invalidates even its plausible row. Only the independent Grok copy survives.
     const emittedCmdFile = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("PubWarn"), "commands", "pub-warn.md");
     const emittedBytes = fs.readFileSync(emittedCmdFile);
     const emittedSha = crypto.createHash("sha256").update(emittedBytes).digest("hex");
-    writeFile(recPath, JSON.stringify({
-      commands: [
-        { id: "claude:command:pub-warn.md", file: "commands/pub-warn.md", sha256: emittedSha },
-        { id: "broken-row", file: "../escape", sha256: "not-a-sha" },
-      ],
-    }));
+    const plausible = { id: "claude:command:pub-warn.md", file: "commands/pub-warn.md", sha256: emittedSha };
+    writeFile(recPath, JSON.stringify({ commands: [plausible] }));
+    assert.deepEqual(engine.commands().find((c) => c.id === plausible.id)!.activeHarnesses, ["grok"]);
+    writeFile(recPath, JSON.stringify({ commands: [plausible, { id: "broken-row", file: "../escape", sha256: "not-a-sha" }] }));
     const mixedRec = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
     assert.deepEqual(mixedRec.activeInProfiles, ["PubWarn"]);
+    assert.deepEqual(mixedRec.activeHarnesses, ["grok"]);
     assert.match(mixedRec.states[0].detail ?? "", /Publication status unverified/i);
+    const grokCopy = path.join(homes.grok, "plugins", pluginSlug("PubWarn"));
+    fs.renameSync(grokCopy, `${grokCopy}.aside`);
+    const noCopy = engine.commands().find((c) => c.id === mixedRec.id)!;
+    assert.equal(noCopy.activeInProfiles, undefined);
+    assert.equal(noCopy.activeHarnesses, undefined);
+    assert.match(noCopy.states[0].detail ?? "", /Publication status unverified/i);
+    fs.renameSync(`${grokCopy}.aside`, grokCopy);
 
     // 4. Linked parent folder after quarantine marks backup read-only with unverified route (never offers On),
     // and keeps the publication warning alongside the route warning.
