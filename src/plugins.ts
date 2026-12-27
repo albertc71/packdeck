@@ -843,7 +843,7 @@ export interface Host {
   restoreQuarantined(packId: string, reviewed: string[], only?: string[]): void;
   removePack(packId: string): string[];
   confirmDraft(draftId: string): string[];
-  refreshUndoPlugins(output: string): string[];
+  refreshUndoPlugins(output: string, grokHooks: Map<string, Buffer | null>): string[];
   // Writes Grok Build's copy of a generated plugin at a new folder and returns the hash its custody must have. The plugin
   // keeps its own name, which finds its profile.
   grokCopies(): (source: string, to: string) => string;
@@ -1276,7 +1276,6 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
 
 // Whether this set changed the ownership record of a Grok folder whose bytes it left as they were, as when it switched
 // the profile off and on again: the saved journal holds the record as it was, and the folder now has another identity.
-// A folder whose record the set left alone is none of Undo's business, as before.
 function grokRecordMoved(host: Host, entry: HistoryEntry, copies: string, item: Saved): boolean {
   const index = entry.targets.findIndex((target) => target.journal === true && changed(target));
   if (index < 0) return false;
@@ -1371,11 +1370,12 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     putBackSettings(entry.targets, copies, (item) => !changed(item) || special(item) || !isSettings(item));
     // The saved generated tree once Undo has checked or rebuilt it: what the plugins it puts back are verified against.
     const verifiedGenerated: { root: string; copy: string }[] = [];
+    const grokHooks = new Map<string, Buffer | null>();
     putBack(entry.targets, copies, (item) => !changed(item) || item.consent !== true, (item, copy) => {
       if (item.before === "-") return undefined;
       // Only a checked or rebuilt tree ever reaches the path agents can read.
       watchPluginCopy(copy, item.before);
-      effects.push(...host.refreshUndoPlugins(path.dirname(copy)));
+      effects.push(...host.refreshUndoPlugins(path.dirname(copy), grokHooks));
       verifiedGenerated.push({ root: item.path, copy });
       return copy;
     });
@@ -1412,7 +1412,26 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     // folder's identity, so ownership is recorded for that folder and no other.
     const installed = new Map<string, { digest: string; custody: { identity: string; hash: string } | null }>();
     let writeGrokCopy: ReturnType<Host["grokCopies"]> | undefined;
-    putBack(entry.targets, copies, (item) => !changed(item) || item.grokCopy !== true || (item.before !== "-" && verifiedFor(item) === "-"), (item, copy, staged) => {
+    // Switching another profile may have left this one byte-for-byte unchanged. Only refresh a folder we
+    // still own whose saved hooks now conflict with the person's settings. Track it like any other replacement.
+    const refresh = new Set<Saved>();
+    const journal = entry.targets.find((item) => item.journal);
+    for (const item of entry.targets) {
+      if (!journal || !item.grokCopy || changed(item) || item.before === "-") continue;
+      const expected = grokHooks.get(path.basename(item.path));
+      if (expected === undefined || grokNotOwned(host, item)) continue;
+      const hooks = path.join(item.path, "hooks", "hooks.json");
+      const actual = readText(hooks);
+      if (actual === null || expected?.toString("utf8") === actual) continue;
+      watchPluginCopy(item.path, item.before);
+      refresh.add(item);
+    }
+    if (refresh.size && journal && !changed(journal)) {
+      watchPluginCopy(journal.path, journal.before);
+      refresh.add(journal);
+    }
+    const restoring = (item: Saved) => changed(item) || refresh.has(item);
+    putBack(entry.targets, copies, (item) => !restoring(item) || item.grokCopy !== true || (item.before !== "-" && verifiedFor(item) === "-"), (item, copy, staged) => {
       if (item.before === "-") return undefined;
       const generated = generatedFor(item);
       const read = fs.mkdtempSync(path.join(folder, "grok-"));
@@ -1468,7 +1487,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     }, (item, replacementText) => {
       if (item.agentSettings === "antigravity") host.confirmUndoAntigravitySettings(item.path, replacementText);
     });
-    putBack(entry.targets, copies, (item) => !changed(item) || !(item.journal || item.backups), (item, copy, staged) => {
+    putBack(entry.targets, copies, (item) => !restoring(item) || !(item.journal || item.backups), (item, copy, staged) => {
       if (item.journal) {
         const restored = restoreJournal(item.before === "-" ? null : copy, ownership);
         const base = restored ?? (item.before === "-" ? null : fs.readFileSync(copy, "utf8"));
@@ -1493,7 +1512,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       return staged;
     });
     if (entry.touchesSettings) {
-      for (const item of entry.targets.filter(changed)) {
+      for (const item of entry.targets.filter(restoring)) {
         if (item.agentSettings && pluginExpectedDigest(item.path) === item.after) continue;
         restoredFiles.push(item.path);
         if (item.grokCopy) effects.push(reloadLine(HARNESSES.find((spec) => spec.profile === "grok-copy")!));
@@ -1511,7 +1530,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     } else {
       const file = JSON.parse(earlier) as HistoryFile;
       const live = new Map(history.sets.map((saved) => [saved.id, saved]));
-      const replacements = entry.targets.filter((item) => changed(item) && special(item)).map((item) => ({ ...item, restored: pluginExpectedDigest(item.path) }));
+      const replacements = entry.targets.filter((item) => restoring(item) && special(item)).map((item) => ({ ...item, restored: pluginExpectedDigest(item.path) }));
       const usable = file.sets.filter((item) => fs.existsSync(saves(home, item.id))).map((item) => ({
         ...item,
         targets: (live.get(item.id) ?? item).targets.map((target) => {

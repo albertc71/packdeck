@@ -1566,7 +1566,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
 interface LoadedPackHooks {
   loaded: Map<string, { harness: HarnessId; standsBy?: string }[]>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
-  held: Map<HarnessId, { slug: string; identity: CanonicalIdentity }[]>;
+  held: Map<HarnessId, { slug: string; identity: CanonicalIdentity; stale?: boolean }[]>;
 }
 
 function pluginJson(file: string): Record<string, unknown> {
@@ -1597,7 +1597,7 @@ function loadedPackHooks(
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   // Antigravity can load an installed copy even when every profile is off.
   if (profiles.length === 0) return { loaded, held };
-  for (const { harness, folder, slug } of loadedPlugins(home, homes, profiles).plugins) {
+  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const hooksFile = path.join(folder, config);
@@ -1609,11 +1609,21 @@ function loadedPackHooks(
     // Claude Code alone reads hooks from a published skill's front matter; skip walking skills when the plugin recorded no parts.
     if (harness === "claude" && Array.isArray(written) && written.length > 0) pluginItems.push(...pluginSkillHooks(folder, slug, true));
     if (pluginItems.length) {
+      let plain: CanonicalIdentity[] | undefined;
+      if (installedInCodex) {
+        const offered = path.join(home, "generated", "marketplace", "plugins", slug);
+        const next = path.join(offered, config);
+        const manifest = pluginJson(path.join(offered, ".codex-plugin/plugin.json"));
+        const declared = pluginJson(next);
+        plain = isRecord(declared.hooks) ? pluginHooks(declared, null, next, offered, "codex", slug, true).filter((item) => !item.asksFirst).map(({ identity }) => identity)
+          : manifest.name === slug && manifest.hooks === undefined ? [] : undefined;
+      }
       const copies = held.get(harness) ?? [];
       for (const { identity, asksFirst, hookMeta } of pluginItems) {
         // A fallback cannot run beside the matching direct start. Counting it would mark the settings hook as running
         // twice even after the plugin installed the replacement.
-        if (!asksFirst && (harness !== "antigravity" || antigravityEvents.has(hookMeta!.event))) copies.push({ slug, identity });
+        if (asksFirst || (harness === "antigravity" && !antigravityEvents.has(hookMeta!.event))) continue;
+        copies.push({ slug, identity, stale: plain !== undefined && !plain.some((other) => sameContent(identity, other)) });
       }
       if (copies.length) held.set(harness, copies);
     }
@@ -1927,6 +1937,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       return isActiveStatus(s.status);
     }).map((s) => s.harness);
   const active = records.filter(isActive);
+  const oldCodexCopies = (held.get("codex") ?? []).filter((copy) => copy.stale);
   // Three agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
   // loads those hooks too. Codex and Antigravity lack some events, and there a pack's hook on one matches nothing, though
   // the agent's settings may name it. Antigravity also names tools differently, so there a pack's hook has the matcher
@@ -2024,6 +2035,18 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
         : elsewhere.harnesses.length > 0
           ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
           : { status: "unique" };
+    if (oldCodexCopies.length && twice.harnesses.includes("codex")) {
+      const identity = comparedBy(hook, parts.get(hook.id), hookHome.everywhere, hook.matcher);
+      const old = oldCodexCopies.find((copy) => sameContent(copy.identity, identity));
+      if (!old) continue;
+      hook.duplicateStatus.codexCopy = old.slug;
+      // When the pack is gone, loadedFrom already names the installed copy on the remaining row.
+      if (hook.sourceKind === "library" || same.get(readingOf("codex"))?.some((other) => runsIn(other).includes("codex"))) {
+        const others = twice.harnesses.filter((id) => id !== "codex");
+        hook.duplicateStatus.detail = `Codex still runs this hook twice. One run comes from its installed copy of ${old.slug}.`
+          + (others.length ? ` Also runs twice in ${others.map(agentName).join(", ")}.` : "");
+      }
+    }
   }
 }
 

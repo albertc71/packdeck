@@ -849,7 +849,7 @@ export function openEngine(options: EngineOptions) {
       const saved = engine.confirmDraft(draftId) as { cleanupWarning?: string };
       return saved.cleanupWarning ? [saved.cleanupWarning] : [];
     },
-    refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output, false, undefined, undoneHomes()),
+    refreshUndoPlugins: (output, grokHooks) => refreshUndoPlugins(options.home, output, false, undefined, undoneHomes(), undefined, grokHooks),
     grokCopies: () => grokCopies(options.home, undoneHomes()),
     grokCustody: (dest) => grokCustodyOf(options.home, dest),
     undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),

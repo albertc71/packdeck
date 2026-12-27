@@ -270,3 +270,44 @@ test("Hooks page and Inspector mark a personal hook beside a changed pack's old 
   await closeInspector();
   assert.deepEqual(badges(`.hook-card[data-hook-id="${id}"]`), []);
 });
+
+// A failed Codex install leaves the settings and pack rows saying only Duplicate load. Identify the old copy on
+// both, but not when the generated plugin still supplies the same command or the replacement has reached Codex.
+test("Hooks names the old Codex copy only when it supplies the extra run", async (t) => {
+  const { dir, requests, doc, nav, refresh } = await setup(t);
+  const pack = path.join(dir, "guard");
+  const offered = path.join(dir, "packdeck/generated/marketplace/plugins/pd-work");
+  const installed = path.join(dir, "codex/plugins/cache/packdeck/pd-work/local");
+  const declared = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo finished" }] }] } });
+  fs.mkdirSync(path.join(pack, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(pack, "hooks"));
+  fs.writeFileSync(path.join(pack, ".claude-plugin/plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  fs.writeFileSync(path.join(pack, "hooks/hooks.json"), declared);
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  const [part] = requests["packdeck.hooks.list"]({ sourceKind: "library" });
+  requests["packdeck.part.allow"]({ id: part.id, hash: part.approvalHash! });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: "guard" });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  fs.cpSync(offered, installed, { recursive: true });
+  fs.writeFileSync(path.join(dir, "codex/hooks.json"), declared);
+  nav("skills");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  const badges = () => [...doc.querySelectorAll('.hook-card [data-slot="badge"]')].map(item => item.textContent).filter(text => text?.includes("Duplicate") || text?.includes("Codex copy"));
+  const check = async (expected: string[]) => {
+    refresh();
+    await waitForDom(doc, "updated hook badges", () => JSON.stringify(badges()) === JSON.stringify(expected));
+    assert.deepEqual(badges(), expected);
+  };
+  await check(["Duplicate load", "Duplicate load"]);
+  requests["packdeck.dedupe"]({ fix: true });
+  const rows = requests["packdeck.hooks.list"]({});
+  assert.deepEqual(rows.map(row => row.duplicateStatus.codexCopy), ["pd-work", "pd-work"]);
+  await check(["Old Codex copy runs too", "Old Codex copy runs too"]);
+  doc.querySelector<HTMLButtonElement>(`[data-focus-key="hook-inspect:${part.id}"]`)!.click();
+  await waitForDom(doc, "the inspector identifies the installed profile", () => doc.querySelector(".inspector-drawer")?.textContent?.includes("pd-work"));
+  assert.match(doc.querySelector(".inspector-drawer")!.textContent!, /Old Codex copy runs too/);
+  fs.rmSync(installed, { recursive: true });
+  fs.cpSync(offered, installed, { recursive: true });
+  assert.deepEqual(requests["packdeck.hooks.list"]({}).map(row => row.duplicateStatus.codexCopy), [undefined, undefined]);
+});

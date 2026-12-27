@@ -2141,13 +2141,15 @@ test("bounded check: direct script status follows the copy Codex runs even after
         fs.rmSync(installed, { recursive: true, force: true });
         if (held) fs.cpSync(copies[held], installed, { recursive: true });
         const { activeDuplicates, standbys } = panel["packdeck.dedupe"]({});
-        const pack = list("library")[0]?.duplicateStatus.status;
-        const own = list("installed")[0].duplicateStatus.status;
+        const pack = list("library")[0]?.duplicateStatus;
+        const own = list("installed")[0].duplicateStatus;
         const agents = (items: { harness: string }[]) => items.map(({ harness }) => harness);
         const twice = (held ?? offered) === "plain";
         const packStatus = offered === "gone" ? undefined : twice ? "active-duplicate" : "standby-duplicate";
-        assert.deepEqual([pack, own, agents(activeDuplicates), agents(standbys)], [
+        const old = held === "plain" && offered !== "plain" ? "pd-work" : undefined;
+        assert.deepEqual([pack?.status, own.status, agents(activeDuplicates), agents(standbys), pack?.codexCopy, own.codexCopy], [
           packStatus, twice ? "active-duplicate" : "unique", twice ? ["codex"] : [], packStatus === "standby-duplicate" ? ["codex"] : [],
+          offered === "gone" ? undefined : old, old,
         ], `offered ${offered}, installed ${held ?? "none"}${words}`);
       }
     }
