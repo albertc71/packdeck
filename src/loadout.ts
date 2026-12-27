@@ -453,7 +453,9 @@ export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): L
             toResolvedEntry(candidate, "duplicate", true, {
               winnerId: winner.id,
               shadowedBy: winner.sourceLabel,
-              winnerReason: `Matches ${winner.sourceLabel}. Both hooks may run.`,
+              winnerReason: candidate.rootId === "gemini"
+                ? `Matches ${winner.sourceLabel}. Both hooks may run.`
+                : `Hooks combine across roots; matches ${winner.sourceLabel} (runs twice)`,
             }),
           );
           continue;
