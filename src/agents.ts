@@ -276,7 +276,7 @@ function scanCodexInlineAgents(configFile: string, records: AgentRecord[]): void
     return;
   }
   const seen = new Set<string>();
-  for (const header of settingsRead(configFile, () => [...tomlTableHeaders(text)])) {
+  for (const header of tomlTableHeaders(text)) {
     const match = /^\[agents\.([^.\]]+)\]$/.exec(header);
     if (!match) continue;
     const rawName = match[1].replace(/^["']|["']$/g, "");
@@ -535,11 +535,7 @@ export function scanAgents(homes: Homes, home: string, { unopened }: Pick<Discov
     unopened,
   });
   const codexConfig = path.join(homes.codex, "config.toml");
-  try {
-    scanCodexInlineAgents(codexConfig, records);
-  } catch (error) {
-    throw new PackdeckError(`${codexConfig}: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  settingsRead(codexConfig, () => scanCodexInlineAgents(codexConfig, records));
 
   scanAgentDir(path.join(homes.gemini, "agents"), {
     rootId: "gemini",

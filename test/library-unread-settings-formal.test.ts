@@ -24,7 +24,7 @@ function agentTree(home: string) {
 }
 
 function expectReadError(message: string, file: string): void {
-  assert.ok(message.includes(file), message);
+  assert.equal(message.split(file).length - 1, 1, message);
   assert.ok(message.includes(`${path.basename(file)} could not be read:`), message);
   assert.doesNotMatch(message, /was not written/i);
 }
