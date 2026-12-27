@@ -1396,13 +1396,18 @@ function scanClaudePlugins(
   const remainingIds = new Set([...Object.keys(enabledMap), ...catalogEntries.keys()]);
   // A settings-only ID can supply a local plugin's state without implying a catalog install.
   const skillsDir = path.join(claudeHome, "skills");
+  const unseenSkill = (words: string) => {
+    const line = `Claude Code: ${words}, so Packdeck cannot tell whether it holds a mod`;
+    globalWarnings.push(line);
+    (scan.unseenMods ??= []).push(line);
+  };
+  // Where no manifest could be seen, nothing says the folder is a plugin.
+  const closedSkill = (name: string) => unseenSkill(`skills/${name} cannot be looked into for a plugin manifest`);
   // A plugin behind a link that leaves its folder is not read. Only that its manifest is there is looked at.
   const passedOver = (name: string) => {
     const manifest = probeLstat(path.join(skillsDir, name, ".claude-plugin", "plugin.json"));
-    if (!manifest.ok && manifest.gone) return;
-    const line = `Claude Code: skills/${name} is a plugin reached through a link that leaves its folder, so Packdeck cannot tell whether it holds a mod`;
-    globalWarnings.push(line);
-    (scan.unseenMods ??= []).push(line);
+    if (manifest.ok) unseenSkill(`skills/${name} is a plugin reached through a link that leaves its folder`);
+    else if (!manifest.gone) closedSkill(name);
   };
   const searched = folders.inside(skillsDir, [claudeHome]);
   const entries = searched ? readPluginDir(skillsDir, folders.record) ?? [] : [];
@@ -1430,6 +1435,10 @@ function scanClaudePlugins(
     const manifestFile = path.join(manifestDir, "plugin.json");
     const manifestProbe = probeLstat(manifestFile);
     if (!manifestProbe.ok && manifestProbe.gone) continue;
+    if (isSkill && !manifestProbe.ok) {
+      closedSkill(entry.name);
+      continue;
+    }
     const folderReal = safeRealPath(folder);
     if (!folderReal) continue;
     const warnings: string[] = [];

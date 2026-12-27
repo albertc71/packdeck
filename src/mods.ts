@@ -175,6 +175,13 @@ export function packMods(filesRoot: string, pack: PackRecord, once?: object): Pa
   return pack.origin === "installed" ? [] : treeMods(filesRoot, pack.id, once);
 }
 
+// For a list that also names what the pack's part reader could not read, so each such file is named once. That reader
+// reads nothing of a library-only pack.
+export function modsBesideParts(filesRoot: string, pack: PackRecord, once?: object): PackMod[] {
+  const mods = packMods(filesRoot, pack, once);
+  return pack.libraryOnly ? mods : mods.filter((mod) => !mod.unknown);
+}
+
 // The same for any copy of a pack's files, such as a staged draft's.
 export function treeMods(filesRoot: string, packId: string, once?: object): PackMod[] {
   const known = once && read.get(once)?.get(filesRoot);

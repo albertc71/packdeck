@@ -157,6 +157,17 @@ test("every command that lists a plugin names its mod, warns what a mod can do, 
   assert.match((await run("hooks", "list")).stdout, /of the plugin only-mod, which Packdeck cannot read: Packdeck's copy holds no such file · library pack only-mod/);
   assert.ok((JSON.parse((await run("parts")).stdout) as Row[]).some((row) => row.packId === "only-mod" && row.kind === "mod"));
 
+  // add answers with no list of unreadable files, so it names one here; the lists that have one name the file once, there.
+  const garbled = path.join(root, "garbled");
+  writeTree(garbled, { ...plugin("garbled", {}, marker), "hooks/hooks.json": "{", "skills/nod/SKILL.md": skill.replace("name: hello", "name: nod") });
+  const garbledAdd = JSON.parse((await run("add", garbled)).stdout) as { mods: Mod[] };
+  assert.deepEqual(garbledAdd.mods.map(({ plugin: name, declaredIn, problem }) => [name, declaredIn, problem]), [["garbled", "hooks/hooks.json", "it is not valid JSON"]]);
+  const garbledRows = (JSON.parse((await run("parts")).stdout) as Row[]).filter((row) => row.packId === "garbled");
+  assert.deepEqual(garbledRows.map((row) => row.kind), ["unread"]);
+  // A pack saved without a skill has no other reader of its files.
+  fs.writeFileSync(path.join(root, ".packdeck", "library", "only-mod", "files", "hooks", "hooks.json"), "{");
+  assert.match((await run("hooks", "list")).stdout, /hooks\/hooks\.json of the plugin only-mod, which Packdeck cannot read \(it is not valid JSON\)/);
+
   await run("off", "demo");
   assert.deepEqual(agentFiles(), before);
   assert.deepEqual(contents(staged), stagedBefore);
@@ -311,4 +322,24 @@ test("where Packdeck cannot look for a mod, hooks list says so instead of findin
   fs.symlinkSync(outside, path.join(homes.claude, "skills"));
   await said(/skills\/elsewhere is a plugin reached through a link/);
   assert.equal(fs.existsSync(marker), false, "no mod ran");
+});
+
+test("a skills folder entry Packdeck cannot open is named without being called a plugin", { skip: (process.platform === "win32" || process.getuid?.() === 0) && "the case needs a folder its own user cannot open" }, (t: TestContext) => {
+  const root = fs.realpathSync(scratchFolder(t, "packdeck-mod-closed-"));
+  const homes = defaultHomes(root);
+  const skillsDir = path.join(homes.claude, "skills");
+  writeTree(skillsDir, { "closed-skill/SKILL.md": "---\nname: closed-skill\ndescription: Closed\n---\n\nClosed.\n" });
+  fs.symlinkSync(path.join(root, "locked", "inside"), path.join(skillsDir, "linked-closed"));
+  writeTree(root, { "locked/inside/.claude-plugin/plugin.json": "{}" });
+  const closed = [path.join(skillsDir, "closed-skill"), path.join(root, "locked")];
+  for (const folder of closed) fs.chmodSync(folder, 0);
+  try {
+    const report = scanNativePlugins(homes);
+    assert.deepEqual(report.plugins.map((item) => item.pluginId), []);
+    for (const name of ["closed-skill", "linked-closed"]) {
+      assert.ok(report.unseenMods?.includes(`Claude Code: skills/${name} cannot be looked into for a plugin manifest, so Packdeck cannot tell whether it holds a mod`), `${name}: ${report.unseenMods}`);
+    }
+  } finally {
+    for (const folder of closed) fs.chmodSync(folder, 0o755);
+  }
 });

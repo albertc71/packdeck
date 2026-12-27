@@ -66,7 +66,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { MOD_LEFT_OUT, packMods, type ListedMod } from "./mods.ts";
+import { MOD_LEFT_OUT, modsBesideParts, packMods, type ListedMod } from "./mods.ts";
 import { gateFrontMatter, packParts, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
@@ -3511,7 +3511,8 @@ export function openEngine(options: EngineOptions) {
       const { packId, sourceKind } = filters;
       const library: ListedMod[] = sourceKind && sourceKind !== "library" ? [] : loadPacks(options.home)
         .filter((pack) => packId === undefined || pack.id === packId)
-        .flatMap((pack) => packMods(packFilesRoot(options.home, pack.id), pack));
+        // One pack is asked for after an add or update, whose answer names nothing else that could not be read.
+        .flatMap((pack) => (packId === undefined ? modsBesideParts : packMods)(packFilesRoot(options.home, pack.id), pack));
       if (packId !== undefined || (sourceKind && sourceKind !== "installed")) return { mods: library, unseen: [] };
       const report = scanNativePlugins(options.homes, options.home);
       const installed = report.plugins.flatMap((plugin) => (plugin.mods ?? []).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })));
@@ -3633,7 +3634,7 @@ export function openEngine(options: EngineOptions) {
       // The app's summary has no rows for mods, matching the part summaries its snapshot carries.
       const mods = (opts?.summary ? [] : packs)
         .filter((pack) => !profileFilter || profileFilter.members.some((member) => member.packId === pack.id))
-        .flatMap((pack) => packMods(packFilesRoot(options.home, pack.id), pack))
+        .flatMap((pack) => modsBesideParts(packFilesRoot(options.home, pack.id), pack))
         .map((mod) => ({ kind: "mod" as const, ...mod, leftOut: MOD_LEFT_OUT }));
       return [...rows, ...mods, ...unknown, ...kept.map(({ id, where, unchecked }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where], ...(unchecked ? { unchecked: true } : {}) }))];
     },
