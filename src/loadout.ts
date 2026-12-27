@@ -13,7 +13,7 @@ import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
-import { packFilesRoot, reachedThroughLink } from "./paths.ts";
+import { packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
@@ -704,7 +704,9 @@ function codexListing(homes: Homes, home: string, showDescriptions: boolean): Co
   };
   return {
     inFolder: (skill, folder) => cost(skill, path.join(folder, "SKILL.md")),
-    inProfile: (skill, profileName, sharedFolder) => cost(skill, codexPluginSkillFile(homes, home, profileName, skill.name, sharedFolder)),
+    // Codex puts the plugin's name before the name of each of its skills.
+    inProfile: (skill, profileName, sharedFolder) =>
+      cost({ ...skill, name: `${pluginSlug(profileName)}:${skill.name}` }, codexPluginSkillFile(homes, home, profileName, skill.name, sharedFolder)),
   };
 }
 

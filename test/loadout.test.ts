@@ -510,7 +510,8 @@ test("loadout lists a profile's skills for each agent as the switches leave them
 
 // Intent: PACK-1063 — Loadout overstated Codex, which lists a skill by name and location and adds its description only when
 // the person's Codex settings turn that on. A command of a profile reaches Codex as a skill too, and every skill of a profile
-// is listed at Codex's own copy of the profile's plugin. README.md gives the cap of 1,024 characters.
+// is listed at Codex's own copy of the profile's plugin, with the plugin's name before its own. README.md gives the cap of
+// 1,024 characters.
 test("loadout counts what Codex lists for a skill from its own folder, a project and a profile, and a switch changes the total as previewed", (t) => {
   const root = scratchFolder(t, "packdeck-loadout-codex-");
   const homes = defaultHomes(root);
@@ -545,14 +546,14 @@ test("loadout counts what Codex lists for a skill from its own folder, a project
     ["export-check", path.join(workspace, ".agents", "skills", "export-check", "SKILL.md")],
   ];
   const profile: Array<[string, string]> = [
-    ["changelog", cached("skills", "changelog")],
-    ["notes", cached("codex-skills", "notes")],
-    ["ops-verify", cached("command-skills", "ops-verify")],
+    ["pd-release:changelog", cached("skills", "changelog")],
+    ["pd-release:notes", cached("codex-skills", "notes")],
+    ["pd-release:ops-verify", cached("command-skills", "ops-verify")],
   ];
 
   for (const shown of [false, true]) {
     if (shown) fs.appendFileSync(path.join(homes.codex, "config.toml"), "\n[features]\nomit_skill_descriptions = false\n");
-    const bytes = (skills: Array<[string, string]>) => skills.map(([name, file]) => Buffer.byteLength(name + file + (shown ? described[name] : "")));
+    const bytes = (skills: Array<[string, string]>) => skills.map(([name, file]) => Buffer.byteLength(name + file + (shown ? described[name.replace("pd-release:", "")] : "")));
     const sum = (sizes: number[]) => sizes.reduce((total, size) => total + size, 0);
     const tokens = (sizes: number[]) => sum(sizes.map((size) => Math.ceil(size / 4)));
     for (const on of [true, false]) {
