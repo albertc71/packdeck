@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { clashChoice, homeNeeds, impactSwitches, undoSwitches, type ProfileSwitch } from "../desktop/src/panel/home-model.ts";
 import type { Clash, Member, Pack, PartItem, Profile, Reload } from "../desktop/src/panel/model.ts";
-import { needsPreview } from "../src/profile-preview-rule.ts";
+import { needsPreview, switchClashes } from "../src/profile-preview-rule.ts";
 
 // Bounded checks of the rules the approved plan for a calmer app gives Home: first, changed and risky switches still
 // open the preview, Undo is the opposite switch, and what needs the person shows once with a count in the sidebar.
@@ -131,4 +131,96 @@ test("bounded check: settling a clash leaves the skill only in the kept profile 
     assert.deepEqual([...held(after)].sort(), [...held(theirs)].filter((id) => !isClash(id)).sort());
   }
   assert.ok(cases > 100, `${cases} clashing pairs`);
+});
+
+// Intent: turning on a profile whose skill clashes with one already on shows the preview and names every such clash
+// before anything is written, also when that profile was confirmed before; confirmed non-clashing and exclusive
+// switches stay quiet.
+// Bounded check over all 3-profile on/off states, all subsets holding two skills (tdd and lint), confirmation states,
+// single on/off toggles, exclusive switches, and multi-profile Undo switches.
+test("bounded check: turning on any clashing profile projects every clash and forces preview even when confirmed", () => {
+  const names = ["Daily", "Review", "Work"] as const;
+  type Action = { label: string; switches: ProfileSwitch[]; exclusive: boolean };
+  const actions: Action[] = [
+    ...names.map((name) => ({ label: `on:${name}`, switches: [{ name, enabled: true }], exclusive: false })),
+    ...names.map((name) => ({ label: `off:${name}`, switches: [{ name, enabled: false }], exclusive: false })),
+    ...names.map((name) => ({
+      label: `only:${name}`,
+      switches: [...names.filter((other) => other !== name).map((other) => ({ name: other, enabled: false })), { name, enabled: true }],
+      exclusive: true,
+    })),
+    // Multi-profile Undo restoring two profiles while turning the third off.
+    { label: "undo:Daily+Review", switches: [{ name: "Work", enabled: false }, { name: "Daily", enabled: true }, { name: "Review", enabled: true }], exclusive: false },
+    { label: "undo:Daily+Work", switches: [{ name: "Review", enabled: false }, { name: "Daily", enabled: true }, { name: "Work", enabled: true }], exclusive: false },
+    { label: "undo:Review+Work", switches: [{ name: "Daily", enabled: false }, { name: "Review", enabled: true }, { name: "Work", enabled: true }], exclusive: false },
+    // Multi-profile Undo swapping one profile off and another on.
+    ...names.flatMap((off) => names.filter((on) => on !== off).map((on) => ({
+      label: `undo:${off}->${on}`,
+      switches: [{ name: off, enabled: false }, { name: on, enabled: true }],
+      exclusive: false,
+    }))),
+  ];
+
+  // Independent oracle from raw per-profile skill sets (never calling switchClashes or needsPreview).
+  const clashesIn = (onSet: Set<string>, tdd: string[], lint: string[]): Clash[] => {
+    const out: Clash[] = [];
+    const tddOn = tdd.filter((name) => onSet.has(name));
+    if (tddOn.length > 1) out.push({ name: "tdd", profiles: tddOn });
+    const lintOn = lint.filter((name) => onSet.has(name));
+    if (lintOn.length > 1) out.push({ name: "lint", profiles: lintOn });
+    return out;
+  };
+
+  let cases = 0;
+  for (const onNow of subsets([...names])) {
+    const beforeSet = new Set(onNow);
+    const profiles: Profile[] = names.map((name) => ({ name, on: beforeSet.has(name), members: [{ packId: "matt", skillName: "notes" }] }));
+    for (const tdd of subsets([...names])) {
+      for (const lint of subsets([...names])) {
+        const allClashes: Clash[] = [
+          ...(tdd.length > 1 ? [{ name: "tdd", profiles: tdd }] : []),
+          ...(lint.length > 1 ? [{ name: "lint", profiles: lint }] : []),
+        ];
+        const activeClashes = clashesIn(beforeSet, tdd, lint);
+        for (const action of actions) {
+          const turningOn = new Set(action.switches.filter((item) => item.enabled).map((item) => item.name));
+          const turningOff = new Set(action.switches.filter((item) => !item.enabled).map((item) => item.name));
+          const afterSet = new Set(beforeSet);
+          for (const item of action.switches) {
+            if (item.enabled) afterSet.add(item.name);
+            else afterSet.delete(item.name);
+          }
+          const expectedClashes = action.exclusive
+            ? []
+            : turningOn.size > 0
+              ? clashesIn(afterSet, tdd, lint).filter((clash) => clash.profiles.some((name) => turningOn.has(name)))
+              : activeClashes.filter((clash) => clash.profiles.some((name) => turningOff.has(name)));
+
+          const actualClashes = switchClashes(profiles, action.switches, allClashes, activeClashes, action.exclusive);
+          assert.deepEqual(actualClashes, expectedClashes, `on=${onNow} tdd=${tdd} lint=${lint} action=${action.label}`);
+
+          for (const confirmed of [false, true]) {
+            cases++;
+            const movedProfiles = action.exclusive
+              ? [profiles.find((profile) => profile.name === action.switches.at(-1)!.name)!]
+              : action.switches.map((item) => profiles.find((profile) => profile.name === item.name)!);
+            const previewRequired = movedProfiles.some((profile) =>
+              needsPreview({
+                confirmed,
+                profile,
+                clashes: actualClashes,
+                parts: [],
+                partsUnknown: false,
+                singleSkillSwitch: "off",
+                exclusive: action.exclusive,
+              }),
+            );
+            const expectedPreview = !confirmed || expectedClashes.length > 0;
+            assert.equal(previewRequired, expectedPreview, `on=${onNow} tdd=${tdd} lint=${lint} action=${action.label} confirmed=${confirmed}`);
+          }
+        }
+      }
+    }
+  }
+  assert.equal(cases, 8 * 8 * 8 * actions.length * 2);
 });

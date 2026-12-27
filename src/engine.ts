@@ -8,9 +8,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { needsPreview } from "./profile-preview-rule.ts";
+import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -130,7 +130,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentKind, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
+import type { AgentId, AgentKind, AgentRecord, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -667,6 +667,7 @@ export function openEngine(options: EngineOptions) {
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
       profileOutcome: (homes, profiles, worldPacks) => profileOutcome(options.home, options, homes, profiles, worldPacks, approvals, switches),
+      profileClashes: (profiles, packs) => clashes(options.home, profiles, switches, packs),
       checkQuarantine: (id, only) => {
         const held = orderQuarantineRestores(quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))));
         return held.map((entry) => {
@@ -3760,12 +3761,14 @@ export function openEngine(options: EngineOptions) {
     const gated = gateFrontMatter(readSkillText(skill));
     return !gated || gated.removed.length > 0;
   });
-  const switchesWithoutPreview = (name: string, exclusive: boolean): boolean => {
+  const switchesWithoutPreview = (name: string, enabled: boolean, exclusive: boolean): boolean => {
     try {
-      const { profiles, clashes: active, singleSkillSwitch } = engine.status();
+      const { profiles, clashes: active, switches, singleSkillSwitch } = engine.status();
       const { partSummaries, stashError } = engine.mcpSnapshot();
+      const potential = !exclusive && enabled ? allProfileClashes(options.home, profiles, switches) : [];
+      const relevantClashes = switchClashes(profiles, [{ name, enabled }], potential, active, exclusive);
       const quiet = (profile: Profile | undefined) => {
-        return profile !== undefined && !declaresParts(profile) && !needsPreview({ confirmed: previewedUnchanged(options.home, profile.name, options.homes, options.allowRoots), profile, clashes: active, parts: partSummaries, partsUnknown: stashError !== undefined, singleSkillSwitch, exclusive });
+        return profile !== undefined && !declaresParts(profile) && !needsPreview({ confirmed: previewedUnchanged(options.home, profile.name, options.homes, options.allowRoots), profile, clashes: relevantClashes, parts: partSummaries, partsUnknown: stashError !== undefined, singleSkillSwitch, exclusive });
       };
       return quiet(profiles.find((profile) => profile.name === name))
         && (!exclusive || profiles.every((other) => other.name === name || !other.on || quiet(other)));
@@ -3808,12 +3811,17 @@ export function openEngine(options: EngineOptions) {
       engine.deleteProfile(...args);
       forgetPreviewed(options.home, args[0]);
     }),
+    allClashes: (profiles?: Profile[], skillSwitches?: SkillSwitch[]): Clash[] => {
+      const list = profiles ?? loadProfiles(options.home);
+      const sw = skillSwitches ?? readSwitches(options.home).switches;
+      return allProfileClashes(options.home, list, sw);
+    },
     profileScope: (name: string) => profileScope(options.home, name, options.homes, options.allowRoots),
     markProfilePreviewed: (name: string, scope: string) => locked(() => markPreviewed(options.home, name, scope)),
     // The tray's switch while no window is open. The check and the switch share one lock, so no change made with
     // Packdeck can land between them; whatever cannot be read needs the preview.
     switchPreviewed: ({ name, enabled, exclusive }: { name: string; enabled: boolean; exclusive: boolean }): { switched: false } | { switched: true; report: ApplyReport } => locked(() => {
-      if (!switchesWithoutPreview(name, exclusive)) return { switched: false };
+      if (!switchesWithoutPreview(name, enabled, exclusive)) return { switched: false };
       return { switched: true, report: exclusive ? use(name, { exclusive }).report : enabled ? switchOn(name) : switchOff(name) };
     }),
     bindFolder: (...args: Parameters<typeof engine.bindFolder>) => locked(() => engine.bindFolder(...args)),

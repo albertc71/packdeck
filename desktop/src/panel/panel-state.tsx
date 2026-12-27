@@ -6,8 +6,8 @@ import { createSnapshotHolder } from "../../../src/snapshot-parts"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { needsPreview } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { indexSkillSwitches } from "./skill-switches"
@@ -212,7 +212,7 @@ export type ChangeOperation =
   | { op: "remove-member"; profile: string; pack: string; skill?: string }
 export type ChangeSet = { title?: string; operations: ChangeOperation[] }
 // What the plugin list's check says about a set; digest names exactly what was checked, and Apply binds to it.
-export type Checked = { ok: boolean; prepared?: ChangeSet; steps: Array<{ op: ChangeOperation; text: string; agent?: AgentStep }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; destinations?: Array<{ n: number; agents: string[]; files: string[] }>; digest: string; scope?: string }
+export type Checked = { ok: boolean; prepared?: ChangeSet; steps: Array<{ op: ChangeOperation; text: string; agent?: AgentStep }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; destinations?: Array<{ n: number; agents: string[]; files: string[] }>; digest: string; scope?: string; clashes?: Clash[] }
 export type PlanRecord = {
   set: ChangeSet
   checked: { ok: boolean; steps: string[]; refusals: Array<{ n: number; text: string }>; note?: string; touchesSettings: boolean }
@@ -851,9 +851,10 @@ function usePanelState() {
     }
   }, [dedupe, getCatalog, profiles])
   const clashes = state.data?.clashes ?? []
+  const allClashes = state.data?.allClashes ?? []
 
-  const needsProfilePreview = (name: string, profile: Profile | undefined, exclusive = false) =>
-    needsPreview({ confirmed: hasConfirmedProfileScope(name, profile), profile, clashes, parts, partsUnknown: Boolean(partsError), singleSkillSwitch: state.data?.singleSkillSwitch, exclusive })
+  const needsProfilePreview = (name: string, profile: Profile | undefined, exclusive = false, previewClashes = clashes) =>
+    needsPreview({ confirmed: hasConfirmedProfileScope(name, profile), profile, clashes: previewClashes, parts, partsUnknown: Boolean(partsError), singleSkillSwitch: state.data?.singleSkillSwitch, exclusive })
   const firstDoneShown = Boolean(state.firstDone && profileFor(state.firstDone.name)?.on)
   // The first minute's last screen lists the reload steps itself, so they are not counted a second time.
   const needs = React.useMemo(() => homeNeeds({
@@ -888,16 +889,19 @@ function usePanelState() {
     setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "" }),
     toggleProfile: (name: string, nextEnabled: boolean, preview = false, notes?: string[]) => {
       const profile = profileFor(name)
-      if (preview || needsProfilePreview(name, profile, false)) set({ profileImpact: { name, enabled: nextEnabled, notes } })
+      const projected = switchClashes(profiles, [{ name, enabled: nextEnabled }], allClashes, clashes, false)
+      if (preview || needsProfilePreview(name, profile, false, projected)) set({ profileImpact: { name, enabled: nextEnabled, notes } })
       else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }), profileSwitchLabel(name, nextEnabled, state.data), undoOf(`${name} is ${nextEnabled ? "on" : "off"}`, [{ name, enabled: nextEnabled }]))
     },
     useProfile: (name: string, exclusive = true, preview = false, notes?: string[]) => {
       const profile = profileFor(name)
-      const affectedNeedsPreview = preview || needsProfilePreview(name, profile, exclusive) ||
-        (exclusive && profiles.some((other) => other.name !== name && other.on && needsProfilePreview(other.name, other, true)))
+      const switches = impactSwitches({ name, enabled: true, exclusive }, profiles)
+      const projected = switchClashes(profiles, switches, allClashes, clashes, exclusive)
+      const affectedNeedsPreview = preview || needsProfilePreview(name, profile, exclusive, projected) ||
+        (exclusive && profiles.some((other) => other.name !== name && other.on && needsProfilePreview(other.name, other, true, projected)))
       if (affectedNeedsPreview) set({ profileImpact: { name, enabled: true, exclusive, notes } })
       else void run(() => request("packdeck.profile.use", { name, exclusive }), exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data),
-        undoOf(exclusive ? `Only ${name} is on` : `${name} is on`, impactSwitches({ name, enabled: true, exclusive }, profiles)))
+        undoOf(exclusive ? `Only ${name} is on` : `${name} is on`, switches))
     },
     undoLast: () => {
       const back = state.undo?.back
@@ -913,8 +917,10 @@ function usePanelState() {
       if (!more.length) { set({ undo: null }); actions.toggleProfile(only.name, only.enabled); return }
       // Several profiles move together, so they go as one checked set, previewed when any one of them would be.
       const impact = { ...only, back: back.profiles }
-      if (back.profiles.some((item) => needsProfilePreview(item.name, profileFor(item.name)))) { set({ undo: null, profileImpact: impact }); return }
-      const change: ChangeSet = { operations: impactSwitches(impact, profiles).map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
+      const switches = impactSwitches(impact, profiles)
+      const projected = switchClashes(profiles, switches, allClashes, clashes, false)
+      if (back.profiles.some((item) => needsProfilePreview(item.name, profileFor(item.name), false, projected))) { set({ undo: null, profileImpact: impact }); return }
+      const change: ChangeSet = { operations: switches.map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
       void run(() => applyChecked(change), "Undoing the switch", undoOf("Undone", back.profiles))
     },
     openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", confirmRestore: false }),
@@ -1606,7 +1612,7 @@ function usePanelState() {
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, showLastLibrary, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, skillsLoaded: state.data?.skillsLoaded, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, needs, needsProfilePreview, undoOf, recentRoutes,
+    agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, skillsLoaded: state.data?.skillsLoaded, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, allClashes, needs, needsProfilePreview, undoOf, recentRoutes,
   }
 }
 
