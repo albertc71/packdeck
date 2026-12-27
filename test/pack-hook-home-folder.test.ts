@@ -1,7 +1,8 @@
 // Intent: a pack's hook with an unquoted ~/ in an argument gets the person's home folder in every agent, as its author
 // wrote it, or cannot be switched on and says why, and a quoted "~/..." reaches the program as text. Before, both were
 // written as '~/...', so a hook looked in, or wrote to, a folder named ~. The same holds for a backslash in double quotes:
-// grep "\\.ts" was written as grep '\\.ts', so grep looked for a backslash and never matched.
+// grep "\\.ts" was written as grep '\\.ts', so grep looked for a backslash and never matched. On Windows, Codex started
+// check.sh "" next with next as its first argument.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -40,8 +41,8 @@ function upTo(length: number, characters: string): string[] {
 }
 
 // Empty when the hook is left out for that agent.
-function entryFor(part: ExecPart, target: Target): Record<string, unknown> {
-  const written = targetEntry(part, target);
+function entryFor(part: ExecPart, target: Target, platform?: NodeJS.Platform): Record<string, unknown> {
+  const written = targetEntry(part, target, false, platform);
   return "reason" in written ? {} : written.entry;
 }
 
@@ -66,9 +67,38 @@ function wordsFromSh(texts: string[], home: string, cwd?: string): (string[] | n
   return given;
 }
 
+const LEGACY = "$PSNativeCommandArgumentPassing = 'Legacy'; ";
+
+// The words a Windows program is started with by a command written for Codex, where double quotes stand only in '""'.
+// PowerShell reads '' inside a single-quoted word as one quote, and nothing else there as syntax. 7.3 and later pass each
+// word on as it is, unless told Legacy: then, and before 7.3, they join the words into one line that the program splits.
+// Windows PowerShell 5.1 does not double the backslashes before a quote it adds.
+function startedWith(command: string, version: "5.1" | "7.2" | "7.3"): string[] {
+  const legacy = command.startsWith(LEGACY);
+  const words = [...command.slice((legacy ? LEGACY : "").length + "& ".length).matchAll(/'((?:[^']|'')*)'(?: |$)/g)].map((word) => word[1].replaceAll("''", "'"));
+  if (version === "7.3" && !legacy) return words;
+  const line = words.map((word) => (/\s/.test(word) ? `"${word}${version === "5.1" ? "" : /\\*$/.exec(word)![0]}"` : word)).join(" ");
+  const got: string[] = [];
+  let word: string | null = null, quoted = false;
+  // A program reads two backslashes before a double quote as one, and one more makes the quote text.
+  for (const [, slashes, mark] of line.matchAll(/(\\*)([^\\]|$)/g)) {
+    if (mark === '"') {
+      word = (word ?? "") + "\\".repeat(slashes.length >> 1) + (slashes.length % 2 ? mark : "");
+      if (slashes.length % 2 === 0) quoted = !quoted;
+    } else if (quoted || /[^ \t]/.test(mark)) word = (word ?? "") + slashes + mark;
+    else {
+      if (slashes) word = (word ?? "") + slashes;
+      if (word !== null) got.push(word);
+      word = null;
+    }
+  }
+  return word === null ? got : [...got, word];
+}
+
 // Formal verification (bounded check). The rule: a hook Packdeck agrees to switch on gives its program, in every form
 // written for an agent, the arguments a shell gives for the pack's own command in the same home. sh runs an agent's hook
-// on macOS and Linux, and bash in its own mode, which also expands name=~/a, stands for Git Bash on Windows.
+// on macOS and Linux, and bash in its own mode, which also expands name=~/a, stands for Git Bash on Windows. A hook is
+// left out for Codex on Windows only when an argument holds a double quote, or holds a space and ends in a backslash.
 test("bounded check: a hook that can be switched on gives its program the arguments sh and bash give for the pack's own command (every text up to 5 characters of ~ / a = : ' \" and space, and up to 6 of \\ \" ' a, space and line end)", posixOnly, (t) => {
   const root = scratchFolder(t, "packdeck-home-folder-"), home = "/people/First $& O'Last";
   const echo = writeExecutableStandIn(path.join(root, "bin"), "echo");
@@ -89,7 +119,7 @@ test("bounded check: a hook that can be switched on gives its program the argume
     for (const part of parts) {
       const text = part.command.slice("echo ".length);
       if (part.refused !== null) assert.match(part.refused, /^its command uses shell syntax Packdeck does not follow, such as /, text);
-      else given.set(text, { claude: words(entryFor(part, "claude").command), codex: words(entryFor(part, "codex").command), windows: entryFor(part, "codex").commandWindows as string | undefined, antigravity: words(entryFor(part, "antigravity").command) });
+      else given.set(text, { claude: words(entryFor(part, "claude").command), codex: words(entryFor(part, "codex").command), windows: entryFor(part, "codex", "win32").commandWindows as string | undefined, antigravity: words(entryFor(part, "antigravity").command) });
     }
   }
   const kept = [...given.keys()], wanted = argumentsIn("/bin/sh", kept, path.join(root, "own.sh"));
@@ -101,10 +131,10 @@ test("bounded check: a hook that can be switched on gives its program the argume
       for (const [index, text] of kept.entries()) if (lines[index] !== undefined) assert.deepEqual(got[index], wanted[index], `echo ${text}: ${agent} in ${shell}`);
     }
   }
-  // PowerShell reads '' inside a single-quoted word as one quote, and nothing else there as syntax.
   for (const [index, text] of kept.entries()) {
     const windows = given.get(text)!.windows;
-    if (windows !== undefined) assert.deepEqual([...windows.slice("& ".length).matchAll(/'((?:[^']|'')*)'(?: |$)/g)].map((word) => word[1].replaceAll("''", "'")), [echo, ...wanted[index]], `echo ${text}: Codex on Windows`);
+    assert.equal(windows === undefined, wanted[index].some((word) => word.includes('"') || (/\s/.test(word) && word.endsWith("\\"))), `echo ${text}: left out for Codex on Windows`);
+    if (windows !== undefined) for (const version of ["5.1", "7.2", "7.3"] as const) assert.deepEqual(startedWith(windows, version), [echo, ...wanted[index]], `echo ${text}: Codex on Windows in PowerShell ${version}`);
   }
 });
 
@@ -245,6 +275,32 @@ test("on Windows a hook is left out for Codex, with the reason, when an argument
   const reason = "its command has an argument with a space that ends in a backslash, which PowerShell passes on differently between versions";
   assert.deepEqual(reasons("win32"), Object.fromEntries(Object.entries(leftOut).map(([command, out]) => [command, out ? reason : null])));
   for (const platform of ["darwin", "linux"] as const) assert.deepEqual(Object.values(reasons(platform)), [null, null, null, null, null], platform);
+});
+
+test("Codex on Windows alone is told to use PowerShell's earlier way to pass arguments, and only for a hook with an empty one", (t) => {
+  const root = scratchFolder(t, "packdeck-home-folder-"), pack = path.join(root, "pack"), bin = path.join(root, "bin");
+  t.after(scopeExecutableSearch(path.dirname(writeExecutableStandIn(bin, "echo"))));
+  writePack(pack, ['echo "" next', "echo 'a b' next"]);
+  const [empty, plain] = hooksIn(pack), written = (part: ExecPart, platform: NodeJS.Platform) => `${entryFor(part, "codex", platform).commandWindows}`.replace(/& '[^']*'/, "& echo");
+  assert.deepEqual([written(empty, "win32"), written(plain, "win32")], [`${LEGACY}& echo '""' 'next'`, "& echo 'a b' 'next'"]);
+  // Codex asks to trust a plugin again when a file of it changes, and no other computer runs this command.
+  for (const platform of ["darwin", "linux"] as const) assert.deepEqual([written(empty, platform), written(plain, platform)], ["& echo '' 'next'", "& echo 'a b' 'next'"], platform);
+});
+
+test("every PowerShell on this computer gives a pack's script the empty arguments of its hook, as Codex starts it", { skip: process.platform !== "win32" && "only Windows runs a hook's PowerShell command" }, (t) => {
+  const root = scratchFolder(t, "packdeck-home-folder-"), pack = path.join(root, "pack"), plugin = path.join(root, "First Last");
+  const computerPath = process.env.PATH ?? "", script = "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n";
+  t.after(scopeExecutableSearch(path.dirname(process.execPath)));
+  const wanted = { '"" next': ["", "next"], "'a b' ''": ["a b", ""], [String.raw`"" 'c\d\' "" "it's"`]: ["", "c\\d\\", "", "it's"], next: ["next"] };
+  writePack(pack, Object.keys(wanted).map((words) => `node "${ROOT}/args.mjs" ${words}`));
+  write(path.join(pack, "args.mjs"), script);
+  const hooks = hooksIn(pack), env = { ...process.env, PATH: computerPath, PLUGIN_ROOT: plugin };
+  write(path.join(plugin, "parts", hooks[0].alias, "args.mjs"), script);
+  const shells = ["powershell.exe", "pwsh.exe"].filter((shell) => shell === "powershell.exe" || spawnSync(shell, ["-NoProfile", "-Command", "exit 0"], { env }).status === 0);
+  for (const shell of shells) {
+    const got = hooks.map((part) => execFileSync(shell, ["-NoProfile", "-Command", `${entryFor(part, "codex").commandWindows}`], { env, encoding: "utf8" }));
+    assert.deepEqual(got.map((text) => JSON.parse(text)), Object.values(wanted), shell);
+  }
 });
 
 // Each yes as the version saved it that still wrote the argument another way, for a script whose first line names /bin/sh,
