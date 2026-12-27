@@ -1107,9 +1107,9 @@ function checkGitSubpath(directory: string, source: string, subpath: string | nu
 
 // Whether a link asks for the version already saved. A branch and a tag can share a name, so their kind counts too.
 function sameVersion(existing: PackRecord, source: string, parsed: ReturnType<typeof parseSource>, asked: LocatedSource): boolean {
-  if (!parsed.refpath) return !existing.branch || (existing.branch === existing.defaultBranch && existing.refKind !== "tag");
   // A marketplace entry pinned by its commit is saved with no branch name.
-  const saved = existing.branch ?? (existing.refKind === "commit" ? existing.commit : null);
+  const saved = existing.branch ?? existing.commit;
+  if (!parsed.refpath) return !saved || (saved === existing.defaultBranch && existing.refKind !== "tag");
   if (saved !== asked.branch) return !saved;
   // A bare name is the branch when the repository has both, so only a saved tag has to ask which one it is.
   const kind = asked.refKind ?? (existing.refKind === "tag" ? located(source).refKind : undefined);

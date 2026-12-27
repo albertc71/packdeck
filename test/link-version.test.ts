@@ -157,12 +157,15 @@ test("asking for a version of a pack already saved from another one is refused, 
 
 test("a pack pinned by its commit alone is not given back for another version", async (t) => {
   const { commits: { tagged, head }, library } = await repository(t);
-  const { engine, saved, record } = library();
-  engine.add(packId);
-  // As a marketplace entry with a sha is saved: the commit, with no branch name.
-  fs.writeFileSync(record, JSON.stringify({ ...saved(), branch: null, refKind: "commit" }));
-  for (const version of ["v1.2", tagged]) assert.throws(() => engine.add(`${packId}#${version}`), /already added/, version);
-  assert.equal(engine.add(`${packId}#${head}`).commit, head);
+  // As a marketplace entry with a sha is saved: the commit, with no branch name, under the marketplace's own link. Older
+  // records do not say that it is a commit.
+  for (const refKind of ["commit", undefined]) {
+    const { engine, saved, record } = library();
+    engine.add(packId);
+    fs.writeFileSync(record, JSON.stringify({ ...saved(), source: "https://example.com/marketplace.json#skills", branch: null, refKind }));
+    for (const link of [packId, repoLink, `${packId}#readme`, `${packId}#v1.2`, `${packId}#${tagged}`]) assert.throws(() => engine.add(link), /already added/, `${link} with ${refKind}`);
+    assert.equal(engine.add(`${packId}#${head}`).commit, head);
+  }
 });
 
 test("packdeck add names an ignored # part on standard error and keeps its JSON as it was", async (t) => {
