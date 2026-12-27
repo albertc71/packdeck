@@ -194,6 +194,7 @@ Undo puts every file and folder the set changed back to the bytes it had before:
 Undo is all or nothing. Packdeck leaves the set in History and saves none of the proposed reversals when:
 
 - an earlier agent command may still be running;
+- an agent settings file is read-only, has another hard link, or Packdeck cannot keep its permissions, owner, group or custom access rules;
 - a file it would put back was changed after Packdeck last wrote it, even before the set reached History;
 - a later scan created an inventory for an initially empty folder that Undo would unregister;
 - a later import or custom folder now needs a library folder that Undo would give back to another source;
