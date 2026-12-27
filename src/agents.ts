@@ -17,7 +17,7 @@ import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHa
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import type { DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError, settingsRead } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
@@ -535,11 +535,7 @@ export function scanAgents(homes: Homes, home: string, { unopened }: Pick<Discov
     unopened,
   });
   const codexConfig = path.join(homes.codex, "config.toml");
-  try {
-    scanCodexInlineAgents(codexConfig, records);
-  } catch (error) {
-    throw new PackdeckError(`${codexConfig}: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  settingsRead(codexConfig, () => scanCodexInlineAgents(codexConfig, records));
 
   scanAgentDir(path.join(homes.gemini, "agents"), {
     rootId: "gemini",
