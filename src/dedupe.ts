@@ -415,6 +415,40 @@ function plainlyQuoted(command: string, posix: boolean): string {
   });
 }
 
+// True when a POSIX shell rejects the command for an unclosed single or double quote,
+// or when an unclosed quote inside a # comment would still be dropped by splitShellWords.
+function hasUnclosedPosixQuote(command: string): boolean {
+  const scan = (skipComments: boolean): boolean => {
+    let quote: "'" | '"' | null = null;
+    let wordStart = true;
+    for (let i = 0; i < command.length; i += 1) {
+      const ch = command[i];
+      if (quote === "'") {
+        if (ch === "'") quote = null;
+      } else if (quote === '"') {
+        if (ch === '"') quote = null;
+        else if (ch === "\\") i += 1;
+      } else if (ch === "\\") {
+        // A backslash before a newline joins the surrounding words without starting a new one.
+        if (command[i + 1] !== "\n") wordStart = false;
+        i += 1;
+      } else if (skipComments && wordStart && ch === "#") {
+        const end = command.indexOf("\n", i);
+        if (end < 0) break;
+        i = end;
+        wordStart = true;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        wordStart = false;
+      } else {
+        wordStart = ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")";
+      }
+    }
+    return quote !== null;
+  };
+  return scan(true) || scan(false);
+}
+
 const SHELL_KEYWORDS = new Set([
   "if",
   "then",
@@ -641,9 +675,11 @@ function hookIdentity(
   const normEvent = normalizeHookEvent(event);
   const normMatcher = comparable ? comparableMatcher(matcher) : matcher.trim();
   const normType = (hookType || "command").trim().toLowerCase();
+  const unclosed =
+    comparable && normType === "command" && !(commandArgv && commandArgv.length > 0) && process.platform !== "win32" && hasUnclosedPosixQuote(target);
   const normTarget = normalizeHookTarget(normType, target);
   const words =
-    comparable && normType === "command"
+    comparable && normType === "command" && !unclosed
       ? commandArgv && commandArgv.length > 0
         ? explicitComparisonWords(commandArgv)
         : process.platform === "win32"
@@ -656,7 +692,7 @@ function hookIdentity(
     hashText(hash, normEvent);
     hashText(hash, normMatcher);
     hashText(hash, normType);
-    if (bytes) {
+    if (bytes && !unclosed) {
       hashText(hash, "script-bytes");
       hashField(hash, bytes);
       if (comparable && scriptArgv) {
@@ -672,13 +708,17 @@ function hookIdentity(
     } else if (words) {
       hashText(hash, "words");
       hashText(hash, words);
+    } else if (unclosed) {
+      // Keep an unclosed POSIX quote off the normalized target digest, because normalizeHookTarget drops the open quote.
+      hashText(hash, "unclosed-target");
+      hashText(hash, target.trim());
     } else {
       hashText(hash, "target");
       hashText(hash, normTarget);
     }
     return hash.digest("hex");
   };
-  return { realPath, sha256: digest(scriptBytes), ...(scriptBytes && words ? { asWritten: digest(null) } : {}), isSymlink: false };
+  return { realPath, sha256: digest(scriptBytes), ...(scriptBytes && !unclosed && words ? { asWritten: digest(null) } : {}), isSymlink: false };
 }
 
 export function canonicalFileIdentity(
@@ -1721,8 +1761,9 @@ export function writtenHookIdentity(
   baseDir: string | null,
   options?: { within?: string; anyLauncher?: boolean; home?: HomeReader | null; plain?: boolean },
 ): CanonicalIdentity {
-  const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
-  const script = hook.hookType !== "command"
+  const unclosed = hook.hookType === "command" && !hook.argv?.length && process.platform !== "win32" && hasUnclosedPosixQuote(hook.target);
+  const target = hook.hookType === "command" && !unclosed ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
+  const script = hook.hookType !== "command" || unclosed
     ? null
     : hook.argv
       ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
@@ -1741,7 +1782,7 @@ export function writtenHookIdentity(
   );
   // Packdeck pins the program named after env, even one outside the list of known interpreters. Only a plugin's
   // own script whose first line agrees with that program can be read as a direct start this way.
-  if (options?.within && hook.hookType === "command" && !hook.argv && script?.launcher.length !== 0 && process.platform !== "win32") {
+  if (options?.within && hook.hookType === "command" && !hook.argv && !unclosed && script?.launcher.length !== 0 && process.platform !== "win32") {
     const [program, file, ...argv] = splitShellWords(target, { posixBlanks: true });
     if (program && file && path.isAbsolute(program) && path.isAbsolute(file)) {
       const bytes = script?.bytes ?? resolveLocalScriptBytesFromTokens([file], null, options.within)?.bytes;
