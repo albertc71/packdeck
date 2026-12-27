@@ -54,6 +54,18 @@ function argumentsIn(shell: string, lines: string[], file: string): string[][] {
   return read;
 }
 
+// The words sh reads from each text, or null for one it refuses or reads as more than one command. Each text is read in a
+// shell of its own, since a quote left open ends the shell that reads it. A shell given many thousands of texts at once
+// takes three times as long to start those.
+function wordsFromSh(texts: string[], home: string, cwd?: string): (string[] | null)[] {
+  if (texts.length > 1000) return [...wordsFromSh(texts.slice(0, 1000), home, cwd), ...wordsFromSh(texts.slice(1000), home, cwd)];
+  const asked = spawnSync("/bin/sh", ["-c", String.raw`for text do (eval "set -- $text" && printf '%s\0' "$#" "$@") 2>/dev/null; printf '\1'; done`, "sh", ...texts], { cwd, env: { HOME: home, PATH: "" }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  assert.equal(asked.status, 0, asked.stderr);
+  const given = asked.stdout.split("\u0001").slice(0, -1).map((answer) => answer === "" ? null : answer.split("\0").slice(1, -1));
+  assert.equal(given.length, texts.length);
+  return given;
+}
+
 // Formal verification (bounded check). The rule: a hook Packdeck agrees to switch on gives its program, in every form
 // written for an agent, the arguments a shell gives for the pack's own command in the same home. sh runs an agent's hook
 // on macOS and Linux, and bash in its own mode, which also expands name=~/a, stands for Git Bash on Windows.
@@ -109,12 +121,7 @@ test("bounded check: a settings hook with backslashes and quotes is a plugin's h
   // 1 + 4 + ... + 4 ** 5 texts and 1 + 6 + ... + 6 ** 4, less the 1 + 4 + ... + 4 ** 4 in both, and 1 + 6 + 6 ** 2 + 6 ** 3 after ~/.
   assert.equal(all.length, 1_365 + 1_555 - 341 + 259);
   const texts = [...all, String.raw`"\$a"`, String.raw`"\$HOME/a"`, 'a"\\`\\\\"'].filter((text) => !/(?<!\\)(?:\\\\)*\\$/.test(text));
-  // Each text is read in a shell of its own, since a quote left open ends the shell that reads it. No words are given for
-  // a text sh refuses or reads as more than one command.
-  const asked = spawnSync("/bin/sh", ["-c", String.raw`for text do (eval "set -- $text" && printf '%s\0' "$#" "$@") 2>/dev/null; printf '\1'; done`, "sh", ...texts], { env: { HOME: home, PATH: "" }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  assert.equal(asked.status, 0, asked.stderr);
-  const given = asked.stdout.split("\u0001").slice(0, -1).map((answer) => answer === "" ? null : answer.split("\0").slice(1, -1));
-  assert.equal(given.length, texts.length);
+  const given = wordsFromSh(texts, home);
   const reader = readHookHome(homes).everywhere;
   const compared = (hook: { target: string; argv?: string[] }) => writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, ...hook }, root, { home: reader }).sha256;
   for (const program of [script, "/bin/echo"]) {
@@ -131,6 +138,64 @@ test("bounded check: a settings hook with backslashes and quotes is a plugin's h
       if (same || program === script || !text.includes("\n")) assert.deepEqual(same, words, `${path.basename(program)} ${JSON.stringify(text)}`);
     }
   }
+});
+
+// Intent: a settings hook with '*.ts' and one with *.ts are two hooks, since sh gives the second the names of the files that
+// match, while quotes that change nothing still leave one hook. Rule: two lines are the same hook only when sh gives their
+// programs the same words in a folder with no files and in one whose names match, and a line sh reads as plain words in both
+// is always the same hook as one that quotes every word. This holds however the line names its script.
+test("bounded check: hooks that differ in the quotes round a pattern are one hook only when sh gives their programs the same words (every text up to 4 characters of * ? [ ] ! ' \" a and space that closes its quotes)", posixOnly, (t) => {
+  const root = scratchFolder(t, "packdeck-patterns-"), homes = defaultHomes(path.join(root, "home"));
+  const script = path.join(root, "check.sh"), empty = path.join(root, "empty"), full = path.join(root, "full");
+  write(script, "#!/usr/bin/env sh\n");
+  fs.mkdirSync(empty);
+  fs.mkdirSync(full);
+  const every = upTo(4, "*?[]!'\"a "), all = every.filter((text) => /^(?:"[^"]*"|'[^']*'|[^"'])*$/.test(text));
+  assert.equal(every.length, 7_381);
+  // Every name of up to 2 characters, and a longer one for each text whose ? asks for more.
+  const names = new Set([...upTo(2, "*?[]!'\"a -b"), "root", ...all.filter((text) => text.includes("?")).map((text) => text.replace(/['"]/g, "").replace(/[*?]/g, "a"))]);
+  for (const name of names) if (name) fs.writeFileSync(path.join(full, name), "");
+  // Longer texts that every sh reads as plain words.
+  const plain = [
+    "'[!a]'", '"["!a]', "[a/b]", "'[a/b]'", '"["a]b', "'[a]b'", '[a"]"', '~"root"/a', '~ro"ot"/a', '~root"/a"', "~ro'ot/a'", "'~root/a'", "a~root", "'~root:a'",
+    "{}", "'{}'", "{a}", "'{a}'", "{}a,b}", "'{}a,b}'", "{a..}", "'{a..}'", "'{a,b}'", '{a","b}', '"{"a,b}', '{a,b"}"', '{1".."3}', "'{1..3}'",
+    "'a;b'", "'a&&b'", "'a|b'", "'a>b'", "'a<b'", "'(a)'", "a '#b'", "a#b", "'$HOME'", "'${HOME}a'", "'$NONE'", "'$(a)'", "'`a`'", "a'$HOME'", '"$"HOME', '"a$"', "'a$'", "a$", '"$/"', "$/", '"$ a"', "'$ a'",
+  ];
+  // Longer texts in which it reads more. What a ~name or braces give depends on the computer and on which shell is sh, so
+  // these are only checked never to be taken for another hook. "$NONE" and $NONE count as one hook, though a shell can make
+  // more than one word of the second, so only the first is here.
+  const read = [
+    '["!"a]', "[!a]", '[a"-"b]', "[a-b]", '["]"a]', "[]a]", '[a"]"b]', "~root", "~root/a", "~root:a", "{a,b}", '{"a",b}', "{a}b,c}", "{1..3}", "{,}",
+    "a;b", "a&&b", "a|b", "a>b", "a<b", "(a)", "a #b", "$HOME", "${HOME}a", 'a"$HOME"', "$'HOME'", '"$NONE"', '"$(a)"', '"`a`"',
+  ];
+  const texts = [...all, ...plain, ...read], inEmpty = wordsFromSh(texts, homes.userHome, empty), inFull = wordsFromSh(texts, homes.userHome, full);
+  const reader = readHookHome(homes).everywhere;
+  const quoted = (words: string[]) => words.map((word) => `'${word.replaceAll("'", `'"'"'`)}'`).join(" ");
+  // The last is a plugin's own script, started with the program its first line names, as the Hooks list compares it.
+  for (const [program, options] of [[script, {}], ['"$CHECKS/check.sh"', {}], [`/bin/sh "${script}"`, { within: root, anyLauncher: true }]] as const) {
+    const compared = (text: string) => writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, target: `${program} ${text}` }, root, { home: reader, ...options }).sha256;
+    const first = new Map<string, number>();
+    for (const [index, text] of texts.entries()) {
+      const words = inEmpty[index], same = compared(text), alike = first.get(same) ?? index;
+      if (!words) continue;
+      first.set(same, alike);
+      assert.deepEqual([inEmpty[alike], inFull[alike]], [words, inFull[index]], `${program} ${text} and ${texts[alike]}`);
+      if (index < all.length + plain.length && JSON.stringify(words) === JSON.stringify(inFull[index])) assert.equal(compared(quoted(words)), same, `${program} ${text}`);
+    }
+  }
+});
+
+// Claude Code on Windows starts a settings hook in Git Bash when it finds it, and in PowerShell when the hook asks for it.
+test("a settings hook that Git Bash starts is told apart by the quotes round a pattern, and one in PowerShell is not", (t) => {
+  const root = scratchFolder(t, "packdeck-git-bash-"), home = path.join(root, "home"), script = path.join(home, "check.sh");
+  write(script, "#!/bin/sh\n");
+  const homes = { ...defaultHomes(home), windowsEnv: { PATH: path.join(root, "Git", "cmd"), USERPROFILE: home } };
+  const same = (shell: string | undefined, one: string, other: string) => new Set([one, other].map((words) =>
+    writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, target: `sh "${script}" ${words}` }, root, { home: readHookHome(homes, () => true).claude(shell) }).sha256)).size === 1;
+  for (const [one, other, inBash] of [["'*.ts'", "*.ts", false], ["'*.ts'", '"*.ts"', true], ["'~lee/a'", "~lee/a", false], ["'{}'", "{}", true]] as const) {
+    assert.equal(same(undefined, one, other), inBash, `${one} and ${other} in Git Bash`);
+  }
+  assert.equal(same("powershell", "'*.ts'", "*.ts"), true);
 });
 
 test("a hook says which ~ Packdeck does not follow, and why", (t) => {

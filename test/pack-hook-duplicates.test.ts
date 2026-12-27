@@ -807,8 +807,16 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     { pack: String.raw`echo "\\.ts"`, own: { command: String.raw`echo '\.ts'` }, same: true },
     // Two installed programs with the same bytes, as the programs of a multi-call package are.
     { pack: `"${installed(bin, "echo")}" hi`, own: { command: `"${installed(bin, "true")}" hi` }, same: false },
+    // sh gives the script the pattern itself from the first line, and the names that match it from the second. \*.ts and
+    // ~"lee"/a are text to sh, and so are braces and a [ that hold nothing to choose from.
+    ...(process.platform === "win32" ? [] : ([
+      ["'*.ts'", "*.ts", false], ["'*.ts'", '"*.ts"', true], ["'*.ts'", String.raw`\*.ts`, true], ["'a?.ts'", "a?.ts", false],
+      ["'[ab].ts'", "[ab].ts", false], ["'a[1'", "a[1", true], ["'~lee/a'", "~lee/a", false], ["'~lee/a'", '~"lee"/a', true],
+      ["'{a,b}.ts'", "{a,b}.ts", false], ["'{}'", "{}", true], ["'&&' true", "&& true", false], ["'&&' true", "'&&' true", true],
+    ] as const).map(([words, others, same]) => ({ pack: `"${ROOT}/check.sh" ${words}`, own: { command: `~/check.sh ${others}` }, same }))),
   ];
-  add("guard", pairs.map(({ pack }, index) => ({ matcher: `Tool${index}`, command: pack })));
+  write(path.join(home, "check.sh"), "#!/bin/sh\n");
+  add("guard", pairs.map(({ pack }, index) => ({ matcher: `Tool${index}`, command: pack })), { "check.sh": "#!/bin/sh\n" });
   allowAll();
   profileOn();
   write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: pairs.map(({ own }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", ...own }] })) } }));
