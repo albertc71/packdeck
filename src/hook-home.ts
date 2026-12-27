@@ -16,18 +16,30 @@ export interface HomeReader {
 
 // An unknown expansion is not a literal word: even a script with identical bytes may get different arguments.
 export type HomeReading = HomeReader | "unknown" | null;
-type HomeCommand = { command?: string; words?: readonly string[]; sourceFile: string; shell?: unknown; env?: unknown; explicitArgv?: boolean; prompt?: boolean };
+type HomeCommand = { command?: string; words?: readonly string[]; sourceFile: string; shell?: unknown; env?: unknown; unknownHome?: true; explicitArgv?: boolean; prompt?: boolean };
 export type HookHome = (hook: HomeCommand) => { everywhere: HomeReading; claude: HomeReading };
 
 const quoted = (text: string) => `'${text.replaceAll("'", `'"'"'`)}'`;
 
+const variable = /\$HOME(?![A-Za-z0-9_])|\$\{HOME\}/g;
+const wordPart = /"([^"]*)"|'([^']*)'|[^"']+/g;
+
+// Changing HOME cannot change a literal argument, even when the word resembles a home path.
+function usesHome(word: string): boolean {
+  if (word.startsWith("~/") || word === "~") return true;
+  for (const [part, , single] of word.matchAll(wordPart)) {
+    if (single === undefined && part.search(variable) !== -1) return true;
+  }
+  return false;
+}
+
 // "~/a" and '$HOME/a' name no home folder. A home holding a space or a glob character makes an unquoted $HOME more than
 // one word, or another path, so it is left as written.
 function inPosixShell(home: string): HomeReader {
-  const named = (text: string, folder: string) => text.replace(/\$HOME(?![A-Za-z0-9_])|\$\{HOME\}/g, () => folder);
+  const named = (text: string, folder: string) => text.replace(variable, () => folder);
   const bare = (text: string) => (/[ \t\n*?[]/.test(home) ? text : named(text, quoted(home)));
   return { posix: true, written: (words, at) =>
-    words[at].replace(/"([^"]*)"|'([^']*)'|[^"']+/g, (part, dq: string | undefined, sq: string | undefined, start: number) =>
+    words[at].replace(wordPart, (part, dq: string | undefined, sq: string | undefined, start: number) =>
       dq !== undefined ? named(part, `"${quoted(home)}"`) : sq !== undefined ? part : start === 0 && (part.startsWith("~/") || words[at] === "~") ? quoted(home) + bare(part.slice(1)) : bare(part)) };
 }
 
@@ -108,10 +120,11 @@ export function shellHome(): string | null {
   return path.isAbsolute(home) ? home : null;
 }
 
+const commentOrWord = /#.*|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\n;&|()<>'"\\])+/g;
+
 // What sh reads of a command: all but its comments, or null when a quote is left open, since sh then refuses the command.
 // quotedShellWords knows neither: it takes a comment for words and drops an open quote.
 export function withoutComments(command: string): string | null {
-  const commentOrWord = /#.*|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\n;&|()<>'"\\])+/g;
   return /['"]/.test(command.replace(commentOrWord, "")) ? null : command.replace(commentOrWord, (part) => (part.startsWith("#") ? "" : part));
 }
 
@@ -134,16 +147,19 @@ export function readShHome(homes: Homes): (hook: HomeCommand) => HomeReading {
     return isRecord(settings) && keepsHome(settings.env);
   };
   let claudeKeepsHome: boolean | undefined;
-  return ({ command = "", words, sourceFile, shell, env, explicitArgv, prompt }) => {
+  return ({ command = "", words, sourceFile, shell, env, unknownHome, explicitArgv, prompt }) => {
     if (!sh || explicitArgv || prompt) return null;
     if (words) {
-      if (!words.some((word) => /~(?:\/|[ \t\n]|$)|\$(?:HOME(?![A-Za-z0-9_])|\{HOME\})/.test(word))) return null;
-      if ((shell !== undefined && shell !== "bash") || !keepsHome(env)) return "unknown";
+      if (!words.some(usesHome)) return null;
     } else {
-      if (!/~(?:\/|[ \t\n]|$)|\$(?:HOME(?![A-Za-z0-9_])|\{HOME\})/.test(command)) return null;
-      if ((shell !== undefined && shell !== "bash") || !keepsHome(env) || withoutComments(command) === null) return "unknown";
+      if (!command.includes("~") && command.search(variable) === -1) return null;
+      const text = withoutComments(command);
+      if (text === null) return "unknown";
+      if (!text.match(commentOrWord)?.some(usesHome)) return null;
     }
-    if (files.includes(sourceFile) && !(claudeKeepsHome ??= files.every(settingsKeepHome))) return "unknown";
+    if (unknownHome || (shell !== undefined && shell !== "bash") || !keepsHome(env)) return "unknown";
+    // Grok inspect can name the Claude directory rather than the file it read.
+    if ((sourceFile === homes.claude || files.includes(sourceFile)) && !(claudeKeepsHome ??= files.every(settingsKeepHome))) return "unknown";
     return sh;
   };
 }
