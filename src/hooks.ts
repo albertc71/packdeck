@@ -1951,7 +1951,7 @@ function loadedPackHooks(
     return { file: hooksFile, config: declared.value };
   };
   // Antigravity can load an installed copy even when every profile is off or deleted.
-  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home), undefined, unopenedPlugins).plugins) {
+  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home), undefined, unopenedPlugins, unopenedPlugins).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const installed = installedInCodex ? codexHooks(folder, slug) : undefined;

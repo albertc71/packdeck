@@ -3313,17 +3313,24 @@ export function verifyGrokInspect(
 
 // The copy of a profile's plugin that Codex runs, or undefined when it holds none. Codex 0.179 and 0.180 pick it this
 // way: only a plain folder with a version's name counts, one named local comes first, and otherwise the highest version.
-// Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text.
-export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]): string | undefined {
+// Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text. unopenedPlugin hears of the folder that keeps
+// Packdeck from telling, and whoever asked then goes by Packdeck's own folder.
+export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[], unopenedPlugin?: DiscoverOptions["unopened"]): string | undefined {
   const cache = path.join(codexHome, "plugins", "cache", "packdeck", slug);
   try {
     const versions = fs.readdirSync(cache, { withFileTypes: true }).filter((entry) => entry.isDirectory() && /^[\w.+-]+$/.test(entry.name)).map((entry) => entry.name).sort();
     const version = versions.includes("local") ? "local" : versions.at(-1);
-    return version === undefined ? undefined : path.join(cache, version);
+    if (version === undefined) return undefined;
+    const copy = path.join(cache, version);
+    // A folder that can be listed but not entered still gives its names, and nothing in it can be read.
+    fs.lstatSync(copy);
+    return copy;
   } catch (error) {
     // Whoever shows a closed Codex home names that folder itself.
     if (!isGone(error) && !closedBy(codexHome)) {
-      pushWarningOnce(warnings, { code: "unreadable-path", harness: "codex", path: cache, message: `${cache} could not be listed (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness: "codex", path: cache, message: `${cache} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+      const closed = outermostClosed(cache) ?? { path: cache, error: error as NodeJS.ErrnoException };
+      unopenedPlugin?.(closed.path, closed.error);
     }
     return undefined;
   }
@@ -3430,6 +3437,7 @@ export function loadedPlugins(
   profiles: readonly Profile[],
   warnings?: DedupeWarning[],
   unopened?: DiscoverOptions["unopened"],
+  unopenedPlugin?: DiscoverOptions["unopened"],
 ): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const state = loadState(home);
@@ -3452,7 +3460,7 @@ export function loadedPlugins(
     .flatMap((harness) => profiles.flatMap((profile) => {
       const slug = pluginSlug(profile.name);
       if (!places[harness].loads(slug, profile.on)) return [];
-      const installed = harness === "codex" ? codexCopy(homes.codex, slug, warnings) : undefined;
+      const installed = harness === "codex" ? codexCopy(homes.codex, slug, warnings, unopenedPlugin) : undefined;
       const folder = installed ?? path.join(places[harness].root, slug);
       return fs.existsSync(folder) ? [{ harness, profile, slug, folder, installedInCodex: installed !== undefined }] : [];
     }));
@@ -3603,7 +3611,8 @@ export function runDedupeCheck(
   home: string,
   registered: Homes,
   // While showing, unopened hears of Grok Build's plugins folder and unopenedPlugin of a profile's plugin, or a folder in
-  // it, that could not be looked inside. A check that does not only show stops there instead.
+  // it, that could not be looked inside. A check that does not only show stops there instead, except at the copy installed
+  // in Codex, which it warns of and passes over.
   options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: DiscoverOptions["unopened"] },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
@@ -3625,7 +3634,7 @@ export function runDedupeCheck(
   const skillHooks: DedupeItem[] = [];
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes, pluginSkills, skillHooks);
 
-  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, isShowing() ? options?.unopened : stopAt("grok"));
+  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, isShowing() ? options?.unopened : stopAt("grok"), isShowing() ? options?.unopenedPlugin : undefined);
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
@@ -3661,14 +3670,14 @@ export function runDedupeCheck(
           return items;
         } catch (error) {
           const { code } = error as NodeJS.ErrnoException;
+          const closed = closedAround(error);
+          if (closed && isShowing()) options?.unopenedPlugin?.(closed.path, closed.error);
           if (installedInCodex && code !== undefined) {
             pushWarningOnce(warnings, { code: "unreadable-path", harness: copyHarness, path: folder, message: `${folder} could not be read (${code})` });
             return [];
           }
-          const closed = closedAround(error);
           if (!closed) throw error;
           if (!isShowing()) throw cannotCheckPlugins(copyHarness, closed);
-          options?.unopenedPlugin?.(closed.path, closed.error);
           return [];
         }
       });

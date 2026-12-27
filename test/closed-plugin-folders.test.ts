@@ -20,11 +20,15 @@ const GROK = ".grok/plugins/pd-daily";
 const ANTIGRAVITY = ".gemini/config/plugins/pd-daily";
 // The copy Packdeck writes in its own folder, which Claude Code reads there and Codex installs from there.
 const OWN = ".packdeck/generated/marketplace/plugins/pd-daily";
+// Codex keeps each version it installed of a plugin in a folder of its own.
+const CODEX = ".codex/plugins/cache/packdeck/pd-daily";
+const ABOVE_CODEX = [".codex/plugins", ".codex/plugins/cache", ".codex/plugins/cache/packdeck"];
 
 // The folders whose closing keeps Packdeck from checking what an agent loads, and that agent. Antigravity loads the copy an
 // earlier version installed for it whether or not the profile is on. The fix writes the plugin in Packdeck's own folder again,
-// which opens it, so there only the check has to stop.
-type Stop = { agent: string; off?: true; mends?: true };
+// which opens it, so there only the check has to stop. Codex's copy stops neither: the check warns of it and goes on. Only
+// listing the plugin's folder there tells which version Codex runs, so one that can only be entered counts as closed too.
+type Stop = { agent: string; off?: true; mends?: true; warns?: true; lists?: true };
 const STOPS: Record<string, Stop> = {
   ".grok/plugins": { agent: "Grok Build terminal", off: true },
   [GROK]: { agent: "Grok Build terminal" },
@@ -34,6 +38,8 @@ const STOPS: Record<string, Stop> = {
   [`${OWN}/.claude-plugin`]: { agent: "Claude Code", mends: true },
   [`${OWN}/.codex-plugin`]: { agent: "Codex", mends: true },
   [`${OWN}/hooks`]: { agent: "Claude Code", mends: true },
+  ...Object.fromEntries([...ABOVE_CODEX, `${CODEX}/0.0.0`, `${CODEX}/0.0.0/.codex-plugin`, `${CODEX}/0.0.0/hooks`].map((folder): [string, Stop] => [folder, { agent: "Codex", warns: true }])),
+  [CODEX]: { agent: "Codex", warns: true, lists: true },
 };
 
 // A profile Daily with a pack that has two skills, a hook a person said yes to and a subagent, its plugin in every place an
@@ -53,7 +59,7 @@ function daily(t: TestContext, on: boolean, also: (engine: ReturnType<typeof age
   engine.addToProfile("Daily", engine.add(at("team")).id);
   for (const part of engine.parts()) if ("hash" in part && part.hash) engine.allowPart(part.id, part.hash);
   engine.on("Daily");
-  fs.cpSync(at(OWN), at(ANTIGRAVITY), { recursive: true });
+  for (const copy of [ANTIGRAVITY, `${CODEX}/0.0.0`]) fs.cpSync(at(OWN), at(copy), { recursive: true });
   if (!on) engine.off("Daily");
   fs.mkdirSync(at(".grok/plugins"), { recursive: true });
   skill(".claude/skills/sprint-notes", "Writes the notes of a sprint");
@@ -72,14 +78,21 @@ const cannotCheck = (folder: string, agent: string, outcome = "") => `Packdeck c
 
 // Bounded check of one rule on the real engine: whichever one folder is closed, of Grok Build's plugins folder and each copy
 // of a profile's plugin with every folder in it, the app shows every skill and hook, and names that folder exactly when the
-// duplicate check stops at it; Deduplicate then refuses by the same name and changes no file, or, for a copy it writes again
-// itself, goes through. Each folder is tried closed, listable only and enterable only, with the profile on and off.
-for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and any one folder of its plugin closed, the app shows everything and names the folder that stops the duplicate check, and Deduplicate changes nothing when it refuses`, { skip }, (t) => {
+// duplicate check stops at it or cannot read Codex's copy for it; Deduplicate then refuses by the same name and changes no
+// file, or, for a copy it writes again itself or the one in Codex, goes through. Each folder is tried closed, listable only and
+// enterable only, with the profile on and off.
+for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and any one folder of its plugin closed, the app shows everything and names the folder that stops the duplicate check or hides Codex's copy from it, and Deduplicate changes nothing when it refuses`, { skip }, (t) => {
   const { home, homes, engine, at, snapshot, requests, files } = daily(t, on, on ? undefined : release);
-  const every = [".grok/plugins", ...[GROK, ANTIGRAVITY, OWN].filter((folder) => fs.existsSync(at(folder))).flatMap((folder) => folderAndThoseIn(home, folder))];
+  const every = [".grok/plugins", ...ABOVE_CODEX, ...[GROK, ANTIGRAVITY, OWN, CODEX].filter((folder) => fs.existsSync(at(folder))).flatMap((folder) => folderAndThoseIn(home, folder))];
   const stops = Object.keys(STOPS).filter((folder) => on || STOPS[folder].off);
-  assert.deepEqual(stops.filter((folder) => !every.includes(folder)), [], "every folder that stops the check is tried");
-  const refuses = (folder: string, how: string) => how !== "enterable only" && stops.includes(folder) && !STOPS[folder].mends;
+  assert.deepEqual(stops.filter((folder) => !every.includes(folder)), [], "each of those folders is tried");
+  // Codex goes by Packdeck's own folder only while it has no copy.
+  const unused = (folder: string) => folder === `${OWN}/.codex-plugin` && fs.existsSync(at(ABOVE_CODEX[0]));
+  const stopOf = (folder: string, how: string) => stops.includes(folder) && !unused(folder) && (how !== "enterable only" || STOPS[folder].lists) ? STOPS[folder] : undefined;
+  const refuses = (folder: string, how: string) => {
+    const stop = stopOf(folder, how);
+    return stop !== undefined && !stop.mends && !stop.warns;
+  };
   const cases = every.flatMap((folder) => Object.entries({ closed: denyRead, "listable only": denyEntry, "enterable only": denyList }).map(([how, deny]) => ({ folder, how, deny })));
   const shows = () => {
     const { installed, hooks, subagents, unopenedFolders } = snapshot();
@@ -90,12 +103,16 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
 
   const tryOne = ({ folder, how, deny }: (typeof cases)[number], deduplicates: (label: string, agent?: string) => void) => {
     const label = `${folder}, ${how}`;
-    const stop = how !== "enterable only" && stops.includes(folder) ? STOPS[folder] : undefined;
+    const stop = stopOf(folder, how);
     const kind = folder === ".grok/plugins" ? { pluginFolder: true } : { profilePlugin: true };
     closed([at(folder)], () => {
       assert.deepEqual(shows(), { shown: everything, unopenedFolders: stop ? [{ path: at(folder), code: "EACCES", ...kind }] : [] }, `the app, ${label}`);
-      if (stop) assert.throws(() => engine.dedupe(), { message: cannotCheck(at(folder), stop.agent) }, `the check, ${label}`);
-      else engine.dedupe();
+      if (stop && !stop.warns) assert.throws(() => engine.dedupe(), { message: cannotCheck(at(folder), stop.agent) }, `the check, ${label}`);
+      else {
+        const { warnings } = engine.dedupe();
+        const unread = [CODEX, `${CODEX}/0.0.0`].filter((copy) => warnings.some(({ message }) => message === `${at(copy)} could not be read (EACCES)`));
+        assert.deepEqual(unread, stop?.warns ? [folder.startsWith(`${CODEX}/`) ? `${CODEX}/0.0.0` : CODEX] : [], `the check, ${label}`);
+      }
       deduplicates(label, stop?.agent);
     }, (closing) => {
       const open = deny(closing);
@@ -123,12 +140,14 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
   const goesOn = cases.filter(({ folder, how }) => !refuses(folder, how) && fs.existsSync(at(folder)));
   assert.ok(goesOn.some(({ folder }) => folder.endsWith("/meeting-notes")), "a skill's own folder is tried too");
   for (const item of goesOn) tryOne(item, () => { deduplicate(); });
+  fs.rmSync(at(ABOVE_CODEX[0]), { recursive: true });
+  for (const item of cases.filter(({ folder }) => folder.startsWith(OWN) && fs.existsSync(at(folder)))) tryOne(item, () => { deduplicate(); });
 });
 
 // Bounded check of one rule on the real engine: beside each closed copy of a profile's plugin, every switch, All off and
 // Restore still go through, since none of them has to look inside that copy, and none answers with a raw system error.
 test("beside a closed folder of one profile's plugin every switch still goes through", { skip }, (t) => {
-  for (const [folder, on] of [[GROK, true], [ANTIGRAVITY, true], [ANTIGRAVITY, false]] as const) {
+  for (const [folder, on] of [[GROK, true], [ANTIGRAVITY, true], [ANTIGRAVITY, false], [CODEX, true]] as const) {
     const switches: Record<string, (world: ReturnType<typeof daily>) => { effects: string[] }> = {
       "a profile on": ({ engine }) => engine.on("Release"),
       "the profile off": ({ engine }) => engine.off("Daily"),
@@ -187,4 +206,11 @@ test("packdeck dedupe and packdeck hooks name a closed plugins folder in plain w
     });
     assert.deepEqual(files(), before, `files beside ${folder}`);
   }
+  for (const folder of [CODEX, `${CODEX}/0.0.0`]) closed([at(folder)], () => {
+    const { status, stdout, stderr } = packdeck("dedupe");
+    assert.deepEqual({ status, stderr }, { status: 1, stderr: "" }, "it goes on, and finds the copies made above");
+    assert.ok(stdout.includes(`${at(folder)} could not be read (EACCES)`), `dedupe beside ${folder}`);
+    const list = packdeck("hooks", "--json");
+    assert.deepEqual({ status: list.status, stderr: list.stderr, ids: ids(list.stdout) }, { status: 0, stderr: `Packdeck could not open ${at(folder)} (EACCES), so this list may not show which agents load a pack's hook from there.\n`, ids: ids(everyHook.stdout) }, `hooks --json beside ${folder}`);
+  });
 });
