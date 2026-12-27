@@ -44,7 +44,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
@@ -1830,8 +1830,8 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
   const active = records.filter(isActive);
   // Two agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
   // loads those hooks too. Antigravity has only the events in ANTIGRAVITY_EVENTS and names tools differently, so there a
-  // pack's hook has the matcher Packdeck writes for Antigravity, and matches nothing where Antigravity lacks its event or
-  // Packdeck has no tool name to write.
+  // pack's hook has the matcher Packdeck writes for Antigravity, which is none outside the tool events, and matches
+  // nothing where Antigravity lacks its event or Packdeck has no tool name to write.
   type Reading = keyof HookHome | "antigravity";
   const readingOf = (harness: HarnessId): Reading => (harness === "claude" || harness === "antigravity" ? harness : "everywhere");
   const readingsOf = (hook: HookRecord) => [...new Set(hook.states.map((s) => readingOf(s.harness)))];
@@ -1841,7 +1841,8 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
     const part = reading === "antigravity" ? parts.get(hook.id) : undefined;
     if (part && (!part.event || !ANTIGRAVITY_EVENTS.has(part.event))) return null;
     const matcher = part ? antigravityMatcher(hook.matcher) : hook.matcher;
-    return typeof matcher === "string" ? JSON.stringify([reading, normalizeHookEvent(hook.rawEvent ?? hook.event), comparableMatcher(matcher)]) : null;
+    if (typeof matcher !== "string") return null;
+    return JSON.stringify([reading, normalizeHookEvent(hook.rawEvent ?? hook.event), part && !antigravityHookGrouped(part.event) ? "" : comparableMatcher(matcher)]);
   };
   const byPlace = new Map<string, HookRecord[]>();
   const hookHome = readHookHome(homes);
