@@ -3105,13 +3105,16 @@ export function openEngine(options: EngineOptions) {
     dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
       const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
-      // A standalone report needs its own warnings, not a clean bill of health for a partial scan. It also skips an agent
-      // whose own folder is closed: that agent reads shared folders too, and its settings there cannot be read.
+      // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
+      // out absent agents, including any whose own folder is closed, while leavingOut skips the closed folders themselves.
+      // Only actually closed folders belong here: a gone or replaced recovery folder is not unreadable.
       if (!opts?.fix && !isShowing()) {
-        const { agents, subagents } = closedFolders();
+        const homes = registry().homes;
+        const agents = closedAgentFolders(homes);
+        const subagents = closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path));
         const closed = [...agents, ...subagents];
         if (closed.length) {
-          const report = leavingOut(closed, () => check(withPresentAgents(registry().homes)));
+          const report = leavingOut(closed, () => check(homes));
           for (const folder of closed) report.warnings.push({
             code: "unreadable-path", path: folder.path, message: `${folder.path} could not be read (${folder.error.code ?? "error"})`,
           });

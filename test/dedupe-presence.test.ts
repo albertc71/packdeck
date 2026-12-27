@@ -88,9 +88,10 @@ test("a skill folder the duplicate check cannot open is named, and stops nothing
     fs.unlinkSync(claude);
     fs.renameSync(`${claude}-kept`, claude);
   };
-  closed([path.dirname(agents)], () => names(agents, [TWICE.cursor], "~/.agents closed"));
+  closed([path.dirname(agents)], () => names(path.dirname(agents), [TWICE.cursor], "~/.agents closed"));
+  closed([agents], () => names(agents, [TWICE.cursor], "~/.agents/skills closed"));
   // No copy is in here, so all three are found, and each one past the first is a duplicate.
-  closed([config], () => names(path.join(config, "skills"), [TWICE.cursor, TWICE.cursor], "~/.config/agents closed"));
+  closed([config], () => names(config, [TWICE.cursor, TWICE.cursor], "~/.config/agents closed"));
   linked(claude, () => names(claude, [TWICE.cursor], "~/.claude/skills a link to itself"));
   linked(path.join(vault, "skills"), () => closed([vault], () => names(claude, [TWICE.cursor], "~/.claude/skills a link into a closed folder")));
 });
