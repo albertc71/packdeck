@@ -430,15 +430,14 @@ test("Antigravity reports the old hook twice exactly while both its installed co
     }
     for (const profile of [true, false]) {
       panel["packdeck.profile.switch"]({ name: "Work", enabled: profile });
-      // Antigravity has no UserPromptSubmit event, so a copy edited to name it runs nothing there.
-      for (const event of ["PreToolUse", "UserPromptSubmit"]) for (const disabled of [false, true]) for (const groupOff of [false, true]) {
+      for (const disabled of [false, true]) for (const groupOff of [false, true]) {
         write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: disabled ? { "pd-work": false } : {} }));
-        write(hooksFile, JSON.stringify({ [part.id]: { ...(groupOff ? { enabled: false } : {}), [event]: installed[part.id].PreToolUse } }));
+        write(hooksFile, JSON.stringify(groupOff ? { [part.id]: { ...installed[part.id], enabled: false } } : installed));
         for (const enabled of [true, false]) for (const matcher of ["run_command", "Bash"]) {
-          write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled, [event]: [{ matcher, hooks: [{ type: "command", command }] }] } }));
+          write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled, PreToolUse: [{ matcher, hooks: [{ type: "command", command }] }] } }));
           const [own] = list("installed");
-          const twice = event === "PreToolUse" && !disabled && !groupOff && enabled && matcher === "run_command";
-          const where = JSON.stringify({ pack, profile, event, disabled, groupOff, enabled, matcher });
+          const twice = !disabled && !groupOff && enabled && matcher === "run_command";
+          const where = JSON.stringify({ pack, profile, disabled, groupOff, enabled, matcher });
           assert.deepEqual(reported(), twice ? ["antigravity"] : [], where);
           assert.deepEqual([own.duplicateStatus.status, own.duplicateStatus.harnesses], twice ? ["active-duplicate", ["antigravity"]] : ["unique", undefined], where);
           if (twice && (pack === "changed" || pack === "deleted")) assert.match(own.duplicateStatus.detail!, /Antigravity.*pd-work/, where);

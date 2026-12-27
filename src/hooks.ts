@@ -1580,6 +1580,7 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
   const loaded: LoadedPackHooks["loaded"] = new Map();
   const held: LoadedPackHooks["held"] = new Map();
   const profiles = loadProfiles(home);
+  const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   // Antigravity can load an installed copy even when every profile is off.
   if (profiles.length === 0) return { loaded, held };
   for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
@@ -1589,10 +1590,10 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
     const installed = installedInCodex || harness === "antigravity" ? pluginJson(hooksFile) : undefined;
     if (installed) {
       const copies = held.get(harness) ?? [];
-      for (const { identity, asksFirst } of pluginHooks(installed, hooksFile, folder, harness, slug, true)) {
+      for (const { identity, asksFirst, hookMeta } of pluginHooks(installed, hooksFile, folder, harness, slug, true)) {
         // A fallback cannot run beside the matching direct start. Counting it would mark the settings hook as running
         // twice even after Codex installed the replacement.
-        if (!asksFirst) copies.push({ slug, identity });
+        if (!asksFirst && (harness !== "antigravity" || antigravityEvents.has(hookMeta!.event))) copies.push({ slug, identity });
       }
       if (copies.length) held.set(harness, copies);
     }
