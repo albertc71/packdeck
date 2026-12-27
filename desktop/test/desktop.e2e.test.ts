@@ -4860,7 +4860,12 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   await shot(page, "native-commands");
   await openFilters(page);
   const agent = page.getByLabel("Filter by agent", { exact: true });
-  assert.deepEqual(await agent.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value)), ["all", "claude"]);
+  // Plugin parts: only the library command has the profile's native targets. The standalone file belongs to Claude Code.
+  assert.deepEqual(await agent.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value)), ["all", "claude", "grok"]);
+  await agent.selectOption("grok");
+  await toggle.waitFor({ state: "detached" });
+  assert.ok(await library.isVisible());
+  await agent.selectOption("all");
   await page.keyboard.press("Escape");
   assert.equal(await page.locator('[data-command-id="codex:command:branch-summary.md"]').count(), 0);
   await toggle.click();
