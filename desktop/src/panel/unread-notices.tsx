@@ -38,7 +38,7 @@ export function ClosedAgentFolders() {
   const subagents = unopened.filter((folder) => folder.subagentFolder)
   const hooks = unopened.filter((folder) => folder.hookFolder)
   const commands = unopened.filter((folder) => folder.commandFolder)
-  const refuses = (it: string) => `Packdeck may refuse to switch skills and profiles until you can open ${it} again.`
+  const goesOn = (it: string, what: string) => `Skill and profile switches, All off and Restore still work for ${what} and change nothing in ${it} until you can open ${it} again.`
   const them = (folders: unknown[]) => (folders.length === 1 ? "it" : "them")
   return (
     <>
@@ -46,9 +46,7 @@ export function ClosedAgentFolders() {
         <UnreadNotice
           label="Agent folders Packdeck could not open"
           title={`${count(agents.length, "agent folder")} could not be opened.`}
-          detail={subagents.length
-            ? `Anything inside ${them(agents)} is missing here, and nothing in ${them(agents)} changes until you can open ${them(agents)} again.`
-            : `Anything inside ${them(agents)} is missing here. Skill and profile switches, All off and Restore still work for your other agents and change nothing in ${them(agents)} until you can open ${them(agents)} again.`}
+          detail={`Anything inside ${them(agents)} is missing here. ${goesOn(them(agents), "your other agents")}`}
           items={agents.map((folder) => ({ key: folder.path, ...folder }))}
         />
       ) : null}
@@ -56,7 +54,7 @@ export function ClosedAgentFolders() {
         <UnreadNotice
           label="Subagent folders Packdeck could not open"
           title={`${count(subagents.length, "subagent folder")} could not be opened.`}
-          detail={`Any subagent inside ${them(subagents)} is missing here, and ${refuses(them(subagents))}`}
+          detail={`Any subagent inside ${them(subagents)} is missing here. ${goesOn(them(subagents), `everything outside ${them(subagents)}`)}`}
           items={subagents.map((folder) => ({ key: folder.path, ...folder }))}
         />
       ) : null}
