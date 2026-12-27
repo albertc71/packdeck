@@ -954,8 +954,10 @@ test("bounded check: Loadout reports a hook repeat across ~/ and full-path spell
     const fullPath = `${home}/notes.txt`;
     // Pack hooks refuse unquoted backslashes, so quote an apostrophe with '"'"' rather than '\''.
     const fullQuoted = `'${fullPath.replaceAll("'", `'"'"'`)}'`;
+    const guardScript = "#!/bin/sh\nexit 0\n";
     const packDir = path.join(root, "guard");
     write(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+    write(path.join(packDir, "hooks", "guard.sh"), guardScript);
     write(
       path.join(packDir, "hooks", "hooks.json"),
       JSON.stringify({
@@ -965,16 +967,41 @@ test("bounded check: Loadout reports a hook repeat across ~/ and full-path spell
             { matcher: "Write", hooks: [{ type: "command", command: "echo ~/notes.txt" }] },
             { matcher: "Read", hooks: [{ type: "command", command: "echo '~/notes.txt'" }] },
             { matcher: "Grep", hooks: [{ type: "command", command: "echo ~/other.txt" }] },
+            {
+              matcher: "Task",
+              hooks: [
+                { type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" "a b"' },
+                { type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" a b' },
+              ],
+            },
+            { matcher: "Glob", hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" --strict' }] },
+            { matcher: "WebFetch", hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" ~/notes.txt' }] },
+          ],
+        },
+      }, null, 2),
+    );
+    const twinDir = path.join(root, "twin");
+    write(path.join(twinDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "twin", version: "1.0.0" }));
+    write(path.join(twinDir, "hooks", "guard.sh"), guardScript);
+    write(
+      path.join(twinDir, "hooks", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { matcher: "Glob", hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" --strict' }] },
+            { matcher: "WebFetch", hooks: [{ type: "command", command: `sh "\${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" ${fullQuoted}` }] },
           ],
         },
       }, null, 2),
     );
     const added = panel["packdeck.add"]({ source: packDir, folders: [] }) as { id: string };
+    const addedTwin = panel["packdeck.add"]({ source: twinDir, folders: [] }) as { id: string };
     for (const h of panel["packdeck.hooks.list"]({ sourceKind: "library" })) {
       panel["packdeck.part.allow"]({ id: h.id, hash: h.approvalHash! });
     }
     panel["packdeck.profile.create"]({ name: "Work" });
     panel["packdeck.profile.add"]({ name: "Work", pack: added.id });
+    panel["packdeck.profile.add"]({ name: "Work", pack: addedTwin.id });
     panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
 
     const installedDoc = (translateAgy = false) => ({
@@ -994,23 +1021,46 @@ test("bounded check: Loadout reports a hook repeat across ~/ and full-path spell
     const report = computeLoadout(homes, homes.packdeck);
     for (const harness of ["claude", "codex", "grok"] as const) {
       const agent = report.agents.find((a) => a.harness === harness)!;
-      assert.equal(agent.totals.duplicate, 2, `${homeName} / ${harness}: expected 2 duplicates (Bash and Write)`);
       assert.equal(agent.entries.find((e) => e.scope === "profile" && e.matcher === "Bash")?.resolution, "duplicate", `${homeName} / ${harness}: installed ~/ vs pack full`);
       assert.equal(agent.entries.find((e) => e.scope === "profile" && e.matcher === "Write")?.resolution, "duplicate", `${homeName} / ${harness}: installed full vs pack ~/`);
       assert.equal(agent.entries.find((e) => e.scope === "profile" && e.matcher === "Read")?.resolution, "active", `${homeName} / ${harness}: pack quoted ~/ vs installed full`);
       assert.equal(agent.entries.find((e) => e.scope === "profile" && e.matcher === "Grep")?.resolution, "active", `${homeName} / ${harness}: distinct argument`);
+      assert.deepEqual(
+        {
+          Task: agent.entries.filter((e) => e.scope === "profile" && e.matcher === "Task").map((e) => e.resolution).sort(),
+          Glob: agent.entries.filter((e) => e.scope === "profile" && e.matcher === "Glob").map((e) => e.resolution).sort(),
+          WebFetch: agent.entries.filter((e) => e.scope === "profile" && e.matcher === "WebFetch").map((e) => e.resolution).sort(),
+        },
+        {
+          Task: ["active", "active"],
+          Glob: ["active", "duplicate"],
+          WebFetch: ["active", "duplicate"],
+        },
+        `${homeName} / ${harness}: pack script "a b" vs a b stays separate while same pack script across two packs reports Duplicate`,
+      );
+      assert.equal(agent.totals.duplicate, 4, `${homeName} / ${harness}: expected 4 duplicates (Bash, Write, Glob, WebFetch)`);
     }
 
     const agy = report.agents.find((a) => a.harness === "antigravity")!;
+    assert.deepEqual(
+      agy.entries.filter((e) => e.scope === "profile" && e.matcher === "find_by_name").map((e) => e.resolution).sort(),
+      ["active", "duplicate"],
+      `${homeName} / antigravity: same pack script across two packs must report Duplicate`,
+    );
     if (homeName === "plain") {
-      // Plain home has no spaces so Antigravity writes Bash, Write and Grep (Read has quoted ~ which Antigravity skips).
-      assert.equal(agy.totals.duplicate, 2, "plain / antigravity: Bash and Write match via Antigravity tool names");
+      // Plain home has no spaces so Antigravity writes Bash, Write, Grep, Glob, WebFetch and unquoted Task.
+      assert.equal(agy.totals.duplicate, 4, "plain / antigravity: Bash, Write, Glob and WebFetch match via Antigravity tool names");
       assert.equal(agy.entries.find((e) => e.scope === "profile" && e.matcher === "run_command")?.resolution, "duplicate");
       assert.equal(agy.entries.find((e) => e.scope === "profile" && e.matcher === "write_to_file|write_file")?.resolution, "duplicate");
       assert.equal(agy.entries.find((e) => e.scope === "profile" && e.matcher === "grep_search")?.resolution, "active");
+      assert.deepEqual(
+        agy.entries.filter((e) => e.scope === "profile" && e.matcher === "read_url_content").map((e) => e.resolution).sort(),
+        ["active", "duplicate"],
+      );
     } else {
-      // Spaced home requires quoting so Antigravity writes none of the pack hooks.
-      assert.equal(agy.entries.filter((e) => e.scope === "profile").length, 0, "spaced / antigravity skips quoted commands");
+      // Spaced home requires quoting on home-path hooks, leaving only unquoted Glob (2) and unquoted Task (1).
+      assert.equal(agy.totals.duplicate, 1, "spaced / antigravity: only unquoted Glob script duplicates");
+      assert.equal(agy.entries.filter((e) => e.scope === "profile").length, 3, "spaced / antigravity skips quoted commands");
     }
   }
 });

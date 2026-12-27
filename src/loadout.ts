@@ -1184,23 +1184,13 @@ function addWorkspaceHooksFromObject(
         if (!item || typeof item !== "object" || Array.isArray(item)) return;
         const h = item as Record<string, unknown>;
         const kind = typeof h.type === "string" ? h.type : typeof h.url === "string" ? "http" : "command";
-        const normKind = kind.trim().toLowerCase();
         const command = typeof h.command === "string" ? h.command : undefined;
-        const explicitArgs = Array.isArray(h.args)
-          ? h.args.filter((arg): arg is string => typeof arg === "string")
-          : undefined;
-        const fullCommand = command && explicitArgs && explicitArgs.length > 0
-          ? [command, ...explicitArgs].join(" ")
-          : command;
-        const explicitArgv = normKind === "command" && command !== undefined && explicitArgs !== undefined
-          ? [command, ...explicitArgs]
-          : null;
         const url = typeof h.url === "string" ? h.url : undefined;
-        if (!fullCommand && !url) return;
+        if (!command && !url) return;
         const listed = command && Array.isArray(h.args) ? { argv: [command], explicitArgv: true } : {};
-        const display = safeHookDisplay({ kind, event, matcher, command: fullCommand, url, ...listed });
-        const target = fullCommand ?? (url ? redactUrlOrigin(url) : "");
-        const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((fullCommand ?? "").split(/\s+/)[0] ?? "") });
+        const display = safeHookDisplay({ kind, event, matcher, command, url, ...listed });
+        const target = command ?? (url ? redactUrlOrigin(url) : "");
+        const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((command ?? "").split(/\s+/)[0] ?? "") });
         const safeBytes = Buffer.byteLength(safeJson, "utf8");
         for (const harness of readers) {
           const homeReader = harness === "claude" && relDir === ".claude" ? hookHome.claude(h.shell) : hookHome.everywhere;
@@ -1211,7 +1201,7 @@ function addWorkspaceHooksFromObject(
               matcher,
               kind,
               target,
-              normKind === "command" && fullCommand !== undefined ? { home: homeReader, argv: explicitArgv } : undefined,
+              kind.trim().toLowerCase() === "command" && command !== undefined ? { home: homeReader } : undefined,
             ),
             kind: "hook",
             name: display.name,
@@ -1535,13 +1525,7 @@ function execPartToHookEntry(
     host: hookPart.host,
   });
   const safeBytes = Buffer.byteLength(display.summary, "utf8");
-  const written = kind === "command" && (harness === "claude" || harness === "codex" || harness === "antigravity" || harness === "grok")
-    ? targetEntry(hookPart, harness === "grok" ? "claude" : harness)
-    : null;
-  const writtenCommand = written && !("reason" in written) && typeof written.entry.command === "string"
-    ? written.entry.command
-    : undefined;
-  const target = hookPart.host ?? writtenCommand ?? hookPart.command;
+  const target = hookPart.host ?? hookPart.command;
   return {
     id: `${profileName ? `profile:${profileName}` : `lib:${packId}`}:hook:${harness}:${hookPart.id}`,
     identityKey: hookIdentityKey(
@@ -1549,9 +1533,7 @@ function execPartToHookEntry(
       matcher,
       kind,
       target,
-      // targetEntry already expanded unquoted ~/ via shellHome and quoted literal words, so pass home: null to
-      // avoid re-expanding quoted tildes while still normalizing shell-quoted apostrophes.
-      kind === "command" ? { home: null } : undefined,
+      kind === "command" ? { argv: hookPart.launch } : undefined,
     ),
     kind: "hook",
     name: display.name,
