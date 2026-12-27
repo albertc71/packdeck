@@ -658,12 +658,12 @@ A [mod](https://code.claude.com/docs/en/plugins/mods/overview) is JavaScript or 
 
 These commands name each mod with its plugin and file:
 
-- `packdeck add`, `packdeck update`, and the drafts `packdeck stage` and `packdeck inspect` show, for one pack. `packdeck confirm` also says when Save does not keep a mod.
+- `packdeck add`, `packdeck update`, and the drafts `packdeck stage` and `packdeck inspect` show, for one pack. `packdeck confirm` also says when Save does not keep a mod. The other lists then name its entry as one whose file Packdeck's copy does not hold.
 - `packdeck hooks list`, for library packs and the plugins Claude Code has installed. With `--json` the list on standard output holds hooks only and the mods go to the error output.
 - `packdeck parts [<profile>]`, for library packs, as rows of kind `mod`.
 - `packdeck native-plugins`, for installed plugins, including one in `~/.claude/skills` that also has its own `SKILL.md`.
 
-Packdeck writes no mods into a profile's plugin, so switching a profile names each mod of its packs as left out. A `modules` entry Packdeck cannot read, such as one that names a missing file or leaves the plugin folder, is named with the reason. So is a hooks file it cannot read, since it cannot tell whether that file declares a mod.
+Packdeck writes no mods into a profile's plugin, so switching a profile names each mod of its packs as left out. A `modules` entry Packdeck cannot read, such as one that names a missing file or leaves the plugin folder, is named with the reason. So is a hooks file, plugin manifest or installed plugin folder it cannot read, since it cannot tell whether a mod is declared there. `hooks list` also says when it cannot read Claude Code's list of plugins, or does not read a plugin behind a link that leaves the skills folder, instead of saying there are no hooks.
 
 Packdeck reads `hooks/hooks.json` and the hooks files that `.claude-plugin/plugin.json` names. It does not look at mods a marketplace entry declares, mods loaded with `claude --plugin-dir`, or those in `~/.claude/dev-mods`. The desktop app shows an installed plugin's number of mods on the Third-party plugins tab. It has no list of mods.
 

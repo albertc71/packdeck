@@ -1292,7 +1292,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         const origin = p.origin === "packdeck-generated" ? " [Packdeck]" : "";
         console.log(`${p.agentLabel} · ${p.pluginId}${origin} · ${p.state}${parts ? ` · ${parts}` : ""}${overlap}`);
         const copies = new Set(p.mods?.map((mod) => mod.installPath));
-        for (const mod of p.mods ?? []) console.log(visible(`  ${modWords(mod)}${copies.size > 1 ? `, in ${mod.installPath}` : ""}`));
+        for (const mod of p.mods ?? []) console.log(visible(`  ${modWords(mod)}${copies.size > 1 || mod.installPath !== p.installPath ? `, in ${mod.installPath}` : ""}`));
         for (const w of p.warnings) console.log(`  warning: ${w}`);
       }
     }

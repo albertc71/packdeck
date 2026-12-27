@@ -90,6 +90,8 @@ export function pluginMods(folder: PluginFolder, folderName: string): Mod[] {
   const plugin = short(named || folderName);
   const listed = isObject(manifest) ? [manifest.hooks].flat().flatMap((item) => (typeof item === "string" ? insidePlugin(item) ?? [] : [])) : [];
   const mods: Mod[] = [];
+  // An unread manifest may name a hooks file of its own.
+  if (read && "fault" in read) mods.push({ plugin, declaredIn: MANIFEST, problem: read.fault, unknown: true });
   for (const declaredIn of new Set([HOOKS_FILE, ...listed])) {
     const found = folder.config(declaredIn);
     if (!found) continue;
@@ -125,14 +127,16 @@ export function pluginMods(folder: PluginFolder, folderName: string): Mod[] {
   return mods;
 }
 
+const place = (mod: Mod): string => `${mod.declaredIn === "." ? "the folder" : mod.declaredIn} of the plugin ${mod.plugin}`;
+
 export function modWords(mod: Mod): string {
-  if (mod.unknown) return `${mod.declaredIn} of the plugin ${mod.plugin}, which Packdeck cannot read (${mod.problem}), so it cannot tell whether a mod is declared there`;
+  if (mod.unknown) return `${place(mod)}, which Packdeck cannot read (${mod.problem}), so it cannot tell whether a mod is declared there`;
   if (!mod.problem) return `mod ${mod.file} of the plugin ${mod.plugin}`;
   return `modules entry ${mod.declared} in ${mod.declaredIn} of the plugin ${mod.plugin}, which Packdeck cannot read: ${mod.problem}`;
 }
 
 export function modLeftOut(mod: Mod): { what: string; why: string } {
-  if (mod.unknown) return { what: `what ${mod.declaredIn} of the plugin ${mod.plugin} may declare as a mod`, why: `Packdeck cannot read it: ${mod.problem}` };
+  if (mod.unknown) return { what: `what ${place(mod)} may declare as a mod`, why: `Packdeck cannot read it: ${mod.problem}` };
   return {
     what: mod.file ? `the mod ${mod.file} of the plugin ${mod.plugin}` : `the modules entry ${mod.declared} of the plugin ${mod.plugin}`,
     why: mod.problem ? `${MOD_LEFT_OUT}, and cannot read this one: ${mod.problem}` : MOD_LEFT_OUT,
@@ -158,7 +162,7 @@ function packFolder(reader: PackReader, root: string): PluginFolder {
     moduleFault(relative) {
       const full = path.join(root, relative);
       if (reader.size(full) !== null || reader.read(full)) return null;
-      return fault(full) ?? (reader.folder(full) ? "it is a folder" : "there is no such file");
+      return fault(full) ?? (reader.folder(full) ? "it is a folder" : "Packdeck's copy holds no such file");
     },
   };
 }
@@ -168,7 +172,7 @@ const read = new WeakMap<object, Map<string, PackMod[]>>();
 
 // The mods of every plugin folder in Packdeck's copy of a pack. No link is followed.
 export function packMods(filesRoot: string, pack: PackRecord, once?: object): PackMod[] {
-  return pack.origin === "installed" || pack.libraryOnly ? [] : treeMods(filesRoot, pack.id, once);
+  return pack.origin === "installed" ? [] : treeMods(filesRoot, pack.id, once);
 }
 
 // The same for any copy of a pack's files, such as a staged draft's.

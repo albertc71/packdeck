@@ -60,22 +60,27 @@ test("every command that lists a plugin names its mod, warns what a mod can do, 
   writeTree(path.join(sources, "greeter"), { ...plugin("greeter", { modules: ["./register.js"] }, marker), "skills/hello/SKILL.md": skill });
   writeTree(path.join(sources, "broken"), plugin("broken", { modules: ["./gone.js"] }, marker));
   const skillsDir = path.join(homes.claude, "skills", "tool-watch");
-  writeTree(skillsDir, plugin("tool-watch", { modules: ["./register.js"] }, marker));
+  writeTree(skillsDir, { ...plugin("tool-watch", { modules: ["./register.js"] }, marker), "hooks/helper.js": "export {};\n" });
   // Claude Code loads this one as a plugin beside its skill, and Packdeck listed no such folder as a plugin before.
   const skillWithMod = path.join(homes.claude, "skills", "note-taker");
   writeTree(skillWithMod, { ...plugin("note-taker", { modules: ["./register.js"] }, marker), "SKILL.md": "---\nname: note-taker\ndescription: Takes notes\n---\n\nTake notes.\n" });
   // As claude plugin install 2.1.358 records a plugin from a local marketplace.
   const installed = path.join(homes.claude, "plugins", "cache", "local-mods", "session-note", "0.0.1");
   writeTree(installed, plugin("session-note", { modules: ["./register.js"] }, marker));
+  // Codex runs no mods, so the module and its helper are not hooks in a copy it holds either.
+  const codexCopy = path.join(homes.codex, "plugins", "cache", "local-mods", "session-note", "0.0.1");
+  writeTree(codexCopy, { ...plugin("session-note", { modules: ["./register.js"] }, marker), "hooks/helper.js": "export {};\n" });
+  // A skill with a plugin manifest and no mod keeps the row its settings entry gave it before Packdeck read mods.
+  writeTree(path.join(homes.claude, "skills", "plain-skill"), { ".claude-plugin/plugin.json": JSON.stringify({ name: "plain-skill" }), "SKILL.md": "---\nname: plain-skill\ndescription: Plain\n---\n\nPlain.\n" });
   writeTree(homes.claude, {
     "plugins/installed_plugins.json": JSON.stringify({ version: 2, plugins: { "session-note@local-mods": [{ scope: "user", installPath: installed, version: "0.0.1", installedAt: "2026-12-27T22:18:06.093Z", lastUpdated: "2026-12-27T22:18:06.093Z" }] } }),
-    "settings.json": JSON.stringify({ enabledPlugins: { "session-note@local-mods": true } }),
+    "settings.json": JSON.stringify({ enabledPlugins: { "session-note@local-mods": true, "plain-skill@skills-dir": true } }),
   });
   const env = fileOnlyEnv(root);
   const run = (...args: string[]) => new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
     execFile(process.execPath, [BIN, ...args], { env, cwd: root }, (error, stdout, stderr) => (error ? reject(new Error(`${args.join(" ")}: ${stderr}`)) : resolve({ stdout, stderr })));
   });
-  const agentFiles = () => contents(sources, skillsDir, skillWithMod, installed);
+  const agentFiles = () => contents(sources, skillsDir, skillWithMod, installed, codexCopy);
   const before = agentFiles();
   const warned = (text: string) => {
     assert.match(text, /runs with your own access, not in a sandbox/);
@@ -85,11 +90,11 @@ test("every command that lists a plugin names its mod, warns what a mod can do, 
   assert.deepEqual(added.mods.map(({ plugin: name, file, problem }) => [name, file, problem]), [["greeter", "hooks/register.js", undefined]]);
   warned(added.modWarning);
   const broken = JSON.parse((await run("add", path.join(sources, "broken"))).stdout) as { mods: Mod[] };
-  assert.deepEqual(broken.mods.map(({ plugin: name, file, problem }) => [name, file, problem]), [["broken", "hooks/gone.js", "there is no such file"]]);
+  assert.deepEqual(broken.mods.map(({ plugin: name, file, problem }) => [name, file, problem]), [["broken", "hooks/gone.js", "Packdeck's copy holds no such file"]]);
 
   const hooks = (await run("hooks", "list")).stdout;
   for (const name of ["greeter", "tool-watch", "note-taker", "session-note"]) assert.match(hooks, new RegExp(`mod hooks/register\\.js of the plugin ${name} · `));
-  assert.match(hooks, /modules entry "\.\/gone\.js" in hooks\/hooks\.json of the plugin broken, which Packdeck cannot read: there is no such file/);
+  assert.match(hooks, /modules entry "\.\/gone\.js" in hooks\/hooks\.json of the plugin broken, which Packdeck cannot read: Packdeck's copy holds no such file/);
   assert.doesNotMatch(hooks, /No hooks found/);
   warned(hooks);
   const asJson = await run("hooks", "list", "--json");
@@ -118,6 +123,9 @@ test("every command that lists a plugin names its mod, warns what a mod can do, 
   const watch = report.plugins.find((item) => item.pluginId === "tool-watch@skills-dir")!;
   assert.deepEqual(watch.parts.hooks, { count: 0, events: [] });
   assert.deepEqual(watch.parts.other, [{ kind: "mod", count: 1 }]);
+  assert.equal(report.plugins.find((item) => item.id === "codex:session-note@local-mods")!.parts.hooks.count, 0);
+  const plain = report.plugins.find((item) => item.pluginId === "plain-skill@skills-dir")!;
+  assert.deepEqual([plain.source, plain.state], ["settings.json", "on"]);
 
   await run("profile", "create", "demo");
   // One skill of the pack brings its mod no more than the whole pack does.
@@ -140,6 +148,14 @@ test("every command that lists a plugin names its mod, warns what a mod can do, 
   const confirmed = await run("confirm", draft.id);
   assert.match(confirmed.stderr, /not saved into the library: mod hooks\/register\.js of the plugin staged/);
   warned(confirmed.stderr);
+
+  // A plugin that holds only a mod is named after Save too, though the pack it becomes has no skill.
+  const onlyMod = path.join(root, "only-mod");
+  writeTree(onlyMod, plugin("only-mod", { modules: ["./register.js"] }, marker));
+  const onlyDraft = JSON.parse((await run("stage", "folder", onlyMod)).stdout) as { id: string };
+  await run("confirm", onlyDraft.id);
+  assert.match((await run("hooks", "list")).stdout, /of the plugin only-mod, which Packdeck cannot read: Packdeck's copy holds no such file · library pack only-mod/);
+  assert.ok((JSON.parse((await run("parts")).stdout) as Row[]).some((row) => row.packId === "only-mod" && row.kind === "mod"));
 
   await run("off", "demo");
   assert.deepEqual(agentFiles(), before);
@@ -231,13 +247,68 @@ test("an entry Claude Code refuses and a declaration Packdeck cannot read are na
     writeTree(path.join(root, "files"), { ...plugin("faults", {}, marker), "hooks/hooks.json": hooks });
     return packMods(path.join(root, "files"), pack).map(({ file, declared, problem, unknown }) => ({ file, declared, problem, unknown }));
   };
-  // Each as claude plugin validate 2.1.358 refuses or breaks on it.
-  for (const entry of [".\\register.js", "./register.js ", "./REGIST~1.js", "./c:register.js", "./REGISTER.JS", ""]) {
+  // Each as claude plugin validate 2.1.358 refuses or breaks on it. No file has these names, so the reason is what tells a
+  // refused name from a missing file.
+  for (const [entry, why] of [[".\\register.js", /refuses/], ["./register.js ", /refuses/], ["./REGIST~1.js", /refuses/], ["./c:register.js", /refuses/], ["./REGISTER.JS", /does not end in/], ["", /does not end in/]] as const) {
     const [mod, ...rest] = mods(JSON.stringify({ modules: [entry] }));
-    assert.deepEqual([rest.length, mod.declared, Boolean(mod.problem)], [0, JSON.stringify(entry), true], entry);
+    assert.deepEqual([rest.length, mod.declared], [0, JSON.stringify(entry)], entry);
+    assert.match(mod.problem ?? "", why, entry);
   }
   assert.deepEqual(mods("{\"modules\": \"./register.js\"}"), [{ file: undefined, declared: "\"./register.js\"", problem: "\"modules\" is not a list", unknown: undefined }]);
   assert.deepEqual(mods("{\"modules\": [\"./register.js\"]"), [{ file: undefined, declared: undefined, problem: "it is not valid JSON", unknown: true }]);
   assert.deepEqual(mods("{\"modules\": []}"), []);
   assert.deepEqual(mods("{\"hooks\": {}}"), []);
+});
+
+test("where Packdeck cannot look for a mod, hooks list says so instead of finding no hooks", { skip: process.platform === "win32" && "the cases need file links, which a standard Windows account cannot make" }, async (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "packdeck-mod-unseen-"));
+  const outside = fs.realpathSync(scratchFolder(t, "packdeck-mod-elsewhere-"));
+  const homes = defaultHomes(root);
+  const marker = path.join(root, "ran");
+  const env = fileOnlyEnv(root);
+  const run = (...args: string[]) => new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    execFile(process.execPath, [BIN, ...args], { env, cwd: root }, (error, stdout, stderr) => (error ? reject(new Error(`${args.join(" ")}: ${stderr}`)) : resolve({ stdout, stderr })));
+  });
+  const said = async (...what: RegExp[]) => {
+    const { stdout, stderr } = await run("hooks", "list");
+    assert.doesNotMatch(stdout, /No hooks found/);
+    for (const words of what) assert.match(stdout + stderr, words);
+  };
+  const installedList = path.join(homes.claude, "plugins", "installed_plugins.json");
+  writeTree(root, { ".claude/plugins/installed_plugins.json": "{" });
+  await said(/installed_plugins\.json/);
+
+  // One copy is outside the home folder, for the user and for a project, and another has its manifest behind a link.
+  const linked = path.join(homes.claude, "plugins", "cache", "local-mods", "linked", "0.0.1");
+  writeTree(linked, { "hooks/register.js": module_(marker) });
+  writeTree(outside, plugin("far", { modules: ["./register.js"] }, marker));
+  fs.mkdirSync(path.join(linked, ".claude-plugin"), { recursive: true });
+  fs.symlinkSync(path.join(outside, ".claude-plugin", "plugin.json"), path.join(linked, ".claude-plugin", "plugin.json"));
+  const near = path.join(homes.claude, "plugins", "cache", "local-mods", "near", "0.0.1");
+  writeTree(near, plugin("near", {}, marker));
+  const at = (installPath: string, scope = "user") => ({ scope, installPath, version: "0.0.1" });
+  fs.writeFileSync(installedList, JSON.stringify({ version: 2, plugins: {
+    "far@local-mods": [at(outside)],
+    "near@local-mods": [at(near), at(outside, "project")],
+    "linked@local-mods": [at(linked)],
+  } }));
+  // A skills folder entry that leaves the folder, with a manifest that names a hooks file of its own.
+  writeTree(path.join(outside, "elsewhere"), { ".claude-plugin/plugin.json": JSON.stringify({ name: "elsewhere", hooks: "./mods.json" }) });
+  fs.mkdirSync(path.join(homes.claude, "skills"), { recursive: true });
+  fs.symlinkSync(path.join(outside, "elsewhere"), path.join(homes.claude, "skills", "elsewhere"));
+  await said(
+    /the folder of the plugin far, which Packdeck cannot read \(it is outside your home folder/,
+    /the folder of the plugin near, which Packdeck cannot read \(it is outside your home folder/,
+    /\.claude-plugin\/plugin\.json of the plugin linked, which Packdeck cannot read \(it leads outside the plugin folder\)/,
+    /skills\/elsewhere is a plugin reached through a link/,
+  );
+  // The copy it cannot look in is not the one whose parts are listed, so its line says which it is.
+  assert.match((await run("native-plugins")).stdout, new RegExp(`\n  the folder of the plugin near, which Packdeck cannot read [^\n]*, in ${outside}\n`));
+
+  // The whole skills folder can be the link.
+  fs.rmSync(installedList);
+  fs.rmSync(path.join(homes.claude, "skills"), { recursive: true });
+  fs.symlinkSync(outside, path.join(homes.claude, "skills"));
+  await said(/skills\/elsewhere is a plugin reached through a link/);
+  assert.equal(fs.existsSync(marker), false, "no mod ran");
 });
