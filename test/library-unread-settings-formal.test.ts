@@ -8,6 +8,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles, contents } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -102,6 +103,62 @@ test("bounded check: Library and its readers name unreadable settings and plugin
         assert.deepEqual(agentTree(home), before, label);
       }
     }
+  }
+});
+
+// VISION.md, “Failures are named, never guessed”: the same file diagnosis must survive failures in
+// compatibility checks, managed hook policy and agent detection, not just the main settings reader.
+test("bounded check: Library names failed compatibility, hook policy and Gemini CLI settings reads", { skip: readsEverything }, (t) => {
+  const root = scratchFolder(t, "packdeck-library-policy-");
+  const cases: Array<{ file: string; text: string; reader: "dedupe" | "hooks" | "installed" }> = [];
+  for (const section of ["compat.claude", "compat.cursor"]) {
+    for (const key of ["skills", "agents", "hooks"]) {
+      cases.push({ file: ".grok/config.toml", text: `[${section}]\n${key} = [\n`, reader: "dedupe" });
+    }
+  }
+  const header = '[hooks."lint\\q"]\n';
+  for (const dir of [".grok", "system"]) {
+    for (const file of ["managed_config.toml", "requirements.toml"]) {
+      cases.push({ file: `${dir}/${file}`, text: header, reader: "hooks" });
+    }
+  }
+  // A true flag ends policy discovery early. The signature or hook reader must then diagnose the bad header.
+  for (const file of [".grok/requirements.toml", "system/managed_config.toml"]) {
+    cases.push({ file, text: `allow_managed_hooks_only = true\n${header}`, reader: "hooks" });
+  }
+  for (const dir of [".kimi", ".kimi-code"]) cases.push({ file: `${dir}/config.toml`, text: header, reader: "hooks" });
+  if (!passesThrough && canLinkFiles(t, root)) {
+    for (const name of ["settings.json", "GEMINI.md"]) cases.push({ file: `.gemini/${name}`, text: "{}\n", reader: "installed" });
+  }
+  for (const [index, item] of cases.entries()) {
+    const home = path.join(root, String(index));
+    const homes = { ...defaultHomes(home), grokSystem: path.join(home, "system") };
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+    if (item.reader === "dedupe") engine.setGrokDedupeMode("disable-compat");
+    const file = path.join(home, item.file);
+    const folder = path.join(home, "dotfiles");
+    if (item.reader === "installed") {
+      const target = path.join(folder, path.basename(file));
+      write(target, item.text);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.symlinkSync(target, file);
+    } else write(file, item.text);
+    const before = agentTree(home);
+    const reopen = item.reader === "installed" ? denyRead(folder) : undefined;
+    try {
+      const requests = createPanelRequests(engine);
+      const named = (error: Error) => {
+        expectReadError(error.message, file);
+        return true;
+      };
+      assert.throws(() => requests["packdeck.snapshot"](), named);
+      requests["packdeck.scan"]();
+      assert.throws(() => requests["packdeck.snapshot"](), named);
+      assert.throws(() => engine[item.reader](), named);
+    } finally {
+      reopen?.();
+    }
+    assert.deepEqual(agentTree(home), before, item.file);
   }
 });
 

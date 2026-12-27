@@ -9,14 +9,14 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
-import { buildInstalledInventory, normalizePath, settingsRead, type SettingsReader } from "./harness-state.ts";
+import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, SWITCHES_FILE } from "./store.ts";
+import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, settingsRead, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
@@ -1875,7 +1875,7 @@ function extractTomlHooks(
   grokPrefix?: string,
 ): void {
   let idx = 0;
-  for (const parsed of parseTomlHooks(text)) {
+  for (const parsed of settingsRead(filePath, () => parseTomlHooks(text))) {
     const grokName = grokPrefix ? `${grokPrefix}:${parsed.event}[${parsed.groupIndex}].hooks[${parsed.hookIndex}]` : undefined;
     if (disabledGrokNames && grokName && isGrokHookDisabled(disabledGrokNames, grokName)) continue;
     const rawTarget = parsed.command
@@ -3060,7 +3060,7 @@ export function runDedupeCheck(
     for (const section of GROK_COMPAT_SECTIONS) {
       const header = `[${section}]`;
       for (const key of GROK_COMPAT_KEYS) {
-        const current = assignmentValue(configText, header, key);
+        const current = settingsRead(grokConfig, () => assignmentValue(configText, header, key));
         const val = current === "absent" ? "absent" : tomlScalarParts(current).value;
         if (val === "false") continue;
         const pointer = `toml-key:${header}/${key}`;

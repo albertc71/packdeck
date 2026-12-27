@@ -655,7 +655,6 @@ test("Instructions tab shows closed agent folders as Unreadable with rules warni
   }
 });
 
-// Regression: Library blamed a write or showed only the system error on open and on Refresh.
 test("Library names a failed read on open and Refresh, then clears the alert once the file is readable", { skip: readsEverything }, async (t) => {
   for (const [relative, problem] of [
     ["claude/plugins/installed_plugins.json", "unreadable"],

@@ -5,7 +5,7 @@ import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { loadQuarantine, PackdeckError, readSwitches } from "./store.ts";
+import { loadQuarantine, readSwitches, settingsRead } from "./store.ts";
 import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   HarnessId,
@@ -536,18 +536,6 @@ export function isExactExcludeMatch(pattern: string, folderName: string): boolea
 export function normalizePath(target: string): string {
   const resolved = path.resolve(target);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-export function settingsRead<T>(file: string, read: () => T): T {
-  try { return read(); }
-  catch (error) {
-    if (error instanceof PackdeckError) throw error;
-    // A JSON parser can quote part of the settings, including credentials, in its error.
-    const reason = error instanceof SyntaxError ? `invalid JSON${error.message.match(/ \(line \d+ column \d+\)$/)?.[0] ?? ""}`
-      : error instanceof Error ? error.message : String(error);
-    const named = reason.includes(file) ? path.basename(file) : file;
-    throw new PackdeckError(`${named} could not be read: ${reason}`, { cause: error });
-  }
 }
 
 function readIf(file: string): string {
