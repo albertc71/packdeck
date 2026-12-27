@@ -56,6 +56,7 @@ import {
   isAlwaysBlockedHookEnv,
   type HookTestInputState,
 } from "./hub-shared"
+import { hookSyntax } from "./hook-syntax"
 import { useInspectorCopy } from "./inspector-copy"
 import {
   findOpenHook,
@@ -96,6 +97,21 @@ function verdictStyle(kind: HookTestResult["verdict"]["kind"]): {
     case "cancelled": return { variant: "secondary", label: "Cancelled" }
   }
 }
+
+const sourceColors = {
+  key: "text-brand-foreground",
+  string: "text-success-foreground",
+  literal: "text-warning-foreground",
+  comment: "text-muted-foreground",
+}
+
+const HookCode = React.memo(function HookCode({ source }: { source: string }) {
+  return (
+    <pre className="rounded-lg border bg-muted p-3 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
+      {hookSyntax(source).map(({ text, tone }, index) => tone === "plain" ? text : <span key={index} className={sourceColors[tone]}>{text}</span>)}
+    </pre>
+  )
+})
 
 export function HookInspector({ hookId }: { hookId: string }) {
   const { state, set, hooks, tags, profiles, target, labels, actions, dedupe } = usePanel()
@@ -446,7 +462,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                     {copiedKey === "source" ? "Copied" : "Copy"}
                   </Button>
                 </div>
-                <pre className="rounded-lg border bg-muted p-3 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{state.hookRead.content}</pre>
+                <HookCode source={state.hookRead.content} />
                 {state.hookRead.scriptPath && state.hookRead.scriptContent !== undefined ? (
                   <div className="flex flex-col gap-1.5">
                     <div className="flex items-center justify-between gap-2">
@@ -456,7 +472,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                         {copiedKey === "script" ? "Copied" : "Copy script"}
                       </Button>
                     </div>
-                    <pre className="rounded-lg border bg-muted p-3 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{state.hookRead.scriptContent}</pre>
+                    <HookCode source={state.hookRead.scriptContent} />
                   </div>
                 ) : null}
               </>
