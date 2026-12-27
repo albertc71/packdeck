@@ -11,7 +11,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import type { Pack, Profile, Skill } from "../desktop/src/panel/model.ts";
-import { fixtures, openProfile, setup } from "./panel-setup.ts";
+import { chooseMenu, closePanel, fixtures, openItem, openProfile, setup } from "./panel-setup.ts";
 
 test("bounded: each enabled skill counts once if any on profile supplies it, with omissions attributed to the exact source", () => {
   const skills = ["tdd", "grill-with-docs"].map((name) => ({ name, packId: "matt", directory: path.join(fixtures, "matt", "skills", name) }));
@@ -52,7 +52,7 @@ test("bounded: each enabled skill counts once if any on profile supplies it, wit
 });
 
 test("Library and profile rows keep the last switch's omissions after a repair, and show only the agents that got each copy", async (t) => {
-  const { service, doc, dir, nav, button, refresh, tick, until } = await setup(t, undefined, (root) => {
+  const { service, doc, dir, nav, refresh, tick, until } = await setup(t, undefined, (root) => {
     const claude = path.join(root, "claude");
     const skills = path.join(claude, "skills");
     fs.cpSync(path.join(fixtures, "pstack", "skills", "blast-radius"), path.join(skills, "blast-radius"), { recursive: true });
@@ -73,19 +73,21 @@ test("Library and profile rows keep the last switch's omissions after a repair, 
   service.on("Daily");
   fs.writeFileSync(file, original);
   nav("skills");
-  await until("the library opens", () => doc.querySelector('[data-focus-key="skills-mode:packs"]'));
-  refresh();
-  await tick();
+  await until("the library opens", () => doc.querySelector('[data-focus-key="library-view"]'));
+  await refresh();
   await until("the profile arrives", () => doc.querySelector('#app[aria-busy=false]'));
-  button("By agent / pack").click();
-  const matt = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:matt"]');
-  await until("the pack is listed", matt);
-  matt()!.click();
-  const row = (name: string) => doc.querySelector(`[data-focus-key="library-reader:matt:${name}"]`)?.closest("tr");
-  await until("the pack opens", () => row("tdd"));
-  assert.match(doc.querySelector(".detail-head")!.textContent!, /1 active · 2\/2 in library · 1 left out/);
-  assert.match(row("grill-with-docs")!.textContent!, /In libraryLeft out of Daily/);
+  await chooseMenu(doc, "View", "Group by agent or pack");
+  const heading = () => doc.querySelector<HTMLElement>('[data-pack-heading="matt"]')?.parentElement;
+  await until("the pack heading is listed", heading);
+  assert.match(heading()!.textContent!, /1 active · 2\/2 in library · 1 left out/);
+  const row = (name: string) => doc.querySelector<HTMLElement>(`[data-skill-key="matt:skills/${name}"]`);
+  await until("the pack rows appear", () => row("tdd") && row("grill-with-docs"));
+  assert.match(row("grill-with-docs")!.textContent!, /Left out of Daily’s copy/);
   assert.match(row("tdd")!.textContent!, /Left out of Daily’s copy for Codex and Antigravity/);
+  assert.equal(row("tdd")!.querySelector('[role="img"]')?.getAttribute("aria-label"), "Claude, Grok Build terminal");
+  const panel = await openItem(doc, row("grill-with-docs"));
+  assert.match(panel.querySelector('[data-testid="skill-state"]')!.textContent!, /Left out of Daily’s copy.*couldn’t read SKILL\.md/i);
+  await closePanel(doc);
   await openProfile(doc, "Daily");
   const member = (name: string) => doc.querySelector(`[data-focus-key="profile-reader:Daily:matt:${name}"]`)!.closest("li")!;
   assert.match(member("grill-with-docs").textContent!, /Left out.*couldn’t read SKILL.md.*next skill or profile switch/i);
@@ -96,8 +98,7 @@ test("Library and profile rows keep the last switch's omissions after a repair, 
   service.on("Daily");
   nav("skills");
   await tick();
-  refresh();
-  await tick();
+  await refresh();
   await until("the repair refresh finishes", () => doc.querySelector('#app[aria-busy=false]'));
   await openProfile(doc, "Daily");
   assert.ok(member("grill-with-docs").querySelector('[role="img"]'));

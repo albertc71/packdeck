@@ -253,7 +253,7 @@ test("Third-party plugins tab holds back false absence claims when installed_plu
   t.after(reopenAll);
 
   {
-    const { doc, nav, button } = await setup(
+    const { doc, nav, refresh } = await setup(
       t,
       (_name, result) => result,
       (dir) => {
@@ -286,19 +286,19 @@ test("Third-party plugins tab holds back false absence claims when installed_plu
     );
     try {
       nav("skills");
-      await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+      await waitForDom(doc, "Plugins button", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
       doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
       await waitForDom(doc, "review-tools card", () => doc.querySelector('[data-native-plugin="claude:review-tools@team"]'));
       const bodyText = doc.body.textContent ?? "";
-      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
+      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh under View\./);
       assert.match(bodyText, /Could not read plugins\/installed_plugins\.json/);
       const cardText = doc.querySelector('[data-native-plugin="claude:review-tools@team"]')!.textContent ?? "";
       assert.equal(cardText.includes("without an installed_plugins.json entry"), false);
-      assert.equal(cardText.includes("No contributed parts detected."), false);
+      assert.equal(cardText.includes("Packdeck found nothing inside it."), false);
       assert.match(cardText, /Could not check/);
 
       reopenAll();
-      button("Refresh").click();
+      await refresh();
       await waitForDom(doc, "review-tools recovers after Refresh", () =>
         (doc.querySelector('[data-native-plugin="claude:review-tools@team"]')?.textContent ?? "").includes("1 skill"),
       );
@@ -309,7 +309,7 @@ test("Third-party plugins tab holds back false absence claims when installed_plu
   }
 
   {
-    const { doc, nav, button } = await setup(
+    const { doc, nav, refresh } = await setup(
       t,
       (_name, result) => result,
       (dir) => {
@@ -333,17 +333,17 @@ test("Third-party plugins tab holds back false absence claims when installed_plu
     );
     try {
       nav("skills");
-      await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+      await waitForDom(doc, "Plugins button", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
       doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
       await waitForDom(doc, "incomplete warning rendered", () => (doc.body.textContent ?? "").includes("Could not read config.toml"));
       const bodyText = doc.body.textContent ?? "";
-      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
-      assert.equal(bodyText.includes("No native agent plugins found"), false);
+      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh under View\./);
+      assert.equal(bodyText.includes("No plugins found"), false);
 
       reopenAll();
-      button("Refresh").click();
+      await refresh();
       await waitForDom(doc, "empty state appears after restore and Refresh", () =>
-        (doc.body.textContent ?? "").includes("No native agent plugins found"),
+        (doc.body.textContent ?? "").includes("No plugins found"),
       );
       assert.equal((doc.body.textContent ?? "").includes("Could not read config.toml"), false);
     } finally {
@@ -376,12 +376,12 @@ test("Third-party plugins tab holds back false absence claims when installed_plu
     );
     try {
       nav("skills");
-      await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+      await waitForDom(doc, "Plugins button", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
       doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
       await waitForDom(doc, "incomplete warning rendered", () => (doc.body.textContent ?? "").includes("Could not read config.toml"));
       const bodyText = doc.body.textContent ?? "";
-      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
-      assert.equal(bodyText.includes("No third-party plugins found"), false);
+      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh under View\./);
+      assert.equal(bodyText.includes("No plugins but Packdeck's own"), false);
     } finally {
       reopenAll();
     }
@@ -409,17 +409,17 @@ test("Third-party plugins tab holds back false absence claims when installed_plu
       },
     );
     nav("skills");
-    await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+    await waitForDom(doc, "Plugins button", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
     doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
     await waitForDom(doc, "invalid JSON warning rendered", () => (doc.body.textContent ?? "").includes("Invalid JSON in settings.json"));
     const bodyText = doc.body.textContent ?? "";
-    assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
+    assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh under View\./);
     assert.equal(bodyText.includes("Restore access"), false);
-    assert.equal(bodyText.includes("No native agent plugins found"), false);
+    assert.equal(bodyText.includes("No plugins found"), false);
   }
 });
 
-// Intent (PACK-1239): when an agent settings file cannot be read, the Third-party plugins tab shows installed plugins
+// Intent (PACK-1239): when an agent settings file cannot be read, the Plugins list shows installed plugins
 // from that agent as Unknown with a could-not-read Details State line instead of On, Off, or without-entry claims,
 // keeps readable agents unaffected, and recovers configured On/Off states after Refresh.
 test("Third-party plugins tab shows installed plugins as Unknown with could-not-read State when agent settings cannot be read", { skip: readsEverything }, async (t) => {
@@ -439,7 +439,7 @@ test("Third-party plugins tab shows installed plugins as Unknown with could-not-
     fs.writeFileSync(file, text, "utf8");
   };
 
-  const { doc, nav, button } = await setup(
+  const { doc, nav, refresh } = await setup(
     t,
     (_name, result) => result,
     (dir) => {
@@ -508,17 +508,24 @@ test("Third-party plugins tab shows installed plugins as Unknown with could-not-
 
   try {
     nav("skills");
-    await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+    await waitForDom(doc, "Plugins button", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
     doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
     await waitForDom(doc, "all six installed plugins rendered", () =>
       doc.querySelectorAll("[data-native-plugin]").length === 6,
     );
 
+    const cardStates = () => {
+      const counts = { On: 0, Off: 0, Unknown: 0 };
+      for (const card of doc.querySelectorAll("[data-native-plugin]")) {
+        const badge = [...card.querySelectorAll("span")].find((node) => node.textContent === "On" || node.textContent === "Off" || node.textContent === "Unknown");
+        if (badge?.textContent && badge.textContent in counts) counts[badge.textContent as keyof typeof counts] += 1;
+      }
+      return counts;
+    };
+
     const bodyText = doc.body.textContent ?? "";
-    assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
-    assert.match(bodyText, /6 unknown/);
-    assert.match(bodyText, /0 on/);
-    assert.match(bodyText, /0 off/);
+    assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh under View\./);
+    assert.deepEqual(cardStates(), { On: 0, Off: 0, Unknown: 6 });
     assert.equal(bodyText.includes("Manifest defaultEnabled is false"), false);
     assert.equal(bodyText.includes("without an explicit enabledPlugins entry"), false);
     assert.equal(bodyText.includes("without an explicit config.toml entry"), false);
@@ -543,10 +550,10 @@ test("Third-party plugins tab shows installed plugins as Unknown with could-not-
     reopenKey("claude");
     reopenKey("codex");
     reopenKey("grok");
-    button("Refresh").click();
+    await refresh();
     await waitForDom(doc, "only Antigravity stays unknown after reopening other agents", () => {
-      const text = doc.body.textContent ?? "";
-      return text.includes("3 on") && text.includes("2 off") && text.includes("1 unknown");
+      const counts = cardStates();
+      return counts.On === 3 && counts.Off === 2 && counts.Unknown === 1;
     });
     assert.match(doc.querySelector('[data-native-plugin="antigravity:agy-companion"]')?.textContent ?? "", /State: Could not read config\.json/);
     assert.match(doc.querySelector('[data-native-plugin="claude:default-off@team"]')?.textContent ?? "", /Enabled in settings\.json enabledPlugins/);
@@ -554,10 +561,11 @@ test("Third-party plugins tab shows installed plugins as Unknown with could-not-
     assert.match(doc.querySelector('[data-native-plugin="grok:grok-muted"]')?.textContent ?? "", /Disabled in config\.toml \[plugins\]\.disabled/);
 
     reopenAll();
-    button("Refresh").click();
+    await refresh();
     await waitForDom(doc, "configured states recover after Refresh", () => {
+      const counts = cardStates();
       const text = doc.body.textContent ?? "";
-      return text.includes("3 on") && text.includes("3 off") && !text.includes("Could not read");
+      return counts.On === 3 && counts.Off === 3 && counts.Unknown === 0 && !text.includes("Could not read");
     });
     assert.match(doc.querySelector('[data-native-plugin="antigravity:agy-companion"]')?.textContent ?? "", /Disabled in config\.json plugins/);
   } finally {
@@ -565,9 +573,9 @@ test("Third-party plugins tab shows installed plugins as Unknown with could-not-
   }
 });
 
-// Intent: when an agent's own folder cannot be opened, the Instructions tab shows its instruction file as Unreadable
-// with the reason instead of Missing, displays the rules folder warnings, keeps unreadable files visible under Present
-// only while hiding genuinely missing files, and clears warnings after reopen and Refresh.
+// Intent: when an agent's own folder cannot be opened, the Instructions list shows its instruction file as Unreadable
+// with the reason instead of No file, displays the rules folder warnings, keeps unreadable files visible under Only
+// files that exist while hiding genuinely missing files, and clears warnings after reopen and Refresh.
 test("Instructions tab shows closed agent folders as Unreadable with rules warnings and clears after reopen and Refresh", { skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list") }, async (t) => {
   const reopeners: Array<() => void> = [];
   const reopenAll = () => {
@@ -576,7 +584,7 @@ test("Instructions tab shows closed agent folders as Unreadable with rules warni
   t.after(reopenAll);
 
   try {
-    const { doc, nav, button } = await setup(
+    const { doc, nav, button, refresh } = await setup(
       t,
       (_name, result) => result,
       (dir) => {
@@ -610,7 +618,7 @@ test("Instructions tab shows closed agent folders as Unreadable with rules warni
     );
 
     nav("skills");
-    await waitForDom(doc, "Instructions tab", () => doc.querySelector('[data-focus-key="hub-tab:instructions"]'));
+    await waitForDom(doc, "Instructions button", () => doc.querySelector('[data-focus-key="hub-tab:instructions"]'));
     doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:instructions"]')!.click();
 
     await waitForDom(doc, "closed Claude instruction warning rendered", () =>
@@ -622,38 +630,38 @@ test("Instructions tab shows closed agent folders as Unreadable with rules warni
     assert.match(claudeCells[0]?.textContent ?? "", /Could not be read \(EACCES\)/);
     assert.equal(claudeCells[3]?.textContent?.trim(), "Unreadable", "closed Claude Weight cell shows Unreadable");
     assert.equal(claudeCells[4]?.textContent?.trim(), "Unreadable", "closed Claude Status cell shows Unreadable");
-    assert.equal((claudeRow.textContent ?? "").includes("Missing"), false, "closed Claude row must not say Missing");
+    assert.equal((claudeRow.textContent ?? "").includes("No file"), false, "closed Claude row must not say No file");
 
     const piRow = doc.querySelector('[data-instruction-file="global:pi:AGENTS.md"]')!;
     const piCells = [...piRow.querySelectorAll("td")];
     assert.match(piCells[0]?.textContent ?? "", /Could not be read \(EACCES\)/);
     assert.equal(piCells[3]?.textContent?.trim(), "Unreadable", "closed Pi Weight cell shows Unreadable");
     assert.equal(piCells[4]?.textContent?.trim(), "Unreadable", "closed Pi Status cell shows Unreadable");
-    assert.equal((piRow.textContent ?? "").includes("Missing"), false, "closed Pi row must not say Missing");
+    assert.equal((piRow.textContent ?? "").includes("No file"), false, "closed Pi row must not say No file");
 
     const grokRow = doc.querySelector('[data-instruction-file="global:grok:AGENTS.md"]')!;
     const grokCells = [...grokRow.querySelectorAll("td")];
     assert.equal(grokCells[3]?.textContent?.trim(), "—", "missing Grok Weight cell shows dash");
-    assert.equal(grokCells[4]?.textContent?.trim(), "Missing", "missing Grok Status cell shows Missing");
+    assert.equal(grokCells[4]?.textContent?.trim(), "No file", "missing Grok Status cell shows No file");
 
     const bodyText = doc.body.textContent ?? "";
     assert.match(bodyText, /Could not read rules folder: ~\/\.claude\/rules \(EACCES\)/);
     assert.match(bodyText, /Could not read rules folder: ~\/\.cursor\/rules \(EACCES\)/);
 
-    button("Present only").click();
-    await waitForDom(doc, "Present only hides missing Grok row", () => !doc.querySelector('[data-instruction-file="global:grok:AGENTS.md"]'));
-    assert.ok(doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]'), "Present only keeps unreadable Claude row");
-    assert.ok(doc.querySelector('[data-instruction-file="global:pi:AGENTS.md"]'), "Present only keeps unreadable Pi row");
-    assert.ok(doc.querySelector('[data-instruction-file="global:codex:AGENTS.md"]'), "Present only keeps readable Codex row");
+    button("Only files that exist").click();
+    await waitForDom(doc, "Only files that exist hides missing Grok row", () => !doc.querySelector('[data-instruction-file="global:grok:AGENTS.md"]'));
+    assert.ok(doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]'), "Only files that exist keeps unreadable Claude row");
+    assert.ok(doc.querySelector('[data-instruction-file="global:pi:AGENTS.md"]'), "Only files that exist keeps unreadable Pi row");
+    assert.ok(doc.querySelector('[data-instruction-file="global:codex:AGENTS.md"]'), "Only files that exist keeps readable Codex row");
 
     reopenAll();
-    button("Refresh").click();
+    await refresh();
 
     await waitForDom(doc, "warnings clear and rules appear after reopen and Refresh", () => {
       const claude = doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]')?.textContent ?? "";
       const rule = doc.querySelector('[data-instruction-file="rule:claude:security.md"]');
       const cursorRule = doc.querySelector('[data-instruction-file="rule:cursor:style.mdc"]');
-      return claude.includes("lines") && !claude.includes("Unreadable") && Boolean(rule) && Boolean(cursorRule) && !(doc.body.textContent ?? "").includes("Could not read rules folder");
+      return /\d+\s+B/.test(claude) && !claude.includes("Unreadable") && Boolean(rule) && Boolean(cursorRule) && !(doc.body.textContent ?? "").includes("Could not read rules folder");
     });
   } finally {
     reopenAll();
@@ -668,7 +676,7 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
     ["codex/config.toml", "folder"],
   ]) {
     let restore: () => void;
-    const { doc, nav, button, dir } = await setup(t, undefined, (root) => {
+    const { doc, nav, button, refresh, dir } = await setup(t, undefined, (root) => {
       const claude = path.join(root, "claude");
       const skills = path.join(claude, "skills");
       fs.mkdirSync(path.join(skills, "workbench"), { recursive: true });
@@ -722,7 +730,10 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
       const skills = path.join(dir, "claude", "skills");
       // Only a new scan can show a renamed folder; redisplaying the previous snapshot would keep the old key.
       fs.renameSync(path.join(skills, "workbench"), path.join(skills, "review"));
-      button("Refresh").click();
+      button("View").click();
+      const refreshItem = () => [...doc.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find((node) => node.textContent?.trim() === "Refresh");
+      await waitForDom(doc, "Refresh in View", refreshItem);
+      refreshItem()!.click();
       assert.equal(alert(), "", "the previous error must not count as a fresh result");
       await waitForDom(doc, `Refresh reports ${relative} again`, () => idle() && alert());
       assert.equal(alert(), message);
@@ -736,7 +747,7 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
     } finally {
       restore!();
     }
-    button("Refresh").click();
+    await refresh();
     await waitForDom(doc, `Refresh recovers after fixing ${relative}`, () => idle() && !alert());
   }
 });
