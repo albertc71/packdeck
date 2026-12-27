@@ -13,7 +13,7 @@ import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
-import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
+import { commandSkill, packParts, PLAIN_WORD, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
@@ -807,11 +807,23 @@ function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; 
   return { name, summary };
 }
 
-function hookIdentityKey(event: string, matcher: string | undefined, kind: string, target: string): string {
+function hookIdentityKey(
+  event: string,
+  matcher: string | undefined,
+  kind: string,
+  target: string,
+  argv?: readonly string[],
+): string {
   const normEvent = normalizeHookEvent(event || "hook");
   const normMatcher = (matcher ?? "").trim().toLowerCase();
-  const normTarget = target.trim().replace(/\s+/g, " ").toLowerCase();
-  return `hook:${normEvent}:${normMatcher}:${kind}:${normTarget}`;
+  const normKind = kind.trim().toLowerCase() || "command";
+  // Joining a list loses empty arguments and the difference between one word with a space and two words.
+  // A plain command line like `node guard.js` can still match the same list without interpreting shell syntax.
+  const words = normKind === "command" ? (argv?.length ? argv : target.trim().split(/[ \t]+/)) : undefined;
+  const normTarget = words && (argv?.length || words.every((word) => PLAIN_WORD.test(word)))
+    ? words
+    : target.trim().replace(/\s+/g, " ").toLowerCase();
+  return `hook:${JSON.stringify([normEvent, normMatcher, normKind, normTarget])}`;
 }
 
 function walkFilesWithWarnings(
@@ -1166,19 +1178,22 @@ function addWorkspaceHooksFromObject(
       hookList.forEach((item, hIdx) => {
         if (!item || typeof item !== "object" || Array.isArray(item)) return;
         const h = item as Record<string, unknown>;
-        const kind = typeof h.type === "string" ? h.type : typeof h.url === "string" ? "http" : "command";
+        const rawType = typeof h.type === "string" ? h.type.trim().toLowerCase() : "";
+        const kind = rawType || (typeof h.url === "string" ? "http" : "command");
         const command = typeof h.command === "string" ? h.command : undefined;
         const url = typeof h.url === "string" ? h.url : undefined;
         if (!command && !url) return;
-        const listed = command && Array.isArray(h.args) ? { argv: [command], explicitArgv: true } : {};
-        const display = safeHookDisplay({ kind, event, matcher, command, url, ...listed });
+        const argv = command && Array.isArray(h.args)
+          ? [command, ...h.args.filter((arg): arg is string => typeof arg === "string")]
+          : undefined;
+        const display = safeHookDisplay({ kind, event, matcher, command, url, ...(argv ? { argv, explicitArgv: true } : {}) });
         const target = command ?? (url ? redactUrlOrigin(url) : "");
         const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((command ?? "").split(/\s+/)[0] ?? "") });
         const safeBytes = Buffer.byteLength(safeJson, "utf8");
         for (const harness of readers) {
           pushToMap(entriesByHarness, harness, {
             id: `ws:${harness}:hook:${relDir}:${fileName}:${event}:${gIdx}:${hIdx}`,
-            identityKey: hookIdentityKey(event, matcher, kind, target),
+            identityKey: hookIdentityKey(event, matcher, kind, target, argv),
             kind: "hook",
             name: display.name,
             scope: "workspace",
@@ -1717,7 +1732,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       const target = hook.command ?? (hook.url ? redactUrlOrigin(hook.url) : hook.sourceFile);
       baseRaw.push({
         id: `hook:${harness}:${hook.id}`,
-        identityKey: hookIdentityKey(hook.event, hook.matcher, hook.kind, target),
+        identityKey: hookIdentityKey(hook.event, hook.matcher, hook.kind, target, hook.explicitArgv ? hook.argv : undefined),
         kind: "hook",
         name: display.name,
         scope: hook.enforced ? "policy" : "installed",
