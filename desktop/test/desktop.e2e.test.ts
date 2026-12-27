@@ -4840,6 +4840,7 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   const retired = "---\ndescription: Summarize a branch\n---\nList the changes since main.\n";
   const prompt = put(env.PACKDECK_CODEX_HOME!, "prompts/branch-summary.md", retired);
   put(env.PACKDECK_CODEX_SKILLS!, "commit-notes/SKILL.md", "---\nname: commit-notes\ndescription: Draft notes from the staged diff\n---\nSummarize the behavior and checks.\n");
+  put(env.PACKDECK_GROK_SKILLS!, "check-tests/SKILL.md", "---\nname: check-tests\ndescription: Review test coverage.\n---\nIdentify untested changes in the staged diff.\n");
   const pack = path.join(root, "review-tools");
   put(pack, ".claude-plugin/plugin.json", '{"name":"review-tools"}');
   put(pack, "commands/check-tests.md", "---\ndescription: Find missing tests\n---\nCheck the changed behavior against its fixtures.\n");
@@ -4886,6 +4887,11 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   await page.locator('[data-focus-key="open-palette"]').click();
   const search = page.getByLabel("Command palette search");
   const options = page.locator('.command-palette [role="option"]');
+  // The second agent name pushed a repeated collision warning past the edge of the palette.
+  await search.fill("check-tests");
+  const warning = options.filter({ hasText: "/check-tests" }).getByText(/collides with skill/i);
+  assert.equal((await warning.innerText()).match(/collides with skill/gi)?.length, 1);
+  assert.ok(await warning.evaluate((node) => node.scrollWidth <= node.clientWidth));
   await search.fill("review-patch");
   await options.filter({ hasText: "/review-patch" }).waitFor();
   await search.fill("branch-summary");
