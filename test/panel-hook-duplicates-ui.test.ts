@@ -115,7 +115,6 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   await waitForDom(doc, "what Deduplicate did", () => said().includes("Deduplication"));
   assert.match(said(), /Deduplication applied\. 1 duplicate load and 0 shadowed items remain\. Open Home to see why\./);
 });
-
 test("the Hooks list and Inspector never mark a pack hook as active in Antigravity for an event Antigravity lacks", async (t) => {
   const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
@@ -176,4 +175,98 @@ test("the Hooks list and Inspector never mark a pack hook as active in Antigravi
   assert.doesNotMatch(detailText, /\b(?:antigravity|gemini)\b/);
   button("Close inspector").click();
   await waitForDom(doc, "Inspector closes after Claude check", () => !doc.querySelector(".inspector-drawer"));
+});
+
+// Intent: when a pack's hook changes after its yes while Claude Code's or Grok Build's plugin still holds the old hook,
+// the Hooks page and Inspector flag a personal hook running that old hook and offer Deduplicate, do not flag a personal
+// hook running the edited library script instead, and clear the warning once Deduplicate rebuilds the plugin.
+test("Hooks page and Inspector mark a personal hook beside a changed pack's old Claude Code and Grok Build copies, omit false matches, and clear after Deduplicate", async (t) => {
+  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+    homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
+  }));
+  const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };
+  const declared = (command: string) => ({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] } });
+  const old = "#!/usr/bin/env sh\nexit 0\n", edited = "#!/usr/bin/env sh\nexit 1\n";
+  const pack = path.join(dir, "guard"), own = path.join(dir, "guard.sh");
+  const claude = path.join(dir, "claude", "settings.json"), grok = path.join(dir, "grok", "config.toml");
+  write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  write(path.join(pack, "hooks", "hooks.json"), JSON.stringify(declared('sh "${CLAUDE_PLUGIN_ROOT}/scripts/guard.sh"')));
+  write(path.join(pack, "scripts", "guard.sh"), old);
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  const [part] = requests["packdeck.hooks.list"]({ sourceKind: "library" });
+  requests["packdeck.part.allow"]({ id: part.id, hash: part.approvalHash! });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: part.packId! });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+  const baseClaude = JSON.parse(fs.readFileSync(claude, "utf8")) as Record<string, unknown>;
+  const libraryScript = path.join(part.pluginRoot!, "scripts", "guard.sh");
+  const command = process.platform === "win32" ? `sh "${own}"` : "sh ~/guard.sh";
+  write(libraryScript, edited);
+  write(own, old);
+  write(claude, JSON.stringify({ ...baseClaude, ...declared(command) }, null, 2));
+
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+
+  const known = ["Duplicate load", "Duplicate, not loaded"];
+  const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((b) => b.textContent!.trim()).filter((text) => known.includes(text));
+  const personalId = () => requests["packdeck.hooks.list"]({ sourceKind: "installed" })[0].id;
+  const openInspector = async (id: string) => {
+    const card = `.hook-card[data-hook-id="${id}"]`;
+    await until("the hook card is shown", () => Boolean(doc.querySelector(card)));
+    doc.querySelector<HTMLButtonElement>(`${card} [data-focus-key="hook-inspect:${id}"]`)!.click();
+    await waitForDom(doc, "Hook overview", () => doc.querySelector(".inspector-drawer")?.textContent?.includes("Hook overview"));
+    return [...doc.querySelectorAll(".inspector-drawer section")].find((item) => item.textContent!.includes("Duplicate / shadow status"));
+  };
+  const closeInspector = async () => {
+    button("Close inspector").click();
+    await waitForDom(doc, "Inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  };
+
+  button("Refresh").click();
+  let id = personalId();
+  await until("Duplicate load badge appears for both agents", () => badges(`.hook-card[data-hook-id="${id}"]`).includes("Duplicate load"));
+  assert.deepEqual(badges(`.hook-card[data-hook-id="${part.id}"]`), []);
+  let dupSection = await openInspector(id);
+  assert.ok(dupSection);
+  assert.match(dupSection.textContent!, /Claude Code's copy of pd-work/);
+  assert.match(dupSection.textContent!, /Grok Build terminal's copy of pd-work/);
+  assert.equal([...dupSection.querySelectorAll("button")].some((b) => b.textContent!.trim() === "Deduplicate"), true);
+  await closeInspector();
+
+  write(grok, '[plugins]\ndisabled = ["pd-work"]\n');
+  button("Refresh").click();
+  await until("detail updates to Claude Code only", () => {
+    const badge = [...doc.querySelectorAll(`.hook-card[data-hook-id="${id}"] [data-slot="badge"]`)].find((b) => b.textContent?.trim() === "Duplicate load");
+    const title = badge?.getAttribute("title") ?? "";
+    return title.includes("Claude Code's copy of pd-work") && !title.includes("Grok Build");
+  });
+
+  write(grok, '[plugins]\nenabled = ["pd-work"]\n');
+  write(own, edited);
+  button("Refresh").click();
+  id = personalId();
+  await until("different script shows no duplicate badge", () => Boolean(doc.querySelector(`.hook-card[data-hook-id="${id}"]`)) && badges(`.hook-card[data-hook-id="${id}"]`).length === 0);
+  dupSection = await openInspector(id);
+  assert.equal(dupSection, undefined);
+  await closeInspector();
+
+  write(libraryScript, old);
+  write(path.join(part.pluginRoot!, "scripts", "options.json"), "{}\n");
+  write(own, old);
+  button("Refresh").click();
+  id = personalId();
+  await until("sibling change keeps Duplicate load on both hooks", () =>
+    badges(`.hook-card[data-hook-id="${id}"]`).includes("Duplicate load") &&
+    badges(`.hook-card[data-hook-id="${part.id}"]`).includes("Duplicate load"));
+  dupSection = await openInspector(id);
+  assert.ok(dupSection);
+  const dedupeBtn = [...dupSection.querySelectorAll("button")].find((b) => b.textContent!.trim() === "Deduplicate");
+  assert.ok(dedupeBtn, "Deduplicate should be offered for an unapproved still-active copy");
+  dedupeBtn.click();
+  await until("Deduplicate clears the duplicate section", () =>
+    ![...doc.querySelectorAll(".inspector-drawer section")].some((item) => item.textContent!.includes("Duplicate / shadow status")));
+  await closeInspector();
+  assert.deepEqual(badges(`.hook-card[data-hook-id="${id}"]`), []);
 });
