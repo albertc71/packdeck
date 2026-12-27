@@ -11,7 +11,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import type { Pack, Profile, Skill } from "../desktop/src/panel/model.ts";
-import { chooseMenu, closePanel, fixtures, openItem, openProfile, setup } from "./panel-setup.ts";
+import { chooseMenu, closePanel, fixtures, openItem, openPart, openProfile, setup } from "./panel-setup.ts";
 
 test("bounded: each enabled skill counts once if any on profile supplies it, with omissions attributed to the exact source", () => {
   const skills = ["tdd", "grill-with-docs"].map((name) => ({ name, packId: "matt", directory: path.join(fixtures, "matt", "skills", name) }));
@@ -94,6 +94,38 @@ test("Library and profile rows keep the last switch's omissions after a repair, 
   assert.ok(!member("grill-with-docs").querySelector('[role="img"]'));
   assert.equal(member("tdd").querySelector('[role="img"]')?.getAttribute("aria-label"), "Claude Code, Grok Build terminal");
   assert.match(member("tdd").textContent!, /Left out for Codex and Antigravity.*rename/i);
+  nav("skills");
+  await until("the tdd row returns", () => row("tdd"));
+  const tddPanel = await openItem(doc, row("tdd"));
+  await openPart(doc, "agents");
+  const codexLine = tddPanel.querySelector<HTMLElement>('[data-agent-line="codex"]')!;
+  assert.match(codexLine.textContent!, /Left out of Daily’s copy for Codex and Antigravity/);
+  assert.doesNotMatch(codexLine.textContent!, /\bOn ·/);
+  const codexSwitch = codexLine.querySelector<HTMLButtonElement>('[data-focus-key="agent-switch:codex"]')!;
+  assert.equal(codexSwitch.getAttribute("aria-checked"), "true", "omitted agent switch stays checked so pressing turns it off");
+  codexSwitch.click();
+  await until("pressing an omitted agent switch turns tdd off for Codex", () =>
+    tddPanel.querySelector('[data-agent-line="codex"] [data-focus-key="agent-switch:codex"]')?.getAttribute("aria-checked") === "false",
+  );
+  tddPanel.querySelector<HTMLButtonElement>('[data-agent-line="codex"] [data-focus-key="agent-switch:codex"]')!.click();
+  await until("pressing again turns tdd back on for Codex", () =>
+    tddPanel.querySelector('[data-agent-line="codex"] [data-focus-key="agent-switch:codex"]')?.getAttribute("aria-checked") === "true",
+  );
+  // When a second active profile supplies the skill for Codex, Codex shows On beside the omission note.
+  service.createProfile("Backup");
+  service.addToProfile("Backup", "matt", "tdd");
+  service.on("Backup");
+  await refresh();
+  await until("Backup profile supplies tdd for Codex", () =>
+    (tddPanel.querySelector('[data-agent-line="codex"]')?.textContent ?? "").includes("On · Left out of Daily’s copy"),
+  );
+  assert.equal(tddPanel.querySelector('[data-agent-line="codex"] [data-focus-key="agent-switch:codex"]')?.getAttribute("aria-checked"), "true");
+  service.off("Backup");
+  await refresh();
+  await until("Backup off restores Daily-only omission", () =>
+    !(tddPanel.querySelector('[data-agent-line="codex"]')?.textContent ?? "").includes("On · Left out"),
+  );
+  await closePanel(doc);
   service.off("Daily");
   service.on("Daily");
   nav("skills");
