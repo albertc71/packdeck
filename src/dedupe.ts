@@ -16,7 +16,7 @@ import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, 
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { type inventorySkills, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
@@ -28,6 +28,8 @@ export interface CanonicalIdentity {
   sha256: string;
   // Beside the identity of the script a hook starts, the identity of the words that start it.
   asWritten?: string;
+  // The name of the file one of the person's own hooks starts.
+  fileName?: string;
   isSymlink: boolean;
   symlinkTarget?: string;
 }
@@ -330,9 +332,12 @@ function filesSignature(files: ReadonlyArray<{ rel: string; real: string }>): st
 }
 
 // A file a hook starts directly may be a copy of a pack's script, which its bytes tell, or an installed program, which
-// its path tells: one file can be many programs, and Packdeck writes a program by the path it found.
+// its path tells: one file can be many programs, and Packdeck writes a program by the path it found. Two of the person's
+// own hooks need the same file name too: pyenv writes one shim under every program's name, some of which end in .py, so
+// neither the bytes nor an ending tells two programs from two copies of one script. A copy the person renamed goes unmarked.
 export function sameContent(left: CanonicalIdentity, right: CanonicalIdentity): boolean {
-  return left.sha256 === right.sha256 || (left.asWritten ?? left.sha256) === (right.asWritten ?? right.sha256);
+  const twoNames = left.fileName !== undefined && right.fileName !== undefined && left.fileName !== right.fileName;
+  return !twoNames && (left.sha256 === right.sha256 || (left.asWritten ?? left.sha256) === (right.asWritten ?? right.sha256));
 }
 
 function sameContentIn(harness: HarnessId, left: DedupeItem, right: DedupeItem): boolean {
@@ -1562,6 +1567,8 @@ export function pluginHookIdentities(declared: Record<string, unknown>, file: st
   return items.map(({ identity }) => identity);
 }
 
+type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; fileName?: string };
+
 // Where a hook's words would start a local script, whether or not a file is there.
 // baseDir is null for words that start only an installed program or a full path, where a bare name is never a file.
 // within is the folder of the plugin that holds the hook, whose hooks start its own scripts or installed programs.
@@ -1582,7 +1589,7 @@ export function resolveLocalScriptBytesFromTokens(
   tokens: readonly string[],
   baseDir: string | null,
   within?: string,
-): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
+): LocalScript | null {
   const place = localScriptPlace(tokens, baseDir, within);
   if (!place) return null;
   try {
@@ -1591,7 +1598,8 @@ export function resolveLocalScriptBytesFromTokens(
     const bytes = fs.readFileSync(place.file);
     const argv = tokens.slice(place.scriptIndex + 1);
     const launcher = place.scriptIndex === 1 ? normalizeLauncher([tokens[0]]) : [];
-    return { bytes, args: argv.join(" "), argv, launcher };
+    const name = path.basename(place.file);
+    return { bytes, args: argv.join(" "), argv, launcher, fileName: within !== undefined ? undefined : process.platform === "win32" ? name.toLowerCase() : name };
   } catch {
     return null;
   }
@@ -1603,7 +1611,7 @@ export function resolveLocalScriptBytes(
   command: string,
   baseDir: string | null,
   options?: { posixBlanks?: boolean; within?: string },
-): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
+): LocalScript | null {
   // In POSIX mode, avoid .trim() so leading or trailing non-blank spaces such as U+00A0 stay part of their argument.
   const input = options?.posixBlanks ? command : command.trim();
   return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
@@ -1633,7 +1641,7 @@ export function writtenHookIdentity(
     : hook.argv
       ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
       : resolveLocalScriptBytes(target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within });
-  return comparableHookIdentity(
+  const identity = comparableHookIdentity(
     hook.event,
     hook.matcher,
     hook.hookType,
@@ -1645,6 +1653,7 @@ export function writtenHookIdentity(
     hook.argv,
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
+  return script?.fileName === undefined ? identity : { ...identity, fileName: script.fileName };
 }
 
 // Each folder of the person's own subagents that is compared with what a profile publishes.
@@ -2161,6 +2170,7 @@ export function buildProfileItems(
   warnings: DedupeWarning[],
   includeInactive = false,
   homes?: Homes,
+  skillsOf: typeof inventorySkills = profileSkills,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
@@ -2181,10 +2191,12 @@ export function buildProfileItems(
           skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath));
       }),
     };
+    const skills = skillsOf(profile, [...packs]);
+    if (!skills) continue;
     const slug = pluginSlug(profile.name);
     const seenSkills = new Set<string>();
 
-    for (const skill of profileSkills(profile, [...packs])) {
+    for (const skill of skills) {
       const key = path.resolve(skill.directory);
       if (seenSkills.has(key)) continue;
       seenSkills.add(key);
@@ -2400,10 +2412,11 @@ export function buildApplyDedupePlan(
   switches: readonly SkillSwitch[],
   grokMode: GrokDedupeMode,
   readSettings?: SettingsReader,
+  skillsOf: typeof inventorySkills = profileSkills,
 ): ApplyDedupePlan {
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode, readSettings);
   // Deduplicate inactive profiles too so generated plugin layouts stay consistent across off(), restore(), and activeCopies().
-  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes);
+  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes, skillsOf);
   const activeSlugs = new Set(profiles.filter((profile) => profile.on).map((profile) => pluginSlug(profile.name)));
   const bySlug = new Map<string, ProfilePluginDedupe>();
   const omissions: DedupeOmission[] = [];

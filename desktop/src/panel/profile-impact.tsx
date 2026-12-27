@@ -4,6 +4,7 @@ import * as React from "react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 
+import { switchClashes } from "../../../src/profile-preview-rule"
 import { clashEffect, impactSwitches, nameList } from "./home-model"
 import { Fold, MEDIUM, Refusal, Sheet, SheetEnd, SheetRow, SMALL, useContents } from "./home-parts"
 import { count, request } from "./model"
@@ -11,7 +12,7 @@ import { markProfileImpactSeen, usePanel, viewOn } from "./panel-state"
 import { useFreshCheck } from "./set-checks"
 
 export function ProfileImpact() {
-  const { state, set, run, profiles, clashes, partsError, agents, hooks, actions, undoOf } = usePanel()
+  const { state, set, run, profiles, clashes, allClashes, partsError, agents, hooks, actions, undoOf } = usePanel()
   const contentsOf = useContents()
   const impact = state.profileImpact!
   const profile = profiles.find((item) => item.name === impact.name)
@@ -32,7 +33,9 @@ export function ProfileImpact() {
   }).filter((part, index, all) => all.findIndex((other) => other.id === part.id && other.name === part.name) === index)
   const code = parts.filter((part) => part.kind === "hook" || part.kind === "server").filter((part) => impact.enabled || part.status !== "allowed")
   const refusedParts = parts.filter((part) => part.status === "refused")
-  const clash = impact.exclusive ? [] : clashes.filter((item) => item.profiles.includes(impact.name))
+  const clash = impact.exclusive
+    ? []
+    : (fresh?.clashes ?? switchClashes(profiles, switches, allClashes, clashes, false))
   const holds = contents ? nameList([
     contents.skills.length && count(contents.skills.length, "skill"),
     contents.subagents.length && count(contents.subagents.length, "subagent"),
@@ -85,8 +88,11 @@ export function ProfileImpact() {
       {impact.notes?.length ? <Alert className="mt-3.5"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{impact.notes.join("\n")}</AlertDescription></Alert> : null}
       {fresh?.note ? <Alert className="mt-3.5"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{fresh.note}</AlertDescription></Alert> : null}
       {clash.length ? <p className="mt-3 text-warning-foreground">{clash.map((item) => {
-        const others = item.profiles.filter((name) => name !== impact.name)
-        return `${nameList(others)} also ${others.length === 1 ? "has" : "have"} ${item.name}. ${clashEffect(item)}`
+        if (item.profiles.includes(impact.name)) {
+          const others = item.profiles.filter((name) => name !== impact.name)
+          return `${nameList(others)} also ${others.length === 1 ? "has" : "have"} ${item.name}. ${clashEffect(item)}`
+        }
+        return `${nameList(item.profiles)} ${item.profiles.length === 2 ? "both" : "all"} have ${item.name}. ${clashEffect(item)}`
       }).join(" ")}</p> : null}
       {code.length ? (
         <ul aria-label="Parts that run code" className="mt-3 list-none p-0">

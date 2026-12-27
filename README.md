@@ -239,7 +239,7 @@ An active duplicate is an item that an agent loads more than once. Like `--fix`,
 
 For Codex, Packdeck reads the copy of the plugin that Codex installed. If Codex could not install a profile again and its old copy still holds a skill or hook you also have yourself, `--check` lists it, and `--fix` tries the install again.
 
-A hook that starts an installed program is the same hook whether your settings give the program's name, its full path or, on macOS and Linux, a path through a linked folder. A matcher of `*` counts as no matcher. `--fix` leaves these as they are:
+A hook that starts an installed program is the same hook whether your settings give the program's name, its full path or, on macOS and Linux, a path through a linked folder. Two hooks of your own that start files with different names are two hooks, even when the files are identical, as the ones pyenv writes for its programs are. A copy of your own script therefore counts as the same script only while it keeps its name, while your copy of a pack's script counts as that script under any name. A matcher of `*` counts as no matcher. `--fix` leaves these as they are:
 
 - the same item in two places of your own, such as a hook in both Claude Code's settings and the Grok Build terminal's config
 - the same item in two profiles that are on

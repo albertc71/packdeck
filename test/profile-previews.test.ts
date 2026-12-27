@@ -143,8 +143,141 @@ test("a change made while the preview is open is not confirmed with it", async (
   assert.deepEqual(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: true }), { switched: false });
 });
 
+// A scan can make an installed skill ambiguous. Reading other profiles must still work without guessing which copy to enable.
+test("an ambiguous skill in an off profile leaves the snapshot and other clash previews available", async (t) => {
+  const root = scratchFolder(t, "packdeck-ambiguous-preview-");
+  const homes = defaultHomes(root);
+  const api = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }));
+  const install = (pack: string) => fs.cpSync(path.join(fixtures, pack, "skills", "tdd"), path.join(homes.claude, "skills", pack), { recursive: true });
+  install("matt");
+  api["packdeck.scan"]();
+  make({ api, name: "Unresolved", pack: "installed:claude" });
+  for (const [name, pack] of [["Daily", "matt"], ["Review", "pstack"]]) {
+    api["packdeck.add"]({ source: path.join(fixtures, pack), folders: [] });
+    make({ api, name, pack });
+  }
+  api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  install("pstack");
+  api["packdeck.scan"]();
+  const snapshot = api["packdeck.snapshot"]();
+  assert.deepEqual(snapshot.profiles.map(({ name }) => name).sort(), ["Daily", "Review", "Unresolved"]);
+  assert.deepEqual(snapshot.clashes, []);
+  assert.deepEqual(snapshot.allClashes, [{ name: "tdd", profiles: ["Daily", "Review"] }]);
+  const refused = await api["packdeck.plugins.check"]({ set: { operations: [{ op: "switch", id: "profile:Unresolved", enabled: true }] } });
+  assert.equal(refused.ok, false);
+  assert.match(refused.refusals[0].text, /name the folder/);
+  // A direct switch rebuilds even inactive plugins. Failure to resolve one is not a failed rollback.
+  assert.throws(() => api["packdeck.profile.switch"]({ name: "Review", enabled: true }), {
+    message: /^tdd is in .+ and .+; name the folder with --skills$/,
+  });
+});
+
+// A profile can also be switched on by a change set. Each preview must name the clash before the person presses Apply.
+test("Plugins, Ask and staged previews name a clash from a profile switch before Apply", async (t) => {
+  const root = scratchFolder(t, "packdeck-change-preview-");
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.claude);
+  const engine = openEngine({ home: homes.packdeck, homes, accountsHome: path.join(root, "accounts"), allowRoots: [root], registerWithCli: false });
+  const api = createPanelRequests(engine);
+  for (const pack of ["matt", "pstack"]) api["packdeck.add"]({ source: path.join(fixtures, pack), folders: [] });
+  make({ api, name: "Daily", pack: "matt" });
+  engine.on("Daily");
+  const set = { title: "Turn on Review", operations: [
+    { op: "add", id: "profile:Review" },
+    { op: "add-member", profile: "profile:Review", pack: "pack:pstack", skill: "tdd" },
+    { op: "switch", id: "profile:Review", enabled: true },
+  ] };
+  const staged = await engine.stagedSets.stage({ name: "review.json", text: JSON.stringify(set) });
+  const input = { conversation: null, text: "Make a Review profile for tdd and turn it on" };
+  const shown = await engine.changePlanRequest(input);
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: JSON.stringify({ answer: "Review can run alongside Daily.", changeSet: set }) });
+  const before = files(homes.packdeck, homes.claude);
+  for (const check of [
+    await api["packdeck.plugins.check"]({ set }),
+    await api["packdeck.plan.check"]({ conversation: kept.id, message: 1 }),
+    api["packdeck.plugins.staged.check"]({ id: staged.id }),
+  ]) {
+    assert.equal(check.ok, true);
+    assert.match(check.note ?? "", /Daily and Review both have tdd/);
+  }
+  assert.deepEqual(files(homes.packdeck, homes.claude), before);
+});
+
+// Intent: the preview names the clash before anything is written. A clash that comes or goes after the check refuses the
+// press and is named, so none is written that the preview did not show.
+test("a clash that came or went since the preview refuses the press and is named", async (t) => {
+  const { api, home, agents } = library(t);
+  make({ api, name: "Daily", pack: "matt" });
+  make({ api, name: "Review", pack: "mattb" });
+  api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const set = { operations: [{ op: "switch", id: "profile:Review", enabled: true }] };
+  for (const { given, says } of [
+    { given: true, says: "Daily and Review would now both have tdd" },
+    { given: false, says: "Daily and Review would no longer both have tdd" },
+  ]) {
+    api["packdeck.skill.switch"]({ name: "tdd", pack: "mattb", enabled: !given });
+    const shown = await api["packdeck.plugins.check"]({ set });
+    assert.equal(shown.ok, true);
+    assert.deepEqual(shown.clashes, given ? [] : [{ name: "tdd", profiles: ["Daily", "Review"] }]);
+    api["packdeck.skill.switch"]({ name: "tdd", pack: "mattb", enabled: given });
+    const before = files(home, ...agents);
+    assert.throws(() => api["packdeck.plugins.apply"]({ set, digest: shown.digest }), {
+      message: new RegExp(`differs from what was shown, so nothing changed: ${says}[;.]`),
+    });
+    assert.deepEqual(files(home, ...agents), before);
+  }
+});
+
+// Intent: a refusal names what changed since the check. A profile someone else has switched on by then still clashes, so
+// the refusal names that switch and never says the clash ended.
+test("a clashing profile switched on elsewhere since the preview is told as that switch alone", async (t) => {
+  const { api, home, agents } = library(t);
+  make({ api, name: "Daily", pack: "matt" });
+  make({ api, name: "Review", pack: "mattb" });
+  api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const set = { operations: [{ op: "switch", id: "profile:Review", enabled: true }] };
+  const shown = await api["packdeck.plugins.check"]({ set });
+  assert.deepEqual(shown.clashes, [{ name: "tdd", profiles: ["Daily", "Review"] }]);
+  api["packdeck.profile.switch"]({ name: "Review", enabled: true });
+  const before = files(home, ...agents);
+  assert.throws(() => api["packdeck.plugins.apply"]({ set, digest: shown.digest }), {
+    message: /differs from what was shown, so nothing changed: Review was switched on\./,
+  });
+  assert.deepEqual(files(home, ...agents), before);
+});
+
+// A change preview names each clash once, for the profiles and skills left on by the whole set.
+const reviewOn = { op: "switch", id: "profile:Review", enabled: true };
+for (const { scenario, dailyOn, reviewHasSkill, operations, expected } of [
+  {
+    scenario: "switch away from Daily", dailyOn: true, reviewHasSkill: true,
+    operations: [reviewOn, { op: "switch", id: "profile:Daily", enabled: false }],
+    expected: [],
+  }, {
+    scenario: "add tdd after switching on", dailyOn: true, reviewHasSkill: false,
+    operations: [reviewOn, { op: "add-member", profile: "profile:Review", pack: "pack:mattb", skill: "tdd" }],
+    expected: [{ name: "tdd", profiles: ["Daily", "Review"] }],
+  }, {
+    scenario: "turn on three holders", dailyOn: false, reviewHasSkill: true,
+    operations: [{ op: "switch", id: "profile:Daily", enabled: true }, reviewOn, { op: "switch", id: "profile:Work", enabled: true }],
+    expected: [{ name: "tdd", profiles: ["Daily", "Review", "Work"] }],
+  },
+]) {
+  test(`final profile clashes: ${scenario}`, async (t) => {
+    const { api } = library(t);
+    make({ api, name: "Daily", pack: "matt" });
+    if (reviewHasSkill) make({ api, name: "Review", pack: "mattb" });
+    else api["packdeck.profile.create"]({ name: "Review" });
+    make({ api, name: "Work", pack: "matt" });
+    if (dailyOn) api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+    const check = await api["packdeck.plugins.check"]({ set: { operations } });
+    assert.equal(check.ok, true);
+    assert.deepEqual(check.clashes, expected);
+  });
+}
+
 test("a confirmed profile whose skill clashes with another profile's previews, unless the press turns that other one off", async (t) => {
-  const { api } = library(t);
+  const { api, home, agents } = library(t);
   for (const world of [{ api, name: "Daily", pack: "matt" }, { api, name: "Other", pack: "mattb" }]) {
     make(world);
     await confirm(world);
@@ -153,6 +286,34 @@ test("a confirmed profile whose skill clashes with another profile's previews, u
   assert.deepEqual(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: false }), { switched: false });
   assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", exclusive: true }).switched, true);
   assert.deepEqual(["Daily", "Other"].map((name) => isOn({ api }, name)), [true, false]);
+
+  // Intent: turning on a confirmed off profile whose skill clashes with one already on still previews and writes nothing.
+  const before = files(home, ...agents);
+  assert.deepEqual(api["packdeck.profile.switchPreviewed"]({ name: "Other", enabled: true }), { switched: false });
+  assert.deepEqual(files(home, ...agents), before, "turning on a clashing confirmed profile from the tray wrote nothing");
+  assert.deepEqual(["Daily", "Other"].map((name) => isOn({ api }, name)), [true, false]);
+
+  // packdeck.plugins.check names the projected clash before Other is switched on, and none for an exclusive switch.
+  const checkedOn = await api["packdeck.plugins.check"]({ set: { operations: [{ op: "switch", id: "profile:Other", enabled: true }] }, profile: "Other" }) as { ok: boolean; clashes?: Array<{ name: string; profiles: string[] }> };
+  assert.equal(checkedOn.ok, true);
+  assert.deepEqual(checkedOn.clashes, [{ name: "tdd", profiles: ["Daily", "Other"] }]);
+  const checkedOnly = await api["packdeck.plugins.check"]({ set: { operations: [{ op: "switch", id: "profile:Daily", enabled: false }, { op: "switch", id: "profile:Other", enabled: true }] }, profile: "Other" }) as { ok: boolean; clashes?: Array<{ name: string; profiles: string[] }> };
+  assert.equal(checkedOnly.ok, true);
+  assert.deepEqual(checkedOnly.clashes, []);
+
+  // Once the clashing profile is off, turning the confirmed profile on stays quiet; an unrelated confirmed profile also stays quiet while two others clash.
+  api["packdeck.profile.create"]({ name: "Solo" });
+  api["packdeck.profile.add"]({ name: "Solo", pack: "matt", skill: "grill-with-docs" });
+  await confirm({ api, name: "Solo" });
+  api["packdeck.profile.switch"]({ name: "Other", enabled: true });
+  assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Solo", enabled: true }).switched, true);
+  api["packdeck.profile.switch"]({ name: "Daily", enabled: false });
+  api["packdeck.profile.switch"]({ name: "Other", enabled: false });
+  assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Other", enabled: true }).switched, true);
+  assert.equal(isOn({ api }, "Other"), true);
+  // Exclusive press on Daily turns Other off, leaving no clash, so it stays quiet.
+  assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", exclusive: true }).switched, true);
+  assert.deepEqual(["Daily", "Other", "Solo"].map((name) => isOn({ api }, name)), [true, false, false]);
 });
 
 test("a confirmed profile that uses an installed skill previews when that skill declares a hook or was edited", async (t) => {
