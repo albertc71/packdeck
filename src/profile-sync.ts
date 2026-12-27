@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
+import { isMarketplaceEntryName, parseLink, type LinkSource } from "./link-source.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
 import { canonical, couldNotRead, lostWith, namedFilesDigests, onePerPlace, packParts, readUnderAnyManifest, unreadConfigHides, unreadFor, unreadManifestAdds, unreadMayBe, unreadMayHold, unsearchedFolders, unsearchedHides, within, type ExecPart, type PartKind, type PluginParts, type TextPart, type UnreadConfig, type UnreadPart, type UnreadSettings } from "./plugin-parts.ts";
 import { frontmatter } from "./skills.ts";
@@ -408,6 +409,39 @@ function portableFolderProblem(folder: string, machinePaths: readonly string[] =
   return null;
 }
 
+const GITHUB_SHORTHAND_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:@([A-Za-z0-9_.:/-]+))?$/;
+
+function portableLinkFragment(url: URL, machinePaths: readonly string[]): string {
+  if (url.protocol !== "https:" || !url.hash) return "";
+  let link: LinkSource;
+  try {
+    link = parseLink(url.href);
+  } catch (error) {
+    if (!(error instanceof PackdeckError)) throw error;
+    return "";
+  }
+  if (link.kind === "marketplace") {
+    const entry = url.hash.slice(url.hash.lastIndexOf("#") + 1);
+    return isMarketplaceEntryName(entry) && !isUnsafePortableText(entry, machinePaths) ? `#${entry}` : "";
+  }
+  if (link.kind !== "archive" && link.kind !== "well-known") return "";
+  const { skill } = link;
+  if (skill && (skill === "." || skill === ".." || isUnsafePortableText(skill, machinePaths))) return "";
+  const pieces: string[] = [];
+  if (link.kind === "archive" && link.sha256) pieces.push(`sha256=${link.sha256}`);
+  if (skill) pieces.push(`@${skill}`);
+  return pieces.length ? `#${pieces.join("&")}` : "";
+}
+
+function githubSelectorLink(owner: string, repo: string, at: string): string {
+  // 0.3.0 accepts only full links with a selector. Keep slash-bearing refs inside one
+  // path segment: a tree link could resolve a shorter ref followed by a folder.
+  const base = `https://github.com/${owner}/${repo}@`;
+  const selector = encodeURIComponent(at);
+  // A tag can end in an archive extension. Escape the last dot so Add link treats it as Git.
+  return parseLink(base + selector).kind === "archive" ? base + selector.replace(/\.([^.]+)$/, "%2E$1") : base + selector;
+}
+
 export function sanitizeRemoteSource(
   raw: string,
   machinePaths: readonly string[] = [],
@@ -415,21 +449,24 @@ export function sanitizeRemoteSource(
   const trimmed = raw.trim();
   if (!trimmed || isUnsafePortableText(trimmed, machinePaths)) return null;
 
-  if (/^(?:https?|git|ssh):\/\//i.test(trimmed)) {
+  const urlText = /^github\.com\/[^/]+\/[^/]/i.test(trimmed) ? `https://${trimmed}` : trimmed;
+  if (/^(?:https?|git|ssh):\/\//i.test(urlText)) {
     let parsed: URL;
     try {
-      parsed = new URL(trimmed);
+      parsed = new URL(urlText);
     } catch {
       return null;
     }
     if (parsed.protocol === "file:") return null;
-    // Strip any embedded credentials and query/hash tokens so secrets never leave this computer.
+    // Strip embedded credentials, queries, and unrecognized hash tokens so secrets never leave this computer.
     parsed.username = "";
     parsed.password = "";
     parsed.search = "";
+    const preservedHash = portableLinkFragment(parsed, machinePaths);
     parsed.hash = "";
-    const cleaned = parsed.toString().replace(/\/+$/, "");
-    if (!cleaned || isUnsafePortableText(cleaned, machinePaths)) return null;
+    const cleanedBase = parsed.toString().replace(/\/+$/, "");
+    const cleaned = `${cleanedBase}${preservedHash}`;
+    if (!cleanedBase || isUnsafePortableText(cleaned, machinePaths)) return null;
     const isGithub = parsed.hostname.toLowerCase() === "github.com";
     return { source: cleaned, sourceKind: isGithub ? "github" : "git" };
   }
@@ -442,9 +479,22 @@ export function sanitizeRemoteSource(
     return { source: cleaned, sourceKind: scp[1].toLowerCase() === "github.com" ? "github" : "git" };
   }
 
-  // GitHub owner/repo shorthand.
-  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) {
-    return { source: trimmed, sourceKind: "github" };
+  // The CLI add command ignores queries, fragments and trailing slashes in plain shorthands.
+  const beforeSuffix = trimmed.split(/[?#]/, 1)[0];
+  const shorthand = GITHUB_SHORTHAND_RE.exec(beforeSuffix.includes("@") ? beforeSuffix : beforeSuffix.replace(/\/+$/, ""));
+  if (shorthand) {
+    const [, owner, repo, at] = shorthand;
+    if (owner === "." || owner === ".." || repo === "." || repo === "..") return null;
+    if (at !== undefined) {
+      if (
+        at.startsWith("-") ||
+        at.split("/").some((part) => !part || part === "." || part === "..") ||
+        isUnsafePortableText(at, machinePaths)
+      ) {
+        return null;
+      }
+    }
+    return { source: at === undefined ? `${owner}/${repo}` : githubSelectorLink(owner, repo, at), sourceKind: "github" };
   }
 
   return null;
