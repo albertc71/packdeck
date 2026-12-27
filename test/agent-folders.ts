@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { TestContext } from "node:test";
-import { openEngine } from "../src/engine.ts";
+import { openEngine, type EngineOptions } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { denyRead } from "./deny-read.ts";
@@ -21,7 +21,7 @@ export function closed(folders: string[], check: () => void, deny = denyRead): v
 }
 
 // Every agent folder in a home folder, each with something of its own inside. A closed folder also closes those in it.
-export function agentFolders(t: TestContext, options?: { beforeWrite: (file: string) => void }) {
+export function agentFolders(t: TestContext, options?: Pick<EngineOptions, "beforeWrite" | "registerWithCli" | "runner">) {
   const home = scratchFolder(t, "packdeck-agent-folders-");
   const homes = defaultHomes(home);
   const write = (file: string, text: string) => {
@@ -54,5 +54,26 @@ export function agentFolders(t: TestContext, options?: { beforeWrite: (file: str
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false, ...options });
   return { home, homes, engine, write, skill, snapshot: () => createPanelRequests(engine)["packdeck.snapshot"]() };
 }
+
+export const inside = (folder: string, shut: string[]) => shut.some((other) => folder === other || folder.startsWith(`${other}/`));
+
+// Every file and link outside the closed folders: in the home folder, but for Packdeck's own, and in the plugins Packdeck
+// generates there for agents to load.
+export function filesOf(home: string, shut: string[] = []): Map<string, string> {
+  const files = new Map<string, string>();
+  const walk = (at: string) => {
+    for (const entry of fs.readdirSync(path.join(home, at), { withFileTypes: true })) {
+      const name = path.posix.join(at, entry.name);
+      if (name === ".packdeck" || inside(name, shut)) continue;
+      if (entry.isDirectory()) walk(name);
+      else files.set(name, (entry.isSymbolicLink() ? `link to ${fs.readlinkSync(path.join(home, name))}` : fs.readFileSync(path.join(home, name), "utf8")).replaceAll(home, "~"));
+    }
+  };
+  walk("");
+  if (fs.existsSync(path.join(home, ".packdeck/generated/marketplace"))) walk(".packdeck/generated/marketplace");
+  return files;
+}
+// Restore leaves the plugins Packdeck generated in its own folder, where no agent is told to load them any more.
+export const agentFiles = (home: string, shut?: string[]) => new Map([...filesOf(home, shut)].filter(([name]) => !name.startsWith(".packdeck/")));
 
 export const passesThrough = process.platform === "win32" && "Windows lets a path pass through a folder it may not list";
