@@ -1421,14 +1421,15 @@ test("bounded check: late chmod during final ACL probe, mid-journaling mutations
     assert.deepEqual(strayTemps([homes.claude]), []);
   }
 
-  // No settings change can be published if Packdeck cannot finish the private copy it would need to put those settings back.
+  // No settings change can be published if Packdeck cannot finish the private recovery copy; match it by identity so journal writes are unaffected.
   {
     const { homes, files, v } = makeHomes(t, true);
     const beforeDigest = writeDigest(files.claude);
     const origWriteSync = fs.writeSync;
     let failedBackup = false;
-    t.mock.method(fs, "writeSync", ((...args: unknown[]) => {
-      if (!failedBackup) {
+    t.mock.method(fs, "writeSync", ((...args: [number, ...unknown[]]) => {
+      const file = writtenPath(args[0], [homes.claude]);
+      if (!failedBackup && file && path.basename(file).startsWith(".plugin-backup-")) {
         failedBackup = true;
         throw Object.assign(new Error("ENOSPC backup write"), { code: "ENOSPC" });
       }
