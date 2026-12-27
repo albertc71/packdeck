@@ -1737,6 +1737,16 @@ export function librarySkills(profile: Profile, packs: PackRecord[]): SkillRecor
   return profileSkills({ ...profile, members: profile.members.filter((member) => there.has(member.packId)) }, packs);
 }
 
+// A scan can leave a saved name pointing at two different copies. An off profile then has no reliable inventory,
+// but must not hide the rest of the library. Switching it on still calls profileSkills directly and refuses it.
+export function inventorySkills(profile: Profile, packs: PackRecord[]): SkillRecord[] | undefined {
+  try { return profileSkills(profile, packs); }
+  catch (error) {
+    if (!profile.on && error instanceof PackdeckError) return undefined;
+    throw error;
+  }
+}
+
 // With within, a copy reached through a link from its pack's boundary is never read to compare duplicates; it
 // counts as a different copy.
 export function profileSkills(profile: Profile, packs: PackRecord[], within?: (packId: string) => string): SkillRecord[] {
