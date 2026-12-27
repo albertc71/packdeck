@@ -589,10 +589,18 @@ function collectMcpNames(value: unknown, target: Set<string>): void {
   }
 }
 
-const MANIFEST_ORDER = [".claude-plugin/plugin.json", ".grok-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"];
+const MANIFEST_ORDER = [".claude-plugin/plugin.json", "plugin.json"];
 // MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build): Grok Build uses the first of these that
 // is a file and reads no other manifest, so a plugin with only a Codex manifest goes by its folder's name.
 const GROK_MANIFEST_ORDER = ["plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"];
+// Checked with agy 1.6.4 (plugin validate and plugin list): Antigravity uses these three in order and ignores
+// .claude-plugin, .codex-plugin, .grok-plugin and .cursor-plugin.
+const ANTIGRAVITY_MANIFEST_ORDER = [".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"];
+// DISCOVERABLE_PLUGIN_MANIFEST_PATHS in codex-rs/exec-server-protocol/src/protocol.rs (openai/codex) and
+// find_plugin_manifest_path in codex-rs/utils/plugins/src/plugin_namespace.rs, checked with codex-cli 0.180.0.
+const CODEX_LEGACY_MANIFEST_ORDER = [".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"];
+const CODEX_AGENT_PLUGIN_SCHEMA_PREFIX = "https://agent-plugins.org/schemas/";
+const CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS = new Set(["https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"]);
 
 // Grok deserializes a typed manifest and author, but accepts repeated unknown fields and arbitrary server JSON.
 const GROK_FIELDS = new Set(["name", "version", "description", "author", "homepage", "repository", "license", "keywords",
@@ -614,6 +622,93 @@ function validGrokFields(text: string, fields = GROK_FIELDS): boolean {
 }
 
 type ManifestStatus = "checked" | "rejected" | "unknown";
+
+function inspectCodexManifest(
+  root: string,
+  realRoot: string,
+  warnings: string[],
+  recordUnopened: UnopenedRecorder,
+): { manifest: Record<string, unknown> | null; status: ManifestStatus } {
+  let skipped = false;
+  const rootFile = path.join(root, "plugin.json");
+  const rootProbe = probeLstat(rootFile);
+  if (rootProbe.ok) {
+    if (rootProbe.stat.isSymbolicLink()) {
+      const resolved = resolveWithinPlugin(rootFile, root, realRoot);
+      if (resolved.status === "closed") {
+        recordUnopened(resolved.folder, resolved.error);
+        return { manifest: null, status: "unknown" };
+      }
+      if (resolved.status === "outside") warnings.push("Skipped symlink outside boundary: plugin.json");
+      return { manifest: null, status: "rejected" };
+    }
+    if (!rootProbe.stat.isFile()) return { manifest: null, status: "rejected" };
+    const text = safeReadText(rootFile, realRoot, MAX_JSON_BYTES, warnings, "plugin.json");
+    if (text === null) {
+      skipped = true;
+    } else {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (isRecord(parsed) && typeof parsed.$schema === "string") {
+          if (CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS.has(parsed.$schema)) return { manifest: parsed, status: "checked" };
+          if (parsed.$schema.startsWith(CODEX_AGENT_PLUGIN_SCHEMA_PREFIX)) {
+            warnings.push(`Unsupported Agent Plugins schema in plugin.json: ${parsed.$schema}`);
+            return { manifest: null, status: "rejected" };
+          }
+        }
+      } catch {
+        // Codex treats non-JSON or non-Agent-Plugins root plugin.json as unrelated and falls through.
+      }
+    }
+  } else if (!rootProbe.gone) {
+    recordUnopened(root, rootProbe.error);
+    return { manifest: null, status: "unknown" };
+  }
+
+  for (const rel of CODEX_LEGACY_MANIFEST_ORDER) {
+    const [dir, fileName] = rel.split("/");
+    const dirPath = path.join(root, dir);
+    const dirProbe = probeLstat(dirPath);
+    if (!dirProbe.ok) {
+      if (dirProbe.gone) continue;
+      recordUnopened(root, dirProbe.error);
+      return { manifest: null, status: "unknown" };
+    }
+    if (dirProbe.stat.isSymbolicLink()) {
+      const dirResolved = resolveWithinPlugin(dirPath, root, realRoot);
+      if (dirResolved.status === "closed") {
+        recordUnopened(dirResolved.folder, dirResolved.error);
+        return { manifest: null, status: "unknown" };
+      }
+      if (dirResolved.status === "outside") warnings.push(`Skipped ${dir}/ symlink outside plugin root`);
+      return { manifest: null, status: skipped ? "unknown" : "rejected" };
+    }
+    if (!dirProbe.stat.isDirectory()) return { manifest: null, status: skipped ? "unknown" : "rejected" };
+
+    const filePath = path.join(dirPath, fileName);
+    const fileProbe = probeLstat(filePath);
+    if (!fileProbe.ok) {
+      if (fileProbe.gone) continue;
+      recordUnopened(dirPath, fileProbe.error);
+      return { manifest: null, status: "unknown" };
+    }
+    if (fileProbe.stat.isSymbolicLink()) {
+      const resolved = resolveWithinPlugin(filePath, root, realRoot);
+      if (resolved.status === "closed") {
+        recordUnopened(resolved.folder, resolved.error);
+        return { manifest: null, status: "unknown" };
+      }
+      if (resolved.status === "outside") warnings.push(`Skipped symlink outside boundary: ${rel}`);
+      return { manifest: null, status: skipped ? "unknown" : "rejected" };
+    }
+    if (!fileProbe.stat.isFile()) return { manifest: null, status: skipped ? "unknown" : "rejected" };
+    const text = safeReadText(filePath, realRoot, MAX_JSON_BYTES, warnings, rel);
+    if (text === null) return { manifest: null, status: "unknown" };
+    const manifest = parseJsonRecord(text, warnings, rel);
+    return { manifest, status: skipped ? "unknown" : manifest ? "checked" : "rejected" };
+  }
+  return { manifest: null, status: skipped ? "unknown" : "checked" };
+}
 
 function inspectManifestAt(
   root: string,
@@ -700,7 +795,17 @@ function resolveManifestSubpath(
 function inspectPluginDirectory(
   installPath: string,
   warnings: string[],
-  options: { preloadedManifest?: Record<string, unknown> | null; initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>; manifestOrder?: readonly string[] } = {},
+  options: {
+    preloadedManifest?: Record<string, unknown> | null;
+    initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
+    manifestOrder?: readonly string[];
+    readManifest?: (
+      root: string,
+      realRoot: string,
+      warnings: string[],
+      recordUnopened: UnopenedRecorder,
+    ) => { manifest: Record<string, unknown> | null; status: ManifestStatus };
+  } = {},
 ): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
@@ -740,7 +845,9 @@ function inspectPluginDirectory(
 
   const { manifest, status } = options.preloadedManifest !== undefined
     ? { manifest: options.preloadedManifest, status: "checked" as const }
-    : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
+    : options.readManifest
+      ? options.readManifest(installPath, realRoot, warnings, tracker.record)
+      : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
   const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
 
   const finalized = tracker.finalize();
@@ -1378,9 +1485,11 @@ function scanCodexPlugins(
             probeLstat(path.join(pluginDir, "plugin.json")).ok
             || probeLstat(path.join(pluginDir, ".codex-plugin", "plugin.json")).ok
             || probeLstat(path.join(pluginDir, ".claude-plugin", "plugin.json")).ok
+            || probeLstat(path.join(pluginDir, ".cursor-plugin", "plugin.json")).ok
             || probeLstat(path.join(pluginDir, "SKILL.md")).ok
             || directManifestDirClosed(".codex-plugin")
-            || directManifestDirClosed(".claude-plugin");
+            || directManifestDirClosed(".claude-plugin")
+            || directManifestDirClosed(".cursor-plugin");
           if (directManifest) {
             cachedMap.set(pluginId, { marketplace: marketEntry.name, pluginName: pluginEntry.name, installPath: pluginDir });
             continue;
@@ -1425,6 +1534,7 @@ function scanCodexPlugins(
       || (marketplace && folders.blocked.has(path.join(cacheDir, marketplace))));
     if (cached) {
       const inspected = inspectPluginDirectory(cached.installPath, warnings, {
+        readManifest: inspectCodexManifest,
         ...(cached.versionsError ? { initialUnopened: [{ folder: cached.installPath, error: cached.versionsError }] } : {}),
       });
       manifest = inspected.manifest;
@@ -1730,7 +1840,7 @@ function scanAntigravityPlugins(
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
     if (folder) {
-      const inspected = inspectPluginDirectory(folder, warnings);
+      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: ANTIGRAVITY_MANIFEST_ORDER });
       manifest = inspected.manifest;
       parts = inspected.parts;
       unopenedFolders = inspected.unopenedFolders;
