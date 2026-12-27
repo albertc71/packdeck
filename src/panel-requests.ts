@@ -318,7 +318,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
       const packs = engine.list().packs;
-      const { mcpServers, partSummaries, stashError } = engine.mcpSnapshot();
+      const { mcpServers, partSummaries, unreadPackFiles, stashError } = engine.mcpSnapshot();
       let bindings: ReturnType<typeof engine.bindings> = [];
       let bindingsError = "";
       try { bindings = engine.bindings(); } catch (error) { bindingsError = failure(error); }
@@ -350,6 +350,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         packs,
         installed,
         unopenedFolders: [...unopened.values()],
+        unreadPackFiles,
         hooks,
         subagents,
         mcpServers: mcpServers.map((server) => ({ ...server, reach: mcpReach(server) })),

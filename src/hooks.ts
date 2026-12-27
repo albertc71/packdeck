@@ -1619,6 +1619,8 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
   return { loaded, codexHeld };
 }
 
+export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", "antigravity", "grok"];
+
 // Returns each hook as its pack declares it and what the agents load of them.
 function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
@@ -1662,7 +1664,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
           const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
           approved.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
         }
-        const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
+        const harnesses = [...LIBRARY_HOOK_HARNESSES];
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
         const unsupportedConditions = [
           ...(hook.matcherIssue === "non-string" ? ["non-string matcher"] : []),

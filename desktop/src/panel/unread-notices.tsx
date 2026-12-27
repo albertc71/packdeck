@@ -1,12 +1,13 @@
-// Names each folder Packdeck could not open and each installed SKILL.md it could not read, above what it could.
+// Names each folder Packdeck could not open, each installed SKILL.md it could not read, and each library pack file or
+// folder that keeps parts out of a tab, above what it could.
 import { TriangleAlertIcon } from "@/components/icons"
 
-import { count, keptInPlace, skillFile } from "./model"
-import { usePanel } from "./panel-state"
+import { count, keptInPlace, skillFile, unreadPackFilesForTab, unreadPackTitle } from "./model"
+import { usePanel, type HubTab } from "./panel-state"
 
 const reason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
 
-function UnreadNotice({ label, title, detail, items }: { label: string; title: string; detail: string; items: Array<{ key: string; path: string; code: string; keeps?: string }> }) {
+function UnreadNotice({ label, title, detail, items }: { label: string; title: string; detail: string; items: Array<{ key: string; prefix?: string; path: string; fullPath?: string; code: string; keeps?: string }> }) {
   return (
     <section
       aria-label={label}
@@ -21,7 +22,8 @@ function UnreadNotice({ label, title, detail, items }: { label: string; title: s
         <ul className="mt-1 flex flex-col gap-0.5 text-foreground">
           {items.map((item) => (
             <li key={item.key} className="[overflow-wrap:anywhere]">
-              <span className="font-mono">{item.path}</span>
+              {item.prefix ? <><span className="font-semibold">{item.prefix}</span>{" "}</> : null}
+              <span className="font-mono" title={item.fullPath}>{item.path}</span>
               <span className="text-muted-foreground">{` (${reason(item.code)})${item.keeps ? `, so Packdeck does not move ${item.keeps}` : ""}`}</span>
             </li>
           ))}
@@ -106,5 +108,33 @@ export function UnreadNotices() {
         />
       ) : null}
     </>
+  )
+}
+
+const PACK_TAB_WORDS: Partial<Record<HubTab, { label: string; items: string }>> = {
+  hooks: { label: "Pack hook files Packdeck could not read", items: "hooks" },
+  mcp: { label: "Pack MCP server files Packdeck could not read", items: "MCP servers" },
+  commands: { label: "Pack command files Packdeck could not read", items: "slash commands" },
+  agents: { label: "Pack subagent files Packdeck could not read", items: "subagents" },
+}
+
+export function UnreadPackNotices({ tab }: { tab: HubTab }) {
+  const { state } = usePanel()
+  const words = PACK_TAB_WORDS[tab]
+  const files = unreadPackFilesForTab(state.data?.unreadPackFiles, tab)
+  if (!words || !files.length) return null
+  return (
+    <UnreadNotice
+      label={words.label}
+      title={`${unreadPackTitle(files)}.`}
+      detail={`Any ${words.items} from ${files.length === 1 ? "it" : "them"} are missing here.`}
+      items={files.map((item) => ({
+        key: `${item.packId}\0${item.file}\0${item.is}`,
+        prefix: item.packId,
+        path: item.file,
+        fullPath: item.path,
+        code: item.code,
+      }))}
+    />
   )
 }
