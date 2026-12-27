@@ -31,6 +31,7 @@ import {
   hookStatusLabel,
   hookTagKey,
   selectBatchHookTargets,
+  unreadPackFilesForTab,
 } from "./hub-shared"
 import { oldAgentNames } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type HarnessId, type HookRecord } from "./model"
@@ -162,6 +163,8 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
     set({ hookHarness: "all", hookSource: "all", hookEvent: "all", hookStatus: "all", hookTag: "all" })
   }
 
+  const unreadPack = unreadPackFilesForTab(state.data?.unreadPackFiles, "hooks")
+
   if (!hooks.length) {
     return (
       <Empty className="m-auto max-w-[400px] flex-none">
@@ -169,9 +172,13 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
           <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
             <WebhookIcon />
           </EmptyMedia>
-          <EmptyTitle className="text-[15px] font-semibold">No hooks discovered</EmptyTitle>
+          <EmptyTitle className="text-[15px] font-semibold">
+            {unreadPack.length ? "Pack hook files could not be read" : "No hooks discovered"}
+          </EmptyTitle>
           <EmptyDescription>
-            Packdeck scans hooks and extensions from your coding agent configs and library packs. Add a pack or click Refresh after adding hook configs.
+            {unreadPack.length
+              ? "Restore access or fix those files, then click Re-scan."
+              : "Packdeck scans hooks and extensions from your coding agent configs and library packs. Add a pack or click Refresh after adding hook configs."}
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent className="flex-row flex-wrap justify-center">

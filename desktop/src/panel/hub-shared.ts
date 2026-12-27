@@ -6,7 +6,7 @@ import type { AgentIdentity } from "@/components/harness-icons"
 import { agentName } from "../../../src/harness-registry.ts"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
-import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
+import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord, UnreadPackFile } from "../../../src/types"
 import type { CatalogSkill, HarnessSkillState, InstalledSkill, Member, Pack, PartItem, Profile, Skill, SkillOmission } from "./model"
 import type { HubTab } from "./panel-state"
 
@@ -708,6 +708,26 @@ export const keptByLink = (item: Pick<InstalledSkill, "states">, harness?: Harne
 // count is a section that is never counted.
 export const hubTabShown = (id: HubTab, entries: number | null, open: HubTab, failed: boolean) =>
   id === "skills" || id === "hooks" || id === open || failed || entries !== 0
+
+const TAB_PART_KIND: Partial<Record<HubTab, UnreadPackFile["kinds"][number]>> = {
+  hooks: "hook",
+  agents: "agent",
+  mcp: "server",
+  commands: "command",
+}
+
+// Library pack files or folders that could not be read and may hide items belonging to this catalog tab.
+export function unreadPackFilesForTab(files: readonly UnreadPackFile[] | undefined, tab: HubTab): UnreadPackFile[] {
+  const kind = TAB_PART_KIND[tab]
+  if (!kind || !files?.length) return []
+  return files.filter((item) => item.kinds.includes(kind))
+}
+
+export function unreadPackTitle(files: readonly UnreadPackFile[]): string {
+  const folders = files.filter((item) => item.is === "folder" || item.is === "part-folder").length
+  if (folders === files.length) return `${count(folders, "pack folder")} could not be opened`
+  return `${folders === 0 ? count(files.length, "pack file") : count(files.length, "pack file or folder", "pack files or folders")} could not be read`
+}
 
 export const isUpdatablePack = (pack: Pick<Pack, "id" | "manifestHome" | "builtWithAi" | "source" | "refresh">): boolean =>
   !pack.id.startsWith("installed:") &&

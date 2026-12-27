@@ -51,6 +51,8 @@ const libraryCommandTargets = AGENTS.filter(({ id }) =>
   PACKDECK_WRITES_FOR[id].includes("commands") && RULES[id].commands.support === "loads",
 );
 
+export const LIBRARY_COMMAND_HARNESSES: readonly HarnessId[] = libraryCommandTargets.map(({ id }) => id);
+
 function managedCommandQuarantine(home: string, roots: ReturnType<typeof installedCommandRoots>): EntityQuarantineEntry[] {
   return loadEntityQuarantine(home).filter((entry) => entry.entityKind === "command" && roots.some((spec) =>
     entry.rootId === spec.rootId && entry.packId === spec.packId && entry.id.startsWith(`${spec.rootId}:command:`) &&

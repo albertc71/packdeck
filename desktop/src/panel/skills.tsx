@@ -39,7 +39,7 @@ import { Library } from "./library"
 import { omissionLabel } from "./hub-shared"
 import { McpView } from "./mcp-view"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
-import { ClosedAgentFolders, UnreadNotices } from "./unread-notices"
+import { ClosedAgentFolders, UnreadNotices, UnreadPackNotices } from "./unread-notices"
 import {
   agentList,
   grokOnly,
@@ -55,6 +55,8 @@ import {
   restorable,
   skillSwitchText,
   tagBadgeClass,
+  unreadPackFilesForTab,
+  unreadPackTitle,
   type CatalogSkill,
   type DuplicateStatus,
   type HarnessId,
@@ -91,12 +93,17 @@ export function Skills() {
     () => commands.filter((c) => c.duplicateStatus.status !== "unique" || Boolean(c.skillCollision)).length,
     [commands],
   )
+  const unreadPackFiles = state.data?.unreadPackFiles
+  const unreadIn = (tab: HubTab) => {
+    const files = unreadPackFilesForTab(unreadPackFiles, tab)
+    return files.length ? unreadPackTitle(files) : ""
+  }
   const hubTabs: Array<[HubTab, string, React.ComponentType<{ className?: string }>, number | null, string]> = [
     ["skills", "Skills", LibraryIcon, totalSkills, ""],
-    ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0 ? `${pendingHookApprovals} hooks need approval` : ""],
-    ["agents", "Subagents", BotIcon, subagents.length, ""],
-    ["mcp", "MCP", ServerIcon, mcpServers.length, pendingMcpApprovals > 0 ? `${pendingMcpApprovals} MCP servers need approval` : ""],
-    ["commands", "Commands", CommandIcon, commands.length, commandIssues > 0 ? `${commandIssues} command conflicts` : ""],
+    ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0 ? `${pendingHookApprovals} hooks need approval` : unreadIn("hooks")],
+    ["agents", "Subagents", BotIcon, subagents.length, unreadIn("agents")],
+    ["mcp", "MCP", ServerIcon, mcpServers.length, pendingMcpApprovals > 0 ? `${pendingMcpApprovals} MCP servers need approval` : unreadIn("mcp")],
+    ["commands", "Commands", CommandIcon, commands.length, commandIssues > 0 ? `${commandIssues} command conflicts` : unreadIn("commands")],
     ["native-plugins", "Third-party plugins", PuzzleIcon, null, ""],
     ["instructions", "Instructions", FileIcon, null, ""],
   ]
@@ -127,7 +134,7 @@ export function Skills() {
         aria-label="Catalog sections"
         className="hub-switcher flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-background px-[18px] py-2"
       >
-        {hubTabs.filter(([id, , , n]) => hubTabShown(id, n, hubTab, id === "mcp" && Boolean(state.data?.mcpStashError))).map(([id, label, Icon, n, attention]) => {
+        {hubTabs.filter(([id, , , n]) => hubTabShown(id, n, hubTab, (id === "mcp" && Boolean(state.data?.mcpStashError)) || unreadIn(id) !== "")).map(([id, label, Icon, n, attention]) => {
           const active = hubTab === id
           return (
             <Button
@@ -151,6 +158,7 @@ export function Skills() {
       </div>
       <ClosedAgentFolders />
       {hubTab === "skills" ? <UnreadNotices /> : null}
+      <UnreadPackNotices tab={hubTab} />
       {emptySkills ? (
         <Empty className="m-auto max-w-[380px] flex-none">
           <EmptyHeader>

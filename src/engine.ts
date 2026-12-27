@@ -39,14 +39,14 @@ import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./ha
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
-import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
+import { LIBRARY_HOOK_HARNESSES, readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
-import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
+import { LIBRARY_AGENT_HARNESSES, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
-import { createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
+import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
 import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations } from "./mcp-translate.ts";
-import { libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
+import { LIBRARY_COMMAND_HARNESSES, libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
 import {
   buildTerminalLaunchPreview,
   executeTerminalLaunch,
@@ -65,7 +65,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { couldNotRead, gateFrontMatter, lostWith, packParts, PART_WORDS, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, type ExecPart, type Inventory, type UnreadPart } from "./plugin-parts.ts";
+import { gateFrontMatter, packParts, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
@@ -128,7 +128,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
+import type { AgentId, AgentKind, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -251,6 +251,14 @@ export interface CurrentStateProfilePreview {
   };
   note: string;
 }
+
+// A function, since the modules these come from can load after this one in an import cycle.
+const libraryHarnesses = (): Record<PartKind, readonly HarnessId[]> => ({
+  command: LIBRARY_COMMAND_HARNESSES,
+  agent: LIBRARY_AGENT_HARNESSES,
+  hook: LIBRARY_HOOK_HARNESSES,
+  server: LIBRARY_SERVER_HARNESSES,
+});
 
 export function openEngine(options: EngineOptions) {
   // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
@@ -3351,6 +3359,16 @@ export function openEngine(options: EngineOptions) {
         return true;
       });
     },
+    // The files and folders that keep parts of one kind out of its list, for the same filters that list takes.
+    unreadPackFiles(filters: { kind: PartKind; harness?: HarnessId; sourceKind?: "installed" | "library" | "policy"; agentKind?: AgentKind }): UnreadPackFile[] {
+      if (filters.sourceKind && filters.sourceKind !== "library") return [];
+      if (filters.agentKind && filters.agentKind !== "agent") return [];
+      if (filters.harness && !libraryHarnesses()[filters.kind].includes(filters.harness)) return [];
+      const allowPackageRunners = packageRunnersAllowed(options.home);
+      return loadPacks(options.home)
+        .flatMap((pack) => packParts(packFilesRoot(options.home, pack.id), pack, undefined, { allowPackageRunners }).unreadFiles)
+        .filter((item) => item.kinds.includes(filters.kind));
+    },
     readCommand(id: string): CommandSourceRead {
       return readCommandSource(options.homes, options.home, id);
     },
@@ -3451,37 +3469,26 @@ export function openEngine(options: EngineOptions) {
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
         const read = packParts(filesRoot, pack, inventory, { allowPackageRunners });
-        // A folder Packdeck could not list may hold a plugin it cannot show, so the folder is listed in its place.
-        const unsearched = read.unsearched.map((folder) => ({ kind: "unsearched" as const, packId: pack.id, folder, reason: `${unlistedFolder(folder)}, so what it holds cannot be shown` }));
-        // The files picked here, or all of a whole pack's, that hold a command or subagent but could not be read or used.
-        const ownUnread = new Set<UnreadPart>();
+        const rootOf = (root: string) => path.relative(filesRoot, root).split(path.sep).join("/") || ".";
+        const stem = (name: string) => name.replace(/\.md$/i, "");
+        const picksCommand = (root: string, part: { name: string; file: string }) => (member: ProfileMember) =>
+          member.packId === pack.id &&
+          (member.memberId ? member.memberId === libraryCommandId(pack.id, root, part.file) : member.memberName?.toLowerCase() === stem(part.name).toLowerCase());
+        const picksAgent = (file: string, agentName: string) => (member: ProfileMember) =>
+          member.packId === pack.id &&
+          (member.memberId === `library:${pack.id}:agent:${file}` || member.memberId === file || member.memberName?.toLowerCase() === agentName.toLowerCase());
+        // The members that pick the command or subagent in a file that gave no bytes, which goes by its file's name.
+        const pickedUnread = (root: string, part: UnreadPart): ProfileMember[] =>
+          part.kind === "command" ? profileFilter!.selectedCommands.filter(picksCommand(rootOf(root), part)) : profileFilter!.selectedAgents.filter(picksAgent(part.name, stem(part.name)));
         const partRows = read.flatMap((parts) => {
-          const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
+          const root = rootOf(parts.root);
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : parts.servers.filter((part) => profileFilter!.selectedMcpIds.has(part.id));
-          const commandShown = (part: { name: string; file: string }) => {
-            const cmdName = part.name.replace(/\.md$/i, "");
-            const cmdId = libraryCommandId(pack.id, root, part.file);
-            return isWhole || picks(
-              profileFilter!.selectedCommands,
-              (member) =>
-                member.packId === pack.id &&
-                (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
-            );
-          };
-          const agentShown = (part: { name: string }, agentName: string) => isWhole || picks(
-            profileFilter!.selectedAgents,
-            (member) =>
-              member.packId === pack.id &&
-              (member.memberId === `library:${pack.id}:agent:${part.name}` ||
-                member.memberId === part.name ||
-                member.memberName?.toLowerCase() === agentName.toLowerCase()),
-          );
-          const commands = parts.commands.filter(commandShown);
-          const agents = isWhole ? parts.agents : parts.agents.filter((part) => agentShown(part, frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "")));
-          for (const part of parts.unread) {
-            if (part.kind === "command" ? commandShown(part) : agentShown(part, part.name.replace(/\.md$/i, ""))) ownUnread.add(part);
-          }
+          const commands = isWhole ? parts.commands : parts.commands.filter((part) => picks(profileFilter!.selectedCommands, picksCommand(root, part)));
+          const agents = isWhole
+            ? parts.agents
+            : parts.agents.filter((part) => picks(profileFilter!.selectedAgents, picksAgent(part.name, frontmatter(part.bytes.toString("utf8"), "name") ?? stem(part.name))));
+          if (!isWhole) for (const part of parts.unread) for (const member of pickedUnread(parts.root, part)) met.add(member);
           for (const part of [...hooks, ...servers]) listed.add(part.id);
           const text = [...commands, ...agents].map((part) => ({
             kind: part.kind,
@@ -3495,25 +3502,26 @@ export function openEngine(options: EngineOptions) {
           }));
           return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
         });
-        // A manifest, config or linked folder it could not read is listed too, unless every part picked that it may hold is
-        // shown, or named as one the list cannot show.
+        // Any other file or folder it could not read is listed too, unless every part picked that it may hold is shown, or
+        // named as one the list cannot show. A folder it could not list may hold a plugin it cannot show, so the folder is
+        // listed in its place.
         const missing = profileFilter?.members.filter((member) => member.packId === pack.id && !met.has(member) && !listed.has(member.memberId ?? "")) ?? [];
-        const unread = read.unreadConfigs
-          .map((found) => ({
-            ...found,
-            kinds: found.kinds.filter((kind) => isWhole || missing.some((member) => (member.kind === "mcp" ? "server" : member.kind) === kind && unreadMayHold(found, kind, pack.id, member.memberId))),
-          }))
-          .filter(({ kinds }) => kinds.length > 0)
-          .map((found) => ({
-            ...(found.is === "folder" || found.is === "part-folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.place } : { kind: "unread" as const, packId: pack.id, file: found.place }),
-            reason: `${lostWith(found)} cannot be shown; Packdeck ${couldNotRead(found)}`,
-          }));
-        const unreadTexts = read.flatMap((parts) => parts.unread
-          .filter((part) => ownUnread.has(part) || missing.some((member) => unreadMayBe(part, member)))
-          .map((part) => {
-            const file = path.relative(filesRoot, path.join(parts.root, part.file)).split(path.sep).join("/");
-            return { kind: "unread" as const, packId: pack.id, file, reason: `the ${PART_WORDS[part.kind]} ${part.name} cannot be shown; Packdeck ${couldNotRead({ place: file, error: part.error })}` };
-          }));
+        const lost = read.unreadFiles.filter(({ is }) => is !== "part").flatMap((found) => {
+          const kinds = found.kinds.filter((kind) => isWhole || missing.some((member) => (member.kind === "mcp" ? "server" : member.kind) === kind && unreadMayHold({ ...found, place: found.file }, kind, pack.id, member.memberId)));
+          return kinds.length > 0 ? [{ found, kinds }] : [];
+        });
+        const unsearched = lost.filter(({ found }) => found.unlisted).map(({ found: { file } }) => ({ kind: "unsearched" as const, packId: pack.id, folder: file, reason: `${unlistedFolder(file)}, so what it holds cannot be shown` }));
+        const unread = lost.filter(({ found }) => !found.unlisted).map(({ found, kinds }) => ({
+          ...(found.is === "folder" || found.is === "part-folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.file } : { kind: "unread" as const, packId: pack.id, file: found.file }),
+          reason: unreadPackFileReason(found, kinds),
+        }));
+        // A picked command or subagent under a manifest it could not read stays missing, since that manifest hides it too,
+        // but its own file is known, so no other file may be it.
+        const known = new Set(isWhole ? [] : read.unreadParts.flatMap(({ root, part }) => pickedUnread(root, part)));
+        const unreadTexts = [...new Set(read.unreadParts
+          .filter(({ root, part }) => isWhole || pickedUnread(root, part).length > 0 || missing.some((member) => !known.has(member) && unreadMayBe(part, member)))
+          .map(({ found }) => found))]
+          .map((found) => ({ kind: "unread" as const, packId: pack.id, file: found.file, reason: unreadPackFileReason(found) }));
         return [...partRows, ...unsearched, ...unread, ...unreadTexts];
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so

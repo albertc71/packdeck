@@ -20,6 +20,7 @@ import {
   canAddAgentToProfile,
   entityStateLabel,
   firstToggleableAgentHarness,
+  unreadPackFilesForTab,
 } from "./hub-shared"
 import { oldAgentNames } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type AgentRecord, type HarnessId } from "./model"
@@ -115,6 +116,8 @@ export function AgentsView({ search, setSearch }: { search: string; setSearch: (
     set({ agentHarness: "all", agentSource: "all", agentStatus: "all", agentTag: "all" })
   }
 
+  const unreadPack = unreadPackFilesForTab(state.data?.unreadPackFiles, "agents")
+
   if (!subagents.length) {
     return (
       <Empty className="m-auto max-w-[400px] flex-none">
@@ -122,9 +125,13 @@ export function AgentsView({ search, setSearch }: { search: string; setSearch: (
           <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
             <BotIcon />
           </EmptyMedia>
-          <EmptyTitle className="text-[15px] font-semibold">No subagents or personas discovered</EmptyTitle>
+          <EmptyTitle className="text-[15px] font-semibold">
+            {unreadPack.length ? "Pack subagent files could not be read" : "No subagents or personas discovered"}
+          </EmptyTitle>
           <EmptyDescription>
-            Packdeck discovers subagents and personas across your coding agents and library packs. Add a pack or click Refresh after adding subagent files.
+            {unreadPack.length
+              ? "Restore access or fix those files, then click Re-scan."
+              : "Packdeck discovers subagents and personas across your coding agents and library packs. Add a pack or click Refresh after adding subagent files."}
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent className="flex-row flex-wrap justify-center">
