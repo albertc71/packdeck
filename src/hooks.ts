@@ -69,7 +69,7 @@ import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
-import { parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
+import { extractTomlHookDeclaration, parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
@@ -3746,6 +3746,7 @@ function scanTomlHookFile(
 
   for (let i = 0; i < parsed.length; i += 1) {
     const item = parsed[i];
+    if (opts.harness === "codex" && item.style !== "grok-event-table") continue;
     const kind: HookKind = item.type === "http" || (!item.type && item.url)
       ? "http"
       : item.type === "prompt"
@@ -3762,7 +3763,7 @@ function scanTomlHookFile(
     const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
     const normEvent = displayHookEvent(item.event);
     const grokHookName = grokNames?.get(i);
-    const itemEnforced = Boolean(opts.enforced || item.enforced);
+    const itemEnforced = Boolean(opts.enforced || (opts.harness !== "codex" && item.enforced));
     const reason = opts.policyReason ?? (item.enforced ? "Enforced by policy configuration; cannot be disabled" : undefined);
     const id = makeStableInlineId(opts.rootId, relPath, item.event, identity.idHash.slice(0, 8), opts.seenIds, opts.reservedIds);
     const name = `${normEvent}:${item.matcher || "*"}:${(fullCommand ?? item.url ?? "").trim()}`;
@@ -3778,6 +3779,14 @@ function scanTomlHookFile(
       };
     } else if (opts.allowManagedOnly === null) {
       state = unknownPolicy();
+    } else if (opts.harness === "codex") {
+      state = {
+        harness: "codex",
+        status: "read-only",
+        detail: "Defined in config.toml; edit it there",
+        canToggle: false,
+        mode: "read-only",
+      };
     } else if (opts.suppressedByManagedOnly && opts.allowManagedOnly) {
       state = {
         harness: "grok",
@@ -5267,6 +5276,16 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     reservedIds,
     records,
   });
+  scanTomlHookFile(path.join(homes.codex, "config.toml"), {
+    rootId: "codex",
+    packId: "installed:codex",
+    harness: "codex",
+    relativeBase: homes.codex,
+    state,
+    seenIds,
+    reservedIds,
+    records,
+  });
   scanStandaloneHookDirectory(path.join(homes.codex, "hooks"), {
     rootId: "codex",
     packId: "installed:codex",
@@ -6534,7 +6553,24 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) {
     throw new PackdeckError(`hook source is unreadable or exceeds size limit: ${targetFile}`);
   }
-  const content = fs.readFileSync(resolved, "utf8");
+  const rawContent = fs.readFileSync(resolved, "utf8");
+  const isCodexConfigToml = hook.storage === "inline-toml"
+    && hook.rootId === "codex"
+    && hook.relativePath === "config.toml";
+  let content = rawContent;
+  if (isCodexConfigToml) {
+    const extracted = extractTomlHookDeclaration(rawContent, {
+      event: hook.rawEvent ?? hook.event,
+      groupIndex: hook.groupIndex ?? 0,
+      hookIndex: hook.hookIndex ?? 0,
+      command: hook.command,
+      url: hook.url,
+    });
+    if (extracted === null) {
+      throw new PackdeckError(`${targetFile} no longer contains hook ${hook.name}; rescan hooks and try again`);
+    }
+    content = extracted;
+  }
 
   const inPack = packScript(hook);
   if (inPack) return { hook, content, ...(readScript(inPack.file, [inPack.root], inPack.startsItself) ?? {}) };
