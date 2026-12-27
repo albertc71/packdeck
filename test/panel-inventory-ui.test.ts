@@ -559,3 +559,98 @@ test("Third-party plugins tab shows installed plugins as Unknown with could-not-
     reopenAll();
   }
 });
+
+// Intent: when an agent's own folder cannot be opened, the Instructions tab shows its instruction file as Unreadable
+// with the reason instead of Missing, displays the rules folder warnings, keeps unreadable files visible under Present
+// only while hiding genuinely missing files, and clears warnings after reopen and Refresh.
+test("Instructions tab shows closed agent folders as Unreadable with rules warnings and clears after reopen and Refresh", { skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list") }, async (t) => {
+  const reopeners: Array<() => void> = [];
+  const reopenAll = () => {
+    while (reopeners.length > 0) reopeners.pop()!();
+  };
+  t.after(reopenAll);
+
+  try {
+    const { doc, nav, button } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, ".claude"),
+          codex: path.join(dir, ".codex"),
+          gemini: path.join(dir, ".gemini", "config"),
+          grok: path.join(dir, ".grok"),
+          copilot: path.join(dir, ".copilot"),
+          cursor: path.join(dir, ".cursor"),
+          pi: path.join(dir, ".pi", "agent"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        fs.mkdirSync(path.join(homes.claude, "rules"), { recursive: true });
+        fs.writeFileSync(path.join(homes.claude, "CLAUDE.md"), "# Claude\nKeep tests deterministic.\n");
+        fs.writeFileSync(path.join(homes.claude, "rules", "security.md"), "---\ndescription: Security\n---\nNever log secrets.\n");
+        fs.mkdirSync(path.join(homes.cursor, "rules"), { recursive: true });
+        fs.writeFileSync(path.join(homes.cursor, "rules", "style.mdc"), "---\ndescription: Style\n---\nKeep functions small.\n");
+        fs.mkdirSync(homes.pi, { recursive: true });
+        fs.writeFileSync(path.join(homes.pi, "AGENTS.md"), "# Pi\nCheck edge cases.\n");
+        fs.mkdirSync(homes.codex, { recursive: true });
+        fs.writeFileSync(path.join(homes.codex, "AGENTS.md"), "# Codex\nRun checks before pushing.\n");
+
+        reopeners.push(denyRead(homes.claude));
+        reopeners.push(denyRead(homes.cursor));
+        reopeners.push(denyRead(homes.pi));
+        return { homes };
+      },
+    );
+
+    nav("skills");
+    await waitForDom(doc, "Instructions tab", () => doc.querySelector('[data-focus-key="hub-tab:instructions"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:instructions"]')!.click();
+
+    await waitForDom(doc, "closed Claude instruction warning rendered", () =>
+      doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]')?.textContent?.includes("Could not be read (EACCES)"),
+    );
+
+    const claudeRow = doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]')!;
+    const claudeCells = [...claudeRow.querySelectorAll("td")];
+    assert.match(claudeCells[0]?.textContent ?? "", /Could not be read \(EACCES\)/);
+    assert.equal(claudeCells[3]?.textContent?.trim(), "Unreadable", "closed Claude Weight cell shows Unreadable");
+    assert.equal(claudeCells[4]?.textContent?.trim(), "Unreadable", "closed Claude Status cell shows Unreadable");
+    assert.equal((claudeRow.textContent ?? "").includes("Missing"), false, "closed Claude row must not say Missing");
+
+    const piRow = doc.querySelector('[data-instruction-file="global:pi:AGENTS.md"]')!;
+    const piCells = [...piRow.querySelectorAll("td")];
+    assert.match(piCells[0]?.textContent ?? "", /Could not be read \(EACCES\)/);
+    assert.equal(piCells[3]?.textContent?.trim(), "Unreadable", "closed Pi Weight cell shows Unreadable");
+    assert.equal(piCells[4]?.textContent?.trim(), "Unreadable", "closed Pi Status cell shows Unreadable");
+    assert.equal((piRow.textContent ?? "").includes("Missing"), false, "closed Pi row must not say Missing");
+
+    const grokRow = doc.querySelector('[data-instruction-file="global:grok:AGENTS.md"]')!;
+    const grokCells = [...grokRow.querySelectorAll("td")];
+    assert.equal(grokCells[3]?.textContent?.trim(), "—", "missing Grok Weight cell shows dash");
+    assert.equal(grokCells[4]?.textContent?.trim(), "Missing", "missing Grok Status cell shows Missing");
+
+    const bodyText = doc.body.textContent ?? "";
+    assert.match(bodyText, /Could not read rules folder: ~\/\.claude\/rules \(EACCES\)/);
+    assert.match(bodyText, /Could not read rules folder: ~\/\.cursor\/rules \(EACCES\)/);
+
+    button("Present only").click();
+    await waitForDom(doc, "Present only hides missing Grok row", () => !doc.querySelector('[data-instruction-file="global:grok:AGENTS.md"]'));
+    assert.ok(doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]'), "Present only keeps unreadable Claude row");
+    assert.ok(doc.querySelector('[data-instruction-file="global:pi:AGENTS.md"]'), "Present only keeps unreadable Pi row");
+    assert.ok(doc.querySelector('[data-instruction-file="global:codex:AGENTS.md"]'), "Present only keeps readable Codex row");
+
+    reopenAll();
+    button("Refresh").click();
+
+    await waitForDom(doc, "warnings clear and rules appear after reopen and Refresh", () => {
+      const claude = doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]')?.textContent ?? "";
+      const rule = doc.querySelector('[data-instruction-file="rule:claude:security.md"]');
+      const cursorRule = doc.querySelector('[data-instruction-file="rule:cursor:style.mdc"]');
+      return claude.includes("lines") && !claude.includes("Unreadable") && Boolean(rule) && Boolean(cursorRule) && !(doc.body.textContent ?? "").includes("Could not read rules folder");
+    });
+  } finally {
+    reopenAll();
+  }
+});
