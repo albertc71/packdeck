@@ -240,6 +240,8 @@ An active duplicate is an item that a harness loads more than once, so `packdeck
 - a hook that a pack's skill declares, which Claude Code runs beside your own copy while the skill is in use
 - an old plugin copy in Antigravity
 
+For Antigravity, profile hook deduplication compares by Antigravity's own tool names (such as `run_command` for `Bash`) and leaves hooks Packdeck does not write for Antigravity out of Antigravity omissions.
+
 The Grok Build terminal is switched natively. When a profile is on, Packdeck copies its plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`. When the profile is off, the folder goes and the name moves to `[plugins].disabled`. A `pd-*` plugin that is enabled in Claude Code but not active for Grok is also listed in Grok's `[plugins].disabled`, so Grok never falls through to Claude Code's `enabledPlugins`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
 
 In this section Grok means the Grok Build terminal. There are two ways to stop it loading things twice:
