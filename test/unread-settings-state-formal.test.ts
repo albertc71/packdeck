@@ -243,8 +243,8 @@ test("bounded check: unreadable or invalid agent settings report installed plugi
             assert.equal(grok.state, "off", `${context}: state`);
             assert.equal(grok.stateDetail, "Disabled in config.toml [plugins].disabled", `${context}: detail`);
           } else {
-            assert.equal(grok.state, "on", `${context}: state`);
-            assert.equal(grok.stateDetail, "Present in $GROK_HOME/plugins (not disabled in config.toml)", `${context}: detail`);
+            assert.equal(grok.state, "off", `${context}: state`);
+            assert.equal(grok.stateDetail, "Off by default. Not listed in config.toml [plugins].enabled", `${context}: detail`);
           }
         } else {
           const agy = pluginById(report, "antigravity:agy-companion");

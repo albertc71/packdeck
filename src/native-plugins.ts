@@ -3,15 +3,19 @@
 // writes any file. Config files are parsed locally to locate plugins and MCP server
 // names; credentials, tokens, env values, headers, commands, args, and URLs are never
 // returned or shown.
+import { isUtf8 } from "node:buffer";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
+import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { isGone } from "./skills.ts";
 import { loadPacks, loadProfiles, loadState } from "./store.ts";
-import { assignmentValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
+import { assignmentValue, tomlTableHeaders } from "./toml-edit.ts";
 import type { AgentId, Homes, KeptByPlugin, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
 export type NativePluginAgent = AgentId;
@@ -244,7 +248,11 @@ function resolveWithinPlugin(target: string, installPath: string, realRoot: stri
   return resolveWithinRoots(target, [{ raw: path.resolve(installPath), real: realRoot }]);
 }
 
-function readPluginDir(dir: string, recordUnopened: UnopenedRecorder): fs.Dirent[] | null {
+function grokPathOrder(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a), Buffer.from(b));
+}
+
+function readPluginDir(dir: string, recordUnopened: UnopenedRecorder, compare = (a: string, b: string) => a.localeCompare(b)): fs.Dirent[] | null {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -259,7 +267,7 @@ function readPluginDir(dir: string, recordUnopened: UnopenedRecorder): fs.Dirent
     recordUnopened(dir, closed);
     return null;
   }
-  return entries.sort((a, b) => a.name.localeCompare(b.name)).slice(0, MAX_DIR_ENTRIES);
+  return entries.sort((a, b) => compare(a.name, b.name)).slice(0, MAX_DIR_ENTRIES);
 }
 
 // A failure before we know a plugin's name belongs to the scan, not to a made-up plugin record.
@@ -310,22 +318,36 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
     return probe.ok;
   }
 
+  let firstSkipped: string | undefined;
   function directPlugins(folder: string, home: string, outside: string): Map<string, string> {
     const found = new Map<string, string>();
     if (!inside(folder, [home], outside)) return found;
-    for (const entry of readPluginDir(folder, record) ?? []) {
-      if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
+    const boundary = safeRealPath(folder);
+    // Apply Grok's precedence before the entry cap so a later copy cannot displace the winner.
+    for (const entry of readPluginDir(folder, record, agent === "grok" ? grokPathOrder : undefined) ?? []) {
+      // Grok includes hidden plugins when deciding which directory wins a name collision.
+      if (entry.name.startsWith(".") && agent !== "grok") continue;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
       const plugin = path.join(folder, entry.name);
-      if (!insideBoundary(plugin, folder)) {
+      let target: string | undefined;
+      try {
+        target = fs.realpathSync(plugin);
+      } catch (error) {
+        // A broken link cannot supply a plugin, unlike a directory we are not allowed to inspect.
+        if (agent === "grok" && (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP")) continue;
+      }
+      if (!target || !boundary || !insideRoot(target, [boundary])) {
+        if (agent === "grok") firstSkipped ??= entry.name;
         scan.warnings.push(`${label}: skipped plugin symlink outside plugins/: ${entry.name}`);
         continue;
       }
+      if (agent === "grok" && entry.isSymbolicLink() && safeLstat(target)?.isDirectory() === false) continue;
       found.set(entry.name, plugin);
     }
     return found;
   }
 
-  return { hasChild, inside, directPlugins, record, blocked };
+  return { hasChild, inside, directPlugins, record, blocked, get firstSkipped() { return firstSkipped; } };
 }
 
 function createUnopenedTracker(installPath: string, realRoot: string) {
@@ -428,7 +450,7 @@ function linkedSettingsPath(file: string, boundary: string | string[], warnings:
   return null;
 }
 
-function safeReadText(file: string, boundary: string | string[], maxBytes: number, warnings: string[], label: string, source?: "agent-settings"): string | null {
+function safeReadBytes(file: string, boundary: string | string[], maxBytes: number, warnings: string[], label: string, source?: "agent-settings"): Buffer | null {
   const stat = safeLstat(file);
   if (!stat) return null;
   const linkedSetting = source === "agent-settings" && stat.isSymbolicLink();
@@ -453,7 +475,7 @@ function safeReadText(file: string, boundary: string | string[], maxBytes: numbe
       warnings.push(`Skipped oversized file (${fileStat.size} bytes): ${label}`);
       return null;
     }
-    return fs.readFileSync(target, "utf8");
+    return fs.readFileSync(target);
   } catch (error) {
     const reason = linkedSetting ? ` (${settingsReadReason(error as NodeJS.ErrnoException)})` : "";
     warnings.push(`Could not read ${label}${reason}`);
@@ -462,8 +484,11 @@ function safeReadText(file: string, boundary: string | string[], maxBytes: numbe
 }
 
 function safeReadJson(file: string, boundary: string | string[], warnings: string[], label: string, source?: "agent-settings"): Record<string, unknown> | null {
-  const text = safeReadText(file, boundary, MAX_JSON_BYTES, warnings, label, source);
-  if (text === null) return null;
+  const bytes = safeReadBytes(file, boundary, MAX_JSON_BYTES, warnings, label, source);
+  return bytes && parseJsonRecord(bytes.toString("utf8"), warnings, label);
+}
+
+function parseJsonRecord(text: string, warnings: string[], label: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(text);
     if (!isRecord(parsed)) {
@@ -475,6 +500,10 @@ function safeReadJson(file: string, boundary: string | string[], warnings: strin
     warnings.push(`Invalid JSON in ${label}`);
     return null;
   }
+}
+
+function safeReadText(file: string, boundary: string | string[], maxBytes: number, warnings: string[], label: string, source?: "agent-settings"): string | null {
+  return safeReadBytes(file, boundary, maxBytes, warnings, label, source)?.toString("utf8") ?? null;
 }
 
 function readAgentSettings<T>(
@@ -565,13 +594,36 @@ const MANIFEST_ORDER = [".claude-plugin/plugin.json", ".grok-plugin/plugin.json"
 // is a file and reads no other manifest, so a plugin with only a Codex manifest goes by its folder's name.
 const GROK_MANIFEST_ORDER = ["plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"];
 
+// Grok deserializes a typed manifest and author, but accepts repeated unknown fields and arbitrary server JSON.
+const GROK_FIELDS = new Set(["name", "version", "description", "author", "homepage", "repository", "license", "keywords",
+  "skills", "commands", "agents", "hooks", "mcpServers", "lspServers"]);
+const GROK_AUTHOR_FIELDS = new Set(["name", "email", "url"]);
+
+function validGrokFields(text: string, fields = GROK_FIELDS): boolean {
+  const seen = new Set<string>();
+  for (const { key, span } of jsonObjectEntries(text)) {
+    if (!key.isWellFormed()) return false;
+    if (!fields.has(key)) continue;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (key === "author" && text[span.valueStart] === "{") {
+      if (!validGrokFields(text.slice(span.valueStart, span.valueEnd), GROK_AUTHOR_FIELDS)) return false;
+    } else if (!wellFormedJsonStrings(text, span)) return false;
+  }
+  return true;
+}
+
+type ManifestStatus = "checked" | "rejected" | "unknown";
+
 function inspectManifestAt(
   root: string,
   realRoot: string,
   warnings: string[],
   recordUnopened: UnopenedRecorder,
   order: readonly string[],
-): Record<string, unknown> | null {
+): { manifest: Record<string, unknown> | null; status: ManifestStatus } {
+  // A later manifest can still supply display metadata, but cannot establish Grok's identity if we skipped an earlier one.
+  let skipped = false;
   const candidates = order.map((rel) => {
     const [first, ...rest] = rel.split("/");
     return { dir: rest.length > 0 ? first : undefined, file: path.join(root, first, ...rest), rel };
@@ -580,27 +632,33 @@ function inspectManifestAt(
     if (candidate.dir) {
       const dirPath = path.join(root, candidate.dir);
       const dirProbe = probeLstat(dirPath);
-      if (!dirProbe.ok) continue;
+      if (!dirProbe.ok) {
+        if (!dirProbe.gone) skipped = true;
+        continue;
+      }
       const dirResolved = resolveWithinPlugin(dirPath, root, realRoot);
       if (dirResolved.status === "closed") {
+        skipped = true;
         recordUnopened(dirResolved.folder, dirResolved.error);
         continue;
       }
       if (dirResolved.status === "outside") {
+        skipped = true;
         warnings.push(`Skipped ${candidate.dir}/ symlink outside plugin root`);
         continue;
       }
       if (dirResolved.status !== "inside") continue;
-      const fileProbe = probeLstat(candidate.file);
-      if (!fileProbe.ok) {
-        if (!fileProbe.gone) recordUnopened(dirPath, fileProbe.error);
-        continue;
+    }
+    const fileProbe = probeLstat(candidate.file);
+    if (!fileProbe.ok) {
+      if (!fileProbe.gone) {
+        skipped = true;
+        if (candidate.dir) recordUnopened(path.dirname(candidate.file), fileProbe.error);
       }
-    } else {
-      const fileProbe = probeLstat(candidate.file);
-      if (!fileProbe.ok) continue;
+      continue;
     }
     const resolved = resolveWithinPlugin(candidate.file, root, realRoot);
+    if (resolved.status === "closed" || resolved.status === "outside") skipped = true;
     if (resolved.status === "closed") {
       recordUnopened(resolved.folder, resolved.error);
       continue;
@@ -611,9 +669,17 @@ function inspectManifestAt(
     }
     const found = safeLstat(resolved.realPath);
     if (found && !found.isFile()) continue;
-    return safeReadJson(candidate.file, realRoot, warnings, candidate.rel);
+    const bytes = safeReadBytes(candidate.file, realRoot, MAX_JSON_BYTES, warnings, candidate.rel);
+    if (!bytes) return { manifest: null, status: "unknown" };
+    const text = bytes.toString("utf8");
+    let manifest = parseJsonRecord(text, warnings, candidate.rel);
+    if (manifest && order === GROK_MANIFEST_ORDER && (!isUtf8(bytes) || !validGrokFields(text))) {
+      warnings.push(`Invalid text or duplicate field in ${candidate.rel}`);
+      manifest = null;
+    }
+    return { manifest, status: skipped ? "unknown" : manifest ? "checked" : "rejected" };
   }
-  return null;
+  return { manifest: null, status: skipped ? "unknown" : "checked" };
 }
 
 function resolveManifestSubpath(
@@ -635,7 +701,7 @@ function inspectPluginDirectory(
   installPath: string,
   warnings: string[],
   options: { preloadedManifest?: Record<string, unknown> | null; initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>; manifestOrder?: readonly string[] } = {},
-): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[] } {
+): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
     if (rootProbe.gone) {
@@ -667,11 +733,13 @@ function inspectPluginDirectory(
       manifest: options.preloadedManifest ?? null,
       parts: EMPTY_PARTS(),
       unopenedFolders: finalized.map(({ folder, path: at, code }) => ({ folder, path: at, code })),
+      realRoot,
+      manifestStatus: "unknown",
     };
   }
 
-  const manifest = options.preloadedManifest !== undefined
-    ? options.preloadedManifest
+  const { manifest, status } = options.preloadedManifest !== undefined
+    ? { manifest: options.preloadedManifest, status: "checked" as const }
     : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
   const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
 
@@ -680,6 +748,8 @@ function inspectPluginDirectory(
   return {
     manifest,
     parts,
+    realRoot,
+    manifestStatus: status,
     unopenedFolders: finalized.map(({ folder, path: at, code }) => ({ folder, path: at, code })),
   };
 }
@@ -1409,58 +1479,191 @@ function scanCodexPlugins(
   return results;
 }
 
+// xai-grok-agent/src/plugins/manifest.rs: a malformed manifest rejects the plugin, rather than falling
+// back to its directory. Unknown fields and inline hook and server definitions are allowed.
+function validGrokManifest(manifest: Record<string, unknown>): boolean {
+  const optionalText = (v: unknown) => v == null || typeof v === "string";
+  const strings = (v: unknown) => Array.isArray(v) && v.every((item) => typeof item === "string");
+  const { name, author, keywords } = manifest;
+  return typeof name === "string" && /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(name)
+    && [manifest.version, manifest.description, manifest.homepage, manifest.repository, manifest.license].every(optionalText)
+    && (author == null || (isRecord(author) && [author.name, author.email, author.url].every(optionalText)))
+    && (keywords === undefined || strings(keywords))
+    && [manifest.skills, manifest.commands, manifest.agents].every((value) => optionalText(value) || strings(value));
+}
+
+// In discovery.rs a component directory is enough without a manifest, even if it contains no files.
+function grokConventionName(root: string, folder: string): string | null | undefined {
+  const name = folder.replace(/[^a-zA-Z0-9-]/gu, "-").toLowerCase().replace(/^-+|-+$/g, "");
+  if (!name || name.length > 64) return null;
+  let skipped = false;
+  const has = (relative: string, directory: boolean) => {
+    const resolved = resolveManifestSubpath(root, relative, root);
+    if (resolved.status === "closed" || resolved.status === "outside") skipped = true;
+    if (resolved.status !== "inside") return false;
+    const stat = safeLstat(resolved.realPath);
+    return directory ? stat?.isDirectory() : stat?.isFile();
+  };
+  const found = ["skills", "commands", "agents"].some((dir) => has(dir, true))
+    || [".mcp.json", ".lsp.json", "hooks/hooks.json"].some((file) => has(file, false));
+  return found ? name : skipped ? undefined : null;
+}
+
+// Before import, Grok consults the user's own Claude settings, even when Packdeck manages Claude elsewhere.
+// marketplace.rs strips marketplace suffixes and any false entry for a name wins.
+function grokClaudeSettings({ userHome, claude }: ReturnType<typeof resolveHarnessHomes>, scan: PluginDiscovery): Map<string, boolean> | null {
+  const settings = new Map<string, boolean>();
+  if (!userHome) return settings;
+  const warnings: string[] = [];
+  const original = path.join(userHome, ".claude");
+  const shared = path.relative(claude, original) === "";
+  const label = shared ? "settings.json" : "~/.claude/settings.json";
+  const bytes = safeReadBytes(path.join(original, "settings.json"), userHome, MAX_JSON_BYTES, warnings, label, "agent-settings");
+  if (!bytes) {
+    for (const warning of warnings) {
+      const message = `${shared ? AGENT_LABELS.claude : AGENT_LABELS.grok}: ${warning}`;
+      if (!scan.warnings.includes(message)) scan.warnings.push(message);
+    }
+    if (warnings.length) scan.incomplete = true;
+    return warnings.length ? null : settings;
+  }
+  if (!isUtf8(bytes)) return settings;
+  const enabled = parseJsonRecord(bytes.toString("utf8"), warnings, "settings.json")?.enabledPlugins;
+  if (isRecord(enabled)) {
+    for (const [key, value] of Object.entries(enabled)) {
+      const [name] = key.split("@", 1);
+      if (name && typeof value === "boolean" && settings.get(name) !== false) settings.set(name, value);
+    }
+  }
+  return settings;
+}
+
+function grokSelectors(value: unknown) {
+  const entries = new Set<string>();
+  let dynamic = false;
+  // Grok reads just the strings in each array. Its terminal environment is private and can differ from ours.
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item !== "string") continue;
+      if (item.includes("$")) dynamic = true;
+      else entries.add(item);
+    }
+  }
+  return { entries, dynamic };
+}
+
+function grokPluginSettings(homes: ReturnType<typeof resolveHarnessHomes>, scan: PluginDiscovery) {
+  const { grok: grokHome, userHome } = homes;
+  const file = path.join(grokHome, "config.toml");
+  const boundary = userHome ? [grokHome, userHome] : [grokHome];
+  const { value: parsedConfig, unread } = readAgentSettings("grok", scan, (warnings) => {
+    const bytes = safeReadBytes(file, boundary, MAX_TOML_BYTES, warnings, "config.toml", "agent-settings");
+    if (!bytes) return null;
+    try {
+      return parseToml(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      // Parser errors include source lines, which can contain secrets unrelated to the plugin settings.
+      warnings.push("Could not read the plugin lists in config.toml");
+      return null;
+    }
+  });
+  const config = parsedConfig ?? {};
+  const plugins = isRecord(config.plugins) ? config.plugins : {};
+  const enabled = grokSelectors(plugins.enabled);
+  const disabled = grokSelectors(plugins.disabled);
+  const imported = isRecord(config.claude_compat) && config.claude_compat.imported === true;
+  let claude: Map<string, boolean> | null | undefined;
+
+  function status(name: string, id: string): [NativePluginState, string] {
+    if (unread) return ["unknown", "Could not read config.toml"];
+    if (disabled.entries.has(name) || disabled.entries.has(id)) return ["off", "Disabled in config.toml [plugins].disabled"];
+    const byName = enabled.entries.has(name);
+    // Grok merges Claude settings by name before resolving IDs. An ID alone doesn't suppress the fallback.
+    if (!imported && !byName && claude === undefined) claude = grokClaudeSettings(homes, scan);
+    if (!byName && claude === null) return ["unknown", "Could not check Claude Code’s user plugin settings"];
+    const inherited = byName ? undefined : claude?.get(name);
+    const variable = "A plugin setting in config.toml depends on the terminal environment";
+    if (inherited === false) return enabled.dynamic ? ["unknown", variable] : ["off", "Disabled in Claude Code’s user settings before import"];
+    if (byName || enabled.entries.has(id) || inherited) {
+      if (disabled.dynamic) return ["unknown", variable];
+      return ["on", inherited ? "Enabled in Claude Code’s user settings before import" : "Enabled in config.toml [plugins].enabled"];
+    }
+    return enabled.dynamic ? ["unknown", variable] : ["off", "Off by default. Not listed in config.toml [plugins].enabled"];
+  }
+  return { status, disabled: disabled.entries, remaining: new Set([...disabled.entries, ...enabled.entries]) };
+}
+
 function scanGrokPlugins(
-  grokHome: string,
-  userHome: string,
+  homes: ReturnType<typeof resolveHarnessHomes>,
   state: StateFile,
   scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
+  const grokHome = homes.grok;
   const folders = discoveryFolders("grok", grokHome, scan);
   if (!folders) return results;
-
-  const settingsBoundary = userHome ? [grokHome, userHome] : [grokHome];
-  const configFile = path.join(grokHome, "config.toml");
-  const { value: toml, unread: configUnread } = readAgentSettings("grok", scan, (warnings) =>
-    safeReadText(configFile, settingsBoundary, MAX_TOML_BYTES, warnings, "config.toml", "agent-settings"));
-  const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
-  const disabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "disabled").map((item) => item.value) : []);
-  const enabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "enabled").map((item) => item.value) : []);
-
+  const { status, disabled, remaining } = grokPluginSettings(homes, scan);
   const ownedGrok = new Set(Object.keys(state.grokPlugins ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(grokHome, "plugins");
   const folderMap = folders.directPlugins(pluginsDir, grokHome, "skipped plugins symlink outside GROK_HOME");
 
-  const allIds = new Set<string>([...folderMap.keys(), ...configPlugins.keys(), ...disabledList, ...enabledList]);
-  for (const pluginId of [...allIds].sort((a, b) => a.localeCompare(b))) {
-    const warnings: string[] = [];
+  const roots = new Set<string>();
+  const names = new Set<string>();
+  let unknownEarlierCopy = false;
+  for (const pluginId of new Set([...folderMap.keys(), ...remaining])) {
     const folder = folderMap.get(pluginId) ?? null;
-    const configEntry = configPlugins.get(pluginId);
+    if (!folder && !remaining.has(pluginId)) continue;
+    const warnings: string[] = [];
     let manifest: Record<string, unknown> | null = null;
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
+    let name = pluginId;
+    let stateKind: NativePluginState = "unknown";
+    let stateDetail = "Could not check the plugin folder";
     if (folder) {
       const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: GROK_MANIFEST_ORDER });
-      manifest = inspected.manifest;
-      parts = inspected.parts;
-      unopenedFolders = inspected.unopenedFolders;
-    } else if (!folders.blocked.has(pluginsDir)) {
-      warnings.push("Referenced in config.toml without a folder in $GROK_HOME/plugins");
-    }
-
-    let stateKind: NativePluginState = "unknown";
-    let stateDetail = "Listed in $GROK_HOME/plugins";
-    if (configUnread) {
-      stateDetail = "Could not read config.toml";
-    } else if (disabledList.has(pluginId) || configEntry?.enabled === false) {
-      stateKind = "off";
-      stateDetail = disabledList.has(pluginId) ? "Disabled in config.toml [plugins].disabled" : "Disabled in config.toml";
-    } else if (enabledList.has(pluginId) || configEntry?.enabled === true) {
-      stateKind = "on";
-      stateDetail = enabledList.has(pluginId) ? "Enabled in config.toml [plugins].enabled" : "Enabled in config.toml";
-    } else if (folder) {
-      stateKind = "on";
-      stateDetail = "Present in $GROK_HOME/plugins (not disabled in config.toml)";
+      ({ manifest, parts, unopenedFolders } = inspected);
+      // collect_plugin reserves the canonical path before validating the manifest or resolving name conflicts.
+      const root = inspected.realRoot;
+      const duplicate = root && roots.has(root);
+      if (root) roots.add(root);
+      const convention = root && !manifest && inspected.manifestStatus === "checked" ? grokConventionName(root, pluginId) : null;
+      const uncertain = !root || inspected.manifestStatus === "unknown" || convention === undefined;
+      if (pluginId.startsWith(".") && !manifest && !convention && !uncertain && !warnings.length) continue;
+      name = safeString(manifest?.name, 100) ?? convention ?? pluginId;
+      // PluginId::new hashes the canonical path exactly as the OS spells it, not the ownership key.
+      const id = root ? `user/${createHash("sha256").update(root).digest("hex").slice(0, 8)}/${name}` : null;
+      remaining.delete(name);
+      if (id) remaining.delete(id);
+      if (duplicate) {
+        stateKind = "off";
+        stateDetail = "Grok Build uses an earlier path to this folder";
+      } else if (uncertain || !id) {
+        unknownEarlierCopy = true;
+        stateDetail = "Could not verify the plugin manifest or folder";
+      } else if (manifest ? !validGrokManifest(manifest) : !convention) {
+        stateKind = "off";
+        stateDetail = manifest || inspected.manifestStatus === "rejected" ? "Grok Build rejects this plugin manifest" : "No Grok Build plugin found in this folder";
+      } else if (names.has(name)) {
+        stateKind = "off";
+        stateDetail = "Grok Build uses an earlier copy of this plugin";
+      } else {
+        names.add(name);
+        [stateKind, stateDetail] = status(name, id);
+        if (stateKind === "on" && (unknownEarlierCopy || (folders.firstSkipped && grokPathOrder(folders.firstSkipped, pluginId) < 0))) {
+          stateKind = "unknown";
+          stateDetail = "Could not check whether an earlier folder supplies this plugin";
+        }
+      }
+    } else {
+      if (!folders.blocked.has(pluginsDir)) {
+        stateDetail = "No matching plugin in $GROK_HOME/plugins";
+        warnings.push("Referenced in config.toml without a matching plugin in $GROK_HOME/plugins");
+      }
+      if (disabled.has(pluginId)) {
+        stateKind = "off";
+        stateDetail = "Disabled in config.toml [plugins].disabled";
+      }
     }
 
     const isOwned = folder ? ownedGrok.has(normalizeKeyPath(folder)) : false;
@@ -1473,7 +1676,7 @@ function scanGrokPlugins(
       agent: "grok",
       agentLabel: AGENT_LABELS.grok,
       pluginId,
-      name: safeString(manifest?.name, 100) ?? pluginId,
+      name,
       ...(safeString(manifest?.version, 64) ? { version: safeString(manifest?.version, 64) } : {}),
       ...(safeString(manifest?.description, 240) ? { description: safeString(manifest?.description, 240) } : {}),
       origin: isOwned ? "packdeck-generated" : "third-party",
@@ -1595,7 +1798,7 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
   const rawPlugins = [
     ...scanClaudePlugins(resolved.claude, resolved.userHome, discovery),
     ...scanCodexPlugins(resolved.codex, resolved.userHome, state, discovery),
-    ...scanGrokPlugins(resolved.grok, resolved.userHome, state, discovery),
+    ...scanGrokPlugins(resolved, state, discovery),
     ...scanAntigravityPlugins(resolved.gemini, resolved.userHome, state, discovery),
   ];
 

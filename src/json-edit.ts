@@ -82,12 +82,13 @@ function rootObject(text: string): Span {
   return { open: start, close: matchingBracket(text, start, "{", "}") };
 }
 
-function findKey(text: string, object: Span, key: string): KeySpan | null {
+// JSON.parse has already checked the syntax. Iterate the original spellings because the parsed object
+// retains only the last occurrence of a key, even when two keys use different escapes.
+export function* jsonObjectEntries(text: string, object = rootObject(text)): IterableIterator<{ key: string; span: KeySpan }> {
   let index = object.open + 1;
   while (index < object.close) {
     index = skipSpace(text, index);
-    if (index >= object.close) return null;
-    if (text[index] === "}") return null;
+    if (index >= object.close || text[index] === "}") return;
     if (text[index] !== '"') throw new Error("expected a key");
     const keyStart = index;
     const parsed = readString(text, index);
@@ -95,10 +96,25 @@ function findKey(text: string, object: Span, key: string): KeySpan | null {
     if (text[index] !== ":") throw new Error("expected a colon");
     const valueStart = skipSpace(text, index + 1);
     const valueEnd = skipValue(text, valueStart);
-    if (parsed.value === key) return { keyStart, valueStart, valueEnd };
+    yield { key: parsed.value, span: { keyStart, valueStart, valueEnd } };
     index = skipSpace(text, valueEnd);
     if (text[index] === ",") index += 1;
   }
+}
+
+// JSON.parse accepts unpaired surrogate escapes, unlike decoders that require Unicode scalar values.
+export function wellFormedJsonStrings(text: string, { valueStart, valueEnd }: KeySpan): boolean {
+  for (let i = valueStart; i < valueEnd; i++) {
+    if (text[i] !== '"') continue;
+    const { value, end } = readString(text, i);
+    if (!value.isWellFormed()) return false;
+    i = end - 1;
+  }
+  return true;
+}
+
+function findKey(text: string, object: Span, key: string): KeySpan | null {
+  for (const entry of jsonObjectEntries(text, object)) if (entry.key === key) return entry.span;
   return null;
 }
 
