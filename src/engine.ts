@@ -122,6 +122,8 @@ import {
   writeProfiles,
   saveSwitches,
   scanInstalled,
+  collectingSettingsErrors,
+  type LibraryReads,
   LinkedSkillKept,
   StopNotConfirmed,
   withoutGoneSkills,
@@ -2888,11 +2890,13 @@ export function openEngine(options: EngineOptions) {
       const { homes, all, specs } = registry(baseHomes, true);
       return harnessReports({ ...homes, skillRoots: all }, specs);
     },
-    installed(filters?: { harness?: string; status?: string }, unopened?: DiscoverOptions["unopened"]): InstalledSkillView[] {
+    installed(filters?: { harness?: string; status?: string }, unopened?: DiscoverOptions["unopened"], library?: LibraryReads): InstalledSkillView[] {
       const skills = scanInstalled(options.homes, options.home, { unopened });
       // Only a caller told which folders could not be opened goes on without them.
-      const absent = unopened ? whileShowing(() => absentAgents(options.homes)) : absentAgents(options.homes);
-      let items = buildInstalledInventory(options.homes, options.home, skills, absent);
+      let items = collectingSettingsErrors(library, () => {
+        const absent = unopened ? whileShowing(() => absentAgents(options.homes)) : absentAgents(options.homes);
+        return buildInstalledInventory(options.homes, options.home, skills, absent);
+      });
       if (filters?.harness && filters.harness !== "all") {
         items = items.filter((item) => item.harnesses.includes(filters.harness as HarnessId));
       }

@@ -104,6 +104,7 @@ export type Snapshot = {
   installed?: InstalledSkill[]
   unopenedFolders?: UnopenedFolder[]
   unreadPackFiles?: UnreadPackFile[]
+  settingsError?: string
   hooks?: HookRecord[]
   subagents?: AgentRecord[]
   mcpServers?: McpSourceRead["mcp"][]

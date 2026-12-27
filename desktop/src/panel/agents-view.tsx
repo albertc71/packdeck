@@ -39,7 +39,7 @@ function matchesAgentStatus(agent: AgentRecord, harness: string, status: AgentSt
   if (status === "duplicate") return agent.duplicateStatus.status !== "unique"
   const relevant = harness === "all" ? agent.states : agent.states.filter((s) => s.harness === harness)
   if (status === "on") return agentIsOn(agent) && (harness === "all" || relevant.some((s) => s.status === "on"))
-  return !agentIsOn(agent) || relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined")
+  return relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined")
 }
 
 function DuplicateBadge({ agent }: { agent: AgentRecord }) {

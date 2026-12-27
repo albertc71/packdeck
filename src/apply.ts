@@ -16,7 +16,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
@@ -5529,7 +5529,7 @@ function desiredPlugins(
 export function discoverTakeovers(
   homes: Homes,
   packs: PackRecord[],
-  read = readIf,
+  read = settingsText,
   checkSettings = settingsRead,
 ): StateFile["takeovers"] {
   const found: StateFile["takeovers"] = [];
@@ -5547,7 +5547,7 @@ export function discoverTakeovers(
     const parsed = JSON.parse(text);
     if (parsed === null) throw new Error("expected a JSON object");
     return Object.keys(parsed[key] ?? {});
-  });
+  }, () => []);
   if (!homes.inactiveAgents?.includes("claude")) {
     for (const id of keys(path.join(homes.claude, "settings.json"), "enabledPlugins")) add("claude", id);
     // Packdeck never writes Claude Code's installed_plugins.json, even during a switch.
@@ -5556,7 +5556,7 @@ export function discoverTakeovers(
   if (!homes.inactiveAgents?.includes("codex")) {
     const file = path.join(homes.codex, "config.toml");
     // The iterator decodes quoted headers lazily, so reading the text alone can miss a parse failure.
-    for (const header of settingsRead(file, () => [...tomlTableHeaders(read(file))])) {
+    for (const header of settingsRead(file, () => [...tomlTableHeaders(read(file))], () => [])) {
       const match = /^\[plugins\."([^"]+)"\]$/.exec(header);
       if (match) add("codex", match[1]);
     }
