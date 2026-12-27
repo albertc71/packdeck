@@ -22,6 +22,18 @@ export class PackdeckError extends Error {
 // Refused only because the skill's folder links to another skill: the person may ask for the same switch anyway.
 export class LinkedSkillKept extends PackdeckError {}
 
+export function settingsRead<T>(file: string, read: () => T): T {
+  try { return read(); }
+  catch (error) {
+    if (error instanceof PackdeckError) throw error;
+    // A JSON parser can quote part of the settings, including credentials, in its error.
+    const reason = error instanceof SyntaxError ? `invalid JSON${error.message.match(/ \(line \d+ column \d+\)$/)?.[0] ?? ""}`
+      : error instanceof Error ? error.message : String(error);
+    const named = reason.includes(file) ? path.basename(file) : file;
+    throw new PackdeckError(`${named} could not be read: ${reason}`, { cause: error });
+  }
+}
+
 // A file system error's message holds the path it failed on. A draft step names what it was doing and the system's
 // error code instead, since a draft's paths may hold names a request never shows.
 export function fileStep<T>(operation: string, run: () => T): T {
