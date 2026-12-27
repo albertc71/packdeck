@@ -95,6 +95,7 @@ export function rebuildReads(
     ...programFolders.map((folder) => ({ path: folder, why: "only its links are resolved, to tell equal hooks apart", itself: true as const })),
     ...shells.map((file) => ({ path: file, why: "only looked for, to tell whether Git Bash starts Claude Code's hooks", itself: true as const })),
     { path: path.join(homes.packdeck, ".plugin-write.json"), why: "the journal of a write that is still running" },
+    { path: path.join(homes.packdeck, ".plugin-waiting.json"), why: "what a write still owes in an agent's folder that closed, which the next write looks at" },
   ];
   return {
     files: [...new Set(files)],

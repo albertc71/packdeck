@@ -358,7 +358,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
   }
 
   for (const hook of hooks) {
-    const hookTags = tags[hookTagKey(hook.id)] ?? []
+    const hookTags = tags[hookTagKey(hook)] ?? []
     const harnessNames = hook.harnesses.map((h) => labels[h] ?? h).join(", ")
     allItems.push({
       id: `hook:${hook.id}`,

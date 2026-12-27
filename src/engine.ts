@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -29,7 +29,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, couldNotOpen, foldersToLeaveOut, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -39,14 +39,14 @@ import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./ha
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
-import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
+import { LIBRARY_HOOK_HARNESSES, readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
-import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
+import { LIBRARY_AGENT_HARNESSES, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
-import { createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
+import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
 import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations } from "./mcp-translate.ts";
-import { libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
+import { LIBRARY_COMMAND_HARNESSES, libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
 import {
   buildTerminalLaunchPreview,
   executeTerminalLaunch,
@@ -65,7 +65,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { couldNotRead, gateFrontMatter, lostWith, packParts, PART_WORDS, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, type ExecPart, type Inventory, type UnreadPart } from "./plugin-parts.ts";
+import { gateFrontMatter, packParts, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
@@ -128,7 +128,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
+import type { AgentId, AgentKind, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -146,7 +146,7 @@ import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
 import { createShownChecks } from "./shown-checks.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
-import { onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
+import { onChangedWhileWaiting, onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { ANTIGRAVITY_SENDS, findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
@@ -193,6 +193,21 @@ export type SendStage = "starting" | "waiting" | "checking";
 // in one batch is kept.
 function mergeTags(existing: string[], add: string[], remove: Set<string> = new Set()): string[] {
   return normalizeTags([...existing.filter((item) => !remove.has(item.toLowerCase())), ...add]);
+}
+
+// An older tag holds only the id, so keep the association visible at the first matching scan. Never fall back to
+// that id on later reads: a different command can take it, even while the tagged command is still in the file.
+function bindHookTags(tags: Record<string, string[]>, hooks: HookRecord[]): Map<string, string> {
+  const keys = new Map<string, string>();
+  for (const { id, tagKey } of hooks) {
+    if (!tagKey) continue;
+    const legacy = `hook:${id}`;
+    keys.set(legacy, tagKey);
+    if (!tags[legacy]) continue;
+    tags[tagKey] = mergeTags(tags[tagKey] ?? [], tags[legacy]);
+    delete tags[legacy];
+  }
+  return keys;
 }
 
 function sha256(text: string): string {
@@ -252,6 +267,14 @@ export interface CurrentStateProfilePreview {
   note: string;
 }
 
+// A function, since the modules these come from can load after this one in an import cycle.
+const libraryHarnesses = (): Record<PartKind, readonly HarnessId[]> => ({
+  command: LIBRARY_COMMAND_HARNESSES,
+  agent: LIBRARY_AGENT_HARNESSES,
+  hook: LIBRARY_HOOK_HARNESSES,
+  server: LIBRARY_SERVER_HARNESSES,
+});
+
 export function openEngine(options: EngineOptions) {
   // The CLI and the desktop app both open the engine here, before any draft step: a failure names the step and its
   // system code, never the home folder's path.
@@ -274,7 +297,16 @@ export function openEngine(options: EngineOptions) {
     options.allowRoots = current.allowRoots;
   };
   refreshAgents();
-  onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
+  // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
+  const closedFolders = (homes: Homes = registry().homes) => {
+    const agents = foldersToLeaveOut(options.home, homes);
+    return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
+  };
+  onWithdrawnRecovery(options.home, (withheld) => {
+    const { agents, subagents } = closedFolders(options.homes);
+    return leavingOut([...agents, ...subagents], () => refreshAfterWithdrawal(options.home, options, withheld));
+  }, (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
+  onChangedWhileWaiting(options.home, (book) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => keepStoppedWrite(options.home, options, book)));
   const promptCopies = () => pluginEffects(options.home).prompts;
   // The person's own copies of the texts a Send adds to a request are shown with it, and its sha256 covers them, so a
   // Send carries no text the person was not shown. Only some requests may go to Antigravity, which takes its own text.
@@ -586,6 +618,15 @@ export function openEngine(options: EngineOptions) {
     refreshAgents();
     return run();
   }, onTrouble, beforeRecovery);
+  // A caller with an old hook reference can still set or batch-edit its tags. The panel sends the key of the
+  // displayed declaration directly, so a settings change between display and save cannot redirect the edit. An older tag
+  // no snapshot has bound yet is bound before either edit, or the next snapshot would bring back what the edit cleared.
+  const tagKeys = (keys: string[], tags: Record<string, string[]>) => {
+    const older = (key: string) => /^hook:(?!settings:)[^:]+:/.test(key);
+    if (!keys.some(older) && !(keys.some((key) => key.startsWith("hook:settings:")) && Object.keys(tags).some(older))) return keys;
+    const bound = bindHookTags(tags, scanHooks(options.homes, options.home));
+    return keys.map((key) => bound.get(key) ?? key);
+  };
   const shownDraft = <T,>(result: T): T => mutedReport(result, pluginEffects(options.home).off);
   // A pasted reply and a sent one meet these same steps; only a Send passes the record the draft keeps of it.
   const checkDraft = (id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: SendRecord) => {
@@ -832,11 +873,12 @@ export function openEngine(options: EngineOptions) {
       }
       return null;
     },
-    notices: (files) => [
+    // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
+    notices: (files) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => [
       ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
       ...stillActive(options.home, undoneHomes(), loadApprovals(options.home)),
-    ],
+    ]),
   });
   const crewEnv = options.crewEnv ?? process.env;
   const crewHome = baseHomes.userHome ?? os.homedir();
@@ -967,25 +1009,23 @@ export function openEngine(options: EngineOptions) {
       input.signal?.removeEventListener("abort", cancel);
     }
   };
-  const couldNotOpen = (folder: ClosedFolder) => `Packdeck could not open ${folder.path} (${folder.error.code})`;
-  // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
-  const closedFolders = () => {
-    const { homes } = registry();
-    const agents = closedAgentFolders(homes);
-    return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
-  };
   // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
   // folder or one of its subagents' is closed, and say so for each folder they left out. The result a receipt keeps is
   // this one, so it names the folders too.
-  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome) => {
-    const { agents, subagents } = closedFolders();
+  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
     const closed = [...agents, ...subagents];
     if (!closed.length) return run(closed);
-    const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}`);
+    const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}${folder.record ? ` If it will not come back, move ${folder.record} elsewhere, and Packdeck goes on without it.` : ""}`);
     return name(leavingOut(closed, () => run(closed)), [...lines(agents, outcome), ...lines(subagents, subagentOutcome)]);
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
+  // A hook, subagent, command or tool server switch, and a yes given or taken back, leave out only a folder that is gone or
+  // replaced: a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the line says
+  // what refreshes a pack's part instead.
+  const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named,
+    "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again or, for a pack's hook or tool server, switch its profile off and on.",
+    undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record), subagents: [] });
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
@@ -1011,7 +1051,7 @@ export function openEngine(options: EngineOptions) {
     const folder = closedRoot(packId);
     if (folder) throw new PackdeckError(`${couldNotOpen(folder)}, so it cannot switch the skills in it`);
   };
-  const leftOutFolders = () => closedAgentFolders(options.homes).filter((folder) => isLeftOut(folder.path));
+  const leftOutFolders = () => foldersToLeaveOut(options.home, options.homes).filter((folder) => isLeftOut(folder.path));
   const unseen = () => leftOutFolders().map((folder) => `; ${couldNotOpen(folder)}`).join("");
   const notFound = (harness: HarnessId) => {
     const spec = HARNESSES.find((item) => item.id === harness);
@@ -2745,7 +2785,7 @@ export function openEngine(options: EngineOptions) {
           const leftOut: string[] = [];
           try {
             // apply() wrote the profiles back while the folders were still moved.
-            leavingOut(closedAgentFolders(options.homes), () => {
+            leavingOut(foldersToLeaveOut(options.home, options.homes), () => {
               scanInstalled(options.homes, options.home);
               writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, options.homes, { only: changed, leftOut });
             });
@@ -3159,19 +3199,28 @@ export function openEngine(options: EngineOptions) {
           ((member.kind === "hook" || member.kind === "mcp") && member.memberId !== undefined && removedIds.has(member.memberId)),
         ),
       );
-      const refreshed = refreshWithdrawnApprovals(
+      const refreshed = besideLost(() => refreshWithdrawnApprovals(
         options,
         kept,
         holds,
         `Packdeck turned off package runners and withdrew ${removed.length} approval(s), but could not refresh the agents' copies`,
-      );
+      ));
       return { packageRunners: next, ...refreshed };
     },
+    bindSettingsHookTags(hooks: HookRecord[], tags: Record<string, string[]>) {
+      if (!hooks.some((hook) => hook.tagKey && tags[`hook:${hook.id}`])) return tags;
+      return locked(() => {
+        const current = loadTags(options.home);
+        bindHookTags(current, hooks);
+        saveTags(options.home, current);
+        return current;
+      });
+    },
     setTags(key: string, tags: string[]) {
-      const k = key.trim();
-      if (!k || k !== key) throw new PackdeckError("invalid skill key");
+      if (!key || key.trim() !== key) throw new PackdeckError("invalid skill key");
       if (!Array.isArray(tags)) throw new PackdeckError("tags must be a list");
       const current = loadTags(options.home);
+      const [k] = tagKeys([key], current);
       const normalized = normalizeTags(tags);
       if (normalized.length > 0) current[k] = normalized;
       else delete current[k];
@@ -3182,9 +3231,9 @@ export function openEngine(options: EngineOptions) {
     batchTags(keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) {
       if (!Array.isArray(keys)) throw new PackdeckError("keys must be a list");
       if (keys.some((key) => typeof key !== "string" || !key || key.trim() !== key)) throw new PackdeckError("invalid skill key");
-      const uniqueKeys = [...new Set(keys)];
-      if (uniqueKeys.length === 0) throw new PackdeckError("select at least one skill");
+      if (keys.length === 0) throw new PackdeckError("select at least one skill");
       const current = loadTags(options.home);
+      const uniqueKeys = [...new Set(tagKeys(keys, current))];
       if (ops.set !== undefined) {
         if (!Array.isArray(ops.set)) throw new PackdeckError("tags must be a list");
         const normalized = normalizeTags(ops.set);
@@ -3351,6 +3400,16 @@ export function openEngine(options: EngineOptions) {
         return true;
       });
     },
+    // The files and folders that keep parts of one kind out of its list, for the same filters that list takes.
+    unreadPackFiles(filters: { kind: PartKind; harness?: HarnessId; sourceKind?: "installed" | "library" | "policy"; agentKind?: AgentKind }): UnreadPackFile[] {
+      if (filters.sourceKind && filters.sourceKind !== "library") return [];
+      if (filters.agentKind && filters.agentKind !== "agent") return [];
+      if (filters.harness && !libraryHarnesses()[filters.kind].includes(filters.harness)) return [];
+      const allowPackageRunners = packageRunnersAllowed(options.home);
+      return loadPacks(options.home)
+        .flatMap((pack) => packParts(packFilesRoot(options.home, pack.id), pack, undefined, { allowPackageRunners }).unreadFiles)
+        .filter((item) => item.kinds.includes(filters.kind));
+    },
     readCommand(id: string): CommandSourceRead {
       return readCommandSource(options.homes, options.home, id);
     },
@@ -3451,37 +3510,26 @@ export function openEngine(options: EngineOptions) {
         const native = takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
         const isWhole = !profileFilter || profileFilter.wholePackIds.has(pack.id);
         const read = packParts(filesRoot, pack, inventory, { allowPackageRunners });
-        // A folder Packdeck could not list may hold a plugin it cannot show, so the folder is listed in its place.
-        const unsearched = read.unsearched.map((folder) => ({ kind: "unsearched" as const, packId: pack.id, folder, reason: `${unlistedFolder(folder)}, so what it holds cannot be shown` }));
-        // The files picked here, or all of a whole pack's, that hold a command or subagent but could not be read or used.
-        const ownUnread = new Set<UnreadPart>();
+        const rootOf = (root: string) => path.relative(filesRoot, root).split(path.sep).join("/") || ".";
+        const stem = (name: string) => name.replace(/\.md$/i, "");
+        const picksCommand = (root: string, part: { name: string; file: string }) => (member: ProfileMember) =>
+          member.packId === pack.id &&
+          (member.memberId ? member.memberId === libraryCommandId(pack.id, root, part.file) : member.memberName?.toLowerCase() === stem(part.name).toLowerCase());
+        const picksAgent = (file: string, agentName: string) => (member: ProfileMember) =>
+          member.packId === pack.id &&
+          (member.memberId === `library:${pack.id}:agent:${file}` || member.memberId === file || member.memberName?.toLowerCase() === agentName.toLowerCase());
+        // The members that pick the command or subagent in a file that gave no bytes, which goes by its file's name.
+        const pickedUnread = (root: string, part: UnreadPart): ProfileMember[] =>
+          part.kind === "command" ? profileFilter!.selectedCommands.filter(picksCommand(rootOf(root), part)) : profileFilter!.selectedAgents.filter(picksAgent(part.name, stem(part.name)));
         const partRows = read.flatMap((parts) => {
-          const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
+          const root = rootOf(parts.root);
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : parts.servers.filter((part) => profileFilter!.selectedMcpIds.has(part.id));
-          const commandShown = (part: { name: string; file: string }) => {
-            const cmdName = part.name.replace(/\.md$/i, "");
-            const cmdId = libraryCommandId(pack.id, root, part.file);
-            return isWhole || picks(
-              profileFilter!.selectedCommands,
-              (member) =>
-                member.packId === pack.id &&
-                (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
-            );
-          };
-          const agentShown = (part: { name: string }, agentName: string) => isWhole || picks(
-            profileFilter!.selectedAgents,
-            (member) =>
-              member.packId === pack.id &&
-              (member.memberId === `library:${pack.id}:agent:${part.name}` ||
-                member.memberId === part.name ||
-                member.memberName?.toLowerCase() === agentName.toLowerCase()),
-          );
-          const commands = parts.commands.filter(commandShown);
-          const agents = isWhole ? parts.agents : parts.agents.filter((part) => agentShown(part, frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "")));
-          for (const part of parts.unread) {
-            if (part.kind === "command" ? commandShown(part) : agentShown(part, part.name.replace(/\.md$/i, ""))) ownUnread.add(part);
-          }
+          const commands = isWhole ? parts.commands : parts.commands.filter((part) => picks(profileFilter!.selectedCommands, picksCommand(root, part)));
+          const agents = isWhole
+            ? parts.agents
+            : parts.agents.filter((part) => picks(profileFilter!.selectedAgents, picksAgent(part.name, frontmatter(part.bytes.toString("utf8"), "name") ?? stem(part.name))));
+          if (!isWhole) for (const part of parts.unread) for (const member of pickedUnread(parts.root, part)) met.add(member);
           for (const part of [...hooks, ...servers]) listed.add(part.id);
           const text = [...commands, ...agents].map((part) => ({
             kind: part.kind,
@@ -3495,25 +3543,26 @@ export function openEngine(options: EngineOptions) {
           }));
           return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
         });
-        // A manifest, config or linked folder it could not read is listed too, unless every part picked that it may hold is
-        // shown, or named as one the list cannot show.
+        // Any other file or folder it could not read is listed too, unless every part picked that it may hold is shown, or
+        // named as one the list cannot show. A folder it could not list may hold a plugin it cannot show, so the folder is
+        // listed in its place.
         const missing = profileFilter?.members.filter((member) => member.packId === pack.id && !met.has(member) && !listed.has(member.memberId ?? "")) ?? [];
-        const unread = read.unreadConfigs
-          .map((found) => ({
-            ...found,
-            kinds: found.kinds.filter((kind) => isWhole || missing.some((member) => (member.kind === "mcp" ? "server" : member.kind) === kind && unreadMayHold(found, kind, pack.id, member.memberId))),
-          }))
-          .filter(({ kinds }) => kinds.length > 0)
-          .map((found) => ({
-            ...(found.is === "folder" || found.is === "part-folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.place } : { kind: "unread" as const, packId: pack.id, file: found.place }),
-            reason: `${lostWith(found)} cannot be shown; Packdeck ${couldNotRead(found)}`,
-          }));
-        const unreadTexts = read.flatMap((parts) => parts.unread
-          .filter((part) => ownUnread.has(part) || missing.some((member) => unreadMayBe(part, member)))
-          .map((part) => {
-            const file = path.relative(filesRoot, path.join(parts.root, part.file)).split(path.sep).join("/");
-            return { kind: "unread" as const, packId: pack.id, file, reason: `the ${PART_WORDS[part.kind]} ${part.name} cannot be shown; Packdeck ${couldNotRead({ place: file, error: part.error })}` };
-          }));
+        const lost = read.unreadFiles.filter(({ is }) => is !== "part").flatMap((found) => {
+          const kinds = found.kinds.filter((kind) => isWhole || missing.some((member) => (member.kind === "mcp" ? "server" : member.kind) === kind && unreadMayHold({ ...found, place: found.file }, kind, pack.id, member.memberId)));
+          return kinds.length > 0 ? [{ found, kinds }] : [];
+        });
+        const unsearched = lost.filter(({ found }) => found.unlisted).map(({ found: { file } }) => ({ kind: "unsearched" as const, packId: pack.id, folder: file, reason: `${unlistedFolder(file)}, so what it holds cannot be shown` }));
+        const unread = lost.filter(({ found }) => !found.unlisted).map(({ found, kinds }) => ({
+          ...(found.is === "folder" || found.is === "part-folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.file } : { kind: "unread" as const, packId: pack.id, file: found.file }),
+          reason: unreadPackFileReason(found, kinds),
+        }));
+        // A picked command or subagent under a manifest it could not read stays missing, since that manifest hides it too,
+        // but its own file is known, so no other file may be it.
+        const known = new Set(isWhole ? [] : read.unreadParts.flatMap(({ root, part }) => pickedUnread(root, part)));
+        const unreadTexts = [...new Set(read.unreadParts
+          .filter(({ root, part }) => isWhole || pickedUnread(root, part).length > 0 || missing.some((member) => !known.has(member) && unreadMayBe(part, member)))
+          .map(({ found }) => found))]
+          .map((found) => ({ kind: "unread" as const, packId: pack.id, file: found.file, reason: unreadPackFileReason(found) }));
         return [...partRows, ...unsearched, ...unread, ...unreadTexts];
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
@@ -3870,54 +3919,54 @@ export function openEngine(options: EngineOptions) {
       apply: (...args: Parameters<typeof engine.plugins.apply>) => locked(() => engine.plugins.apply(...args)),
       undo: (...args: Parameters<typeof engine.plugins.undo>) => locked(() => engine.plugins.undo(...args)),
     },
-    allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => engine.allowPart(...args)),
+    allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => besideLost(() => engine.allowPart(...args))),
     denyPart: (...args: Parameters<typeof engine.denyPart>) => {
       let trouble: string | null = null;
-      const result = locked(() => engine.denyPart(...args), (error) => { trouble = error instanceof Error ? error.message : String(error); });
+      const result = locked(() => besideLost(() => engine.denyPart(...args)), (error) => { trouble = error instanceof Error ? error.message : String(error); });
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
-      const result = engine.toggleHook(...args);
+      const result = besideLost(() => engine.toggleHook(...args));
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "hook", `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
-      const result = engine.toggleHooksMany(...args);
+      const result = besideLost(() => engine.toggleHooksMany(...args));
       recordDirectReceipt(options.home, "hook", `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
-      const result = engine.toggleAgent(...args);
+      const result = besideLost(() => engine.toggleAgent(...args));
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
       return result;
     }),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => {
-      const result = engine.toggleAgentsMany(...args);
+      const result = besideLost(() => engine.toggleAgentsMany(...args));
       recordDirectReceipt(options.home, "subagent", `Switch ${args[0].length} subagent${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those subagents back, or use Restore agent settings.");
       return result;
     }),
     applyMcpTranslation: (...args: Parameters<typeof engine.applyMcpTranslation>) => locked(() => engine.applyMcpTranslation(...args)),
     toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => {
-      const result = engine.toggleMcpServer(...args);
+      const result = besideLost(() => engine.toggleMcpServer(...args));
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => {
-      const result = engine.toggleMcpServersMany(...args);
+      const result = besideLost(() => engine.toggleMcpServersMany(...args));
       recordDirectReceipt(options.home, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => {
-      const result = engine.toggleCommand(...args);
+      const result = besideLost(() => engine.toggleCommand(...args));
       const [id, on] = args;
       recordDirectReceipt(options.home, "command", `Switch command ${id} ${on ? "on" : "off"}`, result.effects, "Toggle the command back, or use Restore agent settings.");
       return result;
     }),
     toggleCommandsMany: (...args: Parameters<typeof engine.toggleCommandsMany>) => locked(() => {
-      const result = engine.toggleCommandsMany(...args);
+      const result = besideLost(() => engine.toggleCommandsMany(...args));
       recordDirectReceipt(options.home, "command", `Switch ${args[0].length} command${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those commands back, or use Restore agent settings.");
       return result;
     }),
@@ -4436,7 +4485,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       const leftOut: string[] = [];
       try {
         // An agent's folder that closed during the write would stop this too, and leave the part in the other agents' plugins.
-        leavingOut(closedAgentFolders(options.homes), () => {
+        leavingOut(foldersToLeaveOut(options.home, options.homes), () => {
           const plugins = { only: changed, leftOut };
           if (holds) apply(options.home, options, { approvals: previous, plugins });
           else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes, plugins);

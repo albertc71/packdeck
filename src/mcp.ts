@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { activeCopies, discoverTakeovers, placesOf, unlistedParts, PARTS_RECORD, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, loadApprovals } from "./approvals.ts";
+import { refuseLeftOut } from "./closed-folders.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -23,6 +24,7 @@ import type {
   McpStorageKind,
   McpTransportKind,
   StashedMcpEntry,
+  UnreadPackFile,
 } from "./types.ts";
 
 export const HIDDEN_VALUE = "(value hidden)";
@@ -389,6 +391,7 @@ function resolvedSourceFileForId(id: string, homes: Homes): string | null {
 }
 
 function assertStashMatchesResolvedSource(entry: StashedMcpEntry, homes: Homes, allowRoots: string[]): void {
+  refuseLeftOut(entry.sourceFile);
   const expected = resolvedSourceFileForId(entry.id, homes);
   if (!expected) {
     throw new PackdeckError(`MCP ownership record ${entry.id} does not match any supported source; leaving file and stash untouched`);
@@ -808,6 +811,8 @@ function generatedProfilesForServer(
   return { activeProfiles, compatibleHarnesses: [...harnesses] };
 }
 
+export const LIBRARY_SERVER_HARNESSES: readonly HarnessId[] = ["claude", "codex", "grok"];
+
 function libraryServerRecord(
   generatedIndex: GeneratedMcpIndex,
   part: ExecPart,
@@ -844,7 +849,7 @@ function libraryServerRecord(
   const envInfo = redactMcpMap(part.entry.env);
   const headerInfo = redactMcpMap(part.entry.headers ?? part.entry.http_headers);
   const transport = detectTransport(part.entry, urlInfo.url, command);
-  const written: HarnessId[] = emitted.compatibleHarnesses.length > 0 ? emitted.compatibleHarnesses : ["claude", "codex", "grok"];
+  const written: readonly HarnessId[] = emitted.compatibleHarnesses.length > 0 ? emitted.compatibleHarnesses : LIBRARY_SERVER_HARNESSES;
   // Packdeck writes no pack's tool server for Antigravity, so Antigravity is listed only while a copy from an earlier
   // version of Packdeck still holds this one there.
   const harnesses = [...new Set([...written, ...activeFor])];
@@ -1010,10 +1015,11 @@ export function scanMcpAndPartSummaries(
   ctx?: McpAuditContext,
   includeSummaries = true,
   unreadableSettings?: UnreadableMcpSettings,
-): { mcpServers: McpServerRecord[]; partSummaries: RedactedPartSummary[]; stashError?: string } {
+): { mcpServers: McpServerRecord[]; partSummaries: RedactedPartSummary[]; unreadPackFiles: UnreadPackFile[]; stashError?: string } {
   const audit = ctx ?? createMcpAuditContext(homes, home);
   const records: McpServerRecord[] = [];
   const partSummaries: RedactedPartSummary[] = [];
+  const unreadPackFiles: UnreadPackFile[] = [];
   const resolved = resolveHarnessHomes(homes);
   const stashRead = safeLoadStashedMcpForScan(home);
   const stashLockReason = stashRead.error
@@ -1155,7 +1161,9 @@ export function scanMcpAndPartSummaries(
   for (const pack of audit.packs) {
     const filesRoot = packFilesRoot(home, pack.id);
     const native = audit.takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
-    for (const parts of packParts(filesRoot, pack, audit.inventory, { allowPackageRunners })) {
+    const read = packParts(filesRoot, pack, audit.inventory, { allowPackageRunners });
+    unreadPackFiles.push(...read.unreadFiles);
+    for (const parts of read) {
       const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
       for (const server of parts.servers) {
         listed.add(server.id);
@@ -1242,7 +1250,7 @@ export function scanMcpAndPartSummaries(
 
   records.sort((a, b) => a.name.localeCompare(b.name) || a.sourceKind.localeCompare(b.sourceKind) || a.id.localeCompare(b.id));
   assignDuplicateStatuses(records);
-  return { mcpServers: records, partSummaries, ...(stashRead.error ? { stashError: stashRead.error } : {}) };
+  return { mcpServers: records, partSummaries, unreadPackFiles, ...(stashRead.error ? { stashError: stashRead.error } : {}) };
 }
 
 export interface RawMcpEntry {

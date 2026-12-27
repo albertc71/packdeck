@@ -7,10 +7,10 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandStateBadgeTexts, commandStatusLabel, commandTagKey } from "./hub-shared"
+import { commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandStateBadgeTexts, commandStatusLabel, commandTagKey, unreadPackFilesForTab } from "./hub-shared"
 import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type SlashCommandRecord } from "./model"
 import { usePanel, type CommandSourceFilter, type CommandStatusFilter } from "./panel-state"
@@ -141,6 +141,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
 
   const selectedItems = React.useMemo(() => filtered.filter((c) => selected.has(c.id)), [filtered, selected])
   const toggleableSelected = selectedItems.filter(commandCanDirectToggle)
+  const unreadPack = unreadPackFilesForTab(state.data?.unreadPackFiles, "commands")
 
   return (
     <>
@@ -236,14 +237,22 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
           <Empty className="m-auto max-w-md py-12">
             <EmptyHeader>
               <EmptyMedia variant="icon"><CommandIcon className="size-6" /></EmptyMedia>
-              <EmptyTitle>{active ? "No matching commands" : "No slash commands found"}</EmptyTitle>
+              <EmptyTitle>
+                {active ? "No matching commands" : unreadPack.length ? "Pack command files could not be read" : "No slash commands found"}
+              </EmptyTitle>
               <EmptyDescription>
                 {active
                   ? "Adjust your search or filters to see slash commands and prompts."
-                  : `Packdeck scans Claude Code, ${agentName("grok")}, ${agentName("cursor")}, and OpenCode commands, Pi prompt templates, and library packs.`}
+                  : unreadPack.length
+                    ? "Restore access or fix those files, then click Re-scan."
+                    : `Packdeck scans Claude Code, ${agentName("grok")}, ${agentName("cursor")}, and OpenCode commands, Pi prompt templates, and library packs.`}
               </EmptyDescription>
             </EmptyHeader>
-            {active ? <ClearFilters onClear={clear} /> : null}
+            {active ? <ClearFilters onClear={clear} /> : unreadPack.length ? (
+              <EmptyContent className="flex-row flex-wrap justify-center">
+                <Button variant="brand" disabled={state.busy} onClick={actions.refresh}>Re-scan</Button>
+              </EmptyContent>
+            ) : null}
           </Empty>
         ) : grid ? (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(300px,1fr))] gap-3">
