@@ -334,7 +334,7 @@ export function Loadout() {
             <Card size="sm" className="gap-0.5 p-3">
               <span className="text-[11px] font-medium text-muted-foreground">Estimate method</span>
               <div className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">
-                ceil(UTF-8 bytes / 4) for prompt descriptions; hooks and MCP show config-only bytes separately. Secrets redacted.
+                ceil(UTF-8 bytes / 4) for the text each agent lists in its prompt; hooks and MCP show config-only bytes separately. Secrets redacted.
               </div>
             </Card>
           </div>
@@ -414,7 +414,7 @@ export function Loadout() {
                   ~{activeAgent.totals.descriptionTokens.toLocaleString()} tok
                 </div>
                 <div className="text-xs text-muted-foreground tabular-nums" data-testid="loadout-agent-bytes">
-                  {fmtBytes(activeAgent.totals.descriptionBytes)} desc · {fmtBytes(activeAgent.totals.totalFileBytes)} full
+                  {fmtBytes(activeAgent.totals.descriptionBytes)} prompt · {fmtBytes(activeAgent.totals.totalFileBytes)} full
                   {activeAgent.totals.configOnlyBytes > 0 ? ` · ${fmtBytes(activeAgent.totals.configOnlyBytes)} config-only` : ""}
                 </div>
               </div>}
@@ -677,7 +677,7 @@ export function Loadout() {
                                   ~{entry.descriptionTokens.toLocaleString()} tok
                                 </div>
                                 <div className="text-[10.5px] text-muted-foreground">
-                                  {fmtBytes(entry.descriptionBytes)} desc
+                                  {fmtBytes(entry.descriptionBytes)} prompt
                                   {entry.totalFileBytes > entry.descriptionBytes ? ` · ${fmtBytes(entry.totalFileBytes)} full` : ""}
                                 </div>
                               </>

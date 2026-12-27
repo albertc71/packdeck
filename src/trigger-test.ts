@@ -3,7 +3,7 @@ import { readHead } from "./blind-spots.ts";
 import { tokens } from "./doctor.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
-import { auditSettingsReader, readClaudeOverrides, readCodexSkillDescriptions } from "./harness-state.ts";
+import { CODEX_OMITS_DESCRIPTIONS, readClaudeOverrides } from "./harness-state.ts";
 import { computeLoadout, entryTextFile, type LoadoutEntry } from "./loadout.ts";
 import { insideSource } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
@@ -237,7 +237,7 @@ function readSkill(
 }
 
 export function computeTriggerTest(homes: Homes, home: string, request: string, options: { agent?: string; expect?: string } = {}): TriggerReport {
-  const loadout = computeLoadout(homes, home, { readSettings: auditSettingsReader(homes) });
+  const loadout = computeLoadout(homes, home);
   // An agent whose folder is closed stays in, so its skills count as unread and fail an expectation instead of letting
   // it pass on another agent.
   const usable = loadout.agents.filter((agent) => (agent.folderFound || agent.folderClosed) && !agent.paused);
@@ -258,20 +258,12 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     // A listed skill whose file failed is named by itself, also when it is not active: the name that decided so may be out of date.
     const listed = new Map(entries.map((entry) => [entryTextFile(entry), entry.sourceLabel]));
     const unread = new Set(agent.folderClosed ? ["its own folder"] : homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map((at) => listed.get(at) ?? `the ${root.id} skill folder`)));
-    let omitDescriptions = false;
-    if (agent.harness === "codex" && !agent.folderClosed) {
-      const codexSetting = readCodexSkillDescriptions(homes.codex);
-      omitDescriptions = !codexSetting.showDescriptions;
-      if (codexSetting.warning) {
-        warnings.add(`${codexSetting.warning.path}: ${codexSetting.warning.message}`);
-        unread.add("config.toml");
-      }
-    }
+    if (agent.harness === "codex" && loadout.warnings.some(({ path: at }) => at === path.join(homes.codex, "config.toml"))) unread.add("config.toml");
     for (const entry of entries) {
       if (!entry.activeOnSession) continue;
       const skill = readSkill(agent.harness, entry.sourcePath, entryTextFile(entry), entry.name, {
         override: agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined,
-        omitDescriptions,
+        omitDescriptions: agent.descriptionsOmitted,
         location: agent.harness === "codex" ? codexSkillLocation(entry, rootPaths) : undefined,
       });
       if (skill) {
@@ -291,7 +283,7 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
         harness: agent.harness,
         display: agent.display,
         considered: skills.length,
-        ...(omitDescriptions ? { descriptionsOmitted: true as const } : {}),
+        ...(agent.descriptionsOmitted ? { descriptionsOmitted: true as const } : {}),
         unread: [...unread],
         ...route,
       });
@@ -334,7 +326,7 @@ export function formatTriggerText(report: TriggerReport): string {
     const next = agent.closest.filter((match) => !agent.skills.includes(match.skill));
     if (agent.unread.length > 0) lines.push(`  not compared, because it could not be read: ${agent.unread.join(", ")}`);
     if (next.length > 0) lines.push(`  next closest: ${next.map((match) => `${match.skill} ${percent(match.score)}`).join(", ")}`);
-    if (agent.descriptionsOmitted) lines.push("  names and locations only (Codex omits descriptions unless [features] omit_skill_descriptions = false in config.toml)");
+    if (agent.descriptionsOmitted) lines.push(`  ${CODEX_OMITS_DESCRIPTIONS}`);
   }
   if (report.expected) {
     const { skill, passed, reasons } = report.expected;

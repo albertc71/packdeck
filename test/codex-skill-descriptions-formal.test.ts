@@ -1,21 +1,24 @@
-// Intent: PACK-1050 — packdeck trigger test and packdeck blind-spots estimate Codex from what its model is shown by
-// default (names and locations) unless the person's Codex settings turn descriptions back on ([features]
-// omit_skill_descriptions = false in config.toml).
+// Intent: PACK-1050 and PACK-1063 — packdeck trigger test, packdeck blind-spots and packdeck loadout estimate Codex from
+// what its model is shown by default (names and locations) unless the person's Codex settings turn descriptions back on
+// ([features] omit_skill_descriptions = false in config.toml).
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { computeBlindSpots } from "../src/blind-spots.ts";
+import { openEngine } from "../src/engine.ts";
 import { codexShowsSkillDescriptions, readCodexSkillDescriptions } from "../src/harness-state.ts";
+import { computeLoadout } from "../src/loadout.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { readTomlTableBooleans } from "../src/toml-edit.ts";
 import { computeTriggerTest, routeRequest, type TriggerSkill } from "../src/trigger-test.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // Bounded check of Rule 1:
-// Codex includes skill descriptions in packdeck trigger test and packdeck blind-spots if and only if its config.toml
-// sets omit_skill_descriptions = false under [features] (table header, top-level dotted key, or top-level inline
-// table); otherwise Codex estimates from names and locations only and reports no clipped descriptions.
+// Codex includes skill descriptions in packdeck trigger test, packdeck blind-spots and packdeck loadout, with its preview of
+// a profile switch, if and only if its config.toml sets omit_skill_descriptions = false under [features] (table header,
+// top-level dotted key, or top-level inline table); otherwise Codex estimates from names and locations only and reports no
+// clipped descriptions. No other agent's loadout estimate follows that setting.
 // Checked exhaustively across:
 //   (a) Cartesian grid of 4 prefixes x 9 setting forms x 3 suffixes = 108 valid config.toml combinations
 //   (b) Cartesian grid of 5 description lengths (0, 40, 1024, 1025, 2048) x 4 config states = 20 boundary cases
@@ -70,6 +73,16 @@ test("rule: Codex shows skill descriptions iff config.toml sets [features] omit_
   const withDescriptionsTotal = locationOnlyTotal + 1024 + "Inspect invoice ledgers".length;
   const configFile = path.join(homes.codex, "config.toml");
 
+  // A profile that is off, for the preview of switching it on. Codex lists its own copy of the profile's plugin.
+  const kit = path.join(root, "release-kit");
+  fs.mkdirSync(path.join(kit, "skills", "ship"), { recursive: true });
+  fs.writeFileSync(path.join(kit, "skills", "ship", "SKILL.md"), "---\nname: ship\ndescription: Tag and publish a release\n---\nSteps.\n");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.createProfile("Release");
+  engine.addToProfile("Release", engine.add(kit, []).id);
+  const shipPath = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-release", "0.0.0-h0123456789ab", "skills", "ship", "SKILL.md");
+  const tokens = (...listed: string[]) => Math.ceil(Buffer.byteLength(listed.join("")) / 4);
+
   let checked = 0;
   for (const prefix of PREFIXES) {
     for (const setting of SETTINGS) {
@@ -103,6 +116,20 @@ test("rule: Codex shows skill descriptions iff config.toml sets [features] omit_
         );
         const budget = audit.listingBudgets.find((item) => item.harness === "codex");
         assert.equal(budget?.totalChars, expectedShown ? withDescriptionsTotal : locationOnlyTotal, `blind-spots budget total: ${label}`);
+
+        const { agents } = computeLoadout(homes, homes.packdeck);
+        const codex = agents.find((agent) => agent.harness === "codex")!;
+        assert.equal(
+          codex.totals.descriptionTokens,
+          tokens("changelog", changelogPath, expectedShown ? longDescription.slice(0, 1024) : "") + tokens("refund", nestedPath, expectedShown ? "Inspect invoice ledgers" : ""),
+          `loadout total: ${label}`,
+        );
+        assert.equal(codex.profileImpacts[0].deltaDescriptionTokens, tokens("ship", shipPath, expectedShown ? "Tag and publish a release" : ""), `loadout preview: ${label}`);
+        assert.equal(
+          agents.find((agent) => agent.harness === "pi")!.totals.descriptionTokens,
+          tokens("changelog: ", longDescription) + tokens("refund: Inspect invoice ledgers"),
+          `loadout total for another agent: ${label}`,
+        );
         checked += 1;
       }
     }
@@ -148,6 +175,8 @@ test("rule: Codex clipping, budgeting, and trigger matching respect description 
       );
       const expectedTotal = "changelog".length + skillPath.length + (cfg.expectedShown ? Math.min(len, 1024) : 0);
       assert.equal(audit.listingBudgets.find((item) => item.harness === "codex")?.totalChars, expectedTotal, `budget: ${label}`);
+      const listed = `changelog${skillPath}${cfg.expectedShown ? desc.slice(0, 1024) : ""}`;
+      assert.equal(computeLoadout(homes, homes.packdeck).agents.find((agent) => agent.harness === "codex")!.totals.descriptionBytes, Buffer.byteLength(listed), `loadout: ${label}`);
       checked += 1;
     }
   }

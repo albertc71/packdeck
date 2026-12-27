@@ -324,10 +324,9 @@ test("both audits name an unreadable, malformed, or non-UTF-8 Codex config.toml"
     try {
       const audit = computeBlindSpots(homes, homes.packdeck);
       assert.equal(audit.clippedDescriptions.length, 0, item.label);
-      assert.ok(
-        audit.warnings.some((warning) => warning.path === configFile && item.pattern.test(warning.message)),
-        `${item.label}: ${JSON.stringify(audit.warnings)}`,
-      );
+      const named = audit.warnings.filter((warning) => warning.path === configFile).map((warning) => warning.message);
+      assert.equal(named.length, 1, `${item.label}: ${JSON.stringify(audit.warnings)}`);
+      assert.match(named[0], item.pattern, item.label);
       const trigger = computeTriggerTest(homes, homes.packdeck, "review the changes", { agent: "codex", expect: "review" });
       assert.deepEqual(trigger.agents[0]?.unread, ["config.toml"], item.label);
       assert.equal(trigger.expected?.passed, false, item.label);
@@ -339,7 +338,7 @@ test("both audits name an unreadable, malformed, or non-UTF-8 Codex config.toml"
 });
 
 // A regression blocks in a synchronous read; run the commands out of process so the failure has a deadline.
-test("both audits return when Codex config.toml is a named pipe", (t) => {
+test("both audits and the loadout return when Codex config.toml is a named pipe", (t) => {
   if (process.platform === "win32") return;
   const { homes, tmp } = makeFixture(t);
   const config = path.join(homes.codex, "config.toml");
@@ -348,6 +347,7 @@ test("both audits return when Codex config.toml is a named pipe", (t) => {
   writeSkill(path.join(homes.agents, "skills", "review"), "review", "Review changes for bugs and missing tests.");
   for (const [command, expectedExit] of [
     [["blind-spots"], 0],
+    [["loadout", "--agent", "codex"], 0],
     [["trigger", "test", "review the changes", "--agent", "codex", "--expect", "review"], 2],
   ] as const) {
     const result = spawnSync(process.execPath, [bin, ...command], { env: fixtureEnv(homes, tmp), encoding: "utf8", timeout: 30_000 });

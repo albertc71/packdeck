@@ -502,6 +502,75 @@ test("loadout lists a profile's skills for each agent as the switches leave them
   assert.equal(skill("grok", "code-review", "Daily"), "Switched off in the agent's own settings");
 });
 
+// Intent: PACK-1063 — Loadout overstated Codex, which lists a skill by name and location and adds its description only when
+// the person's Codex settings turn that on. A command of a profile reaches Codex as a skill too, and every skill of a profile
+// is listed at Codex's own copy of the profile's plugin. README.md gives the cap of 1,024 characters.
+test("loadout counts what Codex lists for a skill from its own folder, a project and a profile, and a switch changes the total as previewed", (t) => {
+  const root = scratchFolder(t, "packdeck-loadout-codex-");
+  const homes = defaultHomes(root);
+  for (const home of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(home, { recursive: true });
+  const workspace = path.join(root, "project");
+  const kit = path.join(root, "release-kit");
+  const long = "Résumé export ".repeat(80).trimEnd();
+  const described: Record<string, string> = {
+    review: "Reviews a pull request for regressions",
+    "export-check": Array.from(long).slice(0, 1024).join(""),
+    changelog: "Drafts release notes from merged pull requests",
+    notes: "Keeps the notes of a release",
+    "ops-verify": "Checks the published manifest",
+  };
+  writeSkill(path.join(homes.codex, "skills", "review"), "review", described.review);
+  writeSkill(path.join(workspace, ".agents", "skills", "export-check"), "export-check", long);
+  writeFile(path.join(kit, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "release-kit", version: "1.0.0" }));
+  writeSkill(path.join(kit, "skills", "changelog"), "changelog", described.changelog);
+  // Claude Code has this one already, so the plugin holds a copy for each other agent.
+  for (const folder of [kit, homes.claude]) writeSkill(path.join(folder, "skills", "notes"), "notes", described.notes);
+  writeFile(path.join(kit, "commands", "ops", "verify.md"), `---\ndescription: ${described["ops-verify"]}\nmodel: sonnet\n---\n\nCompare the files.\n`);
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.createProfile("Release");
+  engine.addToProfile("Release", engine.add(kit, []).id);
+  engine.on("Release");
+  const manifest = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-release", ".codex-plugin", "plugin.json");
+  const { version } = JSON.parse(fs.readFileSync(manifest, "utf8")) as { version: string };
+  const cached = (...rel: string[]) => path.join(homes.codex, "plugins", "cache", "packdeck", "pd-release", version, ...rel, "SKILL.md");
+  const own: Array<[string, string]> = [
+    ["review", path.join(homes.codex, "skills", "review", "SKILL.md")],
+    ["export-check", path.join(workspace, ".agents", "skills", "export-check", "SKILL.md")],
+  ];
+  const profile: Array<[string, string]> = [
+    ["changelog", cached("skills", "changelog")],
+    ["notes", cached("codex-skills", "notes")],
+    ["ops-verify", cached("command-skills", "ops-verify")],
+  ];
+
+  for (const shown of [false, true]) {
+    if (shown) fs.appendFileSync(path.join(homes.codex, "config.toml"), "\n[features]\nomit_skill_descriptions = false\n");
+    const bytes = (skills: Array<[string, string]>) => skills.map(([name, file]) => Buffer.byteLength(name + file + (shown ? described[name] : "")));
+    const sum = (sizes: number[]) => sizes.reduce((total, size) => total + size, 0);
+    const tokens = (sizes: number[]) => sum(sizes.map((size) => Math.ceil(size / 4)));
+    for (const on of [true, false]) {
+      if (on) engine.on("Release");
+      else engine.off("Release");
+      const report = computeLoadout(homes, homes.packdeck, { workspaceDir: workspace });
+      const codex = report.agents.find((agent) => agent.harness === "codex")!;
+      const listed = bytes([...own, ...(on ? profile : [])]);
+      const [{ deltaDescriptionBytes, deltaDescriptionTokens }] = codex.profileImpacts;
+      assert.deepEqual(
+        { bytes: codex.totals.descriptionBytes, tokens: codex.totals.descriptionTokens, deltaDescriptionBytes, deltaDescriptionTokens },
+        {
+          bytes: sum(listed),
+          tokens: tokens(listed),
+          deltaDescriptionBytes: (on ? -1 : 1) * sum(bytes(profile)),
+          deltaDescriptionTokens: (on ? -1 : 1) * tokens(bytes(profile)),
+        },
+        `descriptions ${shown ? "shown" : "omitted"}, profile ${on ? "on" : "off"}`,
+      );
+      assert.equal(formatLoadoutText(report, "codex").includes("names and locations only"), !shown);
+    }
+  }
+});
+
 test("loadoutView setting defaults off, persists on, and clears back to omitted default", (t) => {
   const { packdeck, engine } = makeFixture(t);
   const requests = createPanelRequests(engine);
