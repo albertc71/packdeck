@@ -31,6 +31,7 @@ import {
   hookStatusLabel,
   hookTagKey,
   selectBatchHookTargets,
+  unreadPackFilesForTab,
 } from "./hub-shared"
 import { oldAgentNames } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type HarnessId, type HookRecord } from "./model"
@@ -104,7 +105,7 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
   const selected = React.useMemo(() => new Set(state.selectedKeys), [state.selectedKeys])
 
   const filtered = React.useMemo(() => hooks.filter((hook) => {
-    const hookTags = tags[hookTagKey(hook.id)] ?? []
+    const hookTags = tags[hookTagKey(hook)] ?? []
     if (hookHarness !== "all" && !hook.harnesses.includes(hookHarness)) return false
     if (hookSource !== "all" && hook.sourceKind !== hookSource) return false
     if (hookEvent !== "all" && hook.event !== hookEvent) return false
@@ -139,7 +140,7 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
       sourceCounts[hook.sourceKind]++
       eventCounts.set(hook.event, (eventCounts.get(hook.event) ?? 0) + 1)
       for (const h of hook.harnesses) harnessCounts.set(h, (harnessCounts.get(h) ?? 0) + 1)
-      const hookTags = tags[hookTagKey(hook.id)] ?? []
+      const hookTags = tags[hookTagKey(hook)] ?? []
       if (!hookTags.length) untagged++
       for (const label of hookTags) {
         const id = tagOptionValue(label)
@@ -162,6 +163,8 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
     set({ hookHarness: "all", hookSource: "all", hookEvent: "all", hookStatus: "all", hookTag: "all" })
   }
 
+  const unreadPack = unreadPackFilesForTab(state.data?.unreadPackFiles, "hooks")
+
   if (!hooks.length) {
     return (
       <Empty className="m-auto max-w-[400px] flex-none">
@@ -169,9 +172,13 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
           <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
             <WebhookIcon />
           </EmptyMedia>
-          <EmptyTitle className="text-[15px] font-semibold">No hooks discovered</EmptyTitle>
+          <EmptyTitle className="text-[15px] font-semibold">
+            {unreadPack.length ? "Pack hook files could not be read" : "No hooks discovered"}
+          </EmptyTitle>
           <EmptyDescription>
-            Packdeck scans hooks and extensions from your coding agent configs and library packs. Add a pack or click Refresh after adding hook configs.
+            {unreadPack.length
+              ? "Restore access or fix those files, then click Re-scan."
+              : "Packdeck scans hooks and extensions from your coding agent configs and library packs. Add a pack or click Refresh after adding hook configs."}
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent className="flex-row flex-wrap justify-center">
@@ -355,7 +362,7 @@ function HooksBatchToolbar({
           if (busy) return
           const tagList = batchTag.split(",").map((t) => t.trim()).filter(Boolean)
           if (!tagList.length) return
-          const keys = selectedItems.map((h) => hookTagKey(h.id))
+          const keys = selectedItems.map(hookTagKey)
           if (!keys.length) return
           actions.batchTags(keys, { add: tagList })
           setBatchTag("")
@@ -508,7 +515,7 @@ function HookSwitchControl({ hook }: { hook: HookRecord }) {
 
 function HookCard({ hook, selected }: { hook: HookRecord; selected: boolean }) {
   const { tags, actions } = usePanel()
-  const hookTags = tags[hookTagKey(hook.id)] ?? []
+  const hookTags = tags[hookTagKey(hook)] ?? []
   const targetPreview = hook.kind === "http" ? hook.url : hook.command
   const primaryHarness = hook.harnesses[0]
 
@@ -604,7 +611,7 @@ function HookCard({ hook, selected }: { hook: HookRecord; selected: boolean }) {
 
 function HookCompactRow({ hook, selected }: { hook: HookRecord; selected: boolean }) {
   const { tags, actions } = usePanel()
-  const hookTags = tags[hookTagKey(hook.id)] ?? []
+  const hookTags = tags[hookTagKey(hook)] ?? []
   const targetPreview = hook.kind === "http" ? hook.url : hook.command
 
   return (

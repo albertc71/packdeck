@@ -16,7 +16,7 @@ import {
   type ApplyOptions,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
-import { closedBy, folderEntries, outermostClosed, reportClosedEntry } from "./closed-folders.ts";
+import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   canonicalHookIdentity,
   comparableMatcher,
@@ -43,7 +43,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
-import { antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import type { DiscoverOptions } from "./skills.ts";
@@ -346,7 +346,7 @@ function makeStableInlineId(
 // listed is the hook's own list of words, for one written with separate arguments. Its command has them joined, so where a
 // path holds a space the joined text names another file, which is never read. sha256 then follows the script the list
 // names, while idHash, which the hook's id is built from, leaves the script out: that is the id such a hook has always had
-// with no file at the shorter path, and saved tags and CLI references hold it.
+// with no file at the shorter path, and older tags and CLI references hold it.
 function buildHookIdentity(
   event: string,
   matcher: string,
@@ -377,7 +377,7 @@ function packHookFingerprint(hook: ExecPart, matcher: string, kind: HookKind, ro
 const isHookFile = (hook: HookRecord) => hook.storage === "standalone-file" || hook.storage === "extension";
 
 // What the list compares hooks by, as packdeck dedupe does. A hook's sha256 is not it: that tells one program under two
-// spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it. For hooks grouped
+// spellings apart, and keeps doing so because older tags and CLI references hold the id built from it. For hooks grouped
 // by each agent's tool names the matcher is already accounted for. Codex's installed hooks are not in those groups.
 function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeReader | null, matcher = ""): CanonicalIdentity {
   if (isHookFile(hook)) return { realPath: null, sha256: hook.sha256, isSymlink: false };
@@ -846,6 +846,7 @@ export function unstashInlineHook(
   const entry = all.find((item) => item.id === id);
   if (!entry) throw new PackdeckError(`no stashed hook found for ${id}`);
 
+  refuseLeftOut(entry.sourceFile);
   const place = settingsPlace(entry.sourceFile, allowRoots);
   const existed = fs.existsSync(place);
   const currentText = existed ? fs.readFileSync(place, "utf8") : "";
@@ -1619,6 +1620,8 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
   return { loaded, codexHeld };
 }
 
+export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", "antigravity", "grok"];
+
 // Returns each hook as its pack declares it and what the agents load of them.
 function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
@@ -1662,7 +1665,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
           const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
           approved.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
         }
-        const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
+        const harnesses = [...LIBRARY_HOOK_HARNESSES];
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
         const unsupportedConditions = [
           ...(hook.matcherIssue === "non-string" ? ["non-string matcher"] : []),
@@ -1791,6 +1794,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(entry.hookSnapshot.command !== undefined ? { command: entry.hookSnapshot.command } : {}),
       ...(entry.hookSnapshot.argv !== undefined ? { argv: entry.hookSnapshot.argv } : {}),
       ...(entry.hookSnapshot.explicitArgv ? { explicitArgv: true } : {}),
+      ...(typeof entry.entryJson?.shell === "string" ? { shell: entry.entryJson.shell } : {}),
       ...(entry.hookSnapshot.url !== undefined ? { url: entry.hookSnapshot.url, host: parseHost(entry.hookSnapshot.url) } : {}),
       ...(entry.hookSnapshot.timeout !== undefined ? { timeout: entry.hookSnapshot.timeout } : {}),
       ...(entry.hookSnapshot.failClosed !== undefined ? { failClosed: entry.hookSnapshot.failClosed } : {}),
@@ -1826,15 +1830,18 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
     hook.states.filter((s) => (s.status === "allowed" ? loaded.get(hook.id)?.includes(s.harness) : isActiveStatus(s.status))).map((s) => s.harness);
   const active = records.filter(isActive);
   // Two agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
-  // loads those hooks too. Antigravity has other names for the tools, so there a pack's hook has the matcher Packdeck
-  // writes for Antigravity, and is the same as no other where Packdeck has no name to write.
+  // loads those hooks too. Antigravity has only the events in ANTIGRAVITY_EVENTS and names tools differently, so there a
+  // pack's hook has the matcher Packdeck writes for Antigravity, and matches nothing where Antigravity lacks its event or
+  // Packdeck has no tool name to write.
   type Reading = keyof HookHome | "antigravity";
   const readingOf = (harness: HarnessId): Reading => (harness === "claude" || harness === "antigravity" ? harness : "everywhere");
   const readingsOf = (hook: HookRecord) => [...new Set(hook.states.map((s) => readingOf(s.harness)))];
   // Only hooks that share an event and a matcher can be the same, so group the rows before reading their scripts again.
   const placeOf = (hook: HookRecord, reading: Reading) => {
     if (isHookFile(hook)) return JSON.stringify([reading]);
-    const matcher = reading === "antigravity" && parts.has(hook.id) ? antigravityMatcher(hook.matcher) : hook.matcher;
+    const part = reading === "antigravity" ? parts.get(hook.id) : undefined;
+    if (part && (!part.event || !ANTIGRAVITY_EVENTS.has(part.event))) return null;
+    const matcher = part ? antigravityMatcher(hook.matcher) : hook.matcher;
     return typeof matcher === "string" ? JSON.stringify([reading, normalizeHookEvent(hook.rawEvent ?? hook.event), comparableMatcher(matcher)]) : null;
   };
   const byPlace = new Map<string, HookRecord[]>();
@@ -1913,11 +1920,39 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHel
   }
 }
 
+// Keep the id used by switches and saved references. Its hash drops quotes and joins arguments, and Grok's id
+// names a position. Neither tells us which command was tagged. Hash the declaration without storing its text.
+function assignSettingsTagKeys(records: HookRecord[]): void {
+  const copies = new Map<string, HookRecord[]>();
+  for (const hook of records) {
+    if (hook.storage !== "inline-json" && hook.storage !== "inline-toml" && hook.storage !== "policy") continue;
+    // Even a Grok HTTP hook can hand its id to a command in the same position.
+    if (hook.kind !== "command" && !hook.grokHookName) continue;
+    // makeStableInlineId keeps the original file and event even in the stash, where relativePath is only a basename.
+    const source = hook.grokHookName ? hook.relativePath : hook.id.replace(/:[0-9a-f]{8}(?::\d+)?$/, "");
+    const key = sha256Text(JSON.stringify([
+      hook.rootId, source, hook.groupName, hook.rawEvent, hook.matcher, hook.shell,
+      hook.kind, hook.command, hook.explicitArgv ? hook.argv : null, hook.url,
+    ]));
+    const group = copies.get(key) ?? [];
+    group.push(hook);
+    copies.set(key, group);
+  }
+  // Stashed rows come last in the scan but keep their old occurrence numbers. Count only identical declarations,
+  // so inserting a different command with the same legacy hash cannot displace a tag.
+  const occurrence = (hook: HookRecord) => Number(/:[0-9a-f]{8}:(\d+)$/.exec(hook.id)?.[1] ?? 0);
+  for (const [key, group] of copies) {
+    group.sort((a, b) => occurrence(a) - occurrence(b));
+    group.forEach((hook, index) => { hook.tagKey = `hook:settings:${key}:${index}`; });
+  }
+}
+
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
 export function scanHooks(homes: Homes, home: string, { unopened, readSettings }: Pick<DiscoverOptions, "unopened"> & { readSettings?: SettingsReader } = {}): HookRecord[] {
   const records = scanInstalledHooks(homes, home, [], unopened);
   const library = scanLibraryHooks(homes, home, records, readSettings);
   appendQuarantinedAndStashedHooks(home, records);
+  assignSettingsTagKeys(records);
   annotateHookDuplicates(records, library, homes);
   return records;
 }

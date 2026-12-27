@@ -6558,6 +6558,105 @@ journey("PACK-586 kept in the tray, a confirmed profile switches with no window,
   await waitForQuit(t, app, asked);
 });
 
+// Intent: when a library pack's plugin.json, hooks/hooks.json, .mcp.json, or a command or subagent file cannot be read,
+// the desktop app's Hooks, MCP, Commands and Subagents tabs must stay visible even at count 0, name the unreadable pack
+// file instead of saying nothing was found, leave unaffected tabs clean, and clear once the files can be read again.
+journey("unreadable library pack files stay visible on the matching tabs with amber notices and clear after Refresh", {
+  skip: readsEverything, timeout: 90_000 + 4 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const packSrc = path.join(root, "team-pack");
+  const write = (rel: string, text: string) => {
+    const file = path.join(packSrc, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+  write(".claude-plugin/plugin.json", JSON.stringify({ name: "team-pack" }));
+  write("skills/sql-tuning/SKILL.md", "---\nname: sql-tuning\ndescription: Finds slow queries\n---\n\nRead the query plan first.\n");
+  write("commands/deploy.md", "---\ndescription: Deploys the branch to staging\n---\n\nDeploy the branch.\n");
+  write("agents/tester.md", "---\nname: tester\ndescription: Runs the tests a change needs\n---\n\nRun the tests.\n");
+  write("hooks/hooks.json", JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/scripts/guard.js" }] }] } }));
+  write(".mcp.json", JSON.stringify({ mcpServers: { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/notes.js"] } } }));
+  write("scripts/guard.js", "process.exit(0);\n");
+  write("scripts/notes.js", "process.stdin.resume();\n");
+
+  const engine = engineFromEnv(env);
+  engine.add(packSrc);
+  const at = (rel: string) => path.join(packFilesRoot(env.PACKDECK_HOME!, "team-pack"), rel);
+
+  const reopenManifest = denyRead(at(".claude-plugin/plugin.json"));
+  const reopenLater: Array<() => void> = [];
+  let manifestOpen = false;
+  const openManifest = () => {
+    if (!manifestOpen) {
+      manifestOpen = true;
+      reopenManifest();
+    }
+  };
+  try {
+    const { page } = await launch(root, env);
+    await tab(page, "Installed");
+
+    const tabs = [
+      ["hooks", "Pack hook files Packdeck could not read", "Pack hook files could not be read", "No hooks discovered"],
+      ["mcp", "Pack MCP server files Packdeck could not read", "Pack MCP files could not be read", "No MCP servers found"],
+      ["commands", "Pack command files Packdeck could not read", "Pack command files could not be read", "No slash commands found"],
+      ["agents", "Pack subagent files Packdeck could not read", "Pack subagent files could not be read", "No subagents or personas discovered"],
+    ] as const;
+
+    for (const [id, regionLabel, heading, forbidden] of tabs) {
+      await hubTab(page, id).waitFor();
+      await hubTab(page, id).click();
+      const region = page.getByRole("region", { name: regionLabel });
+      await region.waitFor();
+      assert.match(await region.innerText(), /1 pack file could not be read/);
+      assert.match(await region.innerText(), /team-pack[\s\S]*\.claude-plugin\/plugin\.json \(permission denied, (?:EACCES|EPERM)\)/);
+      const body = await page.locator("#content").innerText();
+      assert.ok(body.includes(heading), `${id} empty heading`);
+      assert.equal(body.includes(forbidden), false, `${id} must not say ${forbidden}`);
+    }
+
+    openManifest();
+    reopenLater.push(denyRead(at("commands/deploy.md")), denyRead(at("agents/tester.md")));
+    await click(page, "Refresh");
+    await idle(page);
+
+    await hubTab(page, "hooks").click();
+    await page.locator("#content").getByText("PreToolUse").first().waitFor();
+    assert.equal(await page.getByRole("region", { name: "Pack hook files Packdeck could not read" }).count(), 0);
+
+    await hubTab(page, "mcp").click();
+    await page.locator("#content").getByText("notes").first().waitFor();
+    assert.equal(await page.getByRole("region", { name: "Pack MCP server files Packdeck could not read" }).count(), 0);
+
+    await hubTab(page, "commands").click();
+    const cmdRegion = page.getByRole("region", { name: "Pack command files Packdeck could not read" });
+    await cmdRegion.waitFor();
+    assert.match(await cmdRegion.innerText(), /commands\/deploy\.md \(permission denied, (?:EACCES|EPERM)\)/);
+
+    await hubTab(page, "agents").click();
+    const agentRegion = page.getByRole("region", { name: "Pack subagent files Packdeck could not read" });
+    await agentRegion.waitFor();
+    assert.match(await agentRegion.innerText(), /agents\/tester\.md \(permission denied, (?:EACCES|EPERM)\)/);
+
+    while (reopenLater.length) reopenLater.pop()!();
+    await click(page, "Refresh");
+    await idle(page);
+
+    await hubTab(page, "agents").click();
+    await page.locator("#content").getByText("tester").first().waitFor();
+    assert.equal(await agentRegion.count(), 0);
+
+    await hubTab(page, "commands").click();
+    await page.locator("#content").getByText("/deploy").first().waitFor();
+    assert.equal(await cmdRegion.count(), 0);
+  } finally {
+    openManifest();
+    while (reopenLater.length) reopenLater.pop()!();
+  }
+});
+
 // Stays last: journey() refuses any journey declared after this reads its list.
 independentRead = true;
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
