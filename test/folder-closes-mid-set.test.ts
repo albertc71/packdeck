@@ -13,7 +13,7 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { settingsAclOps } from "../src/settings-access.ts";
-import { agentFiles, agentFolders, filesOf, inside, passesThrough } from "./agent-folders.ts";
+import { agentFiles, agentFolders, closed, filesOf, inside, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -456,6 +456,32 @@ test("a yes taken back while Grok's folder is closed stays taken back when the p
   assert.ok(fs.existsSync(path.join(plugin, "skills/sprint-notes/SKILL.md")));
   assert.deepEqual(hooks(), []);
   assert.deepEqual(owed(world), []);
+});
+
+// Recovery runs before the panel's read-only scan. A nested subagent folder that did not block the set must not block
+// the rebuild that keeps a withdrawn hook out of Grok Build when its folder opens again.
+test("Restore while Grok Build waits keeps its hook out and leaves refresh and switches working beside a closed subagent folder", { skip }, (t) => {
+  const world = prepared(t, true);
+  const { home, engine } = world;
+  const reviewer = ".claude/agents/reviewer";
+  const folder = path.join(home, reviewer);
+  fs.mkdirSync(folder);
+  fs.renameSync(`${folder}.md`, path.join(folder, "agent.md"));
+  const hasHook = () => [...filesOf(home, [reviewer, "team"])].some(([, text]) => text.includes(FORMATTER));
+  assert.ok(hasHook());
+  closed([folder], () => {
+    const { open } = closing(t, world, ".grok", denyRead, written(world, ".grok/plugins/pd-daily"));
+    engine.restore();
+    assert.deepEqual(owed(world), [WAITING]);
+    open();
+    assert.deepEqual(on(world), []);
+    assert.deepEqual(owed(world), []);
+    assert.equal(hasHook(), false);
+    engine.on("Release");
+    assert.deepEqual(on(world), ["Release"]);
+    assert.deepEqual(owed(world), []);
+    assert.equal(hasHook(), false);
+  });
 });
 
 // The switch would write on top of what the stopped set left in the settings.

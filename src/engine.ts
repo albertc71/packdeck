@@ -274,7 +274,15 @@ export function openEngine(options: EngineOptions) {
     options.allowRoots = current.allowRoots;
   };
   refreshAgents();
-  onWithdrawnRecovery(options.home, (withheld) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => refreshAfterWithdrawal(options.home, options, withheld)), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
+  // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
+  const closedFolders = (homes: Homes = registry().homes) => {
+    const agents = foldersToLeaveOut(options.home, homes);
+    return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
+  };
+  onWithdrawnRecovery(options.home, (withheld) => {
+    const { agents, subagents } = closedFolders(options.homes);
+    return leavingOut([...agents, ...subagents], () => refreshAfterWithdrawal(options.home, options, withheld));
+  }, (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
   onChangedWhileWaiting(options.home, (book) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => keepStoppedWrite(options.home, options, book)));
   const promptCopies = () => pluginEffects(options.home).prompts;
   // The person's own copies of the texts a Send adds to a request are shown with it, and its sha256 covers them, so a
@@ -968,12 +976,6 @@ export function openEngine(options: EngineOptions) {
       unwatch();
       input.signal?.removeEventListener("abort", cancel);
     }
-  };
-  // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
-  const closedFolders = () => {
-    const { homes } = registry();
-    const agents = foldersToLeaveOut(options.home, homes);
-    return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
   };
   // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
   // folder or one of its subagents' is closed, and say so for each folder they left out. The result a receipt keeps is
