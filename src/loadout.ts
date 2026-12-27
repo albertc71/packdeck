@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scanAgents } from "./agents.ts";
-import { antigravitySwitchPreview, previewProfileFiles } from "./apply.ts";
+import { antigravitySwitchPreview, profileFilePreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { commandPublications, projectedCommands, type ProfileCommand } from "./command-publication.ts";
 import { givenHarnesses } from "./copy-switches.ts";
@@ -1911,6 +1911,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
   // switch on, so flipping another switch cannot make a missing publication reappear in the totals.
   const publications = commandPublications(homes, home);
   const commandsByAgent = new Map<HarnessId, CommandEntries>();
+  let preview: ReturnType<typeof profileFilePreview> | undefined;
   for (const profile of profiles) {
     const receive = (agent: HarnessId, cmd: ProfileCommand) => {
       let byProfile = commandsByAgent.get(agent);
@@ -1925,7 +1926,8 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       if (uncertain.size) warnings.push({ scope: "library", message: `Could not verify command publication for ${profile.name} on ${[...uncertain].map(agentName).join(", ")}` });
     } else if (profile.members.some((m) => m.kind === "command" || (isWholePackMember(m) && partsByPack.get(m.packId)?.some((g) => g.commands.length)))) {
       try {
-        projectedCommands(profile, previewProfileFiles(home, homes, profile, packs, approvals, inventory, switches), receive);
+        preview ??= profileFilePreview(home, homes, profiles, packs, approvals, inventory, switches);
+        projectedCommands(profile, preview(profile), receive);
       } catch {
         warnings.push({ scope: "library", message: `Could not preview the commands in ${profile.name}` });
       }
