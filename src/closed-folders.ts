@@ -17,6 +17,7 @@ export interface ClosedFolder {
 
 let showing = false;
 let leftOut: ClosedFolder[] = [];
+let leftOutFiles: ClosedFolder[] = [];
 
 // For work that only shows what is on this computer: an agent's own folder, or a folder inside its agents folder, that
 // Packdeck cannot look inside then reads as empty and everything else still shows. So whoever lists things in this also
@@ -39,13 +40,18 @@ export const isShowing = (): boolean => showing;
 // started read as absent, for as long as it runs: one that opens meanwhile stays left out, since part of the work has
 // already passed it by, and one that closes meanwhile stops the work, which then rolls back. Whatever Packdeck has on
 // record about a place where isLeftOut is true must stay on record, because it cannot see whether that is still so.
-export function leavingOut<T>(closed: ClosedFolder[], work: () => T): T {
+// Files passed as files are matched only by their own path, never through resolvedPlace, so a link pointing into
+// another agent's folder cannot hide an error there.
+export function leavingOut<T>(closed: ClosedFolder[], work: () => T, files: ClosedFolder[] = []): T {
   const outer = leftOut;
+  const outerFiles = leftOutFiles;
   leftOut = [...outer, ...closed.flatMap((folder) => [folder, ...resolvedPlace(folder)])];
+  leftOutFiles = [...outerFiles, ...files];
   try {
     return work();
   } finally {
     leftOut = outer;
+    leftOutFiles = outerFiles;
   }
 }
 
@@ -70,6 +76,9 @@ export function couldNotOpen(folder: ClosedFolder): string {
 }
 
 export const isLeftOut = (target: string): boolean => leftOut.length > 0 && insideClosed(leftOut, target);
+
+export const isLeftOutFile = (target: string): boolean =>
+  leftOutFiles.length > 0 && leftOutFiles.some((file) => path.resolve(file.path) === path.resolve(target));
 
 // The folder left out that holds target, for a message that has to name it.
 export const leftOutAt = (target: string): ClosedFolder | undefined => leftOut.find((folder) => insideClosed([folder], target));
