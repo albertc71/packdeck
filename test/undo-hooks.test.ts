@@ -258,6 +258,129 @@ test("successive Undos refresh an unchanged Grok Build folder twice while still 
   assert.throws(() => outside.engine.plugins.undo(outside.second.id), /no longer the .* plugin folder Packdeck published/);
 });
 
+// docs/plugins.md: a set that leaves state.json unchanged during commit can still be followed by a Codex install
+// updating codexCopies in state.json. Undo must reconcile that journal view when refreshing an unchanged Grok Build
+// folder, propagate updated views through earlier unchanged History entries, and still refuse outside journal edits.
+test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journal targets after post-commit Codex installs", posix, (t) => {
+  const setupCodexJournal = (tCtx: TestContext) => {
+    const root = scratchFolder(tCtx, "packdeck-undo-codex-journal-");
+    const homes = defaultHomes(root);
+    const bin = path.join(root, "bin");
+    for (const dir of [bin, homes.claude, homes.codex, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+    fs.symlinkSync("/bin/sh", path.join(bin, "sh"));
+    const write = (file: string, text: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text, { mode: 0o755 });
+    };
+    write(path.join(homes.codex, "config.toml"), "# codex config\n");
+    const ownA = path.join(root, "a.sh");
+    const ownB = path.join(root, "b.sh");
+    write(ownA, '#!/usr/bin/env sh\nprintf "A:%s\\n" "$0"\n');
+    write(ownB, '#!/usr/bin/env sh\nprintf "B:%s\\n" "$0"\n');
+    const pack = path.join(root, "guard");
+    write(path.join(pack, "a.sh"), '#!/usr/bin/env sh\nprintf "A:%s\\n" "$0"\n');
+    write(path.join(pack, "b.sh"), '#!/usr/bin/env sh\nprintf "B:%s\\n" "$0"\n');
+    write(path.join(pack, ".claude-plugin/plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+    write(path.join(pack, "hooks/hooks.json"), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: `"${"${CLAUDE_PLUGIN_ROOT}"}/a.sh"` }] },
+          { matcher: "Edit", hooks: [{ type: "command", command: `"${"${CLAUDE_PLUGIN_ROOT}"}/b.sh"` }] },
+        ],
+      },
+    }));
+    // A pre-existing folder at grok/plugins/pd-other is left alone by Packdeck, so adding skills to Other changes
+    // generated/marketplace/plugins/pd-other while leaving state.json unchanged during commit, and post-commit
+    // codex plugin add updates codexCopies in state.json immediately after commit.
+    write(path.join(homes.grok, "plugins/pd-other/mine.txt"), "user-owned plugin\n");
+    const extra = path.join(root, "extra");
+    for (const name of ["note-one", "note-two"]) {
+      const text = `---\nname: ${name}\ndescription: Helper ${name}.\n---\nUse ${name}.\n`;
+      write(path.join(extra, "skills", name, "SKILL.md"), text);
+    }
+    const runner = {
+      run(command: string, args: string[]) {
+        if (command !== "codex") return { code: 0, stdout: "", stderr: "" };
+        const slug = args[2].split("@")[0];
+        const offered = path.join(homes.packdeck, "generated/marketplace/plugins", slug);
+        const cache = path.join(homes.codex, "plugins/cache/packdeck", slug);
+        if (args[1] === "add") {
+          const manifest = JSON.parse(fs.readFileSync(path.join(offered, ".codex-plugin/plugin.json"), "utf8")) as { version: string };
+          fs.rmSync(cache, { recursive: true, force: true });
+          fs.cpSync(offered, path.join(cache, manifest.version), { recursive: true });
+        }
+        if (args[1] === "remove") fs.rmSync(cache, { recursive: true, force: true });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+    const guard = engine.add(pack);
+    const extraPack = engine.add(extra);
+    for (const hook of engine.hooks({ sourceKind: "library" })) engine.allowPart(hook.id, hook.approvalHash!);
+    engine.createProfile("Work");
+    engine.addToProfile("Work", guard.id);
+    engine.createProfile("Other");
+    const first = engine.plugins.apply({
+      operations: [
+        { op: "switch", id: "profile:Work", enabled: true },
+        { op: "switch", id: "profile:Other", enabled: true },
+      ],
+    });
+    const second = engine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Other", pack: `pack:${extraPack.id}`, skill: "note-one" }] });
+    const third = engine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Other", pack: `pack:${extraPack.id}`, skill: "note-two" }] });
+    const historyFile = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "plugin-history.json"), "utf8")) as {
+      sets: { id: string; targets: { path: string; journal?: boolean; before: string; after?: string; beforeJournal?: string; afterJournal?: string }[] }[];
+    };
+    for (const setId of [second.id, third.id]) {
+      const target = historyFile.sets.find((s) => s.id === setId)!.targets.find((item) => item.journal)!;
+      assert.equal(target.before, target.after, `${setId} left state.json unchanged during commit`);
+      assert.ok(target.beforeJournal && target.afterJournal, `${setId} recorded journal views for unchanged state.json`);
+    }
+    const grokPlugin = path.join(homes.grok, "plugins/pd-work");
+    const grokSettings = path.join(homes.grok, "hooks/mine.json");
+    const stateFile = path.join(homes.packdeck, "state.json");
+    return { root, bin, engine, first, second, third, ownA, ownB, grokPlugin, grokSettings, stateFile, write };
+  };
+
+  const flow = setupCodexJournal(t);
+  const stateBeforeThirdUndo = JSON.parse(fs.readFileSync(flow.stateFile, "utf8")) as { files: Record<string, { codexCopies?: Record<string, string> }> };
+  assert.ok(Object.values(stateBeforeThirdUndo.files).some((book) => book.codexCopies?.["pd-other@packdeck"]), "post-commit Codex install recorded codexCopies in state.json");
+  flow.write(flow.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${flow.ownA}"` }] }] } }));
+  flow.engine.plugins.undo(flow.third.id);
+  const afterThirdState = fs.readFileSync(flow.stateFile, "utf8");
+  flow.engine.on("Other");
+  assert.notEqual(fs.readFileSync(flow.stateFile, "utf8"), afterThirdState, "re-installing Other in Codex updated codexCopies in state.json");
+  flow.write(flow.grokSettings, JSON.stringify({
+    hooks: {
+      PreToolUse: [
+        { matcher: "Bash", hooks: [{ type: "command", command: `"${flow.ownA}"` }] },
+        { matcher: "Edit", hooks: [{ type: "command", command: `"${flow.ownB}"` }] },
+      ],
+    },
+  }));
+  flow.engine.plugins.undo(flow.second.id);
+  const groups = JSON.parse(fs.readFileSync(path.join(flow.grokPlugin, "hooks/hooks.json"), "utf8")).hooks.PreToolUse as { matcher: string; hooks: { command: string }[] }[];
+  for (const [matcher, own] of [["Bash", flow.ownA], ["Edit", flow.ownB]] as const) {
+    const packCmd = groups.filter((g) => g.matcher === matcher).flatMap((g) => g.hooks.map((h) => h.command));
+    assert.equal(packCmd.length, 1, `standby hook for ${matcher}`);
+    for (const found of [true, false]) {
+      const runs = runHooks(flow.root, flow.bin, flow.grokPlugin, found, [`"${own}"`, ...packCmd], own);
+      assert.equal(runs.length, 1, `${matcher} with program ${found}: ${runs}`);
+    }
+  }
+  flow.engine.plugins.undo(flow.first.id);
+  assert.equal(fs.existsSync(flow.grokPlugin), false, "first Undo removes Work Grok plugin after unchanged-journal refreshes");
+
+  const tampered = setupCodexJournal(t);
+  const state = JSON.parse(fs.readFileSync(tampered.stateFile, "utf8")) as { takeovers: unknown[] };
+  state.takeovers.push({ harness: "grok", path: "outside-edit" });
+  fs.writeFileSync(tampered.stateFile, JSON.stringify(state, null, 2) + "\n");
+  const beforeHooks = fs.readFileSync(path.join(tampered.grokPlugin, "hooks/hooks.json"), "utf8");
+  tampered.write(tampered.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${tampered.ownA}"` }] }] } }));
+  assert.throws(() => tampered.engine.plugins.undo(tampered.third.id), /state\.json changed after this set/);
+  assert.equal(fs.readFileSync(path.join(tampered.grokPlugin, "hooks/hooks.json"), "utf8"), beforeHooks);
+});
+
 // History and Undo: identical contents alone do not make a Grok Build folder Packdeck's to replace.
 test("Undo leaves a replacement Grok Build folder alone even after a matching settings edit", posix, (t) => {
   const { engine, agents: { grok }, mine, write } = work(t, true);

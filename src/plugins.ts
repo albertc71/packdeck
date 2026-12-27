@@ -1087,7 +1087,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       summary: checked.steps.map((step) => step.text),
       targets: saved.map((item, index) => {
         const after = pluginExpectedDigest(item.path);
-        if (!item.journal || item.before === after) return { ...item, after };
+        if (!item.journal) return { ...item, after };
         const beforeJournal = journalView(savedCopy(path.join(folder, "before"), item, index));
         const afterJournal = journalView(item.path);
         return { ...item, after, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
@@ -1428,8 +1428,18 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       refresh.add(item);
     }
     if (refresh.size && journal && !changed(journal) && journal.before !== "-") {
-      watchPluginCopy(journal.path, journal.before);
-      refreshedJournalView = journalView(journal.path)?.reversible;
+      const found = digest(journal.path);
+      let liveJournal = journal.after!;
+      if (found !== liveJournal) {
+        const view = journal.afterJournal === undefined ? null : journalView(journal.path);
+        if (!view || view.digest !== found || view.reversible !== journal.afterJournal) {
+          throw new PackdeckError(`${path.basename(journal.path)} changed after this set (${journal.path}); Undo would overwrite that change`);
+        }
+        liveJournal = found;
+      }
+      watchPluginCopy(journal.path, liveJournal);
+      refreshedJournalView = journal.beforeJournal ?? journalView(journal.path)?.reversible;
+      journal.after = liveJournal;
       refresh.add(journal);
     }
     const restoring = (item: Saved) => changed(item) || refresh.has(item);
@@ -1564,7 +1574,9 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
               return { ...target, after: one.restored, ...rebasedJournal };
             }
             if ((target.grokCopy || target.journal) && target.undo !== false && target.before === target.after && target.before !== "-") {
-              return { ...target, before: one.restored, after: one.restored };
+              const rebasedJournal = target.journal && nextJournal?.digest === one.restored
+                ? { beforeJournal: nextJournal.reversible, afterJournal: nextJournal.reversible } : {};
+              return { ...target, before: one.restored, after: one.restored, ...rebasedJournal };
             }
             return target;
           }),
