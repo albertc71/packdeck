@@ -621,10 +621,10 @@ function commandRow(cmd: SlashCommandRecord, labels: Record<string, string>): Ma
   const duplicate = cmd.duplicateStatus.status === "active-duplicate"
   if (duplicate) {
     for (const agent of cmd.duplicateStatus.harnesses ?? []) {
-      if (cells[agent]?.state === "read-only") {
-        cells[agent].label = "Duplicate"
-        cells[agent].duplicateKind = "active-duplicate"
-      }
+      // A profile can deliver to a different agent from the standalone command. Only the original cell has a switch.
+      const cell = cells[agent] ??= { state: "read-only", label: "Duplicate", detail: cmd.duplicateStatus.detail ?? "", canToggle: false }
+      cell.duplicateKind = "active-duplicate"
+      if (cell.state === "read-only") cell.label = "Duplicate"
     }
   }
   return {

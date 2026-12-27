@@ -3167,16 +3167,29 @@ export function publishedPluginReader(home: string, slug: string) {
   };
 }
 
+export type ProfileFilePreview = { files: Map<string, Buffer>; enabled: (agent: "claude" | "codex" | "grok") => boolean };
+
 // Use the publisher's name claims, command selection and skill exclusions for a switch preview, without publishing it.
 export function profileFilePreview(home: string, homes: Homes, profiles: Profile[], packs: PackRecord[], approvals: Approval[], inventory: Inventory, switches: SkillSwitch[]) {
-  const mode = loadSettings(home).grokDedupeMode ?? "smart-omission";
-  const allowRoots = entityAllowRoots(homes);
-  const next = settingsAfterSwitches(home, { homes, allowRoots }, loadState(home), packs, switches, mode);
-  const { bySlug } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, mode, next);
-  return (profile: Profile) => {
+  const settings = loadSettings(home);
+  const mode = settings.grokDedupeMode ?? "smart-omission";
+  const options = { homes: withoutBlockedHomes(homes), allowRoots: entityAllowRoots(homes) };
+  const state = loadState(home);
+  const next = settingsAfterSwitches(home, options, state, packs, switches, mode);
+  const { bySlug, claudePdSlugs } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, mode, next);
+  const takeovers = discoverTakeovers(options.homes, packs);
+  return (profile: Profile): ProfileFilePreview => {
     const files = new Map<string, Buffer>();
-    writeProfilePlugin(home, { ...profile, on: true }, packs, approvals, inventory, files, undefined, undefined, home, undefined, switches, undefined, bySlug.get(pluginSlug(profile.name)), undefined, homes, allowRoots);
-    return files;
+    const slug = pluginSlug(profile.name);
+    const on = { ...profile, on: true };
+    const switched = profiles.map((p) => p.name === profile.name ? on : p);
+    writeProfilePlugin(home, on, packs, approvals, inventory, files, undefined, undefined, home, undefined, switches, undefined, bySlug.get(slug), undefined, homes, options.allowRoots);
+    const enabled: ProfileFilePreview["enabled"] = (agent) => {
+      if (options.homes.inactiveAgents?.includes(agent)) return false;
+      if (agent === "grok") return isFolder(homes.grok) && draftGrokEnabled(options, state, switched, claudePdSlugs).get(slug) === true;
+      return desiredPlugins(agent, switched, takeovers, settings.singleSkillSwitch === "on").get(`${slug}@packdeck`) === true;
+    };
+    return { files, enabled };
   };
 }
 
@@ -6585,7 +6598,7 @@ const codexMarketplace = (marketplace: string) => ({
 
 // Codex installs a plugin from the marketplace its settings name, so add is sent only while Packdeck's marketplace table
 // is exactly as the switch wrote it: one table, only its two assignments, no tables under it. Other settings may change.
-export function marketplaceAsWritten(text: string, marketplace: string): boolean {
+function marketplaceAsWritten(text: string, marketplace: string): boolean {
   const headers = [...tomlTableHeaders(text)];
   if (headers.filter((header) => header === CODEX_MARKETPLACE).length !== 1) return false;
   if (headers.some((header) => header.startsWith("[marketplaces.packdeck.") || header.startsWith("[[marketplaces.packdeck"))) return false;

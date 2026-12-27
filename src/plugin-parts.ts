@@ -2367,10 +2367,15 @@ export function holdsParts(parts: PluginParts[]): boolean {
 // Lists each command written into a generated plugin, with the file of the skill that offers it to Codex and Antigravity.
 export const COMMANDS_RECORD = ".packdeck-commands.json";
 
+export function commandSkillName(file: string): string | null {
+  const name = file.replace(/\.md$/, "").split("/").join("-").toLowerCase();
+  return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) && name.length <= LIMITS.nameChars ? name : null;
+}
+
 // A command offered as a skill: its name from its path, its description from its front matter or first line.
 export function commandSkill(part: TextPart): { name: string; text: string } | null {
-  const name = part.name.replace(/\.md$/, "").split("/").join("-").toLowerCase();
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || name.length > LIMITS.nameChars) return null;
+  const name = commandSkillName(part.name);
+  if (!name) return null;
   const text = part.bytes.toString("utf8").replace(/^﻿/, "");
   const lines = text.split(/\r?\n/);
   const end = lines[0]?.trim() === "---" ? lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(line)) : -1;

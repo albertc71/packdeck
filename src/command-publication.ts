@@ -3,16 +3,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse, type TomlTable } from "smol-toml";
 import { codexVersion } from "./dedupe.ts";
-import { grokCustodyOf, marketplaceAsWritten, publishedPluginReader, sameCustody } from "./apply.ts";
-import { missingPlainly, pluginSlug, readPlain, resolveHarnessHomes, routeLeaf } from "./paths.ts";
-import { COMMANDS_RECORD, SOURCE_LIMITS } from "./plugin-parts.ts";
+import { grokCustodyOf, type ProfileFilePreview, publishedPluginReader, sameCustody } from "./apply.ts";
+import { installedCommandRoots, missingPlainly, pluginSlug, readPlain, realPath, resolveHarnessHomes, routeLeaf } from "./paths.ts";
+import { COMMANDS_RECORD, commandSkillName, SOURCE_LIMITS } from "./plugin-parts.ts";
 import { isWholePackMember } from "./store.ts";
-import type { Homes, Profile } from "./types.ts";
+import type { Homes, PackRecord, Profile } from "./types.ts";
 
 const recipients = ["claude", "codex", "grok"] as const;
 type Recipient = typeof recipients[number];
 type ReadFile = (file: string) => Buffer | undefined;
 export type ProfileCommand = { id: string; packId: string; name: string; file: string; commandHash: string; bytes: Buffer };
+type RetainedSource = (id: string) => string | undefined;
 type Receive = (agent: Recipient, command: ProfileCommand) => void;
 type Unverified = (agent: Recipient, id?: string) => void;
 
@@ -35,11 +36,17 @@ function selectors(value: unknown): Set<string> {
   return new Set(value);
 }
 
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+function grokId(folder: string, slug: string): string {
+  const hash = createHash("sha256").update(realPath(folder)).digest("hex").slice(0, 8);
+  return `user/${hash}/${slug}`;
+}
+
 function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string) => boolean {
   if (homes.inactiveAgents?.includes(agent)) return () => false;
   const base = homes[agent];
   const settings = path.join(base, agent === "claude" ? "settings.json" : "config.toml");
-  const decoder = new TextDecoder("utf-8", { fatal: true });
   const text = decoder.decode(readUnder(base, settings, 8 << 20));
   const marketplace = path.join(home, "generated", "marketplace");
   if (agent === "claude") {
@@ -50,7 +57,8 @@ function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string
   const config = parse(text);
   const plugins = table(config.plugins);
   if (agent === "codex") {
-    const ours = marketplaceAsWritten(text, marketplace);
+    const source = table(table(config.marketplaces).packdeck);
+    const ours = source.source_type === "local" && source.source === path.resolve(marketplace).replaceAll("\\", "/");
     return (slug) => ours && table(plugins[`${slug}@packdeck`]).enabled === true;
   }
   const enabled = selectors(plugins.enabled), disabled = selectors(plugins.disabled);
@@ -61,8 +69,7 @@ function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string
     const folder = path.join(base, "plugins", slug);
     if (missingPlainly(folder, base)) return false;
     if (!routeLeaf(folder, base)?.isDirectory()) throw new Error("Unverified Grok plugin folder");
-    const hash = createHash("sha256").update(fs.realpathSync.native(folder)).digest("hex").slice(0, 8);
-    const id = `user/${hash}/${slug}`;
+    const id = grokId(folder, slug);
     if (disabled.has(slug) || disabled.has(id)) return false;
     if (enabled.has(slug)) return true;
     // Only an explicit name suppresses Claude inheritance. A full ID still loses to an inherited disable.
@@ -90,6 +97,12 @@ function installedCodexReader(base: string, slug: string): ReadFile | undefined 
   const folder = path.join(cache, version);
   return (file) => {
     const bytes = readUnder(base, path.join(folder, file), SOURCE_LIMITS.bytes);
+    if (file === COMMANDS_RECORD && !bytes && ["commands", "command-skills"].every((name) => missingPlainly(path.join(folder, name), base))) {
+      // A plugin with no commands has no index. Its manifest must not promise translations either.
+      const definition = readUnder(base, path.join(folder, ".codex-plugin/plugin.json"), SOURCE_LIMITS.bytes);
+      const manifest = definition && JSON.parse(definition.toString("utf8"));
+      if (manifest?.name === slug && ![manifest.skills].flat().includes("./command-skills/")) return undefined;
+    }
     if (!bytes) throw new Error("Incomplete Codex installation");
     return bytes;
   };
@@ -104,7 +117,7 @@ function grokReader(homes: Homes, home: string, slug: string): ReadFile {
 
 // Only the publisher's record binds a command to the pack or individual member that won its name.
 // In particular, two selected commands can have identical names and bytes but only one record.
-function commandRows(profile: Profile, bytes: Buffer) {
+function commandRows(profile: Profile, bytes: Buffer, retained?: RetainedSource) {
   const { commands } = JSON.parse(bytes.toString("utf8")) as {
     commands: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string }[];
   };
@@ -119,14 +132,15 @@ function commandRows(profile: Profile, bytes: Buffer) {
       if (!row.id.startsWith(`library:${m.packId}:`)) return false;
       return isWholePackMember(m) || (m.kind === "command" && m.memberName?.toLowerCase() === row.file.slice("commands/".length, -3).toLowerCase());
     });
-    return member ? [{ ...row, packId: member.packId }] : [];
+    const packId = member?.packId ?? retained?.(row.id);
+    return packId ? [{ ...row, packId }] : [];
   });
 }
 
-function copies(profile: Profile, agent: Recipient, read: ReadFile, receive: Receive, unverified: Unverified): void {
+function copies(profile: Profile, agent: Recipient, read: ReadFile, receive: Receive, unverified: Unverified, retained?: RetainedSource): void {
   const record = read(COMMANDS_RECORD);
   if (!record) return;
-  const rows = commandRows(profile, record);
+  const rows = commandRows(profile, record, retained);
   if (!rows.length) return;
   const manifest = agent === "grok" ? "plugin.json" : `.${agent}-plugin/plugin.json`;
   const definition = read(manifest);
@@ -134,32 +148,51 @@ function copies(profile: Profile, agent: Recipient, read: ReadFile, receive: Rec
   const { name, skills } = JSON.parse(definition.toString("utf8"));
   if (name !== pluginSlug(profile.name)) return unverified(agent);
   const roots = Array.isArray(skills) ? skills : [skills];
-  for (const row of rows) {
-    const skill = agent === "codex";
-    if (skill && !row.skillFile?.match(/^(command-skills|codex-skills)\/[a-z0-9-]+\/SKILL\.md$/)) continue;
-    const file = skill ? row.skillFile! : row.file;
-    if (skill && !roots.includes(`./${file.split("/")[0]}/`)) {
+  // Two paths can flatten to the same skill name. Do not use one translation as evidence for both.
+  const bindings = new Map<string, number>();
+  const targets = rows.flatMap((row) => {
+    const command = row.file.slice("commands/".length);
+    if (agent !== "codex") return [{ row, name: command, file: row.file, sum: row.sha256 }];
+    const file = row.skillFile;
+    if (file === undefined || file.startsWith("antigravity-skills/")) return [];
+    const name = commandSkillName(command);
+    if (!name || (file !== `command-skills/${name}/SKILL.md` && file !== `codex-skills/${name}/SKILL.md`)
+        || !roots.includes(`./${file.split("/")[0]}/`) || !row.skillSha256) {
+      unverified(agent, row.id);
+      return [];
+    }
+    bindings.set(file, (bindings.get(file) ?? 0) + 1);
+    return [{ row, name, file, sum: row.skillSha256 }];
+  });
+  for (const { row, name, file, sum } of targets) {
+    if (agent === "codex" && bindings.get(file) !== 1) {
       unverified(agent, row.id);
       continue;
     }
-    const sum = skill ? row.skillSha256 : row.sha256;
     let bytes: Buffer | undefined;
     try { bytes = read(file); } catch { bytes = undefined; }
     if (!bytes || createHash("sha256").update(bytes).digest("hex") !== sum) {
       unverified(agent, row.id);
       continue;
     }
-    receive(agent, { id: row.id, packId: row.packId, name: row.file.slice("commands/".length), file, commandHash: row.sha256, bytes });
+    receive(agent, { id: row.id, packId: row.packId, name, file, commandHash: row.sha256, bytes });
   }
 }
 
-export function commandPublications(homes: Homes, home: string) {
+export function commandPublications(homes: Homes, home: string, packs: PackRecord[]) {
+  const sources = installedCommandRoots(homes);
+  // A failed reinstall leaves Codex on the old version, even after the last command member was removed.
+  const retained: RetainedSource = (id) => id.startsWith("library:")
+    ? packs.find((pack) => id.startsWith(`library:${pack.id}:`))?.id
+    : sources.find((source) => id.startsWith(`${source.rootId}:command:`))?.packId;
   const settings = new Map<Recipient, (slug: string) => boolean>();
   return (profile: Profile, receive: Receive, unverified: Unverified) => {
-    if (!profile.on || !profile.members.some((m) => m.kind === "command" || isWholePackMember(m))) return;
+    if (!profile.on) return;
+    const selected = profile.members.some((m) => m.kind === "command" || isWholePackMember(m));
     const slug = pluginSlug(profile.name);
     let market: ReadFile | undefined;
     for (const agent of recipients) {
+      if (!selected && agent !== "codex") continue;
       try {
         let enabled = settings.get(agent);
         if (!enabled) {
@@ -168,7 +201,8 @@ export function commandPublications(homes: Homes, home: string) {
         }
         if (!enabled(slug)) continue;
         const own = agent === "grok" ? grokReader(homes, home, slug) : agent === "codex" ? installedCodexReader(homes.codex, slug) : undefined;
-        copies(profile, agent, own ?? (market ??= publishedPluginReader(home, slug)), receive, unverified);
+        if (!selected && !own) continue;
+        copies(profile, agent, own ?? (market ??= publishedPluginReader(home, slug)), receive, unverified, agent === "codex" && own ? retained : undefined);
       } catch {
         unverified(agent);
       }
@@ -176,6 +210,16 @@ export function commandPublications(homes: Homes, home: string) {
   };
 }
 
-export function projectedCommands(profile: Profile, files: Map<string, Buffer>, receive: Receive): void {
-  for (const agent of recipients) copies(profile, agent, (file) => files.get(file), receive, () => { throw new Error("Incomplete command preview"); });
+export function projectedCommands(homes: Homes, profile: Profile, preview: ProfileFilePreview, receive: Receive): void {
+  for (const agent of recipients) {
+    if (!preview.enabled(agent)) continue;
+    if (agent === "grok") {
+      // The switch enables the name and removes its name disable, but never edits a full user ID.
+      const slug = pluginSlug(profile.name);
+      const text = readUnder(homes.grok, path.join(homes.grok, "config.toml"), 8 << 20);
+      const disabled = selectors(table(parse(decoder.decode(text)).plugins).disabled);
+      if (disabled.has(grokId(path.join(homes.grok, "plugins", slug), slug))) continue;
+    }
+    copies(profile, agent, (file) => preview.files.get(file), receive, () => { throw new Error("Incomplete command preview"); });
+  }
 }
