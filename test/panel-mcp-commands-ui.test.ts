@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv, pluginSlug } from "../src/paths.ts";
 import { openProfile, panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
@@ -374,7 +375,7 @@ test("commands view labels unverified installed backups Unverified and inspector
   assert.match(overviewText, /Cannot verify restore route/i);
   assert.match(overviewText, /Publication status unverified/i);
 
-  // Unverified publication doesn't change the library command's native targets.
+  // Plugin parts: the inspector still names both native targets when it cannot verify the active copy.
   doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
   await tick();
   doc.querySelector<HTMLElement>(`tr[data-command-row="${shipCmd.id}"]`)!.click();
@@ -385,7 +386,7 @@ test("commands view labels unverified installed backups Unverified and inspector
   assert.equal(libAlerts.filter((t) => /Publication status unverified/i.test(t)).length, 1);
   const agents = [...libOverview.querySelectorAll("section")].find((section) => section.firstElementChild?.textContent === "Agents");
   const targetLine = [...(agents?.children ?? [])].find((row) => row.textContent?.startsWith("Loaded by: "));
-  assert.equal(targetLine?.textContent, "Loaded by: Claude Code");
+  assert.equal(targetLine?.textContent, `Loaded by: ${agentName("claude")}, ${agentName("grok")}`);
   assert.doesNotMatch(agents?.textContent ?? "", /Codex|Antigravity/);
 });
 
