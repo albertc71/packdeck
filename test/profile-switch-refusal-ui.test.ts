@@ -12,8 +12,9 @@ import { fixtures, markProfileConfirmed, panelWindow, profileSwitch, waitForDom 
 
 // A direct switch once showed four ready beside the error about Codex closing. The first error must reflect the
 // remaining agents, whether or not the panel hears about the file change. VISION.md: failures are named, never guessed.
-for (const action of ["on", "off", "use only", "all off"]) {
-  const releaseOn = action === "off" || action === "all off";
+for (const action of ["on", "off", "use only", "all off", "undo"]) {
+  const dailyOn = action !== "undo";
+  const releaseOn = action === "off" || action === "all off" || action === "undo";
   for (const event of ["none", "during write", "during read"]) {
     test(`direct profile ${action}: Home and the sidebar reflect the closed folder at refusal, notification: ${event}`, {
       skip: readsEverything || passesThrough,
@@ -27,6 +28,7 @@ for (const action of ["on", "off", "use only", "all off"]) {
       let tray: (command: TrayCommand) => void;
       dom.window.packdeckWatch = { onChange(listener) { notify = listener; return () => {}; } };
       dom.window.packdeckTray = { onCommand(listener) { tray = listener; return () => {}; }, takePending: async () => [] };
+      let armed = action !== "undo";
       let switching = false;
       let reopen: (() => void) | undefined;
       const engine = openEngine({
@@ -45,12 +47,16 @@ for (const action of ["on", "off", "use only", "all off"]) {
         markProfileConfirmed(dom, requests, name);
       }
       engine.on("Daily");
-      if (releaseOn) engine.on("Release");
+      if (action === "off" || action === "all off") engine.on("Release");
       let refusal = "";
       mount(async (name, input) => {
-        if (name === "packdeck.profile.switch" || name === "packdeck.profile.use" || name === "packdeck.profile.allOff") {
+        if (armed && (name === "packdeck.profile.switch" || name === "packdeck.profile.use" || name === "packdeck.profile.allOff" || name === "packdeck.plugins.apply")) {
           switching = true;
-          try { return requests[name](input); }
+          if (name === "packdeck.plugins.apply") {
+            reopen = denyRead(homes.codex);
+            if (event === "during write") notify({ paths: [settings], at: Date.now() });
+          }
+          try { return await requests[name](input); }
           catch (error) { refusal = (error as Error).message; throw error; }
         }
         if (name === "packdeck.snapshot" && switching && event === "during read") {
@@ -71,17 +77,30 @@ for (const action of ["on", "off", "use only", "all off"]) {
           const confirm = () => [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((button) => button.textContent === "Turn off profiles");
           await waitForDom(doc, "the confirmation for all profiles", confirm);
           confirm()!.click();
+        } else if (action === "undo") {
+          tray!({ kind: "use", name: "Release", exclusive: true });
+          const undo = () => doc.querySelector<HTMLButtonElement>('#app[aria-busy=false] [data-focus-key="undo"]');
+          await waitForDom(doc, "the multi-profile Undo button", () =>
+            undo() &&
+            profileSwitch(doc, "Daily").getAttribute("aria-checked") === "false" &&
+            profileSwitch(doc, "Release").getAttribute("aria-checked") === "true"
+          );
+          assert.equal(sidebar(), "4 agents ready");
+          assert.match(home()!, /in all 4 agents/);
+          armed = true;
+          undo()!.click();
         } else profileSwitch(doc, "Release").click();
         await waitForDom(doc, "the first error", () => {
           const error = doc.querySelector("#messages .error .text");
           if (!error) return false;
-          assert.ok(reopen && refusal.includes(homes.codex), refusal);
+          assert.ok(reopen && (action === "undo" ? refusal.includes("Codex") : refusal.includes(homes.codex)), refusal);
           assert.equal(error.textContent, refusal);
           assert.equal(sidebar(), "3 agents ready, 1 can't open: Codex");
           assert.match(home()!, /in all 3 agents/);
-          assert.equal(profileSwitch(doc, "Daily").getAttribute("aria-checked"), "true");
+          assert.equal(profileSwitch(doc, "Daily").getAttribute("aria-checked"), String(dailyOn));
           assert.equal(profileSwitch(doc, "Release").getAttribute("aria-checked"), String(releaseOn));
           assert.ok(!doc.querySelector('[data-testid="undo-message"]'));
+          assert.ok(!doc.querySelector('[data-testid="switch-preview"]'));
           return true;
         });
       } finally {

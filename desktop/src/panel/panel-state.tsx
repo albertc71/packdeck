@@ -923,7 +923,7 @@ function usePanelState() {
       const projected = switchClashes(profiles, switches, allClashes, clashes, false)
       if (back.profiles.some((item) => needsProfilePreview(item.name, profileFor(item.name), false, projected))) { set({ undo: null, profileImpact: impact }); return }
       const change: ChangeSet = { operations: switches.map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
-      void run(() => applyChecked(change), "Undoing the switch", undoOf("Undone", back.profiles))
+      void run(() => applyChecked(change).catch(actions.refreshAfterSwitchRefusal), "Undoing the switch", undoOf("Undone", back.profiles))
     },
     openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", confirmRestore: false }),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
