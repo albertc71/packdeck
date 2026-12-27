@@ -1822,12 +1822,16 @@ export function targetEntry(part: ExecPart, target: Target, asks = false, platfo
   // later doubles it. The plugin's folder can hold a space.
   if (platform === "win32" && spelled.some((word) => /\\$/.test(word) && (/\s/.test(word) || word.includes(ROOT_WORD)))) return { reason: "its command has an argument with a space that ends in a backslash, which PowerShell passes on differently between versions" };
   const quoted = (word: string) => `'${word.replace(/['‘’‚‛]/g, (mark) => mark + mark)}'`;
+  // PowerShell before 7.3 leaves an empty argument out, so the ones after it move up, and passes '""' on as an empty one.
+  // 7.3 and later pass '""' on as two quote marks unless this variable, which earlier versions do not read, says Legacy.
+  const empty = platform === "win32" && spelled.includes("");
   const windows = spelled.map((word) => {
+    if (empty && word === "") return `'""'`;
     if (!word.includes(ROOT_WORD)) return quoted(word);
     const pieces = word.split(ROOT_WORD).flatMap((piece, at) => [...(at > 0 ? ["$env:PLUGIN_ROOT", quoted(`/${place}`)] : []), ...(piece === "" ? [] : [quoted(piece)])]);
     return `(${pieces.join(" + ")})`;
   });
-  return { entry: { type: "command", command: posixCommand('"$PLUGIN_ROOT"'), commandWindows: `& ${windows.join(" ")}`, ...timeout }, ...matcher };
+  return { entry: { type: "command", command: posixCommand('"$PLUGIN_ROOT"'), commandWindows: `${empty ? "$PSNativeCommandArgumentPassing = 'Legacy'; " : ""}& ${windows.join(" ")}`, ...timeout }, ...matcher };
 }
 
 // What a person is shown before a yes: for each agent, the entry written for it, with environment and header values
