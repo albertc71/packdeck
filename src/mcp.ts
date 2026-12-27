@@ -12,7 +12,7 @@ import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError, settingsRead } from "./store.ts";
 import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, tomlMcpServerDefinition } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
@@ -1107,7 +1107,7 @@ export function scanMcpAndPartSummaries(
     if (!raw) continue;
     let parsed: ReturnType<typeof parseTomlMcpServers>;
     try {
-      parsed = parseTomlMcpServers(raw);
+      parsed = settingsRead(source.filePath, () => parseTomlMcpServers(raw), () => []);
     } catch (error) {
       if (!unreadableSettings) throw error;
       unreadableSettings(source.filePath);

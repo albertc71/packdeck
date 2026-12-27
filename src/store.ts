@@ -22,15 +22,39 @@ export class PackdeckError extends Error {
 // Refused only because the skill's folder links to another skill: the person may ask for the same switch anyway.
 export class LinkedSkillKept extends PackdeckError {}
 
-export function settingsRead<T>(file: string, read: () => T): T {
+let libraryErrors: Map<string, string> | undefined;
+
+// Only synchronous Library reads can substitute a partial result. Recovery under the write lock,
+// switch previews and actual writes must never interpret an unreadable setting as an absent one.
+export function collectingSettingsErrors<T>(errors: Map<string, string> | undefined, read: () => T): T {
+  const outer = libraryErrors;
+  libraryErrors = errors;
+  try { return read(); }
+  finally { libraryErrors = outer; }
+}
+
+// Readers that already tolerate invalid input can still name it in the Library without changing
+// how their other callers handle that input. A JSON parser can quote credentials in its error.
+export function unreadSetting(file: string, error: unknown): string {
+  const reason = error instanceof SyntaxError ? `invalid JSON${error.message.match(/ \(line \d+ column \d+\)$/)?.[0] ?? ""}`
+    : error instanceof Error ? error.message : String(error);
+  const named = reason.includes(file) ? path.basename(file) : file;
+  const message = `${named} could not be read: ${reason}`;
+  if (libraryErrors && !libraryErrors.has(file)) libraryErrors.set(file, message);
+  return message;
+}
+
+export function unreadInLibrary(file: string): boolean {
+  return libraryErrors?.has(file) ?? false;
+}
+
+export function settingsRead<T>(file: string, read: () => T, unavailable?: () => T): T {
   try { return read(); }
   catch (error) {
     if (error instanceof PackdeckError) throw error;
-    // A JSON parser can quote part of the settings, including credentials, in its error.
-    const reason = error instanceof SyntaxError ? `invalid JSON${error.message.match(/ \(line \d+ column \d+\)$/)?.[0] ?? ""}`
-      : error instanceof Error ? error.message : String(error);
-    const named = reason.includes(file) ? path.basename(file) : file;
-    throw new PackdeckError(`${named} could not be read: ${reason}`, { cause: error });
+    const message = unreadSetting(file, error);
+    if (!libraryErrors || !unavailable) throw new PackdeckError(message, { cause: error });
+    return unavailable();
   }
 }
 

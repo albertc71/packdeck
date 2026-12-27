@@ -537,7 +537,7 @@ export function scanAgents(homes: Homes, home: string, { unopened }: Pick<Discov
     unopened,
   });
   const codexConfig = path.join(homes.codex, "config.toml");
-  settingsRead(codexConfig, () => scanCodexInlineAgents(codexConfig, records));
+  settingsRead(codexConfig, () => scanCodexInlineAgents(codexConfig, records), () => undefined);
 
   scanAgentDir(path.join(homes.gemini, "agents"), {
     rootId: "gemini",

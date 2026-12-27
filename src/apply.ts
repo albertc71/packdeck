@@ -5547,7 +5547,7 @@ export function discoverTakeovers(
     const parsed = JSON.parse(text);
     if (parsed === null) throw new Error("expected a JSON object");
     return Object.keys(parsed[key] ?? {});
-  });
+  }, () => []);
   if (!homes.inactiveAgents?.includes("claude")) {
     for (const id of keys(path.join(homes.claude, "settings.json"), "enabledPlugins")) add("claude", id);
     // Packdeck never writes Claude Code's installed_plugins.json, even during a switch.
@@ -5556,7 +5556,7 @@ export function discoverTakeovers(
   if (!homes.inactiveAgents?.includes("codex")) {
     const file = path.join(homes.codex, "config.toml");
     // The iterator decodes quoted headers lazily, so reading the text alone can miss a parse failure.
-    for (const header of settingsRead(file, () => [...tomlTableHeaders(read(file))])) {
+    for (const header of settingsRead(file, () => [...tomlTableHeaders(read(file))], () => [])) {
       const match = /^\[plugins\."([^"]+)"\]$/.exec(header);
       if (match) add("codex", match[1]);
     }

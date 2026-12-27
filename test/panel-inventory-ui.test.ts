@@ -655,6 +655,7 @@ test("Instructions tab shows closed agent folders as Unreadable with rules warni
   }
 });
 
+// The Library failed-read regression covers the rows and the notice together, including a changed folder.
 test("Library names a failed read on open and Refresh, then clears the alert once the file is readable", { skip: readsEverything }, async (t) => {
   for (const [relative, problem] of [
     ["claude/plugins/installed_plugins.json", "unreadable"],
@@ -664,6 +665,10 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
   ]) {
     let restore: () => void;
     const { doc, nav, button, dir } = await setup(t, undefined, (root) => {
+      const claude = path.join(root, "claude");
+      const skills = path.join(claude, "skills");
+      fs.mkdirSync(path.join(skills, "workbench"), { recursive: true });
+      fs.writeFileSync(path.join(skills, "workbench", "SKILL.md"), "---\nname: workbench\ndescription: Collect the notes for a review.\n---\n");
       const file = path.join(root, relative);
       if (relative.endsWith("installed_plugins.json")) {
         fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -682,7 +687,10 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
           fs.writeFileSync(file, original);
         };
       }
-      return {};
+      return { homes: {
+        packdeck: path.join(root, "packdeck"), claude, codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
+        skillRoots: [{ id: "claude", path: skills, harnesses: ["claude"], configHarnesses: ["claude"] }],
+      } };
     });
     const alert = () => doc.querySelector("#messages .error .text")?.textContent?.trim() ?? "";
     const idle = () => doc.querySelector('#app[aria-busy="false"]');
@@ -694,10 +702,23 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
       assert.ok(message.includes(`${path.basename(relative)} could not be read`), message);
       assert.doesNotMatch(message, /was not written/i);
 
+      const row = (folder: string) => doc.querySelector(`[data-skill-key="installed:claude:${folder}"]`);
+      assert.ok(row("workbench"), "Library keeps the readable skill beside the failed read");
+      assert.ok(doc.querySelector('[data-skill-key="matt:skills/tdd"]'), "Skills from added packs stay visible too");
+      if (problem === "invalid JSON") assert.match(row("workbench")!.textContent!, /Locked/);
+      const skills = path.join(dir, "claude", "skills");
+      fs.renameSync(path.join(skills, "workbench"), path.join(skills, "review"));
       button("Refresh").click();
       assert.equal(alert(), "", "the previous error must not count as a fresh result");
       await waitForDom(doc, `Refresh reports ${relative} again`, () => idle() && alert());
       assert.equal(alert(), message);
+      assert.ok(row("review") && !row("workbench"), "Refresh follows the current skill folder, not the last snapshot");
+      if (problem === "invalid JSON") {
+        button("Dismiss settings error").click();
+        await waitForDom(doc, "Dismissing the notice keeps the skill", () => !alert() && row("review"));
+        button("Refresh").click();
+        await waitForDom(doc, "Refresh checks even a dismissed failure", () => idle() && alert() === message);
+      }
     } finally {
       restore!();
     }

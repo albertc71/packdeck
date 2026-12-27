@@ -47,7 +47,7 @@ test("bounded check: Library and its readers name unreadable settings and plugin
     const json = relative.endsWith(".json");
     const problems = ["denied", "folder"];
     if (links) problems.push("link");
-    if (json && readers !== "skills") problems.push("invalid JSON", "null");
+    if (json) problems.push("invalid JSON", "null");
     if (!json) problems.push("invalid header");
     if (agent === "grok") problems.push("invalid array");
     for (const problem of problems) {
@@ -64,7 +64,7 @@ test("bounded check: Library and its readers name unreadable settings and plugin
         const file = path.join(home, relative);
         const target = problem === "link" ? path.join(home, "dotfiles", path.basename(file)) : file;
         if (problem === "folder") fs.mkdirSync(file, { recursive: true });
-        else if (problem === "invalid JSON") write(file, "{ broken json");
+        else if (problem === "invalid JSON") write(file, '{"token": previewKey}');
         else if (problem === "null") write(file, "null\n");
         else if (badHeader) write(file, '[plugins."lint\\q@team"]\nenabled = true\n');
         else if (problem === "invalid array") write(file, '[skills]\ndisabled = ["lint\\q"]\n');
@@ -84,7 +84,9 @@ test("bounded check: Library and its readers name unreadable settings and plugin
             return true;
           }, label);
           requests["packdeck.scan"]();
-          check(() => requests["packdeck.snapshot"]());
+          const snapshot = requests["packdeck.snapshot"]();
+          expectReadError(snapshot.settingsError ?? "", file);
+          assert.ok(!JSON.stringify(snapshot).includes("previewKey"), "A parser excerpt must not reveal settings in any part of the snapshot");
           // Inventory can ignore malformed plugin fields that only plugin discovery needs.
           const blocked = problem === "denied" || problem === "link" || problem === "folder";
           if (!paused && readers !== "plugins" && (blocked || agent === "grok")) check(() => engine.installed());
@@ -96,7 +98,10 @@ test("bounded check: Library and its readers name unreadable settings and plugin
             if (!paused && readers !== "skills") check(() => engine.skillsKeptByPlugins());
           }
           if (!paused && agent === "grok") check(() => engine.grokSkillsOff());
-          if (agent === "antigravity" && readers === "skills") check(() => engine.antigravityExcludes());
+          if (agent === "antigravity" && readers === "skills") {
+            if (blocked) check(() => engine.antigravityExcludes());
+            else assert.deepEqual(engine.antigravityExcludes(), [], "This reader tolerates malformed JSON, unlike a failed file read");
+          }
         } finally {
           reopen?.();
         }
@@ -136,6 +141,7 @@ test("bounded check: Library names failed compatibility, hook policy and Gemini 
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
     if (item.reader === "dedupe") engine.setGrokDedupeMode("disable-compat");
     const file = path.join(home, item.file);
+    write(path.join(homes.grok, "hooks/verify.json"), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "npm run verify" }] }] } }));
     const folder = path.join(home, "dotfiles");
     if (item.reader === "installed") {
       const target = path.join(folder, path.basename(file));
@@ -151,14 +157,80 @@ test("bounded check: Library names failed compatibility, hook policy and Gemini 
         expectReadError(error.message, file);
         return true;
       };
-      assert.throws(() => requests["packdeck.snapshot"](), named);
+      const snapshot = requests["packdeck.snapshot"]();
+      expectReadError(snapshot.settingsError ?? "", file);
+      const hook = snapshot.hooks.find((h) => h.command === "npm run verify");
+      assert.ok(hook, "A readable hook remains in the list");
+      if (item.file.endsWith("requirements.toml") || item.file.endsWith("managed_config.toml")) {
+        assert.equal(hook.states[0].status, item.text.startsWith("allow_managed_hooks_only") ? "off-external" : "read-only");
+        assert.equal(hook.states[0].canToggle, false);
+      }
       requests["packdeck.scan"]();
-      assert.throws(() => requests["packdeck.snapshot"](), named);
+      expectReadError(requests["packdeck.snapshot"]().settingsError ?? "", file);
       assert.throws(() => engine[item.reader](), named);
     } finally {
       reopen?.();
     }
     assert.deepEqual(agentTree(home), before, item.file);
+  }
+});
+
+// Library recovery: one or more failed reads must not hide independent files or reuse the last scan.
+test("bounded check: Library retains readable inventory for every combination of five failed settings reads", { skip: readsEverything }, (t) => {
+  const home = scratchFolder(t, "packdeck-library-rows-");
+  const homes = defaultHomes(home);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  const requests = createPanelRequests(engine);
+  const files = [
+    [".claude/plugins/installed_plugins.json", '{"version":2,"plugins":{}}'],
+    [".claude/settings.json", '{"skillOverrides":{"workbench":"off"}}'],
+    [".codex/config.toml", 'model = "gpt-5"\n'],
+    [".pi/agent/settings.json", "{}"],
+    [".grok/config.toml", "[subagents.toggle]\nplanner = false\n"],
+  ].map(([relative, text]) => {
+    const file = path.join(home, relative);
+    write(file, text);
+    return file;
+  });
+  write(path.join(homes.claude, "skills/workbench/SKILL.md"), "---\nname: workbench\ndescription: Collect the notes for a code review.\n---\n");
+  write(path.join(homes.codex, "skills/release-notes/SKILL.md"), "---\nname: release-notes\ndescription: Draft release notes from merged changes.\n---\n");
+  write(path.join(homes.codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run check-command" }] }] } }));
+  write(path.join(homes.grok, "hooks/build.json"), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "npm run build" }] }] } }));
+  write(path.join(home, ".pi/agent/extensions/notes.ts"), "export default function notes(pi) { pi.registerCommand('notes', { handler: async () => {} }); }\n");
+  write(path.join(homes.claude, "commands/ship.md"), "List each merged change.\n");
+  write(path.join(homes.claude, "agents/planner.md"), "---\nname: planner\ndescription: Plan a feature.\n---\nName the checks.\n");
+  write(path.join(home, ".claude.json"), JSON.stringify({ mcpServers: { docs: { command: "docs-server" } } }));
+  const before = agentTree(home);
+  for (let mask = (1 << files.length) - 1; mask >= 0; mask--) {
+    const failed = files.filter((_, index) => mask & (1 << index));
+    const restore: Array<() => void> = [];
+    try {
+      for (const file of failed) restore.push(denyRead(file));
+      const snapshot = requests["packdeck.snapshot"]();
+      const errors = snapshot.settingsError?.split("\n") ?? [];
+      assert.equal(errors.length, failed.length, `mask ${mask}: ${errors.join("; ")}`);
+      for (const file of failed) expectReadError(errors.find((line) => line.includes(file)) ?? "", file);
+      const { installed, hooks, commands, subagents, mcpServers } = snapshot;
+      assert.deepEqual(installed.map((s) => s.name).sort(), ["release-notes", "workbench"]);
+      assert.ok(hooks.some((h) => h.command === "npm run check-command"));
+      assert.ok(commands.some((c) => c.name === "ship"));
+      const build = hooks.find((hook) => hook.command === "npm run build")?.states[0];
+      assert.equal(build?.status, failed.includes(files[4]) ? "read-only" : "on");
+      const planner = subagents.find((a) => a.name === "planner")?.states.find((st) => st.harness === "grok");
+      assert.equal(planner?.status, failed.includes(files[4]) ? "read-only" : "off-external");
+      const extension = hooks.find((hook) => hook.sourceFile.endsWith("notes.ts"))?.states[0];
+      assert.equal(extension?.status, failed.includes(files[3]) ? "read-only" : "on");
+      assert.ok(mcpServers.some((m) => m.name === "docs"));
+      for (const [name, agent, file, status] of [["workbench", "claude", files[1], "off-external"], ["release-notes", "codex", files[2], "on"]]) {
+        const state = installed.find((item) => item.name === name)?.states.find((entry) => entry.harness === agent);
+        assert.equal(state?.status, failed.includes(file) ? "read-only" : status);
+        assert.equal(state?.canToggle, !failed.includes(file));
+        if (failed.includes(file)) assert.ok(!snapshot.skillsLoaded[agent]?.includes(name));
+      }
+    } finally {
+      for (const reopen of restore) reopen();
+    }
+    assert.deepEqual(agentTree(home), before);
   }
 });
 

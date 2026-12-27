@@ -15,9 +15,12 @@ const text = "text min-w-0 whitespace-pre-wrap text-[13px] [overflow-wrap:anywhe
 export function Notices() {
   const { state, set } = usePanel()
   const switchesError = state.data?.switchesError
-  const dismiss = (label: string, patch: Parameters<typeof set>[0]) => (
+  const settingsError = state.busy || state.unchecked ? undefined : state.data?.settingsError
+  const [dismissed, setDismissed] = React.useState<string>()
+  React.useEffect(() => setDismissed(undefined), [settingsError])
+  const dismiss = (label: string, onClick: () => void) => (
     <AlertAction className="top-1.5 right-1.5">
-      <IconButton label={label} size="icon-xs" variant="ghost" onClick={() => set(patch)}><XIcon /></IconButton>
+      <IconButton label={label} size="icon-xs" variant="ghost" onClick={onClick}><XIcon /></IconButton>
     </AlertAction>
   )
   // A dialog that shows its own refusal keeps it; the same words behind the dialog would say it twice.
@@ -28,7 +31,14 @@ export function Notices() {
         <Alert key="error" role={undefined} variant="destructive" className={`${notice} error border-destructive/30 bg-destructive/10`}>
           <TriangleAlertIcon />
           <AlertDescription className={text}>{state.error}</AlertDescription>
-          {dismiss("Dismiss error", { error: "" })}
+          {dismiss("Dismiss error", () => set({ error: "" }))}
+        </Alert>
+      ) : null}
+      {settingsError && settingsError !== dismissed && settingsError !== state.error ? (
+        <Alert key="settings" role={undefined} variant="destructive" className={`${notice} error border-destructive/30 bg-destructive/10`}>
+          <TriangleAlertIcon />
+          <AlertDescription className={text}>{settingsError}</AlertDescription>
+          {dismiss("Dismiss settings error", () => setDismissed(settingsError))}
         </Alert>
       ) : null}
       {switchesError ? (
@@ -44,7 +54,7 @@ export function Notices() {
         <Alert key="notice" role={undefined} className={notice}>
           <InfoIcon />
           <AlertDescription className={text}>{state.notice}</AlertDescription>
-          {dismiss("Dismiss notice", { notice: "" })}
+          {dismiss("Dismiss notice", () => set({ notice: "" }))}
         </Alert>
       ) : null}
     </div>

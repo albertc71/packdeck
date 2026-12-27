@@ -5,7 +5,7 @@ import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { loadQuarantine, readSwitches, settingsRead } from "./store.ts";
+import { loadQuarantine, readSwitches, settingsRead, unreadSetting } from "./store.ts";
 import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   HarnessId,
@@ -466,28 +466,29 @@ export function readCodexSkillDescriptions(codexHome: string): CodexSkillDescrip
   }
 }
 
-export function readClaudeOverrides(file: string, read: SettingsReader = readIf): Record<string, unknown> {
+function skillSettings(file: string, read: SettingsReader): Record<string, unknown> {
   const text = read(file);
   if (!text.trim()) return {};
   try {
-    const parsed = JSON.parse(text) as { skillOverrides?: Record<string, unknown> };
-    return parsed?.skillOverrides && typeof parsed.skillOverrides === "object" ? parsed.skillOverrides : {};
-  } catch {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
+    return parsed;
+  } catch (error) {
+    unreadSetting(file, error);
     return {};
   }
+}
+
+export function readClaudeOverrides(file: string, read: SettingsReader = readIf): Record<string, unknown> {
+  const { skillOverrides } = skillSettings(file, read);
+  return skillOverrides && typeof skillOverrides === "object" ? skillOverrides as Record<string, unknown> : {};
 }
 
 // The entries of Antigravity's own list of excluded skills. Each names a skill folder, wherever that folder is.
 export function antigravityExcludes(homes: Homes, read: SettingsReader = readIf): string[] {
   if (homes.inactiveAgents?.includes("antigravity") || blockedSettingsAgents(homes).has("antigravity")) return [];
-  const text = read(path.join(homes.gemini, "skills.json"));
-  if (!text.trim()) return [];
-  try {
-    const parsed = JSON.parse(text) as { exclude?: unknown };
-    return Array.isArray(parsed?.exclude) ? parsed.exclude.filter((item): item is string => typeof item === "string") : [];
-  } catch {
-    return [];
-  }
+  const { exclude } = skillSettings(path.join(homes.gemini, "skills.json"), read);
+  return Array.isArray(exclude) ? exclude.filter((item): item is string => typeof item === "string") : [];
 }
 
 // Grok Build's own list goes by a skill's name and Antigravity's by its folder's name, whoever brings the skill, so they
@@ -509,20 +510,14 @@ export function readGrokDisabled(file: string, read: SettingsReader = readIf): {
       for (const { value } of tomlStringArrayItems(text, "skills", key)) set.add(value);
     }
     return out;
-  });
+  }, () => ({ disabled: new Set<string>(), ignored: new Set<string>() }));
 }
 
 // Pi's settings.json skills list switches a skill off with a "-<folder>" entry.
 function readPiExcluded(file: string, read: SettingsReader): Set<string> {
-  const text = file ? read(file) : "";
-  if (!text.trim()) return new Set();
-  try {
-    const parsed = JSON.parse(text) as { skills?: unknown };
-    const list = Array.isArray(parsed?.skills) ? parsed.skills : [];
-    return new Set(list.filter((item): item is string => typeof item === "string" && item.startsWith("-")).map((item) => normalizePath(item.slice(1))));
-  } catch {
-    return new Set();
-  }
+  const skills = file ? skillSettings(file, read).skills : undefined;
+  const list = Array.isArray(skills) ? skills : [];
+  return new Set(list.filter((item): item is string => typeof item === "string" && item.startsWith("-")).map((item) => normalizePath(item.slice(1))));
 }
 
 function escapeRegex(value: string): string {
@@ -539,5 +534,5 @@ export function normalizePath(target: string): string {
 }
 
 function readIf(file: string): string {
-  return settingsRead(file, () => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : ""));
+  return settingsRead(file, () => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : ""), () => "");
 }
