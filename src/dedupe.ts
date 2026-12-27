@@ -12,7 +12,7 @@ import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from 
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
-import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
+import { readHookHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PARTS_RECORD, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
@@ -1643,8 +1643,9 @@ function extractHooksFromObject(
       : null;
     const within = fromPlugin ? pluginRoot : undefined;
     const plain = group !== undefined && alwaysRuns(Object.entries(group), Object.entries(record));
-    const identityWith = (home?: HomeReader | null) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, anyLauncher, home, plain });
-    const everywhere = hookHome?.everywhere, claude = rootId === "claude" ? hookHome?.claude(record.shell) : null;
+    const identityWith = (home?: HomeReading) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, anyLauncher, home, plain });
+    const reading = hookHome?.({ command, sourceFile: filePath, env: record.env, shell: record.shell, explicitArgv: explicitArgv !== null });
+    const everywhere = reading?.everywhere, claude = rootId === "claude" ? reading?.claude : null;
     const identity = identityWith(everywhere);
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
     items.push({
@@ -1834,9 +1835,9 @@ export function resolveLocalScriptBytes(
 // compares as one that gives the same text in single quotes does, and as a pack's hook, whose words Packdeck writes out
 // when it reads them. The live watcher finds the scripts to follow in the same text, or it would miss one the comparison
 // reads.
-export function homeWrittenOut(command: string, home: HomeReader | null | undefined, options?: { posixBlanks?: boolean }): string {
-  const plain = plainlyQuoted(command, home?.posix ?? process.platform !== "win32");
-  if (!home) return plain;
+export function homeWrittenOut(command: string, home: HomeReading | undefined, options?: { posixBlanks?: boolean }): string {
+  if (!home || home === "unknown") return plainlyQuoted(command, !home && process.platform !== "win32");
+  const plain = plainlyQuoted(options?.posixBlanks ? withoutComments(command) ?? command : command, home.posix);
   const words = quotedShellWords(plain, options);
   let at = 0;
   return plain.replace(shellWord(options), (word) => home.written(words, at++) ?? word);
@@ -1877,19 +1878,20 @@ function firstLineGives(program: string, bytes: Buffer | undefined): boolean {
 export function writtenHookIdentity(
   hook: { event: string; matcher: string; hookType: string; target: string; argv: readonly string[] | null },
   baseDir: string | null,
-  options?: { within?: string; anyLauncher?: boolean; home?: HomeReader | null; plain?: boolean },
+  options?: { within?: string; anyLauncher?: boolean; home?: HomeReading; plain?: boolean },
 ): CanonicalIdentity {
   if (hook.hookType === "command" && !hook.argv?.length && process.platform !== "win32" && hasUnclosedPosixQuote(hook.target)) {
     // Give an unclosed POSIX quote its own hook type so it never matches a valid hook and skips normalizeHookTarget's word split.
     return comparableHookIdentity(hook.event, hook.matcher, "unclosed command", hook.target);
   }
-  const posixBlanks = process.platform !== "win32", posix = options?.home?.posix ?? posixBlanks;
+  const reader = options?.home && options.home !== "unknown" ? options.home : null;
+  const posixBlanks = process.platform !== "win32", posix = reader?.posix ?? (options?.home !== "unknown" && posixBlanks);
   const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks }) : hook.target;
-  const script = hook.hookType !== "command"
+  const script = hook.hookType !== "command" || options?.home === "unknown"
     ? null
     : hook.argv
       ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
-      : resolveLocalScriptBytes(target, baseDir, { posixBlanks, within: options?.within, posix, bash: options?.home?.bash });
+      : resolveLocalScriptBytes(target, baseDir, { posixBlanks, within: options?.within, posix, bash: reader?.bash });
   const identity = comparableHookIdentity(
     hook.event,
     hook.matcher,
@@ -2320,7 +2322,8 @@ function extractTomlHooks(
     const explicitArgv = parsed.type === "command" && parsed.command && parsed.args !== undefined
       ? [parsed.command, ...parsed.args]
       : null;
-    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir, { home: hookHome?.everywhere, plain: parsed.grouped !== undefined && alwaysRuns(parsed.grouped.group, parsed.grouped.hook) });
+    const home = hookHome?.({ command: parsed.command, sourceFile: filePath, shell: parsed.shell, env: parsed.env, explicitArgv: explicitArgv !== null }).everywhere;
+    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir, { home, plain: parsed.grouped !== undefined && alwaysRuns(parsed.grouped.group, parsed.grouped.hook) });
     const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:toml:${idx++}:${identity.sha256.slice(0, 12)}`,
@@ -3223,7 +3226,8 @@ export function verifyGrokInspect(
         const label = hook.source?.plugin_name ? `plugin:${hook.source.plugin_name}` : `${hook.source?.type ?? "user"}:${hook.source?.path ?? ""}`;
         const hookType = (hook.hookType ?? "command").trim().toLowerCase();
         const baseDir = hook.source?.path ? (fs.existsSync(hook.source.path) && fs.statSync(hook.source.path).isDirectory() ? hook.source.path : path.dirname(hook.source.path)) : userHome;
-        const identity = writtenHookIdentity({ event: hook.event ?? "", matcher: hook.matcher ?? "", hookType, target: hook.target, argv: null }, baseDir, { home: hookHome.everywhere });
+        const home = hookHome({ command: hook.target, sourceFile: hook.source?.path ?? "" }).everywhere;
+        const identity = writtenHookIdentity({ event: hook.event ?? "", matcher: hook.matcher ?? "", hookType, target: hook.target, argv: null }, baseDir, { home });
         expandedHooks.push({
           event: normalizeHookEvent(hook.event ?? ""),
           matcher: (hook.matcher ?? "").trim(),

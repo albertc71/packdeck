@@ -321,6 +321,62 @@ test("bounded check: a settings hook that names its script through the home fold
   assert.deepEqual([checked, same], [2 * 6 * 49, 6 * 2 * (11 + 8)]);
 });
 
+// Agents and folders: never omit an approved hook for a home path that the settings shell does not read as that folder.
+// The shell gets the declared HOME, not the one Packdeck used to find the settings. PowerShell's quoted path is text.
+test("bounded check: only a matching shell and home suppress a pack hook in the list and generated plugins", { skip: process.platform === "win32" && "uses the system sh" }, (t) => {
+  const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+  const at = ".claude/hooks/check.sh", script = "#!/bin/sh\necho checked\n", away = path.join(home, "other");
+  write(path.join(home, at), script);
+  // A fallback to reading the unexpanded word beside the settings would also find matching bytes.
+  for (const word of ["~", "$HOME"]) write(path.join(homes.claude, word, at), script);
+  const settings = path.join(homes.claude, "settings.json"), local = path.join(homes.claude, "settings.local.json");
+  type Entry = { command: string; shell?: string; env?: { HOME: string }; direct?: boolean };
+  const entries: Entry[] = [`~/${at}`, `"$HOME/${at}"`].flatMap((word) => [
+    { command: `sh ${word}` }, { command: `sh ${word}`, shell: "bash" }, { command: `sh ${word}`, env: { HOME: away } },
+    { command: `sh ${word} # don't start anything else` }, { command: `sh ${word}'` },
+  ]);
+  entries.push({ command: `"$HOME/${at}"`, shell: "powershell", direct: true }, { command: `sh "$HOME/${at}` },
+    { command: `sh "${path.join(home, at)}"` });
+  const hooks = entries.map(({ direct, ...entry }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", ...entry }] }));
+  add("guard", hooks.map(({ matcher }, i) => ({ matcher, command: `${entries[i].direct ? "" : "sh "}"${ROOT}/check.sh"` })), { "check.sh": script });
+  allowAll();
+  profileOn();
+  const original = JSON.parse(fs.readFileSync(settings, "utf8")), grok = path.join(homes.grok, "config.toml");
+  for (const [file, folder] of [[settings, home], [settings, away], [local, home], [local, away], [grok, home]] as const) {
+    const env = { HOME: folder };
+    if (file === grok) {
+      // Claude Code's HOME does not reach commands in Grok Build's own settings.
+      write(settings, JSON.stringify({ ...original, env: { HOME: away } }));
+      for (const { matcher, hooks: [entry] } of hooks) {
+        const { command, shell, env } = entry;
+        fs.appendFileSync(grok, `\n[[hooks.pre_tool_use]]\nmatcher = "${matcher}"\ncommand = ${JSON.stringify(command)}\n`
+          + (shell ? `shell = "${shell}"\n` : "") + (env ? `env = { HOME = ${JSON.stringify(env.HOME)} }\n` : ""));
+      }
+    } else {
+      write(settings, JSON.stringify({ ...original, hooks: { PreToolUse: hooks }, env: file === settings ? env : undefined }));
+      write(local, JSON.stringify({ env: file === local ? env : undefined }));
+    }
+    const runs = entries.map(({ command, shell, env: own }) => {
+      if (shell === "powershell") return false;
+      const run = spawnSync(shell === "bash" ? "/bin/bash" : "/bin/sh", ["-c", command], { cwd: homes.claude, env: { PATH: "/usr/bin:/bin", ...env, ...own }, encoding: "utf8" });
+      assert.ifError(run.error);
+      return run.stdout === "checked\n";
+    });
+    panel["packdeck.dedupe"]({ fix: true });
+    const packs = list("library");
+    const where = `${path.basename(file)} HOME=${folder}`;
+    for (const [i, { matcher }] of hooks.entries()) {
+      const pack = packs.find((item) => item.matcher === matcher)!;
+      assert.equal(pack.duplicateStatus.status, runs[i] ? "inactive-duplicate" : "unique", `${where} ${JSON.stringify(entries[i])}`);
+    }
+    for (const directory of [plugin, path.join(homes.grok, "plugins", "pd-work")]) {
+      const written = JSON.parse(fs.readFileSync(path.join(directory, "hooks", "hooks.json"), "utf8"));
+      const held = hooks.filter((_, i) => !runs[i] || (file === grok && directory === plugin));
+      assert.deepEqual(written.hooks.PreToolUse.map((group: Hook) => group.matcher).sort(), held.map(({ matcher }) => matcher).sort(), `${where} ${directory}`);
+    }
+  }
+});
+
 // Intent: on Windows a pack's hook is left out of Claude Code's plugin only when the settings' copy of it will start, since a
 // hook that runs twice is better than one that never runs. Rule: it is left out exactly when the hook's shell is known to
 // start the script: Git Bash when it is installed and nothing names another home folder, or PowerShell when the hook asks
