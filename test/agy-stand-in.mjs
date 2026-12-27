@@ -26,6 +26,7 @@ const send = (message) => process.stdout.write(line(message));
 const signedIn = () => !signedInFile || fs.existsSync(signedInFile);
 let nextId = 1000;
 const waiting = new Map();
+const gateTimers = new Set();
 let prompt = null;
 let current = null;
 const sessionId = "6d1f6f0e-0000-4000-8000-000000000001";
@@ -39,6 +40,37 @@ function writeFiles() {
   }
 }
 
+function waitForFile(filePath, done) {
+  if (fs.existsSync(filePath)) {
+    done();
+    return;
+  }
+  const timer = setInterval(() => {
+    if (!fs.existsSync(filePath)) return;
+    clearInterval(timer);
+    gateTimers.delete(timer);
+    done();
+  }, 25);
+  gateTimers.add(timer);
+}
+
+function clearGates() {
+  for (const timer of gateTimers) clearInterval(timer);
+  gateTimers.clear();
+}
+
+function finishPrompt(id) {
+  if (scenario.finishAfterFile) {
+    waitForFile(scenario.finishAfterFile, () => {
+      writeFiles();
+      answerPrompt(id);
+    });
+    return;
+  }
+  writeFiles();
+  answerPrompt(id);
+}
+
 // The permission questions of the scenario, asked one after the other; an allowed one lets the files be written.
 function askPermissions(id, asks) {
   let allowed = true;
@@ -50,7 +82,8 @@ function askPermissions(id, asks) {
       if (!String(answer?.outcome?.optionId).startsWith("yes")) allowed = false;
       if (--open > 0) return;
       if (allowed) writeFiles();
-      answerPrompt(id);
+      if (scenario.finishAfterFile) waitForFile(scenario.finishAfterFile, () => answerPrompt(id));
+      else answerPrompt(id);
     });
     send({ id: asked, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: `call-${index + 1}`, ...call }, options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }, { optionId: "no", name: "Reject", kind: "reject_once" }] } });
   });
@@ -127,8 +160,10 @@ async function onRequest(message) {
       send({ id, error: { code: scenario.promptError, message: "failed: token ya29.secret-words" } });
       return;
     }
+    for (const text of scenario.earlyChunks ?? []) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
     if (scenario.asks) {
-      askPermissions(id, scenario.asks);
+      if (scenario.askAfterFile) waitForFile(scenario.askAfterFile, () => askPermissions(id, scenario.asks));
+      else askPermissions(id, scenario.asks);
       return;
     }
     if (scenario.readFile) {
@@ -142,8 +177,7 @@ async function onRequest(message) {
     }
     if (scenario.hang) return;
     if (scenario.drift) update({ sessionUpdate: "current_model_update", currentModelId: scenario.drift });
-    writeFiles();
-    answerPrompt(id);
+    finishPrompt(id);
     return;
   }
   send({ id, error: { code: -32601, message: "unknown" } });
@@ -161,6 +195,7 @@ process.stdin.on("data", (chunk) => {
     const message = JSON.parse(line);
     log({ read: message });
     if (message.method === "session/cancel") {
+      clearGates();
       if (prompt !== null) send({ id: prompt, result: { stopReason: "cancelled" } });
       continue;
     }
@@ -176,6 +211,7 @@ process.stdin.on("data", (chunk) => {
   }
 });
 process.stdin.on("end", () => {
+  clearGates();
   log({ inputEnded: true });
   // A helper the program started outside its own group, which keeps the output open for a while after it exits.
   if (scenario.holdOutput) log({ helper: spawn(process.execPath, ["-e", `setTimeout(() => {}, ${scenario.holdOutput})`], { stdio: ["ignore", "inherit", "ignore"], detached: true }).pid });

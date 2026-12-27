@@ -520,6 +520,8 @@ type TrayHost = {
   menu: () => Promise<TrayRow[]>;
   press: (label: string) => Promise<void>;
   activate: () => Promise<void>;
+  tooltip: () => Promise<string>;
+  clickNotice: (id?: number) => Promise<void>;
   notices: () => Promise<Array<{ title: string; body: string }>>;
 };
 
@@ -563,6 +565,8 @@ async function trayHost(t: TestContext, root: string): Promise<TrayHost> {
     menu: () => ask({ do: "menu" }),
     press: async (label) => { await ask({ do: "press", label }); },
     activate: async () => { await ask({ do: "activate" }); },
+    tooltip: () => ask({ do: "tooltip" }),
+    clickNotice: async (id) => { await ask({ do: "clickNotice", ...(id === undefined ? {} : { id }) }); },
     notices: () => ask({ do: "notices" }),
   };
 }
@@ -6756,6 +6760,169 @@ journey("turning on a clashing profile opens the preview and names the clash bef
   await preview.getByRole("button", { name: "Cancel", exact: true }).click();
   await preview.waitFor({ state: "detached" });
   await idle(page);
+});
+
+// Intent: when Packdeck stays in the tray and a Send waits for the person's answer, the person is told
+// (OS notification, tray menu, and tooltip) and can answer, and reopening the window shows the running Send.
+journey("staying in the tray tells of a waiting Antigravity permission question, lets the person answer, and reopening shows the running Send", { skip: trayTestSkip(), timeout: 240_000 + 6 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const tray = await trayHost(t, root);
+  const env = { ...scratch(root), ...tray.env };
+  const programs = programStandIns(root);
+  programs.claude("signed-in");
+
+  const log = path.join(root, "agy.log");
+  const scenarioFile = path.join(root, "agy-scenario.json");
+  const writeScenario = (scenario: object) => fs.writeFileSync(scenarioFile, JSON.stringify({ log, ...scenario }));
+
+  const engine = engineFromEnv(env);
+  const imported = engine.stageFolder(path.join(root, "matt"));
+  engine.validateDraft(imported.id, { selection: imported.choices.map((choice: { code: string }) => choice.code) });
+  engine.confirmDraft(imported.id);
+  engine.createProfile("Source");
+  engine.addToProfile("Source", "matt");
+  const historical = "11111111-1111-4111-8111-111111111111";
+  createThread(env.PACKDECK_HOME!, historical, "mix", "Previous mix");
+  addMessage(env.PACKDECK_HOME!, historical, { role: "event", text: "Sent to Antigravity; the reply was checked", route: "antigravity" });
+  closeThread(env.PACKDECK_HOME!, historical, "saved", "Saved");
+
+  const prefs = path.join(root, "user-data", "ui-prefs.json");
+  fs.mkdirSync(path.dirname(prefs), { recursive: true });
+  fs.writeFileSync(prefs, JSON.stringify({ zoomFactor: 1, keepInTray: true }) + "\n");
+
+  const askGate1 = path.join(root, "ask-now-1");
+  writeScenario({
+    earlyChunks: ['{"selection":["S1"],'],
+    askAfterFile: askGate1,
+    asks: [{ title: "Run command", kind: "execute", rawInput: { command: "ls ~/Documents" } }],
+    chunks: ['"name":"Testing mix"}'],
+  });
+
+  const app = await launch(root, env);
+  const context = app.page.context();
+  const reopenBy = async (act: () => Promise<unknown>): Promise<Page> => {
+    const [next] = await Promise.all([context.waitForEvent("page"), act()]);
+    await next.waitForSelector('#app[aria-busy="false"] #content [aria-label="Send progress"]');
+    return next;
+  };
+  const closeToTray = async (page: Page) => {
+    await page.close();
+    await becomes(() => context.pages().length, 0, "the window closed to the tray");
+  };
+  // A Playwright click would scroll a hidden choice into view. Check the actual scrollport before any press.
+  const onArrival = async (item: Locator, name: string) => {
+    const visible = await item.evaluate((node) => new Promise<boolean>((resolve) => {
+      const observer = new IntersectionObserver(([entry]) => {
+        observer.disconnect();
+        resolve(entry.intersectionRatio === 1);
+      });
+      observer.observe(node);
+    }));
+    assert.ok(visible, `${name} must be fully visible on arrival without scrolling`);
+  };
+  const questionOnArrival = async (page: Page, question: Locator) => {
+    await onArrival(page.locator('[aria-label="Send progress"]'), "Send progress");
+    for (const name of ["Allow", "Reject"]) await onArrival(question.getByRole("button", { name, exact: true }), name);
+    await onArrival(question, "The permission question and its detail");
+    assert.equal(await question.locator("button:focus").count(), 0, "no permission choice takes focus");
+  };
+
+  await stageMixInWindow(app.page);
+  const send1 = app.page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Antigravity" });
+  await send1.waitFor({ timeout: ROUTES_CHECK_MS });
+  await send1.click();
+  await app.page.locator('[aria-label="Live reply"]').waitFor({ timeout: 30_000 });
+  await becomes(() => tray.items(), 1, "tray icon registered");
+
+  await closeToTray(app.page);
+  await becomes(() => appProcesses(app.main), ["engine"], "engine keeps running the Send after closing to tray");
+  await becomes(async () => (await tray.menu()).some((row) => row.label === "Sending to Antigravity: Mix: Combined"), true, "tray menu shows the running Send");
+
+  fs.writeFileSync(askGate1, "go");
+  await becomes(async () => (await tray.notices()).length, 1, "OS notification announces the waiting permission question");
+  const [firstNotice] = await tray.notices();
+  assert.equal(firstNotice.title, "Antigravity asks for permission");
+  assert.match(firstNotice.body, /Mix: Combined: Run command/);
+  assert.doesNotMatch(firstNotice.body, /ls ~\/Documents/, "raw tool detail stays inside Packdeck, never in OS notifications");
+  await becomes(async () => (await tray.menu()).some((row) => row.label === "Answer Antigravity: Run command"), true, "tray menu shows the waiting permission item");
+  assert.equal(await tray.tooltip(), "Packdeck — Antigravity asks: Run command");
+
+  const page2 = await reopenBy(() => tray.press("Answer Antigravity: Run command"));
+  const question1 = page2.locator('[aria-label="Antigravity permission"]');
+  await question1.waitFor({ timeout: 30_000 });
+  assert.match((await question1.textContent())!, /Antigravity asks: Run command/);
+  assert.equal(await question1.locator('[aria-label="What it asks to do"]').textContent(), "command: ls ~/Documents");
+  assert.equal(await page2.locator('[aria-label="Live reply"]').textContent(), '{"selection":["S1"],');
+  await page2.locator('[aria-label="Send progress"]').getByText(/Waiting for your answer/).waitFor();
+  await settled(page2);
+  await questionOnArrival(page2, question1);
+  await shot(page2, "tray-reopened-permission");
+
+  await question1.getByRole("button", { name: "Reject" }).click();
+  await page2.getByRole("button", { name: "Save profile", exact: true }).and(page2.locator(":not([disabled])")).waitFor({ timeout: 30_000 });
+  await page2.locator('[aria-label="Thread history"]').getByText("You chose “Reject” when Antigravity asked: Run command").waitFor();
+  await becomes(async () => (await tray.menu()).some((row) => row.label.startsWith("Answer ") || row.label.startsWith("Sending to ")), false, "tray clears Send items once finished");
+  await settled(page2);
+  await shot(page2, "tray-permission-answered");
+  const entries1 = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(entries1.filter((e) => e.permissionAnswer).map((e) => e.permissionAnswer), [{ outcome: { outcome: "selected", optionId: "no" } }]);
+
+  const askGate2 = path.join(root, "ask-now-2");
+  writeScenario({
+    askAfterFile: askGate2,
+    asks: [{ title: "Edit skill file", kind: "edit", rawInput: { path: "skills/demo/SKILL.md" } }],
+    chunks: ['{"selection":["S1"],"name":"Second mix"}'],
+  });
+  await stageMixInWindow(page2);
+  const send2 = page2.locator("[aria-label=Request]").getByRole("button", { name: "Send to Antigravity" });
+  await send2.waitFor({ timeout: ROUTES_CHECK_MS });
+  await send2.click();
+  await page2.locator('[aria-label="Send progress"]').waitFor({ timeout: 30_000 });
+  await becomes(async () => (await tray.menu()).some((row) => row.label === "Sending to Antigravity: Mix: Combined"), true, "second Send registered in tray before closing");
+  await closeToTray(page2);
+
+  fs.writeFileSync(askGate2, "go");
+  await becomes(async () => (await tray.notices()).length, 2, "second permission question raises a second OS notification");
+  const page3 = await reopenBy(() => tray.clickNotice(2));
+  const question2 = page3.locator('[aria-label="Antigravity permission"]');
+  await question2.waitFor({ timeout: 30_000 });
+  assert.match((await question2.textContent())!, /Antigravity asks: Edit skill file/);
+  await settled(page3);
+  await questionOnArrival(page3, question2);
+  await shot(page3, "tray-notification-permission");
+  await question2.getByRole("button", { name: "Allow" }).click();
+  await page3.getByRole("button", { name: "Save profile", exact: true }).and(page3.locator(":not([disabled])")).waitFor({ timeout: 30_000 });
+
+  const finishGate = path.join(root, "finish-now");
+  writeScenario({
+    earlyChunks: ['{"selection":["S1"],'],
+    finishAfterFile: finishGate,
+    chunks: ['"name":"Third mix"}'],
+  });
+  await stageMixInWindow(page3);
+  const send3 = page3.locator("[aria-label=Request]").getByRole("button", { name: "Send to Antigravity" });
+  await send3.waitFor({ timeout: ROUTES_CHECK_MS });
+  await send3.click();
+  await page3.locator('[aria-label="Live reply"]').waitFor({ timeout: 30_000 });
+  await closeToTray(page3);
+
+  const page4 = await reopenBy(() => tray.activate());
+  await page4.locator('[aria-label="Send progress"]').waitFor({ timeout: 30_000 });
+  assert.equal(await page4.locator('[aria-label="Live reply"]').textContent(), '{"selection":["S1"],');
+  await settled(page4);
+  await onArrival(page4.locator('[aria-label="Send progress"]'), "Send progress");
+  await onArrival(page4.locator('[aria-label="Live reply"]'), "The streamed reply");
+  await shot(page4, "tray-reopened-running-send");
+
+  await page4.locator('[aria-label="Send progress"]').getByRole("button", { name: "Cancel" }).click();
+  await page4.locator("#messages").getByText(/Send to Antigravity cancelled/).waitFor({ timeout: 30_000 });
+  await becomes(async () => (await tray.menu()).some((row) => row.label.startsWith("Sending to ")), false, "tray clears cancelled Send");
+
+  await closeToTray(page4);
+  await becomes(() => appProcesses(app.main), [], "engine stops once idle after Send ends");
+  const quitAt = Date.now();
+  await tray.press("Quit Packdeck");
+  await waitForQuit(t, app, quitAt);
 });
 
 // Stays last: journey() refuses any journey declared after this reads its list.
