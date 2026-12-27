@@ -30,6 +30,8 @@ export interface DiscoverOptions {
   readAt?: (path: string) => string;
   // Real folders a wider scan is already inside when only part of it is walked here. A link back to one is not followed.
   entered?: string[];
+  // Another real folder that wider scan reads as the same one as this. Once one is walked, a link to the other is not followed.
+  sameAs?: (real: string) => string | undefined;
   // Told of each folder the scan met but could not look inside, the root included. A skill in one is not listed, so
   // whoever shows the list names the folder.
   unopened?: (directory: string, error: NodeJS.ErrnoException) => void;
@@ -372,7 +374,7 @@ function walk(
   root: string,
   followLinks = false,
   check?: () => void,
-  { observeDirectory, keepUnreadable, unopened, readAt, entered, passedOver, folders, excluded }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "readAt" | "entered"> & {
+  { observeDirectory, keepUnreadable, unopened, readAt, entered, sameAs, passedOver, folders, excluded }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "readAt" | "entered" | "sameAs"> & {
     excluded?: ReadonlySet<string>;
     passedOver?: (link: string) => void;
     // Filled with every folder walked, by path.dirname of the files listed in it: the root may be given another way.
@@ -400,6 +402,8 @@ function walk(
     }
     const met: MetFolder = { path: directory, outer: outer ? [outer] : [], holds: [], reaches: [] };
     visited.set(real, met);
+    const same = sameAs?.(real);
+    if (same) visited.set(same, met);
     observeDirectory?.(directory);
     let entries: fs.Dirent[];
     try {

@@ -387,3 +387,26 @@ test("a swap follows the links of a skill switched on again inside a folder that
     checkSwap(expected, `${linked ? "a linked" : "a folder"} skill switched on, ${relative ? "relative" : "absolute"} link to ${link}`);
   }
 });
+
+// A skill switched on again stands on disk at the place its off folder returns to, and Apply's scan reads the two as one.
+// A link from the moved files back into that place made the review list the skill under the link.
+test("a swap reviews a skill switched on again inside an off folder where Apply will scan it when that folder links back into itself", (t) => {
+  for (const relative of [false, true]) for (const [at, to] of [["", "itself"], ["tools", "itself"], ["tools", "the folder above it"]]) {
+    const { root, engine, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+    if (relative && process.platform === "win32" && !canLinkFiles(t, root)) continue;
+    const deploy = path.join(skills, "deploy-checks");
+    const holds = path.join(deploy, at);
+    const inner = path.join(holds, "rollback");
+    write(deploy, "deploy-checks");
+    write(inner, "rollback");
+    const target = to === "itself" ? holds : deploy;
+    if (relative) fs.symlinkSync(path.relative(holds, target) || ".", path.join(holds, "back"), "dir");
+    else linkTo(target, path.join(holds, "back"));
+    const rollback = path.relative(skills, inner).split(path.sep).join("/");
+    switchOff(rollback, "kimi", true);
+    switchOff("deploy-checks", "kimi", true);
+    engine.scan();
+    engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: rollback, harness: "kimi", enabled: true });
+    checkSwap([{ name: "deploy-checks", folder: deploy }, { name: "rollback", folder: inner }], `${relative ? "relative" : "absolute"} link in ${at || "the folder"} to ${to}`);
+  }
+});
