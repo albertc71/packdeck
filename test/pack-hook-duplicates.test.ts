@@ -1653,6 +1653,60 @@ test("bounded check: a pack's hook is marked as active in Codex exactly on the e
   assert.equal(checked, 19 * 3 * 2);
 });
 
+// Intent: packdeck dedupe counts a hook as loaded twice only where the agent loads both copies (README.md, Agents and
+// folders). It counted a UserPromptSubmit hook added by hand to an Antigravity plugin copy, which Antigravity never runs.
+// Rule: a hook that two places hold for Antigravity is an active duplicate there exactly when Antigravity runs its event
+// from both. The events are typed from agy plugin validate 1.6.4 and Google's hooks and plugin pages of December 2026.
+test("bounded check: dedupe counts a hook in two of Antigravity's places exactly when Antigravity runs its event from both (17 events, 8 pairs of places)", (t) => {
+  const own = ["SessionStart", "PreInvocation", "PostInvocation", "Stop", "PreToolUse", "PostToolUse"];
+  const portable = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"];
+  const events = [...new Set([...own, ...portable, "SessionEnd", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop", "PermissionRequest", "Notification", "PostToolUseFailure", "BeforeTool", "CustomEvent"])];
+  const { home, homes, panel } = open(t);
+  for (const name of ["Work", "Home"]) panel["packdeck.profile.create"]({ name });
+  const settingsFile = path.join(homes.gemini, "hooks.json");
+  const copyOf = (slug: string) => path.join(homes.gemini, "plugins", slug);
+  const hook = { type: "command", command: "echo by-hand" };
+  const entry = (event: string) => (/^(?:Pre|Post)ToolUse$/.test(event) ? { matcher: "run_command", hooks: [hook] } : hook);
+  const groups = (event: string, ...names: string[]) => Object.fromEntries(names.map((name) => [name, { [event]: [entry(event)] }]));
+  const settings = (declaration: unknown) => write(settingsFile, JSON.stringify(declaration));
+  const copy = (slug: string, declaration: unknown, manifest: Record<string, unknown> = {}) => {
+    write(path.join(copyOf(slug), "plugin.json"), JSON.stringify({ name: slug, ...manifest }));
+    write(path.join(copyOf(slug), "hooks.json"), JSON.stringify(declaration));
+  };
+  // Agent Plugins 1.1.0 has a form of its own: one map under "hooks", no matcher, and UserPromptSubmit among its events.
+  const portableCopy = (slug: string, event: string) =>
+    copy(slug, { hooks: { [event]: [{ command: "echo", args: ["by-hand"] }] } }, { $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json" });
+  const pairs: Record<string, { runs: string[]; place: (event: string) => void }> = {
+    "settings and a copy": { runs: own, place: (event) => { settings({ hooks: { [event]: [entry(event)] } }); copy("pd-work", groups(event, "added")); } },
+    "a named settings group and a copy": { runs: own, place: (event) => { settings(groups(event, "mine")); copy("pd-work", groups(event, "added")); } },
+    "two settings groups": { runs: own, place: (event) => settings(groups(event, "mine", "also-mine")) },
+    "one copy twice": { runs: own, place: (event) => copy("pd-work", groups(event, "added", "again")) },
+    "two copies": { runs: own, place: (event) => { copy("pd-work", groups(event, "added")); copy("pd-home", groups(event, "added")); } },
+    "two Agent Plugins copies": { runs: portable, place: (event) => { portableCopy("pd-work", event); portableCopy("pd-home", event); } },
+    "one settings map twice": { runs: own, place: (event) => settings({ hooks: { [event]: [entry(event), entry(event)] } }) },
+    "settings and an Agent Plugins copy": { runs: own.filter((event) => portable.includes(event)), place: (event) => { settings({ hooks: { [event]: [{ hooks: [hook] }] } }); portableCopy("pd-work", event); } },
+  };
+  let checked = 0;
+  for (const [name, { runs, place }] of Object.entries(pairs)) for (const event of events) {
+    fs.rmSync(settingsFile, { force: true });
+    fs.rmSync(path.join(homes.gemini, "plugins"), { recursive: true, force: true });
+    place(event);
+    const found = panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, kind }) => `${harness} ${kind}`);
+    assert.deepEqual(found, runs.includes(event) ? ["antigravity hook"] : [], `${event} in ${name}`);
+    checked++;
+  }
+  assert.equal(checked, 8 * 17);
+
+  // A script reads the exit status, so a hook Antigravity never runs must not fail --check.
+  const check = () => spawnSync(process.execPath, [path.resolve("src/bin.js"), "dedupe", "--check"], { cwd: home, env: { ...fileOnlyEnv(home), PATH: process.env.PATH }, encoding: "utf8" });
+  for (const [event, status, count] of [["UserPromptSubmit", 0, 0], ["Stop", 1, 1]] as const) {
+    pairs["settings and a copy"].place(event);
+    const { status: exit, stdout, stderr } = check();
+    assert.equal(exit, status, `${event}: ${stdout}${stderr}`);
+    assert.match(stdout, new RegExp(`^Active duplicates: ${count}$`, "m"));
+  }
+});
+
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
   for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder", "~", "$HOME"])]) {
     const { root, home, bin, homes, panel, add, allowAll, profileOn, held, list, reported } = open(t);
