@@ -283,7 +283,11 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
     const roots = boundaryRoots(boundaries);
     if (!roots.length) return false;
     const resolved = resolveWithinRoots(folder, roots);
-    if (resolved.status === "outside" && outside) scan.warnings.push(`${label}: ${outside}`);
+    if (resolved.status === "outside" && outside) {
+      blocked.add(folder);
+      scan.incomplete = true;
+      scan.warnings.push(`${label}: ${outside}`);
+    }
     if (resolved.status === "closed") record(folder, resolved.error);
     return resolved.status === "inside";
   }
@@ -440,7 +444,9 @@ function safeReadText(file: string, boundary: string | string[], maxBytes: numbe
   try {
     const fileStat = fs.statSync(target);
     if (!fileStat.isFile()) {
-      if (linkedSetting) warnings.push(`Could not read ${label} (target is not a regular file)`);
+      if (source === "agent-settings") {
+        warnings.push(`Could not read ${label} (${linkedSetting ? "target is not a regular file" : "not a regular file"})`);
+      }
       return null;
     }
     if (fileStat.size > maxBytes) {
@@ -471,8 +477,19 @@ function safeReadJson(file: string, boundary: string | string[], warnings: strin
   }
 }
 
-function safeReadToml(file: string, boundary: string | string[], warnings: string[], label: string): string | null {
-  return safeReadText(file, boundary, MAX_TOML_BYTES, warnings, label, "agent-settings");
+function readAgentSettings<T>(
+  agent: NativePluginAgent,
+  scan: PluginDiscovery,
+  read: (warnings: string[]) => T | null,
+): { value: T | null; unread: boolean } {
+  const warnings: string[] = [];
+  const value = read(warnings);
+  const unread = warnings.length > 0;
+  if (unread) {
+    scan.incomplete = true;
+    scan.warnings.push(...warnings.map((w) => `${AGENT_LABELS[agent]}: ${w}`));
+  }
+  return { value, unread };
 }
 
 function safeString(value: unknown, maxLen = 200): string | undefined {
@@ -543,18 +560,22 @@ function collectMcpNames(value: unknown, target: Set<string>): void {
   }
 }
 
+const MANIFEST_ORDER = [".claude-plugin/plugin.json", ".grok-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"];
+// MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build): Grok Build uses the first of these that
+// is a file and reads no other manifest, so a plugin with only a Codex manifest goes by its folder's name.
+const GROK_MANIFEST_ORDER = ["plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"];
+
 function inspectManifestAt(
   root: string,
   realRoot: string,
   warnings: string[],
   recordUnopened: UnopenedRecorder,
+  order: readonly string[],
 ): Record<string, unknown> | null {
-  const candidates: Array<{ dir?: string; file: string; rel: string }> = [
-    { dir: ".claude-plugin", file: path.join(root, ".claude-plugin", "plugin.json"), rel: ".claude-plugin/plugin.json" },
-    { dir: ".grok-plugin", file: path.join(root, ".grok-plugin", "plugin.json"), rel: ".grok-plugin/plugin.json" },
-    { dir: ".codex-plugin", file: path.join(root, ".codex-plugin", "plugin.json"), rel: ".codex-plugin/plugin.json" },
-    { file: path.join(root, "plugin.json"), rel: "plugin.json" },
-  ];
+  const candidates = order.map((rel) => {
+    const [first, ...rest] = rel.split("/");
+    return { dir: rest.length > 0 ? first : undefined, file: path.join(root, first, ...rest), rel };
+  });
   for (const candidate of candidates) {
     if (candidate.dir) {
       const dirPath = path.join(root, candidate.dir);
@@ -588,6 +609,8 @@ function inspectManifestAt(
       if (resolved.status === "outside") warnings.push(`Skipped symlink outside boundary: ${candidate.rel}`);
       continue;
     }
+    const found = safeLstat(resolved.realPath);
+    if (found && !found.isFile()) continue;
     return safeReadJson(candidate.file, realRoot, warnings, candidate.rel);
   }
   return null;
@@ -611,7 +634,7 @@ function resolveManifestSubpath(
 function inspectPluginDirectory(
   installPath: string,
   warnings: string[],
-  options: { preloadedManifest?: Record<string, unknown> | null; initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }> } = {},
+  options: { preloadedManifest?: Record<string, unknown> | null; initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>; manifestOrder?: readonly string[] } = {},
 ): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[] } {
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
@@ -649,7 +672,7 @@ function inspectPluginDirectory(
 
   const manifest = options.preloadedManifest !== undefined
     ? options.preloadedManifest
-    : inspectManifestAt(installPath, realRoot, warnings, tracker.record);
+    : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
   const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
 
   const finalized = tracker.finalize();
@@ -1016,19 +1039,26 @@ function scanClaudePlugins(
 
   const settingsBoundary = userHome ? [claudeHome, userHome] : [claudeHome];
   const settingsFile = path.join(claudeHome, "settings.json");
-  const settingsWarnings: string[] = [];
-  const settingsJson = safeReadJson(settingsFile, settingsBoundary, settingsWarnings, "settings.json", "agent-settings");
-  globalWarnings.push(...settingsWarnings.map((w) => `Claude Code: ${w}`));
+  const { value: settingsJson, unread: settingsUnread } = readAgentSettings("claude", scan, (warnings) => {
+    const parsed = safeReadJson(settingsFile, settingsBoundary, warnings, "settings.json", "agent-settings");
+    if (parsed && parsed.enabledPlugins !== undefined && !isRecord(parsed.enabledPlugins)) {
+      warnings.push("settings.json has an unrecognized enabledPlugins field");
+    }
+    return parsed;
+  });
   const enabledMap = isRecord(settingsJson?.enabledPlugins) ? settingsJson.enabledPlugins : {};
+  const unreadSettingsDetail = settingsJson ? "Could not read settings.json enabledPlugins" : "Could not read settings.json";
   const extraMarketplaces = isRecord(settingsJson?.extraKnownMarketplaces) ? settingsJson.extraKnownMarketplaces : {};
   const hasPackdeckMarketplace = Object.hasOwn(extraMarketplaces, "packdeck");
 
   const pluginsDir = path.join(claudeHome, "plugins");
   const installedFile = path.join(pluginsDir, "installed_plugins.json");
-  const installedWarnings: string[] = [];
-  const installedJson = folders.hasChild(installedFile, settingsBoundary, "skipped plugins symlink outside boundary")
-    ? safeReadJson(installedFile, settingsBoundary, installedWarnings, "plugins/installed_plugins.json", "agent-settings") : null;
-  globalWarnings.push(...installedWarnings.map((w) => `Claude Code: ${w}`));
+  const installedPresent = folders.hasChild(installedFile, settingsBoundary, "skipped plugins symlink outside boundary");
+  const { value: installedJson, unread: installedReadUnread } = installedPresent
+    ? readAgentSettings("claude", scan, (warnings) =>
+      safeReadJson(installedFile, settingsBoundary, warnings, "plugins/installed_plugins.json", "agent-settings"))
+    : { value: null, unread: false };
+  let installedUnread = folders.blocked.has(pluginsDir) || installedReadUnread;
 
   const catalogEntries = new Map<string, NativePluginScopeEntry[]>();
   if (installedJson) {
@@ -1052,88 +1082,14 @@ function scanClaudePlugins(
         if (scopes.length > 0) catalogEntries.set(id, scopes);
       }
     } else if (installedJson.plugins !== undefined) {
+      installedUnread = true;
+      scan.incomplete = true;
       globalWarnings.push("Claude Code: plugins/installed_plugins.json has an unrecognized plugins field");
     }
   }
 
-  const allowedInstallRoots = boundaryRoots([pluginsDir, ...settingsBoundary]);
-
-  const allIds = new Set<string>([...Object.keys(enabledMap), ...catalogEntries.keys()]);
-  const sortedIds = [...allIds].sort((a, b) => a.localeCompare(b));
-  for (const pluginId of sortedIds) {
-    const warnings: string[] = [];
-    const { name, marketplace } = parsePluginRef(pluginId);
-    const scopes = catalogEntries.get(pluginId) ?? [];
-    const primary = scopes.find((s) => s.scope === "user") ?? scopes[0] ?? null;
-    const installPath = primary?.installPath ?? null;
-    let manifest: Record<string, unknown> | null = null;
-    let parts = EMPTY_PARTS();
-    let unopenedFolders: NativePluginUnopenedFolder[] = [];
-    if (installPath) {
-      // Check allowed roots before reporting closed-folder errors so paths outside userHome are always refused.
-      const resolvedInstall = resolveWithinRoots(installPath, allowedInstallRoots);
-      if (resolvedInstall.status === "outside") {
-        warnings.push("Skipped installPath outside user home directory");
-      } else if (resolvedInstall.status === "gone") {
-        warnings.push("installPath recorded in installed_plugins.json does not exist on disk");
-      } else if (resolvedInstall.status === "closed") {
-        unopenedFolders = [{ folder: ".", path: installPath, code: errorCode(resolvedInstall.error) }];
-        warnings.push(unopenedWarningText(".", resolvedInstall.error, installPath));
-      } else {
-        const inspected = inspectPluginDirectory(installPath, warnings);
-        manifest = inspected.manifest;
-        parts = inspected.parts;
-        unopenedFolders = inspected.unopenedFolders;
-      }
-    } else if (Object.hasOwn(enabledMap, pluginId) && !folders.blocked.has(pluginsDir)) {
-      warnings.push("Listed in settings.json enabledPlugins without an installed_plugins.json entry");
-    }
-
-    const explicitSetting = Object.hasOwn(enabledMap, pluginId) ? enabledMap[pluginId] : undefined;
-    let state: NativePluginState = "unknown";
-    let stateDetail = "Installed without an explicit enabledPlugins entry";
-    if (explicitSetting === true) {
-      state = "on";
-      stateDetail = "Enabled in settings.json enabledPlugins";
-    } else if (explicitSetting === false) {
-      state = "off";
-      stateDetail = "Disabled in settings.json enabledPlugins";
-    } else if (explicitSetting !== undefined) {
-      warnings.push("Non-boolean value in settings.json enabledPlugins");
-      stateDetail = "Unrecognized enabledPlugins value";
-    } else if (manifest?.defaultEnabled === false) {
-      state = "off";
-      stateDetail = "Manifest defaultEnabled is false";
-    }
-
-    const origin: NativePluginOrigin =
-      (marketplace === "packdeck" && isPluginSlug(name)) || (hasPackdeckMarketplace && marketplace === "packdeck")
-        ? "packdeck-generated"
-        : "third-party";
-
-    results.push({
-      id: `claude:${pluginId}`,
-      agent: "claude",
-      agentLabel: AGENT_LABELS.claude,
-      pluginId,
-      name: safeString(manifest?.name, 100) ?? name,
-      ...(marketplace ? { marketplace } : {}),
-      ...(primary?.version ?? safeString(manifest?.version, 64) ? { version: primary?.version ?? safeString(manifest?.version, 64) } : {}),
-      ...(safeString(manifest?.description, 240) ? { description: safeString(manifest?.description, 240) } : {}),
-      origin,
-      state,
-      stateDetail,
-      source: installPath ? "installed_plugins.json" : "settings.json",
-      installPath,
-      ...(!installPath && folders.blocked.has(pluginsDir) ? { installationUnknown: true as const } : {}),
-      scopes,
-      parts,
-      warnings,
-      ...(unopenedFolders.length > 0 ? { unopenedFolders } : {}),
-    });
-  }
-
-  // Also detect Claude skills-dir plugins (folders with .claude-plugin/plugin.json and no SKILL.md).
+  const remainingIds = new Set([...Object.keys(enabledMap), ...catalogEntries.keys()]);
+  // A settings-only ID can supply a local plugin's state without implying a catalog install.
   const skillsDir = path.join(claudeHome, "skills");
   if (folders.inside(skillsDir, [claudeHome])) {
     for (const entry of readPluginDir(skillsDir, folders.record) ?? []) {
@@ -1173,21 +1129,31 @@ function scanClaudePlugins(
           continue;
         }
       }
-      const name = safeString(manifest?.name, 100) ?? entry.name;
-      const pluginId = `${name}@skills-dir`;
-      if (allIds.has(pluginId)) continue;
+      const manifestName = typeof manifest?.name === "string" ? manifest.name.trim() : "";
+      const pluginId = `${manifestName || entry.name}@skills-dir`;
+      if (catalogEntries.has(pluginId)) continue;
+      remainingIds.delete(pluginId);
       const explicitSetting = Object.hasOwn(enabledMap, pluginId) ? enabledMap[pluginId] : undefined;
-      const state: NativePluginState = explicitSetting === false ? "off" : "on";
-      const stateDetail = explicitSetting === false
-        ? "Disabled in settings.json enabledPlugins"
-        : "Enabled by presence in ~/.claude/skills";
+      let state: NativePluginState = "on";
+      let stateDetail = "Enabled by presence in ~/.claude/skills";
+      if (settingsUnread) {
+        state = "unknown";
+        stateDetail = unreadSettingsDetail;
+      } else if (typeof explicitSetting === "boolean") {
+        state = explicitSetting ? "on" : "off";
+        stateDetail = explicitSetting ? "Enabled in settings.json enabledPlugins" : "Disabled in settings.json enabledPlugins";
+      } else if (explicitSetting !== undefined) {
+        warnings.push("Non-boolean value in settings.json enabledPlugins");
+        state = "unknown";
+        stateDetail = "Unrecognized enabledPlugins value";
+      }
       const inspected = inspectPluginDirectory(folder, warnings, { preloadedManifest: manifest, initialUnopened });
       results.push({
         id: `claude:${pluginId}`,
         agent: "claude",
         agentLabel: AGENT_LABELS.claude,
         pluginId,
-        name,
+        name: safeString(manifestName, 100) ?? entry.name,
         marketplace: "skills-dir",
         ...(safeString(manifest?.version, 64) ? { version: safeString(manifest?.version, 64) } : {}),
         ...(safeString(manifest?.description, 240) ? { description: safeString(manifest?.description, 240) } : {}),
@@ -1202,6 +1168,83 @@ function scanClaudePlugins(
         ...(inspected.unopenedFolders.length > 0 ? { unopenedFolders: inspected.unopenedFolders } : {}),
       });
     }
+  }
+
+  const allowedInstallRoots = boundaryRoots([pluginsDir, ...settingsBoundary]);
+
+  for (const pluginId of [...remainingIds].sort((a, b) => a.localeCompare(b))) {
+    const warnings: string[] = [];
+    const { name, marketplace } = parsePluginRef(pluginId);
+    const scopes = catalogEntries.get(pluginId) ?? [];
+    const primary = scopes.find((s) => s.scope === "user") ?? scopes[0] ?? null;
+    const installPath = primary?.installPath ?? null;
+    let manifest: Record<string, unknown> | null = null;
+    let parts = EMPTY_PARTS();
+    let unopenedFolders: NativePluginUnopenedFolder[] = [];
+    if (installPath) {
+      // Check allowed roots before reporting closed-folder errors so paths outside userHome are always refused.
+      const resolvedInstall = resolveWithinRoots(installPath, allowedInstallRoots);
+      if (resolvedInstall.status === "outside") {
+        warnings.push("Skipped installPath outside user home directory");
+      } else if (resolvedInstall.status === "gone") {
+        warnings.push("installPath recorded in installed_plugins.json does not exist on disk");
+      } else if (resolvedInstall.status === "closed") {
+        unopenedFolders = [{ folder: ".", path: installPath, code: errorCode(resolvedInstall.error) }];
+        warnings.push(unopenedWarningText(".", resolvedInstall.error, installPath));
+      } else {
+        const inspected = inspectPluginDirectory(installPath, warnings);
+        manifest = inspected.manifest;
+        parts = inspected.parts;
+        unopenedFolders = inspected.unopenedFolders;
+      }
+    } else if (Object.hasOwn(enabledMap, pluginId) && !installedUnread) {
+      warnings.push("Listed in settings.json enabledPlugins without an installed_plugins.json entry");
+    }
+
+    const explicitSetting = Object.hasOwn(enabledMap, pluginId) ? enabledMap[pluginId] : undefined;
+    let state: NativePluginState = "unknown";
+    let stateDetail = "Installed without an explicit enabledPlugins entry";
+    if (settingsUnread) {
+      stateDetail = unreadSettingsDetail;
+    } else if (explicitSetting === true) {
+      state = "on";
+      stateDetail = "Enabled in settings.json enabledPlugins";
+    } else if (explicitSetting === false) {
+      state = "off";
+      stateDetail = "Disabled in settings.json enabledPlugins";
+    } else if (explicitSetting !== undefined) {
+      warnings.push("Non-boolean value in settings.json enabledPlugins");
+      stateDetail = "Unrecognized enabledPlugins value";
+    } else if (manifest?.defaultEnabled === false) {
+      state = "off";
+      stateDetail = "Manifest defaultEnabled is false";
+    }
+
+    const origin: NativePluginOrigin =
+      (marketplace === "packdeck" && isPluginSlug(name)) || (hasPackdeckMarketplace && marketplace === "packdeck")
+        ? "packdeck-generated"
+        : "third-party";
+
+    results.push({
+      id: `claude:${pluginId}`,
+      agent: "claude",
+      agentLabel: AGENT_LABELS.claude,
+      pluginId,
+      name: safeString(manifest?.name, 100) ?? name,
+      ...(marketplace ? { marketplace } : {}),
+      ...(primary?.version ?? safeString(manifest?.version, 64) ? { version: primary?.version ?? safeString(manifest?.version, 64) } : {}),
+      ...(safeString(manifest?.description, 240) ? { description: safeString(manifest?.description, 240) } : {}),
+      origin,
+      state,
+      stateDetail,
+      source: installPath ? "installed_plugins.json" : "settings.json",
+      installPath,
+      ...(!installPath && installedUnread ? { installationUnknown: true as const } : {}),
+      scopes,
+      parts,
+      warnings,
+      ...(unopenedFolders.length > 0 ? { unopenedFolders } : {}),
+    });
   }
 
   return results;
@@ -1220,9 +1263,8 @@ function scanCodexPlugins(
 
   const settingsBoundary = userHome ? [codexHome, userHome] : [codexHome];
   const configFile = path.join(codexHome, "config.toml");
-  const configWarnings: string[] = [];
-  const toml = safeReadToml(configFile, settingsBoundary, configWarnings, "config.toml");
-  globalWarnings.push(...configWarnings.map((w) => `Codex: ${w}`));
+  const { value: toml, unread: configUnread } = readAgentSettings("codex", scan, (warnings) =>
+    safeReadText(configFile, settingsBoundary, MAX_TOML_BYTES, warnings, "config.toml", "agent-settings"));
   const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
 
   const ownedInstalls = new Set<string>();
@@ -1324,7 +1366,9 @@ function scanCodexPlugins(
 
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Cached without an explicit config.toml entry";
-    if (configEntry?.enabled === true) {
+    if (configUnread) {
+      stateDetail = "Could not read config.toml";
+    } else if (configEntry?.enabled === true) {
       stateKind = "on";
       stateDetail = "Enabled in config.toml";
     } else if (configEntry?.enabled === false) {
@@ -1374,13 +1418,11 @@ function scanGrokPlugins(
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   const folders = discoveryFolders("grok", grokHome, scan);
   if (!folders) return results;
-  const globalWarnings = scan.warnings;
 
   const settingsBoundary = userHome ? [grokHome, userHome] : [grokHome];
   const configFile = path.join(grokHome, "config.toml");
-  const configWarnings: string[] = [];
-  const toml = safeReadToml(configFile, settingsBoundary, configWarnings, "config.toml");
-  globalWarnings.push(...configWarnings.map((w) => `${AGENT_LABELS.grok}: ${w}`));
+  const { value: toml, unread: configUnread } = readAgentSettings("grok", scan, (warnings) =>
+    safeReadText(configFile, settingsBoundary, MAX_TOML_BYTES, warnings, "config.toml", "agent-settings"));
   const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
   const disabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "disabled").map((item) => item.value) : []);
   const enabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "enabled").map((item) => item.value) : []);
@@ -1398,7 +1440,7 @@ function scanGrokPlugins(
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
     if (folder) {
-      const inspected = inspectPluginDirectory(folder, warnings);
+      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: GROK_MANIFEST_ORDER });
       manifest = inspected.manifest;
       parts = inspected.parts;
       unopenedFolders = inspected.unopenedFolders;
@@ -1408,7 +1450,9 @@ function scanGrokPlugins(
 
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Listed in $GROK_HOME/plugins";
-    if (disabledList.has(pluginId) || configEntry?.enabled === false) {
+    if (configUnread) {
+      stateDetail = "Could not read config.toml";
+    } else if (disabledList.has(pluginId) || configEntry?.enabled === false) {
       stateKind = "off";
       stateDetail = disabledList.has(pluginId) ? "Disabled in config.toml [plugins].disabled" : "Disabled in config.toml";
     } else if (enabledList.has(pluginId) || configEntry?.enabled === true) {
@@ -1458,13 +1502,16 @@ function scanAntigravityPlugins(
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   const folders = discoveryFolders("antigravity", geminiHome, scan);
   if (!folders) return results;
-  const globalWarnings = scan.warnings;
 
   const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
-  const configWarnings: string[] = [];
-  const configJson = safeReadJson(configFile, settingsBoundary, configWarnings, "config.json", "agent-settings");
-  globalWarnings.push(...configWarnings.map((w) => `Antigravity: ${w}`));
+  const { value: configJson, unread: configUnread } = readAgentSettings("antigravity", scan, (warnings) => {
+    const parsed = safeReadJson(configFile, settingsBoundary, warnings, "config.json", "agent-settings");
+    if (parsed && parsed.plugins !== undefined && !isRecord(parsed.plugins)) {
+      warnings.push("config.json has an unrecognized plugins field");
+    }
+    return parsed;
+  });
   const configPlugins = isRecord(configJson?.plugins) ? configJson.plugins : {};
 
   const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
@@ -1490,7 +1537,9 @@ function scanAntigravityPlugins(
 
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Present in Antigravity plugins folder";
-    if (rawSetting === true || (isRecord(rawSetting) && rawSetting.enabled === true)) {
+    if (configUnread) {
+      stateDetail = configJson ? "Could not read config.json plugins" : "Could not read config.json";
+    } else if (rawSetting === true || (isRecord(rawSetting) && rawSetting.enabled === true)) {
       stateKind = "on";
       stateDetail = "Enabled in config.json plugins";
     } else if (rawSetting === false || (isRecord(rawSetting) && rawSetting.enabled === false)) {
@@ -1623,7 +1672,8 @@ export function skillsKeptByPlugins(homes: Homes, packs: PackRecord[], switches:
   ].filter((plugin) => plugin.state === "on");
   return off.flatMap(({ agent, pluginId, skill }) => {
     const folder = skill.folderName ?? path.basename(skill.directory);
-    const plugin = plugins.find((item) => item.agent === agent && item.pluginId === pluginId);
-    return plugin?.parts.skills.some((name) => name === folder || name === skill.name) ? [{ harness: agent, pluginId, packId: skill.packId, name: skill.name }] : [];
+    const kept = plugins.some((plugin) => plugin.agent === agent && plugin.pluginId === pluginId
+      && plugin.parts.skills.some((name) => name === folder || name === skill.name));
+    return kept ? [{ harness: agent, pluginId, packId: skill.packId, name: skill.name }] : [];
   });
 }

@@ -63,6 +63,7 @@ for (const { template, before, after, field } of cases) {
     views.remove(id);
     engine.plugins.undo();
     assert.equal(read(), before);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640);
     assert.equal(fs.existsSync(path.join(home, "harness-switches.json")), false);
     assert.deepEqual(views.list(), [], "Undo does not bring the plugin or its permission back");
   });

@@ -1681,6 +1681,97 @@ journey("the first minute shares installed skills by keyboard alone, and the fir
   assert.equal(await profilesOn(page), "1 profile on");
 });
 
+// Intent: a finding while the app was made to show everything else beside a folder of subagents it cannot open: one such
+// folder, such as ~/.claude/agents/reviewer, still made every switch, All off and Restore refuse. They must go on outside
+// it, name it and keep Packdeck's record of what it wrote there.
+journey("beside a closed folder of subagents, a skill switch, a profile switch, All off and Restore go on and name it, and Restore puts a subagent back once its folder opens", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 6 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const subagents = path.join(env.PACKDECK_CLAUDE_HOME!, "agents");
+  const planner = path.join(subagents, "planner.md");
+  for (const [file, name, description] of [[path.join(subagents, "reviewer", "agent.md"), "reviewer", "Reviews a pull request before it is merged"], [planner, "planner", "Plans a change before it is written"], [path.join(env.PACKDECK_CODEX_SKILLS!, "deploy-checks", "SKILL.md"), "deploy-checks", "Runs the checks a deploy needs"]]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `---\nname: ${name}\ndescription: ${description}\n---\n\nRead the project's instructions first.\n`);
+  }
+  const settings = [path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), path.join(env.PACKDECK_CODEX_HOME!, "config.toml")];
+  const read = () => settings.map((file) => fs.readFileSync(file, "utf8"));
+  const original = read();
+  const engine = engineFromEnv(env);
+  const { id: pack } = engine.add(path.join(root, "matt")) as { id: string };
+  for (const [profile, skill] of [["Daily", "tdd"], ["Review", "grill-with-docs"]]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, pack, skill);
+  }
+  engine.on("Daily");
+
+  const { page } = await launch(root, env);
+  const goesOn = async (folder: string, did: string, what: string, picture: string) => {
+    await settled(page);
+    await shot(page, `closed-subagent-folder-${picture}`);
+    const said = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `${what}: ${said}`);
+    assert.equal(said.split(`Packdeck could not open ${folder} (EACCES), so it ${did} nothing there`).length, 2, `${what} names the folder once: ${said}`);
+    await click(page, "Dismiss notice");
+  };
+  await tab(page, "Installed");
+  await hubTab(page, "agents").click();
+  await page.getByRole("switch", { name: "Toggle agent planner" }).click();
+  await idle(page);
+  assert.equal(fs.existsSync(planner), false, "Packdeck moved the subagent out of the folder");
+  await hubTab(page, "skills").click();
+
+  // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
+  const reviewer = path.join(subagents, "reviewer");
+  let reopen = denyRead(reviewer);
+  try {
+    // The folder notice moves the switch down. Let it appear before a click can land on the row above instead.
+    await click(page, "Refresh");
+    await closedNotice(page, "Subagent").getByText(`${reviewer} (`).waitFor();
+    const skill = page.locator("[data-skill-key]").getByRole("switch", { name: /^Toggle deploy-checks/ });
+    await skill.click();
+    await goesOn(reviewer, "changed", "a skill switch", "skill");
+    assert.equal(await skill.getAttribute("aria-checked"), "false");
+    assert.match(read()[1], /deploy-checks[\s\S]*enabled = false/);
+
+    await tab(page, "Home");
+    await profileSwitch(page, "Review").click();
+    await page.getByRole("dialog").getByText(`Packdeck could not open ${reviewer}`).waitFor();
+    await settled(page);
+    await shot(page, "closed-subagent-folder-preview");
+    await confirmImpactIfOpen(page);
+    await goesOn(reviewer, "changed", "a profile switch", "profile");
+    assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "true");
+    for (const text of read()) assert.match(text, /pd-review@packdeck/);
+
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type("Turn off all profiles");
+    await page.getByRole("option", { name: /^Turn off all profiles/ }).click();
+    await click(page, "Turn off profiles");
+    await goesOn(reviewer, "changed", "All off", "all-off");
+    assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "false");
+    await profileSwitch(page, "Daily").click();
+    await confirmImpactIfOpen(page);
+    await goesOn(reviewer, "changed", "a profile switch after All off", "profile-again");
+
+    reopen();
+    reopen = denyRead(subagents);
+    await tab(page, "Settings");
+    await click(page, "Restore settings");
+    await click(page, "Confirm restore");
+    await goesOn(subagents, "restored", "Restore", "restore");
+    assert.deepEqual(read(), original);
+  } finally {
+    reopen();
+  }
+  assert.equal(fs.existsSync(planner), false);
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  await idle(page);
+  assert.ok(fs.existsSync(planner), "Restore still knows what Packdeck moved out of the folder");
+});
+
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
 // clipboard is the system's, so its check runs only on Linux with an X display of the test's own named in
 // PACKDECK_TEST_DISPLAY (such as a scratch Xvfb). The platform guard keeps a display variable left over on Windows or
@@ -4586,6 +4677,39 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   await shot(page, "live-build-history");
 });
 
+// A long hook command left only a few pixels for its explanation on Home. Shadowed items and Grok plugin names use the same layout.
+journey("Home gives duplicate, shadowed and plugin explanations room below long names", { timeout: 90_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const command = "node ~/.local/share/engineering/automation/release/hooks/checkProductionDeploymentPermissions.mjs";
+  const hooks = { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] };
+  const enabledPlugins = { "pd-production-release-review@packdeck": true };
+  const folder = path.join(env.PACKDECK_GROK_HOME!, "hooks");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "guard.json"), JSON.stringify({ hooks }));
+  fs.writeFileSync(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), JSON.stringify({ hooks, enabledPlugins }));
+  const skill = "production-release-readiness-checklist-for-database-migrations";
+  writeSkill(env.PACKDECK_PI_SKILLS!, skill, "Review database changes before release.");
+  writeSkill(env.PACKDECK_AGENTS_SKILLS!, skill, "Check that migrations can be rolled back.");
+  engineFromEnv(env).createProfile("Work");
+
+  const { page } = await launch(root, env);
+  await click(page, "Show duplicates");
+  const details = page.getByTestId("dedupe-details");
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [1180, 760]) {
+    await page.setViewportSize({ width, height: 760 });
+    await settled(page);
+    const available = await details.evaluate(el => el.clientWidth);
+    for (const reason of [/is active in both/, /shadows .* for skill/, /Claude plugin slug/]) {
+      const explanation = await details.getByText(reason).boundingBox();
+      assert.ok(explanation && explanation.width > available / 2, `${reason} gets most of the row at ${width}px, not a narrow column`);
+    }
+    const needs = page.getByRole("list", { name: "Needs you" });
+    assert.ok(await needs.evaluate(el => el.scrollWidth <= el.clientWidth), `the full command fits at ${width}px`);
+  }
+});
+
 // Offline harness SVG icons (Copilot, Kimi, OpenCode), live-detected Infinitary harnesses
 // in Sidebar and Settings with plain-English switching and .agents sharing explanations, Grok dedupe mode setting,
 // Skills | Hooks | Subagents hub switcher with Deduplicate banner, Hook Inspector (Overview, hash-bound Approve/Deny,
@@ -4840,6 +4964,7 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   const retired = "---\ndescription: Summarize a branch\n---\nList the changes since main.\n";
   const prompt = put(env.PACKDECK_CODEX_HOME!, "prompts/branch-summary.md", retired);
   put(env.PACKDECK_CODEX_SKILLS!, "commit-notes/SKILL.md", "---\nname: commit-notes\ndescription: Draft notes from the staged diff\n---\nSummarize the behavior and checks.\n");
+  put(env.PACKDECK_GROK_SKILLS!, "check-tests/SKILL.md", "---\nname: check-tests\ndescription: Review test coverage.\n---\nIdentify untested changes in the staged diff.\n");
   const pack = path.join(root, "review-tools");
   put(pack, ".claude-plugin/plugin.json", '{"name":"review-tools"}');
   put(pack, "commands/check-tests.md", "---\ndescription: Find missing tests\n---\nCheck the changed behavior against its fixtures.\n");
@@ -4860,7 +4985,12 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   await shot(page, "native-commands");
   await openFilters(page);
   const agent = page.getByLabel("Filter by agent", { exact: true });
-  assert.deepEqual(await agent.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value)), ["all", "claude"]);
+  // Plugin parts: only the library command has the profile's native targets. The standalone file belongs to Claude Code.
+  assert.deepEqual(await agent.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value)), ["all", "claude", "grok"]);
+  await agent.selectOption("grok");
+  await toggle.waitFor({ state: "detached" });
+  assert.ok(await library.isVisible());
+  await agent.selectOption("all");
   await page.keyboard.press("Escape");
   assert.equal(await page.locator('[data-command-id="codex:command:branch-summary.md"]').count(), 0);
   await toggle.click();
@@ -4881,6 +5011,11 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   await page.locator('[data-focus-key="open-palette"]').click();
   const search = page.getByLabel("Command palette search");
   const options = page.locator('.command-palette [role="option"]');
+  // The second agent name pushed a repeated collision warning past the edge of the palette.
+  await search.fill("check-tests");
+  const warning = options.filter({ hasText: "/check-tests" }).getByText(/collides with skill/i);
+  assert.equal((await warning.innerText()).match(/collides with skill/gi)?.length, 1);
+  assert.ok(await warning.evaluate((node) => node.scrollWidth <= node.clientWidth));
   await search.fill("review-patch");
   await options.filter({ hasText: "/review-patch" }).waitFor();
   await search.fill("branch-summary");

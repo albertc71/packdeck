@@ -236,3 +236,421 @@ test("Third-party plugins tab names closed plugin folders and clears warnings af
     reopenAll();
   }
 });
+
+// Intent: when installed_plugins.json or an agent settings file cannot be read, the Third-party plugins tab warns that
+// the list may be incomplete, omits false "without an installed_plugins.json entry", "No contributed parts detected.",
+// and "No native agent plugins found" / "No third-party plugins found" claims, and recovers after Refresh.
+test("Third-party plugins tab holds back false absence claims when installed_plugins.json or agent settings cannot be read", { skip: readsEverything }, async (t) => {
+  const reopens: Array<() => void> = [];
+  const reopenAll = () => {
+    while (reopens.length) reopens.pop()!();
+  };
+  t.after(reopenAll);
+
+  {
+    const { doc, nav, button } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        const reviewRoot = path.join(homes.claude, "plugins", "cache", "team", "review-tools", "1.0.0");
+        fs.mkdirSync(path.join(reviewRoot, ".claude-plugin"), { recursive: true });
+        fs.writeFileSync(path.join(reviewRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "review-tools", version: "1.0.0" }));
+        fs.mkdirSync(path.join(reviewRoot, "skills", "tidy"), { recursive: true });
+        fs.writeFileSync(path.join(reviewRoot, "skills", "tidy", "SKILL.md"), "---\nname: tidy\n---\n");
+        const installedFile = path.join(homes.claude, "plugins", "installed_plugins.json");
+        fs.writeFileSync(installedFile, JSON.stringify({
+          version: 2,
+          plugins: { "review-tools@team": [{ scope: "user", installPath: reviewRoot, version: "1.0.0" }] },
+        }));
+        fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { "review-tools@team": true } }));
+        fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+        reopens.push(denyRead(installedFile));
+        return { homes };
+      },
+    );
+    try {
+      nav("skills");
+      await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+      doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+      await waitForDom(doc, "review-tools card", () => doc.querySelector('[data-native-plugin="claude:review-tools@team"]'));
+      const bodyText = doc.body.textContent ?? "";
+      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
+      assert.match(bodyText, /Could not read plugins\/installed_plugins\.json/);
+      const cardText = doc.querySelector('[data-native-plugin="claude:review-tools@team"]')!.textContent ?? "";
+      assert.equal(cardText.includes("without an installed_plugins.json entry"), false);
+      assert.equal(cardText.includes("No contributed parts detected."), false);
+      assert.match(cardText, /Could not check/);
+
+      reopenAll();
+      button("Refresh").click();
+      await waitForDom(doc, "review-tools recovers after Refresh", () =>
+        (doc.querySelector('[data-native-plugin="claude:review-tools@team"]')?.textContent ?? "").includes("1 skill"),
+      );
+      assert.equal((doc.body.textContent ?? "").includes("Could not read plugins/installed_plugins.json"), false);
+    } finally {
+      reopenAll();
+    }
+  }
+
+  {
+    const { doc, nav, button } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        const codexFile = path.join(homes.codex, "config.toml");
+        fs.writeFileSync(codexFile, "");
+        fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}");
+        fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+        reopens.push(denyRead(codexFile));
+        return { homes };
+      },
+    );
+    try {
+      nav("skills");
+      await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+      doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+      await waitForDom(doc, "incomplete warning rendered", () => (doc.body.textContent ?? "").includes("Could not read config.toml"));
+      const bodyText = doc.body.textContent ?? "";
+      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
+      assert.equal(bodyText.includes("No native agent plugins found"), false);
+
+      reopenAll();
+      button("Refresh").click();
+      await waitForDom(doc, "empty state appears after restore and Refresh", () =>
+        (doc.body.textContent ?? "").includes("No native agent plugins found"),
+      );
+      assert.equal((doc.body.textContent ?? "").includes("Could not read config.toml"), false);
+    } finally {
+      reopenAll();
+    }
+  }
+
+  {
+    const { doc, nav } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        const codexFile = path.join(homes.codex, "config.toml");
+        fs.writeFileSync(codexFile, "");
+        fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { "pd-only@packdeck": true } }));
+        fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+        reopens.push(denyRead(codexFile));
+        return { homes };
+      },
+    );
+    try {
+      nav("skills");
+      await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+      doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+      await waitForDom(doc, "incomplete warning rendered", () => (doc.body.textContent ?? "").includes("Could not read config.toml"));
+      const bodyText = doc.body.textContent ?? "";
+      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
+      assert.equal(bodyText.includes("No third-party plugins found"), false);
+    } finally {
+      reopenAll();
+    }
+  }
+
+  {
+    const { doc, nav } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        fs.writeFileSync(path.join(homes.claude, "settings.json"), "{ invalid json");
+        fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+        return { homes };
+      },
+    );
+    nav("skills");
+    await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+    await waitForDom(doc, "invalid JSON warning rendered", () => (doc.body.textContent ?? "").includes("Invalid JSON in settings.json"));
+    const bodyText = doc.body.textContent ?? "";
+    assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
+    assert.equal(bodyText.includes("Restore access"), false);
+    assert.equal(bodyText.includes("No native agent plugins found"), false);
+  }
+});
+
+// Intent (PACK-1239): when an agent settings file cannot be read, the Third-party plugins tab shows installed plugins
+// from that agent as Unknown with a could-not-read Details State line instead of On, Off, or without-entry claims,
+// keeps readable agents unaffected, and recovers configured On/Off states after Refresh.
+test("Third-party plugins tab shows installed plugins as Unknown with could-not-read State when agent settings cannot be read", { skip: readsEverything }, async (t) => {
+  const reopens = new Map<string, () => void>();
+  const reopenKey = (key: string) => {
+    reopens.get(key)?.();
+    reopens.delete(key);
+  };
+  const reopenAll = () => {
+    for (const fn of reopens.values()) fn();
+    reopens.clear();
+  };
+  t.after(reopenAll);
+
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, "utf8");
+  };
+
+  const { doc, nav, button } = await setup(
+    t,
+    (_name, result) => result,
+    (dir) => {
+      const homes = {
+        packdeck: path.join(dir, "packdeck"),
+        claude: path.join(dir, "claude"),
+        codex: path.join(dir, "codex"),
+        gemini: path.join(dir, "gemini"),
+        grok: path.join(dir, "grok"),
+        userHome: dir,
+        skillRoots: [],
+      };
+      const defaultOffRoot = path.join(homes.claude, "plugins", "cache", "team", "default-off", "1.0.0");
+      write(path.join(defaultOffRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "default-off", version: "1.0.0", defaultEnabled: false }));
+      write(path.join(defaultOffRoot, "skills", "opt-in", "SKILL.md"), "---\nname: opt-in\n---\n");
+
+      const normalRoot = path.join(homes.claude, "plugins", "cache", "team", "review-tools", "1.0.0");
+      write(path.join(normalRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "review-tools", version: "1.0.0" }));
+      write(path.join(normalRoot, "skills", "tidy", "SKILL.md"), "---\nname: tidy\n---\n");
+
+      const skillsDirRoot = path.join(homes.claude, "skills", "gamma-pack");
+      write(path.join(skillsDirRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "gamma-pack", version: "2.0.0" }));
+      write(path.join(skillsDirRoot, "skills", "gamma-skill", "SKILL.md"), "---\nname: gamma-skill\n---\n");
+
+      write(path.join(homes.claude, "plugins", "installed_plugins.json"), JSON.stringify({
+        version: 2,
+        plugins: {
+          "default-off@team": [{ scope: "user", installPath: defaultOffRoot, version: "1.0.0" }],
+          "review-tools@team": [{ scope: "user", installPath: normalRoot, version: "1.0.0" }],
+        },
+      }));
+      const claudeSettings = path.join(homes.claude, "settings.json");
+      write(claudeSettings, JSON.stringify({
+        enabledPlugins: {
+          "default-off@team": true,
+          "review-tools@team": true,
+          "gamma-pack@skills-dir": false,
+        },
+      }));
+
+      const codexRoot = path.join(homes.codex, "plugins", "cache", "community", "codex-lint", "1.0.0");
+      write(path.join(codexRoot, ".codex-plugin", "plugin.json"), JSON.stringify({ name: "codex-lint", version: "1.0.0" }));
+      write(path.join(codexRoot, "skills", "lint-check", "SKILL.md"), "---\nname: lint-check\n---\n");
+      const codexSettings = path.join(homes.codex, "config.toml");
+      write(codexSettings, '[plugins."codex-lint@community"]\nenabled = true\n');
+
+      const grokRoot = path.join(homes.grok, "plugins", "grok-muted");
+      write(path.join(grokRoot, ".grok-plugin", "plugin.json"), JSON.stringify({ name: "grok-muted", version: "1.0.0" }));
+      write(path.join(grokRoot, "skills", "grok-skill", "SKILL.md"), "---\nname: grok-skill\n---\n");
+      const grokSettings = path.join(homes.grok, "config.toml");
+      write(grokSettings, '[plugins]\ndisabled = ["grok-muted"]\n');
+
+      const agyRoot = path.join(homes.gemini, "plugins", "agy-companion");
+      write(path.join(agyRoot, "plugin.json"), JSON.stringify({ name: "agy-companion", version: "1.0.0" }));
+      write(path.join(agyRoot, "skills", "agy-skill", "SKILL.md"), "---\nname: agy-skill\n---\n");
+      const agySettings = path.join(homes.gemini, "config.json");
+      write(agySettings, JSON.stringify({ plugins: { "agy-companion": false } }));
+
+      reopens.set("claude", denyRead(claudeSettings));
+      reopens.set("codex", denyRead(codexSettings));
+      reopens.set("grok", denyRead(grokSettings));
+      reopens.set("antigravity", denyRead(agySettings));
+      return { homes };
+    },
+  );
+
+  try {
+    nav("skills");
+    await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+    await waitForDom(doc, "all six installed plugins rendered", () =>
+      doc.querySelectorAll("[data-native-plugin]").length === 6,
+    );
+
+    const bodyText = doc.body.textContent ?? "";
+    assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
+    assert.match(bodyText, /6 unknown/);
+    assert.match(bodyText, /0 on/);
+    assert.match(bodyText, /0 off/);
+    assert.equal(bodyText.includes("Manifest defaultEnabled is false"), false);
+    assert.equal(bodyText.includes("without an explicit enabledPlugins entry"), false);
+    assert.equal(bodyText.includes("without an explicit config.toml entry"), false);
+    assert.equal(bodyText.includes("Enabled by presence in ~/.claude/skills"), false);
+    assert.equal(bodyText.includes("not disabled in config.toml"), false);
+    assert.equal(bodyText.includes("no explicit disable in config.json"), false);
+
+    const expectedDetails: Array<[string, string]> = [
+      ["antigravity:agy-companion", "State: Could not read config.json"],
+      ["claude:default-off@team", "State: Could not read settings.json"],
+      ["claude:gamma-pack@skills-dir", "State: Could not read settings.json"],
+      ["claude:review-tools@team", "State: Could not read settings.json"],
+      ["codex:codex-lint@community", "State: Could not read config.toml"],
+      ["grok:grok-muted", "State: Could not read config.toml"],
+    ];
+    for (const [id, detail] of expectedDetails) {
+      const cardText = doc.querySelector(`[data-native-plugin="${id}"]`)?.textContent ?? "";
+      assert.match(cardText, /Unknown/, `${id} badge should be Unknown`);
+      assert.ok(cardText.includes(detail), `${id} should include "${detail}", got: ${cardText}`);
+    }
+
+    reopenKey("claude");
+    reopenKey("codex");
+    reopenKey("grok");
+    button("Refresh").click();
+    await waitForDom(doc, "only Antigravity stays unknown after reopening other agents", () => {
+      const text = doc.body.textContent ?? "";
+      return text.includes("3 on") && text.includes("2 off") && text.includes("1 unknown");
+    });
+    assert.match(doc.querySelector('[data-native-plugin="antigravity:agy-companion"]')?.textContent ?? "", /State: Could not read config\.json/);
+    assert.match(doc.querySelector('[data-native-plugin="claude:default-off@team"]')?.textContent ?? "", /Enabled in settings\.json enabledPlugins/);
+    assert.match(doc.querySelector('[data-native-plugin="codex:codex-lint@community"]')?.textContent ?? "", /Enabled in config\.toml/);
+    assert.match(doc.querySelector('[data-native-plugin="grok:grok-muted"]')?.textContent ?? "", /Disabled in config\.toml \[plugins\]\.disabled/);
+
+    reopenAll();
+    button("Refresh").click();
+    await waitForDom(doc, "configured states recover after Refresh", () => {
+      const text = doc.body.textContent ?? "";
+      return text.includes("3 on") && text.includes("3 off") && !text.includes("Could not read");
+    });
+    assert.match(doc.querySelector('[data-native-plugin="antigravity:agy-companion"]')?.textContent ?? "", /Disabled in config\.json plugins/);
+  } finally {
+    reopenAll();
+  }
+});
+
+// Intent: when an agent's own folder cannot be opened, the Instructions tab shows its instruction file as Unreadable
+// with the reason instead of Missing, displays the rules folder warnings, keeps unreadable files visible under Present
+// only while hiding genuinely missing files, and clears warnings after reopen and Refresh.
+test("Instructions tab shows closed agent folders as Unreadable with rules warnings and clears after reopen and Refresh", { skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list") }, async (t) => {
+  const reopeners: Array<() => void> = [];
+  const reopenAll = () => {
+    while (reopeners.length > 0) reopeners.pop()!();
+  };
+  t.after(reopenAll);
+
+  try {
+    const { doc, nav, button } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, ".claude"),
+          codex: path.join(dir, ".codex"),
+          gemini: path.join(dir, ".gemini", "config"),
+          grok: path.join(dir, ".grok"),
+          copilot: path.join(dir, ".copilot"),
+          cursor: path.join(dir, ".cursor"),
+          pi: path.join(dir, ".pi", "agent"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        fs.mkdirSync(path.join(homes.claude, "rules"), { recursive: true });
+        fs.writeFileSync(path.join(homes.claude, "CLAUDE.md"), "# Claude\nKeep tests deterministic.\n");
+        fs.writeFileSync(path.join(homes.claude, "rules", "security.md"), "---\ndescription: Security\n---\nNever log secrets.\n");
+        fs.mkdirSync(path.join(homes.cursor, "rules"), { recursive: true });
+        fs.writeFileSync(path.join(homes.cursor, "rules", "style.mdc"), "---\ndescription: Style\n---\nKeep functions small.\n");
+        fs.mkdirSync(homes.pi, { recursive: true });
+        fs.writeFileSync(path.join(homes.pi, "AGENTS.md"), "# Pi\nCheck edge cases.\n");
+        fs.mkdirSync(homes.codex, { recursive: true });
+        fs.writeFileSync(path.join(homes.codex, "AGENTS.md"), "# Codex\nRun checks before pushing.\n");
+
+        reopeners.push(denyRead(homes.claude));
+        reopeners.push(denyRead(homes.cursor));
+        reopeners.push(denyRead(homes.pi));
+        return { homes };
+      },
+    );
+
+    nav("skills");
+    await waitForDom(doc, "Instructions tab", () => doc.querySelector('[data-focus-key="hub-tab:instructions"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:instructions"]')!.click();
+
+    await waitForDom(doc, "closed Claude instruction warning rendered", () =>
+      doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]')?.textContent?.includes("Could not be read (EACCES)"),
+    );
+
+    const claudeRow = doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]')!;
+    const claudeCells = [...claudeRow.querySelectorAll("td")];
+    assert.match(claudeCells[0]?.textContent ?? "", /Could not be read \(EACCES\)/);
+    assert.equal(claudeCells[3]?.textContent?.trim(), "Unreadable", "closed Claude Weight cell shows Unreadable");
+    assert.equal(claudeCells[4]?.textContent?.trim(), "Unreadable", "closed Claude Status cell shows Unreadable");
+    assert.equal((claudeRow.textContent ?? "").includes("Missing"), false, "closed Claude row must not say Missing");
+
+    const piRow = doc.querySelector('[data-instruction-file="global:pi:AGENTS.md"]')!;
+    const piCells = [...piRow.querySelectorAll("td")];
+    assert.match(piCells[0]?.textContent ?? "", /Could not be read \(EACCES\)/);
+    assert.equal(piCells[3]?.textContent?.trim(), "Unreadable", "closed Pi Weight cell shows Unreadable");
+    assert.equal(piCells[4]?.textContent?.trim(), "Unreadable", "closed Pi Status cell shows Unreadable");
+    assert.equal((piRow.textContent ?? "").includes("Missing"), false, "closed Pi row must not say Missing");
+
+    const grokRow = doc.querySelector('[data-instruction-file="global:grok:AGENTS.md"]')!;
+    const grokCells = [...grokRow.querySelectorAll("td")];
+    assert.equal(grokCells[3]?.textContent?.trim(), "—", "missing Grok Weight cell shows dash");
+    assert.equal(grokCells[4]?.textContent?.trim(), "Missing", "missing Grok Status cell shows Missing");
+
+    const bodyText = doc.body.textContent ?? "";
+    assert.match(bodyText, /Could not read rules folder: ~\/\.claude\/rules \(EACCES\)/);
+    assert.match(bodyText, /Could not read rules folder: ~\/\.cursor\/rules \(EACCES\)/);
+
+    button("Present only").click();
+    await waitForDom(doc, "Present only hides missing Grok row", () => !doc.querySelector('[data-instruction-file="global:grok:AGENTS.md"]'));
+    assert.ok(doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]'), "Present only keeps unreadable Claude row");
+    assert.ok(doc.querySelector('[data-instruction-file="global:pi:AGENTS.md"]'), "Present only keeps unreadable Pi row");
+    assert.ok(doc.querySelector('[data-instruction-file="global:codex:AGENTS.md"]'), "Present only keeps readable Codex row");
+
+    reopenAll();
+    button("Refresh").click();
+
+    await waitForDom(doc, "warnings clear and rules appear after reopen and Refresh", () => {
+      const claude = doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]')?.textContent ?? "";
+      const rule = doc.querySelector('[data-instruction-file="rule:claude:security.md"]');
+      const cursorRule = doc.querySelector('[data-instruction-file="rule:cursor:style.mdc"]');
+      return claude.includes("lines") && !claude.includes("Unreadable") && Boolean(rule) && Boolean(cursorRule) && !(doc.body.textContent ?? "").includes("Could not read rules folder");
+    });
+  } finally {
+    reopenAll();
+  }
+});

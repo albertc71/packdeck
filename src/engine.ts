@@ -10,11 +10,11 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
-import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
+import { closedSubagentFolders, runDedupeCheck, type DedupeReport } from "./dedupe.ts";
 import {
   listBindingViews,
   prepareBindingProfileDelete,
@@ -29,7 +29,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -66,7 +66,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { couldNotRead, gateFrontMatter, lostWith, packParts, PART_WORDS, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, type ExecPart, type Inventory, type UnreadPart } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -684,7 +684,7 @@ export function openEngine(options: EngineOptions) {
       add(path.join(options.home, "backups"), { backups: true });
       // Bind target capture directly to the exact resolved paths checked under the lock so a transient home disappearance
       // or redirect between Check and Apply cannot drop Undo targets or let an uncaptured destination be written.
-      for (const [file, agentSettings] of checkedTargets.files) add(file, agentSettings ? { agentSettings } : {});
+      for (const [file, agentSettings] of checkedTargets.files) add(file, agentSettings ? { agentSettings, settingsFile: true } : { settingsFile: true });
       for (const dest of checkedTargets.grokCopies) add(dest, { grokCopy: true });
     }
     return [...targets.values()];
@@ -968,14 +968,24 @@ export function openEngine(options: EngineOptions) {
     }
   };
   const couldNotOpen = (folder: ClosedFolder) => `Packdeck could not open ${folder.path} (${folder.error.code})`;
-  // Skill and profile switches, All off and Restore go on for the other agents while an agent's own folder is closed, and
-  // say so for each folder they left out. The result a receipt keeps is this one, so it names the folders too.
-  const leavingClosed = <T,>(run: () => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.") => {
-    const closed = closedAgentFolders(registry().homes);
-    if (!closed.length) return run();
-    return name(leavingOut(closed, run), closed.map((folder) => `${couldNotOpen(folder)}, so ${outcome}`));
+  // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
+  const closedFolders = () => {
+    const { homes } = registry();
+    const agents = closedAgentFolders(homes);
+    return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
   };
-  const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, (report, lines) => ({ ...report, effects: [...report.effects, ...lines] }));
+  // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
+  // folder or one of its subagents' is closed, and say so for each folder they left out. The result a receipt keeps is
+  // this one, so it names the folders too.
+  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome) => {
+    const { agents, subagents } = closedFolders();
+    const closed = [...agents, ...subagents];
+    if (!closed.length) return run(closed);
+    const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}`);
+    return name(leavingOut(closed, () => run(closed)), [...lines(agents, outcome), ...lines(subagents, subagentOutcome)]);
+  };
+  const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
+  const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
@@ -2825,6 +2835,7 @@ export function openEngine(options: EngineOptions) {
       }
       return { state, source, badges };
     },
+    profileOmissions: (profile: Profile, present: Set<HarnessId>) => profileOmissions(options.home, profile, present),
     closedAgentFolders() {
       return closedAgentFolders(registry().homes);
     },
@@ -3046,12 +3057,17 @@ export function openEngine(options: EngineOptions) {
       });
     },
     dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
-      const applied = opts?.fix ? locked(() => apply(options.home, options)) : undefined;
-      const report = runDedupeCheck(options.home, registry().homes, {
-        verifyGrok: opts?.verifyGrok,
-        grokBin: opts?.grokBin,
-      });
-      return applied ? { ...report, applied } : report;
+      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
+      if (!opts?.fix) return check(registry().homes);
+      let left: ClosedFolder[] = [];
+      const applied = locked(() => leavingClosed((closed) => {
+        left = closed;
+        return apply(options.home, options);
+      }, named, "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again."));
+      // The check leaves out the folders the fix named and no others, so one that closed since then stops it by name. It
+      // looks only at the agents the fix looked at: the plugin of any other still holds each skill ~/.agents/skills gives
+      // that agent too, and running the fix again would not take those out.
+      return { ...leavingOut(left, () => check(withPresentAgents(registry().homes))), applied };
     },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
       const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());
@@ -3683,7 +3699,7 @@ export function openEngine(options: EngineOptions) {
   // Whether a skill the profile uses declares hooks or tool servers in its own front matter, or hides that in a form
   // Packdeck does not read. Commands and subagents are left out: no agent runs what theirs declare.
   const declaresParts = (profile: Profile): boolean => profileSkills(profile, loadPacks(options.home)).some((skill) => {
-    const gated = gateFrontMatter(fs.readFileSync(skillTextFile(skill)));
+    const gated = gateFrontMatter(readSkillText(skill));
     return !gated || gated.removed.length > 0;
   });
   const switchesWithoutPreview = (name: string, exclusive: boolean): boolean => {
@@ -3816,7 +3832,8 @@ export function openEngine(options: EngineOptions) {
       try {
         notices = locked(() => {
           const result = leavingClosed(() => engine.restore(includeReloads), (notices, lines) => [...notices, ...lines],
-            "it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.");
+            "it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.",
+            "it restored nothing there and kept its record of what it wrote there. Once you can open that folder, run Restore again.");
           recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
@@ -4460,8 +4477,12 @@ function refreshWithdrawnApprovals(
 }
 
 function fileHash(skill: SkillRecord): string {
-  const file = skillTextFile(skill);
-  return !skill.unreadable && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
+  if (skill.unreadable) return skill.directory;
+  try {
+    return readSkillText(skill).toString("utf8");
+  } catch {
+    return skill.directory;
+  }
 }
 
 function validateProfileName(profiles: readonly Profile[], rawName: string, ignore?: Profile): string {

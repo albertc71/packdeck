@@ -377,7 +377,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           {data.warnings.length > 0 ? (
             <Alert variant="warning" className="shrink-0">
               <InfoIcon className="size-4" />
-              {data.incomplete ? <AlertTitle>Plugin list may be incomplete. Restore access, then choose Refresh.</AlertTitle> : null}
+              {data.incomplete ? <AlertTitle>Plugin list may be incomplete. Fix what is named below, then choose Refresh.</AlertTitle> : null}
               <AlertDescription className="flex min-w-0 flex-col gap-1 text-xs [overflow-wrap:anywhere]">
                 {data.warnings.map((w, i) => <span key={i}>{w}</span>)}
               </AlertDescription>
@@ -421,7 +421,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           })() : (
             <div className="flex flex-col gap-2.5 pb-4">
               {filtered.map((plugin) => (
-                <PluginCard key={plugin.id} plugin={plugin} />
+                <PluginCard key={JSON.stringify([plugin.id, plugin.installPath])} plugin={plugin} />
               ))}
             </div>
           )}

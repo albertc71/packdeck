@@ -4,10 +4,10 @@ import path from "node:path";
 import { scanAgents } from "./agents.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
+import { AGENT_ROOTS, HOOK_ROOTS, isInterpreterName, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
-import { buildInstalledInventory, profileCopiesHeldOff } from "./harness-state.ts";
+import { buildInstalledInventory, profileCopiesHeldOff, type SettingsReader } from "./harness-state.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
@@ -264,6 +264,7 @@ export interface LoadoutReport {
 export interface ComputeLoadoutOptions {
   workspaceDir?: string;
   pendingReloads?: string[];
+  readSettings?: SettingsReader;
 }
 
 export function estimateTokens(utf8Bytes: number): number {
@@ -768,10 +769,29 @@ function extractHookCommandTarget(command: string): string {
   return path.basename(token);
 }
 
-function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; command?: string; url?: string; host?: string | null; argv?: string[] }): { name: string; summary: string } {
+// A program given with its own list of arguments is one path that no shell splits, so its spaces belong to it. An agent
+// that does not know the list runs the same text as a line, so text that reads as one keeps to its first word: what
+// follows may be an argument with a secret in it. It reads as a line when it names no folder, when any word opens with a
+// quote or sets a variable, or when a later word starts an option, a path or an address.
+const READS_AS_LINE = /^[^\\/]*$|(?:^|\s)(?:["']|[a-z_]\w*=)|\s(?:--?\w|[~$]|\.{0,2}[\\/]|[a-z]+:[\\/])/i;
+
+function listedProgramTarget(program: string): string {
+  if (READS_AS_LINE.test(program)) return extractHookCommandTarget(program);
+  // The Windows form also splits at /, so a project's settings written on Windows show no folder on another system.
+  const name = path.win32.basename(program);
+  // Words after an interpreter are a line too, when it opens the text or its last path part. A full interpreter path
+  // before a relative script path, such as /usr/bin/python3 hooks/check.py word, is still taken as one path and shows
+  // check.py word: it reads the same as a program in a folder with a space.
+  const interpreted = [program, name].map((text) => text.split(/\s+/)).find(([word, ...more]) => more.length > 0 && !/[\\/]/.test(word) && isInterpreterName(word));
+  return interpreted ? interpreted[0] : name;
+}
+
+function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; command?: string; url?: string; host?: string | null; argv?: string[]; explicitArgv?: boolean }): { name: string; summary: string } {
   let target: string;
   if (hook.kind === "http") {
     target = hook.host || (hook.url ? redactUrlOrigin(hook.url) : "http");
+  } else if (hook.kind === "command" && hook.explicitArgv && hook.argv?.[0]) {
+    target = listedProgramTarget(hook.argv[0].trim());
   } else if (hook.command) {
     target = extractHookCommandTarget(hook.command);
   } else if (hook.argv?.length) {
@@ -1150,7 +1170,8 @@ function addWorkspaceHooksFromObject(
         const command = typeof h.command === "string" ? h.command : undefined;
         const url = typeof h.url === "string" ? h.url : undefined;
         if (!command && !url) return;
-        const display = safeHookDisplay({ kind, event, matcher, command, url });
+        const listed = command && Array.isArray(h.args) ? { argv: [command], explicitArgv: true } : {};
+        const display = safeHookDisplay({ kind, event, matcher, command, url, ...listed });
         const target = command ?? (url ? redactUrlOrigin(url) : "");
         const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((command ?? "").split(/\s+/)[0] ?? "") });
         const safeBytes = Buffer.byteLength(safeJson, "utf8");
@@ -1596,14 +1617,19 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
     }
   }
-  const installedInventory = buildInstalledInventory(homes, home, installedSkills);
+  const installedInventory = buildInstalledInventory(homes, home, installedSkills, undefined, options.readSettings);
   let hooks: ReturnType<typeof scanHooks> = [];
   try {
-    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder") });
+    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder"), readSettings: options.readSettings });
   } catch (error) {
     warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
   }
-  const subagents = scanAgents(homes, home, { unopened: unopened("a subagent folder") });
+  let subagents: ReturnType<typeof scanAgents> = [];
+  try {
+    subagents = scanAgents(homes, home, { unopened: unopened("a subagent folder") });
+  } catch (error) {
+    warnings.push({ scope: "user", message: `Could not scan subagents: ${error instanceof Error ? error.message : String(error)}` });
+  }
   // The loadout counts no installed command, so this only names the folders of commands that could not be opened.
   installedCommandFiles(homes, unopened("a command folder"));
 

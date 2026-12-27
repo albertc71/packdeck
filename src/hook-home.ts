@@ -102,13 +102,18 @@ export function shellHome(): string | null {
   return path.isAbsolute(home) ? home : null;
 }
 
+// How sh reads the home folder on macOS and Linux, and null on Windows, where the agents use different shells.
+export function readShHome(homes: Homes): HomeReader | null {
+  return process.platform === "win32" || homes.windowsEnv || !homes.userHome ? null : inPosixShell(homes.userHome);
+}
+
 // How the shell that runs an agent's own hook reads its home folder. On Windows the agents use different shells, so
 // Packdeck reads it only for Claude Code, and only when it can tell the hook will start: a pack's copy left out for a
 // hook that starts nothing would run nowhere, which is worse than running twice. isFile is asked about each file that tells
 // whether Git Bash is there.
 export function readHookHome(homes: Homes, isFile = isPlainFile): HookHome {
   if (process.platform !== "win32" && !homes.windowsEnv) {
-    const everywhere = homes.userHome ? inPosixShell(homes.userHome) : null;
+    const everywhere = readShHome(homes);
     return { everywhere, claude: () => everywhere };
   }
   const env = claudeEnv(homes);

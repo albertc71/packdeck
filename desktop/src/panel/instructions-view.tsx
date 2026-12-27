@@ -95,6 +95,7 @@ function DriftDiffPanel({ pair }: { pair: InstructionDriftPair }) {
 }
 
 function FileRow({ file }: { file: InstructionFileRecord }) {
+  const missing = !file.exists && file.warnings.length === 0
   const fmBits: string[] = []
   if (file.frontmatter?.alwaysApply !== undefined) fmBits.push(`alwaysApply: ${file.frontmatter.alwaysApply}`)
   if (file.frontmatter?.paths?.length) fmBits.push(`paths: ${file.frontmatter.paths.join(", ")}`)
@@ -158,7 +159,7 @@ function FileRow({ file }: { file: InstructionFileRecord }) {
         </div>
       </TableCell>
       <TableCell className="text-right align-top font-mono text-[11.5px] whitespace-nowrap tabular-nums">
-        {!file.exists ? (
+        {missing ? (
           <span className="text-muted-foreground">—</span>
         ) : !file.readable ? (
           <span className="text-warning-foreground">Unreadable</span>
@@ -170,7 +171,7 @@ function FileRow({ file }: { file: InstructionFileRecord }) {
         )}
       </TableCell>
       <TableCell className="text-right align-top whitespace-nowrap">
-        {!file.exists ? (
+        {missing ? (
           <Badge variant="outline" className="h-5 text-[10.5px] text-muted-foreground">Missing</Badge>
         ) : !file.readable ? (
           <Badge variant="warning" className="h-5 text-[10.5px]">Unreadable</Badge>
@@ -220,7 +221,7 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
     const q = search.trim().toLowerCase()
     return data.files.filter((file) => {
       if (categoryFilter !== "all" && file.category !== categoryFilter) return false
-      if (presentOnly && !file.exists) return false
+      if (presentOnly && !file.exists && file.warnings.length === 0) return false
       if (q) {
         const hay = [
           file.fileName,

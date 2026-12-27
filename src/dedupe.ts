@@ -7,12 +7,12 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { closedBy, isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
+import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
@@ -365,11 +365,11 @@ function shellWord(options?: { posixBlanks?: boolean }): RegExp {
   return options?.posixBlanks ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+)/g : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
 }
 
-function quotedShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
+export function quotedShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
   return command.match(shellWord(options)) ?? [];
 }
 
-function unquoteShellWord(word: string): string {
+export function unquoteShellWord(word: string): string {
   return word.replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? "");
 }
 
@@ -1622,6 +1622,61 @@ export function writtenHookIdentity(
   );
 }
 
+// Each folder of the person's own subagents that is compared with what a profile publishes.
+function subagentFolders(homes: Homes): Array<{ folder: string; rootId: string; harness: HarnessId }> {
+  const { grok, claude, codex, gemini, cursor, copilot, kimi, kimiCode, opencode, pi } = resolveHarnessHomes(homes);
+  return [
+    { folder: path.join(grok, "agents"), rootId: "grok", harness: "grok" },
+    { folder: path.join(grok, "personas"), rootId: "grok", harness: "grok" },
+    { folder: path.join(claude, "agents"), rootId: "claude", harness: "claude" },
+    { folder: path.join(codex, "agents"), rootId: "codex", harness: "codex" },
+    { folder: path.join(gemini, "agents"), rootId: "gemini", harness: "antigravity" },
+    { folder: path.join(cursor, "agents"), rootId: "cursor", harness: "cursor" },
+    { folder: path.join(copilot, "agents"), rootId: "copilot", harness: "copilot" },
+    { folder: path.join(kimi, "agents"), rootId: "kimi", harness: "kimi" },
+    { folder: path.join(kimiCode, "agents"), rootId: "kimi-code", harness: "kimi" },
+    { folder: path.join(opencode, "agents"), rootId: "opencode", harness: "opencode" },
+    { folder: path.join(opencode, "agent"), rootId: "opencode", harness: "opencode" },
+    { folder: path.join(pi, "agents"), rootId: "pi", harness: "pi" },
+  ];
+}
+
+const SUBAGENT_FILE = /\.(?:md|toml)$/i;
+
+function leadsToFolder(link: string): boolean {
+  try {
+    return fs.statSync(link).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// The folders of subagents Packdeck cannot look inside, and the closed folders inside the others. A subagent can be a
+// folder that holds agent.md, so either kind stops the comparison every switch makes unless it is left out.
+export function closedSubagentFolders(homes: Homes): ClosedFolder[] {
+  // Let the comparison report ELOOP on the link itself: there is no folder to reopen.
+  const closedAt = (folder: string): ClosedFolder[] => {
+    const error = closedBy(folder);
+    return error && error.code !== "ELOOP" ? [{ path: folder, error }] : [];
+  };
+  return subagentFolders(homes).flatMap(({ folder }) => {
+    const closed = closedAt(folder);
+    if (closed.length) return closed;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(folder, { withFileTypes: true });
+    } catch {
+      return []; // Missing, a link that leads nowhere, or a folder whose listing alone is refused, which the comparison names itself.
+    }
+    return entries.flatMap((entry) => {
+      const at = path.join(folder, entry.name);
+      // A link named like a subagent's file, into a place that cannot be opened, is taken for one to a file.
+      const isFolder = entry.isDirectory() || (entry.isSymbolicLink() && (!SUBAGENT_FILE.test(entry.name) || leadsToFolder(at)));
+      return SKIP_DIRS.has(entry.name) || !isFolder ? [] : closedAt(at);
+    });
+  });
+}
+
 function scanAgentDirectory(
   dir: string,
   rootId: string,
@@ -1662,8 +1717,8 @@ function scanAgentDirectory(
     items.push({ id: `root:${rootId}:agent:${name}`, kind: "agent", name, root: rootId, sourceKind: "root", path: nested, identity });
   };
   for (const entry of entries) {
-    if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
+    if (SKIP_DIRS.has(entry.name) || isLeftOut(full)) continue;
     if (entry.isDirectory()) {
       scanNestedAgent(full, entry.name);
       continue;
@@ -1680,10 +1735,10 @@ function scanAgentDirectory(
         continue;
       }
     }
-    if (!/\.(?:md|toml)$/i.test(entry.name)) continue;
+    if (!SUBAGENT_FILE.test(entry.name)) continue;
     const identity = canonicalFileIdentity(full, warnings, harness);
     if (!identity) continue;
-    const fallbackName = entry.name.replace(/\.(?:md|toml)$/i, "");
+    const fallbackName = entry.name.replace(SUBAGENT_FILE, "");
     const name = entry.name.endsWith(".md") ? readAgentName(full, fallbackName) : fallbackName;
     items.push({ id: `root:${rootId}:agent:${name}`, kind: "agent", name, root: rootId, sourceKind: "root", path: full, identity });
   }
@@ -1844,7 +1899,7 @@ function extractTomlHooks(
   }
 }
 
-// readSettings is given by apply before it writes the agents' settings, and gives what they will hold.
+// Apply checks duplicates against pending settings; the audits supply bounded reads of the current Codex config.
 export function scanRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, readSettings?: SettingsReader): RootScan {
   if (!sharedReads || readSettings) return readRootItems(homes, home, grokMode, readSettings);
   const key = JSON.stringify([homes, home, grokMode]);
@@ -2042,18 +2097,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
 
   // 3. User-root agents across supported harnesses.
   const agentsStart = items.length;
-  scanAgentDirectory(path.join(homes.grok, "agents"), "grok", items, warnings, "grok", homeScope);
-  scanAgentDirectory(path.join(homes.grok, "personas"), "grok", items, warnings, "grok", homeScope);
-  scanAgentDirectory(path.join(homes.claude, "agents"), "claude", items, warnings, "claude", homeScope);
-  scanAgentDirectory(path.join(homes.codex, "agents"), "codex", items, warnings, "codex", homeScope);
-  scanAgentDirectory(path.join(homes.gemini, "agents"), "gemini", items, warnings, "antigravity", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.cursor, "agents"), "cursor", items, warnings, "cursor", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.copilot, "agents"), "copilot", items, warnings, "copilot", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.kimi, "agents"), "kimi", items, warnings, "kimi", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.kimiCode, "agents"), "kimi-code", items, warnings, "kimi", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.opencode, "agents"), "opencode", items, warnings, "opencode", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.opencode, "agent"), "opencode", items, warnings, "opencode", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.pi, "agents"), "pi", items, warnings, "pi", homeScope);
+  for (const { folder, rootId, harness } of subagentFolders(homes)) scanAgentDirectory(folder, rootId, items, warnings, harness, homeScope);
 
   // Mark agents explicitly disabled in Grok's [subagents.toggle] so they are not flagged as active duplicates in Grok.
   for (let i = agentsStart; i < items.length; i += 1) {
@@ -2161,14 +2205,6 @@ export function buildProfileItems(
           if (seenHooks.has(hook.id)) continue;
           if (hook.inText || !approvedNow([...approvals], hook)) continue;
           seenHooks.add(hook.id);
-          const claudeResult = targetEntry(hook, "claude");
-          const entry = "reason" in claudeResult ? null : claudeResult;
-          const hookType = typeof entry?.entry.type === "string" ? entry.entry.type : hook.host ? "http" : "command";
-          const target = typeof entry?.entry.command === "string"
-            ? entry.entry.command
-            : typeof entry?.entry.url === "string"
-              ? entry.entry.url
-              : hook.command;
           // Direct executables sit in entryPoints at launch[0]; interpreter-launched pack scripts leave
           // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
           let scriptBytes: Buffer | null = null;
@@ -2188,33 +2224,67 @@ export function buildProfileItems(
             scriptArgs = scriptArgv.join(" ");
             scriptLauncher = normalizeLauncher([hook.program ?? hook.launch[0]]);
           }
-          const identity = comparableHookIdentity(
-            hook.event ?? "",
-            entry?.matcher ?? "",
-            hookType,
-            plainApostrophes(target),
-            null,
-            scriptBytes,
-            scriptArgs,
-            scriptArgv,
-            null,
-            scriptLauncher,
+          const addHookItem = (
+            id: string,
+            entry: { entry: Record<string, unknown>; matcher?: string } | null,
+            matcher: string,
+            targetHarnesses: HarnessId[],
+          ) => {
+            const hookType = typeof entry?.entry.type === "string" ? entry.entry.type : hook.host ? "http" : "command";
+            const target = typeof entry?.entry.command === "string"
+              ? entry.entry.command
+              : typeof entry?.entry.url === "string"
+                ? entry.entry.url
+                : hook.command;
+            const identity = comparableHookIdentity(
+              hook.event ?? "",
+              matcher,
+              hookType,
+              plainApostrophes(target),
+              null,
+              scriptBytes,
+              scriptArgs,
+              scriptArgv,
+              null,
+              scriptLauncher,
+            );
+            const normEvent = normalizeHookEvent(hook.event ?? "");
+            const normMatcher = matcher.trim();
+            const normTarget = target.trim();
+            items.push({
+              id,
+              kind: "hook",
+              name: `${normEvent}:${normMatcher || "*"}:${normTarget}`,
+              root: `profile:${slug}`,
+              sourceKind: "profile",
+              profileName: profile.name,
+              slug,
+              partId: hook.id,
+              path: path.join(parts.root, hook.config),
+              identity,
+              targetHarnesses,
+              hookMeta: { event: normEvent, matcher: normMatcher, hookType, target: normTarget },
+            });
+          };
+          const claudeResult = targetEntry(hook, "claude");
+          const claudeEntry = "reason" in claudeResult ? null : claudeResult;
+          addHookItem(
+            `profile:${slug}:hook:${hook.id}`,
+            claudeEntry,
+            claudeEntry?.matcher ?? "",
+            COPY_HARNESSES.filter((harness) => harness !== "antigravity"),
           );
-          const name = `${normalizeHookEvent(hook.event ?? "")}:${(entry?.matcher ?? "").trim() || "*"}:${target.trim()}`;
-          items.push({
-            id: `profile:${slug}:hook:${hook.id}`,
-            kind: "hook",
-            name,
-            root: `profile:${slug}`,
-            sourceKind: "profile",
-            profileName: profile.name,
-            slug,
-            partId: hook.id,
-            path: path.join(parts.root, hook.config),
-            identity,
-            targetHarnesses: [...COPY_HARNESSES],
-            hookMeta: { event: normalizeHookEvent(hook.event ?? ""), matcher: (entry?.matcher ?? "").trim(), hookType, target: target.trim() },
-          });
+          // Antigravity's hooks.json holds only what targetEntry writes there, with Antigravity's tool names and no
+          // matcher outside grouped tool events, so hooks Packdeck leaves out for Antigravity never produce omissions.
+          const agyResult = targetEntry(hook, "antigravity");
+          if (!("reason" in agyResult)) {
+            addHookItem(
+              `profile:${slug}:hook:antigravity:${hook.id}`,
+              agyResult,
+              antigravityHookGrouped(hook.event) ? (agyResult.matcher ?? "") : "",
+              ["antigravity"],
+            );
+          }
         }
         for (const agent of parts.agents) {
           const agentName = readAgentNameFromBytes(agent.bytes, agent.name.replace(/\.md$/i, ""));

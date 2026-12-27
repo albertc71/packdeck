@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { closedBy } from "./closed-folders.ts";
 import { agentName } from "./harness-registry.ts";
 import { lineDiff, splitLines, type DiffRow } from "./line-diff.ts";
 import { insideRoot, resolveHarnessHomes } from "./paths.ts";
@@ -124,14 +125,6 @@ function compactPath(fullPath: string, userHome: string): string {
   return normFull;
 }
 
-function safeLstat(target: string): fs.BigIntStats | null {
-  try {
-    return fs.lstatSync(target, { bigint: true });
-  } catch {
-    return null;
-  }
-}
-
 function safeRealPath(target: string): string | null {
   try {
     return fs.realpathSync(target);
@@ -245,8 +238,14 @@ function readInstructionFile(spec: {
     warnings,
   };
 
-  const stat = safeLstat(spec.fullPath);
-  if (!stat) return { record: base, rawText: null };
+  let stat: fs.BigIntStats;
+  try {
+    stat = fs.lstatSync(spec.fullPath, { bigint: true });
+  } catch (error) {
+    // Leave exists false on access errors so summary counts do not treat unchecked files as found.
+    if (!isGone(error)) warnings.push(readFailure(error, false));
+    return { record: base, rawText: null };
+  }
 
   base.exists = true;
   if (stat.isSymbolicLink()) {
@@ -331,8 +330,15 @@ function collectRuleFiles(
   },
   globalWarnings: string[],
 ): LoadedInstruction[] {
-  const dirStat = safeLstat(rulesDir);
-  if (!dirStat) return [];
+  let dirStat: fs.BigIntStats;
+  try {
+    dirStat = fs.lstatSync(rulesDir, { bigint: true });
+  } catch (error) {
+    if (!isGone(error)) {
+      globalWarnings.push(`Could not read rules folder: ${compactPath(rulesDir, opts.userHome)} (${errorCode(error)})`);
+    }
+    return [];
+  }
   let realDir: string;
   try {
     realDir = fs.realpathSync(rulesDir);
@@ -357,6 +363,12 @@ function collectRuleFiles(
       entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch (error) {
       globalWarnings.push(`Could not list rules folder: ${compactPath(dir, opts.userHome)} (${errorCode(error)})`);
+      return;
+    }
+    // A folder without search permission can still be listed, but nothing inside it can be opened.
+    const closed = closedBy(dir);
+    if (closed) {
+      globalWarnings.push(`Could not read rules folder: ${compactPath(dir, opts.userHome)} (${errorCode(closed)})`);
       return;
     }
     for (const entry of entries) {
@@ -585,7 +597,7 @@ export function scanInstructionsAndRules(homes: Homes): InstructionsDriftReport 
       userHome,
       boundaries,
     });
-    if (spec.optional && !item.record.exists) continue;
+    if (spec.optional && !item.record.exists && item.record.warnings.length === 0) continue;
     seenGlobalPaths.add(resolvedKey);
     loadedGlobals.push(item);
   }
