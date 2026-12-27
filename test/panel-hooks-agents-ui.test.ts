@@ -22,7 +22,7 @@ function writeSkill(dir: string, name: string, description: string) {
   );
 }
 
-async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean } = {}) {
+async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean; grokDesktop?: boolean } = {}) {
   const { dir, dom, mount } = panelWindow(t);
 
   const claudeHome = path.join(dir, ".claude");
@@ -166,9 +166,6 @@ if (payload.includes("rm -rf")) {
     PACKDECK_KIMI_HOME: kimiHome,
     PACKDECK_OPENCODE_HOME: opencodeHome,
     PACKDECK_AGENTS_HOME: agentsHome,
-    PACKDECK_CURSOR_HOME: path.join(dir, ".cursor-absent"),
-    PACKDECK_CURSOR_SKILLS: path.join(dir, ".cursor-absent", "skills"),
-    PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, ".cursor-absent", "skills-cursor"),
     PACKDECK_KIMI_CODE_HOME: path.join(dir, ".kimi-code-absent"),
     PACKDECK_KIMI_CODE_SKILLS: path.join(dir, ".kimi-code-absent", "skills"),
     PACKDECK_CONFIG_AGENTS_SKILLS: path.join(dir, ".config", "agents-absent", "skills"),
@@ -177,6 +174,7 @@ if (payload.includes("rm -rf")) {
   };
 
   const homes = homesFromEnv(env, dir);
+  if (opts.grokDesktop) fs.mkdirSync(homes.cursor!);
   const service = openEngine({ home: packdeckHome, homes, allowRoots: [dir], registerWithCli: false, crewEnv: env });
   const requests = createPanelRequests(service);
   if (!opts.emptySkills) {
@@ -192,10 +190,7 @@ if (payload.includes("rm -rf")) {
   });
 
   const doc = dom.window.document;
-  for (let i = 0; !doc.querySelector("#app[aria-busy=false] #content button"); i++) {
-    assert.ok(i < 500, "panel renders initial screen");
-    await new Promise((r) => setTimeout(r, 2));
-  }
+  await waitForDom(doc, "initial screen", () => doc.querySelector("#app[aria-busy=false] #content button"));
 
   const idle = () => waitForDom(doc, "panel idle", () => doc.querySelector('#app[aria-busy="false"]'));
   const type = (input: HTMLInputElement | HTMLTextAreaElement, value: string) => {
@@ -256,7 +251,7 @@ test("Sidebar and Settings render offline SVG icons for Copilot, Kimi, OpenCode,
 });
 
 test("Skills | Hooks | Agents top-level switcher shares Grid/List, tags, batch toolbar and Ctrl+K, and Home offers Deduplicate", async (t) => {
-  const { doc, dom, packdeckHome, nav, type, idle } = await setupHub(t);
+  const { doc, dom, packdeckHome, nav, type, idle } = await setupHub(t, { grokDesktop: true });
 
   // The Grok Build desktop app loads both copies of shared-review, the terminal's and the one in .agents: Home says so once, in Needs you
   const duplicates = await waitForDom(doc, "the duplicates row", () => doc.querySelector('[data-need="duplicates"]')).then(() => doc.querySelector('[data-need="duplicates"]')!);
