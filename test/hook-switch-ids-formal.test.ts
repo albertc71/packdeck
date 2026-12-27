@@ -209,6 +209,34 @@ test("a hook is not taken as on while the file that would switch it off cannot b
   assert.equal((await packdeck("hooks", "on", ids.codex, ids.lint, ids.notify, ids.check)).status, 0);
 });
 
+// README.md: an id already as asked does not stop the others, also where Packdeck could not have switched it itself.
+test("a hook switched off by hand where Packdeck cannot switch it counts as off, and is named with the reason when asked on", async (t) => {
+  const { engine, packdeck, files, ids, status, write } = setup(t);
+  write(".grok/hooks/format.json", json({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [command("format")] }] } }));
+  write(".grok/disabled-hooks", "global/format\n");
+  write(".gemini/config/hooks.json", `// By hand\n${json({ style: { enabled: false, PreToolUse: [{ matcher: "*", hooks: [command("style")] }] } })}`);
+  write(".kimi/config.toml", '[[hooks.PreToolUse]]\nhooks = [{ command = "echo left" }, { command = "echo right" }]\n');
+  const id = (word: string) => engine.hooks().find((hook) => hook.command === `echo ${word}`)!.id;
+  const byHand = [id("format"), id("style")];
+  for (const item of byHand) assert.equal(status().get(item), "off-external", item);
+
+  assert.equal((await packdeck("hooks", "off", byHand[0], ids.codex, byHand[1])).status, 0);
+  assert.equal(status().get(ids.codex), "stashed");
+  const reasons: Array<[string, string[], Array<[string, string]>]> = [
+    ["on", [byHand[0], ids.codex, byHand[1]], [[byHand[0], "file-level entry global/format"], [byHand[1], "comments"]]],
+    ["off", [ids.guard, id("left")], [[id("left"), "several hooks in one inline TOML array"]]],
+  ];
+  for (const [action, named, why] of reasons) {
+    const before = files();
+    const { status: exit, stderr } = await packdeck("hooks", action, ...named);
+    assert.deepEqual(files(), before, stderr);
+    assert.equal(exit, 1, stderr);
+    const lines = stderr.split(/; (?=\S+ cannot be switched: |nothing was switched$)/);
+    assert.equal(lines.length, why.length + 1, stderr);
+    for (const [index, [item, reason]] of why.entries()) assert.ok(lines[index].startsWith(`${item} cannot be switched: `) && lines[index].includes(reason), stderr);
+  }
+});
+
 test("every file that cannot be written is found before the first write, in either direction", async (t) => {
   const { home, packdeck, files, ids, write } = setup(t);
   const { commented, policy, pack, ...own } = ids;

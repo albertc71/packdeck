@@ -1270,6 +1270,7 @@ function scanTomlHookFile(
       state = {
         harness: opts.harness,
         status: "on",
+        ...(item.canSpliceBlock ? {} : { detail: "One of several hooks in one inline TOML array; edit by hand to switch it alone" }),
         canToggle: item.canSpliceBlock,
         mode: item.canSpliceBlock ? "stash" : "read-only",
       };
@@ -2777,7 +2778,7 @@ export function switchNamedHooks(
     try {
       const on = state.status === "on";
       if (!state.canToggle || state.mode === "read-only") {
-        if (enabled && on) continue;
+        if (enabled ? on : state.status === "off-external") continue;
         throw new PackdeckError(state.detail ?? "Packdeck cannot switch it");
       }
       if (state.mode === "quarantine") {
