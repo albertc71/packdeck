@@ -870,8 +870,8 @@ test("a pack hook with a backslash a shell keeps is listed, marked and cleared b
 
 // The same intent. Rule: a settings line with double quotes is the same hook as a plugin's line only when sh gives both
 // programs the same words, and always when sh keeps every backslash as written and the quotes hold no dollar sign, backtick,
-// double quote or line break. Packdeck leaves a line with one of those unread, even where sh keeps it. sh itself is asked,
-// not the reader under test.
+// double quote or line break. Packdeck reads one of those after a backslash, as sh does, and otherwise leaves the line
+// unread, even where sh keeps it. sh itself is asked, not the reader under test.
 test("bounded check: a double-quoted argument is compared as the words sh gives, and is read whenever sh keeps each backslash and it holds no dollar sign, backtick, double quote or line break (every argument of up to 3 of 7 characters)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, () => {
   const characters = ["\\", ".", " ", "$", "`", '"', "\n"];
   const args = [""];
