@@ -59,9 +59,9 @@ function setup(t: TestContext, folder: (typeof FOLDERS)[keyof typeof FOLDERS], h
     "pause Orbit": { op: "switch", id: "agent:orbit", enabled: false },
   };
   engine.plugins.apply({ operations: [agent("comet", "Comet")] });
-  const switchOff = (relativePath: string, harness: string) => {
+  const switchOff = (relativePath: string, harness: string, anyway = false) => {
     engine.scan();
-    engine.toggleInstalledSkill({ packId: `installed:${folder.root}`, relativePath, harness, enabled: false });
+    engine.toggleInstalledSkill({ packId: `installed:${folder.root}`, relativePath, harness, enabled: false, anyway });
   };
   const files = () => Object.fromEntries(fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isDirectory())
     .map((entry) => path.join(entry.parentPath, entry.name)).sort()
@@ -69,7 +69,23 @@ function setup(t: TestContext, folder: (typeof FOLDERS)[keyof typeof FOLDERS], h
       const info = fs.lstatSync(file);
       return [path.relative(root, file), info.isSymbolicLink() ? `link to ${fs.readlinkSync(file)}` : info.isFile() ? fs.readFileSync(file, "utf8") : "a pipe"];
     }));
-  return { root, homes, engine, skills, steps, switchOff, files };
+  const checkSwap = (expected: Skill[], description: string) => {
+    engine.scan();
+    const before = files();
+    for (const order of ordersOf(["remove Kimi", "add Orbit"])) {
+      const label = `${description}: ${order.join(", ")}`;
+      const set = { operations: order.map((step) => steps[step]) };
+      const review = engine.plugins.check(set);
+      assert.deepEqual(review.refusals, [], label);
+      assert.deepEqual(review.steps.find((step) => step.op.op === "add")!.agent!.skills, expected, `review, ${label}`);
+      const applied = engine.plugins.apply(set, review.digest);
+      const installed = engine.installed({ harness: "orbit" }).map(({ name, directory }) => ({ name, folder: directory }));
+      assert.deepEqual(installed, expected, `installed, ${label}`);
+      engine.plugins.undo(applied.id);
+      assert.deepEqual(files(), before, `after Undo, ${label}`);
+    }
+  };
+  return { root, homes, engine, skills, steps, switchOff, files, checkSwap };
 }
 
 const sorted = (skills: Skill[]) => skills.map(({ name, folder }) => `${name} in ${folder}`).sort();
@@ -254,4 +270,56 @@ test("a swap applies as reviewed when the new agent spells the folder in other c
   assert.deepEqual(sorted(review.steps[1].agent!.skills!), expected);
   engine.plugins.apply(set, review.digest);
   assert.deepEqual(sorted(engine.installed({ harness: "orbit" }).map(({ name, directory }) => ({ name, folder: directory }))), expected);
+});
+
+// The reported swap can also return the linked skill. Without a name line the first path determines its name,
+// so even the right number of skills can leave Apply refusing every review.
+test("a swap reviews a returning skill once under the first link to it, even when both skills were moved", (t) => {
+  for (const kind of ["moved folder", "moved link", "still installed"]) for (const named of [false, true]) {
+    const { root, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+    const deploy = path.join(skills, "deploy-checks");
+    const source = kind === "moved link" ? path.join(root, "team", "deploy") : deploy;
+    const target = path.join(skills, "release-checks");
+    write(source, "deploy-checks");
+    write(target, "release-checks");
+    if (!named) fs.writeFileSync(path.join(target, "SKILL.md"), "Check the release notes.\n");
+    if (kind === "moved link") linkTo(source, deploy);
+    const link = () => linkTo(target, path.join(source, "release"));
+    if (kind !== "still installed") {
+      link();
+      switchOff("deploy-checks", "kimi", true);
+    }
+    switchOff("release-checks", "kimi");
+    if (kind === "still installed") link();
+    const expected = [{ name: "deploy-checks", folder: deploy }, { name: named ? "release-checks" : "release", folder: path.join(deploy, "release") }];
+    checkSwap(expected, `${kind}, ${named ? "named" : "unnamed"}`);
+  }
+});
+
+// A reported swap failed after Switch off anyway moved a skill whose folder links to another skill. The link may
+// resolve differently in quarantine, and a skill also visible beside the moved one must be listed only once.
+test("a swap reviews the skills reached through a moved folder's links where they will return, applies and undoes", (t) => {
+  for (const relative of [false, true]) for (const depth of [0, 1]) for (const state of ["present", "missing", "shared"]) {
+    const { root, homes, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+    if (relative && process.platform === "win32" && !canLinkFiles(t, root)) continue;
+    const deploy = path.join(skills, "deploy-checks");
+    const parent = depth ? path.join(deploy, "tools") : deploy;
+    const target = path.join(root, "team", "release");
+    const link = path.join(parent, "checks");
+    write(deploy, "deploy-checks");
+    write(target, "release-checks");
+    write(path.join(target, "rollback"), "rollback");
+    fs.mkdirSync(parent, { recursive: true });
+    if (relative) fs.symlinkSync(path.relative(parent, target), link, "dir");
+    else linkTo(target, link);
+    const shared = path.join(skills, "all-checks");
+    if (state === "shared") linkTo(target, shared);
+    switchOff("deploy-checks", "kimi", true);
+    if (relative) write(path.join(homes.packdeck, "team", "release"), "unrelated");
+    if (state === "missing") fs.rmSync(target, { recursive: true });
+    const folder = state === "shared" ? shared : link;
+    const expected = [{ name: "deploy-checks", folder: deploy }];
+    if (state !== "missing") expected.push({ name: "release-checks", folder }, { name: "rollback", folder: path.join(folder, "rollback") });
+    checkSwap(expected, `${relative ? "relative" : "absolute"} at depth ${depth}, ${state}`);
+  }
 });
