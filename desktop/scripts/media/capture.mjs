@@ -383,8 +383,10 @@ async function record(page) {
     await restore.evaluate((button) => button.scrollIntoView({ block: "center", behavior: "instant" }));
     await wait(400);
     await press(restore);
+    // press moves the mouse, which does not wait for the button to open once the list is read.
+    await page.locator('[role="dialog"] [data-focus-key="confirm-restore"]:not([disabled])').waitFor({ timeout: 30_000 });
     await wait(300);
-    await press(page.getByRole("button", { name: "Confirm restore", exact: true }));
+    await press(page.getByRole("button", { name: "Restore", exact: true }));
     await idle();
     await section("Home").click();
     await page.getByRole("heading", { name: "Nothing is on", exact: true }).waitFor({ timeout: 5_000 });

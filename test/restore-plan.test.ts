@@ -5,10 +5,12 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { codeViews } from "../src/code-views.ts";
 import { openEngine } from "../src/engine.ts";
 import { entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import type { RestoreChange, RestorePlan } from "../src/restore-plan.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { id as viewId, localPackage } from "./local-view-fixture.ts";
 import { linearSpec, translationSettings } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -159,9 +161,86 @@ test("a settings entry edited by hand and a folder whose place was taken are lis
   const kept = plan.changes.filter((change) => change.group === "kept");
   assert.deepEqual(kept.map(({ name, file, reason }) => ({ name, file, reason })), [
     { name: "enabledPlugins.pd-daily@packdeck", file: made.settings, reason: "you changed it after Packdeck wrote it" },
-    { name: "mine", file: made.skill, reason: `Cannot restore mine: ${made.skill} already exists` },
+    { name: "mine", file: made.skill, reason: "something else is already there" },
   ]);
   assert.equal(JSON.parse(fs.readFileSync(made.settings, "utf8")).enabledPlugins["pd-daily@packdeck"], false);
+});
+
+test("a plugin left from a renamed profile is listed, removed or left with why", (t) => {
+  for (const edited of [false, true]) {
+    const made = library(t, new Set<Feature>(["profile"]));
+    made.engine.off("Daily");
+    made.engine.renameProfile("Daily", "Nightly");
+    const folder = path.join(made.homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+    if (edited) fs.writeFileSync(path.join(folder, "mine.txt"), "Kept by me.\n");
+    const plan = made.open().restorePlan();
+    made.open().restore(false, { expect: plan.sha256 });
+    const orphan = plan.changes.filter((change) => change.file === folder);
+    assert.deepEqual(orphan.map(({ group, name }) => ({ group, name })), [{ group: edited ? "kept" : "removed", name: "Packdeck's plugin pd-daily, left from a deleted profile" }]);
+    if (edited) assert.match(orphan[0].reason!, /, so it may still hold hooks or tool servers$/);
+    assert.equal(fs.existsSync(folder), edited);
+  }
+});
+
+test("an approvals record Packdeck cannot name from is still withdrawn, and Restore runs", (t) => {
+  const made = library(t, new Set<Feature>(["profile"]));
+  const record = path.join(made.homes.packdeck, "approvals.json");
+  fs.writeFileSync(record, JSON.stringify({ version: 1, approvals: [null] }) + "\n");
+  const plan = made.open().restorePlan();
+  made.open().restore(false, { expect: plan.sha256 });
+  assert.deepEqual(named(plan, "part"), ["every hook and tool server you allowed"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(record, "utf8")).approvals, []);
+  assert.deepEqual(made.open().status().profiles.map((profile) => profile.on), [false]);
+});
+
+test("a hooks file the person broke is listed as left, and Restore goes on", (t) => {
+  const made = library(t, new Set<Feature>(["skillOff"]));
+  const file = path.join(made.homes.gemini, "hooks.json");
+  fs.mkdirSync(made.homes.gemini, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ mine: { enabled: true, Stop: [{ type: "command", command: "echo mine" }] } }, null, 2) + "\n");
+  const engine = made.open();
+  engine.toggleHook(engine.hooks({ harness: "antigravity" })[0].id, false, "antigravity");
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").slice(0, -3));
+  const broken = fs.readFileSync(file, "utf8");
+  const plan = made.open().restorePlan();
+  made.open().restore(false, { expect: plan.sha256 });
+  assert.deepEqual(plan.changes.filter((change) => change.file === file), [{ group: "kept", name: "mine.enabled", file, reason: "the file is not valid JSON" }]);
+  assert.equal(fs.readFileSync(file, "utf8"), broken);
+  assert.equal(fs.existsSync(made.skill), true);
+});
+
+// The list is read while the write is half done; finishing it, which Restore does first, changes what Restore finds.
+test("a list an interrupted write's recovery changes stops Restore, which names what it had already done", (t) => {
+  const made = library(t, new Set<Feature>(["profile", "hooksOff"]));
+  const views = process.platform === "linux" && process.arch === "x64" ? codeViews(made.homes.packdeck) : null;
+  if (views) {
+    views.add(localPackage(made.root));
+    views.review(viewId).apply();
+  }
+  // Stops as soon as the profile is recorded as off, before the set that switched it off is finished.
+  const script = `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { openEngine } from ${JSON.stringify(new URL("../src/engine.ts", import.meta.url).href)};
+    const engine = openEngine({ ...JSON.parse(process.argv[1]), registerWithCli: false });
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (path.basename(to) === "profiles.json") process.exit(91);
+    };
+    engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
+  `;
+  const config = { home: made.homes.packdeck, homes: made.homes, allowRoots: entityAllowRoots(made.homes) };
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", script, JSON.stringify(config)], { env: fileOnlyEnv(made.root), encoding: "utf8", timeout: 60_000 });
+  assert.equal(child.status, 91, child.stderr);
+  const plan = made.open().restorePlan();
+  let refusal = "";
+  assert.throws(() => made.open().restore(false, { expect: plan.sha256 }), (error: Error) => { refusal = error.message; return true; });
+  const done = views ? "took back your yes for local code views and finished an interrupted plugin write" : "finished an interrupted plugin write";
+  assert.ok(refusal.startsWith(`What Restore would do has changed since that list, so it put nothing back. Before it found that, it ${done}.`), refusal);
+  if (views) assert.deepEqual(plan.changes.filter((change) => change.group === "permission").map((change) => change.name), ["your yes for local code views"]);
+  // Nothing was put back: the profile the recovery switched on again is still on.
+  assert.deepEqual(made.open().status().profiles.map((profile) => profile.on), [true]);
 });
 
 test("translated tool servers are listed as removed, and one the person changed as left", (t) => {

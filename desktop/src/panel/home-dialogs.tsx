@@ -102,6 +102,7 @@ export function RestoreDialog() {
     <Sheet wide title="Restore agent settings?" description="Puts back every setting Packdeck changed in your agents. Your skills stay on this computer." busy={acting(state)} onClose={close}>
       {listed === null ? <p role="status" className="mt-3.5 text-sm text-muted-foreground">Reading what Restore would change…</p> : null}
       {listed?.plan ? <RestoreList plan={listed.plan} /> : null}
+      {listed?.plan ? <p className="mt-2 text-[12px] text-muted-foreground">Agent copies that still hold a hook or tool server are named after Restore runs.</p> : null}
       {listed?.why ? <Refusal>{`Packdeck could not list what Restore would change. ${listed.why}`}</Refusal> : null}
       <Fold title="How Restore works">
         <p>Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved Create copies. Packdeck turns off profiles, returns quarantined folders and puts back the settings it changed.</p>

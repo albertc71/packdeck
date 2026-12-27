@@ -256,11 +256,14 @@ test('restore shows the reload guidance', async t => {
   assert.deepEqual(await steps(), [], 'an empty restore adds no steps');
 });
 
+// Intent: the person reads what Restore does to quarantined folders, hooks, tool servers and their approvals before pressing it.
 test('restore explains what happens to quarantined folders, hooks, tool servers and their approvals', async t => {
-  const { doc, nav } = await setup(t);
+  const { doc, nav, button, until } = await setup(t);
   nav('settings');
-  const text = doc.body.textContent ?? '';
-  assert.ok(text.includes('return quarantined folders'), text);
+  button('Restore settings').click();
+  await until('the Restore window opens', () => restoreButton(doc));
+  const text = doc.querySelector('[role="dialog"]')!.textContent ?? '';
+  assert.ok(text.includes('returns quarantined folders'), text);
   assert.ok(text.includes('removes hooks and tool servers from generated plugins and clears their approvals'), text);
   assert.ok(text.includes('Your library stays intact'), text);
 });

@@ -7,6 +7,15 @@ import { RESTORE_GROUPS, type RestoreChange, type RestoreGroup, type RestorePlan
 
 export { RESTORE_GROUPS, type RestoreChange, type RestoreGroup, type RestorePlan };
 
+// The list shows an item's name and file beside its reason, so the reason repeats neither.
+function briefly(reason: string, file: string | undefined): string {
+  const said = reason.replace(/^(?:Cannot restore|Packdeck could not restore|Packdeck did not change|Packdeck left)\b[^,;]*?: /, "");
+  if (file === undefined) return said;
+  if (said === `${file} already exists`) return "something else is already there";
+  // A path inside the file's folder names something else, so it stays whole.
+  return said.replace(`: ${file}`, "").split(file).reduce((text, after) => text + (after.startsWith(path.sep) ? file : "it") + after);
+}
+
 export class RestoreRun {
   readonly changes: RestoreChange[] = [];
   readonly dry: boolean;
@@ -23,7 +32,7 @@ export class RestoreRun {
   }
 
   note(group: RestoreGroup, name: string, file?: string, reason?: string): void {
-    const change: RestoreChange = { group, name, ...(file === undefined ? {} : { file }), ...(reason === undefined ? {} : { reason }) };
+    const change: RestoreChange = { group, name, ...(file === undefined ? {} : { file }), ...(reason === undefined ? {} : { reason: briefly(reason, file) }) };
     const key = JSON.stringify(change);
     if (this.seen.has(key)) return;
     this.seen.add(key);
@@ -60,8 +69,11 @@ export class RestoreRun {
 }
 
 export class RestoreChanged extends Error {
-  constructor() {
-    super("What Restore would do has changed since that list, so it changed nothing.");
+  // done names what Restore had already changed when it found the list no longer held.
+  constructor(done: string[] = []) {
+    super(done.length === 0
+      ? "What Restore would do has changed since that list, so it changed nothing."
+      : `What Restore would do has changed since that list, so it put nothing back. Before it found that, it ${done.join(" and ")}.`);
     this.name = "RestoreChanged";
   }
 }

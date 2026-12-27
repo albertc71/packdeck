@@ -151,7 +151,7 @@ import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
 import { createShownChecks } from "./shown-checks.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
-import { onChangedWhileWaiting, onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
+import { onChangedWhileWaiting, onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes, pluginRecoveryPending, waitingRecord } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { ANTIGRAVITY_SENDS, findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
@@ -310,7 +310,7 @@ export function openEngine(options: EngineOptions) {
   };
   // What Restore knows before its first step: the yes for code views it takes back, and the folders it cannot open.
   const noteBefore = (run: RestoreRun, views: boolean, closed: ClosedFolder[]) => {
-    if (views) run.note("removed", "your yes for local code views");
+    if (views) run.note("permission", "your yes for local code views");
     for (const folder of closed) run.note("kept", "agent folder", folder.path, couldNotOpen(folder));
   };
   // Restore's own steps with every write left out, so it needs no write lock. views is passed in because Restore takes
@@ -3966,13 +3966,26 @@ export function openEngine(options: EngineOptions) {
       let notices: string[];
       const run = new RestoreRun(false);
       let views = false;
-      const asListed = () => {
-        if (held.expect !== undefined && listRestore(views).sha256 !== held.expect) throw new RestoreChanged();
+      const asListed = (done: () => string[] = () => []) => {
+        if (held.expect !== undefined && listRestore(views).sha256 !== held.expect) throw new RestoreChanged(done());
       };
+      // What an interrupted write still owes, which finishing it changes. A record that cannot be read is left to the
+      // recovery that follows to report.
+      const owed = () => {
+        try {
+          return { pending: pluginRecoveryPending(options.home), waiting: waitingRecord(options.home) };
+        } catch {
+          return { pending: false, waiting: null };
+        }
+      };
+      let before = { pending: false, waiting: null as string | null };
       try {
         notices = locked(() => {
           // Finishing an interrupted write may have changed what Restore finds.
-          asListed();
+          asListed(() => [
+            ...(views && !withdrawal ? ["took back your yes for local code views"] : []),
+            ...(before.pending || owed().waiting !== before.waiting ? [trouble === null ? "finished an interrupted plugin write" : "tried to finish an interrupted plugin write"] : []),
+          ]);
           const result = leavingClosed((closed) => {
             noteBefore(run, views, closed);
             return engine.restore(includeReloads, run);
@@ -3985,6 +3998,7 @@ export function openEngine(options: EngineOptions) {
           views = viewsAllowed(options.home);
           // Checked before the first thing Restore changes, the yes for code views.
           asListed();
+          before = owed();
           try { stopping = withdrawViews(options.home); }
           catch (error) { withdrawal = (error as Error).message; }
         });

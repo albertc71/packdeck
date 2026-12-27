@@ -568,7 +568,7 @@ export function Settings() {
         <section className="flex flex-col gap-2">
           <Cap>Danger zone</Cap>
           <Card size="sm" className="gap-0 py-0 ring-destructive/30">
-            <Setting title="Restore agent settings" detail="Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved Create copies. Packdeck will turn off profiles, return quarantined folders and put back the settings it changed. This also returns quarantined commands, restores installed MCP server entries, removes hooks and tool servers from generated plugins and clears their approvals. If a config file was changed by hand after Packdeck edited it, Restore reports the conflict and leaves that stash for you to review. Your library stays intact.">
+            <Setting title="Restore agent settings" detail="Puts back what Packdeck changed in your agents. It first lists what it will act on and anything it will leave as it is. Your library stays intact.">
               <Button variant="destructive" size="sm" disabled={busy} onClick={() => set({ restoreOpen: true })}>Restore settings</Button>
             </Setting>
           </Card>

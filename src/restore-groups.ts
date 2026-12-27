@@ -3,9 +3,10 @@
 export const RESTORE_GROUPS = {
   profile: "Profiles turned off",
   folder: "Folders and files put back",
-  removed: "Settings entries removed",
+  removed: "Settings and plugins removed",
   returned: "Settings entries put back",
   part: "Hooks and tool servers removed",
+  permission: "Permissions taken back",
   kept: "Left as they are",
 } as const;
 export type RestoreGroup = keyof typeof RESTORE_GROUPS;
