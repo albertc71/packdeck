@@ -201,6 +201,9 @@ test("Source shows no script for a home path that sh does not read, or that a ho
   assert.deepEqual(shows(() => ({ command: `sh "${script}"` }), { HOME: away }), both, "the full path, which no HOME changes");
   assert.deepEqual(shows(() => ({ command: `sh "${script}";:` }), { HOME: away }), both, "a semicolon-joined full path, which no HOME changes");
   assert.deepEqual(shows((command) => ({ command: `sh ${command};:` }), { HOME: away }), none, "a semicolon-joined home path when settings change HOME");
+  // sh turns \\ inside double quotes into one \, so a file literally named a\\b.sh is not what runs.
+  fs.writeFileSync(path.join(homes.claude, "hooks", String.raw`a\\b.sh`), "#!/bin/sh\n");
+  assert.deepEqual(readEach(homes, [{ command: String.raw`sh "$HOME/.claude/hooks/a\\b.sh"` }]).map(({ scriptPath }) => scriptPath), [undefined], "backslash inside double-quoted $HOME path");
   for (const [text, expected] of [
     [JSON.stringify({ env: { HOME: away } }), none], ['{ "env": { "HOME": ', none], ['{ "env": { "MODE": "strict" } } // mine\n', both], ["", both],
   ] as const) {

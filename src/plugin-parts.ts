@@ -1170,8 +1170,8 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         const command = typeof entry.command === "string" ? entry.command : typeof entry.url === "string" ? entry.url : "";
         const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK, { home })?.map(canonicalRoot) ?? null : null;
         const legacyTokens =
-          tokens !== null && typeof entry.command === "string" && /[^\S \t\r\n]|~/.test(entry.command)
-            ? hookWords(entry.command, ROOT_MARK, { legacyWhitespace: true })?.map(canonicalRoot) ?? null
+          tokens !== null && typeof entry.command === "string" && /[^\S \t\r\n]|[~\\]/.test(entry.command)
+            ? hookWords(entry.command, ROOT_MARK, { legacy: true })?.map(canonicalRoot) ?? null
             : tokens;
         const launchChanged =
           tokens !== null &&
@@ -1755,7 +1755,7 @@ export type Written = { entry: Record<string, unknown>; matcher?: string } | { r
 // plugin folder and gives servers ${PLUGIN_ROOT}. Codex and Antigravity reach an address only as streamable HTTP
 // (checked with codex exec 0.174 and agy plugin validate 1.5), so an SSE server is written for Claude Code alone; Codex
 // reads headers as http_headers. asks writes a hook that has an askedProgram so that it asks for the program first.
-export function targetEntry(part: ExecPart, target: Target, asks = false): Written {
+export function targetEntry(part: ExecPart, target: Target, asks = false, platform: NodeJS.Platform = process.platform): Written {
   const place = `parts/${part.alias}`;
   if (part.inText && target !== "claude") return { reason: `${target === "codex" ? "Codex" : "Antigravity"} reads no hooks or tool servers from a command's, subagent's or skill's front matter` };
   const name = target === "codex" ? "Codex" : "Antigravity";
@@ -1807,6 +1807,10 @@ export function targetEntry(part: ExecPart, target: Target, asks = false): Writt
   // root's spelling is never read as shell words. PowerShell ends a single-quoted word at any of four quote marks and
   // passes double quotes inside an argument differently between versions, so a word holding one is not written.
   if (spelled.some((word) => word.includes('"'))) return { reason: "its command has a double quote, which PowerShell passes on differently between versions" };
+  // PowerShell puts double quotes around an argument that holds a space. Windows PowerShell doubles no backslash before
+  // the closing one, so the program reads \" as a quote and takes the next words into the same argument; PowerShell 6 and
+  // later doubles it. The plugin's folder can hold a space.
+  if (platform === "win32" && spelled.some((word) => /\\$/.test(word) && (/\s/.test(word) || word.includes(ROOT_WORD)))) return { reason: "its command has an argument with a space that ends in a backslash, which PowerShell passes on differently between versions" };
   const quoted = (word: string) => `'${word.replace(/['‘’‚‛]/g, (mark) => mark + mark)}'`;
   const windows = spelled.map((word) => {
     if (!word.includes(ROOT_WORD)) return quoted(word);
