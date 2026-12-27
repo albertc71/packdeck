@@ -12,7 +12,8 @@ import { fixtures, markProfileConfirmed, panelWindow, profileSwitch, waitForDom 
 
 // A direct switch once showed four ready beside the error about Codex closing. The first error must reflect the
 // remaining agents, whether or not the panel hears about the file change. VISION.md: failures are named, never guessed.
-for (const action of ["on", "off", "use only"]) {
+for (const action of ["on", "off", "use only", "all off"]) {
+  const releaseOn = action === "off" || action === "all off";
   for (const event of ["none", "during write", "during read"]) {
     test(`direct profile ${action}: Home and the sidebar reflect the closed folder at refusal, notification: ${event}`, {
       skip: readsEverything || passesThrough,
@@ -44,10 +45,10 @@ for (const action of ["on", "off", "use only"]) {
         markProfileConfirmed(dom, requests, name);
       }
       engine.on("Daily");
-      if (action === "off") engine.on("Release");
+      if (releaseOn) engine.on("Release");
       let refusal = "";
       mount(async (name, input) => {
-        if (name === "packdeck.profile.switch" || name === "packdeck.profile.use") {
+        if (name === "packdeck.profile.switch" || name === "packdeck.profile.use" || name === "packdeck.profile.allOff") {
           switching = true;
           try { return requests[name](input); }
           catch (error) { refusal = (error as Error).message; throw error; }
@@ -65,7 +66,12 @@ for (const action of ["on", "off", "use only"]) {
       assert.match(home()!, /in all 4 agents/);
       try {
         if (action === "use only") tray!({ kind: "use", name: "Release", exclusive: true });
-        else profileSwitch(doc, "Release").click();
+        else if (action === "all off") {
+          tray!({ kind: "confirmOff" });
+          const confirm = () => [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((button) => button.textContent === "Turn off profiles");
+          await waitForDom(doc, "the confirmation for all profiles", confirm);
+          confirm()!.click();
+        } else profileSwitch(doc, "Release").click();
         await waitForDom(doc, "the first error", () => {
           const error = doc.querySelector("#messages .error .text");
           if (!error) return false;
@@ -74,7 +80,7 @@ for (const action of ["on", "off", "use only"]) {
           assert.equal(sidebar(), "3 agents ready, 1 can't open: Codex");
           assert.match(home()!, /in all 3 agents/);
           assert.equal(profileSwitch(doc, "Daily").getAttribute("aria-checked"), "true");
-          assert.equal(profileSwitch(doc, "Release").getAttribute("aria-checked"), String(action === "off"));
+          assert.equal(profileSwitch(doc, "Release").getAttribute("aria-checked"), String(releaseOn));
           assert.ok(!doc.querySelector('[data-testid="undo-message"]'));
           return true;
         });

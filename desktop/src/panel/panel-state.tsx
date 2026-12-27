@@ -871,10 +871,6 @@ function usePanelState() {
     if (kept) set({ confirmOff: { pack: item.packId, path: item.relativePath, name: item.name, harness, reason: kept.detail!, warning: kept.offAnyway! } })
     return Boolean(kept)
   }
-  const refreshAfterSwitchRefusal = async (error: unknown): Promise<never> => {
-    await actions.readAfterRefusal()
-    throw error
-  }
   const actions = {
     go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => {
       const nextHubTab = hubTab ?? (view === "skills" && mode ? "skills" : undefined)
@@ -895,7 +891,7 @@ function usePanelState() {
       const profile = profileFor(name)
       const projected = switchClashes(profiles, [{ name, enabled: nextEnabled }], allClashes, clashes, false)
       if (preview || needsProfilePreview(name, profile, false, projected)) set({ profileImpact: { name, enabled: nextEnabled, notes } })
-      else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }).catch(refreshAfterSwitchRefusal),
+      else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }).catch(actions.refreshAfterSwitchRefusal),
         profileSwitchLabel(name, nextEnabled, state.data), undoOf(`${name} is ${nextEnabled ? "on" : "off"}`, [{ name, enabled: nextEnabled }]))
     },
     useProfile: (name: string, exclusive = true, preview = false, notes?: string[]) => {
@@ -905,7 +901,7 @@ function usePanelState() {
       const affectedNeedsPreview = preview || needsProfilePreview(name, profile, exclusive, projected) ||
         (exclusive && profiles.some((other) => other.name !== name && other.on && needsProfilePreview(other.name, other, true, projected)))
       if (affectedNeedsPreview) set({ profileImpact: { name, enabled: true, exclusive, notes } })
-      else void run(() => request("packdeck.profile.use", { name, exclusive }).catch(refreshAfterSwitchRefusal),
+      else void run(() => request("packdeck.profile.use", { name, exclusive }).catch(actions.refreshAfterSwitchRefusal),
         exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data),
         undoOf(exclusive ? `Only ${name} is on` : `${name} is on`, switches))
     },
@@ -1331,6 +1327,10 @@ function usePanelState() {
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
+    refreshAfterSwitchRefusal: async (error: unknown): Promise<never> => {
+      await actions.readAfterRefusal()
+      throw error
+    },
     // A folder can close during a switch. Commit the new reading before run draws the refusal, even without a file
     // notification. If the read also fails, keep the switch's error and don't claim the preview is current.
     readAfterRefusal: async (): Promise<boolean> => {
