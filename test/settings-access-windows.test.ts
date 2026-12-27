@@ -23,19 +23,17 @@ import {
   windowsResetAclArgs,
   windowsSecurityBackendCommand,
   windowsSecurityClmReadCommand,
-  type WindowsSecurityBackendKind,
 } from "../src/settings-access.ts";
 import { atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
+import { candidateNode } from "../src/windows-job.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 // Intent: On Windows, a standard user can turn a profile on and off when Claude Code and Codex settings
 // files already exist, in the installed app and the Microsoft Store app, and each file keeps its access rules.
 //
-// Rule: For every valid Windows DACL SDDL, applying the planned DACL mode and ACE list onto a privately locked file
-// reproduces the exact protection state and every explicit and inherited access entry (ignoring only Windows'
-// auto-inheritance metadata flags AI and AR), any change to protection, null DACL, or any ACE fails verification, and
-// private staging lock verifies that only the current account has access under a protected DACL.
+// The plan must preserve every explicit and inherited entry and the protection state, ignoring AI/AR metadata.
+// A null DACL grants access with or without P; an empty DACL denies access. Neither is a private staging lock.
 
 const matt = fileURLToPath(new URL("./fixtures/matt", import.meta.url));
 const USER_SID = "S-1-5-21-1639116603-2414839417-4048854061-1001";
@@ -73,7 +71,7 @@ function simulateNtfsApply(plan: { sddl: string; mode: "protected" | "unprotecte
   return `D:AI${aceBody}${parentInheritedAces.join("")}`;
 }
 
-test("property test (seed 20261226, 500 cases): Windows DACL plan round-trips protection and ACEs across AI/AR forms and rejects every semantic mutation", () => {
+test("property test (seed 20261226): Windows DACL plans preserve protection and entries under simulated inheritance and reject changed rules", () => {
   const rng = mulberry32(20261226);
   const cases = Number(process.env.PACKDECK_WIN_DACL_CASES || "500");
   const unprotectedFlags = ["", "AI", "AR", "AIAR"] as const;
@@ -176,7 +174,7 @@ test("property test (seed 20261226, 500 cases): Windows DACL plan round-trips pr
   assert.throws(() => windowsPrivateLockDacl("not-a-sid"), /validate the current Windows user SID/);
 });
 
-test("bounded check: Windows security helper bridge handles ffi/powershell backends, transport fallback, CLM fallback/refusal, owner checks, protocol errors, and timeouts", async (t) => {
+test("bounded check: Windows security helper bridge handles both backends, CLM restrictions, owner and inheritance changes, helper errors and timeouts", async (t) => {
   const dir = plainFolder("packdeck-win-bridge-");
   t.after(() => {
     settingsAclOps.closeWindowsHelper();
@@ -189,11 +187,11 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
   try {
     process.env.NODE_OPTIONS = "--inspect";
     process.env.PSModulePath = "C:\\Program Files\\PowerShell\\7\\Modules";
-    const ffiCmd = windowsSecurityBackendCommand("ffi", "C:\\Packdeck\\resources\\node\\node.exe");
+    const ffiCmd = windowsSecurityBackendCommand("C:\\Packdeck\\resources\\node\\node.exe");
     assert.equal(ffiCmd.kind, "ffi");
     assert.ok(ffiCmd.args.includes("--experimental-ffi"));
     assert.equal("NODE_OPTIONS" in ffiCmd.env, false);
-    const psCmd = windowsSecurityBackendCommand("powershell");
+    const psCmd = windowsSecurityBackendCommand(null);
     assert.equal(psCmd.kind, "powershell");
     assert.equal("PSModulePath" in psCmd.env, false);
     assert.ok(psCmd.args.includes("-InputFormat") && psCmd.args.includes("None"), "persistent PowerShell helper must pass -InputFormat None to avoid EOF stdin hang");
@@ -252,7 +250,6 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
         return;
       }
       if (req.op === "set") {
-        if (st.mode === "clm") { process.stdout.write("CLM " + req.id + "\\n"); return; }
         const entry = st.map[req.target];
         if (!entry) { process.stdout.write("ERR " + req.id + " missing target\\n"); return; }
         if (st.mode === "leak-sy-ba") {
@@ -276,36 +273,35 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
 
   const origHelper = settingsAclOps.windowsHelper;
   const origClmRead = settingsAclOps.windowsClmRead;
-  const origBackend = settingsAclOps.windowsBackend;
   const origTimeout = settingsAclOps.timeoutMs;
   const origSid = settingsAclOps.currentWindowsSid;
   const origPath = process.env.PATH;
   t.after(() => {
     settingsAclOps.windowsHelper = origHelper;
     settingsAclOps.windowsClmRead = origClmRead;
-    settingsAclOps.windowsBackend = origBackend;
     settingsAclOps.timeoutMs = origTimeout;
     settingsAclOps.currentWindowsSid = origSid;
     process.env.PATH = origPath;
     settingsAclOps.closeWindowsHelper();
   });
 
+  const startupLimit = 60_000;
+  settingsAclOps.timeoutMs = startupLimit;
   settingsAclOps.currentWindowsSid = () => USER_SID;
-  settingsAclOps.windowsHelper = (kind: WindowsSecurityBackendKind) => ({
-    kind,
-    file: process.execPath,
-    args: [helperScript, stateFile, kind],
-    env: { ...process.env },
-  });
+  let availableNode: string | null = process.execPath;
+  settingsAclOps.windowsHelper = () => {
+    const { kind } = origHelper(availableNode);
+    return { kind, file: process.execPath, args: [helperScript, stateFile, kind], env: { SystemRoot: process.env.SystemRoot } };
+  };
 
-  // 1. All 7 real Windows DACL shapes round-trip cleanly from a privately locked staging file (including non-AI -> AI).
+  // The stand-in adds AI even for a file under a parent without that mark, as NTFS can do on restore.
   const shapes = [
     { name: "non-AI inherited (.claude)", dacl: `D:${parentInherited}` },
     { name: "AI inherited (autofolder)", dacl: `D:AI${parentInherited}` },
     { name: "protected owner-only", dacl: `D:PAI(A;;FA;;;${USER_SID})` },
     { name: "protected custom readers", dacl: `D:PAI(A;;FR;;;BU)(A;;FA;;;${USER_SID})` },
     { name: "mixed explicit + inherited", dacl: `D:AI(A;;FR;;;BU)${parentInherited}` },
-    { name: "explicit deny + inherited", dacl: `D:AI(D;;FW;;;BU)${parentInherited}` },
+    { name: "explicit deny + inherited", dacl: `D:AI(D;;0x6;;;BU)${parentInherited}` },
     { name: "null DACL", dacl: "D:NO_ACCESS_CONTROL" },
   ];
   for (const shape of shapes) {
@@ -321,31 +317,29 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
     assert.equal(sameWindowsDacl(restored.dacl, shape.dacl), true, `${shape.name}: ${restored.dacl} vs ${shape.dacl}`);
   }
 
-  // 2. Brand-new file reset restores unprotected parent inheritance; refuses if file stays protected.
   writeState({ [target]: { owner: USER_SID, dacl: `D:PAI(A;;FA;;;${USER_SID})` } });
   resetWindowsNewFileAcl(targetWithUnicode, target);
   assert.equal(parseWindowsDacl(settingsAclOps.readWindowsSecurity([target])[0].dacl)?.isProtected, false);
   writeState({ [target]: { owner: USER_SID, dacl: `D:PAI(A;;FA;;;${USER_SID})` } }, "stay-protected");
   assert.throws(() => resetWindowsNewFileAcl(targetWithUnicode, target), /default inherited access rules/);
 
-  // 3. Refusals: leaked SY/BA during lock, foreign owner, and drifted parent inheritance on restore.
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "leak-sy-ba");
   assert.throws(() => ensureWindowsPrivateStaging(targetWithUnicode, target), /verify private staging access/);
   writeState({ [target]: { owner: USER_SID, dacl: `D:PAI(A;;FA;;;${USER_SID})` } });
   assert.throws(() => applyWindowsAcl(targetWithUnicode, target, { acl: `D:${parentInherited}`, winOwner: OTHER_SID }), /belongs to another owner/);
   writeState({ [target]: { owner: USER_SID, dacl: `D:PAI(A;;FA;;;${USER_SID})` } }, "drift-parent");
-  assert.throws(() => applyWindowsAcl(targetWithUnicode, target, { acl: `D:${parentInherited}`, winOwner: USER_SID }), /could not verify preserved/);
+  assert.throws(() => applyWindowsAcl(targetWithUnicode, target, { acl: `D:${parentInherited}`, winOwner: USER_SID }), /inherited access rules.*reset inheritance/i);
+  assert.throws(() => applyWindowsAcl(targetWithUnicode, target, { acl: `D:(A;;FR;;;BU)${parentInherited}`, winOwner: USER_SID }), /could not verify preserved/);
 
-  // 4. Transport fallback: ffi startup crash in auto mode falls back cleanly to powershell backend.
+  // A failed probe selects PowerShell, but a crash after selection must not replay a request on another backend.
   settingsAclOps.closeWindowsHelper();
-  settingsAclOps.windowsBackend = "auto";
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "ffi-crash");
-  const readAfterFallback = settingsAclOps.readWindowsSecurity([target])[0];
-  assert.equal(readAfterFallback.owner, USER_SID);
+  assert.throws(() => settingsAclOps.readWindowsSecurity([target]), /exit 42/);
+  availableNode = null;
+  assert.equal(settingsAclOps.readWindowsSecurity([target])[0].owner, USER_SID);
 
-  // 5. Constrained Language Mode (CLM): persistent PowerShell emits CLM and exits immediately, switching reads to
-  // the CLM-safe one-shot Get-Acl reader and lock/reset/pure-inherited writes to icacls without /L while refusing
-  // custom explicit ACLs with a clear Constrained Language Mode message.
+  // In Constrained Language Mode the persistent process exits before reading a request. Only a separate
+  // Get-Acl and icacls are available; neither can put back arbitrary explicit entries.
   if (process.platform !== "win32") {
     const fakeBin = path.join(dir, "fake-icacls-bin");
     const icaclsLog = path.join(dir, "icacls-calls.jsonl");
@@ -374,11 +368,10 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
     `, { mode: 0o755 });
     process.env.PATH = `${fakeBin}:${origPath ?? ""}`;
     settingsAclOps.closeWindowsHelper();
-    settingsAclOps.windowsBackend = "powershell";
     settingsAclOps.windowsClmRead = (targets: string[]) => ({
       file: process.execPath,
       args: [clmReadScript],
-      env: { ...process.env, PACKDECK_SECURITY_PATHS: targets.join("\n") },
+      env: { PACKDECK_SECURITY_PATHS: targets.join("\n") },
     });
 
     writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "clm");
@@ -401,9 +394,7 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
     settingsAclOps.windowsClmRead = undefined;
   }
 
-  // 6. Protocol mismatch tears down the helper cleanly, and hung helper times out and kills its child PID.
   settingsAclOps.closeWindowsHelper();
-  settingsAclOps.windowsBackend = "powershell";
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "bad-protocol");
   assert.throws(() => settingsAclOps.readWindowsSecurity([target]), /protocol mismatch/);
 
@@ -418,14 +409,17 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "hang", pidFile);
   assert.throws(() => settingsAclOps.readWindowsSecurity([target]), /timed out/);
   let alive = true;
-  for (let i = 0; i < 40; i++) {
-    try { process.kill(hungPid, 0); } catch { alive = false; break; }
-    await new Promise((r) => setTimeout(r, 25));
+  for (const until = Date.now() + 10_000; Date.now() < until;) {
+    try { process.kill(hungPid, 0); } catch (error) {
+      assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+      alive = false;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 50));
   }
   assert.equal(alive, false, `hung helper pid ${hungPid} survived timeout cleanup`);
 
-  // Helper recovers cleanly on the very next call after a timeout.
-  settingsAclOps.timeoutMs = origTimeout;
+  settingsAclOps.timeoutMs = startupLimit;
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "normal");
   assert.equal(settingsAclOps.readWindowsSecurity([target])[0].owner, USER_SID);
 });
@@ -434,21 +428,25 @@ test("real Windows NTFS ACLs stay intact across switches, restore, rollback, dur
   skip: process.platform !== "win32" && "only Windows has NTFS access lists",
 }, (t) => {
   const sid = settingsAclOps.currentWindowsSid();
-  const [major, minor] = process.versions.node.split(".").map(Number);
-  const backends: WindowsSecurityBackendKind[] = major > 26 || (major === 26 && minor >= 1) ? ["ffi", "powershell"] : ["powershell"];
+  const origHelper = settingsAclOps.windowsHelper;
+  const detected = origHelper();
+  const expectFfi = candidateNode(process.versions, process.execPath, undefined) !== null;
+  assert.equal(detected.kind, expectFfi ? "ffi" : "powershell");
+  const backends = expectFfi ? [detected, windowsSecurityBackendCommand(null)] : [detected];
+  t.after(() => {
+    settingsAclOps.windowsHelper = origHelper;
+    settingsAclOps.closeWindowsHelper();
+  });
 
   const icacls = (args: string[]) => {
     const res = spawnSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe"), args, { encoding: "utf8", windowsHide: true });
     assert.equal(res.status, 0, `icacls ${args.join(" ")} failed: ${res.stderr} ${res.stdout}`);
   };
 
-  for (const backend of backends) {
+  for (const command of backends) {
+    const backend = command.kind;
     settingsAclOps.closeWindowsHelper();
-    settingsAclOps.windowsBackend = backend;
-    t.after(() => {
-      settingsAclOps.windowsBackend = "auto";
-      settingsAclOps.closeWindowsHelper();
-    });
+    settingsAclOps.windowsHelper = () => command;
 
     const root = plainFolder(`packdeck-win-acl-${backend}-`);
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -474,7 +472,8 @@ test("real Windows NTFS ACLs stay intact across switches, restore, rollback, dur
       { label: "protected owner-only", setup: (f: string) => icacls([f, "/inheritance:r", "/grant:r", `*${sid}:(F)`, "/q"]) },
       { label: "protected custom readers", setup: (f: string) => icacls([f, "/inheritance:r", "/grant:r", `*${sid}:(F)`, "*S-1-5-32-545:(R)", "/q"]) },
       { label: "mixed explicit + inherited", setup: (f: string) => { icacls([f, "/reset", "/q"]); icacls([f, "/grant", "*S-1-5-32-545:(R)", "/q"]); } },
-      { label: "explicit deny + inherited", setup: (f: string) => { icacls([f, "/reset", "/q"]); icacls([f, "/deny", "*S-1-5-32-545:(W)", "/q"]); } },
+      // Deny writing and appending data, not the synchronization and attribute rights needed to read and toggle read-only.
+      { label: "explicit deny + inherited", setup: (f: string) => { icacls([f, "/reset", "/q"]); icacls([f, "/deny", "*S-1-5-32-545:(WD,AD)", "/q"]); } },
     ];
 
     for (const variant of aclVariants) {

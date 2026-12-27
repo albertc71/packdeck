@@ -899,7 +899,7 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;LA)EXTRA", "S-1-5-21-100-200-300-500"), false);
 
     const trickyPath = "C:\\Users\\A & B %TEMP% | ^test [café]\\settings.json";
-    const psCmd = windowsSecurityBackendCommand("powershell");
+    const psCmd = windowsSecurityBackendCommand(null);
     assert.match(psCmd.file, /powershell\.exe$/i);
     assert.equal(psCmd.args.some((arg) => arg.includes(trickyPath)), false, "Windows path must travel via stdin JSON, never command line");
     assert.equal("PSModulePath" in psCmd.env, false);

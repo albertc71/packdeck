@@ -64,6 +64,8 @@ On Windows a small launcher makes the job object and starts the agent command in
 
 Some organisations limit PowerShell to a mode (Constrained Language Mode) in which it cannot make a job object. Where PowerShell is limited, only the Node.js launchers work. On an older Node.js, Packdeck checks for the limit before it starts the agent command: the command does not run, the switch lists it as failed, or the Send or hook test fails, with an error that names the limit and the Node.js version to install, and no record stays behind to block the next switch. The same limit keeps an older Node.js from checking a record an earlier Packdeck left, so Packdeck then refuses to apply or restore settings until you run it on Node.js 26.1 or newer.
 
+On an older Node.js with limited PowerShell, Packdeck can still write settings files that inherit all their access rules or give full access to you alone, but it refuses to change files with other custom rules.
+
 Packdeck's private-file checks for saved accounts use only PowerShell commands that the limit allows, with every supported Node.js. The desktop app reads your user PATH through PowerShell or, where that is limited, through the `node.exe` that comes with the app, and never writes it to a file.
 
 ## When a Codex plugin counts as Packdeck's

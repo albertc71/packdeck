@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
-import { candidateNode, nodeArgs, powershellLimitedNote } from "./windows-job.ts";
+import { nodeArgs, nodeWithFfi, powershellLimitedNote, withoutNodeVariables } from "./windows-job.ts";
 
 // Capture the real host OS at module load so tests overriding process.platform for path rules still invoke this host's OS tools.
 const HOST_PLATFORM = process.platform;
@@ -205,7 +205,6 @@ export interface WindowsApplyDaclPlan {
 }
 
 export type WindowsSecurityBackendKind = "ffi" | "powershell";
-export type WindowsSecurityBackendPreference = "auto" | WindowsSecurityBackendKind;
 
 export interface WindowsSecurityBackendCommand {
   kind: WindowsSecurityBackendKind;
@@ -267,8 +266,8 @@ function parseWindowsSddlAceInherited(ace: string): boolean | null {
   return false;
 }
 
-// Normalizes a Windows DACL by keeping protection (P), null DACL (NO_ACCESS_CONTROL), and every ACE verbatim,
-// while ignoring only Windows' auto-inheritance metadata flags (AI, AR) that NTFS adds when re-applying a DACL.
+// NTFS can add AI/AR when restoring a DACL. Keep protection and ACE order, except that a null
+// DACL grants access with or without P and must never compare equal to an empty one.
 export function parseWindowsDacl(dacl: string): ParsedWindowsDacl | null {
   const trimmed = dacl.trim();
   if (!trimmed.startsWith("D:")) return null;
@@ -477,18 +476,14 @@ rl.on("close", () => process.exit(0));
 // switch to CLM-safe one-shot Get-Acl reads and icacls (without /L) for locks, resets, and pure-inherited restores.
 const WINDOWS_PS_SECURITY_SCRIPT = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { 'CLM'; exit 0 }; while ($null -ne ($line = [Console]::In.ReadLine())) { if ($line.Trim() -eq '') { continue }; $req = $line | ConvertFrom-Json; $id = $req.id; try { if ($req.op -eq 'read') { $out = @(); foreach ($target in $req.targets) { $t = [string]$target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $out += (Get-Acl -LiteralPath $t).Sddl }; [Console]::Out.WriteLine("OK $id " + ($out -join "\`t")) } elseif ($req.op -eq 'set') { $t = [string]$req.target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm([string]$req.sddl, [System.Security.AccessControl.AccessControlSections]::Access); [System.IO.File]::SetAccessControl($t, $acl); [Console]::Out.WriteLine("OK $id " + (Get-Acl -LiteralPath $t).Sddl) } else { [Console]::Out.WriteLine("ERR $id unknown op") } } catch { $msg = ("$_" -replace "[\\r\\n]+", ' ').Trim(); [Console]::Out.WriteLine("ERR $id $msg") }; [Console]::Out.Flush() }`;
 
-const withoutNodeEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
-  Object.fromEntries(Object.entries(env).filter(([name]) => !/^(NODE_|OPENSSL_)/i.test(name)));
-
-export function windowsSecurityBackendCommand(kind: WindowsSecurityBackendKind, nodePath?: string | null): WindowsSecurityBackendCommand {
+export function windowsSecurityBackendCommand(nodePath = nodeWithFfi()): WindowsSecurityBackendCommand {
   const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-  if (kind === "ffi") {
-    if (!nodePath) throw new Error("node:ffi helper path is required");
+  if (nodePath) {
     return {
       kind: "ffi",
       file: nodePath,
       args: nodeArgs(WINDOWS_FFI_SECURITY_SCRIPT),
-      env: { ...withoutNodeEnv(process.env), SystemRoot: systemRoot },
+      env: { ...withoutNodeVariables(process.env), SystemRoot: systemRoot },
     };
   }
   return {
@@ -654,7 +649,7 @@ function currentWindowsUserSid(): string {
   return (cachedWindowsSid = match[1]);
 }
 
-type WindowsHelperReply = { ok: boolean; clm?: boolean; transport?: boolean; payload?: string; error?: string };
+type WindowsHelperReply = { ok: boolean; clm?: boolean; payload?: string; error?: string };
 
 // Holds one warm Windows helper child inside an unref'd worker thread so synchronous settings writes avoid
 // paying PowerShell/Node startup on every file while still enforcing per-call deadlines and killing any live child on exit.
@@ -686,7 +681,7 @@ function killChild(reason) {
     try { c.stdin.end(); } catch {}
     try { c.kill("SIGKILL"); } catch {}
   }
-  if (pending) finish({ ok: false, transport: true, error: reason || "helper exited" });
+  if (pending) finish({ ok: false, error: reason || "helper exited" });
 }
 function scheduleIdle() {
   clearTimeout(idleTimer);
@@ -722,12 +717,12 @@ function ensureChild() {
         killChild("clm");
         return;
       }
-      const match = /^(OK|ERR|CLM) (\\d+)(?: (.*))?$/.exec(line);
+      const match = /^(OK|ERR) (\\d+)(?: (.*))?$/.exec(line);
       if (!match || Number(match[2]) !== pending.id) {
         killChild("protocol mismatch: " + line.slice(0, 200));
         return;
       }
-      finish({ ok: match[1] === "OK", clm: match[1] === "CLM", payload: match[3] || "" });
+      finish({ ok: match[1] === "OK", payload: match[3] || "" });
     }
   });
   c.on("error", (err) => {
@@ -764,18 +759,14 @@ parentPort.on("message", (msg) => {
 });
 `;
 
-let activeWinBridge: { kind: WindowsSecurityBackendKind; key: string; worker: Worker; ctrl: Int32Array } | undefined;
+let activeWinBridge: { key: string; worker: Worker; ctrl: Int32Array } | undefined;
 let winExitHookRegistered = false;
 let winRequestSeq = 0;
-let winFfiConfirmed = false;
-let winFfiUnavailable = false;
 let winPsClm = false;
 
 function closeWindowsSecurityHelper(): void {
   const bridge = activeWinBridge;
   activeWinBridge = undefined;
-  winFfiConfirmed = false;
-  winFfiUnavailable = false;
   winPsClm = false;
   if (!bridge) return;
   // Sequentially consistent cancel flag pairs with ensureChild() so a spawn racing timeout cannot survive.
@@ -790,48 +781,6 @@ function closeWindowsSecurityHelper(): void {
   setTimeout(() => { void bridge.worker.terminate(); }, 2_000).unref();
 }
 
-function resolveWindowsBackend(preference: WindowsSecurityBackendPreference): WindowsSecurityBackendCommand {
-  if (settingsAclOps.windowsHelper) {
-    const kind: WindowsSecurityBackendKind = preference === "powershell" || (preference === "auto" && winFfiUnavailable) ? "powershell" : "ffi";
-    return settingsAclOps.windowsHelper(kind);
-  }
-  const wantFfi = preference === "ffi" || (preference === "auto" && !winFfiUnavailable);
-  if (wantFfi && ["x64", "arm64"].includes(process.arch)) {
-    const nodePath = candidateNode(process.versions, process.execPath, (process as { resourcesPath?: string }).resourcesPath);
-    if (nodePath && fs.existsSync(nodePath)) return windowsSecurityBackendCommand("ffi", nodePath);
-  }
-  if (preference === "ffi") throw new Error("Packdeck could not locate a 64-bit Node.js 26.1+ binary with node:ffi");
-  return windowsSecurityBackendCommand("powershell");
-}
-
-function parseWindowsHelperLine(stdout: string, id: number): WindowsHelperReply | null {
-  for (const raw of stdout.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    if (line === "CLM") return { ok: false, clm: true, payload: "" };
-    const match = /^(OK|ERR|CLM) (\d+)(?: (.*))?$/.exec(line);
-    if (match && Number(match[2]) === id) {
-      return { ok: match[1] === "OK", clm: match[1] === "CLM", payload: match[3] ?? "" };
-    }
-  }
-  return null;
-}
-
-function runWindowsHelperOneShot(cmd: WindowsSecurityBackendCommand, id: number, line: string, action: string, file: string): WindowsHelperReply {
-  const res = spawnSync(cmd.file, cmd.args, {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: settingsAclOps.timeoutMs,
-    input: `${line}\n`,
-    env: cmd.env,
-  });
-  if (isTimeout(res)) throw new Error(`Packdeck timed out ${action} for ${file}`);
-  const parsed = parseWindowsHelperLine(String(res.stdout ?? ""), id);
-  if (parsed) return parsed;
-  const detail = String(res.stderr ?? res.stdout ?? "").trim() || (res.error ? res.error.message : `exit ${res.status}`);
-  return { ok: false, transport: true, error: detail };
-}
-
 function runWindowsHelper(cmd: WindowsSecurityBackendCommand, payload: Record<string, unknown>, action: string, file: string): WindowsHelperReply {
   const id = ++winRequestSeq;
   const line = encodeWindowsSecurityRequest({ ...payload, id });
@@ -839,22 +788,18 @@ function runWindowsHelper(cmd: WindowsSecurityBackendCommand, payload: Record<st
   if (activeWinBridge && activeWinBridge.key !== key) closeWindowsSecurityHelper();
   if (!activeWinBridge) {
     const ctrl = new Int32Array(new SharedArrayBuffer(8));
-    try {
-      const worker = new Worker(WINDOWS_HELPER_BRIDGE_SCRIPT, {
-        eval: true,
-        workerData: { file: cmd.file, args: cmd.args, env: cmd.env, idleMs: WINDOWS_HELPER_IDLE_MS, ctrlBuf: ctrl.buffer },
-      });
-      worker.unref();
-      worker.on("error", () => { if (activeWinBridge?.worker === worker) closeWindowsSecurityHelper(); });
-      worker.on("exit", () => { if (activeWinBridge?.worker === worker) activeWinBridge = undefined; });
-      if (!winExitHookRegistered) {
-        winExitHookRegistered = true;
-        process.once("exit", () => closeWindowsSecurityHelper());
-      }
-      activeWinBridge = { kind: cmd.kind, key, worker, ctrl };
-    } catch {
-      return runWindowsHelperOneShot(cmd, id, line, action, file);
+    const worker = new Worker(WINDOWS_HELPER_BRIDGE_SCRIPT, {
+      eval: true,
+      workerData: { file: cmd.file, args: cmd.args, env: cmd.env, idleMs: WINDOWS_HELPER_IDLE_MS, ctrlBuf: ctrl.buffer },
+    });
+    worker.unref();
+    worker.on("error", () => { if (activeWinBridge?.worker === worker) closeWindowsSecurityHelper(); });
+    worker.on("exit", () => { if (activeWinBridge?.worker === worker) activeWinBridge = undefined; });
+    if (!winExitHookRegistered) {
+      winExitHookRegistered = true;
+      process.once("exit", () => closeWindowsSecurityHelper());
     }
+    activeWinBridge = { key, worker, ctrl };
   }
   const bridge = activeWinBridge;
   const signal = new Int32Array(new SharedArrayBuffer(4));
@@ -867,30 +812,14 @@ function runWindowsHelper(cmd: WindowsSecurityBackendCommand, payload: Record<st
     closeWindowsSecurityHelper();
     throw new Error(`Packdeck timed out ${action} for ${file}`);
   }
-  return reply ?? { ok: false, transport: true, error: "helper returned no reply" };
+  return reply ?? { ok: false, error: "helper returned no reply" };
 }
 
 function invokeWindowsSecurity(payload: Record<string, unknown>, action: string, file: string): WindowsHelperReply {
-  const pref = settingsAclOps.windowsBackend;
-  const primary = resolveWindowsBackend(pref);
-  if (primary.kind === "powershell" && winPsClm) return { ok: false, clm: true };
-  const reply = runWindowsHelper(primary, payload, action, file);
-  if (primary.kind === "ffi") {
-    if (!reply.transport) {
-      winFfiConfirmed = true;
-      return reply;
-    }
-    if (!winFfiConfirmed && pref === "auto") {
-      closeWindowsSecurityHelper();
-      winFfiUnavailable = true;
-      const fallback = settingsAclOps.windowsHelper ? settingsAclOps.windowsHelper("powershell") : windowsSecurityBackendCommand("powershell");
-      const psReply = runWindowsHelper(fallback, payload, action, file);
-      if (psReply.clm) winPsClm = true;
-      return psReply;
-    }
-  } else if (reply.clm) {
-    winPsClm = true;
-  }
+  const command = settingsAclOps.windowsHelper();
+  if (command.kind === "powershell" && winPsClm) return { ok: false, clm: true };
+  const reply = runWindowsHelper(command, payload, action, file);
+  if (reply.clm) winPsClm = true;
   return reply;
 }
 
@@ -1013,15 +942,23 @@ export function applyWindowsAcl(file: string, target: string, access: SettingsAc
           throw new Error(`${file} has custom access rules that Packdeck cannot restore while ${powershellLimitedNote()}`);
         },
   );
-  if (!sameWindowsDacl(result.dacl, access.acl) || (access.winOwner !== undefined && !sameWindowsPrincipal(result.owner, access.winOwner))) {
-    throw new Error(`Packdeck could not verify preserved permissions, owner, or access rules on ${file}`);
+  const ownerMatches = access.winOwner === undefined || sameWindowsPrincipal(result.owner, access.winOwner);
+  if (ownerMatches && sameWindowsDacl(result.dacl, access.acl)) return;
+  if (ownerMatches && plan.mode === "unprotected") {
+    const saved = parseWindowsDacl(access.acl);
+    const actual = parseWindowsDacl(result.dacl);
+    if (saved && actual && !actual.isProtected && !actual.isNull &&
+        actual.explicitAces.join("") === saved.explicitAces.join("") &&
+        actual.inheritedAces.join("") !== saved.inheritedAces.join("")) {
+      throw new Error(`The inherited access rules on ${file} differ from the rules its folder now supplies. To use the folder’s current rules, reset inheritance on the file and try again.`);
+    }
   }
+  throw new Error(`Packdeck could not verify preserved permissions, owner, or access rules on ${file}`);
 }
 
 export const settingsAclOps = {
   timeoutMs: ACL_HELPER_TIMEOUT_MS,
-  windowsBackend: "auto" as WindowsSecurityBackendPreference,
-  windowsHelper: undefined as ((kind: WindowsSecurityBackendKind) => WindowsSecurityBackendCommand) | undefined,
+  windowsHelper: windowsSecurityBackendCommand,
   windowsClmRead: undefined as ((targets: string[]) => { file: string; args: string[]; env: NodeJS.ProcessEnv }) | undefined,
   closeWindowsHelper: closeWindowsSecurityHelper,
   readAcl: (file: string): string | null =>
