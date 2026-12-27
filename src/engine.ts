@@ -1,5 +1,5 @@
 import { updatePack } from "./update-pack.ts";
-import { codeViews, withdrawViews, type CodeRun } from "./code-views.ts";
+import { codeViews, viewsAllowed, withdrawViews, type CodeRun } from "./code-views.ts";
 import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
 import { restoreSwitches } from "./harness-switch.ts";
 import { spawn, spawnSync, type SpawnSyncReturns, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
@@ -160,6 +160,7 @@ import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LI
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
 import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
 import { applyPortableProfileImport, exportPortableProfiles, previewPortableProfileImport, type ExportProfilesResult, type ImportMode, type ImportProfilesResult, type ProfileImportPreview } from "./profile-sync.ts";
+import { RestoreChanged, RestoreRun, type RestorePlan } from "./restore-plan.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -306,6 +307,22 @@ export function openEngine(options: EngineOptions) {
   const closedFolders = (homes: Homes = registry().homes) => {
     const agents = foldersToLeaveOut(options.home, homes);
     return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
+  };
+  // What Restore knows before its first step: the yes for code views it takes back, and the folders it cannot open.
+  const noteBefore = (run: RestoreRun, views: boolean, closed: ClosedFolder[]) => {
+    if (views) run.note("removed", "your yes for local code views");
+    for (const folder of closed) run.note("kept", "agent folder", folder.path, couldNotOpen(folder));
+  };
+  // Restore's own steps with every write left out, so it needs no write lock. views is passed in because Restore takes
+  // that yes back before it reads anything else.
+  const listRestore = (views: boolean): RestorePlan => {
+    refreshAgents();
+    const run = new RestoreRun(true);
+    leavingClosed((closed) => {
+      noteBefore(run, views, closed);
+      return engine.restore(false, run);
+    }, (notices) => notices);
+    return run.plan();
   };
   onWithdrawnRecovery(options.home, (withheld) => {
     const { agents, subagents } = closedFolders(options.homes);
@@ -3690,14 +3707,16 @@ export function openEngine(options: EngineOptions) {
       for (const note of code.notices()) if (!notes.includes(note)) notes.push(note);
       return notes;
     },
-    restore(includeReloads = false): string[] {
+    // With run.dry this changes nothing and only tells run what it would do.
+    restore(includeReloads = false, run?: RestoreRun): string[] {
+      const dry = run?.dry === true;
       const reloads: string[] = [];
       const switchedAgents = new Set<string>();
       // An engine opened from settings takes its homes and the places it may write from the settings Restore reads
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
       // Harness switches are put back first: they depend on nothing else here, so a later refusal cannot strand them.
-      const switched = restoreSwitches(options.home, switchedAgents);
+      const switched = restoreSwitches(options.home, switchedAgents, run);
       const cleaned = restored(() => restore(options.home, (settings) => {
         if (options.settingsRoots) {
           const base = options.settingsRoots(settings);
@@ -3705,7 +3724,7 @@ export function openEngine(options: EngineOptions) {
           current = { ...options, homes, allowRoots: [...base.allowRoots, ...all.filter((root) => root.manifest).map((root) => root.path)] };
         }
         return { ...current, restoreReloads: reloads };
-      }), switched);
+      }, run), switched);
       const { profiles, version } = cleaned;
       const notices = [...switched, ...cleaned.notices];
       let failed: ReturnType<typeof restoreAllQuarantined>["failed"];
@@ -3715,7 +3734,7 @@ export function openEngine(options: EngineOptions) {
         // profiles are written aside, just before they replace the file, so only an edit landing between that read and
         // the replacement itself can still be lost.
         const partial = (why: string) => new PackdeckError(`every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: ${why}`);
-        saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })), () => {
+        if (!dry) saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })), () => {
           // The file itself is compared, not what it reads as, so a profiles file removed since is not written back.
           let now: string | null;
           try {
@@ -3725,11 +3744,12 @@ export function openEngine(options: EngineOptions) {
           }
           if (now !== version) throw partial("its profiles changed while Restore ran");
         });
+        for (const profile of profiles) if (profile.on) run?.note("profile", profile.name);
         const packs = loadPacks(options.home);
         const isCopy = copySwitch(packs);
         const kept = stillOff(packs);
-        saveSwitches(options.home, loadSwitches(options.home).flatMap((item) => (isCopy(item) ? [item] : kept(item))));
-        const result = restoreAllQuarantined(options.home, current.allowRoots);
+        if (!dry) saveSwitches(options.home, loadSwitches(options.home).flatMap((item) => (isCopy(item) ? [item] : kept(item))));
+        const result = restoreAllQuarantined(options.home, current.allowRoots, run);
         const waiting = result.failed.filter(({ entry }) => isLeftOut(entry.originalPath));
         failed = result.failed.filter((item) => !waiting.includes(item));
         notices.push(...waiting.map(({ entry, error }) => `Packdeck did not put back ${entry.name}, which stays switched off: ${error}`));
@@ -3740,7 +3760,7 @@ export function openEngine(options: EngineOptions) {
         for (const [at, line] of notices.entries()) {
           notices[at] = result.restored.reduce((text, entry) => text.split(entry.quarantinePath).reduce((said, rest) => said + (placeEnds(rest) ? entry.originalPath : entry.quarantinePath) + rest), line);
         }
-        if (result.restored.length > 0) {
+        if (result.restored.length > 0 && !dry) {
           try {
             // The next switch writes the profiles from the places this record names.
             scanInstalled(current.homes, options.home);
@@ -3748,29 +3768,32 @@ export function openEngine(options: EngineOptions) {
             notices.push(`Packdeck could not scan the skill folders again: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        const stashedResult = restoreAllStashedHooks(options.home, current.homes, current.allowRoots, options.beforeWrite);
+        const stashedResult = restoreAllStashedHooks(options.home, current.homes, current.allowRoots, options.beforeWrite, run);
         notices.push(...stashedResult.notices);
         if (includeReloads && stashedResult.effects.length > 0) reloads.push(...stashedResult.effects);
         try {
-          const stashedMcpResult = restoreAllStashedMcpServers(options.home, current.homes, current.allowRoots, options.beforeWrite);
+          const stashedMcpResult = restoreAllStashedMcpServers(options.home, current.homes, current.allowRoots, options.beforeWrite, run);
           notices.push(...stashedMcpResult.notices);
           if (includeReloads && stashedMcpResult.effects.length > 0) reloads.push(...stashedMcpResult.effects);
         } catch (err) {
+          run?.note("kept", "switched-off tool servers", undefined, (err as Error).message);
           notices.push(`Packdeck could not restore stashed MCP servers: ${err instanceof Error ? err.message : String(err)}`);
         }
         try {
-          const translated = restoreMcpTranslations({ ...current, home: options.home });
+          const translated = restoreMcpTranslations({ ...current, home: options.home }, run);
           notices.push(...translated.notices);
           if (includeReloads) reloads.push(...translated.effects);
         } catch (err) {
+          run?.note("kept", "translated tool servers", undefined, (err as Error).message);
           notices.push(`Packdeck could not restore translated MCP servers: ${err instanceof Error ? err.message : String(err)}`);
         }
         try {
-          finishRestore(options.home, current);
+          finishRestore(options.home, current, run);
         } catch (err) {
+          run?.note("kept", "the last bytes of your agents' settings", undefined, (err as Error).message);
           notices.push(`Packdeck could not put back the last bytes of your agents' settings: ${err instanceof Error ? err.message : String(err)}`);
         }
-        const entityResult = restoreAllQuarantinedEntities(options.home, current.allowRoots);
+        const entityResult = restoreAllQuarantinedEntities(options.home, current.allowRoots, run);
         if (includeReloads && entityResult.restored.length > 0) {
           for (const spec of registry(current.homes).specs) {
             if (entityResult.restored.some((item) => item.harnesses?.includes(spec.id) || item.harness === spec.id || spec.reads.includes(item.rootId))) {
@@ -3792,7 +3815,7 @@ export function openEngine(options: EngineOptions) {
         if (notices.length > 0 && error instanceof Error) error.message += `; ${notices.join("; ")}`;
         throw error;
       }
-      if (failed.length > 0) {
+      if (failed.length > 0 && !dry) {
         throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
       }
       return includeReloads ? [...new Set([...reloads, ...notices])] : notices;
@@ -3933,25 +3956,43 @@ export function openEngine(options: EngineOptions) {
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
     setPackageRunners: (...args: Parameters<typeof engine.setPackageRunners>) => locked(() => engine.setPackageRunners(...args)),
     setAskPanel: (...args: Parameters<typeof engine.setAskPanel>) => locked(() => engine.setAskPanel(...args)),
-    restore: (includeReloads = false) => {
+    restorePlan: (): RestorePlan => listRestore(viewsAllowed(options.home)),
+    // expect is the sha256 of a list the person was shown: when Restore would now do anything else, it writes nothing.
+    // done is told what this Restore did, in the list's words.
+    restore: (includeReloads = false, held: { expect?: string; done?: (plan: RestorePlan) => void } = {}) => {
       let trouble: string | null = null;
       let stopping = "";
       let withdrawal = "";
       let notices: string[];
+      const run = new RestoreRun(false);
+      let views = false;
+      const asListed = () => {
+        if (held.expect !== undefined && listRestore(views).sha256 !== held.expect) throw new RestoreChanged();
+      };
       try {
         notices = locked(() => {
-          const result = leavingClosed(() => engine.restore(includeReloads), (notices, lines) => [...notices, ...lines],
+          // Finishing an interrupted write may have changed what Restore finds.
+          asListed();
+          const result = leavingClosed((closed) => {
+            noteBefore(run, views, closed);
+            return engine.restore(includeReloads, run);
+          }, (notices, lines) => [...notices, ...lines],
             (once) => `it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${once}, run Restore again.`,
             (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`);
           recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
+          views = viewsAllowed(options.home);
+          // Checked before the first thing Restore changes, the yes for code views.
+          asListed();
           try { stopping = withdrawViews(options.home); }
           catch (error) { withdrawal = (error as Error).message; }
         });
       } catch (error) {
         if (withdrawal) throw new PackdeckError(`${withdrawal} ${(error as Error).message}`, { cause: error });
         throw error;
+      } finally {
+        held.done?.(run.plan());
       }
       if (withdrawal) throw new PackdeckError([withdrawal, ...notices, trouble].filter(Boolean).join(" "));
       if (stopping) notices.push(stopping);
@@ -4207,7 +4248,9 @@ function settingsUnread(env: NodeJS.ProcessEnv, home: string, network: NetworkOp
     return (engine = openEngine(envOptions(env, homesFromEnv(env, undefined, platform), settings, network, worker, platform)));
   };
   // Opened with no skill folders of the settings' own: Restore takes the ones it may write from its own read.
-  const restore = (includeReloads = false) => (engine ?? openEngine(envOptions(env, homesFromEnv(env, undefined, platform), { singleSkillSwitch: "off" }, network, worker, platform))).restore(includeReloads);
+  const forRestore = () => engine ?? openEngine(envOptions(env, homesFromEnv(env, undefined, platform), { singleSkillSwitch: "off" }, network, worker, platform));
+  const restore: ReturnType<typeof openEngine>["restore"] = (includeReloads, held) => forRestore().restore(includeReloads, held);
+  const restorePlan = () => forRestore().restorePlan();
   // A member that is an object, such as threads, is the opened engine's own, so its methods keep their shape.
   const member = (key: PropertyKey) => {
     const found = opened();
@@ -4215,7 +4258,7 @@ function settingsUnread(env: NodeJS.ProcessEnv, home: string, network: NetworkOp
     return typeof value === "function" ? (...args: unknown[]) => (value as (...args: unknown[]) => unknown).apply(found, args) : value;
   };
   // "then" stays unset so the engine is never taken for a promise.
-  return new Proxy({} as ReturnType<typeof openEngine>, { get: (_target, key) => (key === "restore" ? restore : key === "then" ? undefined : member(key)) });
+  return new Proxy({} as ReturnType<typeof openEngine>, { get: (_target, key) => (key === "restore" ? restore : key === "restorePlan" ? restorePlan : key === "then" ? undefined : member(key)) });
 }
 
 function pause(ms: number): void {

@@ -9,6 +9,7 @@ import { PackdeckError, rootSkills } from "./store.ts";
 import { editTomlStringArray, readTomlValue, tomlArrayValueItems, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type { Homes } from "./types.ts";
+import type { RestoreRun } from "./restore-plan.ts";
 
 // The host's reviewed adapters. A plugin names one; it never supplies a file, a key or bytes.
 export const templates = {
@@ -294,38 +295,52 @@ function replaceSettings(file: string, text: string, confirm: () => void) {
 
 // Restore's part, under the write lock. It needs no plugin, grant or Agent record: newest first, each switch is put back
 // only where the entry still holds what Packdeck wrote, so later edits stay. Whatever is left is named and stays on record.
-export function restoreSwitches(home: string, switchedAgents: Set<string>): string[] {
+export function restoreSwitches(home: string, switchedAgents: Set<string>, run?: RestoreRun): string[] {
   const notices: string[] = [];
   let records: SwitchRecord[];
   try { records = readRecords(home); }
-  catch (error) { return [`Packdeck could not read its record of harness skill switches, so it left those settings as they are: ${(error as Error).message}`]; }
+  catch (error) {
+    run?.note("kept", "harness skill switches", path.join(home, RECORD_FILE), (error as Error).message);
+    return [`Packdeck could not read its record of harness skill switches, so it left those settings as they are: ${(error as Error).message}`];
+  }
   if (records.length === 0) return notices;
   const left: SwitchRecord[] = [];
   for (const record of records.toReversed()) {
     const what = `${record.skill} in ${record.file}`;
+    const listed = `${record.agent} switch for ${record.skill}`;
     try {
       const folder = path.dirname(record.file);
       const info = fs.lstatSync(folder);
       if (!info.isDirectory() || `${info.dev}:${info.ino}` !== record.identity || fs.realpathSync.native(folder) !== folder) throw refuse(`${folder} moved or was replaced`);
-      const { text } = readSettings(record.file);
+      const onDisk = readSettings(record.file).text;
+      const text = run?.held(record.file) ?? onDisk;
       let next: string;
       if (sha(text) === record.after) {
         const { at, removed, inserted } = record.splice;
         next = text.slice(0, at) + removed + text.slice(at + inserted.length);
       } else {
         const entry = switchEntry(text, record.template, record.skill);
-        if (entry.enabled !== record.enabled) continue;
+        if (entry.enabled !== record.enabled) {
+          run?.note("kept", listed, record.file, "it was changed after Packdeck switched it");
+          continue;
+        }
         next = entry.write(!record.enabled);
       }
-      replaceSettings(record.file, next, () => {
-        if (readSettings(record.file).text !== text) throw refuse(`${record.file} changed while Restore ran`);
-      });
+      if (run?.dry) run.leftOut(record.file, next);
+      else {
+        replaceSettings(record.file, next, () => {
+          if (readSettings(record.file).text !== text) throw refuse(`${record.file} changed while Restore ran`);
+        });
+      }
       switchedAgents.add(record.agent);
+      run?.note("returned", listed, record.file);
     } catch (error) {
       left.unshift(record);
       notices.push(`Packdeck did not restore the ${record.agent} switch for ${what}: ${(error as Error).message}`);
+      run?.note("kept", listed, record.file, (error as Error).message);
     }
   }
+  if (run?.dry) return notices;
   try {
     atomicWrite(path.join(home, RECORD_FILE), recordText(left), undefined, undefined, 0o600);
   } catch (error) {

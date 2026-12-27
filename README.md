@@ -45,6 +45,7 @@ packdeck add <github-link-or-folder>        # adds a pack of skills and prints i
 packdeck profile create <profile>
 packdeck profile add <profile> --pack <id>
 packdeck on <profile>                       # switches the profile's skills on
+packdeck restore --dry-run                  # lists what restore would do, and changes nothing
 packdeck restore                            # restores agent settings; reports entries it could not verify
 ```
 
@@ -330,6 +331,10 @@ If Packdeck stops or the agent's folder closes before a switch replaces the sett
 ### Restoring your settings
 
 `packdeck restore` puts your agents' settings back. It starts by withdrawing every [local code plugin](docs/plugins.md#local-code-plugins) permission. If that fails, it still tries to repair your settings and reports the failure.
+
+Before anything changes, you can see what it would do. **Restore agent settings** in the desktop app, and `packdeck restore --dry-run`, list your profiles it turns off, the folders and files it puts back, the settings entries it removes or puts back, the hooks and tool servers it removes, and what it leaves as it is, with the reason. Listing changes nothing. The window's **Restore** button, and `packdeck restore --hash <sha256>` with the value `--dry-run` showed, restore only while that list still holds. Otherwise Restore writes nothing and says the list has changed. `--json` gives the list and its hash as data.
+
+The list is made by running Restore's own steps without their writes, so it can name only what Packdeck can read at that moment. An edit that lands while Restore is already writing is not caught by the list; Restore still rereads each settings file just before it writes it.
 
 In your settings files, it:
 

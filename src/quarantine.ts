@@ -9,6 +9,7 @@ import { removeLink, removeTree } from "./remove-tree.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
+import type { RestoreRun } from "./restore-plan.ts";
 
 // Directory times and link counts change when a sibling is switched. Keep identity, not contents, for
 // this switch only: a fresh scan of a replacement at the same spelling must not authorize moving it.
@@ -513,12 +514,18 @@ export function checkQuarantineRestore(
   return { destination, stamp, copy, merge: exists, present, ...(existingDigest !== undefined ? { existingDigest } : {}) };
 }
 
-export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[], reviewed?: string): MergeRestoreUndo | undefined {
+export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[], reviewed?: string, rehearse = false): MergeRestoreUndo | undefined {
   refuseLeftOut(entry.originalPath);
   const journaled = pluginWriteActive();
   const manifest = loadQuarantine(home);
   const { stamp, copy, merge, present, existingDigest } = checkQuarantineRestore(entry, allowRoots, journaled, manifest);
   if (reviewed !== undefined && reviewed !== stamp) throw new PackdeckError(`the checked quarantine restore for ${entry.name} changed; review the set again`);
+  if (rehearse) {
+    if (merge && entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) {
+      throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`);
+    }
+    return undefined;
+  }
   ensurePluginDirectory(path.dirname(entry.originalPath));
   const remaining = manifest.filter((item) => item.id !== entry.id);
 
@@ -648,19 +655,33 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
 export function restoreAllQuarantined(
   home: string,
   allowRoots: string[],
+  run?: RestoreRun,
 ): { restored: QuarantineEntry[]; failed: Array<{ entry: QuarantineEntry; error: string }> } {
   const entries = orderQuarantineRestores([...loadQuarantine(home)].reverse());
   const restored: QuarantineEntry[] = [];
   const failed: Array<{ entry: QuarantineEntry; error: string }> = [];
   for (const entry of entries) {
     try {
-      restoreQuarantinedSkill(home, entry, allowRoots);
+      // A listing moved nothing, so a place an earlier entry would have filled still looks empty.
+      if (run?.dry && restored.some((earlier) => fills(earlier, entry.originalPath))) {
+        throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
+      }
+      restoreQuarantinedSkill(home, entry, allowRoots, undefined, run?.dry);
       restored.push(entry);
+      run?.note("folder", entry.name, entry.originalPath);
     } catch (error) {
       failed.push({ entry, error: error instanceof Error ? error.message : String(error) });
+      run?.note("kept", entry.name, entry.originalPath, (error as Error).message);
     }
   }
   return { restored, failed };
+}
+
+// Whether putting this folder back would fill the place.
+function fills(entry: QuarantineEntry, place: string): boolean {
+  const rel = path.relative(path.resolve(entry.originalPath), path.resolve(place));
+  if (rel === "") return true;
+  return !rel.startsWith("..") && !path.isAbsolute(rel) && fs.lstatSync(path.join(entry.quarantinePath, rel), { throwIfNoEntry: false }) !== undefined;
 }
 
 function isLink(target: string): boolean {
@@ -1073,16 +1094,24 @@ export function runAllOrNone(steps: SwitchStep[]): void {
 export function restoreAllQuarantinedEntities(
   home: string,
   allowRoots: string[],
+  run?: RestoreRun,
 ): { restored: EntityQuarantineEntry[]; failed: Array<{ entry: EntityQuarantineEntry; error: string }> } {
   const entries = [...loadEntityQuarantine(home)].reverse();
   const restored: EntityQuarantineEntry[] = [];
   const failed: Array<{ entry: EntityQuarantineEntry; error: string }> = [];
   for (const entry of entries) {
+    const name = `${entry.entityKind} ${entry.name}`;
     try {
-      restoreQuarantinedEntity(home, entry, allowRoots);
+      if (run?.dry && restored.some((earlier) => path.resolve(earlier.originalPath) === path.resolve(entry.originalPath))) {
+        throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
+      }
+      if (run?.dry) checkEntityRestore(entry, allowRoots);
+      else restoreQuarantinedEntity(home, entry, allowRoots);
       restored.push(entry);
+      run?.note("folder", name, entry.originalPath);
     } catch (error) {
       failed.push({ entry, error: error instanceof Error ? error.message : String(error) });
+      run?.note("kept", name, entry.originalPath, (error as Error).message);
     }
   }
   return { restored, failed };

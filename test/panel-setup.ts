@@ -185,6 +185,15 @@ export async function confirmProfileImpact(doc: Document, until: (what: string, 
   await until('profile switch finishes', () => doc.querySelector('#app[aria-busy=false]') && !doc.querySelector('[role="dialog"]'));
 }
 
+// The Restore window offers its button once it has read what Restore would do.
+export const restoreButton = (doc: Document) => doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-focus-key="confirm-restore"]');
+
+export async function confirmRestore(doc: Document) {
+  await waitForDom(doc, "Restore lists what it will do", () => restoreButton(doc)?.disabled === false);
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "the restore ends", () => doc.querySelector("#app[aria-busy=false]") && !doc.querySelector('[role="dialog"]'));
+}
+
 export function markProfileConfirmed(dom: JSDOM, requests: ReturnType<typeof createPanelRequests>, name: string) {
   const profile = requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === name);
   const key = JSON.stringify((profile?.members ?? []).map((m: { kind?: string; packId: string; skillName?: string; relativePath?: string; memberId?: string }) => [m.kind ?? 'skill', m.packId, m.skillName ?? '', m.relativePath ?? '', m.memberId ?? '']).sort());

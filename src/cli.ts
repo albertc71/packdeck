@@ -29,6 +29,7 @@ import { packChoiceOption, previewPartNames, unchangedButPicked } from "./previe
 import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
+import { RestoreChanged, restorePlanLines, RestoreRun, type RestorePlan } from "./restore-plan.ts";
 
 let args: string[] = [];
 let asJson = false;
@@ -162,6 +163,11 @@ async function main(): Promise<void> {
     if (report.expected && !report.expected.passed) process.exitCode = 2;
     if (asJson) emit(report);
     else console.log(visible(formatTriggerText(report)));
+    return;
+  }
+  // Without a Packdeck folder there is nothing to restore, and opening the engine would create it.
+  if (command === "restore" && rest.includes("--dry-run") && !fs.existsSync(homesFromEnv(process.env).packdeck)) {
+    showRestorePlan(new RestoreRun(true).plan());
     return;
   }
   const engine = cliWorkerDir ? engineFromEnv(process.env, undefined, packagedWorker(cliWorkerDir)) : engineFromEnv();
@@ -1119,7 +1125,19 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "restore") {
-    const notices = engine.restore(true);
+    if (rest.includes("--dry-run")) {
+      showRestorePlan(engine.restorePlan());
+      return;
+    }
+    const pinned = flag(rest, "--hash");
+    if (pinned !== undefined && !/^[a-f0-9]{64}$/.test(pinned)) throw new PackdeckError("--hash needs the sha256 that packdeck restore --dry-run showed");
+    let notices: string[];
+    try {
+      notices = engine.restore(true, pinned === undefined ? {} : { expect: pinned });
+    } catch (error) {
+      if (error instanceof RestoreChanged) throw new PackdeckError(`${error.message} Run packdeck restore --dry-run to see it.`);
+      throw error;
+    }
     emit({ restored: true });
     for (const line of notices) console.error(line);
     return;
@@ -1285,7 +1303,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   throw new PackdeckError(COMMANDS);
 }
 
-const COMMANDS = "commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, trigger test, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, bind, use, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command";
+const COMMANDS = "commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, trigger test, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, bind, use, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. restore takes --dry-run to list what it would do first. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command";
 
 function showMcpTranslation(preview: ReturnType<typeof previewMcpTranslation>, line: (text: string) => void): void {
   line(`MCP translation: ${preview.name}`);
@@ -1477,7 +1495,8 @@ function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: 
 // What each command reads after its name: its words in order, a flag ending in = with the value after it, and a flag that
 // stands alone. use, doctor, blind-spots and trigger check their own words.
 const FORMS = new Map(Object.entries({
-  "scan, list, status, fingerprint, harnesses, native-plugins, instructions, routes, restore": "",
+  "scan, list, status, fingerprint, harnesses, native-plugins, instructions, routes": "",
+  "restore": "--dry-run --hash=",
   "installed": "--harness= --status=",
   "dedupe": "--check --fix --verify-grok",
   "loadout": "--workspace= --agent=",
@@ -1652,6 +1671,7 @@ const ONE_OF: Record<string, string[][]> = {
   "read": [["--pack", "[pack:skill]"]],
   "stage import": [["--source", "--entry"]],
   "hooks test": [["--event", "--preset"]],
+  "restore": [["--dry-run", "--hash"]],
 };
 
 // The first of each two is read only beside the second.
@@ -2333,6 +2353,12 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
   for (const warn of preview.warnings) {
     console.error(`warning: ${visible(warn)}`);
   }
+}
+
+function showRestorePlan(plan: RestorePlan): void {
+  if (asJson) return emit(plan);
+  console.log(visible(restorePlanLines(plan).join("\n")));
+  console.log(plan.changes.length ? `Nothing was changed. To restore only if this list still holds: packdeck restore --hash ${plan.sha256}` : "Nothing was changed.");
 }
 
 function emit(value: unknown): void {

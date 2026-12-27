@@ -315,7 +315,6 @@ export function Settings() {
     setFingerprintBusy(false)
   }, [busy])
   React.useEffect(() => () => { fingerprintSeq.current++ }, [])
-  const restore = React.useRef<HTMLElement>(null)
   const agentsPanel = React.useRef<HTMLElement>(null)
   React.useLayoutEffect(() => {
     if (!state.focusAgents) return
@@ -323,9 +322,6 @@ export function Settings() {
     agentsPanel.current?.scrollIntoView?.({ block: "start" })
     keep({ focusAgents: false })
   }, [state.focusAgents, keep])
-  React.useLayoutEffect(() => {
-    if (state.confirmRestore) restore.current?.scrollIntoView?.({ block: "nearest" })
-  }, [state.confirmRestore])
   return (
     <div key="settings" className="settings min-h-0 flex-1 overflow-auto px-[18px] pt-1 pb-5">
       <div className="flex max-w-[720px] flex-col gap-[18px] pt-3.5">
@@ -569,18 +565,11 @@ export function Settings() {
         </section>
           </div>
         </details>
-        <section ref={restore} className="flex flex-col gap-2">
+        <section className="flex flex-col gap-2">
           <Cap>Danger zone</Cap>
           <Card size="sm" className="gap-0 py-0 ring-destructive/30">
             <Setting title="Restore agent settings" detail="Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved Create copies. Packdeck will turn off profiles, return quarantined folders and put back the settings it changed. This also returns quarantined commands, restores installed MCP server entries, removes hooks and tool servers from generated plugins and clears their approvals. If a config file was changed by hand after Packdeck edited it, Restore reports the conflict and leaves that stash for you to review. Your library stays intact.">
-              {state.confirmRestore ? (
-                <>
-                  <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const result = await request("packdeck.restore"); set({ confirmRestore: false }); return result }, "Restoring settings")}>Confirm restore</Button>
-                  <Button variant="outline" size="sm" onClick={() => set({ confirmRestore: false })}>Cancel</Button>
-                </>
-              ) : (
-                <Button variant="destructive" size="sm" disabled={busy} onClick={() => set({ confirmRestore: true })}>Restore settings</Button>
-              )}
+              <Button variant="destructive" size="sm" disabled={busy} onClick={() => set({ restoreOpen: true })}>Restore settings</Button>
             </Setting>
           </Card>
         </section>

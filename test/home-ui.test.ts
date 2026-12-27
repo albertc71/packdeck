@@ -10,7 +10,7 @@ import { createSnapshotHolder } from "../src/snapshot-parts.ts";
 import { installStandIns } from "./agent-env.ts";
 import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
-import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
+import { chooseMenu, confirmButton, confirmProfileImpact, confirmRestore, restoreButton, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
 
 const DESKTOP = agentName("cursor");
 
@@ -755,15 +755,44 @@ test("the first screen lists every problem but skills an agent cannot see, a lis
   assert.ok(!doc.documentElement.outerHTML.includes("offline-example-"));
 });
 
+// The task: before Restore runs, the Restore window lists the person's own items it will act on, and if something
+// changes in between, Restore says so before writing.
+test("the Restore window lists what Restore will do, and says so instead of writing once that changes", async (t) => {
+  const { dir, doc, requests, refresh, button } = await setup(t);
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "matt", skill: "tdd" });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  refresh();
+  await waitForDom(doc, "Daily is on", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="profile-switch:Daily"][aria-checked="true"]'));
+  const settings = path.join(dir, "claude", "settings.json");
+  const list = () => doc.querySelector('[data-testid="restore-list"]')?.textContent ?? "";
+  button("Restore agent settings").click();
+  await waitForDom(doc, "the list", list);
+  assert.match(list(), /Profiles turned offDaily/);
+  assert.match(list(), /enabledPlugins\.pd-daily@packdeck/);
+  assert.doesNotMatch(list(), /Left as they are/);
+
+  const value = JSON.parse(fs.readFileSync(settings, "utf8")) as { enabledPlugins: Record<string, boolean> };
+  value.enabledPlugins["pd-daily@packdeck"] = false;
+  fs.writeFileSync(settings, JSON.stringify(value, null, 2) + "\n");
+  const edited = fs.readFileSync(settings, "utf8");
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "the refusal and the new list", () => /has changed since that list, so it changed nothing/.test(doc.querySelector('[role="dialog"]')!.textContent!) && /Left as they are/.test(list()));
+  assert.equal(fs.readFileSync(settings, "utf8"), edited);
+  assert.equal(requests["packdeck.snapshot"]().profiles[0].on, true);
+  assert.match(list(), /you changed it after Packdeck wrote it/);
+
+  await confirmRestore(doc);
+  assert.equal(requests["packdeck.snapshot"]().profiles[0].on, false);
+});
+
 test("Restore says settings are back only when nothing was left undone", async (t) => {
   const left = "Packdeck could not restore stashed MCP servers: the file changed";
   let trouble = true;
   const { doc, button } = await setup(t, (name, result) => (name === "packdeck.restore" && trouble ? { ...result, effects: [...result.effects, left] } : result));
   const restore = async () => {
     button("Restore agent settings").click();
-    await waitForDom(doc, "the restore dialog", () => doc.querySelector('[data-focus-key="confirm-restore"]'));
-    doc.querySelector<HTMLButtonElement>('[data-focus-key="confirm-restore"]')!.click();
-    await waitForDom(doc, "the restore ends", () => doc.querySelector("#app[aria-busy=false]") && !doc.querySelector('[role="dialog"]'));
+    await confirmRestore(doc);
   };
   await restore();
   assert.match(doc.querySelector("#messages .notice")!.textContent!, /could not restore stashed MCP servers/);

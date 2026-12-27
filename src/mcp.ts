@@ -26,6 +26,7 @@ import type {
   StashedMcpEntry,
   UnreadPackFile,
 } from "./types.ts";
+import type { RestoreRun } from "./restore-plan.ts";
 
 export const HIDDEN_VALUE = "(value hidden)";
 const STASH_FILE = "disabled-mcp.json";
@@ -2354,6 +2355,7 @@ export function restoreAllStashedMcpServers(
   homes: Homes,
   allowRoots: string[],
   beforeWrite?: (file: string) => void,
+  run?: RestoreRun,
 ): { restored: StashedMcpEntry[]; notices: string[]; effects: string[] } {
   const entries = [...loadStashedMcp(home)].reverse();
   const restored: StashedMcpEntry[] = [];
@@ -2361,39 +2363,40 @@ export function restoreAllStashedMcpServers(
   const effects: string[] = [];
 
   for (const entry of entries) {
+    const name = `tool server ${entry.serverKey}`;
+    const leave = (notice: string) => {
+      notices.push(notice);
+      run?.note("kept", name, entry.sourceFile, notice);
+    };
     try {
       assertStashMatchesResolvedSource(entry, homes, allowRoots);
       const place = resolveSafeMcpFile(entry.sourceFile, homes, allowRoots);
-      if (!fs.existsSync(place)) {
-        notices.push(`Packdeck could not restore MCP server ${entry.serverKey}: ${place} no longer exists`);
+      if (!(run?.exists(place) ?? fs.existsSync(place))) {
+        leave(`Packdeck could not restore MCP server ${entry.serverKey}: ${place} no longer exists`);
         continue;
       }
       const beforeStat = fs.lstatSync(place, { bigint: true });
       if (beforeStat.isSymbolicLink() || !beforeStat.isFile()) {
-        notices.push(`Packdeck could not restore MCP server ${entry.serverKey}: ${place} is not a regular file`);
+        leave(`Packdeck could not restore MCP server ${entry.serverKey}: ${place} is not a regular file`);
         continue;
       }
-      const currentText = fs.readFileSync(place, "utf8");
+      const currentText = run?.held(place) ?? fs.readFileSync(place, "utf8");
       const outcome =
         entry.action === "set-enabled"
           ? restoreMcpInText(currentText, entry, place, entry.serverKey, entry.format === "toml" ? "toml" : "json-opencode")
           : restoreMcpEntryInJson(currentText, entry, place);
+      if (outcome.kind !== "write") leave(outcome.notice);
+      else if (run?.dry) run.leftOut(place, outcome.nextText);
+      else guardedWriteMcpFile(entry.sourceFile, place, homes, allowRoots, currentText, beforeStat, outcome.nextText, beforeWrite);
+      if (!run?.dry) saveStashedMcp(home, loadStashedMcp(home).filter((item) => item.id !== entry.id));
       if (outcome.kind === "write") {
-        guardedWriteMcpFile(entry.sourceFile, place, homes, allowRoots, currentText, beforeStat, outcome.nextText, beforeWrite);
-      } else {
-        notices.push(outcome.notice);
-      }
-      const remaining = loadStashedMcp(home).filter((item) => item.id !== entry.id);
-      saveStashedMcp(home, remaining);
-      if (outcome.kind === "write") {
+        run?.note("returned", name, entry.sourceFile);
         restored.push(entry);
         const reload = harnessReloadLine(entry.harness);
         if (reload) effects.push(reload);
       }
     } catch (error) {
-      notices.push(
-        `Packdeck could not restore MCP server ${entry.serverKey} in ${entry.sourceFile}: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      leave(`Packdeck could not restore MCP server ${entry.serverKey} in ${entry.sourceFile}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
