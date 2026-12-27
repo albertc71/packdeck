@@ -646,7 +646,7 @@ Tags on commands in agent settings follow the command as written, including quot
 
 If a pack's hook changed since you allowed it and the plugin Packdeck wrote earlier for Claude Code, Codex or the Grok Build terminal still holds the old hook while its profile is on, `packdeck hooks` marks a matching settings hook `active-duplicate` and the Hooks page shows **Duplicate load** until the next switch or `packdeck dedupe --fix`.
 
-If [an old plugin copy in Antigravity](docs/plugin-parts.md#antigravity-copies) still runs your hook, `packdeck hooks` marks your settings hook `active-duplicate` and the Hooks page shows **Duplicate load**, even after you change or delete the pack. Antigravity's plugin setting and the hook's own `enabled` switch in the copy's `hooks.json` decide whether it runs, not the profile switch.
+If [an old plugin copy in Antigravity](docs/plugin-parts.md#antigravity-copies) still runs your hook, `packdeck dedupe --check` names that copy, `packdeck hooks` marks your settings hook `active-duplicate` and the Hooks page shows **Duplicate load**, even after you change or delete the pack, or rename or delete its profile. Antigravity's plugin setting and the hook's own `enabled` switch in the copy's `hooks.json` decide whether it runs, not the profile switch.
 
 #### Testing a hook
 
