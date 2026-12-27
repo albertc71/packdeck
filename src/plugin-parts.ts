@@ -1563,7 +1563,7 @@ export type PackParts = PluginParts[] & {
   // Each command and subagent file that could not be read or used, under every plugin root that names it, also one whose
   // manifest cannot be read, with its entry in unreadFiles.
   unreadParts: Array<{ root: string; part: UnreadPart; found: UnreadPackFile }>;
-  // All of the above as a list of one kind of part names them, each once.
+  // All of the above and the skill files that may declare hooks, each once for the part lists.
   unreadFiles: UnreadPackFile[];
 };
 
@@ -1628,7 +1628,13 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
   const configs = onePerPlace([...unreadConfigs, ...parts.flatMap((group) => group.unreadConfigs)]);
-  const places = onePerPlace([...configs, ...unmarkedLinks]);
+  // Only skill hooks run from front matter. A switch names the skill itself, so keep these warnings out of configs.
+  // A blocked plugin folder is accounted for above. Test the cached read first so Markdown is never judged as JSON.
+  const unreadSkills = pack.skills.flatMap(({ directory }) => {
+    if (reader.read(path.join(directory, "SKILL.md")) || !reader.folder(directory)) return [];
+    return reader.unreadConfig(directory, "SKILL.md", ["hook"]) ?? [];
+  });
+  const places = onePerPlace([...configs, ...unmarkedLinks, ...unreadSkills]);
   const fullPath = (place: string) => path.join(reader.filesRoot, place);
   // Two plugins of one pack can name the same command or subagent file, which is one entry in every list.
   const partFiles = new Map<string, UnreadPackFile>();
