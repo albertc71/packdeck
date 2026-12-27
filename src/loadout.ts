@@ -815,7 +815,7 @@ function hookIdentityKey(
   matcher: string | undefined,
   kind: string,
   target: string,
-  argv?: readonly string[],
+  argv?: readonly string[] | null,
   home?: HomeReader | null,
 ): string {
   const expanded = !argv && home && (kind || "command").trim().toLowerCase() === "command"
