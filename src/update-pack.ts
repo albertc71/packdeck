@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { loadApprovals } from "./approvals.ts";
 import { BUILTIN_SOURCE } from "./builtin-packs.ts";
 import { confirmImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
+import { matchesRecordedSource } from "./link-source.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
@@ -125,7 +126,7 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
   const scratch = fs.mkdtempSync(path.join(home, ".update-"));
   try {
     const next = await fetchCopy(scratch, old, network);
-    if (next.id !== id || next.source !== pack.source || (next.sourceSubpath ?? "") !== (pack.sourceSubpath ?? "") ||
+    if (next.id !== id || !matchesRecordedSource(pack, next.source) || (next.sourceSubpath ?? "") !== (pack.sourceSubpath ?? "") ||
         (pack.branch && pack.branch !== pack.defaultBranch && next.branch !== pack.branch)) throw new PackdeckError("The source changed repository, branch or folder");
     const from = packDir(scratch, id);
     const choices = selected(next, path.join(from, "files"));
