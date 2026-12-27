@@ -200,7 +200,7 @@ export interface ParsedWindowsDacl {
 
 export interface WindowsApplyDaclPlan {
   sddl: string;
-  mode: "protected" | "unprotected" | "null";
+  mode: "protected" | "unprotected";
   pureInherited: boolean;
 }
 
@@ -266,14 +266,14 @@ function parseWindowsSddlAceInherited(ace: string): boolean | null {
   return false;
 }
 
-// NTFS can add AI/AR when restoring a DACL. Keep protection and ACE order, except that a null
-// DACL grants access with or without P and must never compare equal to an empty one.
+// NTFS can add AI/AR on restore. Keep P even for null DACLs: it controls whether future folder rules apply.
 export function parseWindowsDacl(dacl: string): ParsedWindowsDacl | null {
   const trimmed = dacl.trim();
   if (!trimmed.startsWith("D:")) return null;
   const body = trimmed.slice(2);
   if (/^(?:P|AI|AR)*NO_ACCESS_CONTROL$/.test(body)) {
-    return { isNull: true, isProtected: false, aces: [], explicitAces: [], inheritedAces: [], normalized: "D:NO_ACCESS_CONTROL" };
+    const isProtected = body.includes("P");
+    return { isNull: true, isProtected, aces: [], explicitAces: [], inheritedAces: [], normalized: isProtected ? "D:PNO_ACCESS_CONTROL" : "D:NO_ACCESS_CONTROL" };
   }
   const aceStart = body.indexOf("(");
   const flags = aceStart === -1 ? body : body.slice(0, aceStart);
@@ -308,8 +308,9 @@ export function sameWindowsDacl(left: string, right: string): boolean {
 export function windowsApplyDaclPlan(desiredDacl: string): WindowsApplyDaclPlan | null {
   const parsed = parseWindowsDacl(desiredDacl);
   if (!parsed) return null;
-  if (parsed.isNull) return { sddl: "D:NO_ACCESS_CONTROL", mode: "null", pureInherited: false };
-  if (parsed.isProtected) return { sddl: `D:P${parsed.aces.join("")}`, mode: "protected", pureInherited: false };
+  if (parsed.isNull || parsed.isProtected) {
+    return { sddl: parsed.normalized, mode: parsed.isProtected ? "protected" : "unprotected", pureInherited: false };
+  }
   // Strip inherited ACEs when restoring an unprotected DACL so Windows merges live parent inheritance cleanly;
   // read-back verification then refuses if the parent's current inheritable rules no longer match desiredDacl.
   return { sddl: `D:${parsed.explicitAces.join("")}`, mode: "unprotected", pureInherited: parsed.explicitAces.length === 0 };
@@ -362,6 +363,7 @@ const { functions: a } = ffi.dlopen("advapi32.dll", {
   ConvertSecurityDescriptorToStringSecurityDescriptorW: { return: i, arguments: [p, u, u, p, p] },
   ConvertStringSecurityDescriptorToSecurityDescriptorW: { return: i, arguments: [p, u, p, p] },
   GetSecurityDescriptorDacl: { return: i, arguments: [p, p, p, p] },
+  GetSecurityDescriptorControl: { return: i, arguments: [p, p, p] },
 });
 const wide = (text) => Buffer.from(text + "\\0", "utf16le");
 const winPath = (target) => target.length >= 248 && /^[A-Za-z]:\\\\/.test(target) && !target.startsWith("\\\\\\\\?\\\\") ? "\\\\\\\\?\\\\" + target : target;
@@ -390,21 +392,30 @@ const openPlainFile = (target, access, requireSingleLink) => {
   }
 };
 const readHandleSddl = (h) => {
-  const sdBuf = Buffer.alloc(8);
+  const sdBuf = Buffer.alloc(8), daclBuf = Buffer.alloc(8);
   // SE_FILE_OBJECT (1), OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION (5).
-  const rc = a.GetSecurityInfo(h, 1, 5, null, null, null, null, sdBuf);
+  const rc = a.GetSecurityInfo(h, 1, 5, null, null, daclBuf, null, sdBuf);
   if (rc !== 0) throw winErr("GetSecurityInfo", rc);
   const sd = sdBuf.readBigUInt64LE(0);
   try {
+    // A null pointer has no ACL to stringify. Read SE_DACL_PROTECTED directly and convert just the owner.
+    let nullDacl = "";
+    if (!daclBuf.readBigUInt64LE(0)) {
+      const control = Buffer.alloc(2);
+      if (!a.GetSecurityDescriptorControl(sd, control, Buffer.alloc(4))) throw winErr("GetSecurityDescriptorControl");
+      const flags = control.readUInt16LE(0);
+      if (!(flags & 4)) throw new Error("missing DACL in security descriptor");
+      nullDacl = (flags & 0x1000) ? "D:PNO_ACCESS_CONTROL" : "D:NO_ACCESS_CONTROL";
+    }
     const strPtrBuf = Buffer.alloc(8), strLenBuf = Buffer.alloc(4);
-    if (!a.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 5, strPtrBuf, strLenBuf)) {
+    if (!a.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, nullDacl ? 1 : 5, strPtrBuf, strLenBuf)) {
       throw winErr("ConvertSecurityDescriptorToStringSecurityDescriptorW");
     }
     const strPtr = strPtrBuf.readBigUInt64LE(0);
     const chars = strLenBuf.readUInt32LE(0);
     try {
       if (!strPtr || chars === 0) throw new Error("empty security descriptor string");
-      return Buffer.from(ffi.toBuffer(strPtr, chars * 2)).toString("utf16le").replace(/\\0+$/, "");
+      return Buffer.from(ffi.toBuffer(strPtr, chars * 2)).toString("utf16le").replace(/\\0+$/, "") + nullDacl;
     } finally {
       if (strPtr) k.LocalFree(strPtr);
     }
@@ -413,9 +424,10 @@ const readHandleSddl = (h) => {
   }
 };
 const setHandleDacl = (h, sddl, mode) => {
-  if (mode === "null") {
-    // Pass PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION (0x80000004) so parent ACEs cannot re-inherit onto a null DACL.
-    const rc = a.SetSecurityInfo(h, 1, 0x80000004, null, null, null, null);
+  // DACL_SECURITY_INFORMATION with PROTECTED (0x80000000) or UNPROTECTED (0x20000000).
+  const secInfo = mode === "protected" ? 0x80000004 : 0x20000004;
+  if (sddl === "D:NO_ACCESS_CONTROL" || sddl === "D:PNO_ACCESS_CONTROL") {
+    const rc = a.SetSecurityInfo(h, 1, secInfo, null, null, null, null);
     if (rc !== 0) throw winErr("SetSecurityInfo", rc);
     return;
   }
@@ -431,8 +443,6 @@ const setHandleDacl = (h, sddl, mode) => {
     }
     const daclPtr = daclPtrBuf.readBigUInt64LE(0);
     if (!daclPtr) throw new Error("unexpected null DACL");
-    // PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION (0x80000004) or UNPROTECTED (0x20000004).
-    const secInfo = mode === "protected" ? 0x80000004 : 0x20000004;
     const rc = a.SetSecurityInfo(h, 1, secInfo, null, null, daclPtr, null);
     if (rc !== 0) throw winErr("SetSecurityInfo", rc);
   } finally {
@@ -471,10 +481,21 @@ rl.on("line", (line) => {
 rl.on("close", () => process.exit(0));
 `;
 
+// A PowerShell descriptor must report the same protection as Windows. Missing DACL text also fails closed
+// in parseWindowsSecuritySddl rather than treating an omitted list as a grant to everyone.
+const WINDOWS_PS_READ = `function Read-Security($target) {
+  $acl = Get-Acl -LiteralPath $target
+  $sddl = $acl.Sddl
+  if ($sddl -match 'NO_ACCESS_CONTROL' -and $acl.AreAccessRulesProtected -ne ($sddl -match 'D:(?:AI|AR)*P')) {
+    throw 'cannot verify null DACL protection'
+  }
+  $sddl
+}`;
+
 // Fallback for Node 22/24 without node:ffi: uses -InputFormat None with [Console]::In.ReadLine() so stdin streams
 // line-by-line without waiting for EOF; under Constrained Language Mode it emits CLM and exits immediately so callers
 // switch to CLM-safe one-shot Get-Acl reads and icacls (without /L) for locks, resets, and pure-inherited restores.
-const WINDOWS_PS_SECURITY_SCRIPT = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { 'CLM'; exit 0 }; while ($null -ne ($line = [Console]::In.ReadLine())) { if ($line.Trim() -eq '') { continue }; $req = $line | ConvertFrom-Json; $id = $req.id; try { if ($req.op -eq 'read') { $out = @(); foreach ($target in $req.targets) { $t = [string]$target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $out += (Get-Acl -LiteralPath $t).Sddl }; [Console]::Out.WriteLine("OK $id " + ($out -join "\`t")) } elseif ($req.op -eq 'set') { $t = [string]$req.target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm([string]$req.sddl, [System.Security.AccessControl.AccessControlSections]::Access); [System.IO.File]::SetAccessControl($t, $acl); [Console]::Out.WriteLine("OK $id " + (Get-Acl -LiteralPath $t).Sddl) } else { [Console]::Out.WriteLine("ERR $id unknown op") } } catch { $msg = ("$_" -replace "[\\r\\n]+", ' ').Trim(); [Console]::Out.WriteLine("ERR $id $msg") }; [Console]::Out.Flush() }`;
+const WINDOWS_PS_SECURITY_SCRIPT = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { 'CLM'; exit 0 }; ${WINDOWS_PS_READ}; while ($null -ne ($line = [Console]::In.ReadLine())) { if ($line.Trim() -eq '') { continue }; $req = $line | ConvertFrom-Json; $id = $req.id; try { if ($req.op -eq 'read') { $out = @(); foreach ($target in $req.targets) { $t = [string]$target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $out += (Read-Security $t) }; [Console]::Out.WriteLine("OK $id " + ($out -join "\`t")) } elseif ($req.op -eq 'set') { $t = [string]$req.target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm([string]$req.sddl, [System.Security.AccessControl.AccessControlSections]::Access); [System.IO.File]::SetAccessControl($t, $acl); [Console]::Out.WriteLine("OK $id " + (Read-Security $t)) } else { [Console]::Out.WriteLine("ERR $id unknown op") } } catch { $msg = ("$_" -replace "[\\r\\n]+", ' ').Trim(); [Console]::Out.WriteLine("ERR $id $msg") }; [Console]::Out.Flush() }`;
 
 export function windowsSecurityBackendCommand(nodePath = nodeWithFfi()): WindowsSecurityBackendCommand {
   const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
@@ -497,7 +518,7 @@ export function windowsSecurityBackendCommand(nodePath = nodeWithFfi()): Windows
 // One-shot CLM-safe Get-Acl reader used only when PowerShell reports Constrained Language Mode without node:ffi.
 export function windowsSecurityClmReadCommand(targets: string[]): { file: string; args: string[]; env: NodeJS.ProcessEnv } {
   const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-  const script = "$ErrorActionPreference = 'Stop'; foreach ($target in $env:PACKDECK_SECURITY_PATHS -split \"`n\") { (Get-Acl -LiteralPath $target).Sddl }";
+  const script = `${WINDOWS_PS_READ}; $ErrorActionPreference = 'Stop'; foreach ($target in $env:PACKDECK_SECURITY_PATHS -split "\`n") { Read-Security $target }`;
   return {
     file: path.join(systemRoot, "System32", "WindowsPowerShell\\v1.0\\powershell.exe"),
     args: ["-NoProfile", "-NonInteractive", "-Command", script],
@@ -876,7 +897,7 @@ function setWindowsDacl(
   file: string,
   target: string,
   sddl: string,
-  mode: "protected" | "unprotected" | "null",
+  mode: WindowsApplyDaclPlan["mode"],
   action: string,
   clmFallback?: () => { owner: string; dacl: string },
 ): { owner: string; dacl: string } {
@@ -955,7 +976,7 @@ export function applyWindowsAcl(file: string, target: string, access: SettingsAc
   if (ownerMatches && plan.mode === "unprotected") {
     const saved = parseWindowsDacl(access.acl);
     const actual = parseWindowsDacl(result.dacl);
-    if (saved && actual && !actual.isProtected && !actual.isNull &&
+    if (saved && actual && !saved.isNull && !actual.isProtected && !actual.isNull &&
         actual.explicitAces.join("") === saved.explicitAces.join("") &&
         actual.inheritedAces.join("") !== saved.inheritedAces.join("")) {
       throw new Error(`The inherited access rules on ${file} differ from the rules its folder now supplies. To use the folder’s current rules, reset inheritance on the file and try again.`);

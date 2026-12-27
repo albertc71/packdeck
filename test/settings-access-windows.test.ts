@@ -33,7 +33,7 @@ import { plainFolder } from "./scratch-folder.ts";
 // files already exist, in the installed app and the Microsoft Store app, and each file keeps its access rules.
 //
 // The plan must preserve every explicit and inherited entry and the protection state, ignoring AI/AR metadata.
-// A null DACL grants access with or without P; an empty DACL denies access. Neither is a private staging lock.
+// Null DACLs grant access now, but only the unprotected form can inherit later. An empty DACL denies access.
 
 const matt = fileURLToPath(new URL("./fixtures/matt", import.meta.url));
 const USER_SID = "S-1-5-21-1639116603-2414839417-4048854061-1001";
@@ -56,12 +56,8 @@ function pick<T>(rng: () => number, items: readonly T[]): T {
 
 // Independent simulated Windows NTFS DACL application (does not reuse parseWindowsDacl or windowsApplyDaclPlan):
 // protected writes replace the DACL with SE_DACL_PROTECTED (+ AI); unprotected writes merge explicit ACEs with the
-// parent directory's inheritable ACEs and mark the header AI; null DACL writes D:NO_ACCESS_CONTROL.
-function simulateNtfsApply(plan: { sddl: string; mode: "protected" | "unprotected" | "null" }, parentInheritedAces: string[]): string {
-  if (plan.mode === "null") {
-    assert.equal(plan.sddl, "D:NO_ACCESS_CONTROL");
-    return "D:NO_ACCESS_CONTROL";
-  }
+// parent directory's inheritable ACEs and mark the header AI.
+function simulateNtfsApply(plan: { sddl: string; mode: "protected" | "unprotected" }, parentInheritedAces: string[]): string {
   const aceBody = plan.sddl.replace(/^D:P?/, "");
   if (plan.mode === "protected") {
     assert.ok(plan.sddl.startsWith("D:P"));
@@ -96,14 +92,21 @@ test("property test (seed 20261226): Windows DACL plans preserve protection and 
   for (let i = 0; i < cases; i++) {
     const kind = i % 20 === 0 ? "null" : rng() < 0.45 ? "protected" : "unprotected";
     if (kind === "null") {
-      const nullSddl = i % 40 === 0 ? "D:NO_ACCESS_CONTROL" : "D:PNO_ACCESS_CONTROL";
-      const plan = windowsApplyDaclPlan(nullSddl)!;
-      assert.deepEqual(plan, { sddl: "D:NO_ACCESS_CONTROL", mode: "null", pureInherited: false });
-      const applied = simulateNtfsApply(plan, ["(A;ID;FA;;;SY)"]);
-      assert.equal(sameWindowsDacl(applied, nullSddl), true);
-      assert.equal(sameWindowsDacl(applied, "D:"), false);
-      assert.equal(sameWindowsDacl(applied, "D:P"), false);
-      assert.equal(isWindowsOwnerOnlyProtectedSddl(nullSddl, USER_SID), false);
+      const protectedList = i % 40 !== 0;
+      const flags = protectedList ? pick(rng, protectedFlags) : pick(rng, unprotectedFlags);
+      const original = `D:${flags}NO_ACCESS_CONTROL`;
+      const expected = protectedList ? "D:PNO_ACCESS_CONTROL" : "D:NO_ACCESS_CONTROL";
+      const flipped = protectedList ? "D:NO_ACCESS_CONTROL" : "D:PNO_ACCESS_CONTROL";
+      assert.equal(sameWindowsDacl(original, flipped), false, `case ${i}: flipped protection on null DACL`);
+      assert.equal(settingsAccessEqual({ acl: original, winOwner: USER_SID }, { acl: flipped, winOwner: USER_SID }), false);
+      assert.equal(parseWindowsDacl(original)?.isProtected, protectedList);
+      assert.deepEqual(windowsApplyDaclPlan(original), {
+        sddl: expected, mode: protectedList ? "protected" : "unprotected", pureInherited: false,
+      });
+      assert.equal(sameWindowsDacl(original, expected), true);
+      assert.equal(sameWindowsDacl(original, "D:"), false);
+      assert.equal(sameWindowsDacl(original, "D:P"), false);
+      assert.equal(isWindowsOwnerOnlyProtectedSddl(original, USER_SID), false);
       continue;
     }
 
@@ -270,8 +273,9 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
           entry.dacl = "D:PAI(A;;FA;;;" + entry.owner + ")";
         } else if (st.mode === "drift-parent" || (st.mode === copy && req.mode === "unprotected")) {
           entry.dacl = "D:AI(A;ID;FA;;;SY)(A;ID;FR;;;WD)";
-        } else if (req.mode === "null") {
-          entry.dacl = "D:NO_ACCESS_CONTROL";
+        } else if (req.sddl.endsWith("NO_ACCESS_CONTROL")) {
+          const protect = req.mode === "protected";
+          entry.dacl = protect !== (st.mode === "flip-null") ? "D:PNO_ACCESS_CONTROL" : "D:NO_ACCESS_CONTROL";
         } else if (req.mode === "protected") {
           entry.dacl = "D:PAI" + req.sddl.replace(/^D:P?/, "");
         } else {
@@ -325,7 +329,8 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
     { name: "protected custom readers", dacl: `D:PAI(A;;FR;;;BU)(A;;FA;;;${USER_SID})` },
     { name: "mixed explicit + inherited", dacl: `D:AI(A;;FR;;;BU)${parentInherited}` },
     { name: "explicit deny + inherited", dacl: `D:AI(D;;0x6;;;BU)${parentInherited}` },
-    { name: "null DACL", dacl: "D:NO_ACCESS_CONTROL" },
+    { name: "unprotected null DACL", dacl: "D:NO_ACCESS_CONTROL" },
+    { name: "protected null DACL", dacl: "D:PNO_ACCESS_CONTROL" },
   ];
   for (const shape of shapes) {
     writeState({
@@ -338,6 +343,10 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
     applyWindowsAcl(targetWithUnicode, target, { acl: shape.dacl, winOwner: USER_SID });
     const restored = settingsAclOps.readWindowsSecurity([target])[0];
     assert.equal(sameWindowsDacl(restored.dacl, shape.dacl), true, `${shape.name}: ${restored.dacl} vs ${shape.dacl}`);
+    if (shape.dacl.endsWith("NO_ACCESS_CONTROL")) {
+      writeState({ [target]: locked }, "flip-null");
+      assert.throws(() => applyWindowsAcl(targetWithUnicode, target, { acl: shape.dacl, winOwner: USER_SID }), /could not verify preserved/);
+    }
   }
 
   writeState({ [target]: { owner: USER_SID, dacl: `D:PAI(A;;FA;;;${USER_SID})` } });
