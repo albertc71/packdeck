@@ -12,7 +12,7 @@ The panel's page is in `src/panel`. It has no Node access and loads only its own
 
 ## Run and build
 
-The end-to-end tests also import the engine directly from source. Run `npm ci` in the repository root first for its SVG reader. Then, from this folder:
+The end-to-end tests also import the engine directly from source. Run `npm ci` in the repository root first for its SVG and TOML readers. Then, from this folder:
 
 ```text
 npm install

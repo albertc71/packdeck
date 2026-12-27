@@ -2,7 +2,7 @@
 
 Packdeck's own code is under the MIT License in [LICENSE](LICENSE). This file lists the parts of Packdeck that come from other people, each under its own license, and the trademarks Packdeck shows.
 
-The `packdeck` command uses saxes and xmlchars to parse SVG logos. The desktop app's installers bundle the parts below. Packages used only to build or test Packdeck are not bundled into the installers, so they are not listed.
+The `packdeck` command uses saxes and xmlchars to parse SVG logos and smol-toml to read Grok Build plugin settings. The desktop app's installers bundle the parts below. Packages used only to build or test Packdeck are not bundled into the installers, so they are not listed.
 
 ## Copied source code
 
@@ -42,6 +42,7 @@ The `packdeck` command uses saxes and xmlchars to parse SVG logos. The desktop a
 | [scheduler](https://github.com/facebook/react) | 0.28.0 | MIT | Copyright (c) Meta Platforms, Inc. and affiliates |
 | [use-sync-external-store](https://github.com/facebook/react) | 1.7.0 | MIT | Copyright (c) Meta Platforms, Inc. and affiliates |
 | [reselect](https://github.com/reduxjs/reselect) | 5.3.0 | MIT | Copyright (c) 2015-2018 Reselect Contributors |
+| [smol-toml](https://github.com/squirrelchat/smol-toml) | 1.9.1 | BSD-3-Clause | Copyright (c) Squirrel Chat et al., All rights reserved. |
 | [saxes](https://github.com/lddubeau/saxes) | 6.0.0 | ISC | Copyright (c) Contributors; Copyright (c) Isaac Z. Schlueter and Contributors |
 | [tailwindcss](https://github.com/tailwindlabs/tailwindcss) (its base styles in `ui.css`) | 4.3.5 | MIT | Copyright (c) Tailwind Labs, Inc. |
 | [tw-animate-css](https://github.com/Wombosvideo/tw-animate-css) (its styles in `ui.css`) | 1.4.0 | MIT | Copyright (c) 2025 Wombosvideo |
@@ -67,6 +68,35 @@ The desktop app draws the logos of the AI coding agents it works with, in `deskt
 The two-person icon for the shared `~/.agents/skills` folder and the folder icon for custom folders are Packdeck's own drawings.
 
 ## License texts
+
+### BSD 3-Clause License (smol-toml)
+
+```text
+Copyright (c) Squirrel Chat et al., All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ### MIT License
 
