@@ -57,30 +57,14 @@ function argumentsIn(shell: string, lines: string[], file: string): string[][] {
 
 const LEGACY = "$PSNativeCommandArgumentPassing = 'Legacy'; ";
 
-// The words a Windows program is started with by a command written for Codex, where double quotes stand only in '""'.
-// PowerShell reads '' inside a single-quoted word as one quote, and nothing else there as syntax. 7.3 and later pass each
-// word on as it is, unless told Legacy: then, and before 7.3, they join the words into one line that the program splits.
-// Windows PowerShell 5.1 does not double the backslashes before a quote it adds.
-function startedWith(command: string, version: "5.1" | "7.2" | "7.3"): string[] {
+// The words PowerShell starts a program with from a command written for Codex. It reads '' inside a single-quoted word as
+// one quote, and nothing else there as syntax. Before 7.3, and later when told Legacy, it leaves an empty word out and
+// passes '""' on as an empty one. Every other word arrives as it is, since a hook is left out for Codex when a word holds
+// a double quote, or holds a space and ends in a backslash.
+function startedWith(command: string, version: "before 7.3" | "7.3"): string[] {
   const legacy = command.startsWith(LEGACY);
   const words = [...command.slice((legacy ? LEGACY : "").length + "& ".length).matchAll(/'((?:[^']|'')*)'(?: |$)/g)].map((word) => word[1].replaceAll("''", "'"));
-  if (version === "7.3" && !legacy) return words;
-  const line = words.map((word) => (/\s/.test(word) ? `"${word}${version === "5.1" ? "" : /\\*$/.exec(word)![0]}"` : word)).join(" ");
-  const got: string[] = [];
-  let word: string | null = null, quoted = false;
-  // A program reads two backslashes before a double quote as one, and one more makes the quote text.
-  for (const [, slashes, mark] of line.matchAll(/(\\*)([^\\]|$)/g)) {
-    if (mark === '"') {
-      word = (word ?? "") + "\\".repeat(slashes.length >> 1) + (slashes.length % 2 ? mark : "");
-      if (slashes.length % 2 === 0) quoted = !quoted;
-    } else if (quoted || /[^ \t]/.test(mark)) word = (word ?? "") + slashes + mark;
-    else {
-      if (slashes) word = (word ?? "") + slashes;
-      if (word !== null) got.push(word);
-      word = null;
-    }
-  }
-  return word === null ? got : [...got, word];
+  return version === "7.3" && !legacy ? words : words.filter((word) => word !== "").map((word) => (word === '""' ? "" : word));
 }
 
 // Formal verification (bounded check). The rule: a hook Packdeck agrees to switch on gives its program, in every form
@@ -122,7 +106,7 @@ test("bounded check: a hook that can be switched on gives its program the argume
   for (const [index, text] of kept.entries()) {
     const windows = given.get(text)!.windows;
     assert.equal(windows === undefined, wanted[index].some((word) => word.includes('"') || (/\s/.test(word) && word.endsWith("\\"))), `echo ${text}: left out for Codex on Windows`);
-    if (windows !== undefined) for (const version of ["5.1", "7.2", "7.3"] as const) assert.deepEqual(startedWith(windows, version), [echo, ...wanted[index]], `echo ${text}: Codex on Windows in PowerShell ${version}`);
+    if (windows !== undefined) for (const version of ["before 7.3", "7.3"] as const) assert.deepEqual(startedWith(windows, version), [echo, ...wanted[index]], `echo ${text}: Codex on Windows in PowerShell ${version}`);
   }
 });
 
