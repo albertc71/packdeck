@@ -28,7 +28,8 @@ export function SendProgress({ sending, onCancel, children }: { sending: Sending
   const { state: { revealSend }, keep } = usePanel()
   const progress = React.useRef<HTMLDivElement>(null)
   // The thread loads after navigation. Reveal its Send once, leaving room below for the question or live text,
-  // without focusing a choice or pulling the reader back on subsequent status updates.
+  // without focusing a choice or pulling the reader back on subsequent status updates. scroll-mt-3.5 matches the
+  // pane's top padding and keeps the top edge clear when scrollTop rounds a fractional offset to whole pixels.
   React.useLayoutEffect(() => {
     if (revealSend !== sending.send) return
     progress.current?.scrollIntoView?.({ block: "start", inline: "nearest" })
@@ -38,7 +39,7 @@ export function SendProgress({ sending, onCancel, children }: { sending: Sending
   React.useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
   const seconds = Math.max(0, Math.floor((now - sending.startedAt) / 1000))
   return (
-    <div ref={progress} role="status" aria-label="Send progress" className="flex flex-wrap items-center gap-2.5 rounded-md bg-muted px-3 py-2 text-xs">
+    <div ref={progress} role="status" aria-label="Send progress" className="flex scroll-mt-3.5 flex-wrap items-center gap-2.5 rounded-md bg-muted px-3 py-2 text-xs">
       <Spinner className="size-4" />
       <span className="min-w-0 flex-1">
         <b className="font-semibold">{`Sending to ${sending.label}`}</b>

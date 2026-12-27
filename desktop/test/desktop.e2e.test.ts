@@ -6802,7 +6802,7 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   const context = app.page.context();
   const reopenBy = async (act: () => Promise<unknown>): Promise<Page> => {
     const [next] = await Promise.all([context.waitForEvent("page"), act()]);
-    await next.waitForSelector('#app[aria-busy="false"] #content button');
+    await next.waitForSelector('#app[aria-busy="false"] #content [aria-label="Send progress"]');
     return next;
   };
   const closeToTray = async (page: Page) => {
@@ -6820,7 +6820,8 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
     }));
     assert.ok(visible, `${name} must be fully visible on arrival without scrolling`);
   };
-  const questionOnArrival = async (question: Locator) => {
+  const questionOnArrival = async (page: Page, question: Locator) => {
+    await onArrival(page.locator('[aria-label="Send progress"]'), "Send progress");
     for (const name of ["Allow", "Reject"]) await onArrival(question.getByRole("button", { name, exact: true }), name);
     await onArrival(question, "The permission question and its detail");
     assert.equal(await question.locator("button:focus").count(), 0, "no permission choice takes focus");
@@ -6854,7 +6855,7 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   assert.equal(await page2.locator('[aria-label="Live reply"]').textContent(), '{"selection":["S1"],');
   await page2.locator('[aria-label="Send progress"]').getByText(/Waiting for your answer/).waitFor();
   await settled(page2);
-  await questionOnArrival(question1);
+  await questionOnArrival(page2, question1);
   await shot(page2, "tray-reopened-permission");
 
   await question1.getByRole("button", { name: "Reject" }).click();
@@ -6887,7 +6888,7 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   await question2.waitFor({ timeout: 30_000 });
   assert.match((await question2.textContent())!, /Antigravity asks: Edit skill file/);
   await settled(page3);
-  await questionOnArrival(question2);
+  await questionOnArrival(page3, question2);
   await shot(page3, "tray-notification-permission");
   await question2.getByRole("button", { name: "Allow" }).click();
   await page3.getByRole("button", { name: "Save profile", exact: true }).and(page3.locator(":not([disabled])")).waitFor({ timeout: 30_000 });
