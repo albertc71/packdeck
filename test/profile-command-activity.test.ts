@@ -414,3 +414,55 @@ test("command switch preview respects existing plugins, protected folders and fu
     assert.deepEqual(current(), expected.map((a) => `${a}:Notes:draft-notes`), where);
   }
 });
+
+// An installed index may outlive the profile membership, but its source must still explain the published filename.
+test("a cached command cannot transfer its delivery to an unrelated installed or library source ID", (t) => {
+  const { engine, homes, slug, market, current } = notes(t);
+  const pack = path.join(homes.userHome!, "meetings");
+  fs.mkdirSync(path.join(pack, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(pack, ".claude-plugin/plugin.json"), JSON.stringify({ name: "meetings", commands: ["./templates/"] }));
+  fs.mkdirSync(path.join(pack, "templates"));
+  fs.writeFileSync(path.join(pack, "templates/minutes.md"), "Record the attendees.\n");
+  fs.writeFileSync(path.join(homes.grok, "commands/minutes.md"), "List open questions.\n");
+  engine.addToProfile("Notes", engine.add(pack).id);
+  const minutes = engine.commands().filter((c) => c.name === "minutes");
+  assert.equal(minutes.length, 2);
+  const folder = path.join(homes.codex, "plugins/cache/packdeck", slug, "local");
+  fs.cpSync(market, folder, { recursive: true });
+  const index = path.join(folder, COMMANDS_RECORD);
+  const { commands } = JSON.parse(fs.readFileSync(index, "utf8"));
+  const draft = commands.find((row: { file: string }) => row.file === "commands/draft-notes.md");
+  assert.deepEqual(current().filter((c) => c.startsWith("codex:")), ["codex:Notes:draft-notes", "codex:Notes:minutes"]);
+  for (const { id } of minutes) {
+    fs.writeFileSync(index, JSON.stringify({ commands: [{ ...draft, id }] }));
+    const row = engine.readCommand(id).command;
+    assert.ok(!row.activeHarnesses?.includes("codex"), id);
+    assert.match(row.states[0].detail!, /unverified.*Codex/, id);
+    assert.deepEqual(current().filter((c) => c.startsWith("codex:")), [], id);
+  }
+});
+
+// A Loadout scan checks each protected Grok tree once, regardless of how many switches it previews.
+test("Grok switch previews share one folder check per Loadout read", (t) => {
+  const { engine, grok } = notes(t);
+  engine.off("Notes");
+  for (const name of ["Meeting", "Release"]) {
+    engine.createProfile(name);
+    engine.addToProfile(name, "notes");
+  }
+  fs.mkdirSync(grok, { recursive: true });
+  const foreign = path.join(fs.realpathSync.native(grok), "README.md");
+  fs.writeFileSync(foreign, "Personal meeting notes.\n");
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+    if (args[0] === foreign) reads++;
+    return read(...args);
+  });
+  const projected = () => engine.loadout().agents.find((a) => a.harness === "grok")!.profileImpacts
+    .filter((p) => p.deltaLoadedCount > 0).map((p) => p.name).sort();
+  assert.deepEqual(projected(), ["Meeting", "Release"]);
+  assert.equal(reads, 1);
+  fs.rmSync(grok, { recursive: true });
+  assert.deepEqual(projected(), ["Meeting", "Notes", "Release"]);
+});

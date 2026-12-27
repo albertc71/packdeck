@@ -1966,6 +1966,10 @@ function unreadSkillFilesWhat(skill: SkillRecord, count: number): string {
   return `${count === 1 ? "a file" : `${count} files`} of the skill ${skill.name}`;
 }
 
+export function publishedCommandName(subRel: string): string {
+  return `${subRel.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
+}
+
 // One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
 // .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
 // .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
@@ -2582,7 +2586,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       }
       const subRel = member.relativePath.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
       const cmdName = subRel.replace(/\.md$/i, "");
-      const partName = `${subRel.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
+      const partName = publishedCommandName(subRel);
       const bytes = textFor(null, null, rawBytes, `the command ${cmdName}`, member.packId, false, off);
       if (!bytes) continue;
       if (taken.command.has(partName.toLowerCase())) {
@@ -3392,6 +3396,10 @@ export function profileFilePreview(home: string, homes: Homes, profiles: Profile
   const next = settingsAfterSwitches(home, options, state, packs, switches, mode);
   const { bySlug, claudePdSlugs } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, mode, next);
   const takeovers = discoverTakeovers(options.homes, packs);
+  // Grok decides each on slug independently. Audit existing folders once, not once per candidate switch.
+  const grok = !options.homes.inactiveAgents?.includes("grok") && isFolder(homes.grok)
+    ? draftGrokEnabled(options, state, profiles.map((p) => ({ ...p, on: true })), claudePdSlugs)
+    : new Map<string, boolean>();
   return (profile: Profile): ProfileFilePreview => {
     const files = new Map<string, Buffer>();
     const slug = pluginSlug(profile.name);
@@ -3400,7 +3408,7 @@ export function profileFilePreview(home: string, homes: Homes, profiles: Profile
     writeProfilePlugin(home, on, packs, approvals, inventory, files, undefined, undefined, home, undefined, switches, undefined, bySlug.get(slug), undefined, homes, options.allowRoots);
     const enabled: ProfileFilePreview["enabled"] = (agent) => {
       if (options.homes.inactiveAgents?.includes(agent)) return false;
-      if (agent === "grok") return isFolder(homes.grok) && draftGrokEnabled(options, state, switched, claudePdSlugs).get(slug) === true;
+      if (agent === "grok") return grok.get(slug) === true;
       return desiredPlugins(agent, switched, takeovers, settings.singleSkillSwitch === "on").get(`${slug}@packdeck`) === true;
     };
     return { files, enabled };

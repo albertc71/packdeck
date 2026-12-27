@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse, type TomlTable } from "smol-toml";
 import { codexVersion } from "./dedupe.ts";
-import { grokCustodyOf, type ProfileFilePreview, publishedPluginReader, sameCustody } from "./apply.ts";
+import { grokCustodyOf, type ProfileFilePreview, publishedCommandName, publishedPluginReader, sameCustody } from "./apply.ts";
 import { installedCommandRoots, missingPlainly, pluginSlug, readPlain, realPath, resolveHarnessHomes, routeLeaf } from "./paths.ts";
 import { COMMANDS_RECORD, commandSkillName, SOURCE_LIMITS } from "./plugin-parts.ts";
 import { isWholePackMember } from "./store.ts";
@@ -13,7 +13,7 @@ const recipients = ["claude", "codex", "grok"] as const;
 type Recipient = typeof recipients[number];
 type ReadFile = (file: string) => Buffer | undefined;
 export type ProfileCommand = { id: string; packId: string; name: string; file: string; commandHash: string; bytes: Buffer };
-type RetainedSource = (id: string) => string | undefined;
+type RetainedSource = (id: string, command: string) => string | undefined;
 type Receive = (agent: Recipient, command: ProfileCommand) => void;
 type Unverified = (agent: Recipient, id?: string) => void;
 
@@ -117,7 +117,7 @@ function grokReader(homes: Homes, home: string, slug: string): ReadFile {
 
 // Only the publisher's record binds a command to the pack or individual member that won its name.
 // In particular, two selected commands can have identical names and bytes but only one record.
-function commandRows(profile: Profile, bytes: Buffer, retained?: RetainedSource) {
+function commandRows(profile: Profile, bytes: Buffer, unverified: Unverified, retained?: RetainedSource) {
   const { commands } = JSON.parse(bytes.toString("utf8")) as {
     commands: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string }[];
   };
@@ -127,20 +127,24 @@ function commandRows(profile: Profile, bytes: Buffer, retained?: RetainedSource)
         || row.file.includes("\0") || row.file.split(/[\\/]/).some((part) => !part || part === "." || part === "..")) {
       throw new Error("Invalid command record");
     }
+    if (retained) {
+      const packId = retained(row.id, row.file.slice("commands/".length));
+      if (!packId) unverified("codex", row.id);
+      return packId ? [{ ...row, packId }] : [];
+    }
     const member = profile.members.find((m) => {
       if (m.kind === "command" && m.memberId) return m.memberId === row.id;
       if (!row.id.startsWith(`library:${m.packId}:`)) return false;
       return isWholePackMember(m) || (m.kind === "command" && m.memberName?.toLowerCase() === row.file.slice("commands/".length, -3).toLowerCase());
     });
-    const packId = member?.packId ?? retained?.(row.id);
-    return packId ? [{ ...row, packId }] : [];
+    return member ? [{ ...row, packId: member.packId }] : [];
   });
 }
 
 function copies(profile: Profile, agent: Recipient, read: ReadFile, receive: Receive, unverified: Unverified, retained?: RetainedSource): void {
   const record = read(COMMANDS_RECORD);
   if (!record) return;
-  const rows = commandRows(profile, record, retained);
+  const rows = commandRows(profile, record, unverified, retained);
   if (!rows.length) return;
   const manifest = agent === "grok" ? "plugin.json" : `.${agent}-plugin/plugin.json`;
   const definition = read(manifest);
@@ -182,9 +186,21 @@ function copies(profile: Profile, agent: Recipient, read: ReadFile, receive: Rec
 export function commandPublications(homes: Homes, home: string, packs: PackRecord[]) {
   const sources = installedCommandRoots(homes);
   // A failed reinstall leaves Codex on the old version, even after the last command member was removed.
-  const retained: RetainedSource = (id) => id.startsWith("library:")
-    ? packs.find((pack) => id.startsWith(`library:${pack.id}:`))?.id
-    : sources.find((source) => id.startsWith(`${source.rootId}:command:`))?.packId;
+  const retained: RetainedSource = (id, command) => {
+    if (id.startsWith("library:")) {
+      const pack = packs.find((item) => id.startsWith(`library:${item.id}:`));
+      if (!pack) return undefined;
+      // A manifest may name a file or its containing folder. Only the prefix above that folder can disappear.
+      const relative = id.slice(`library:${pack.id}:`.length);
+      const separator = relative.indexOf(":");
+      const file = relative.slice(separator + 1);
+      return separator > 0 && (file === command || file.endsWith(`/${command}`)) ? pack.id : undefined;
+    }
+    const source = sources.find((item) => id.startsWith(`${item.rootId}:command:`));
+    if (!source) return undefined;
+    const file = id.slice(`${source.rootId}:command:`.length);
+    return /\.md$/i.test(file) && publishedCommandName(file) === command ? source.packId : undefined;
+  };
   const settings = new Map<Recipient, (slug: string) => boolean>();
   return (profile: Profile, receive: Receive, unverified: Unverified) => {
     if (!profile.on) return;
