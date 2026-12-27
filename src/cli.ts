@@ -1229,7 +1229,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     console.log(`Read-only global instructions and modular rules (${report.summary.globalFound}/${report.summary.globalExpected} global, ${report.summary.rulesFound} rules, ${report.summary.totalBytes} bytes, ~${report.summary.totalEstimatedTokens} tokens)`);
     for (const f of report.files) {
-      const status = !f.exists ? "missing" : !f.readable ? "unreadable" : `${f.bytes} B · ~${f.estimatedTokens} tok`;
+      const status = !f.exists && f.warnings.length === 0 ? "missing" : !f.readable ? "unreadable" : `${f.bytes} B · ~${f.estimatedTokens} tok`;
       const tools = f.overriddenBy
         ? `overridden by ${f.overriddenBy}`
         : f.loadedBy.length > 0

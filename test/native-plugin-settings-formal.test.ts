@@ -79,6 +79,7 @@ test("linked native plugin settings distinguish a failed read from a known outsi
         try {
           const report = scanNativePlugins(homes);
           assert.deepEqual(report.warnings, state.warning ? [state.warning] : [], context);
+          assert.equal(report.incomplete, state.warning ? true : undefined, `${context}: incomplete`);
           assert.deepEqual(report.plugins.map(({ id }) => id), state.warning ? [] : [plugin], context);
         } finally {
           reopen?.();

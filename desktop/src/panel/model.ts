@@ -11,7 +11,7 @@ import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES, oldAgentNames } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
-import { count, followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
+import { count, followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, profileActivity, readerless, restorable, skillSwitchText } from "./hub-shared"
 export { followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText }
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
@@ -94,7 +94,8 @@ export type Pack = {
   }
 }
 export type Member = { packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }
-export type Profile = { name: string; on: boolean; members: Member[] }
+export type SkillOmission = ReturnType<typeof import("../../../src/apply").profileOmissions>[number]
+export type Profile = { name: string; on: boolean; members: Member[]; leftOut?: SkillOmission[] }
 export type BindingView = { directory: string; profile: string; updatedAt: string; exists: boolean; profileExists: boolean; active: boolean }
 export type Clash = { name: string; profiles: string[]; kind?: ProfileMemberKind }
 export type Snapshot = {
@@ -369,6 +370,8 @@ export type CatalogSkill = {
   canToggle: boolean
   isOn: boolean
   activeInProfile?: boolean
+  omissions?: (SkillOmission & { profile: string })[]
+  missingFor?: HarnessId[]
   hasExternalOff: boolean
   tags: string[]
   // How many copies the main switch turns on or off: see switchedCopies.
@@ -524,10 +527,7 @@ export function buildCatalogSkills(
         isSymlink: Boolean(skill.isSymlink),
         canToggle: !pack.libraryOnly && !skill.system,
         isOn,
-        activeInProfile: isOn && profiles.some((profile) => profile.on && profile.members.some((member) =>
-          (!member.kind || member.kind === "skill") && member.packId === pack.id &&
-          (!member.skillName || member.skillName === skill.name) &&
-          (!member.relativePath || member.relativePath === skill.relativePath))),
+        ...(isOn ? profileActivity(profiles, skill) : { activeInProfile: false }),
         hasExternalOff: grokSettings === "off-external",
         tags: tagsMap[key] ?? [],
         copies: switchedCopies(pack, skill.name),

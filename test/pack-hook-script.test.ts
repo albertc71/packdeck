@@ -108,13 +108,15 @@ test("Source and Capability reach read the pack script a hook runs, behind an in
   }
 });
 
-test("Source shows no script for a pack's hook that names a file outside its pack or starts a compiled program", (t) => {
-  const { panel, hooks, files } = openPack(t, (pack) => {
-    plugin(pack, [`node "${ROOT}/../outside.mjs"`, `"${ROOT}/bin/guard"`]);
+test("Source shows no script for a pack's hook that names a file outside its pack, also through the home folder, or starts a compiled program", (t) => {
+  const commands = [`node "${ROOT}/../outside.mjs"`, "node ~/.claude/hooks/mine.mjs", 'node "$HOME/.claude/hooks/mine.mjs"', `"${ROOT}/bin/guard"`];
+  const { home, panel, hooks, files } = openPack(t, (pack) => {
+    plugin(pack, commands);
     write(path.join(pack, "bin", "guard"), "\x7fELF\x02\x01\x01\0\0");
   });
   write(path.join(files, "..", "outside.mjs"), "export const secret = 1;\n");
-  assert.equal(hooks().length, 2);
+  write(path.join(home, ".claude", "hooks", "mine.mjs"), "export const secret = 1;\n");
+  assert.equal(hooks().length, commands.length);
   for (const { id, command } of hooks()) {
     const { scriptPath, scriptContent } = panel["packdeck.hooks.read"]({ id });
     assert.deepEqual({ scriptPath, scriptContent }, { scriptPath: undefined, scriptContent: undefined }, command);

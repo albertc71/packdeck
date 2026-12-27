@@ -13,7 +13,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
-import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
+import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import type { DiscoverOptions } from "./skills.ts";
@@ -268,13 +268,10 @@ function scanAgentDir(
   }
 }
 
-function scanCodexInlineAgents(codexHome: string, records: AgentRecord[]): void {
-  const configFile = path.join(codexHome, "config.toml");
+function scanCodexInlineAgents(configFile: string, records: AgentRecord[]): void {
   let text: string;
   try {
-    const stat = fs.statSync(configFile);
-    if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) return;
-    text = fs.readFileSync(configFile, "utf8");
+    text = readBoundedFile(configFile, MAX_SCAN_FILE_BYTES).toString("utf8");
   } catch {
     return;
   }
@@ -537,7 +534,12 @@ export function scanAgents(homes: Homes, home: string, { unopened }: Pick<Discov
     records,
     unopened,
   });
-  scanCodexInlineAgents(homes.codex, records);
+  const codexConfig = path.join(homes.codex, "config.toml");
+  try {
+    scanCodexInlineAgents(codexConfig, records);
+  } catch (error) {
+    throw new PackdeckError(`${codexConfig}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 
   scanAgentDir(path.join(homes.gemini, "agents"), {
     rootId: "gemini",
