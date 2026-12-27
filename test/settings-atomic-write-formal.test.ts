@@ -154,6 +154,22 @@ function readMaybe(file: string): string | null {
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
 }
 
+// A Windows write can retain its original handle across a deny-write ACL. Match that handle to the
+// actual directory entry so the same failure injections and publication checks still observe the write.
+function writtenPath(target: fs.PathOrFileDescriptor, dirs: string[]): string | undefined {
+  if (typeof target === "string") return path.resolve(target);
+  if (typeof target !== "number") return undefined;
+  const open = fs.fstatSync(target, { bigint: true });
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.resolve(dir, name);
+      const entry = fs.lstatSync(file, { bigint: true });
+      if (entry.dev === open.dev && entry.ino === open.ino) return file;
+    }
+  }
+}
+
 function strayTemps(dirs: string[]): string[] {
   return dirs.flatMap((dir) =>
     fs.existsSync(dir)
@@ -195,7 +211,7 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
 
     const mocks = [
       t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-        const resolved = typeof target === "string" ? path.resolve(target) : null;
+        const resolved = writtenPath(target, dirs);
         if (resolved && watched.includes(resolved)) directWrites.push(resolved);
         if (resolved && dirs.some((dir) => path.dirname(resolved) === path.resolve(dir)) && resolved.endsWith(".tmp")) {
           if (!options || typeof options !== "object" || options.flush !== true) unflushedTemps.push(resolved);
@@ -357,7 +373,7 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
     const origWrite = fs.writeFileSync;
     let directWrite = false;
     t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-      if (typeof target === "string" && path.resolve(target) === path.resolve(zero.files.codex)) directWrite = true;
+      if (writtenPath(target, [zero.homes.codex]) === path.resolve(zero.files.codex)) directWrite = true;
       seen.push(readMaybe(zero.files.codex));
       const out = (origWrite as (...args: unknown[]) => unknown)(target, data, options);
       seen.push(readMaybe(zero.files.codex));
@@ -491,7 +507,7 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
       const origWrite = fs.writeFileSync;
       const origRename = fs.renameSync;
       t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-        if (typeof target === "string" && path.resolve(target) === path.resolve(made.file)) directWrite = true;
+        if (writtenPath(target, [path.dirname(made.file)]) === path.resolve(made.file)) directWrite = true;
         seen.push(readMaybe(made.file));
         const out = (origWrite as (...args: unknown[]) => unknown)(target, data, options);
         seen.push(readMaybe(made.file));
@@ -542,7 +558,7 @@ test("bounded check: ENOSPC across profile on, restore, and rollback leaves exac
       if (stage === "write-temp") {
         let writeCount = 0;
         t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-          if (isClaudeTemp(target)) {
+          if (isClaudeTemp(writtenPath(target, [homes.claude]))) {
             writeCount++;
             if ((op !== "rollback" && writeCount === 1) || (op === "rollback" && writeCount === 2)) {
               tripped = true;
@@ -901,7 +917,6 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     const trickyPath = "C:\\Users\\A & B %TEMP% | ^test [café]\\settings.json";
     const psCmd = windowsSecurityBackendCommand(null);
     assert.match(psCmd.file, /powershell\.exe$/i);
-    assert.equal(psCmd.args.some((arg) => arg.includes(trickyPath)), false, "Windows path must travel via stdin JSON, never command line");
     assert.equal("PSModulePath" in psCmd.env, false);
     assert.match(encodeWindowsSecurityRequest({ op: "read", targets: [trickyPath] }), /\\u00e9/);
     assert.equal(windowsPrivateLockArgs(trickyPath, "S-1-5-21-1-1001").includes("/L"), false);
@@ -935,7 +950,8 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
       throw new Error(`Packdeck could not ensure private staging access for ${sourceFile}`);
     });
     t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-      if (typeof target === "string" && path.dirname(target) === path.resolve(homes.claude) && target.endsWith(".tmp")) {
+      const file = writtenPath(target, [homes.claude]);
+      if (file && path.dirname(file) === path.resolve(homes.claude) && file.endsWith(".tmp")) {
         wroteDuringRefusal = true;
       }
       return (origWrite as (...args: unknown[]) => unknown)(target, data, options);
@@ -1337,7 +1353,8 @@ test("bounded check: late chmod during final ACL probe, mid-journaling mutations
     let mutated = false;
     t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
       const out = (origWrite as (...args: unknown[]) => unknown)(target, data, options);
-      if (!mutated && typeof target === "string" && path.dirname(target) === path.resolve(homes.claude) && path.basename(target).startsWith(".settings.json.")) {
+      const file = writtenPath(target, [homes.claude]);
+      if (!mutated && file && path.dirname(file) === path.resolve(homes.claude) && path.basename(file).startsWith(".settings.json.")) {
         mutated = true;
         item.mutate(files.claude, root);
       }

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readPlain, sameEntry } from "./paths.ts";
-import { assertOwnedTemp, ChangedOutside, cleanupOwnedFile, createPrivateOwnedFile, sameParentDirectory, settingsCopyOwners, settingsOwnersForFingerprint } from "./settings-access.ts";
+import { assertOwnedTemp, ChangedOutside, cleanupOwnedFile, createPrivateOwnedFile, sameParentDirectory, settingsCopyOwners, settingsOwnersForFingerprint, type SettingsAccess } from "./settings-access.ts";
 
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 // A drive may get a different device number when it reconnects. Only the checks within one run compare it.
@@ -321,7 +321,7 @@ export function prepareSettingsPublication(stage: SettingsStage, target: string)
   };
 }
 
-export function createSettingsStage(source: string, copy: string, bytes: string | Buffer, writeVia: "path" | "fd", target: string, owner: number | undefined,
+export function createSettingsStage(source: string, copy: string, bytes: string | Buffer, writeVia: "path" | "fd", target: string, access: SettingsAccess | undefined,
   remember: (stage: SettingsStage, created: fs.BigIntStats) => { save: () => void; forget: () => void; unrecorded?: () => boolean }, checkFolder?: () => void,
 ): StageEntry & { cleanup: (checkFolder?: () => void) => void; finish: () => void } {
   copy = path.resolve(copy);
@@ -353,7 +353,7 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
         created = owned.identity;
         const file = identity(created);
         if (!file || !sameParentDirectory(parent, before, real) || owned.identity.dev !== before.dev) throw new ChangedOutside(`Packdeck cannot identify its staging file for ${source}`);
-        stage = { copy, anchor, real, folder, cell: cellId, file, expected: digest(bytes), size: Buffer.byteLength(bytes), owners: settingsCopyOwners(Number(created.uid), owner), publishTo: path.resolve(target) };
+        stage = { copy, anchor, real, folder, cell: cellId, file, expected: digest(bytes), size: Buffer.byteLength(bytes), owners: settingsCopyOwners(Number(created.uid), access?.uid), publishTo: path.resolve(target) };
         record = remember(stage, created);
         record.save();
         armed = true;
@@ -374,7 +374,7 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
           return false;
         }
       },
-    });
+    }, access);
     if (!stage || !record || !created) throw new Error(`Packdeck could not record its staged settings for ${source}`);
     const ready = stage;
     const saved = record;

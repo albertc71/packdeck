@@ -20,6 +20,7 @@ import { isGone } from "./skills.ts";
 import type { FileJournal } from "./types.ts";
 
 const ABSENT = "-";
+const POSIX = process.platform !== "win32";
 
 function stat(file: string): fs.Stats | undefined {
   return fs.lstatSync(file, { throwIfNoEntry: false });
@@ -284,10 +285,11 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     if (settingsAccess) {
       // Lock private access on an empty recovery copy before writing bytes, then apply and verify the original access rules.
       const before = fs.readFileSync(file);
-      stagedBackup = createSettingsStage(file, backup, before, "fd", file, settingsAccess.uid, preparePluginSettingsCopy);
+      stagedBackup = createSettingsStage(file, backup, before, "fd", file, settingsAccess, preparePluginSettingsCopy);
       try {
         const backupFile = settingsStagingPath(stagedBackup.stage);
-        applySettingsAccess(file, backupFile, settingsAccess);
+        const backupLinks = stagedBackup.stage.privateOnly ? 1n : 2n;
+        if (POSIX) applySettingsAccess(file, backupFile, settingsAccess, backupLinks);
         if (writeDigest(backupFile) !== old) throw new ChangedOutside(backupChanged());
         backupStat = assertStagedSettings(stagedBackup, backupChanged());
         backupNode = nodeId(stagedBackup.identity);

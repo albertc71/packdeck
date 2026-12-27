@@ -410,14 +410,19 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     const targetAccess = priorAccess ?? options.restoreAccess;
     const home = writingHome.getStore();
     if (inPluginWrite || home !== undefined) {
-      stage = createSettingsStage(file, temporary, contents, "path", file, targetAccess?.uid,
+      stage = createSettingsStage(file, temporary, contents, "path", file, targetAccess,
         (copy, created) => inPluginWrite ? preparePluginSettingsCopy(copy, created) : settingsStageRecord(home!, copy), options.checkFolder);
     }
-    const prepared = staged = stage ?? createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder);
+    const prepared = staged = stage ?? createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder, undefined, targetAccess);
     const writable = stage ? settingsStagingPath(stage.stage) : temporary;
-    if (targetAccess) applySettingsAccess(file, writable, targetAccess);
-    else if (POSIX) fs.chmodSync(writable, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
-    else settingsAclOps.resetNewFileAcl(file, writable);
+    const links = stage && !stage.stage.privateOnly ? 2n : 1n;
+    if (targetAccess) {
+      if (POSIX) applySettingsAccess(file, writable, targetAccess, links);
+    } else if (POSIX) {
+      fs.chmodSync(writable, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
+    } else {
+      settingsAclOps.resetNewFileAcl(file, writable, links);
+    }
     const changed = `Packdeck's pending write for ${file} changed before publication`;
     const stagedStat = stage ? assertStagedSettings(stage, changed) : assertOwnedTemp(temporary, prepared.identity, changed);
     const confirmLive = () => {

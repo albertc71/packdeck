@@ -729,11 +729,17 @@ function ensureChild() {
     if (child === c) killChild(err.message);
     if (Atomics.load(ctrl, 0) !== 0) process.exit(0);
   });
-  c.on("exit", (code, sig) => {
+  // PowerShell can exit before its CLM line reaches stdout. Retire the PID at exit but let the pipes drain.
+  c.on("exit", () => {
+    if (child === c) Atomics.store(ctrl, 1, 0);
+  });
+  c.on("close", (code, sig) => {
     if (child === c) killChild(stderr.trim() || ("exit " + (code ?? sig ?? "unknown")));
     if (Atomics.load(ctrl, 0) !== 0) process.exit(0);
   });
-  c.stdin.on("error", (err) => { if (child === c) killChild(err.message); });
+  c.stdin.on("error", (err) => {
+    if (child === c && err.code !== "EPIPE" && err.code !== "ECONNRESET") killChild(err.message);
+  });
   c.stdout.on("error", (err) => { if (child === c) killChild(err.message); });
   c.stderr.on("error", (err) => { if (child === c) killChild(err.message); });
   return c;
@@ -790,6 +796,8 @@ function runWindowsHelper(cmd: WindowsSecurityBackendCommand, payload: Record<st
     const ctrl = new Int32Array(new SharedArrayBuffer(8));
     const worker = new Worker(WINDOWS_HELPER_BRIDGE_SCRIPT, {
       eval: true,
+      // A caller using --input-type=module must not change how the worker evaluates require().
+      execArgv: ["--input-type=commonjs"],
       workerData: { file: cmd.file, args: cmd.args, env: cmd.env, idleMs: WINDOWS_HELPER_IDLE_MS, ctrlBuf: ctrl.buffer },
     });
     worker.unref();
@@ -984,8 +992,9 @@ export const settingsAclOps = {
   },
 };
 
-// Exclusively creates an empty staging or recovery file, locks and verifies private access before any settings bytes
-// are written, then writes and flushes the bytes while retaining ownership metadata for safe cleanup on failure.
+// Restoring an unprotected Windows DACL merges the folder's current rules, which can include new readers.
+// Verify that result while the copy is empty. Keep the original handle so a deny-write rule cannot force
+// a second open after verification, or redirect the write to a different file.
 export function createPrivateOwnedFile(
   sourceFile: string,
   targetPath: string,
@@ -993,6 +1002,7 @@ export function createPrivateOwnedFile(
   writeVia: "path" | "fd",
   checkFolder?: () => void,
   stage?: { anchor: string; expose: (owned: OwnedFileHandle) => boolean; cleanup: (checkFolder?: () => void) => void; conflictPath?: (error: unknown) => string },
+  access?: SettingsAccess,
 ): OwnedFileHandle {
   const parent = path.dirname(targetPath);
   const parentStat = fs.statSync(parent, { bigint: true });
@@ -1001,6 +1011,8 @@ export function createPrivateOwnedFile(
   let owned: OwnedFileHandle | undefined;
   let linked = false;
   try {
+    let writable = targetPath;
+    let links: 1n | 2n = 1n;
     try {
       const identity = fs.fstatSync(fd, { bigint: true });
       const handle: OwnedFileHandle = {
@@ -1013,32 +1025,35 @@ export function createPrivateOwnedFile(
       owned = handle;
       linked = stage?.expose(handle) ?? false;
       if (POSIX) fs.fchmodSync(fd, 0o600);
-    } catch (error) {
-      try { fs.closeSync(fd); } catch { /* report original error */ }
-      throw error;
-    }
-    fs.closeSync(fd);
-    const { identity } = owned;
-    const links = linked ? 2n : 1n;
-    const writable = stage && !linked ? stage.anchor : targetPath;
-    settingsAclOps.ensurePrivateStaging(sourceFile, writable, identity, links);
-    assertOwnedTemp(writable, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
-    if (stage && linked) assertOwnedTemp(stage.anchor, identity, `Packdeck's private witness for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
-    if (writeVia === "path") {
-      fs.writeFileSync(writable, contents, { flag: "r+", flush: true });
-    } else {
-      const writeFd = fs.openSync(writable, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0));
-      try {
-        const opened = fs.fstatSync(writeFd, { bigint: true });
+      links = linked ? 2n : 1n;
+      writable = stage && !linked ? stage.anchor : targetPath;
+      settingsAclOps.ensurePrivateStaging(sourceFile, writable, identity, links);
+      const changed = `Packdeck's private staging file for ${sourceFile} changed before writing bytes`;
+      assertOwnedTemp(writable, identity, changed, { expectZero: true, links });
+      if (stage && linked) assertOwnedTemp(stage.anchor, identity, `Packdeck's private witness for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
+      if (!POSIX && access) {
+        applySettingsAccess(sourceFile, writable, access, links);
+        assertOwnedTemp(writable, identity, changed, { expectZero: true, links });
+        if (stage && linked) assertOwnedTemp(stage.anchor, identity, `Packdeck's private witness for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
+      }
+      if (writeVia === "path" && POSIX) {
+        fs.writeFileSync(writable, contents, { flag: "r+", flush: true });
+      } else {
+        const opened = fs.fstatSync(fd, { bigint: true });
         if (!opened.isFile() || opened.nlink !== links || (identity.ino !== 0n && (opened.dev !== identity.dev || opened.ino !== identity.ino || opened.birthtimeNs !== identity.birthtimeNs))) {
-          throw new Error(`Packdeck's private recovery file for ${sourceFile} changed before writing bytes`);
+          throw new Error(`Packdeck's private ${writeVia === "path" ? "staging" : "recovery"} file for ${sourceFile} changed before writing bytes`);
         }
-        const buf = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
-        for (let offset = 0; offset < buf.length; ) offset += fs.writeSync(writeFd, buf, offset, buf.length - offset);
-        fs.fsyncSync(writeFd);
-      } finally { fs.closeSync(writeFd); }
-    }
-    assertOwnedTemp(writable, identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`, { links });
+        if (writeVia === "path") {
+          fs.writeFileSync(fd, contents, { flag: "r+", flush: true });
+          fs.fsyncSync(fd);
+        } else {
+          const buf = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
+          for (let offset = 0; offset < buf.length; ) offset += fs.writeSync(fd, buf, offset, buf.length - offset);
+          fs.fsyncSync(fd);
+        }
+      }
+    } finally { fs.closeSync(fd); }
+    assertOwnedTemp(writable, owned.identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`, { links });
     return owned;
   } catch (error) {
     try { owned?.cleanup(); } catch (cleanupError) {

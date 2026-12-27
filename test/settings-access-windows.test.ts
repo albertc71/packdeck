@@ -232,7 +232,13 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
     const st0 = readState();
     if (st0.pidFile) fs.writeFileSync(st0.pidFile, String(process.pid));
     if (st0.mode === "ffi-crash" && kind === "ffi") process.exit(42);
-    if (st0.mode === "clm" && kind === "powershell") { process.stdout.write("CLM\\n"); process.exit(0); }
+    if (st0.mode === "clm" && kind === "powershell") {
+      // Keep the stdout pipe alive past the helper's exit. EOF on the second process's stdin releases the reply.
+      require("node:child_process").spawn(process.execPath, ["-e", 'process.stdin.resume().on("end", () => console.log("CLM"))'], {
+        stdio: ["pipe", "inherit", "inherit"], windowsHide: true,
+      });
+      process.exit(0);
+    }
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     rl.on("line", (line) => {
       if (!line.trim()) return;
@@ -241,6 +247,7 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
       if (st.mode === "hang") return;
       if (st.mode === "bad-protocol") { process.stdout.write("GARBAGE\\n"); return; }
       if (req.op === "read") {
+        if (st.mode === "record") saveState({ ...st, argv: [...process.execArgv, ...process.argv.slice(1)], line });
         const out = req.targets.map((t) => {
           const entry = st.map[t];
           if (!entry) throw new Error("missing " + t);
@@ -250,13 +257,18 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
         return;
       }
       if (req.op === "set") {
+        const copy = require("node:path").basename(req.target).startsWith(".plugin-backup-") ? "backup" : "replacement";
+        if (st.mode === "backup" || st.mode === "replacement") {
+          st.map[req.target] ??= { owner: Object.values(st.map)[0].owner };
+          if (req.mode === "unprotected") (st.observed ??= []).push([copy, fs.statSync(req.target).size]);
+        }
         const entry = st.map[req.target];
         if (!entry) { process.stdout.write("ERR " + req.id + " missing target\\n"); return; }
         if (st.mode === "leak-sy-ba") {
           entry.dacl = "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + entry.owner + ")";
         } else if (st.mode === "stay-protected") {
           entry.dacl = "D:PAI(A;;FA;;;" + entry.owner + ")";
-        } else if (st.mode === "drift-parent") {
+        } else if (st.mode === "drift-parent" || (st.mode === copy && req.mode === "unprotected")) {
           entry.dacl = "D:AI(A;ID;FA;;;SY)(A;ID;FR;;;WD)";
         } else if (req.mode === "null") {
           entry.dacl = "D:NO_ACCESS_CONTROL";
@@ -294,6 +306,17 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
     return { kind, file: process.execPath, args: [helperScript, stateFile, kind], env: { SystemRoot: process.env.SystemRoot } };
   };
 
+  const trickyPath = "C:\\Users\\A & B %TEMP% ^test [café]\\settings.json";
+  for (const kind of ["powershell", "ffi"]) {
+    availableNode = kind === "ffi" ? process.execPath : null;
+    writeState({ [trickyPath]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "record");
+    settingsAclOps.readWindowsSecurity([trickyPath]);
+    const recorded = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.deepEqual(recorded.argv, [helperScript, stateFile, kind]);
+    assert.deepEqual(JSON.parse(recorded.line).targets, [trickyPath]);
+    assert.match(recorded.line, /^[\x20-\x7e]+$/);
+  }
+
   // The stand-in adds AI even for a file under a parent without that mark, as NTFS can do on restore.
   const shapes = [
     { name: "non-AI inherited (.claude)", dacl: `D:${parentInherited}` },
@@ -330,6 +353,43 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
   writeState({ [target]: { owner: USER_SID, dacl: `D:PAI(A;;FA;;;${USER_SID})` } }, "drift-parent");
   assert.throws(() => applyWindowsAcl(targetWithUnicode, target, { acl: `D:${parentInherited}`, winOwner: USER_SID }), /inherited access rules.*reset inheritance/i);
   assert.throws(() => applyWindowsAcl(targetWithUnicode, target, { acl: `D:(A;;FR;;;BU)${parentInherited}`, winOwner: USER_SID }), /could not verify preserved/);
+
+  // Interrupted Apply and switch callers use module-mode eval. Import the real writers there with Windows
+  // selected only for their platform dispatch, then drive both kinds of copy against the stand-in.
+  const source = path.join(dir, "settings.json");
+  const original = '{"theme":"dark"}\n';
+  fs.writeFileSync(source, original);
+  const driver = `
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const { settingsAclOps } = await import(${JSON.stringify(new URL("../src/settings-access.ts", import.meta.url).href)});
+    const { atomicWriteSettings } = await import(${JSON.stringify(new URL("../src/transaction.ts", import.meta.url).href)});
+    const { withPluginWrites, writeDigest } = await import(${JSON.stringify(new URL("../src/plugin-writes.ts", import.meta.url).href)});
+    Object.defineProperty(process, "platform", { value: platform });
+    const [home, file, helper, state, sid, copy] = process.argv.slice(1);
+    settingsAclOps.timeoutMs = 60_000;
+    settingsAclOps.currentWindowsSid = () => sid;
+    settingsAclOps.windowsHelper = () => ({ kind: "ffi", file: process.execPath, args: [helper, state, "ffi"], env: { SystemRoot: process.env.SystemRoot } });
+    const replace = () => atomicWriteSettings(file, '{"theme":"light"}');
+    try {
+      if (copy === "backup") withPluginWrites(home, replace, [[file, writeDigest(file)]]);
+      else replace();
+    } catch (error) {
+      console.log(error.message);
+    } finally { settingsAclOps.closeWindowsHelper(); }
+  `;
+  for (const copy of ["replacement", "backup"]) {
+    writeState({ [source]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, copy);
+    const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", driver, dir, source, helperScript, stateFile, USER_SID, copy], {
+      encoding: "utf8", windowsHide: true, env: { HOME: dir, USERPROFILE: dir, SystemRoot: process.env.SystemRoot },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /inherited access rules.*reset inheritance/i);
+    const { observed } = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.deepEqual(observed, copy === "backup" ? [["replacement", 0], ["backup", 0]] : [["replacement", 0]]);
+    assert.equal(fs.readFileSync(source, "utf8"), original);
+    assert.deepEqual(fs.readdirSync(dir).filter((name) => name !== path.basename(target) && (name.endsWith(".tmp") || name.startsWith(".plugin-backup-"))), []);
+  }
 
   // A failed probe selects PowerShell, but a crash after selection must not replay a request on another backend.
   settingsAclOps.closeWindowsHelper();
@@ -424,6 +484,33 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
   assert.equal(settingsAclOps.readWindowsSecurity([target])[0].owner, USER_SID);
 });
 
+// Read the two files independently of Packdeck's reader, parser and equality checks. Use Windows' own
+// owner and protection readings and keep every entry in order, omitting only the DACL header's AI/AR.
+function windowsAccess(files: string[]) {
+  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    foreach ($file in $env:FILES -split "\`n") {
+      $acl = Get-Acl -LiteralPath $file
+      $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+      $acl.AreAccessRulesProtected
+      $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
+    }`;
+  const result = spawnSync(path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
+    "-NoProfile", "-NonInteractive", "-Command", script,
+  ], { encoding: "utf8", windowsHide: true, env: { SystemRoot: systemRoot, FILES: files.join("\n") } });
+  assert.equal(result.status, 0, result.stderr);
+  const lines = result.stdout.trim().split(/\r?\n/);
+  assert.equal(lines.length, files.length * 3, result.stdout);
+  return files.map((_, i) => {
+    const [owner, protectedFlag, dacl] = lines.slice(3 * i, 3 * i + 3);
+    assert.match(owner, /^S-1-[\d-]+$/);
+    assert.match(protectedFlag, /^(True|False)$/);
+    assert.match(dacl, /^D:(?:P|AI|AR)*\(/);
+    return { owner, protected: protectedFlag === "True", entries: dacl.slice(dacl.indexOf("(")) };
+  });
+}
+
 test("real Windows NTFS ACLs stay intact across switches, restore, rollback, durable recovery, and new files on both backends", {
   skip: process.platform !== "win32" && "only Windows has NTFS access lists",
 }, (t) => {
@@ -479,24 +566,20 @@ test("real Windows NTFS ACLs stay intact across switches, restore, rollback, dur
     for (const variant of aclVariants) {
       variant.setup(claude);
       variant.setup(codex);
-      const claudeBefore = settingsAclOps.readWindowsSecurity([claude])[0];
-      const codexBefore = settingsAclOps.readWindowsSecurity([codex])[0];
+      const before = windowsAccess([claude, codex]);
+      const checkAccess = (stage: string) => {
+        assert.deepEqual(windowsAccess([claude, codex]), before, `${backend}/${variant.label}: owner and access after ${stage}`);
+      };
 
       engine.on("Daily");
       assert.equal(JSON.parse(fs.readFileSync(claude, "utf8")).enabledPlugins["pd-daily@packdeck"], true, `${backend}/${variant.label}: claude on`);
       assert.match(fs.readFileSync(codex, "utf8"), /enabled = true/, `${backend}/${variant.label}: codex on`);
-      const claudeOn = settingsAclOps.readWindowsSecurity([claude])[0];
-      const codexOn = settingsAclOps.readWindowsSecurity([codex])[0];
-      assert.equal(sameWindowsDacl(claudeOn.dacl, claudeBefore.dacl), true, `${backend}/${variant.label}: claude DACL on`);
-      assert.equal(sameWindowsDacl(codexOn.dacl, codexBefore.dacl), true, `${backend}/${variant.label}: codex DACL on`);
+      checkAccess("on");
 
       engine.off("Daily");
       assert.equal(JSON.parse(fs.readFileSync(claude, "utf8")).enabledPlugins["pd-daily@packdeck"], false, `${backend}/${variant.label}: claude off`);
       assert.match(fs.readFileSync(codex, "utf8"), /enabled = false/, `${backend}/${variant.label}: codex off`);
-      const claudeOff = settingsAclOps.readWindowsSecurity([claude])[0];
-      const codexOff = settingsAclOps.readWindowsSecurity([codex])[0];
-      assert.equal(sameWindowsDacl(claudeOff.dacl, claudeBefore.dacl), true, `${backend}/${variant.label}: claude DACL off`);
-      assert.equal(sameWindowsDacl(codexOff.dacl, codexBefore.dacl), true, `${backend}/${variant.label}: codex DACL off`);
+      checkAccess("off");
 
       // Direct switch rollback on read-only Codex restores Claude with its DACL intact (verifying expectedAccess across AI normalization).
       fs.chmodSync(codex, 0o444);
@@ -506,7 +589,7 @@ test("real Windows NTFS ACLs stay intact across switches, restore, rollback, dur
         fs.chmodSync(codex, 0o666);
       }
       assert.equal(JSON.parse(fs.readFileSync(claude, "utf8")).enabledPlugins["pd-daily@packdeck"], false, `${backend}/${variant.label}: claude rolled back`);
-      assert.equal(sameWindowsDacl(settingsAclOps.readWindowsSecurity([claude])[0].dacl, claudeBefore.dacl), true, `${backend}/${variant.label}: claude DACL after rollback`);
+      checkAccess("rollback");
 
       // Durable plugin-write rollback preserves DACL and refuses post-write tightening.
       const beforeDigest = writeDigest(claude);
@@ -520,36 +603,41 @@ test("real Windows NTFS ACLs stay intact across switches, restore, rollback, dur
           [[claude, beforeDigest]],
         );
       }, /abort durable rollback/);
-      assert.equal(sameWindowsDacl(settingsAclOps.readWindowsSecurity([claude])[0].dacl, claudeBefore.dacl), true, `${backend}/${variant.label}: durable rollback DACL`);
+      checkAccess("durable rollback");
 
       engine.restore();
       assert.equal(fs.readFileSync(claude, "utf8"), '{"theme":"dark"}\n');
       assert.equal(fs.readFileSync(codex, "utf8"), 'model = "gpt-5"\n');
-      assert.equal(sameWindowsDacl(settingsAclOps.readWindowsSecurity([claude])[0].dacl, claudeBefore.dacl), true, `${backend}/${variant.label}: claude DACL restore`);
-      assert.equal(sameWindowsDacl(settingsAclOps.readWindowsSecurity([codex])[0].dacl, codexBefore.dacl), true, `${backend}/${variant.label}: codex DACL restore`);
+      checkAccess("restore");
     }
 
     // Post-publication tightening must cause durable recovery to refuse widening back.
     icacls([claude, "/reset", "/q"]);
     const beforeTightenDigest = writeDigest(claude);
+    let tightened: ReturnType<typeof windowsAccess> | undefined;
     assert.throws(() => {
       withPluginWrites(
         homes.packdeck,
         () => {
           atomicWriteSettings(claude, '{"theme":"dark","tightened":true}\n');
           icacls([claude, "/inheritance:r", "/grant:r", `*${sid}:(F)`, "/q"]);
+          tightened = windowsAccess([claude]);
           throw new Error("abort after tighten");
         },
         [[claude, beforeTightenDigest]],
       );
     }, /changed permissions, owner, or access rules/);
-    assert.equal(isWindowsOwnerOnlyProtectedSddl(settingsAclOps.readWindowsSecurity([claude])[0].dacl, sid), true);
+    assert.ok(tightened);
+    assert.equal(tightened[0].protected, true);
+    assert.ok(tightened[0].entries === `(A;;FA;;;${sid})` || (sid.endsWith("-500") && tightened[0].entries === "(A;;FA;;;LA)"));
+    assert.deepEqual(windowsAccess([claude]), tightened);
     assert.throws(() => recoverPluginWrites(homes.packdeck), /changed permissions, owner, or access rules/);
+    assert.deepEqual(windowsAccess([claude]), tightened);
     fs.rmSync(path.join(homes.packdeck, ".plugin-write.json"), { force: true });
 
     // Brand-new settings file resets to unprotected inherited rules.
     const freshFile = path.join(homes.claude, "fresh-settings.json");
     atomicWriteSettings(freshFile, '{"fresh":true}\n');
-    assert.equal(parseWindowsDacl(settingsAclOps.readWindowsSecurity([freshFile])[0].dacl)?.isProtected, false);
+    assert.equal(windowsAccess([freshFile])[0].protected, false);
   }
 });
