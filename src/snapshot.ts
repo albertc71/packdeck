@@ -94,7 +94,7 @@ export function capture(targets: Target[], folder: string): Saved[] {
   });
 }
 
-export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => boolean, prepare?: (item: Saved, copy: string, staged: string) => string | undefined, confirm?: (item: Saved, replacement?: string) => void): void {
+export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => boolean, prepare?: (item: Saved, copy: string, staged: string) => string | undefined, confirm?: (item: Saved, replacement?: string) => void, skipCopy?: (item: Saved) => boolean): void {
   saved.forEach((item, index) => {
     if (skip(item)) return;
     if (isSettingsTarget(item)) throw new Error(`${item.path} must be restored through settings-aware Undo`);
@@ -104,13 +104,17 @@ export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => b
       if (digest(item.path) !== item.after) throw new Error(`${item.path} changed after this set`);
     };
     check();
-    checkWriteRoute(copy);
-    if (item.before !== ABSENT && item.link === undefined && digest(copy) !== item.before) throw new Error(`the saved copy of ${item.path} is gone or changed`);
+    const bypassCopy = skipCopy?.(item) === true;
+    if (!bypassCopy) {
+      checkWriteRoute(copy);
+      if (item.before !== ABSENT && item.link === undefined && digest(copy) !== item.before) throw new Error(`the saved copy of ${item.path} is gone or changed`);
+    }
     ensurePluginDirectory(path.dirname(item.path));
     const staged = path.join(path.dirname(item.path), `.packdeck-undo-${randomUUID()}`);
     try {
       const proposed = prepare?.(item, copy, staged);
       if (proposed === undefined && item.before !== ABSENT) {
+        if (bypassCopy) throw new Error(`${item.path} refresh produced no replacement`);
         preparePluginCopy(staged, item.link !== undefined ? [heldLink(item.link)] : heldIn(copy));
         if (item.link !== undefined) fs.symlinkSync(item.link, staged, process.platform === "win32" ? "junction" : "dir");
         else fs.cpSync(copy, staged, { recursive: true, verbatimSymlinks: true });

@@ -1379,9 +1379,9 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       verifiedGenerated.push({ root: item.path, copy });
       return copy;
     });
-    // A Grok Build folder is Grok's own form of its generated plugin, so it is never compared with that plugin whole. It is
-    // written again from the plugin Undo has just checked or rebuilt from the yeses now standing: that gives the bytes the
-    // saved copy has, less any hook or tool server withdrawn since. A plugin whose profile is gone stays out.
+    // A Grok Build folder is Grok's own form of its generated plugin, so it is never compared with that plugin whole. Undo
+    // projects it from the generated plugin just checked or rebuilt from current approvals and personal hooks. A plugin
+    // whose profile is gone stays out.
     const generatedFor = (item: Saved) => path.join(home, "generated", "marketplace", "plugins", path.basename(item.path));
     // The digest the generated plugin must have: the tree this transaction verified when Undo restores the generated
     // folder, and otherwise the recorded end of the set while the whole folder still matches it. A live scan alone could
@@ -1416,21 +1416,24 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     // still own whose saved hooks now conflict with the person's settings. Track it like any other replacement.
     const refresh = new Set<Saved>();
     const journal = entry.targets.find((item) => item.journal);
+    let refreshedJournalView: string | undefined;
     for (const item of entry.targets) {
       if (!journal || !item.grokCopy || changed(item) || item.before === "-") continue;
       const expected = grokHooks.get(path.basename(item.path));
       if (expected === undefined || grokNotOwned(host, item)) continue;
       const hooks = path.join(item.path, "hooks", "hooks.json");
       const actual = readText(hooks);
-      if (actual === null || expected?.toString("utf8") === actual) continue;
+      if ((expected?.toString("utf8") ?? null) === actual) continue;
       watchPluginCopy(item.path, item.before);
       refresh.add(item);
     }
-    if (refresh.size && journal && !changed(journal)) {
+    if (refresh.size && journal && !changed(journal) && journal.before !== "-") {
       watchPluginCopy(journal.path, journal.before);
+      refreshedJournalView = journalView(journal.path)?.reversible;
       refresh.add(journal);
     }
     const restoring = (item: Saved) => changed(item) || refresh.has(item);
+    const isRefresh = (item: Saved) => refresh.has(item);
     putBack(entry.targets, copies, (item) => !restoring(item) || item.grokCopy !== true || (item.before !== "-" && verifiedFor(item) === "-"), (item, copy, staged) => {
       if (item.before === "-") return undefined;
       const generated = generatedFor(item);
@@ -1459,7 +1462,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
           throw new PackdeckError(`the plugin Undo staged for ${item.path} changed before it was installed`);
         }
       }
-    });
+    }, isRefresh);
     // What each Grok folder Undo leaves behind is, with the identity the ownership record must bind to.
     const grokBound = new Map<string, { key: string; custody: { identity: string; hash: string } | null }>();
     for (const item of entry.targets) {
@@ -1489,8 +1492,9 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     });
     putBack(entry.targets, copies, (item) => !restoring(item) || !(item.journal || item.backups), (item, copy, staged) => {
       if (item.journal) {
-        const restored = restoreJournal(item.before === "-" ? null : copy, ownership);
-        const base = restored ?? (item.before === "-" ? null : fs.readFileSync(copy, "utf8"));
+        const source = refresh.has(item) ? item.path : copy;
+        const restored = restoreJournal(item.before === "-" ? null : source, ownership);
+        const base = restored ?? (item.before === "-" ? null : fs.readFileSync(source, "utf8"));
         const text = withGrokCustody(base, grokBound) ?? restored;
         if (text === undefined) return undefined;
         preparePluginCopy(staged, [heldFile(text)]);
@@ -1510,7 +1514,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
         else if (digest(target) !== digest(backup)) throw new PackdeckError(`the older backup differs from the backup a native install needs: ${backup}`);
       }
       return staged;
-    });
+    }, undefined, isRefresh);
     if (entry.touchesSettings) {
       for (const item of entry.targets.filter(restoring)) {
         if (item.agentSettings && pluginExpectedDigest(item.path) === item.after) continue;
@@ -1530,15 +1534,42 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     } else {
       const file = JSON.parse(earlier) as HistoryFile;
       const live = new Map(history.sets.map((saved) => [saved.id, saved]));
-      const replacements = entry.targets.filter((item) => restoring(item) && special(item)).map((item) => ({ ...item, restored: pluginExpectedDigest(item.path) }));
+      const nextJournal = journal && restoring(journal) ? journalView(journal.path) : null;
+      const replacements = entry.targets.filter((item) => restoring(item) && special(item)).map((item) => ({
+        ...item,
+        beforeJournal: item.beforeJournal ?? (item === journal ? refreshedJournalView : undefined),
+        restored: pluginExpectedDigest(item.path),
+      }));
       const usable = file.sets.filter((item) => fs.existsSync(saves(home, item.id))).map((item) => ({
         ...item,
-        targets: (live.get(item.id) ?? item).targets.map((target) => {
-          // Rebasing a known safe adjustment must not bless edits that happened outside recorded sets.
-          const restored = replacements.find((one) => one.path === target.path && (one.before === target.after || (one.beforeJournal !== undefined && one.beforeJournal === target.afterJournal)))?.restored;
-          return restored === undefined || !changed(target) ? target : { ...target, after: restored };
-        }),
+        targets: (live.get(item.id) ?? item).targets,
       }));
+      const active = new Map(replacements.map((one) => [one.path, one]));
+      for (let i = usable.length - 1; i >= 0 && active.size > 0; i--) {
+        usable[i] = {
+          ...usable[i],
+          targets: usable[i].targets.map((target) => {
+            const one = active.get(target.path);
+            if (!one) return target;
+            // Rebasing a known safe adjustment must not bless edits that happened outside recorded sets.
+            const matches = one.before === target.after || (one.beforeJournal !== undefined && one.beforeJournal === target.afterJournal);
+            if (!matches) {
+              active.delete(target.path);
+              return target;
+            }
+            if (changed(target)) {
+              active.delete(target.path);
+              const rebasedJournal = target.journal && target.afterJournal !== undefined && nextJournal?.digest === one.restored
+                ? { afterJournal: nextJournal.reversible } : {};
+              return { ...target, after: one.restored, ...rebasedJournal };
+            }
+            if ((target.grokCopy || target.journal) && target.undo !== false && target.before === target.after && target.before !== "-") {
+              return { ...target, before: one.restored, after: one.restored };
+            }
+            return target;
+          }),
+        };
+      }
       const unchanged = JSON.stringify(usable) === JSON.stringify(file.sets);
       atomicWrite(historyPath, unchanged ? earlier : JSON.stringify({ ...file, sets: usable }, null, 2) + "\n", guardHistory);
     }

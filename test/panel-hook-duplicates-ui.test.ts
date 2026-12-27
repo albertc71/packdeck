@@ -271,8 +271,8 @@ test("Hooks page and Inspector mark a personal hook beside a changed pack's old 
   assert.deepEqual(badges(`.hook-card[data-hook-id="${id}"]`), []);
 });
 
-// A failed Codex install leaves the settings and pack rows saying only Duplicate load. Identify the old copy on
-// both, but not when the generated plugin still supplies the same command or the replacement has reached Codex.
+// Goal: identify the old Codex plugin on both the settings and pack rows only when the installed copy still loads
+// the extra command while the offered replacement does not, not when both supply it or the replacement is installed.
 test("Hooks names the old Codex copy only when it supplies the extra run", async (t) => {
   const { dir, requests, doc, nav, refresh } = await setup(t);
   const pack = path.join(dir, "guard");
@@ -293,7 +293,7 @@ test("Hooks names the old Codex copy only when it supplies the extra run", async
   fs.writeFileSync(path.join(dir, "codex/hooks.json"), declared);
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  const badges = () => [...doc.querySelectorAll('.hook-card [data-slot="badge"]')].map(item => item.textContent).filter(text => text?.includes("Duplicate") || text?.includes("Codex copy"));
+  const badges = () => [...doc.querySelectorAll('.hook-card [data-slot="badge"]')].map(item => item.textContent).filter(text => text?.includes("Duplicate") || text?.includes("Codex cop"));
   const check = async (expected: string[]) => {
     refresh();
     await waitForDom(doc, "updated hook badges", () => JSON.stringify(badges()) === JSON.stringify(expected));
@@ -302,12 +302,29 @@ test("Hooks names the old Codex copy only when it supplies the extra run", async
   await check(["Duplicate load", "Duplicate load"]);
   requests["packdeck.dedupe"]({ fix: true });
   const rows = requests["packdeck.hooks.list"]({});
-  assert.deepEqual(rows.map(row => row.duplicateStatus.codexCopy), ["pd-work", "pd-work"]);
+  assert.deepEqual(rows.map(row => row.duplicateStatus.codexCopies), [["pd-work"], ["pd-work"]]);
   await check(["Old Codex copy runs too", "Old Codex copy runs too"]);
   doc.querySelector<HTMLButtonElement>(`[data-focus-key="hook-inspect:${part.id}"]`)!.click();
   await waitForDom(doc, "the inspector identifies the installed profile", () => doc.querySelector(".inspector-drawer")?.textContent?.includes("pd-work"));
-  assert.match(doc.querySelector(".inspector-drawer")!.textContent!, /Old Codex copy runs too/);
+  const inspectorText = doc.querySelector(".inspector-drawer")!.textContent!;
+  assert.match(inspectorText, /Old Codex copy runs too/);
+  assert.doesNotMatch(inspectorText, /\btwice\b/i);
+
+  requests["packdeck.profile.create"]({ name: "Other" });
+  requests["packdeck.profile.add"]({ name: "Other", pack: "guard" });
+  requests["packdeck.profile.switch"]({ name: "Other", enabled: true });
+  const otherInstalled = path.join(dir, "codex/plugins/cache/packdeck/pd-other/local");
+  fs.cpSync(installed, otherInstalled, { recursive: true });
+  const otherManifest = JSON.parse(fs.readFileSync(path.join(otherInstalled, ".codex-plugin/plugin.json"), "utf8"));
+  fs.writeFileSync(path.join(otherInstalled, ".codex-plugin/plugin.json"), JSON.stringify({ ...otherManifest, name: "pd-other" }, null, 2) + "\n");
+  await check(["Old Codex copies run too", "Old Codex copies run too"]);
+  await waitForDom(doc, "the inspector names both installed profiles", () => doc.querySelector(".inspector-drawer")?.textContent?.includes("pd-other"));
+  const multiText = doc.querySelector(".inspector-drawer")!.textContent!;
+  assert.match(multiText, /pd-work, pd-other/);
+  assert.doesNotMatch(multiText, /\btwice\b/i);
+
+  fs.rmSync(otherInstalled, { recursive: true });
   fs.rmSync(installed, { recursive: true });
   fs.cpSync(offered, installed, { recursive: true });
-  assert.deepEqual(requests["packdeck.hooks.list"]({}).map(row => row.duplicateStatus.codexCopy), [undefined, undefined]);
+  assert.deepEqual(requests["packdeck.hooks.list"]({}).map(row => row.duplicateStatus.codexCopies), [undefined, undefined]);
 });

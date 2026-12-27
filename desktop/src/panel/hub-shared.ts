@@ -85,7 +85,8 @@ export function hookCanDirectToggle(hook: HookRecord): boolean {
 }
 
 export function activeHookDuplicateLabel(status: DuplicateStatus): string {
-  return status.codexCopy ? "Old Codex copy runs too" : "Duplicate load"
+  if (!status.codexCopies?.length) return "Duplicate load"
+  return status.codexCopies.length > 1 ? "Old Codex copies run too" : "Old Codex copy runs too"
 }
 
 export function hookStatusLabel(hook: HookRecord): string {

@@ -3694,10 +3694,17 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     // Packdeck lays a plugin out for the agents switched on when it writes it, which need not be the ones on now. That excuses
     // its layout only: a hook left out now because an agent runs the person's own copy does not come back.
     const now = readPayload(filesSource(expected));
-    // Consent covers both forms of a command. Undo must still install the guard when a matching direct start
-    // appeared in Codex's settings since the saved copy was written.
-    const savedHooks = dedupe && [...dedupe.askHooks.values()].some((agents) => agents.has("codex")) ? source.read(CODEX_HOOKS) : null;
-    const needsStandby = Buffer.isBuffer(savedHooks) && !expected.get(CODEX_HOOKS)?.equals(savedHooks);
+    // Consent covers both forms of a command. Undo must still rewrite generated hook files when a current personal
+    // direct start requires a standby guard that is missing or still plain in the saved copy.
+    const sameHooks = (file: string) => {
+      const want = expected.get(file);
+      const saved = source.read(file);
+      return want === undefined ? saved === null : Buffer.isBuffer(saved) && want.equals(saved);
+    };
+    const needsStandby = Boolean(dedupe) && (
+      ([...dedupe!.askHooks.values()].some((agents) => agents.has("codex")) && !sameHooks(CODEX_HOOKS)) ||
+      ([...dedupe!.askHooks.values()].some((agents) => agents.has("claude")) && !sameHooks("hooks/hooks.json"))
+    );
     if (recorded && !needsStandby && unexpectedPayload(readPayload(source), now, false, { layouts: "plugin", whole: now, idle: false }).length === 0) {
       verify(false);
       continue;
