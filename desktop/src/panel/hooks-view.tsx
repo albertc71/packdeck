@@ -558,12 +558,11 @@ function HookCard({ hook, selected }: { hook: HookRecord; selected: boolean }) {
       </div>
 
       {targetPreview ? (
-        <code
-          title={targetPreview}
-          className="line-clamp-2 rounded bg-muted px-2 py-1 font-mono text-[11px] text-sidebar-foreground [overflow-wrap:anywhere]"
-        >
-          {targetPreview}
-        </code>
+        <div title={targetPreview} className="rounded bg-muted px-2 py-1">
+          <code className="line-clamp-2 font-mono text-[11px] text-sidebar-foreground [overflow-wrap:anywhere]">
+            {targetPreview}
+          </code>
+        </div>
       ) : (
         <div className="truncate font-mono text-[11px] text-muted-foreground" title={hook.relativePath || hook.sourceFile}>
           {hook.relativePath || hook.sourceFile}
