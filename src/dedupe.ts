@@ -12,7 +12,7 @@ import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { antigravityHookGrouped, askedProgram, COMMANDS_RECORD, envProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, askedProgram, COMMANDS_RECORD, envProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
@@ -1612,12 +1612,15 @@ export function enabledAntigravityGroup(group: unknown): group is Record<string,
   return !!group && typeof group === "object" && !Array.isArray(group) && (group as Record<string, unknown>).enabled !== false;
 }
 
-// Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
+// Antigravity keeps a separate event map under each hook id, and runs nothing for an event it lacks. The other plugins
+// share one map under "hooks".
 export function pluginHooks(
   declared: Record<string, unknown>, file: string, pluginRoot: string, harness: CopyHarness, slug: string, anyLauncher = false,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
-  const maps = harness === "antigravity" ? Object.values(declared).filter(enabledAntigravityGroup) : [declared.hooks];
+  const maps = harness === "antigravity"
+    ? Object.values(declared).filter(enabledAntigravityGroup).map((group) => Object.fromEntries(Object.entries(group).filter(([event]) => ANTIGRAVITY_EVENTS.has(event))))
+    : [declared.hooks];
   for (const hooks of maps) extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
   return items;
 }
