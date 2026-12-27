@@ -9,6 +9,7 @@ import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
+import { TERMINAL_HARNESSES } from "../src/terminal-command.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
 import { assertLaunch, launchFolder, macos, makeCli, standInTerminal, windows } from "./terminal-stand-ins.ts";
 
@@ -303,6 +304,35 @@ test("Zero detected CLIs and zero detected terminals still allow preview, edit, 
   doc.querySelector<HTMLButtonElement>('[data-testid="terminal-copy-command"]')!.click();
   await tick();
   assert.equal(copied.at(-1), cmdInput.value);
+});
+
+// Intent: the first render after a Test in terminal switch must show the selected agent’s hint, without a gap.
+test("Skill installation hints follow the selected terminal agent immediately", async (t) => {
+  const { doc } = await setupTerminalPanel(t, { detectedClis: TERMINAL_HARNESSES.map((item) => item.binary) });
+  doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-terminal:"]')!.click();
+  await waitForDom(doc, "terminal agent choices", () => doc.querySelector('[data-testid="terminal-command-input"]'));
+
+  const launch = doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!;
+  const select = async (id: string) => {
+    const button = doc.querySelector<HTMLButtonElement>(`[data-testid="terminal-harness:${id}"]`)!;
+    button.click();
+    await waitForDom(doc, `${id} selected`, () => button.getAttribute("aria-checked") === "true");
+  };
+
+  // Every CLI is available, so Launch distinguishes a settled source preview from the first render after a switch.
+  for (const from of TERMINAL_HARNESSES) {
+    for (const to of TERMINAL_HARNESSES) {
+      if (from.id === to.id) continue;
+      await select(from.id);
+      await waitForDom(doc, `${from.label} preview`, () => !launch.disabled);
+      await select(to.id);
+      const shown = doc.querySelector('[data-testid="terminal-inactive-hint"]')?.textContent;
+      const context = `${from.id} to ${to.id}: ${shown ?? "no hint"}`;
+      // Only Claude and Grok among the configured agents read the fixture’s Claude skill folder.
+      if (to.id === "claude" || to.id === "grok") assert.equal(shown, undefined, context);
+      else assert.ok(shown?.endsWith(`not ${to.label}.`), context);
+    }
+  }
 });
 
 // Intent: Test in terminal dialog detects an agent installed in ~/.local/bin even when PATH omits it.
