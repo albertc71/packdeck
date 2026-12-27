@@ -36,12 +36,13 @@ const STOPS: Record<string, Stop> = {
   [`${OWN}/hooks`]: { agent: "Claude Code", mends: true },
 };
 
-// A profile Daily with a pack that has a skill, a hook a person said yes to and a subagent, its plugin in every place an
-// agent loads it from, and a second copy of the pack's skill, which the fix takes out of that plugin.
+// A profile Daily with a pack that has two skills, a hook a person said yes to and a subagent, its plugin in every place an
+// agent loads it from, and a second copy of one of the skills, which the fix takes out of that plugin.
 function daily(t: TestContext, on: boolean, also: (engine: ReturnType<typeof agentFolders>["engine"]) => void = () => {}, options?: Parameters<typeof agentFolders>[1]) {
   const { home, homes, engine, write, skill, snapshot } = agentFolders(t, options);
   const at = (file: string) => path.join(home, file);
   skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+  skill("team/skills/meeting-notes", "Writes the notes of a meeting");
   write("team/.claude-plugin/plugin.json", JSON.stringify({ name: "team", version: "1.0.0", description: "The team's skills" }));
   write("team/hooks/hooks.json", JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/changed-files.sh" }] }] } }));
   write("team/hooks/changed-files.sh", "#!/bin/sh\ngit diff --name-only main\n");
@@ -57,16 +58,7 @@ function daily(t: TestContext, on: boolean, also: (engine: ReturnType<typeof age
   fs.mkdirSync(at(".grok/plugins"), { recursive: true });
   skill(".claude/skills/sprint-notes", "Writes the notes of a sprint");
   also(engine);
-  const kept = `${home}-kept`;
-  t.after(() => fs.rmSync(kept, { recursive: true, force: true }));
-  const copy = (from: string, to: string) => fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
-  copy(home, kept);
-  // Puts everything back as it was here.
-  const reset = () => {
-    fs.rmSync(home, { recursive: true });
-    copy(kept, home);
-  };
-  return { home, homes, engine, at, snapshot, reset, requests: createPanelRequests(engine), files: () => tree(home) };
+  return { home, homes, engine, at, snapshot, requests: createPanelRequests(engine), files: () => tree(home) };
 }
 
 // A profile that was never on, whose plugin the fix then lists as off in the agents' settings.
@@ -83,73 +75,75 @@ const cannotCheck = (folder: string, agent: string, outcome = "") => `Packdeck c
 // duplicate check stops at it; Deduplicate then refuses by the same name and changes no file, or, for a copy it writes again
 // itself, goes through. Each folder is tried closed, listable only and enterable only, with the profile on and off.
 for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and any one folder of its plugin closed, the app shows everything and names the folder that stops the duplicate check, and Deduplicate changes nothing when it refuses`, { skip }, (t) => {
-  const { home, homes, engine, at, snapshot, reset, requests, files } = daily(t, on, on ? undefined : release);
-  const folders = [".grok/plugins", ...[GROK, ANTIGRAVITY, OWN].filter((folder) => fs.existsSync(at(folder))).flatMap((folder) => folderAndThoseIn(home, folder))];
+  const { home, homes, engine, at, snapshot, requests, files } = daily(t, on, on ? undefined : release);
+  const every = [".grok/plugins", ...[GROK, ANTIGRAVITY, OWN].filter((folder) => fs.existsSync(at(folder))).flatMap((folder) => folderAndThoseIn(home, folder))];
   const stops = Object.keys(STOPS).filter((folder) => on || STOPS[folder].off);
-  assert.deepEqual(stops.filter((folder) => !folders.includes(folder)), [], "every folder that stops the check is tried");
+  assert.deepEqual(stops.filter((folder) => !every.includes(folder)), [], "every folder that stops the check is tried");
+  const refuses = (folder: string, how: string) => how !== "enterable only" && stops.includes(folder) && !STOPS[folder].mends;
+  const cases = every.flatMap((folder) => Object.entries({ closed: denyRead, "listable only": denyEntry, "enterable only": denyList }).map(([how, deny]) => ({ folder, how, deny })));
   const shows = () => {
     const { installed, hooks, subagents, unopenedFolders } = snapshot();
     return { shown: { skills: installed.map((item) => item.name).sort(), hooks: hooks.map((hook) => hook.command).sort(), subagents: subagents.map((agent) => agent.name).sort() }, unopenedFolders };
   };
   const { shown: everything } = shows();
   assert.ok(everything.skills.length > 10 && everything.hooks.length > 3 && everything.subagents.length > 2);
-  const before = files();
-  const agentsBefore = tree(home, ".packdeck");
-  requests["packdeck.dedupe"]({ fix: true });
-  assert.notDeepEqual(tree(home, ".packdeck"), agentsBefore, "the fix has an agent's file to change");
-  reset();
 
-  let refused = 0;
-  for (const folder of folders) for (const [how, deny] of Object.entries({ closed: denyRead, "listable only": denyEntry, "enterable only": denyList })) {
+  const tryOne = ({ folder, how, deny }: (typeof cases)[number], deduplicates: (label: string, agent?: string) => void) => {
     const label = `${folder}, ${how}`;
     const stop = how !== "enterable only" && stops.includes(folder) ? STOPS[folder] : undefined;
     const kind = folder === ".grok/plugins" ? { pluginFolder: true } : { profilePlugin: true };
-    let goesThrough = false;
     closed([at(folder)], () => {
       assert.deepEqual(shows(), { shown: everything, unopenedFolders: stop ? [{ path: at(folder), code: "EACCES", ...kind }] : [] }, `the app, ${label}`);
-      const deduplicate = () => requests["packdeck.dedupe"]({ fix: true });
       if (stop) assert.throws(() => engine.dedupe(), { message: cannotCheck(at(folder), stop.agent) }, `the check, ${label}`);
       else engine.dedupe();
-      if (stop && !stop.mends) {
-        const warned = computeBlindSpots(homes, homes.packdeck).warnings.filter((warning) => warning.path === at(folder));
-        assert.deepEqual(warned.map(({ message }) => message), ["Could not open a plugins folder: EACCES: permission denied"], `blind-spots, ${label}`);
-        assert.throws(deduplicate, { message: cannotCheck(at(folder), stop.agent, " and changed nothing") }, `Deduplicate, ${label}`);
-        refused += 1;
-      } else {
-        deduplicate();
-        goesThrough = true;
-      }
+      deduplicates(label, stop?.agent);
     }, (closing) => {
       const open = deny(closing);
       // Writing the plugin again puts another folder in the place of a closed one.
       return () => { if (fs.existsSync(closing)) open(); };
     });
-    if (goesThrough) reset();
-    else assert.deepEqual(files(), before, `files once Deduplicate refused, ${label}`);
+  };
+  const deduplicate = () => requests["packdeck.dedupe"]({ fix: true });
+
+  // The refusals come first, while the fix still has something to write. It takes the folder of one skill out.
+  const before = files();
+  const refused = cases.filter(({ folder, how }) => refuses(folder, how));
+  assert.equal(refused.length, on ? 8 : 4);
+  for (const item of refused) {
+    tryOne(item, (label, agent) => {
+      const warned = computeBlindSpots(homes, homes.packdeck).warnings.filter((warning) => warning.path === at(item.folder));
+      assert.deepEqual(warned.map(({ message }) => message), ["Could not open a plugins folder: EACCES: permission denied"], `blind-spots, ${label}`);
+      assert.throws(deduplicate, { message: cannotCheck(at(item.folder), agent!, " and changed nothing") }, `Deduplicate, ${label}`);
+    });
+    assert.deepEqual(files(), before, `files once Deduplicate refused, ${item.folder}, ${item.how}`);
   }
-  assert.equal(refused, 2 * stops.filter((folder) => !STOPS[folder].mends).length);
+  const agentsBefore = tree(home, ".packdeck");
+  deduplicate();
+  assert.notDeepEqual(tree(home, ".packdeck"), agentsBefore, "with every folder open the fix changes an agent's file");
+  const goesOn = cases.filter(({ folder, how }) => !refuses(folder, how) && fs.existsSync(at(folder)));
+  assert.ok(goesOn.some(({ folder }) => folder.endsWith("/meeting-notes")), "a skill's own folder is tried too");
+  for (const item of goesOn) tryOne(item, () => { deduplicate(); });
 });
 
 // Bounded check of one rule on the real engine: beside each closed copy of a profile's plugin, every switch, All off and
 // Restore still go through, since none of them has to look inside that copy, and none answers with a raw system error.
 test("beside a closed folder of one profile's plugin every switch still goes through", { skip }, (t) => {
   for (const [folder, on] of [[GROK, true], [ANTIGRAVITY, true], [ANTIGRAVITY, false]] as const) {
-    const { engine, at, snapshot, reset } = daily(t, on, release);
-    const switches: Record<string, () => { effects: string[] }> = {
-      "a profile on": () => engine.on("Release"),
-      "the profile off": () => engine.off("Daily"),
-      "the profile on": () => engine.on("Daily"),
-      "a skill off": () => engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "deploy-checks", enabled: false }),
-      "a hook off": () => engine.toggleHook(snapshot().hooks.find((hook) => hook.command === "npm run lint")!.id, false),
-      "All off": () => engine.allProfilesOff(),
-      Restore: () => ({ effects: engine.restore() }),
+    const switches: Record<string, (world: ReturnType<typeof daily>) => { effects: string[] }> = {
+      "a profile on": ({ engine }) => engine.on("Release"),
+      "the profile off": ({ engine }) => engine.off("Daily"),
+      "the profile on": ({ engine }) => engine.on("Daily"),
+      "a skill off": ({ engine }) => engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "deploy-checks", enabled: false }),
+      "a hook off": ({ engine, snapshot }) => engine.toggleHook(snapshot().hooks.find((hook) => hook.command === "npm run lint")!.id, false),
+      "All off": ({ engine }) => engine.allProfilesOff(),
+      Restore: ({ engine }) => ({ effects: engine.restore() }),
     };
     for (const [name, turn] of Object.entries(switches)) {
-      closed([at(folder)], () => {
-        const { effects } = turn();
+      const world = daily(t, on, release);
+      closed([world.at(folder)], () => {
+        const { effects } = turn(world);
         assert.deepEqual(effects.filter((line) => /permission denied/.test(line)), [], `${name} beside ${folder}, profile ${on ? "on" : "off"}`);
       });
-      reset();
     }
   }
 });
