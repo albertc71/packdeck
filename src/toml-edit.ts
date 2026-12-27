@@ -899,6 +899,7 @@ export interface ParsedTomlHook {
   matcher: string;
   type: string;
   command?: string;
+  shell?: string;
   args?: string[];
   url?: string;
   timeout?: number;
@@ -1558,6 +1559,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         matcher,
         type: hookType,
         ...(command !== undefined ? { command } : {}),
+        ...(typeof fields.shell === "string" ? { shell: fields.shell } : {}),
         ...(args ? { args } : {}),
         ...(url !== undefined ? { url } : {}),
         ...(timeout !== undefined ? { timeout } : {}),
@@ -1657,6 +1659,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
             matcher,
             type: hookType,
             ...(command !== undefined ? { command } : {}),
+            ...(typeof rec.shell === "string" ? { shell: rec.shell } : {}),
             ...(args ? { args } : {}),
             ...(url !== undefined ? { url } : {}),
             ...(timeout !== undefined ? { timeout } : {}),
@@ -1713,6 +1716,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           matcher,
           type: hookType,
           ...(command !== undefined ? { command } : {}),
+          ...(typeof fields.shell === "string" ? { shell: fields.shell } : {}),
           ...(args ? { args } : {}),
           ...(url !== undefined ? { url } : {}),
           ...(timeout !== undefined ? { timeout } : {}),
@@ -1795,6 +1799,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         matcher,
         type: hookType,
         ...(command !== undefined ? { command } : {}),
+        ...(typeof fields.shell === "string" ? { shell: fields.shell } : {}),
         ...(args ? { args } : {}),
         ...(url !== undefined ? { url } : {}),
         ...(timeout !== undefined ? { timeout } : {}),

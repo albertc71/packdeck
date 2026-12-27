@@ -48,7 +48,8 @@ import {
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
-import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
+import { isPlainFile, readHookHome, readShHome, type HomeReader, type HomeReading } from "./hook-home.ts";
+import { isRecord, MAX_SCAN_FILE_BYTES, parseJsonOrJsonc } from "./hook-settings.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, PARTS_RECORD, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
@@ -73,6 +74,8 @@ import type {
   StashedHookEntry,
   StateFile,
 } from "./types.ts";
+
+export { parseJsonOrJsonc } from "./hook-settings.ts";
 
 function harnessReloadLine(harness: HarnessId): string | null {
   const spec = HARNESSES.find((item) => item.id === harness);
@@ -113,7 +116,6 @@ function journalHasPointer(state: StateFile, filePath: string, pointer: string):
 }
 
 const STASH_FILE = "disabled-hooks.json";
-const MAX_SCAN_FILE_BYTES = 1024 * 1024;
 const STANDALONE_SCRIPT_EXTS = new Set([".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".ps1", ".cmd", ".bat"]);
 const EXTENSION_FILE = /\.(?:ts|[cm]?js)$/i;
 
@@ -123,10 +125,6 @@ function sha256Text(text: string): string {
 
 function sha256Buffer(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function safeRealPath(target: string): string | null {
@@ -153,91 +151,6 @@ function safeReadText(filePath: string, settings = false): string | null {
   }
 }
 
-// Strips // and /* */ comments and trailing commas outside string literals so JSONC configs
-// (such as OpenCode's opencode.jsonc) can be parsed without external dependencies.
-function stripJsonc(text: string): { json: string; hasComments: boolean } {
-  let out = "";
-  let inString = false;
-  let escape = false;
-  let hasComments = false;
-  const nextSignificant = (from: number): string => {
-    let j = from;
-    while (j < text.length) {
-      const c = text[j];
-      const n = text[j + 1];
-      if (/\s/.test(c)) {
-        j += 1;
-        continue;
-      }
-      if (c === "/" && n === "/") {
-        j += 2;
-        while (j < text.length && text[j] !== "\n") j += 1;
-        continue;
-      }
-      if (c === "/" && n === "*") {
-        j += 2;
-        while (j < text.length - 1 && !(text[j] === "*" && text[j + 1] === "/")) j += 1;
-        j += 2;
-        continue;
-      }
-      return c;
-    }
-    return "";
-  };
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    const next = text[i + 1];
-    if (inString) {
-      out += ch;
-      if (escape) {
-        escape = false;
-      } else if (ch === "\\") {
-        escape = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      hasComments = true;
-      i += 2;
-      while (i < text.length && text[i] !== "\n") i += 1;
-      if (i < text.length && text[i] === "\n") out += "\n";
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      hasComments = true;
-      i += 2;
-      while (i < text.length - 1 && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
-      i += 1;
-      continue;
-    }
-    if (ch === ",") {
-      const sig = nextSignificant(i + 1);
-      if (sig === "}" || sig === "]") continue;
-    }
-    out += ch;
-  }
-  return { json: out, hasComments };
-}
-
-export function parseJsonOrJsonc(text: string): { value: unknown; hasComments: boolean } | null {
-  try {
-    return { value: JSON.parse(text), hasComments: false };
-  } catch {
-    const stripped = stripJsonc(text);
-    try {
-      return { value: JSON.parse(stripped.json), hasComments: stripped.hasComments };
-    } catch {
-      return null;
-    }
-  }
-}
 
 function detectIndent(text: string): string {
   const match = /\r?\n([ \t]+)"/.exec(text);
@@ -401,7 +314,7 @@ const isHookFile = (hook: HookRecord) => hook.storage === "standalone-file" || h
 // What the list compares hooks by, as packdeck dedupe does. A hook's sha256 is not it: that tells one program under two
 // spellings apart, and keeps doing so because older tags and CLI references hold the id built from it. For hooks grouped
 // by each agent's tool names the matcher is already accounted for. Hooks in installed plugin copies are not in those groups.
-function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeReader | null, matcher = ""): CanonicalIdentity {
+function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeReading, matcher = ""): CanonicalIdentity {
   if (isHookFile(hook)) return { realPath: null, sha256: hook.sha256, isSymlink: false };
   // The pack's own words, since the installed command names a folder only a written plugin has.
   const rooted = (text: string) => text.replaceAll(ROOT_WORD, () => hook.pluginRoot!);
@@ -1514,7 +1427,7 @@ function scanTomlHookFile(
       : item.command;
     const listed = item.command && item.args ? [item.command, ...item.args] : undefined;
     if (!Array.isArray(opts.records)) {
-      opts.records.inSettings.push({ kind, command: fullCommand, ...(listed ? { argv: listed, explicitArgv: true } : {}), sourceFile: filePath });
+      opts.records.inSettings.push({ kind, command: fullCommand, env: item.env, shell: item.shell, ...(listed ? { argv: listed, explicitArgv: true } : {}), sourceFile: filePath });
       continue;
     }
     const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
@@ -1614,6 +1527,7 @@ function scanTomlHookFile(
       ...(item.async ? { async: true } : {}),
       ...(item.asyncRewake ? { asyncRewake: true } : {}),
       ...(item.env ? { env: item.env } : {}),
+      ...(item.shell !== undefined ? { shell: item.shell } : {}),
       ...(grokHookName ? { grokHookName } : {}),
       groupIndex: item.groupIndex,
       hookIndex: item.hookIndex,
@@ -2340,7 +2254,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   // the agent's settings may name it. Antigravity also names tools differently, so there a pack's hook has the matcher
   // Packdeck writes for Antigravity, which is none outside the tool events, and matches nothing where Packdeck has no
   // tool name to write.
-  type Reading = keyof HookHome | "codex" | "antigravity";
+  type Reading = "everywhere" | "claude" | "codex" | "antigravity";
   const readingOf = (harness: HarnessId): Reading => (harness === "claude" || harness === "codex" || harness === "antigravity" ? harness : "everywhere");
   const eventsIn: Partial<Record<Reading, ReadonlySet<string>>> = { codex: CODEX_EVENTS, antigravity: ANTIGRAVITY_EVENTS };
   const readingsOf = (hook: HookRecord) => [...new Set(readIn(hook).map((s) => readingOf(s.harness)))];
@@ -2355,13 +2269,17 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   };
   const byPlace = new Map<string, HookRecord[]>();
   const hookHome = readHookHome(homes);
-  const compared = { everywhere: new Map<HookRecord, CanonicalIdentity>(), claude: new Map<HookRecord, CanonicalIdentity>() };
+  const compared = new Map<HookRecord, { everywhere: CanonicalIdentity; claude: CanonicalIdentity }>();
   const read = (hook: HookRecord, reading: Reading): CanonicalIdentity => {
-    const home = reading === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
-    const known = compared[home === hookHome.everywhere ? "everywhere" : "claude"];
-    const identity = known.get(hook) ?? comparedBy(hook, parts.get(hook.id), home);
-    known.set(hook, identity);
-    return identity;
+    let known = compared.get(hook);
+    if (!known) {
+      const { everywhere, claude } = hookHome(hook);
+      const part = parts.get(hook.id);
+      const identity = comparedBy(hook, part, everywhere);
+      known = { everywhere: identity, claude: hook.rootId === "claude" && claude !== everywhere ? comparedBy(hook, part, claude) : identity };
+      compared.set(hook, known);
+    }
+    return reading === "claude" ? known.claude : known.everywhere;
   };
   const byRealPath = new Map<string, HookRecord[]>();
 
@@ -2411,7 +2329,8 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       // A pack hook's own row counts the copies that hold it, so only a hook of the person's own is compared with them.
       const copies = held.get(harness);
       if (!copies || from.length > 0 || hook.sourceKind === "library") return from;
-      const home = harness === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
+      const { everywhere, claude } = hookHome(hook);
+      const home = harness === "claude" && hook.rootId === "claude" ? claude : everywhere;
       const own = comparedBy(hook, undefined, home, hook.matcher);
       return copies.filter(({ identity }) => sameContent(own, identity)).map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
     };
@@ -2602,9 +2521,10 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
   for (const hook of [...found.inSettings, ...takenOut]) {
     if (hook.kind !== "command" || hook.command === undefined) continue;
     // The hook list and the lookup of overlaps each split a one-line command in their own way.
+    const { everywhere, claude } = hookHome(hook);
     const ways = hook.explicitArgv && hook.argv ? [hook.argv] : [
       splitShellWords(hook.command.trim()),
-      ...[null, hookHome.everywhere, hookHome.claude(hook.shell)].map((reader) => splitShellWords(homeWrittenOut(hook.command!, reader, blanks), blanks)),
+      ...[null, everywhere, claude].map((reader) => splitShellWords(homeWrittenOut(hook.command!, reader, blanks), blanks)),
     ];
     for (const words of ways) {
       const script = localScriptPlace(words, path.dirname(hook.sourceFile));
@@ -3524,21 +3444,13 @@ function unquotePosixWord(word: string): string {
 // How the open hook's screen, and the watcher that follows the script it shows, read the home folder in a hook's command: as
 // sh does, or null to take it as written where sh does not read it or may be given another home, since showing no script
 // is safer than showing one that does not run.
+// A switched-off hook's screen shows its entry, never its script.
 function homeInShownCommand(homes: Homes) {
-  const sh = readShHome(homes);
-  const claudeSettings = ["settings.json", "settings.local.json"].map((name) => path.join(homes.claude, name));
-  const keepsHome = (env: unknown) => env === undefined || (isRecord(env) && (env.HOME === undefined || env.HOME === homes.userHome));
-  // Claude Code gives its hooks the variables that either of its settings files sets.
-  const settingsKeepHome = oncePerFile((file) => {
-    const text = safeReadText(file);
-    if (text === null) return !fs.existsSync(file);
-    const settings = parseJsonOrJsonc(text.trim() || "{}")?.value;
-    return isRecord(settings) && keepsHome(settings.env);
-  });
-  return (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">): HomeReader | null => {
-    // A switched-off hook's screen shows its entry, never its script.
-    if (!sh || hook.stashed || !keepsHome(hook.env)) return null;
-    return !claudeSettings.includes(hook.sourceFile) || claudeSettings.every(settingsKeepHome) ? sh : null;
+  const read = readShHome(homes);
+  return (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">, words?: readonly string[]): HomeReader | null => {
+    if (hook.stashed || hook.sourceKind === "library" || hook.kind !== "command" || hook.prompt) return null;
+    const home = read(words ? { ...hook, words } : hook);
+    return home === "unknown" ? null : home;
   };
 }
 
@@ -3547,7 +3459,7 @@ function homeInShownCommand(homes: Homes) {
 // Python environment, is the interpreter itself, and a bare name is looked up on PATH.
 function shownScriptWords(
   hook: FoundCommand & Pick<Partial<HookRecord>, "pluginRoot" | "sourceKind">,
-  homeFor: (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">) => HomeReader | null,
+  homeFor: (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">, words?: readonly string[]) => HomeReader | null,
 ): { own?: string; named?: string } {
   const { pluginRoot } = hook;
   const expand = (text: string) => pluginRoot
@@ -3562,7 +3474,7 @@ function shownScriptWords(
   } else if (process.platform !== "win32" && hook.kind === "command" && !hook.prompt && hook.sourceKind !== "library" && (hook.shell === undefined || hook.shell === "bash")) {
     const quoted = posixFirstCommand(command);
     if (!quoted) return {};
-    const home = quoted.some((word) => /~\/|\$\{?HOME/.test(word)) ? homeFor(hook) : null;
+    const home = quoted.some((word) => /~\/|\$\{?HOME/.test(word)) ? homeFor(hook, quoted) : null;
     // posixFirstCommand keeps raw backslash escapes that home.written does not parse, so skip home expansion on words with a backslash.
     words = quoted.map((word, at) => expand(unquotePosixWord((word.includes("\\") ? null : home?.written(quoted, at)) ?? word)));
   } else {
