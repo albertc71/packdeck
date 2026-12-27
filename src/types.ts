@@ -208,6 +208,8 @@ export type HookStorageKind = "inline-json" | "inline-toml" | "standalone-file" 
 
 export interface HookRecord {
   id: string;
+  // Settings commands can share a saved id across edits that change their arguments.
+  tagKey?: string;
   name: string;
   kind: HookKind;
   storage: HookStorageKind;

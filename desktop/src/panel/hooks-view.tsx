@@ -105,7 +105,7 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
   const selected = React.useMemo(() => new Set(state.selectedKeys), [state.selectedKeys])
 
   const filtered = React.useMemo(() => hooks.filter((hook) => {
-    const hookTags = tags[hookTagKey(hook.id)] ?? []
+    const hookTags = tags[hookTagKey(hook)] ?? []
     if (hookHarness !== "all" && !hook.harnesses.includes(hookHarness)) return false
     if (hookSource !== "all" && hook.sourceKind !== hookSource) return false
     if (hookEvent !== "all" && hook.event !== hookEvent) return false
@@ -140,7 +140,7 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
       sourceCounts[hook.sourceKind]++
       eventCounts.set(hook.event, (eventCounts.get(hook.event) ?? 0) + 1)
       for (const h of hook.harnesses) harnessCounts.set(h, (harnessCounts.get(h) ?? 0) + 1)
-      const hookTags = tags[hookTagKey(hook.id)] ?? []
+      const hookTags = tags[hookTagKey(hook)] ?? []
       if (!hookTags.length) untagged++
       for (const label of hookTags) {
         const id = tagOptionValue(label)
@@ -362,7 +362,7 @@ function HooksBatchToolbar({
           if (busy) return
           const tagList = batchTag.split(",").map((t) => t.trim()).filter(Boolean)
           if (!tagList.length) return
-          const keys = selectedItems.map((h) => hookTagKey(h.id))
+          const keys = selectedItems.map(hookTagKey)
           if (!keys.length) return
           actions.batchTags(keys, { add: tagList })
           setBatchTag("")
@@ -515,7 +515,7 @@ function HookSwitchControl({ hook }: { hook: HookRecord }) {
 
 function HookCard({ hook, selected }: { hook: HookRecord; selected: boolean }) {
   const { tags, actions } = usePanel()
-  const hookTags = tags[hookTagKey(hook.id)] ?? []
+  const hookTags = tags[hookTagKey(hook)] ?? []
   const targetPreview = hook.kind === "http" ? hook.url : hook.command
   const primaryHarness = hook.harnesses[0]
 
@@ -611,7 +611,7 @@ function HookCard({ hook, selected }: { hook: HookRecord; selected: boolean }) {
 
 function HookCompactRow({ hook, selected }: { hook: HookRecord; selected: boolean }) {
   const { tags, actions } = usePanel()
-  const hookTags = tags[hookTagKey(hook.id)] ?? []
+  const hookTags = tags[hookTagKey(hook)] ?? []
   const targetPreview = hook.kind === "http" ? hook.url : hook.command
 
   return (
