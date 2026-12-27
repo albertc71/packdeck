@@ -27,8 +27,9 @@ const ABOVE_CODEX = [".codex/plugins", ".codex/plugins/cache", ".codex/plugins/c
 // The folders whose closing keeps Packdeck from checking what an agent loads, and that agent. Antigravity loads the copy an
 // earlier version installed for it whether or not the profile is on. The fix writes the plugin in Packdeck's own folder again,
 // which opens it, so there only the check has to stop. Codex's copy stops neither: the check warns of it and goes on. Only
-// listing the plugin's folder there tells which version Codex runs, so one that can only be entered counts as closed too.
-type Stop = { agent: string; off?: true; mends?: true; warns?: true; lists?: true };
+// listing the plugin's folder there tells which version Codex runs, so one that can only be entered counts as closed too. The
+// folders above it are no one plugin's, so the app does not name them and leaves them to that warning.
+type Stop = { agent: string; off?: true; mends?: true; warns?: true; lists?: true; unnamed?: true };
 const STOPS: Record<string, Stop> = {
   ".grok/plugins": { agent: "Grok Build terminal", off: true },
   [GROK]: { agent: "Grok Build terminal" },
@@ -38,7 +39,8 @@ const STOPS: Record<string, Stop> = {
   [`${OWN}/.claude-plugin`]: { agent: "Claude Code", mends: true },
   [`${OWN}/.codex-plugin`]: { agent: "Codex", mends: true },
   [`${OWN}/hooks`]: { agent: "Claude Code", mends: true },
-  ...Object.fromEntries([...ABOVE_CODEX, `${CODEX}/0.0.0`, `${CODEX}/0.0.0/.codex-plugin`, `${CODEX}/0.0.0/hooks`].map((folder): [string, Stop] => [folder, { agent: "Codex", warns: true }])),
+  ...Object.fromEntries([`${CODEX}/0.0.0`, `${CODEX}/0.0.0/.codex-plugin`, `${CODEX}/0.0.0/hooks`].map((folder): [string, Stop] => [folder, { agent: "Codex", warns: true }])),
+  ...Object.fromEntries(ABOVE_CODEX.map((folder): [string, Stop] => [folder, { agent: "Codex", warns: true, unnamed: true }])),
   [CODEX]: { agent: "Codex", warns: true, lists: true },
 };
 
@@ -78,9 +80,10 @@ const cannotCheck = (folder: string, agent: string, outcome = "") => `Packdeck c
 
 // Bounded check of one rule on the real engine: whichever one folder is closed, of Grok Build's plugins folder and each copy
 // of a profile's plugin with every folder in it, the app shows every skill and hook, and names that folder exactly when the
-// duplicate check stops at it or cannot read Codex's copy for it; Deduplicate then refuses by the same name and changes no
-// file, or, for a copy it writes again itself or the one in Codex, goes through. Each folder is tried closed, listable only and
-// enterable only, with the profile on and off.
+// duplicate check stops at it or cannot read Codex's copy for it. Only a folder above Codex's copy goes unnamed: the check
+// warns of the copy instead. Deduplicate then refuses by the same name and changes no file, or, for a copy it writes again
+// itself or the one in Codex, goes through. Each folder is tried closed, listable only and enterable only, with the profile on
+// and off.
 for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and any one folder of its plugin closed, the app shows everything and names the folder that stops the duplicate check or hides Codex's copy from it, and Deduplicate changes nothing when it refuses`, { skip }, (t) => {
   const { home, homes, engine, at, snapshot, requests, files } = daily(t, on, on ? undefined : release);
   const every = [".grok/plugins", ...ABOVE_CODEX, ...[GROK, ANTIGRAVITY, OWN, CODEX].filter((folder) => fs.existsSync(at(folder))).flatMap((folder) => folderAndThoseIn(home, folder))];
@@ -106,7 +109,7 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
     const stop = stopOf(folder, how);
     const kind = folder === ".grok/plugins" ? { pluginFolder: true } : { profilePlugin: true };
     closed([at(folder)], () => {
-      assert.deepEqual(shows(), { shown: everything, unopenedFolders: stop ? [{ path: at(folder), code: "EACCES", ...kind }] : [] }, `the app, ${label}`);
+      assert.deepEqual(shows(), { shown: everything, unopenedFolders: stop && !stop.unnamed ? [{ path: at(folder), code: "EACCES", ...kind }] : [] }, `the app, ${label}`);
       if (stop && !stop.warns) assert.throws(() => engine.dedupe(), { message: cannotCheck(at(folder), stop.agent) }, `the check, ${label}`);
       else {
         const { warnings } = engine.dedupe();

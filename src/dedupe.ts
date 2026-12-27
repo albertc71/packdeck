@@ -3313,8 +3313,9 @@ export function verifyGrokInspect(
 
 // The copy of a profile's plugin that Codex runs, or undefined when it holds none. Codex 0.179 and 0.180 pick it this
 // way: only a plain folder with a version's name counts, one named local comes first, and otherwise the highest version.
-// Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text. unopenedPlugin hears of the folder that keeps
-// Packdeck from telling, and whoever asked then goes by Packdeck's own folder.
+// Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text. unopenedPlugin hears of the plugin's folder there
+// when Packdeck cannot look inside it, but not of a closed folder above it, which is no one plugin's: only a warning tells of
+// that one. Whoever asked then goes by Packdeck's own folder.
 export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[], unopenedPlugin?: DiscoverOptions["unopened"]): string | undefined {
   const cache = path.join(codexHome, "plugins", "cache", "packdeck", slug);
   try {
@@ -3329,8 +3330,7 @@ export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarn
     // Whoever shows a closed Codex home names that folder itself.
     if (!isGone(error) && !closedBy(codexHome)) {
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "codex", path: cache, message: `${cache} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})` });
-      const closed = outermostClosed(cache) ?? { path: cache, error: error as NodeJS.ErrnoException };
-      unopenedPlugin?.(closed.path, closed.error);
+      if ((outermostClosed(cache)?.path ?? cache) === cache) unopenedPlugin?.(cache, error as NodeJS.ErrnoException);
     }
     return undefined;
   }
