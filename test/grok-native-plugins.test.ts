@@ -67,8 +67,9 @@ test("Grok Build defaults to Off and reads the plugin lists as tables, dotted ke
     ['[plugins]\nenabled = ["docs"]\ndisabled = [', "unknown"],
   ] as const) {
     if (toml) write(config, `${toml}\n`);
-    const { plugins } = scanNativePlugins(homes);
+    const { plugins, incomplete } = scanNativePlugins(homes);
     assert.deepEqual(plugins.map((p) => p.state), [expected], toml ?? "no config.toml");
+    assert.equal(incomplete, expected === "unknown" ? true : undefined, toml ?? "no config.toml");
     if (!toml) assert.match(plugins[0].stateDetail, /not .*enabled|off by default/i);
   }
 });
@@ -138,7 +139,8 @@ test("Grok Build reports a broken Claude settings link once without invalidating
   for (const name of ["docs", "notes", "review"]) write(path.join(homes.grok, "plugins", name, "plugin.json"), JSON.stringify({ name }));
   write(path.join(homes.grok, "config.toml"), 'plugins.enabled = ["review"]\n');
   for (const claude of [homes.claude, path.join(homes.userHome, "relocated")]) {
-    const { warnings, plugins } = scanNativePlugins({ ...homes, claude });
+    const { warnings, plugins, incomplete } = scanNativePlugins({ ...homes, claude });
+    assert.equal(incomplete, true, claude);
     assert.equal(warnings.length, 1, claude);
     assert.match(warnings[0], /settings\.json.*target not found/);
     assert.deepEqual(plugins.map((p) => [p.name, p.state]), [["docs", "unknown"], ["notes", "unknown"], ["review", "on"]]);
