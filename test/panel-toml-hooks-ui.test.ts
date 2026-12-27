@@ -68,17 +68,26 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
     'type = "command"',
     'command = "npm run lint"',
     "",
+    "[[hooks.Stop]]",
+    "enforced = true",
+    "[[hooks.Stop.hooks]]",
+    'type = "command"',
+    'command = "npm run policy-guard"',
+    "",
   ].join("\n");
   const codexConfig = [
     "[mcp_servers.secret]",
     'command = "secret-mcp"',
     "",
+    "# Read docs group",
     "[[hooks.PreToolUse]]",
     'matcher = "Read"',
     "",
+    "# Comment above ui",
     "[ui]",
     'theme = "dark"',
     "",
+    "# Run docs check",
     "[[hooks.PreToolUse.hooks]]",
     'type = "command"',
     'command = "npm run docs"',
@@ -114,6 +123,12 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
   assert.ok(codexJsonCard, "Codex hooks.json card still rendered");
   assert.equal(codexJsonCard.querySelectorAll('[role="switch"]').length, 1);
 
+  // Enforced non-read-only hook keeps its disabled switch, unlike read-only Codex config.toml entries.
+  const enforcedCard = [...doc.querySelectorAll<HTMLElement>(".hook-card")].find((el) => el.textContent?.includes("npm run policy-guard"))!;
+  assert.ok(enforcedCard, "Enforced Grok hook card rendered");
+  const enforcedSwitch = enforcedCard.querySelector<HTMLButtonElement>('[role="switch"]');
+  assert.ok(enforcedSwitch && enforcedSwitch.disabled, "Enforced hook keeps its disabled switch");
+
   const overviewField = (label: string) => {
     const overview = doc.querySelector('[data-testid="hook-overview"]')!;
     const heading = [...overview.querySelectorAll("div")].find(
@@ -135,14 +150,17 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
   const drawer = doc.querySelector(".inspector-drawer")!;
   assert.equal(overviewField("Matcher"), "Read");
   assert.match(drawer.textContent!, /Read-only/);
+  assert.match(drawer.textContent!, /Defined in config\.toml; edit it there/);
   assert.equal(drawer.querySelectorAll('[role="switch"]').length, 0);
 
   doc.querySelector<HTMLButtonElement>('[data-focus-key="inspector-tab:source"]')!.click();
   await waitForDom(doc, "Codex hook source loaded", () => doc.querySelector(".inspector-drawer pre")?.textContent?.includes("npm run docs"));
   const sourceText = doc.querySelector(".inspector-drawer pre")!.textContent!;
+  assert.match(sourceText, /# Read docs group/);
   assert.match(sourceText, /matcher = "Read"/);
+  assert.match(sourceText, /# Run docs check/);
   assert.match(sourceText, /npm run docs/);
-  assert.doesNotMatch(sourceText, /\[ui\]|mcp_servers/);
+  assert.doesNotMatch(sourceText, /\[ui\]|mcp_servers|Comment above ui/);
   button("Close inspector").click();
   await waitForDom(doc, "Codex inspector closed", () => !doc.querySelector(".inspector-drawer"));
 

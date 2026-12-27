@@ -2610,7 +2610,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
         hook.storage === "inline-json" &&
         ((harness === "antigravity" && !antigravityRuns(writtenEvent)) ||
           (harness === "codex" && !codexRuns(writtenEvent)));
-      const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && state?.status === "on");
+      const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && (state?.status === "on" || state?.status === "read-only"));
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));

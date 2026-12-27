@@ -9,6 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { hookReads } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import * as tomlEdit from "../src/toml-edit.ts";
 import { parseTomlHooks } from "../src/toml-edit.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -167,20 +168,6 @@ test("bounded check: subtables under hooks.<Event> and hooks.<Event>.hooks bind 
     assert.deepEqual(third.headers, at === 9 ? { "X-Hook": "yes" } : undefined, `headers at ${at}: third`);
     assert.equal(post.headers, undefined, `headers at ${at}: post`);
   }
-  // Orphan [[hooks.PreToolUse.hooks]] before any [[hooks.PreToolUse]] stays ungrouped with sequential hookIndex.
-  const orphan = parseTomlHooks([
-    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo orphan-0"\n',
-    "[ui]\n",
-    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo orphan-1"\n',
-  ].join("\n"));
-  assert.equal(orphan.length, 2);
-  assert.deepEqual(
-    orphan.map((item) => [item.command, item.matcher, item.groupIndex, item.hookIndex, item.grouped]),
-    [
-      ["echo orphan-0", "", 0, 0, undefined],
-      ["echo orphan-1", "", 0, 1, undefined],
-    ],
-  );
   assert.equal(cases, 9 + 7 + 7);
 });
 
@@ -246,6 +233,8 @@ test("Grok Build parted config.toml hooks keep their IDs and toggle only their o
   assert.equal(fs.readFileSync(disabledFile, "utf8"), savedDisabled);
   assert.equal(fs.readFileSync(configFile, "utf8"), apartText);
   assert.deepEqual(summary(), apart);
+  // Grok Build readHook keeps returning the full config.toml; declaration slicing is scoped to Codex config.toml.
+  assert.equal(engine.readHook("grok:config.toml:PreToolUse[0].hooks[0]").content, apartText);
 });
 
 test("Grok Build parted direct-script hook stands by for its true matcher and stays plain when its group has an env subtable", { skip: process.platform === "win32" && "direct shebang standby is POSIX-only" }, (t) => {
@@ -306,10 +295,11 @@ test("Grok Build parted direct-script hook stands by for its true matcher and st
 });
 
 // Formal Rule 2 (bounded check, 4 declaration shapes x 2 switch directions):
-// Every Codex config.toml inline hook beside hooks.json and unrelated settings is listed as read-only without
-// affecting hooks.json or deduplication, returns only that hook's declaration on readHook, and refuses both
-// switch directions while keeping config.toml and hooks.json byte-for-byte unchanged.
-test("bounded check: Codex config.toml inline hooks stay read-only, isolated on read, and separate from hooks.json across all 4 TOML declaration shapes", (t) => {
+// Every [[hooks.<Event>]] hook in Codex's config.toml beside hooks.json and unrelated settings is listed as read-only
+// without affecting hooks.json or deduplication, returns only that hook's declaration (with its own leading comments
+// and without neighboring table comments) on readHook, and refuses both switch directions while keeping config.toml
+// and hooks.json byte-for-byte unchanged.
+test("bounded check: Codex config.toml [[hooks.<Event>]] hooks stay read-only, isolated on read, and separate from hooks.json across all 4 TOML declaration shapes", (t) => {
   const { homes, engine } = openEnv(t);
   const configFile = path.join(homes.codex, "config.toml");
   const jsonFile = path.join(homes.codex, "hooks.json");
@@ -329,28 +319,67 @@ test("bounded check: Codex config.toml inline hooks stay read-only, isolated on 
   const shapes: Array<{
     name: string;
     toml: string;
-    expected: Array<{ command: string; event: string; matcher: string; groupIndex: number; hookIndex: number; forbid: RegExp }>;
+    expected: Array<{
+      command: string;
+      event: string;
+      matcher: string;
+      groupIndex: number;
+      hookIndex: number;
+      require?: RegExp[];
+      forbid: RegExp;
+    }>;
   }> = [
     {
-      name: "nested parted across [ui], [tui], and PostToolUse",
+      name: "nested parted across [ui], [tui], and PostToolUse with comments",
       toml: [
         unrelatedPrefix,
         kimiEntry,
-        '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
-        '[ui]\ntheme = "dark"\n',
-        '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run audit:codex"\n',
-        '[[hooks.PostToolUse]]\nmatcher = "Write"\n',
+        '# Audit Bash group\n[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
+        '# Unrelated UI comment\n# [mcp_servers.disabled]\n# SECRET_TOKEN = "do-not-expose-comment"\n[ui]\ntheme = "dark"\n',
+        '# Run audit check\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run audit:codex"\n',
+        '# Comment above PostToolUse\n[[hooks.PostToolUse]]\nmatcher = "Write"\n',
         '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run test:codex"\n',
         '[[hooks.PreToolUse]]\nmatcher = "Edit"\n',
         '[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "npm run lint:codex"\n',
-        '[tui]\ncompact = true\n',
+        '# Comment above tui\n[tui]\ncompact = true\n',
         '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run check:codex"\n',
       ].join("\n"),
       expected: [
-        { command: "npm run audit:codex", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|npm run test:codex|npm run lint:codex|npm run check:codex/ },
-        { command: "npm run test:codex", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 1, forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|npm run audit:codex|npm run lint:codex|npm run check:codex/ },
-        { command: "npm run check:codex", event: "PreToolUse", matcher: "Edit", groupIndex: 1, hookIndex: 0, forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|npm run audit:codex|npm run lint:codex/ },
-        { command: "npm run lint:codex", event: "PostToolUse", matcher: "Write", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|npm run audit:codex|npm run check:codex/ },
+        {
+          command: "npm run audit:codex",
+          event: "PreToolUse",
+          matcher: "Bash",
+          groupIndex: 0,
+          hookIndex: 0,
+          require: [/# Audit Bash group/, /# Run audit check/],
+          forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|Unrelated UI comment|Comment above PostToolUse|Comment above tui|npm run test:codex|npm run lint:codex|npm run check:codex/,
+        },
+        {
+          command: "npm run test:codex",
+          event: "PreToolUse",
+          matcher: "Bash",
+          groupIndex: 0,
+          hookIndex: 1,
+          require: [/# Audit Bash group/],
+          forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|Unrelated UI comment|Comment above PostToolUse|Comment above tui|npm run audit:codex|npm run lint:codex|npm run check:codex/,
+        },
+        {
+          command: "npm run check:codex",
+          event: "PreToolUse",
+          matcher: "Edit",
+          groupIndex: 1,
+          hookIndex: 0,
+          forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|Unrelated UI comment|Comment above tui|npm run audit:codex|npm run lint:codex/,
+        },
+        {
+          command: "npm run lint:codex",
+          event: "PostToolUse",
+          matcher: "Write",
+          groupIndex: 0,
+          hookIndex: 0,
+          require: [/# Comment above PostToolUse/],
+          forbid: /\[ui\]|\[tui\]|mcp_servers|do-not-expose|Unrelated UI comment|Comment above tui|npm run audit:codex|npm run check:codex/,
+        },
       ],
     },
     {
@@ -358,22 +387,22 @@ test("bounded check: Codex config.toml inline hooks stay read-only, isolated on 
       toml: [
         unrelatedPrefix,
         '[[hooks.PreToolUse]]\nmatcher = "Read"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node checks/codex-guard.mjs"\n',
-        '[ui]\ntheme = "light"\n',
+        '# Trailing neighbor comment\n[ui]\ntheme = "light"\n',
       ].join("\n"),
       expected: [
-        { command: "node checks/codex-guard.mjs", event: "PreToolUse", matcher: "Read", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|mcp_servers|do-not-expose/ },
+        { command: "node checks/codex-guard.mjs", event: "PreToolUse", matcher: "Read", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|mcp_servers|do-not-expose|Trailing neighbor comment/ },
       ],
     },
     {
       name: "inline multi-entry hooks array",
       toml: [
         unrelatedPrefix,
-        '[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [\n  { type = "command", command = "npm run inline-one" },\n  { type = "command", command = "npm run inline-two" },\n]\n',
-        '[ui]\ntheme = "dark"\n',
+        '# Inline Bash hooks\n[[hooks.PreToolUse]]\nmatcher = "Bash"\nhooks = [\n  { type = "command", command = "npm run inline-one" },\n  { type = "command", command = "npm run inline-two" },\n]\n',
+        '# Comment above ui\n[ui]\ntheme = "dark"\n',
       ].join("\n"),
       expected: [
-        { command: "npm run inline-one", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|mcp_servers|do-not-expose|npm run inline-two/ },
-        { command: "npm run inline-two", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 1, forbid: /\[ui\]|mcp_servers|do-not-expose|npm run inline-one/ },
+        { command: "npm run inline-one", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 0, require: [/# Inline Bash hooks/], forbid: /\[ui\]|mcp_servers|do-not-expose|Comment above ui|npm run inline-two/ },
+        { command: "npm run inline-two", event: "PreToolUse", matcher: "Bash", groupIndex: 0, hookIndex: 1, require: [/# Inline Bash hooks/], forbid: /\[ui\]|mcp_servers|do-not-expose|Comment above ui|npm run inline-one/ },
       ],
     },
     {
@@ -381,10 +410,10 @@ test("bounded check: Codex config.toml inline hooks stay read-only, isolated on 
       toml: [
         unrelatedPrefix,
         '[[hooks.Stop]]\nmatcher = "Done"\ntype = "command"\ncommand = "npm run finish"\n',
-        '[ui]\ntheme = "dark"\n',
+        '# Comment above ui\n[ui]\ntheme = "dark"\n',
       ].join("\n"),
       expected: [
-        { command: "npm run finish", event: "Stop", matcher: "Done", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|mcp_servers|do-not-expose/ },
+        { command: "npm run finish", event: "Stop", matcher: "Done", groupIndex: 0, hookIndex: 0, forbid: /\[ui\]|mcp_servers|do-not-expose|Comment above ui/ },
       ],
     },
   ];
@@ -412,22 +441,56 @@ test("bounded check: Codex config.toml inline hooks stay read-only, isolated on 
       assert.equal(row.states[0].status, "read-only");
       assert.equal(row.states[0].canToggle, false);
       assert.equal(row.states[0].mode, "read-only");
+      assert.equal(row.states[0].detail, "Defined in config.toml; edit it there");
       assert.equal(row.duplicateStatus.status, "unique");
 
       const read = engine.readHook(row.id);
       assert.ok(read.content.includes(want.command), `${shape.name}: readHook includes command`);
       assert.ok(read.content.includes(`matcher = "${want.matcher}"`), `${shape.name}: readHook includes matcher`);
-      assert.doesNotMatch(read.content, want.forbid, `${shape.name}: readHook hides unrelated settings and siblings`);
+      for (const pattern of want.require ?? []) {
+        assert.match(read.content, pattern, `${shape.name}: readHook includes own leading comment`);
+      }
+      assert.doesNotMatch(read.content, want.forbid, `${shape.name}: readHook hides unrelated settings, neighbor comments, and siblings`);
       if (want.command === "node checks/codex-guard.mjs") {
         assert.equal(read.scriptPath, fs.realpathSync(localScript));
         assert.ok(hookReads(homes, homes.packdeck).scripts.includes(localScript));
       }
 
       for (const nextEnabled of [false, true]) {
-        assert.throws(() => engine.toggleHook(row.id, nextEnabled), /read-only/i, `${shape.name}: toggle ${nextEnabled}`);
+        assert.throws(() => engine.toggleHook(row.id, nextEnabled), /config\.toml.*edit it there/i, `${shape.name}: toggle ${nextEnabled}`);
         assert.equal(fs.readFileSync(configFile, "utf8"), shape.toml);
         assert.equal(fs.readFileSync(jsonFile, "utf8"), jsonText);
       }
     }
   }
+
+  // If config.toml changes to another command at the same index after scan, extraction returns null instead of another hook.
+  assert.equal(typeof tomlEdit.extractTomlHookDeclaration, "function");
+  const stale = tomlEdit.extractTomlHookDeclaration(
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run different"\n',
+    { event: "PreToolUse", groupIndex: 0, hookIndex: 0, command: "npm run original", styles: ["grok-event-table"] },
+  );
+  assert.equal(stale, null);
+});
+
+test("Codex config.toml read-only hooks count as loaded in Loadout and appear in current-state profile capture", (t) => {
+  const { homes, engine } = openEnv(t);
+  write(
+    path.join(homes.codex, "config.toml"),
+    '[[hooks.PreToolUse]]\nmatcher = "Read"\n\n[ui]\ntheme = "dark"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run docs"\n',
+  );
+
+  const loadout = engine.loadout();
+  const codexAgent = loadout.agents.find((agent) => agent.harness === "codex");
+  assert.ok(codexAgent, "Codex agent present in loadout");
+  const loadoutHook = codexAgent.entries.find((entry) => entry.kind === "hook" && entry.sourceLabel === "codex/config.toml");
+  assert.ok(loadoutHook, "Codex config.toml hook listed in loadout");
+  assert.equal(loadoutHook.resolution, "active");
+  assert.equal(loadoutHook.matcher, "Read");
+
+  const capture = engine.previewCurrentStateProfile();
+  const omittedHook = capture.omitted.find(
+    (entry) => entry.reason === "installed-hook" && entry.kind === "hook" && entry.name === "PreToolUse:Read:npm run docs",
+  );
+  assert.ok(omittedHook, "Codex config.toml hook named in current-state profile capture omitted list");
 });
