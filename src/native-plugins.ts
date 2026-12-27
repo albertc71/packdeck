@@ -560,18 +560,22 @@ function collectMcpNames(value: unknown, target: Set<string>): void {
   }
 }
 
+const MANIFEST_ORDER = [".claude-plugin/plugin.json", ".grok-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"];
+// MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build): Grok Build uses the first of these that
+// is a file and reads no other manifest, so a plugin with only a Codex manifest goes by its folder's name.
+const GROK_MANIFEST_ORDER = ["plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"];
+
 function inspectManifestAt(
   root: string,
   realRoot: string,
   warnings: string[],
   recordUnopened: UnopenedRecorder,
+  order: readonly string[],
 ): Record<string, unknown> | null {
-  const candidates: Array<{ dir?: string; file: string; rel: string }> = [
-    { dir: ".claude-plugin", file: path.join(root, ".claude-plugin", "plugin.json"), rel: ".claude-plugin/plugin.json" },
-    { dir: ".grok-plugin", file: path.join(root, ".grok-plugin", "plugin.json"), rel: ".grok-plugin/plugin.json" },
-    { dir: ".codex-plugin", file: path.join(root, ".codex-plugin", "plugin.json"), rel: ".codex-plugin/plugin.json" },
-    { file: path.join(root, "plugin.json"), rel: "plugin.json" },
-  ];
+  const candidates = order.map((rel) => {
+    const [first, ...rest] = rel.split("/");
+    return { dir: rest.length > 0 ? first : undefined, file: path.join(root, first, ...rest), rel };
+  });
   for (const candidate of candidates) {
     if (candidate.dir) {
       const dirPath = path.join(root, candidate.dir);
@@ -605,6 +609,8 @@ function inspectManifestAt(
       if (resolved.status === "outside") warnings.push(`Skipped symlink outside boundary: ${candidate.rel}`);
       continue;
     }
+    const found = safeLstat(resolved.realPath);
+    if (found && !found.isFile()) continue;
     return safeReadJson(candidate.file, realRoot, warnings, candidate.rel);
   }
   return null;
@@ -628,7 +634,7 @@ function resolveManifestSubpath(
 function inspectPluginDirectory(
   installPath: string,
   warnings: string[],
-  options: { preloadedManifest?: Record<string, unknown> | null; initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }> } = {},
+  options: { preloadedManifest?: Record<string, unknown> | null; initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>; manifestOrder?: readonly string[] } = {},
 ): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[] } {
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
@@ -666,7 +672,7 @@ function inspectPluginDirectory(
 
   const manifest = options.preloadedManifest !== undefined
     ? options.preloadedManifest
-    : inspectManifestAt(installPath, realRoot, warnings, tracker.record);
+    : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
   const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
 
   const finalized = tracker.finalize();
@@ -1434,7 +1440,7 @@ function scanGrokPlugins(
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
     if (folder) {
-      const inspected = inspectPluginDirectory(folder, warnings);
+      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: GROK_MANIFEST_ORDER });
       manifest = inspected.manifest;
       parts = inspected.parts;
       unopenedFolders = inspected.unopenedFolders;

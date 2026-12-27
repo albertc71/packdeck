@@ -180,7 +180,8 @@ test("warnings name each risky line, hooks and tool servers with their exact com
   assert.equal(rows.get("codex")!.get("agents"), "no");
   // Codex runs plugin hooks in its app and command line once trusted there too, as the Codex desktop hooks choice asked.
   assert.equal(rows.get("codex")!.get("hooks"), "loads");
-  assert.equal(rows.get("grok")!.get("commands"), "unconfirmed");
+  // xAI's Grok Build user guide lists a commands/ folder among a plugin's parts, as the Grok plugin commands fix asked.
+  assert.equal(rows.get("grok")!.get("commands"), "loads");
   assert.equal(draft.checks!.compatibility.agents.find((agent) => agent.agent === "claude")!.works, "yes");
 
   engine.validateDraft(draft.id, { selection: [draft.choices[0].code] });
