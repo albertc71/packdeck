@@ -184,7 +184,7 @@ function FileRow({ file }: { file: InstructionFileRecord }) {
 }
 
 export function InstructionsView({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {
-  const { state } = usePanel()
+  const { state, generation } = usePanel()
   const [data, setData] = React.useState<InstructionsDriftReport | null>(null)
   const [error, setError] = React.useState("")
   const [loading, setLoading] = React.useState(true)
@@ -214,7 +214,7 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
       },
     )
     return () => { live = false }
-  }, [state.data])
+  }, [state.data, generation])
 
   const filteredFiles = React.useMemo(() => {
     if (!data) return []

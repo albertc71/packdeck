@@ -4,7 +4,7 @@ import { oldAgentNames } from "../../../src/harness-registry.ts"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
   agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
-  hookTitle, hubTabShown, keptByLink, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, readerless,
+  hookTitle, hubTabShown, keptByLink, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, omissionLabel, omissionReason, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
 import type { HubTab } from "./panel-state"
@@ -74,6 +74,11 @@ export const keptOn = (item: CatalogSkill) => item.kept.length
   ? { text: `${agentList(item.kept)} kept on`, why: item.states.filter((s) => item.kept.includes(s.harness)).map((s) => s.detail).join(". ") }
   : null
 
+// A library skill that a profile left out of its copy for some or all agents names that profile on its row.
+const leftOut = (item: CatalogSkill) => item.omissions?.length
+  ? { text: item.omissions.map(omissionLabel).join(" · "), why: [...new Set(item.omissions.map(omissionReason))].join(" ") }
+  : null
+
 const loadsTwice = (duplicate: DuplicateStatus | undefined) =>
   duplicate?.status === "active-duplicate" ? { text: entityStateLabel(duplicate.status), why: duplicate.detail } : null
 
@@ -129,12 +134,15 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
   const on = item.isOn && !idle && !unread
   const kept = keptByLink(item)
   const why = unread ? NO_READER_NOTE : item.canToggle ? undefined : (kept ?? item.states.find((s) => s.detail))?.detail
+  const shownAgents = on && item.missingFor?.length
+    ? item.states.filter((s) => isOnState(s.status) && !item.missingFor!.includes(s.harness)).map((s) => s.harness)
+    : agentsShown(item.harnesses, item.states, on)
   return {
     kind: "skills", record: item, key: item.key, name: item.name, packId: item.packId, line: item.installed ? item.compactPath : `From ${item.packTitle}`,
-    agents: agentsShown(item.harnesses, item.states, on), on,
+    agents: shownAgents, on,
     control: { type: "switch", on: item.isOn, locked: !item.canToggle, asks: Boolean(kept), idle, ...(why ? { why } : {}) },
     waits: false,
-    trouble: item.installed?.unreadable ? { text: "Can't be read" } : stillOn(item) ?? keptOn(item) ?? loadsTwice(duplicate), duplicate,
+    trouble: item.installed?.unreadable ? { text: "Can't be read" } : stillOn(item) ?? keptOn(item) ?? leftOut(item) ?? loadsTwice(duplicate), duplicate,
     tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
     search: item.searchText,
     signature: `${item.signature}|${duplicate?.status ?? ""}|${duplicate?.detail ?? ""}`,
@@ -150,7 +158,7 @@ export function hookEntry(hook: HookRecord, tags: string[], labels: Record<strin
       : hook.sourceKind === "library" ? approvalControl(hook)
       : { type: "switch", on, locked: !hookCanDirectToggle(hook), idle: false, ...(hookCanDirectToggle(hook) ? {} : { why: hook.states.find((s) => s.detail)?.detail }) },
     waits: waitsForYes(hook), trouble: loadsTwice(hook.duplicateStatus), duplicate: hook.duplicateStatus,
-    tags, tagKey: hookTagKey(hook.id), source: hook.sourceKind, event: hook.event, transport: "",
+    tags, tagKey: hookTagKey(hook), source: hook.sourceKind, event: hook.event, transport: "",
     search: searchText([hook.name, hook.event, hook.matcher, hook.kind, hook.command, hook.url, hook.packId, hook.relativePath], hook.harnesses, labels, tags),
     signature: JSON.stringify([hook, tags]),
   }
@@ -232,8 +240,8 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
     // A moved folder is itself off, including when no agent Packdeck found reads it. One agent may still load the skill
     // from another folder, so it is asked for its own state.
     if (quarantined && (status === "quarantined" || (status === "off" && agent === "all"))) return true
-    // An agent that kept the skill has it, though the row's switch is off.
-    if (status === "on") return states.some((s) => (isOnState(s.status) && (entry.on || kept.includes(s.harness))) || (agent !== "all" && s.status === "on-elsewhere"))
+    // An agent that kept the skill has it, though the row's switch is off. An agent the active profile left out does not.
+    if (status === "on") return states.some((s) => (isOnState(s.status) && ((entry.on && !entry.record.missingFor?.includes(s.harness)) || kept.includes(s.harness))) || (agent !== "all" && s.status === "on-elsewhere"))
     if (status === "idle") return entry.control.type === "switch" && entry.control.idle
     if (status === "off") return states.some((s) => isOffState(s.status)) || (agent === "all" && Boolean(entry.record.savedOff))
     return states.some((s) => s.status === (status === "external-off" ? "off-external" : "quarantined"))
@@ -323,13 +331,13 @@ export const TYPES: Array<[HubTab, string]> = [
 ]
 export const typeLabel = (tab: HubTab) => TYPES.find(([id]) => id === tab)![1]
 
-export type TypeButton = { id: HubTab; label: string; count: number | null; waits: number }
+export type TypeButton = { id: HubTab; label: string; count: number | null; waits: number; unread?: string }
 
 // One button for each type the person has. A null count is a type whose number is not known yet.
-export function typeButtons(input: { counts: Record<HubTab, number | null>; waits: Partial<Record<HubTab, number>>; failed: Partial<Record<HubTab, boolean>>; open: HubTab }): TypeButton[] {
+export function typeButtons(input: { counts: Record<HubTab, number | null>; waits: Partial<Record<HubTab, number>>; failed: Partial<Record<HubTab, boolean>>; unread?: Partial<Record<HubTab, string>>; open: HubTab }): TypeButton[] {
   return TYPES
-    .filter(([id]) => hubTabShown(id, input.counts[id], input.open, Boolean(input.failed[id])))
-    .map(([id, label]) => ({ id, label, count: input.counts[id], waits: input.waits[id] ?? 0 }))
+    .filter(([id]) => hubTabShown(id, input.counts[id], input.open, Boolean(input.failed[id] || input.unread?.[id])))
+    .map(([id, label]) => ({ id, label, count: input.counts[id], waits: input.waits[id] ?? 0, ...(input.unread?.[id] ? { unread: input.unread[id] } : {}) }))
 }
 
 export type LibraryLine =

@@ -10,9 +10,10 @@ import {
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 
 import { CoverageMatrixView } from "./coverage-matrix-view"
+import { Unread } from "./first-run"
 import { contentsOf } from "./home-model"
 import { MEDIUM, MENU, MENU_ITEM, ScreenHeading, useMenuFocus } from "./home-parts"
-import { agentTagKey, commandTagKey, hookTagKey, mcpForAgent, mcpTagKey } from "./hub-shared"
+import { agentTagKey, commandTagKey, hookTagKey, mcpForAgent, mcpTagKey, unreadPackFilesForTab, unreadPackTitle } from "./hub-shared"
 import { InstructionsView } from "./instructions-view"
 import { SelectionBar } from "./library-batch"
 import {
@@ -25,7 +26,7 @@ import { PackHeading } from "./pack-care"
 import { NOT_PICKING, usePanel, type HubTab, type SkillsLayout, type State } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
-import { ClosedAgentFolders, UnreadNotices } from "./unread-notices"
+import { ClosedAgentFolders, UnreadNotices, UnreadPackNotices } from "./unread-notices"
 
 const focusSoon = (selector: string) => setTimeout(() => document.querySelector<HTMLElement>(selector)?.focus())
 
@@ -41,7 +42,7 @@ export function useLibraryEntries(kind: LibraryKind): LibraryEntry[] {
   [kind, profiles, subagents])
   return React.useMemo(() => {
     const entries = kind === "skills" ? catalog.map((item) => skillEntry(item, duplicates.get(item.key)))
-      : kind === "hooks" ? hooks.map((hook) => hookEntry(hook, tags[hookTagKey(hook.id)] ?? [], labels))
+      : kind === "hooks" ? hooks.map((hook) => hookEntry(hook, tags[hookTagKey(hook)] ?? [], labels))
       : kind === "agents" ? subagents.map((agent) => agentEntry(agent, tags[agentTagKey(agent.id)] ?? [], labels, inUse!.has(agent.id)))
       : kind === "mcp" ? mcpServers.map((server) => serverEntry(mcpForAgent(server, serverAgent), tags[mcpTagKey(server.id)] ?? [], labels, unwritable))
       : commands.map((command) => commandEntry(command, tags[commandTagKey(command.id)] ?? [], labels))
@@ -60,10 +61,19 @@ function useTypeCounts() {
     let live = true
     // With none found and something it could not read, how many there are is not known. Only the type's own screen says
     // what that was, so its button stays.
-    const tally = (method: string, of: (value: any) => number) => request(method).then((value) => of(value) || (value.warnings.length ? null : 0), () => null)
+    const tally = (method: string, of: (value: any) => number, warned: (value: any) => boolean) =>
+      request(method).then((value) => of(value) || (warned(value) ? null : 0), () => null)
     void Promise.all([
-      tally("packdeck.nativePlugins.list", (value) => value.summary.thirdParty),
-      tally("packdeck.instructions.list", (value) => value.files.filter((file: { exists: boolean }) => file.exists).length),
+      tally(
+        "packdeck.nativePlugins.list",
+        (value) => value.summary.thirdParty,
+        (value) => value.warnings.length > 0 || value.plugins.some((plugin: { warnings?: unknown[] }) => (plugin.warnings?.length ?? 0) > 0),
+      ),
+      tally(
+        "packdeck.instructions.list",
+        (value) => value.files.filter((file: { exists: boolean }) => file.exists).length,
+        (value) => value.warnings.length > 0 || value.files.some((file: { warnings?: unknown[] }) => (file.warnings?.length ?? 0) > 0),
+      ),
     ]).then(([plugins, instructions]) => { if (live) set({ typeCounts: { generation, plugins, instructions } }) })
     return () => { live = false }
   }, [known, generation, set])
@@ -76,8 +86,9 @@ export function Library() {
   const query = React.useSyncExternalStore(librarySearch.subscribe, librarySearch.get)
   const deferred = React.useDeferredValue(query)
   const typeCounts = useTypeCounts()
+  const ready = Boolean(state.data)
   const kind = isLibraryKind(hubTab) ? hubTab : null
-  const matrix = kind !== null && layout === "matrix"
+  const matrix = ready && kind !== null && layout === "matrix"
   const entries = useLibraryEntries(kind ?? "skills")
   const shown = React.useMemo(() => shownEntries(entries, { query: deferred, filters, onlyOn }), [entries, deferred, filters, onlyOn])
   const narrowed = Boolean(query.trim() || onlyOn || anyFilter(filters))
@@ -86,14 +97,25 @@ export function Library() {
     set({ filters: NO_FILTERS, onlyOn: false, filtersOpen: false })
   }
 
+  const unreadPackFiles = state.data?.unreadPackFiles
+  const unreadIn = (tab: HubTab) => {
+    const files = unreadPackFilesForTab(unreadPackFiles, tab)
+    return files.length ? unreadPackTitle(files) : ""
+  }
   const types = typeButtons({
     counts: {
-      skills: packs.reduce((n, pack) => n + pack.skills.length, 0), hooks: hooks.length, agents: subagents.length, mcp: mcpServers.length, commands: commands.length,
+      // Without a snapshot, snapshot-backed counts are not known; Plugins and Instructions still read their own files.
+      skills: ready ? packs.reduce((n, pack) => n + pack.skills.length, 0) : null,
+      hooks: ready ? hooks.length : null,
+      agents: ready ? subagents.length : null,
+      mcp: ready ? mcpServers.length : null,
+      commands: ready ? commands.length : null,
       // Until they are read these two take no button, so none comes and goes.
       "native-plugins": typeCounts ? typeCounts.plugins : 0, instructions: typeCounts ? typeCounts.instructions : 0,
     },
-    waits: { hooks: hooks.filter(waitsForYes).length, mcp: mcpServers.filter(waitsForYes).length },
+    waits: ready ? { hooks: hooks.filter(waitsForYes).length, mcp: mcpServers.filter(waitsForYes).length } : {},
     failed: { mcp: Boolean(state.data?.mcpStashError) },
+    unread: ready ? { hooks: unreadIn("hooks"), agents: unreadIn("agents"), mcp: unreadIn("mcp"), commands: unreadIn("commands") } : {},
     open: hubTab,
   })
 
@@ -110,7 +132,7 @@ export function Library() {
     : open.kind === "hook" ? open.hookId : open.kind === "agent" ? open.agentId : open.kind === "mcp" ? open.mcpId : open.kind === "command" ? open.commandId : open.key
   const onAimed = React.useCallback(() => set({ packAim: "" }), [set])
   const heading = React.useCallback((packId: string, size: number) => <PackHeading packId={packId} size={size} kind={kind ?? "skills"} />, [kind])
-  const picking = kind !== null && !matrix && (state.picking || state.selectedKeys.length > 0)
+  const picking = ready && kind !== null && !matrix && (state.picking || state.selectedKeys.length > 0)
 
   return (
     <div className="skills-hub flex min-h-0 min-w-0 flex-1 flex-col">
@@ -122,30 +144,34 @@ export function Library() {
           </div>
           <div className="mt-4 flex gap-2">
             <SearchBox kind={hubTab} pending={query !== deferred} />
-            <ViewMenu kind={kind} anyPackOn={() => packs.some((pack) => packSwitchState(pack, installed, enabled).onCount > 0)} />
+            <ViewMenu kind={kind} ready={ready} anyPackOn={() => packs.some((pack) => packSwitchState(pack, installed, enabled).onCount > 0)} />
           </div>
           <div className="mt-3 flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1.5">
             <div role="group" aria-label="Types" className="flex flex-wrap gap-1.5">
-              {types.map(({ id, label, count, waits }) => (
-                <button key={id} type="button" aria-pressed={id === hubTab} data-focus-key={`hub-tab:${id}`} onClick={() => actions.setHubTab(id)}
-                  className="flex h-8 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium text-muted-foreground outline-none hover:bg-secondary hover:text-foreground focus-visible:outline-2 focus-visible:outline-brand aria-pressed:bg-foreground aria-pressed:text-background">
-                  {label}
-                  {count !== null && (id === hubTab || state.showDetails) ? <span className="tabular-nums opacity-70">{count}</span> : null}
-                  {waits ? <span role="img" aria-label={`${waits} ${waits === 1 ? "needs" : "need"} your yes`} title={`${waits} ${waits === 1 ? "needs" : "need"} your yes`} className="size-[7px] rounded-full bg-warning" /> : null}
-                </button>
-              ))}
+              {types.map(({ id, label, count, waits, unread }) => {
+                const dot = waits ? `${waits} ${waits === 1 ? "needs" : "need"} your yes` : unread
+                return (
+                  <button key={id} type="button" aria-pressed={id === hubTab} data-focus-key={`hub-tab:${id}`} onClick={() => actions.setHubTab(id)}
+                    className="flex h-8 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium text-muted-foreground outline-none hover:bg-secondary hover:text-foreground focus-visible:outline-2 focus-visible:outline-brand aria-pressed:bg-foreground aria-pressed:text-background">
+                    {label}
+                    {count !== null && (id === hubTab || state.showDetails) ? <span className="tabular-nums opacity-70">{count}</span> : null}
+                    {dot ? <span role="img" aria-label={dot} title={dot} className="size-[7px] rounded-full bg-warning" /> : null}
+                  </button>
+                )
+              })}
             </div>
-            {kind && !matrix ? (
+            {kind && ready && !matrix ? (
               <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
                 <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : `${entries.length} ${typeLabel(kind).toLowerCase()}`}</span>
                 {narrowed && shown.length ? <ClearFilters onClear={clear} /> : null}
               </div>
             ) : null}
           </div>
-          {kind && !matrix && (state.filtersOpen || anyFilter(filters)) ? <FilterStrip kind={kind} entries={entries} /> : null}
+          {kind && ready && !matrix && (state.filtersOpen || anyFilter(filters)) ? <FilterStrip kind={kind} entries={entries} /> : null}
         </div>
         <ClosedAgentFolders />
         {kind === "skills" ? <UnreadNotices /> : null}
+        <UnreadPackNotices tab={hubTab} />
         {kind === "mcp" && state.data?.mcpStashError ? (
           <div className="mx-auto w-full max-w-[900px] px-8 pb-3 max-[700px]:pr-4">
             <Alert variant="destructive"><AlertDescription className="[overflow-wrap:anywhere]">{`Packdeck cannot read its record of the tool servers it switched off: ${state.data.mcpStashError}. Switches for installed tool servers stay locked until this is repaired.`}</AlertDescription></Alert>
@@ -153,6 +179,7 @@ export function Library() {
         ) : null}
       </div>
       {!kind ? (hubTab === "native-plugins" ? <ThirdPartyPluginsView search={deferred} setSearch={librarySearch.set} /> : <InstructionsView search={deferred} setSearch={librarySearch.set} />)
+        : !ready ? <Unread embedded what="skills, hooks and tool servers" />
         : matrix ? <CoverageMatrixView kind={kind} search={deferred} setSearch={librarySearch.set} />
         : !shown.length && !groups?.length ? <Nothing kind={kind} query={query} narrowed={narrowed} onClear={clear} />
         : (
@@ -178,11 +205,11 @@ function SearchBox({ kind, pending }: { kind: HubTab; pending: boolean }) {
 
 const LAYOUTS: Array<[SkillsLayout, string, React.ComponentType]> = [["list", "List", ListIcon], ["grid", "Tiles", LayoutGridIcon], ["matrix", "Who has what", Table2Icon]]
 
-function ViewMenu({ kind, anyPackOn }: { kind: LibraryKind | null; anyPackOn: () => boolean }) {
+function ViewMenu({ kind, ready, anyPackOn }: { kind: LibraryKind | null; ready: boolean; anyPackOn: () => boolean }) {
   const { state, set, actions } = usePanel()
   const menu = useMenuFocus()
   const toFilters = React.useRef(false)
-  const rows = kind !== null && state.skillsLayout !== "matrix"
+  const rows = ready && kind !== null && state.skillsLayout !== "matrix"
   const check = (label: string, checked: boolean, patch: Partial<State>, disabled = !rows) => (
     <DropdownMenuCheckboxItem className={MENU_ITEM} checked={checked} disabled={disabled} onCheckedChange={() => set(patch)}>{label}</DropdownMenuCheckboxItem>
   )
@@ -194,7 +221,7 @@ function ViewMenu({ kind, anyPackOn }: { kind: LibraryKind | null; anyPackOn: ()
         toFilters.current = false
         return document.querySelector<HTMLElement>('[data-focus-key="library-filter:tag"]')
       }}>
-        {kind ? (
+        {kind && ready ? (
           <>
             <DropdownMenuRadioGroup aria-label="Layout" value={state.skillsLayout} onValueChange={(skillsLayout: SkillsLayout) => set({ skillsLayout, ...(skillsLayout === "matrix" ? NOT_PICKING : {}) })}>
               {LAYOUTS.map(([id, label, Icon]) => <DropdownMenuRadioItem key={id} value={id} closeOnClick className={MENU_ITEM}><Icon />{label}</DropdownMenuRadioItem>)}
@@ -211,7 +238,7 @@ function ViewMenu({ kind, anyPackOn }: { kind: LibraryKind | null; anyPackOn: ()
           </>
         ) : null}
         <DropdownMenuItem className={MENU_ITEM} disabled={state.busy} title="Read the agents' skill folders again" data-focus-key="refresh" onClick={actions.refresh}><RefreshCwIcon />Refresh</DropdownMenuItem>
-        {kind === "skills" ? <DropdownMenuItem className={MENU_ITEM} disabled={state.busy || !anyPackOn()} onClick={actions.allPacksOff}><XIcon />Turn off all skills</DropdownMenuItem> : null}
+        {kind === "skills" && ready ? <DropdownMenuItem className={MENU_ITEM} disabled={state.busy || !anyPackOn()} onClick={actions.allPacksOff}><XIcon />Turn off all skills</DropdownMenuItem> : null}
       </DropdownMenuContent>
     </DropdownMenu>
   )
@@ -242,19 +269,37 @@ const NONE: Record<LibraryKind, string> = {
   commands: "No commands here yet. Add a pack to bring some in.",
 }
 
+const UNREAD_EMPTY: Partial<Record<LibraryKind, string>> = {
+  hooks: "Pack hook files could not be read",
+  agents: "Pack subagent files could not be read",
+  mcp: "Pack tool server files could not be read",
+  commands: "Pack command files could not be read",
+}
+
 function Nothing({ kind, query, narrowed, onClear }: { kind: LibraryKind; query: string; narrowed: boolean; onClear: () => void }) {
   const { state, actions } = usePanel()
   const words = query.trim()
+  const unreadPack = !narrowed && unreadPackFilesForTab(state.data?.unreadPackFiles, kind).length > 0 ? UNREAD_EMPTY[kind] : undefined
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center gap-3 overflow-auto px-8 py-14 text-center text-muted-foreground">
       <LibraryIcon aria-hidden="true" className="size-6" />
-      <p className="max-w-[46ch] [overflow-wrap:anywhere]">{!narrowed ? NONE[kind] : words && !state.onlyOn && !anyFilter(state.filters) ? `Nothing matches “${words}”.` : `Nothing here matches what you chose to see${words ? ` and “${words}”` : ""}.`}</p>
-      {narrowed ? <ClearFilters onClear={onClear} /> : kind === "skills" ? (
-        <div className="flex flex-wrap justify-center gap-2">
-          <Button variant="outline" className={MEDIUM} disabled={state.busy} onClick={actions.scan}><RefreshCwIcon data-icon="inline-start" />Look for skills</Button>
-          <Button variant="outline" className={MEDIUM} onClick={actions.startAdd}><PlusIcon data-icon="inline-start" />Add pack</Button>
-        </div>
-      ) : null}
+      {unreadPack ? (
+        <>
+          <p className="max-w-[46ch] font-semibold text-foreground [overflow-wrap:anywhere]">{unreadPack}</p>
+          <p className="max-w-[46ch] [overflow-wrap:anywhere]">Restore access or fix those files, then press Refresh.</p>
+          <Button variant="outline" className={MEDIUM} disabled={state.busy} onClick={actions.refresh}><RefreshCwIcon data-icon="inline-start" />Refresh</Button>
+        </>
+      ) : (
+        <>
+          <p className="max-w-[46ch] [overflow-wrap:anywhere]">{!narrowed ? NONE[kind] : words && !state.onlyOn && !anyFilter(state.filters) ? `Nothing matches “${words}”.` : `Nothing here matches what you chose to see${words ? ` and “${words}”` : ""}.`}</p>
+          {narrowed ? <ClearFilters onClear={onClear} /> : kind === "skills" ? (
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button variant="outline" className={MEDIUM} disabled={state.busy} onClick={actions.scan}><RefreshCwIcon data-icon="inline-start" />Look for skills</Button>
+              <Button variant="outline" className={MEDIUM} onClick={actions.startAdd}><PlusIcon data-icon="inline-start" />Add pack</Button>
+            </div>
+          ) : null}
+        </>
+      )}
     </div>
   )
 }
