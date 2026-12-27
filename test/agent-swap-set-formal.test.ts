@@ -323,3 +323,67 @@ test("a swap reviews the skills reached through a moved folder's links where the
     checkSwap(expected, `${relative ? "relative" : "absolute"} at depth ${depth}, ${state}`);
   }
 });
+
+// Two rarer layouts traced after that repair. A moved skill that links back to a folder it lies in made the review show
+// other skills through that link, though Apply's scan is already in that folder and does not follow it.
+test("a swap reviews every skill in the folder the new agent reads it in when a moved skill links back above itself", (t) => {
+  for (const linked of [false, true]) for (const relative of [false, true]) for (const depth of [0, 1]) for (const above of ["the skills folder", "the folder above it", ...(depth ? ["its own parent"] : [])]) {
+    const { root, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+    if (relative && process.platform === "win32" && !canLinkFiles(t, root)) continue;
+    const parent = depth ? path.join(skills, "tools") : skills;
+    const deploy = path.join(parent, "deploy-checks");
+    const release = path.join(parent, "release-checks");
+    const source = linked ? path.join(root, "team", "deploy") : deploy;
+    const target = above === "the skills folder" ? skills : above === "its own parent" ? parent : path.dirname(skills);
+    write(path.join(skills, "changelog"), "changelog");
+    write(release, "release-checks");
+    write(source, "deploy-checks");
+    if (relative) fs.symlinkSync(path.relative(source, target), path.join(source, "back"), "dir");
+    else linkTo(target, path.join(source, "back"));
+    if (linked) linkTo(source, deploy);
+    switchOff(path.relative(skills, deploy).split(path.sep).join("/"), "kimi", true);
+    const expected = [
+      { name: "changelog", folder: path.join(skills, "changelog") },
+      { name: "deploy-checks", folder: deploy },
+      { name: "release-checks", folder: release },
+    ];
+    checkSwap(expected, `${linked ? "moved link" : "moved folder"} at depth ${depth}, ${relative ? "relative" : "absolute"} link to ${above}`);
+  }
+});
+
+// A skill switched on again inside an off folder makes that folder exist, holding only the skill. Its links were looked
+// for among the moved files instead, so the review missed what they lead to and Apply refused.
+test("a swap follows the links of a skill switched on again inside a folder that is still off", (t) => {
+  for (const linked of [false, true]) for (const relative of [false, true]) for (const link of ["a skill, named", "a skill, unnamed", "its SKILL.md"]) {
+    const { root, engine, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+    const own = link === "its SKILL.md";
+    if ((own || (relative && process.platform === "win32")) && !canLinkFiles(t, root)) continue;
+    const deploy = path.join(skills, "deploy-checks");
+    const inner = path.join(deploy, "rollback");
+    const source = linked ? path.join(root, "team", "rollback") : inner;
+    const third = path.join(skills, "release-notes");
+    write(deploy, "deploy-checks");
+    fs.mkdirSync(source, { recursive: true });
+    if (linked) linkTo(source, inner);
+    if (own) {
+      const file = path.join(deploy, "rollback.md");
+      fs.writeFileSync(file, text("rollback"));
+      fs.symlinkSync(relative ? path.relative(source, file) : file, path.join(source, "SKILL.md"), "file");
+    } else {
+      write(source, "rollback");
+      write(third, "release-notes");
+      if (link === "a skill, unnamed") fs.writeFileSync(path.join(third, "SKILL.md"), "Write the release notes.\n");
+      if (relative) fs.symlinkSync(path.relative(source, third), path.join(source, "changes"), "dir");
+      else linkTo(third, path.join(source, "changes"));
+    }
+    switchOff("deploy-checks/rollback", "kimi", true);
+    switchOff("deploy-checks", "kimi", true);
+    if (!own) switchOff("release-notes", "kimi", true);
+    engine.scan();
+    engine.toggleInstalledSkill({ packId: `installed:claude`, relativePath: "deploy-checks/rollback", harness: "kimi", enabled: true });
+    const expected = [{ name: "deploy-checks", folder: deploy }, { name: "rollback", folder: inner }];
+    if (link === "a skill, unnamed") expected.unshift({ name: "changes", folder: path.join(inner, "changes") });
+    if (link === "a skill, named") expected.splice(1, 0, { name: "release-notes", folder: path.join(inner, "changes") });
+    checkSwap(expected, `${linked ? "a linked" : "a folder"} skill switched on, ${relative ? "relative" : "absolute"} link to ${link}`);
+  }
+});

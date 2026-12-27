@@ -1497,10 +1497,16 @@ function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[]
     if (!rest.startsWith(path.sep) || (start !== folder && !sameFolderSpelledPlainly(start, folder))) return [];
     const place = folder + rest;
     const source = entry.isSymlink ? readAt(entry.symlinkTarget!) : entry.quarantinePath;
+    // The scan Apply makes reaches this folder from the skills folder, so a link back to a folder on the way leads nowhere new.
+    const entered: string[] = [];
+    for (let above = path.dirname(place); above.length >= folder.length; above = path.dirname(above)) {
+      try { entered.push(fs.realpathSync(readAt(above))); } catch { /* A folder that is not there cannot be linked to. */ }
+    }
     return discoverSkills(source, entry.packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
       keepUnreadable: true,
       place,
       readAt,
+      entered,
       knownName: (relativePath) => (relativePath === "." ? entry.name : undefined),
     }).map((skill) => ({
       ...skill,
