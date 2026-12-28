@@ -170,12 +170,16 @@ export function readShHome(homes: Homes): (hook: HomeCommand) => HomeReading {
     if (words) {
       if (!words.some((word) => usesHome(plainlyQuoted(word, true)))) return null;
     } else {
-      if (!command.includes("~") && !command.includes("$")) return null;
+      const possibleHome = /[~$]/.test(command);
+      if (!possibleHome && !command.includes("#")) return null;
       const raw = withoutComments(command);
       const text = raw === null ? null : plainlyQuoted(raw, true);
       // Blank lines and comments around one command are harmless. A newline between words starts another command.
-      if (text === null || text.replace(commentOrWord, "w").trim().includes("\n")) return "unknown";
-      if (!text.match(commentOrWord)?.some(usesHome)) return null;
+      if (text === null || text.replace(commentOrWord, "w").trim().includes("\n")) return possibleHome ? "unknown" : null;
+      if (!text.match(commentOrWord)?.some(usesHome)) {
+        // A trailing comment must disappear from the full path just as it does from the ~/ spelling.
+        return raw !== command && !uncertain && (shell === undefined || shell === "bash") ? sh : null;
+      }
     }
     if (uncertain || !keepsHome({ shell, env }, homes.userHome)) return "unknown";
     // Grok inspect can name the Claude directory rather than the file it read.
