@@ -410,3 +410,41 @@ test("a swap reviews a skill switched on again inside an off folder where Apply 
     checkSwap([{ name: "deploy-checks", folder: deploy }, { name: "rollback", folder: inner }], `${relative ? "relative" : "absolute"} link in ${at || "the folder"} to ${to}`);
   }
 });
+
+// A follow-up to those: the review scanned each moved folder on its own, so a link from outside into a folder that is only
+// partly there showed it only that part. The other part was listed elsewhere, and under another name Apply refused.
+test("a swap reads a link into a folder that is only partly there as the new agent will", (t) => {
+  for (const state of ["one skill inside switched on again", "nothing switched on again", "the folder itself stays off"]) for (const target of ["the folder", "a plain folder in it"]) for (const linkName of ["a-link", "z-link"]) for (const named of [false, true]) for (const relative of [false, true]) {
+    const { root, homes, engine, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+    if (relative && process.platform === "win32" && !canLinkFiles(t, root)) continue;
+    const deploy = path.join(skills, "deploy-checks");
+    const tools = path.join(deploy, "tools");
+    write(deploy, "deploy-checks");
+    if (!named) fs.writeFileSync(path.join(deploy, "SKILL.md"), "Check the deploy.\n");
+    for (const inner of ["checklist", "rollback"]) {
+      write(path.join(tools, inner), inner);
+      switchOff(`deploy-checks/tools/${inner}`, "kimi");
+    }
+    const staysOff = state === "the folder itself stays off";
+    switchOff("deploy-checks", staysOff ? "comet" : "kimi");
+    if (state === "one skill inside switched on again") {
+      engine.scan();
+      engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "deploy-checks/tools/rollback", harness: "kimi", enabled: true });
+    }
+    const link = path.join(skills, linkName);
+    const leadsTo = target === "the folder" ? deploy : tools;
+    if (relative) fs.symlinkSync(path.relative(skills, leadsTo), link, "dir");
+    else linkTo(leadsTo, link);
+    // The new agent meets names in order, and lists a folder under the first one that leads to it.
+    const first = linkName === "a-link";
+    const readsTools = !first ? tools : target === "the folder" ? path.join(link, "tools") : link;
+    const readsDeploy = first && target === "the folder" ? link : deploy;
+    const apart = path.join(homes.packdeck, "disabled", ".nested", "claude");
+    checkSwap([
+      { name: "checklist", folder: path.join(readsTools, "checklist") },
+      staysOff ? { name: "deploy-checks", folder: path.join(apart, fs.readdirSync(apart)[0]) }
+        : { name: named ? "deploy-checks" : path.basename(readsDeploy), folder: readsDeploy },
+      { name: "rollback", folder: path.join(readsTools, "rollback") },
+    ].sort((left, right) => left.name.localeCompare(right.name)), `${relative ? "relative" : "absolute"} ${linkName} to ${target}, ${named ? "named" : "unnamed"}, ${state}`);
+  }
+});
