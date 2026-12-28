@@ -2141,14 +2141,22 @@ test("bounded check: direct script status follows the copy Codex runs even after
         fs.rmSync(installed, { recursive: true, force: true });
         if (held) fs.cpSync(copies[held], installed, { recursive: true });
         const { activeDuplicates, standbys } = panel["packdeck.dedupe"]({});
-        const pack = list("library")[0]?.duplicateStatus.status;
-        const own = list("installed")[0].duplicateStatus.status;
+        const pack = list("library")[0]?.duplicateStatus;
+        const own = list("installed")[0].duplicateStatus;
         const agents = (items: { harness: string }[]) => items.map(({ harness }) => harness);
         const twice = (held ?? offered) === "plain";
         const packStatus = offered === "gone" ? undefined : twice ? "active-duplicate" : "standby-duplicate";
-        assert.deepEqual([pack, own, agents(activeDuplicates), agents(standbys)], [
+        const old = held === "plain" && offered !== "plain" ? ["pd-work"] : undefined;
+        assert.deepEqual([pack?.status, own.status, agents(activeDuplicates), agents(standbys), pack?.codexCopies, own.codexCopies], [
           packStatus, twice ? "active-duplicate" : "unique", twice ? ["codex"] : [], packStatus === "standby-duplicate" ? ["codex"] : [],
+          offered === "gone" ? undefined : old, old,
         ], `offered ${offered}, installed ${held ?? "none"}${words}`);
+        if (old && offered !== "gone") {
+          assert.match(pack!.detail!, /pd-work/);
+          assert.doesNotMatch(pack!.detail!, /\btwice\b|\bOne run\b/i);
+          assert.match(own.detail!, /pd-work/);
+          assert.doesNotMatch(own.detail!, /\btwice\b|\bOne run\b/i);
+        }
       }
     }
     // With the pack gone, the cached script alone must not make a different call a duplicate.
@@ -2164,4 +2172,69 @@ test("bounded check: direct script status follows the copy Codex runs even after
     write(path.join(homes.userHome!, "check.mjs"), text.replace("checked", "changed"));
     assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
   }
+});
+
+// docs/plugin-parts.md: Codex follows manifest.hooks or falls back to hooks/hooks.json when hooks is absent; an
+// unreadable or redirected manifest cannot be used to blame an old Codex copy, and multiple stale copies are all named.
+test("old Codex copy attribution respects manifest hook routes and lists every stale profile", DIRECT, (t) => {
+  const { root, homes, plugin, panel, add, allowAll, profileOn, list } = open(t, SPACED);
+  const text = "#!/usr/bin/env node\nconsole.log('checked')\n";
+  write(path.join(homes.userHome!, "check.mjs"), text);
+  add("guard", [{ matcher: "Bash", command: `"${ROOT}/check.mjs"` }], { "check.mjs": text });
+  allowAll();
+  profileOn();
+  const plainCopy = path.join(root, "plain");
+  const standbyCopy = path.join(root, "standby");
+  fs.cpSync(plugin, plainCopy, { recursive: true });
+  settingsOf({ homes }, "codex")([{ matcher: "Bash", command: "~/check.mjs" }]);
+  panel["packdeck.dedupe"]({ fix: true });
+  fs.cpSync(plugin, standbyCopy, { recursive: true });
+  const installed = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", "local");
+  const reset = () => {
+    fs.rmSync(installed, { recursive: true, force: true });
+    fs.cpSync(plainCopy, installed, { recursive: true });
+    fs.rmSync(plugin, { recursive: true, force: true });
+    fs.cpSync(standbyCopy, plugin, { recursive: true });
+  };
+  const statusOf = () => ({ pack: list("library")[0].duplicateStatus, own: list("installed")[0].duplicateStatus });
+
+  reset();
+  fs.rmSync(path.join(plugin, "hooks/codex-hooks.json"));
+  fs.cpSync(path.join(plainCopy, "hooks/hooks.json"), path.join(plugin, "hooks/hooks.json"));
+  const offeredManifestPath = path.join(plugin, ".codex-plugin/plugin.json");
+  const offeredManifest = JSON.parse(fs.readFileSync(offeredManifestPath, "utf8"));
+  delete offeredManifest.hooks;
+  write(offeredManifestPath, JSON.stringify(offeredManifest, null, 2) + "\n");
+  assert.deepEqual([statusOf().pack.codexCopies, statusOf().own.codexCopies], [undefined, undefined], "fallback hooks/hooks.json keeps Duplicate load");
+
+  reset();
+  write(offeredManifestPath, "{ not json");
+  assert.deepEqual([statusOf().pack.codexCopies, statusOf().own.codexCopies], [undefined, undefined], "malformed offered manifest keeps Duplicate load");
+
+  reset();
+  fs.cpSync(path.join(plainCopy, "hooks/codex-hooks.json"), path.join(plugin, "hooks/other.json"));
+  write(offeredManifestPath, JSON.stringify({ ...offeredManifest, hooks: "./hooks/other.json" }, null, 2) + "\n");
+  assert.deepEqual([statusOf().pack.codexCopies, statusOf().own.codexCopies], [undefined, undefined], "redirected offered manifest to plain keeps Duplicate load");
+  fs.rmSync(path.join(plugin, "hooks/other.json"));
+  assert.deepEqual([statusOf().pack.codexCopies, statusOf().own.codexCopies], [undefined, undefined], "redirected offered manifest to missing file keeps Duplicate load");
+
+  reset();
+  write(path.join(installed, ".codex-plugin/plugin.json"), "{ broken");
+  assert.deepEqual([statusOf().pack.codexCopies, statusOf().own.codexCopies], [undefined, undefined], "malformed installed manifest keeps Duplicate load");
+
+  reset();
+  panel["packdeck.profile.create"]({ name: "Other" });
+  panel["packdeck.profile.add"]({ name: "Other", pack: "guard" });
+  panel["packdeck.profile.switch"]({ name: "Other", enabled: true });
+  const otherInstalled = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-other", "local");
+  fs.cpSync(plainCopy, otherInstalled, { recursive: true });
+  const otherManifest = JSON.parse(fs.readFileSync(path.join(otherInstalled, ".codex-plugin/plugin.json"), "utf8"));
+  write(path.join(otherInstalled, ".codex-plugin/plugin.json"), JSON.stringify({ ...otherManifest, name: "pd-other" }, null, 2) + "\n");
+  const multi = statusOf();
+  assert.deepEqual(multi.pack.codexCopies, ["pd-work", "pd-other"]);
+  assert.deepEqual(multi.own.codexCopies, ["pd-work", "pd-other"]);
+  assert.match(multi.pack.detail!, /pd-work, pd-other/);
+  assert.doesNotMatch(multi.pack.detail!, /\btwice\b|\bOne run\b/i);
+  assert.match(multi.own.detail!, /pd-work, pd-other/);
+  assert.doesNotMatch(multi.own.detail!, /\btwice\b|\bOne run\b/i);
 });
