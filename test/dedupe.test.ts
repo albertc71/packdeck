@@ -185,7 +185,11 @@ test("bounded check: letter case in a program name can match on Windows only for
   for (const platform of ["win32", "darwin", "linux"]) {
     Object.defineProperty(process, "platform", { ...system, value: platform });
     for (const [way, start] of Object.entries(starts)) {
-      const compared = (side: keyof typeof scripts, program: string, argument = "--strict") => writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", ...start(program, argument, scripts[side]) }, null);
+      const compared = (side: keyof typeof scripts, program: string, argument = "--strict") => writtenHookIdentity(
+        { event: "PreToolUse", matcher: "Bash", hookType: "command", ...start(program, argument, scripts[side]) },
+        null,
+        side === "pack" ? { within: root } : undefined,
+      );
       const pack = compared("pack", program);
       for (const name of spellings) {
         const spelled = path.join(bin, name);
