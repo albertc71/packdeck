@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { loadApprovals } from "../src/approvals.ts";
 import { loadProfiles, loadState } from "../src/store.ts";
 import { agentFiles, agentFolders, filesOf, inside, passesThrough } from "./agent-folders.ts";
@@ -47,6 +48,8 @@ const switches: Record<string, (world: World) => string[]> = {
   "a pack into a profile that is on": ({ engine, bugs }) => engine.addToProfile("Daily", bugs).report!.effects,
   // Codex, Grok Build and Pi switch it in their settings; the other agents that read ~/.agents need its folder moved.
   "an installed skill off": ({ engine }) => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", enabled: false }).effects,
+  // Antigravity keeps it in a second settings file, written right after the one that holds its plugins.
+  "a library skill off": ({ engine }) => engine.skillSwitch("sprint-notes", false).effects,
 };
 
 const emptied = (folder: string) => {
@@ -111,7 +114,7 @@ function watching(t: TestContext, world: Pick<World, "home" | "beforeWrites">, r
 }
 
 // Closes folder just before the change of the given number and opens it again once the switch has ended. made lists the
-// changes that came first.
+// changes that came first, and put the files that stand in an emptied folder by then.
 function closingAt(t: TestContext, world: World, folder: string, close: (folder: string) => () => void, number: number, run: () => string[]) {
   let reopen: (() => void) | undefined;
   const made: Change[] = [];
@@ -122,7 +125,8 @@ function closingAt(t: TestContext, world: World, folder: string, close: (folder:
       else made.push(change);
     });
     assert.ok(reopen, `~/${folder} closed during the switch`);
-    return { ...ended, made };
+    const put = close === denyRead ? [] : [...filesOf(world.home).keys()].filter((file) => inside(file, [folder]));
+    return { ...ended, made, put };
   } finally {
     reopen?.();
   }
@@ -132,24 +136,28 @@ function closingAt(t: TestContext, world: World, folder: string, close: (folder:
 // other agent's files and the plugins Packdeck generates are as they were before a switch that refuses, or as the switch
 // leaves them if it still finishes; a refused switch names the folder and each file or plugin copy there that still holds
 // the change, and no other copy; and once the folder is back, Restore leaves every file as it was before Packdeck, whether
-// or not the same switch is asked for again first. The bound is one folder closing once, just before each settings write of
-// four switches: a profile switched on, one switched off, a pack put into one that is on, and an installed skill off.
+// or not the same switch is asked for again first. Nothing is written in a folder that is gone or empty by then. The bound is
+// one folder closing once, just before each settings write of five switches: a profile switched on, one switched off, a pack
+// put into one that is on, an installed skill off, and a library skill off.
 // - Refusing to open: each of the four folders a profile is written in, and for the profile switched on also Cursor's,
 //   which a switch only reads. Only for that profile is the switch asked for again. For the skill, Codex's and Grok's.
 // - Missing: the same four for the profile switched on, Grok's for the pack, and Codex's and Grok's for the skill.
-// - Emptied: Grok's for all four, for the profiles also with a new skills folder made there at once, and for the profile
-//   switched on also when a person had deleted Grok's settings file before, so that only a plugin copy is there to miss.
+// - Emptied: Antigravity's for all five and Grok's for the first four. For the profiles, and Antigravity's for the library
+//   skill, also with a new skills folder made there at once. Claude Code's and Codex's for the profile switched on. For that
+//   one also Grok's when a person had deleted its settings file before, so that only a plugin copy is there to miss.
 // Grok's folder also closes before each plugin in it is moved or removed and right after each move, and for the pack before
 // each step of copying one.
 const written = [".claude", ".codex", ".gemini", ".grok"];
 type Case = { folder: string; how: keyof typeof ways; again?: true; copies?: true; withoutSettings?: true };
 const refusing = (folders: string[]) => folders.map((folder): Case => ({ folder, how: "cannot be opened" }));
-const emptying = ["loses its contents", "loses its contents and gets a new skills folder"].map((how): Case => ({ folder: ".grok", how }));
+const antigravity = ".gemini/config";
+const emptying = (folder: string) => ["loses its contents", "loses its contents and gets a new skills folder"].map((how): Case => ({ folder, how }));
 const cases: Record<keyof typeof switches, Case[]> = {
-  "a profile on": [...refusing([...written, ".cursor"]), ...refusing(written).map((item): Case => ({ ...item, again: true })), ...written.map((folder): Case => ({ folder, how: "is gone" })), ...emptying, { ...emptying[0], withoutSettings: true }],
-  "a profile off": [...refusing(written), ...emptying],
-  "a pack into a profile that is on": [...refusing([".claude", ".codex", ".gemini"]), { folder: ".grok", how: "cannot be opened", copies: true }, { folder: ".grok", how: "is gone" }, { folder: ".grok", how: "loses its contents", copies: true }],
-  "an installed skill off": [...refusing([".codex", ".grok"]), { folder: ".codex", how: "is gone" }, { folder: ".grok", how: "is gone" }, { folder: ".grok", how: "loses its contents" }],
+  "a profile on": [...refusing([...written, ".cursor"]), ...refusing(written).map((item): Case => ({ ...item, again: true })), ...written.map((folder): Case => ({ folder, how: "is gone" })), ...[".claude", ".codex"].map((folder): Case => ({ folder, how: "loses its contents" })), ...emptying(antigravity), ...emptying(".grok"), { folder: ".grok", how: "loses its contents", withoutSettings: true }],
+  "a profile off": [...refusing(written), ...emptying(antigravity), ...emptying(".grok")],
+  "a pack into a profile that is on": [...refusing([".claude", ".codex", ".gemini"]), { folder: ".grok", how: "cannot be opened", copies: true }, { folder: ".grok", how: "is gone" }, { folder: antigravity, how: "loses its contents" }, { folder: ".grok", how: "loses its contents", copies: true }],
+  "an installed skill off": [...refusing([".codex", ".grok"]), { folder: ".codex", how: "is gone" }, { folder: ".grok", how: "is gone" }, { folder: antigravity, how: "loses its contents" }, { folder: ".grok", how: "loses its contents" }],
+  "a library skill off": emptying(antigravity).map((item): Case => ({ ...item, again: true })),
 };
 for (const [name, run] of Object.entries(switches)) {
   test(`whenever an agent's folder closes while Packdeck switches ${name}, the other agents' files are put back and Restore leaves nothing behind`, { skip }, (t) => {
@@ -165,8 +173,9 @@ for (const [name, run] of Object.entries(switches)) {
         const world = prepared(t);
         if (withoutSettings) fs.rmSync(path.join(world.home, folder, "config.toml"));
         const before = { files: filesOf(world.home), profiles: world.profiles() };
-        const { refused, said } = closingAt(t, world, folder, ways[how], number, () => run(world));
+        const { refused, said, put } = closingAt(t, world, folder, ways[how], number, () => run(world));
         const label = `~/${folder}${withoutSettings ? ", without its settings file," : ""} ${how} ${{ settings: `before ${place} is written`, copy: `before ${place} is copied`, move: `before ${place} is moved or removed`, moved: `right after ${place} was moved there` }[kind]}`;
+        assert.deepEqual(put, [], `${label}, nothing is written there: ${said}`);
         const expected = refused ? before : switched;
         const files = filesOf(world.home);
         const others = (all: Map<string, string>) => new Map([...all].filter(([file]) => !inside(file, [folder])));
@@ -197,23 +206,31 @@ for (const [name, run] of Object.entries(switches)) {
   });
 }
 
-// Intent: the report that Grok's folder, emptied during a direct switch, was taken for one Packdeck had not set up yet. That
-// is how it looks before a person's first switch too, when Packdeck has no record there to miss. Without settings of Grok's
-// own, only its skills folder is there, so a new one could not be told from it.
-test("Grok's folder emptied during a person's first switch is not set up afresh, and Restore leaves nothing behind", { skip }, (t) => {
-  const first: Record<string, (engine: World["engine"]) => unknown> = {
-    "a profile on": (engine) => engine.on("Daily"),
-    "an installed skill off": (engine) => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", enabled: false }),
+// Intent: the reports that Grok's folder, and then Antigravity's, emptied during a direct switch, was taken for one Packdeck had
+// not set up yet. That is how it looks before a person's first switch too, when Packdeck has no record there to miss. Without
+// settings of the agent's own, only its skills folder is there, so a new one could not be told from it until the switch wrote
+// something beside it.
+for (const { name: agent, folder, files } of [
+  { name: "Antigravity", folder: antigravity, files: ["config.json", "skills.json"] },
+  { name: "Grok", folder: ".grok", files: ["config.toml"] },
+]) test(`${agent}'s folder emptied during a person's first switch is not set up afresh, and Restore leaves nothing behind`, { skip }, (t) => {
+  const first: Record<string, { run: (engine: World["engine"]) => unknown; last: string }> = {
+    "a profile on": { run: (engine) => engine.on("Daily"), last: files[0] },
+    "an installed skill off": { run: (engine) => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", enabled: false }), last: files[0] },
+    ...(files.length > 1 ? { "a library skill off": { run: (engine) => engine.skillSwitch("sprint-notes", false), last: files[1] } } : {}),
   };
-  const starts = [
+  const starts: { settings: boolean; how: string; from?: string }[] = [
     { settings: false, how: "loses its contents" },
     { settings: true, how: "loses its contents" },
     { settings: true, how: "loses its contents and gets a new skills folder" },
+    ...files.slice(1).map((from) => ({ settings: false, how: "loses its contents and gets a new skills folder", from })),
   ];
-  for (const [name, run] of Object.entries(first)) for (const { settings, how } of starts) for (let last = false, number = 0; !last; number += 1) {
+  for (const [name, { run, last: end }] of Object.entries(first)) for (const { settings, how, from } of starts) for (let last = false, number = 0; !last; number += 1) {
+    if (from && from !== end) break;
     let onWrite = (_file: string) => {};
     const { home, homes, engine, write, skill, snapshot } = agentFolders(t, { beforeWrite: (file) => onWrite(file) });
-    if (settings) write(".grok/config.toml", '[ui]\ntheme = "dark"\n');
+    const at = path.join(home, folder);
+    if (settings) write(`${folder}/${files[0]}`, files[0].endsWith(".json") ? '{\n  "theme": "dark"\n}\n' : '[ui]\ntheme = "dark"\n');
     skill("team/skills/sprint-notes", "Writes the notes of a sprint");
     const team = engine.add(path.join(home, "team")).id;
     snapshot();
@@ -225,36 +242,44 @@ test("Grok's folder emptied during a person's first switch is not set up afresh,
     let label = "";
     let said = "";
     onWrite = (file) => {
-      if (writes++ !== number) return;
-      last = file === path.join(homes.grok, "config.toml");
-      label = `${name} ${settings ? "with" : "without"} settings, ~/.grok ${how} before ${path.relative(home, file)} is written`;
-      back = ways[how](homes.grok);
+      if (back || (from ? file !== path.join(at, from) : writes++ !== number)) return;
+      last = file === path.join(at, end);
+      label = `${name} ${settings ? "with" : "without"} settings, ~/${folder} ${how} before ${path.relative(home, file)} is written`;
+      back = ways[how](at);
     };
     assert.throws(() => run(engine), (error: Error) => {
       said = error.message;
-      return said.includes(homes.grok);
+      return said.includes(at);
     }, `${name}, write ${number}`);
     onWrite = () => {};
-    assert.deepEqual([...agentFiles(home, [".grok.away"]).keys()].filter((file) => inside(file, [".grok"])), [], label);
+    assert.deepEqual([...agentFiles(home, [`${folder}.away`]).keys()].filter((file) => inside(file, [folder])), [], label);
     back!();
-    // A plugin copied there before the folder was emptied is out of reach until its files are back, so it is named.
-    const copies = [...agentFiles(home).keys()].flatMap((file) => /^\.grok\/plugins\/[^/]+/.exec(file)?.[0] ?? []);
-    for (const copy of copies) assert.ok(said.includes(path.join(home, copy)), `${label}, ${copy} is named: ${said}`);
-    assert.deepEqual({ files: agentFiles(home, copies), profiles: loadProfiles(homes.packdeck) }, before, label);
+    // What the switch wrote there before the folder was emptied is out of reach until its files are back, so it is named.
+    const wrote = [...agentFiles(home)].flatMap(([file, text]) => !inside(file, [folder]) || text === before.files.get(file) ? [] : /^\.grok\/plugins\/[^/]+/.exec(file)?.[0] ?? file);
+    for (const place of wrote) assert.ok(said.includes(path.join(home, place)), `${label}, ${place} is named: ${said}`);
+    const others = (all: Map<string, string>) => new Map([...all].filter(([file]) => !inside(file, wrote)));
+    assert.deepEqual({ files: others(agentFiles(home)), profiles: loadProfiles(homes.packdeck) }, { ...before, files: others(before.files) }, label);
     engine.restore();
     assert.deepEqual(agentFiles(home), before.files, `${label}, Restore`);
   }
 });
 
-// Before it writes anything, a switch reads Grok's settings to work out what each plugin needs. A folder emptied by then must
-// not be taken for one that held nothing when the switch began. Each round empties it just before one more of those reads. The
-// plugin of the profile that holds a skill from the folder is by then worked out without it, which has to be said.
-test("Grok's folder emptied while a switch is still being worked out stops the switch, and Restore leaves nothing behind", { skip }, (t) => {
+// Before it writes anything, a switch reads the agents' settings to work out what each plugin needs. A folder emptied by then
+// must not be taken for one that held nothing when the switch began. Each round empties it just before one more of those reads.
+// The plugin of the profile that holds a skill from the folder may by then be worked out without it, which has to be said.
+for (const { name, folder, file, left } of [
+  { name: "Antigravity", folder: antigravity, file: "config.json", left: "screenshots from installed:gemini" },
+  { name: "Grok", folder: ".grok", file: "config.toml", left: "release-notes from installed:grok" },
+]) test(`${name}'s folder emptied while a switch is still being worked out stops the switch, and Restore leaves nothing behind`, { skip }, (t) => {
+  let leftOut = false;
   for (let number = 0, writing = false; !writing; number += 1) {
     const world = prepared(t);
-    const settings = path.join(world.home, ".grok/config.toml");
-    const seen = () => ({ files: new Map([...filesOf(world.home)].filter(([file]) => !inside(file, [".packdeck/generated/marketplace/plugins/pd-reviews"]))), profiles: world.profiles() });
+    const settings = path.join(world.home, folder, file);
+    const reviews = ".packdeck/generated/marketplace/plugins/pd-reviews";
+    const seen = () => ({ files: new Map([...filesOf(world.home)].filter(([at]) => !inside(at, [reviews]))), profiles: world.profiles() });
+    const plugin = () => [...filesOf(world.home)].filter(([at]) => inside(at, [reviews]));
     const before = seen();
+    const whole = plugin();
     const { readFileSync } = fs;
     let reads = 0;
     let back: (() => void) | undefined;
@@ -271,17 +296,17 @@ test("Grok's folder emptied while a switch is still being worked out stops the s
     } finally {
       reading.mock.restore();
     }
-    if (writing) {
-      assert.ok(number > 0, "the switch read Grok's settings before it wrote any");
-      break;
-    }
-    const label = `~/.grok emptied before read ${number} of its settings`;
-    assert.ok(said.includes(path.dirname(settings)) && said.includes("Reviews: left out the skill release-notes from installed:grok"), `${label}: ${said || "the switch went through"}`);
+    if (writing) break;
+    const label = `~/${folder} emptied before read ${number} of its settings`;
+    assert.ok(said.includes(path.dirname(settings)), `${label}: ${said || "the switch went through"}`);
+    assert.equal(said.includes(`Reviews: left out the skill ${left}`), !isDeepStrictEqual(plugin(), whole), `${label}: ${said}`);
+    leftOut ||= said.includes(left);
     back!();
     assert.deepEqual(seen(), before, label);
     world.engine.restore();
     assert.deepEqual(agentFiles(world.home), world.original, `${label}, Restore`);
   }
+  assert.ok(leftOut, `a plugin was worked out without the skill from ~/${folder}`);
 });
 
 // Claude Code has the pack as a plugin of its own, which Packdeck switches in place of the profile's. Taking the pack out
@@ -399,6 +424,7 @@ test("a yes for a hook that is refused because an agent's folder closed or empti
   const closings = [
     ...[".claude", ".codex", ".gemini", ".grok", ".cursor"].map((folder) => ({ folder, how: "cannot be opened", moment: ".claude/settings.json" })),
     ...[".claude/settings.json", ".codex/config.toml", ".gemini/config/config.json", ".grok/plugins/pd-daily", ".grok/config.toml"].map((moment) => ({ folder: ".grok", how: "loses its contents", moment })),
+    ...emptying(antigravity).map(({ how }) => ({ folder: antigravity, how, moment: ".claude/settings.json" })),
   ];
   for (const { folder, how, moment } of closings) {
     let onWrite = (_file: string) => {};
