@@ -11,6 +11,11 @@ import type { CatalogSkill, HarnessSkillState, InstalledSkill, Member, Pack, Par
 import type { HubTab } from "./panel-state"
 
 export const count = (n: number, noun: string, plural = `${noun}s`) => `${n} ${n === 1 ? noun : plural}`
+// With most, the names past it are counted instead of named.
+export const nameList = (names: string[], most = names.length) => {
+  const shown = names.length > most ? [...names.slice(0, most), `${names.length - most} more`] : names
+  return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown[0] ?? ""
+}
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
 export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>

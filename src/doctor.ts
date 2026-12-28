@@ -21,6 +21,8 @@ export interface DoctorFinding {
   file?: string;
   line?: number;
   server?: string;
+  // The project folder whose own settings in ~/.claude.json hold the server.
+  project?: string;
   field?: string;
   skills?: string[];
   similarity?: number;
@@ -245,7 +247,7 @@ function differingFields(items: Normal[]): string[] {
   return fields;
 }
 
-function shown(homes: Homes, file: string): string {
+export function shown(homes: Homes, file: string): string {
   const base = homes.userHome;
   if (base) {
     const relative = path.relative(base, file);
@@ -265,6 +267,7 @@ function secretFindings(homes: Homes, entries: RawMcpEntry[]): DoctorFinding[] {
         harnesses: item.harnesses,
         file: shown(homes, item.file),
         server: shownName(item.name),
+        ...(item.project ? { project: item.project } : {}),
         field,
       });
     }
@@ -659,11 +662,13 @@ export function overlapFindings(found: Pick<FoundSkill, "name" | "description">[
 
 const RANK: Record<DoctorSeverity, number> = { error: 0, warning: 1, info: 2 };
 
-// `unreadable` names files the caller could not read before the scan, such as Packdeck's own settings.
-export function runDoctor(homes: Homes, options: { threshold?: number; unreadable?: string[] } = {}): DoctorReport {
+// `unreadable` names files the caller could not read before the scan, such as Packdeck's own settings. `folders: false`
+// checks only the settings that hold tool servers: reading every skill, hook, agent and command folder and comparing
+// each pair of descriptions takes seconds in a library of a thousand skills.
+export function runDoctor(homes: Homes, options: { threshold?: number; unreadable?: string[]; folders?: boolean } = {}): DoctorReport {
   const threshold = options.threshold ?? DEFAULT_OVERLAP_THRESHOLD;
   const mcp = readRawInstalledMcpEntries(homes);
-  const { skills, texts, links, unreadable, folders } = scanFolders(homes);
+  const { skills, texts, links, unreadable, folders } = options.folders === false ? { skills: [], texts: [], links: [], unreadable: [], folders: 0 } : scanFolders(homes);
   const findings: DoctorFinding[] = [
     ...secretFindings(homes, mcp.entries),
     ...links,
