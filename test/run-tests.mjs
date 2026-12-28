@@ -38,7 +38,25 @@ export function selectTestArgs(argv, dir = import.meta.dirname, cwd = process.cw
   // Node sorts the CLI's expanded paths again. Absolute names sort before test/…
   // from the project root, letting the long suites start while short ones can
   // still fill the other slots. Order is only a hint, never a discovery filter.
-  const early = new Set(["command-timeout.test.ts", "fetch-any-link.test.ts", "panel-interactions.test.ts", "plugin-parts.test.ts", "staged-transactions.test.ts"]);
+  // Keep the slowest suites and heavy alphabetical-tail files here so parallel
+  // slots stay balanced locally and under round-robin --test-shard.
+  const early = new Set([
+    "agent-removal-set-formal.test.ts",
+    "closed-folder-switches.test.ts",
+    "command-timeout.test.ts",
+    "fetch-any-link.test.ts",
+    "folder-closes-mid-set.test.ts",
+    "folder-closes-mid-switch.test.ts",
+    "gone-skill.test.ts",
+    "panel-interactions.test.ts",
+    "plugin-parts.test.ts",
+    "same-name-skill.test.ts",
+    "skill-switch-presence-formal.test.ts",
+    "staged-transactions.test.ts",
+    "unopened-folder.test.ts",
+    "unreadable-pack-settings.test.ts",
+    "unreadable-skill.test.ts",
+  ]);
   const prioritize = relative(cwd, dir) === "test";
   const files = readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))

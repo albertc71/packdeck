@@ -33,6 +33,51 @@ test("selectTestArgs treats only arguments before the first flag as named test f
   });
 });
 
+// Intent (PACK-1501): prioritize the slowest tail files ahead of relative test/... entries from the repo root
+// without dropping or duplicating any test file.
+test("selectTestArgs puts slow priority files first from repo root and keeps every test file once", () => {
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const testDir = path.join(repoRoot, "test");
+  const expectedNames = fs.readdirSync(testDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
+    .map((entry) => entry.name)
+    .sort();
+  const priority = [
+    "agent-removal-set-formal.test.ts",
+    "closed-folder-switches.test.ts",
+    "command-timeout.test.ts",
+    "fetch-any-link.test.ts",
+    "folder-closes-mid-set.test.ts",
+    "folder-closes-mid-switch.test.ts",
+    "gone-skill.test.ts",
+    "panel-interactions.test.ts",
+    "plugin-parts.test.ts",
+    "same-name-skill.test.ts",
+    "skill-switch-presence-formal.test.ts",
+    "staged-transactions.test.ts",
+    "unopened-folder.test.ts",
+    "unreadable-pack-settings.test.ts",
+    "unreadable-skill.test.ts",
+  ];
+  const { flags, files } = selectTestArgs([], testDir, repoRoot);
+  assert.deepEqual(flags, []);
+  assert.deepEqual(files.map((file) => path.basename(file)).sort(), expectedNames);
+  assert.equal(new Set(files).size, expectedNames.length);
+  assert.deepEqual(files.slice(0, priority.length), priority.map((name) => path.join(testDir, name)));
+  assert.ok(files.slice(priority.length).every((file) => file.startsWith(`test${path.sep}`)));
+  assert.deepEqual(selectTestArgs(["--test-name-pattern", "foo"], testDir, repoRoot), {
+    flags: ["--test-name-pattern", "foo"],
+    files,
+  });
+  assert.deepEqual(selectTestArgs(["test/unreadable-skill.test.ts", "--test-name-pattern", "foo"], testDir, repoRoot), {
+    flags: ["--test-name-pattern", "foo"],
+    files: ["test/unreadable-skill.test.ts"],
+  });
+
+  const outside = selectTestArgs([], testDir, testDir);
+  assert.deepEqual(outside.files, expectedNames.map((name) => path.join(testDir, name)));
+});
+
 // Intent (PACK-966, PACK-969): the root test runner clears inherited agent, Packdeck folder/skill, and OS overrides
 // and gives child tests a disposable HOME and USERPROFILE before spawning any test file.
 test("testRunnerEnv clears agent overrides and points home folders at the scratch home", () => {
