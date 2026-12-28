@@ -463,7 +463,7 @@ async function clickSwitch(panel: LargePanel, row: HTMLElement, agent: boolean) 
     await waitForDom(panel.doc, "the inspector to close", () => !panel.doc.querySelector(".inspector-drawer"));
   } else row.querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
   await panel.idle();
-  const writes = panel.calls.slice(start).filter(({ name }) => !["packdeck.read", "packdeck.snapshot", "packdeck.parts", "packdeck.draft.list"].includes(name));
+  const writes = panel.calls.slice(start).filter(({ name }) => !["packdeck.read", "packdeck.snapshot", "packdeck.parts", "packdeck.draft.list", "packdeck.doctor"].includes(name));
   assert.deepEqual(writes, [expected], skill.key);
   skill.on = enabled;
 }
@@ -794,7 +794,8 @@ test("the inspector shows the file during refresh and reverses an outside switch
     assert.ok(toggle().disabled, "the pending snapshot locks the inspector switch");
   } finally { release(); }
   await idle();
-  assert.deepEqual(calls.slice(start).map(({ name }) => name).filter((name) => name !== "packdeck.read"),
+  // Home's look for problems comes a second after the library settles, at any point of a slow run.
+  assert.deepEqual(calls.slice(start).map(({ name }) => name).filter((name) => !["packdeck.read", "packdeck.doctor"].includes(name)),
     ["packdeck.snapshot", "packdeck.draft.list"]);
   assert.equal(toggle().getAttribute("aria-checked"), "false");
   toggle().click();

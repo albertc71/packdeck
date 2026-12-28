@@ -4,6 +4,7 @@ import type { CliShimStatus } from "../cli-shim"
 import type { ReachCard, skillDetails } from "../../../src/checks"
 import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-contract"
 import type { DedupeReport } from "../../../src/dedupe"
+import type { HealthReport } from "../../../src/health"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
 import type { TerminalTestTarget } from "../../../src/terminal-command"
 import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, KeptByPlugin, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, UnopenedFolder, UnreadPackFile } from "../../../src/types"
@@ -13,7 +14,7 @@ import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } fro
 
 import { count, followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, profileActivity, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle } from "./hub-shared"
 export { followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle }
-export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget, UnreadPackFile }
+export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HealthReport, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget, UnreadPackFile }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
 export type McpSourceRead = { mcp: McpServerRecord & { reach?: ReachCard }; content: string }

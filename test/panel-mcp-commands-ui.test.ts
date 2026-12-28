@@ -456,7 +456,8 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
     await waitForDom(doc, `Check in agent for ${id}`, () => Boolean(doc.querySelector('[data-testid="mcp-check-in-agent"]')));
   };
 
-  await waitForDom(doc, "skills nav", () => Boolean(doc.querySelector('[data-focus-key="nav:skills"]')));
+  // Home checks the installed servers after opening. Let that read finish before counting calls from the inspector.
+  await waitForDom(doc, "Home's saved key warning", () => doc.querySelector('[data-need="secret"]'));
   doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
   await waitForDom(doc, "MCP tab", () => Boolean(doc.querySelector('[data-focus-key="hub-tab:mcp"]')));
   doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:mcp"]')!.click();
@@ -527,8 +528,7 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
   doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-guidance-agent:grok"]')!.click();
   await waitForDom(doc, "grok unsupported limit on library server", () => Boolean(doc.querySelector('[data-testid="mcp-unsupported-limit"]')));
 
-  // Inspecting and switching guidance triggers zero backend calls and never launches agy.
-  assert.equal(called.length, callsBeforeInspect);
+  assert.deepEqual(called.slice(callsBeforeInspect), [], "inspecting and switching guidance needs no backend call");
   assert.equal(fs.existsSync(env.agyLog), false);
   assert.equal(loadApprovals(env.packdeck).length, 0);
 });
