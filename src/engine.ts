@@ -4626,7 +4626,9 @@ function refreshWithdrawnApprovals(
   try {
     const orphans = removeOrphanPlugins(options.home);
     effects = [...orphans];
-    effects.push(...writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes));
+    const { state, error } = readState(options.home);
+    effects.push(...writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes, { withdrawalState: state }));
+    if (error !== undefined) throw new PackdeckError(error);
     if (holds) {
       const report = apply(options.home, options, { approvals });
       return { ...report, effects: [...orphans, ...report.effects] };

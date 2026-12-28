@@ -3436,13 +3436,14 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
 // With route given, which only restore gives, with no yes, each plugin is changed in place by restorePlugin; a plugin
 // whose route is not plain, or that Packdeck cannot verify as the one it published, is skipped and its name put in
 // skipped, and the others are still changed. With notices given there, each plugin's notices go into it as that plugin is
-// done, so a later plugin's failure does not lose them. writes is for a change that may be put back, never beside a route.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[] }, homes?: Homes, writes?: PluginWrites): string[] {
+// done, so a later plugin's failure does not lose them. Only withdrawal can rebuild without the installed-copy history:
+// leaving an unapproved hook in a generated plugin would still let an agent run it.
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[] }, homes?: Homes, writes?: PluginWrites & { withdrawalState?: StateFile }): string[] {
   const packs = loadPacks(home);
   const { switches, error }: ReturnType<typeof readSwitches> = route ? { switches: loadSwitches(home) } : readSwitches(home);
   const profileList = route?.profiles ?? loadProfiles(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
-  const dedupePlan = homes ? buildApplyDedupePlan(home, homes, profileList, packs, approvals, inventory, switches, grokMode) : null;
+  const dedupePlan = homes ? buildApplyDedupePlan(home, homes, profileList, packs, approvals, inventory, switches, grokMode, undefined, undefined, route ? undefined : writes?.withdrawalState) : null;
   // Under a route, only a plugin confirmed absent on a plain route is left out: a dangling link, an unreadable path or
   // a missing leaf below a link is checked, and skipped by name when it is not plain, never taken for a plugin that was
   // never written.
@@ -3627,7 +3628,8 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
   const left: string[] = [];
   const inventory: Inventory = new Map();
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
-  const dedupePlan = buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokMode);
+  const history = readState(home);
+  const dedupePlan = buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokMode, undefined, undefined, history.state);
   const grokOverrides = new Map<string, GrokPluginOverrides>();
   for (const file of withheld) {
     if (path.dirname(path.resolve(file)) !== plugins) continue;
@@ -3643,7 +3645,9 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
     else if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupe, grokOverrides, options.homes, options.allowRoots);
   }
   const verified = new Map<string, string>();
-  left.push(...refreshUndoPlugins(home, home, true, verified, options.homes, grokOverrides).filter((effect) => effect.startsWith("Packdeck left ")));
+  left.push(...refreshUndoPlugins(home, home, true, verified, options.homes, grokOverrides, undefined, history.state).filter((effect) => effect.startsWith("Packdeck left ")));
+  // Never use the fallback to publish an agent's copy. Recheck ownership against state.json after the rebuild.
+  if (history.error !== undefined) return [...left, `Packdeck left the agents' copies as they are: ${history.error}`];
   if (!isFolder(options.homes.grok)) return left;
   const { state, error: stateError } = readState(home);
   // Which Grok Build folders are Packdeck's is known only from the profiles and state.json.
@@ -3672,7 +3676,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
 // Undo prepares the saved tree outside the marketplace. Its executable payload is compared to the output that today's
 // approvals permit, even when no ledger entry changed during the set. With managedOnly, which only recovery gives, a plugin
 // that saved profiles or switches it cannot read decide is left and named; Undo refuses instead, before it changes anything.
-export function refreshUndoPlugins(home: string, output: string, managedOnly = false, verified?: Map<string, string>, homes?: Homes, grokOverridesOut = new Map<string, GrokPluginOverrides>(), grokHooks?: Map<string, Buffer | null>): string[] {
+export function refreshUndoPlugins(home: string, output: string, managedOnly = false, verified?: Map<string, string>, homes?: Homes, grokOverridesOut = new Map<string, GrokPluginOverrides>(), grokHooks?: Map<string, Buffer | null>, withdrawalState?: StateFile): string[] {
   const plugins = path.join(output, "generated", "marketplace", "plugins");
   if (missingPlainly(plugins, output)) return [];
   const check = plainUnder(output);
@@ -3690,7 +3694,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
   const standing = new Set(approvals.map(({ id, hash }) => `${id}\0${hash}`));
   const inventory: Inventory = new Map();
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
-  const dedupePlan = homes ? buildApplyDedupePlan(home, homes, profileList, packs, approvals, inventory, switches, grokMode) : null;
+  const dedupePlan = homes ? buildApplyDedupePlan(home, homes, profileList, packs, approvals, inventory, switches, grokMode, undefined, undefined, managedOnly ? withdrawalState : undefined) : null;
   const effects: string[] = [];
   for (const slot of fs.readdirSync(plugins, { withFileTypes: true })) {
     if (/\.(?:next|previous)$/.test(slot.name)) continue;
