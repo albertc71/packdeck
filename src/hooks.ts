@@ -45,7 +45,7 @@ import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink, resolveHarnessHomes, skillLinkName } from "./paths.ts";
+import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
@@ -1736,17 +1736,17 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
   const { loaded, held } = loadedPackHooks(home, homes, approved);
   // The audit can find an older hash or a profile's former name. Check the switches at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
-  const auditedJson = (file: string, within: string, read = pluginJson) => {
-    if (!files.has(file)) files.set(file, reachedThroughLink(file, within) ? {} : read(file));
+  const auditedJson = (file: string, read = pluginJson) => {
+    if (!files.has(file)) files.set(file, read(file));
     return files.get(file)!;
   };
   for (const { id, where, reader } of audited) {
     if (reader !== "antigravity" || !declared.has(id) || approved.has(id) || loaded.has(id)) continue;
     const agentHome = path.dirname(path.dirname(where));
     const config = path.join(agentHome, "config.json");
-    const settings = auditedJson(config, agentHome, readingLibrary() ? readJsonSettings : pluginJson);
+    const settings = auditedJson(config, readingLibrary() ? readJsonSettings : pluginJson);
     if (unreadInLibrary(config) || !antigravityPluginEnabled(settings.plugins, path.basename(where))) continue;
-    const groups = auditedJson(path.join(where, "hooks.json"), agentHome);
+    const groups = auditedJson(path.join(where, "hooks.json"));
     if (enabledAntigravityGroup(groups[id])) loaded.set(id, [{ harness: "antigravity" }]);
   }
   return { parts: declared, loaded, held };

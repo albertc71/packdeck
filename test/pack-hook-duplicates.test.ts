@@ -19,6 +19,7 @@ import { closed } from "./agent-folders.ts";
 import { readsEverything } from "./deny-read.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const ROOT = "${CLAUDE_PLUGIN_ROOT}";
@@ -448,10 +449,13 @@ test("Antigravity reports the old hook twice exactly while both its installed co
   }
 });
 
-// Requiring a current profile and hash hid hooks the parts audit still finds in Antigravity's older copies.
-for (const change of ["a profile rename after withdrawal", "a change beside the script"]) {
+// Intent: requiring a current profile and hash hid hooks the parts audit still finds in Antigravity's older copies,
+// and rejecting links hid switches in linked config.json or copy hooks.json (docs/plugin-parts.md, Antigravity copies).
+// For a copy under a current profile name, packdeck hooks and packdeck dedupe agree across plain and linked files;
+// after a profile rename only the Hooks list counts the old copy.
+for (const change of ["a profile rename after withdrawal", "a change beside the script", "withdrawal"]) {
   test(`Antigravity keeps both duplicate marks after ${change} unless the copy or its hook is off`, (t) => {
-    const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+    const { root, home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
     const script = "process.exit(0);\n";
     add("guard", [{ command: `node "${ROOT}/scripts/guard.mjs"` }], { "scripts/guard.mjs": script });
     allowAll();
@@ -469,6 +473,9 @@ for (const change of ["a profile rename after withdrawal", "a change beside the 
       panel["packdeck.part.deny"]({ id: part.id });
       panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
       panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+    } else if (change === "withdrawal") {
+      panel["packdeck.part.deny"]({ id: part.id });
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
     } else {
       write(path.join(part.pluginRoot!, "scripts", "options.json"), "{}\n");
       assert.notEqual(list("library")[0].approvalHash, part.approvalHash);
@@ -476,20 +483,50 @@ for (const change of ["a profile rename after withdrawal", "a change beside the 
     const own = path.join(home, "guard.mjs");
     write(own, script);
     write(path.join(homes.gemini, "hooks.json"), declared([{ command: `node "${own}"` }]));
+    const settings = path.join(homes.gemini, "config.json");
     const file = path.join(copy, "hooks.json");
     const hooks = JSON.parse(fs.readFileSync(file, "utf8"));
-    for (const off of ["neither", "plugin", "hook"]) {
-      write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: off !== "plugin" } } }));
-      hooks[part.id].enabled = off !== "hook";
-      write(file, JSON.stringify(hooks));
-      const marks = panel["packdeck.hooks.list"]({}).filter((hook) => hook.duplicateStatus.status === "active-duplicate");
-      assert.deepEqual(marks.map((hook) => hook.sourceKind).sort(), off === "neither" ? ["installed", "library"] : [], off);
-      // Packdeck cannot tell whether a copy runs while Antigravity's settings are unreadable.
-      if (!readsEverything) closed([path.join(homes.gemini, "config.json")], () => {
-        const { hooks: listed, settingsError } = panel["packdeck.snapshot"]();
-        assert.ok(settingsError?.includes(path.join(homes.gemini, "config.json")), off);
-        assert.deepEqual(listed.filter((hook) => hook.duplicateStatus.status === "active-duplicate").map((hook) => hook.sourceKind), [], off);
-      });
+    const dotfiles = path.join(home, "dotfiles");
+    const modes = canLinkFiles(t, root) ? (["plain", "linked"] as const) : (["plain"] as const);
+    const place = (at: string, name: string, text: string, linked: boolean) => {
+      fs.rmSync(at, { force: true });
+      if (!linked) {
+        write(at, text);
+        return () => assert.equal(fs.readFileSync(at, "utf8"), text);
+      }
+      const target = path.join(dotfiles, name);
+      const link = path.relative(path.dirname(at), target);
+      write(target, text);
+      fs.symlinkSync(link, at, "file");
+      return () => {
+        assert.equal(fs.readlinkSync(at), link);
+        assert.equal(fs.readFileSync(target, "utf8"), text);
+      };
+    };
+    for (const mode of modes) {
+      const linked = mode === "linked";
+      for (const off of ["neither", "plugin", "plugin-false", "hook"] as const) {
+        const pluginSetting = off === "plugin-false" ? false : { enabled: off !== "plugin" };
+        hooks[part.id].enabled = off !== "hook";
+        const checkConfig = place(settings, "config.json", JSON.stringify({ plugins: { "pd-work": pluginSetting } }), linked);
+        const checkHooks = place(file, "copy-hooks.json", JSON.stringify(hooks), linked);
+        const label = `${mode}:${off}`;
+        const all = panel["packdeck.hooks.list"]({});
+        const marks = all.filter((hook) => hook.duplicateStatus.status === "active-duplicate");
+        assert.deepEqual(marks.map((hook) => hook.sourceKind).sort(), off === "neither" ? ["installed", "library"] : [], label);
+        assert.equal(all.find((hook) => hook.sourceKind === "library")!.states.find((s) => s.harness === "antigravity")?.status, "still-active", label);
+        if (change !== "a profile rename after withdrawal") {
+          assert.deepEqual(reported(), off === "neither" ? ["antigravity"] : [], label);
+        }
+        // Packdeck cannot tell whether a copy runs while Antigravity's settings are unreadable.
+        if (!readsEverything) closed([settings], () => {
+          const { hooks: listed, settingsError } = panel["packdeck.snapshot"]();
+          assert.ok(settingsError?.includes(settings), label);
+          assert.deepEqual(listed.filter((hook) => hook.duplicateStatus.status === "active-duplicate").map((hook) => hook.sourceKind), [], label);
+        });
+        checkConfig();
+        checkHooks();
+      }
     }
   });
 }
