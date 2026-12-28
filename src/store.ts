@@ -676,7 +676,8 @@ export function parseSource(source: string): {
     const id = subpath ? `${github[1]}/${repo}/${subpath}` : `${github[1]}/${repo}`;
     return { id, git: `https://github.com/${github[1]}/${repo}.git`, local: null, subpath, branch, kind, refpath };
   }
-  if (/^[^/\\]+\/[^/\\]+$/.test(trimmed) && !fs.existsSync(trimmed)) {
+  // A folder's own name can hold what is dropped above, as dir/my#folder does, so the text as given is looked for too.
+  if (/^[^/\\]+\/[^/\\]+$/.test(trimmed) && !fs.existsSync(trimmed) && !fs.existsSync(source)) {
     return { id: trimmed, git: `https://github.com/${trimmed}.git`, local: null, subpath: null, branch: null, kind: null, refpath: null };
   }
   if (fs.existsSync(source)) {
