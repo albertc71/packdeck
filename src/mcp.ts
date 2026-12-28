@@ -1471,6 +1471,30 @@ function assertValidJsonc(text: string): void {
   }
 }
 
+function endOfLineCommentsJsonc(text: string, from: number, limit: number): number {
+  let i = from;
+  let end = from;
+  while (i < limit) {
+    while (i < limit && (text[i] === " " || text[i] === "\t")) i++;
+    if (i >= limit || text[i] === "\n" || text[i] === "\r") break;
+    if (text[i] === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < limit && text[i] !== "\n" && text[i] !== "\r") i++;
+      end = i;
+      break;
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close < 0 || close + 2 > limit) throw new PackdeckError("unterminated JSONC block comment");
+      i = close + 2;
+      end = i;
+      continue;
+    }
+    break;
+  }
+  return end;
+}
+
 function setPropertyInObjectJsonc(text: string, objectPath: string[], key: string, value: unknown | undefined): string {
   const object = findObjectSpanJsonc(text, objectPath);
   if (!object) throw new PackdeckError(`missing ${objectPath.join(".")}`);
@@ -1504,10 +1528,12 @@ function setPropertyInObjectJsonc(text: string, objectPath: string[], key: strin
     const last = props[props.length - 1];
     const afterLast = skipSpaceAndComments(text, last.valueEnd);
     const hasTrailingComma = text[afterLast] === ",";
-    // If no trailing comma exists, attach the comma right after the last value so intervening comments stay intact.
-    const insertAt = hasTrailingComma ? afterLast + 1 : last.valueEnd;
-    const prefix = hasTrailingComma ? "" : ",";
-    next = text.slice(0, insertAt) + prefix + line + text.slice(insertAt);
+    // Attach a missing comma directly after the last value, then insert the new line after any comment ending that line.
+    const commaAt = hasTrailingComma ? afterLast + 1 : last.valueEnd;
+    const insertAt = endOfLineCommentsJsonc(text, commaAt, object.close);
+    next = hasTrailingComma
+      ? text.slice(0, insertAt) + line + text.slice(insertAt)
+      : text.slice(0, commaAt) + "," + text.slice(commaAt, insertAt) + line + text.slice(insertAt);
   }
   assertValidJsonc(next);
   return next;

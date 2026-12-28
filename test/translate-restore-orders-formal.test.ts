@@ -182,7 +182,8 @@ test("Restore keeps a settings file that a person's switched-off hook or tool se
   assert.deepEqual(shelf.restore(), []);
   assert.equal(shelf.text(settings), oneLine);
 
-  // A Packdeck-created settings file stays so a switched-off tool server goes back even when mcpServers was dropped.
+  // Both a settings file Packdeck created and one that started empty or whitespace-only stay a valid JSON object so a
+  // switched-off tool server goes back even when mcpServers was dropped.
   const docsServer = { mcpServers: { docs: { command: "docs-server" } } };
   for (const initial of [null, "", "  \n"] as const) {
     shelf.set(settings, initial);

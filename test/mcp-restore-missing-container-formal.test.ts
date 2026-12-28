@@ -52,8 +52,10 @@ interface DriftedShape {
   text: string;
   strictJson: boolean;
   expectedOther: Record<string, unknown>;
-  preservedSubstring?: string;
+  expectedText?: string;
 }
+
+const DOCS_MAP_JSON = JSON.stringify({ docs: DOCS_ENTRY });
 
 const DRIFTED_SHAPES: DriftedShape[] = [
   { label: "empty object without newline", text: "{}", strictJson: true, expectedOther: {} },
@@ -84,28 +86,42 @@ const DRIFTED_SHAPES: DriftedShape[] = [
     text: "{\n  // keep this comment\n}\n",
     strictJson: false,
     expectedOther: {},
-    preservedSubstring: "// keep this comment",
+    expectedText: `{\n  // keep this comment\n"mcpServers": ${DOCS_MAP_JSON}\n}\n`,
   },
   {
     label: "JSONC empty object with block comment",
     text: "{/* keep block */}",
     strictJson: false,
     expectedOther: {},
-    preservedSubstring: "/* keep block */",
+    expectedText: `{/* keep block */ "mcpServers": ${DOCS_MAP_JSON}\n}`,
   },
   {
     label: "JSONC with leading and trailing comments",
     text: "// lead comment\n{}\n// tail comment\n",
     strictJson: false,
     expectedOther: {},
-    preservedSubstring: "// lead comment",
+    expectedText: `// lead comment\n{ "mcpServers": ${DOCS_MAP_JSON} }\n// tail comment\n`,
   },
   {
-    label: "JSONC with trailing comma and comment",
+    label: "JSONC with trailing comma and end-of-line comment",
     text: '{\n  "theme": "dark", // keep this comment\n}\n',
     strictJson: false,
     expectedOther: { theme: "dark" },
-    preservedSubstring: "// keep this comment",
+    expectedText: `{\n  "theme": "dark", // keep this comment\n  "mcpServers": ${DOCS_MAP_JSON}\n}\n`,
+  },
+  {
+    label: "JSONC without trailing comma and with end-of-line comment",
+    text: '{\n  "theme": "dark" // keep this comment\n}\n',
+    strictJson: false,
+    expectedOther: { theme: "dark" },
+    expectedText: `{\n  "theme": "dark", // keep this comment\n  "mcpServers": ${DOCS_MAP_JSON}\n}\n`,
+  },
+  {
+    label: "JSONC without trailing comma and with block comment",
+    text: '{\n  "theme": "dark" /* keep note */\n}\n',
+    strictJson: false,
+    expectedOther: { theme: "dark" },
+    expectedText: `{\n  "theme": "dark", /* keep note */\n  "mcpServers": ${DOCS_MAP_JSON}\n}\n`,
   },
 ];
 
@@ -168,8 +184,8 @@ test("bounded check: all 9 JSON stash files x drifted shapes x 3 restore paths p
         const after = fs.readFileSync(file, "utf8");
         const parsed = shape.strictJson ? JSON.parse(after) : parseJsonOrJsonc(after)?.value;
         assert.deepEqual(parsed, { ...shape.expectedOther, mcpServers: { docs: DOCS_ENTRY } }, label);
-        if (shape.preservedSubstring) {
-          assert.ok(after.includes(shape.preservedSubstring), `${label}: comment kept`);
+        if (shape.expectedText !== undefined) {
+          assert.equal(after, shape.expectedText, `${label}: exact text`);
         }
         assert.deepEqual(loadStashedMcp(homes.packdeck), [], `${label}: stash cleared`);
         const listed = engine.mcpServers().find((s) => s.id === id);
@@ -179,11 +195,39 @@ test("bounded check: all 9 JSON stash files x drifted shapes x 3 restore paths p
       }
     }
   }
-  const expectedTotal = JSON_STASH_SOURCES.reduce(
-    (sum, s) => sum + (s.strictJsonOnly ? DRIFTED_SHAPES.filter((d) => d.strictJson).length : DRIFTED_SHAPES.length) * paths.length,
-    0,
-  );
-  assert.equal(checked, expectedTotal);
+  assert.equal(checked, 360);
+});
+
+test("restoring beside another server inside mcpServers keeps end-of-line comments on the earlier server's line", (t) => {
+  const { homes, engine } = makeEngine(t);
+  const cursorFile = path.join(homes.cursor!, "mcp.json");
+  const id = "cursor:mcp:docs";
+  const initial = `${JSON.stringify({ mcpServers: { keep: { command: "true" }, docs: DOCS_ENTRY } }, null, 2)}\n`;
+  const docsJson = JSON.stringify(DOCS_ENTRY);
+
+  for (const [label, drifted, expected] of [
+    [
+      "trailing comma with // comment",
+      '{\n  "mcpServers": {\n    "keep": { "command": "true" }, // keep note\n  }\n}\n',
+      `{\n  "mcpServers": {\n    "keep": { "command": "true" }, // keep note\n  "docs": ${docsJson}\n  }\n}\n`,
+    ],
+    [
+      "no trailing comma with // comment",
+      '{\n  "mcpServers": {\n    "keep": { "command": "true" } // keep note\n  }\n}\n',
+      `{\n  "mcpServers": {\n    "keep": { "command": "true" }, // keep note\n  "docs": ${docsJson}\n  }\n}\n`,
+    ],
+    [
+      "CRLF without trailing comma and with // comment",
+      '{\r\n  "mcpServers": {\r\n    "keep": { "command": "true" } // keep note\r\n  }\r\n}\r\n',
+      `{\r\n  "mcpServers": {\r\n    "keep": { "command": "true" }, // keep note\r\n  "docs": ${docsJson}\r\n  }\r\n}\r\n`,
+    ],
+  ] as const) {
+    writeFile(cursorFile, initial);
+    assert.equal(engine.toggleMcpServer(id, false).changed, true, label);
+    writeFile(cursorFile, drifted);
+    assert.equal(engine.toggleMcpServer(id, true).changed, true, label);
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), expected, label);
+  }
 });
 
 test("two stashed servers in one JSON file return together when mcpServers is absent, and toggle off/on cleanly afterward", (t) => {
