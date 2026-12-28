@@ -159,6 +159,7 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
               <span>{result.name} · Expected {result.expect}, observed {result.actual}</span>
             </li>
           ))}
+          {[...new Set(results.flatMap((result) => result.blockNote ?? []))].map((note) => <li key={note} className="font-semibold">{note}</li>)}
         </ul>
       ) : null}
     </section>
