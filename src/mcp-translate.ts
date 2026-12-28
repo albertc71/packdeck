@@ -367,11 +367,15 @@ function restoredText(text: string, item: Owned, target: Target, sha256: string)
   if (!table || table.ambiguous || !text.startsWith(body, table.mainBlock.start)) throw conflict();
   const tail = text.slice(table.mainBlock.start + body.length, table.mainBlock.end);
   if (JSON.parse(table.fullCanonical).subs.length > 0 || !tomlStatements(tail).next().done) throw conflict();
-  // A later table may rely on the newline Packdeck added after a formerly unterminated last line.
-  const start = table.mainBlock.start - (item.added.length - body.length);
+  // Packdeck starts its entry with a blank line, and first ends a last line that had no ending. An undo above can have
+  // taken the blank line already, so a lone line ending right after text is that text's own. A later table may rely on
+  // the one Packdeck added after a formerly unterminated last line.
+  const prefix = item.added.length - body.length;
+  const start = table.mainBlock.start - prefix;
   if (start >= 0 && text.startsWith(item.added, start)) {
     const right = start + item.added.length;
-    if (start === 0 || right === text.length || text[start - 1] === "\n" || text[right] === "\n" || text.startsWith("\r\n", right)) {
+    const endsLine = /\n\r?\n/.test(item.added.slice(0, prefix));
+    if (start === 0 || text[start - 1] === "\n" || (endsLine && (right === text.length || text[right] === "\n" || text.startsWith("\r\n", right)))) {
       return withoutAdded(text, start, item.added.length);
     }
   }
