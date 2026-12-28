@@ -147,6 +147,20 @@ const kinds: Record<string, { folder: string; find: (world: World) => string; tu
   "a hook": { folder: ".claude", find: ({ snapshot }) => snapshot().hooks.find((hook) => hook.command === "npm run lint")!.id, turn: ({ engine }, id, on) => engine.toggleHook(id, on) },
   "a tool server": { folder: ".codex", find: ({ snapshot }) => snapshot().mcpServers.find((server) => server.name === "docs")!.id, turn: ({ engine }, id, on) => engine.toggleMcpServer(id, on) },
 };
+test("the Grok duplicate setting is saved beside an emptied folder, which it names, and the fix it asks for applies it once the files are back", (t) => {
+  const { home, engine, original } = prepared(t);
+  const at = inHome(home, ".grok"), config = path.join(at, "config.toml");
+  const putBack = dropOut(at);
+  assert.deepEqual(engine.setGrokDedupeMode("disable-compat").effects.filter((line) => line.includes(at)), [`Packdeck found ${at} empty, so it saved the setting but changed nothing there. Once its files are back, run packdeck dedupe --fix. If you emptied it yourself, put any file in it first.`]);
+  assert.equal(engine.grokDedupeMode(), "disable-compat");
+  putBack();
+  assert.doesNotMatch(fs.readFileSync(config, "utf8"), /\[compat\.claude\]/);
+  engine.dedupe({ fix: true });
+  assert.match(fs.readFileSync(config, "utf8"), /\[compat\.claude\]/);
+  engine.restore();
+  assert.deepEqual([...agentFiles(home)], [...original]);
+});
+
 for (const [kind, { folder, find, turn }] of Object.entries(kinds)) test(`${kind} switched off in a folder that was then emptied stays on record, and goes back once the folder's files are`, (t) => {
   const world = prepared(t, false);
   const { home, engine, original } = world;
