@@ -1123,6 +1123,11 @@ function scanStandardJsonHookFile(
   const fileName = path.basename(filePath);
   const relPath = path.relative(opts.relativeBase, filePath).split(path.sep).join("/") || fileName;
   const grokNames = opts.grokStem ? grokJsonHookNames(doc.hooks, opts.grokStem) : null;
+  // SubagentStop and SubagentEnd in the same file number apart yet share subagent_stop[i].hooks[j].
+  const grokNameCounts = new Map<string, number>();
+  if (grokNames) {
+    for (const name of grokNames.values()) grokNameCounts.set(name, (grokNameCounts.get(name) ?? 0) + 1);
+  }
 
   // Keep JSON hook files consistently on inline-json/stash so toggling one hook never collides across files
   // or drifts by position, while still recognizing hooks already disabled in ~/.grok/disabled-hooks.
@@ -1184,14 +1189,17 @@ function scanStandardJsonHookFile(
                 ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`)
                 : false;
               const status: EntityStateStatus = byPackdeck ? "off-packdeck" : "off-external";
+              const sharedInFile = (grokNameCounts.get(grokHookName) ?? 0) > 1;
               const collision = opts.homes && opts.grokCompat
                 ? collidingGrokDisabledFile(opts.homes, opts.grokCompat, opts.grokStem, grokHookName)
                 : null;
-              if (collision) {
+              if (sharedInFile || collision) {
                 return {
                   harness,
                   status,
-                  detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches a hook in ${collision}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+                  detail: sharedInFile
+                    ? `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches another hook in ${filePath}; edit ~/.grok/disabled-hooks by hand to avoid changing both`
+                    : `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches a hook in ${collision}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
                   canToggle: false,
                   mode: "read-only",
                 };
@@ -1395,6 +1403,10 @@ function scanTomlHookFile(
   const parsed = layout.hooks;
   if (parsed.length === 0) return;
   const grokNames = opts.grokDisabledPrefix ? grokTomlHookNames(layout, opts.grokDisabledPrefix) : null;
+  const grokNameCounts = new Map<string, number>();
+  if (grokNames) {
+    for (const name of grokNames.values()) grokNameCounts.set(name, (grokNameCounts.get(name) ?? 0) + 1);
+  }
   const baseDir = path.dirname(filePath);
   const fileName = path.basename(filePath);
   const relPath = path.relative(opts.relativeBase, filePath).split(path.sep).join("/") || fileName;
@@ -1464,12 +1476,23 @@ function scanTomlHookFile(
       const byPackdeck = opts.grokDisabledFile
         ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`)
         : false;
-      state = {
-        harness: opts.harness,
-        status: byPackdeck ? "off-packdeck" : "off-external",
-        canToggle: true,
-        mode: "disabled-hooks",
-      };
+      const status: EntityStateStatus = byPackdeck ? "off-packdeck" : "off-external";
+      if ((grokNameCounts.get(grokHookName) ?? 0) > 1) {
+        state = {
+          harness: opts.harness,
+          status,
+          detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches another hook in ${filePath}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+          canToggle: false,
+          mode: "read-only",
+        };
+      } else {
+        state = {
+          harness: opts.harness,
+          status,
+          canToggle: true,
+          mode: "disabled-hooks",
+        };
+      }
     } else {
       state = {
         harness: opts.harness,

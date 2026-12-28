@@ -443,6 +443,75 @@ test("bounded check: every subset across all Grok config.toml hook shapes switch
     assert.equal(doc.hooks.PostToolUse[0].hooks.length, 0, "empty group 0 stays empty");
     assert.deepEqual(doc.hooks.PostToolUse[1].hooks.map((h) => h.command), ["echo first", "echo second"]);
   }
+
+  // Cross-form hand edits between stash and restore stay valid TOML or refuse without losing the stashed hook.
+  // Direction A: stashed from [hooks] PreToolUse = [...], hand-edited to [[hooks.PreToolUse]] (inline or nested).
+  for (const editedForm of [
+    'model = "grok-4.6"\n\n[[hooks.PreToolUse]]\nmatcher = "Shell"\nhooks = [{ type = "command", command = "echo other" }]\n',
+    'model = "grok-4.6"\n\n[[hooks.PreToolUse]]\nmatcher = "Read"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo other"\n',
+  ]) {
+    const { home, write, engine } = openFixture(t, "packdeck-grok-xform-a-");
+    const file = path.join(home, ".grok", "config.toml");
+    write(".grok/config.toml", 'model = "grok-4.6"\n\n[hooks]\nPreToolUse = [{ matcher = "Shell", hooks = [{ type = "command", command = "echo saved" }] }]\n');
+    const saved = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo saved")!;
+    engine.toggleHook(saved.id, false, "grok");
+    fs.writeFileSync(file, editedForm);
+    engine.toggleHook(saved.id, true, "grok");
+    const restored = fs.readFileSync(file, "utf8");
+    assert.ok(parseToml(restored), "direction A produces valid TOML");
+    assert.deepEqual(
+      sortLoaded(independentGrokLoad(home)).map((h) => h.command),
+      ["echo other", "echo saved"],
+    );
+  }
+
+  // Direction B: stashed from [[hooks.PreToolUse]] inline array, hand-edited to [hooks] PreToolUse = [...].
+  for (const editedMatcher of ["Shell", "Read"]) {
+    const { home, write, engine } = openFixture(t, "packdeck-grok-xform-b-");
+    const file = path.join(home, ".grok", "config.toml");
+    write(".grok/config.toml", 'model = "grok-4.6"\n\n[[hooks.PreToolUse]]\nmatcher = "Shell"\nhooks = [{ type = "command", command = "echo saved" }]\n');
+    const saved = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo saved")!;
+    engine.toggleHook(saved.id, false, "grok");
+    fs.writeFileSync(
+      file,
+      `model = "grok-4.6"\n\n[hooks]\nPreToolUse = [{ matcher = "${editedMatcher}", hooks = [{ type = "command", command = "echo other" }] }]\n`,
+    );
+    engine.toggleHook(saved.id, true, "grok");
+    const restored = fs.readFileSync(file, "utf8");
+    assert.ok(parseToml(restored), `direction B (${editedMatcher}) produces valid TOML`);
+    assert.deepEqual(
+      sortLoaded(independentGrokLoad(home)).map((h) => h.command),
+      ["echo other", "echo saved"],
+    );
+  }
+
+  // Direction C: stashed from nested [[hooks.PostToolUse.hooks]], hand-edited to [hooks] PostToolUse = [...] refuses cleanly and keeps stash.
+  {
+    const { home, write, engine } = openFixture(t, "packdeck-grok-xform-nested-");
+    const file = path.join(home, ".grok", "config.toml");
+    write(".grok/config.toml", '[[hooks.PostToolUse]]\nmatcher = "Shell"\n\n[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "echo nested"\n');
+    const nested = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo nested")!;
+    engine.toggleHook(nested.id, false, "grok");
+    const rewritten = '[hooks]\nPostToolUse = [{ matcher = "Shell", hooks = [{ type = "command", command = "echo inline" }] }]\n';
+    fs.writeFileSync(file, rewritten);
+    assert.throws(() => engine.toggleHook(nested.id, true, "grok"), /declared as an inline array under \[hooks\]/);
+    assert.equal(fs.readFileSync(file, "utf8"), rewritten, "file unchanged on refusal");
+    assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.id === nested.id)?.stashed, true, "stash preserved on refusal");
+  }
+
+  // Invalid-TOML pre-write guard: if a hand edit uses an incompatible inline table `hooks = { ... }`, restore refuses and keeps stash.
+  {
+    const { home, write, engine } = openFixture(t, "packdeck-grok-xform-invalid-");
+    const file = path.join(home, ".grok", "config.toml");
+    write(".grok/config.toml", '[hooks]\nPreToolUse = [{ matcher = "Shell", hooks = [{ type = "command", command = "echo saved" }] }]\n');
+    const saved = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo saved")!;
+    engine.toggleHook(saved.id, false, "grok");
+    const rewritten = "hooks = { PreToolUse = [] }\n";
+    fs.writeFileSync(file, rewritten);
+    assert.throws(() => engine.toggleHook(saved.id, true, "grok"), /invalid TOML/);
+    assert.equal(fs.readFileSync(file, "utf8"), rewritten, "file unchanged on invalid TOML guard");
+    assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.id === saved.id)?.stashed, true, "stash preserved on invalid TOML guard");
+  }
 });
 
 test("bounded check: all 54 Grok Build 2.0.15 event spellings and mixed-spelling buckets match disabled-hooks accurately", (t) => {
@@ -510,6 +579,76 @@ test("bounded check: all 54 Grok Build 2.0.15 event spellings and mixed-spelling
     assert.equal(bse.states[0].status, "off-external");
     assert.throws(() => engine.toggleHook(ptu.id, false, "grok"), /disabled-hooks.*shift/);
     assert.equal(independentGrokLoad(home).length, 8);
+  }
+
+  // Reverse-alphabetical spelling order (pre_tool_use -> beforeShellExecution -> PreToolUse) in BOTH config.toml and JSON
+  // follows Grok Build 2.0.15 file/key-insertion order (not ASCII/alphabetical sort), and interleaved [[hooks.PreToolUse]]
+  // tables collect under their first-seen TOML key.
+  {
+    const { home, write, engine } = openFixture(t, "packdeck-grok-rev-order-");
+    const revToml = [
+      "[[hooks.pre_tool_use]]",
+      'matcher = "Shell"',
+      'hooks = [{ type = "command", command = "echo toml-snake" }]',
+      "",
+      "[[hooks.beforeShellExecution]]",
+      'matcher = "Shell"',
+      'hooks = [{ type = "command", command = "echo toml-bse" }]',
+      "",
+      "[[hooks.PreToolUse]]",
+      'matcher = "Shell"',
+      'hooks = [{ type = "command", command = "echo toml-pascal" }]',
+      "",
+    ].join("\n");
+    write(".grok/config.toml", revToml);
+    write(".grok/hooks/rev.json", `${JSON.stringify({
+      hooks: {
+        pre_tool_use: [{ matcher: "Shell", hooks: [{ type: "command", command: "echo json-snake" }] }],
+        beforeShellExecution: [{ matcher: "Shell", hooks: [{ type: "command", command: "echo json-bse" }] }],
+        PreToolUse: [{ matcher: "Shell", hooks: [{ type: "command", command: "echo json-pascal" }] }],
+      },
+    }, null, 2)}\n`);
+    const names = new Map(engine.hooks({ harness: "grok" }).map((h) => [h.command!, h.grokHookName]));
+    assert.equal(names.get("echo toml-snake"), "user:pre_tool_use[0].hooks[0]");
+    assert.equal(names.get("echo toml-bse"), "user:pre_tool_use[1].hooks[0]");
+    assert.equal(names.get("echo toml-pascal"), "user:pre_tool_use[2].hooks[0]");
+    assert.equal(names.get("echo json-snake"), "global/rev:pre_tool_use[0].hooks[0]");
+    assert.equal(names.get("echo json-bse"), "global/rev:pre_tool_use[1].hooks[0]");
+    assert.equal(names.get("echo json-pascal"), "global/rev:pre_tool_use[2].hooks[0]");
+
+    // Disabling [0] in config.toml marks pre_tool_use (not alphabetically-first PreToolUse) off, and disabling [2] blocks stashing [0].
+    write(".grok/disabled-hooks", "user:pre_tool_use[0].hooks[0]\n");
+    assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.command === "echo toml-snake")?.states[0].status, "off-external");
+    assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.command === "echo toml-pascal")?.states[0].status, "on");
+    assert.equal(independentGrokLoad(home).some((h) => h.command === "echo toml-snake"), false);
+    write(".grok/disabled-hooks", "user:pre_tool_use[2].hooks[0]\n");
+    const tomlSnake = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo toml-snake")!;
+    assert.throws(() => engine.toggleHook(tomlSnake.id, false, "grok"), /disabled-hooks.*shift/);
+
+    // Interleaved [[hooks.PreToolUse]] around [[hooks.pre_tool_use]]: TOML collects PreToolUse first ([0], [1]), then pre_tool_use ([2]).
+    write(".grok/disabled-hooks", "user:pre_tool_use[1].hooks[0]\n");
+    write(".grok/config.toml", [
+      "[[hooks.PreToolUse]]",
+      'matcher = "Shell"',
+      'hooks = [{ type = "command", command = "echo first-pascal" }]',
+      "",
+      "[[hooks.pre_tool_use]]",
+      'matcher = "Shell"',
+      'hooks = [{ type = "command", command = "echo middle-snake" }]',
+      "",
+      "[[hooks.PreToolUse]]",
+      'matcher = "Shell"',
+      'hooks = [{ type = "command", command = "echo second-pascal" }]',
+      "",
+    ].join("\n"));
+    const interHooks = engine.hooks({ harness: "grok" }).filter((h) => h.sourceFile.endsWith("config.toml"));
+    const interNames = new Map(interHooks.map((h) => [h.command!, h.grokHookName]));
+    assert.equal(interNames.get("echo first-pascal"), "user:pre_tool_use[0].hooks[0]");
+    assert.equal(interNames.get("echo second-pascal"), "user:pre_tool_use[1].hooks[0]");
+    assert.equal(interNames.get("echo middle-snake"), "user:pre_tool_use[2].hooks[0]");
+    assert.equal(interHooks.find((h) => h.command === "echo second-pascal")?.states[0].status, "off-external");
+    assert.equal(independentGrokLoad(home).some((h) => h.command === "echo second-pascal"), false);
+    assert.equal(independentGrokLoad(home).some((h) => h.command === "echo middle-snake"), true);
   }
 });
 
@@ -698,6 +837,61 @@ test("bounded check: pre-existing ~/.grok/disabled-hooks rules for hooks/*.json 
     assert.throws(() => engine.toggleHook(grokHook.id, true, "grok"), /also matches a hook in/);
   }
 
+  // 5b. Same-file SubagentStop + SubagentEnd clash: both share subagent_stop[0].hooks[0], so re-enabling via disabled-hooks is refused in both JSON and config.toml.
+  for (const kind of ["json", "toml"] as const) {
+    const { home, write, engine } = openFixture(t, `packdeck-grok-subagent-clash-${kind}-`);
+    if (kind === "json") {
+      write(".grok/hooks/sub.json", `${JSON.stringify({
+        hooks: {
+          SubagentStop: [
+            { matcher: "*", hooks: [{ type: "command", command: "echo stop-0" }] },
+            { matcher: "*", hooks: [{ type: "command", command: "echo stop-1" }] },
+          ],
+          SubagentEnd: [
+            { matcher: "*", hooks: [{ type: "command", command: "echo end-0" }] },
+          ],
+        },
+      }, null, 2)}\n`);
+    } else {
+      write(".grok/config.toml", [
+        "[[hooks.SubagentStop]]",
+        'matcher = "*"',
+        'hooks = [{ type = "command", command = "echo stop-0" }]',
+        "",
+        "[[hooks.SubagentStop]]",
+        'matcher = "*"',
+        'hooks = [{ type = "command", command = "echo stop-1" }]',
+        "",
+        "[[hooks.SubagentEnd]]",
+        'matcher = "*"',
+        'hooks = [{ type = "command", command = "echo end-0" }]',
+        "",
+      ].join("\n"));
+    }
+    const prefix = kind === "json" ? "global/sub" : "user";
+    const dis = `${prefix}:subagent_stop[0].hooks[0]\n${prefix}:subagent_stop[1].hooks[0]\n`;
+    write(".grok/disabled-hooks", dis);
+    const hooks = engine.hooks({ harness: "grok" });
+    const stop0 = hooks.find((h) => h.command === "echo stop-0")!;
+    const end0 = hooks.find((h) => h.command === "echo end-0")!;
+    const stop1 = hooks.find((h) => h.command === "echo stop-1")!;
+    for (const shared of [stop0, end0]) {
+      assert.equal(shared.states[0].status, "off-external", `${kind} ${shared.command}`);
+      assert.equal(shared.states[0].canToggle, false, `${kind} ${shared.command} read-only`);
+      assert.equal(shared.states[0].mode, "read-only", `${kind} ${shared.command} mode`);
+      assert.throws(() => engine.toggleHook(shared.id, true, "grok"), /also matches another hook in/);
+    }
+    assert.equal(fs.readFileSync(path.join(home, ".grok", "disabled-hooks"), "utf8"), dis);
+    // Unshared index [1] only matches stop-1, so switching it back on succeeds without touching [0].
+    assert.equal(stop1.states[0].canToggle, true, `${kind} stop-1 toggleable`);
+    engine.toggleHook(stop1.id, true, "grok");
+    assert.deepEqual(
+      sortLoaded(independentGrokLoad(home)).map((h) => h.command),
+      ["echo stop-1"],
+      `${kind} only stop-1 re-enabled`,
+    );
+  }
+
   // 6. Ineffective disabled-hooks lines (whole-file or PascalCase) leave hooks on and switchable.
   for (const badLine of ["global/mine", "mine", "global/mine:PreToolUse[0].hooks[0]"]) {
     const { home, write, engine } = openFixture(t, "packdeck-grok-ineffective-");
@@ -778,21 +972,41 @@ test("bounded check: pre-existing ~/.grok/disabled-hooks rules for hooks/*.json 
     write(".grok/hooks/guard.json", `${JSON.stringify({
       hooks: { PreToolUse: [{ matcher: "Shell", hooks: [{ type: "command", command: cmd }] }] },
     }, null, 2)}\n`);
-    write(".grok/config.toml", `[[hooks.PreToolUse]]\nmatcher = "Shell"\nhooks = [{ type = "command", command = ${JSON.stringify(cmd)} }]\n`);
+    write(".grok/config.toml", [
+      "[[hooks.PreToolUse]]",
+      'matcher = "Shell"',
+      `hooks = [{ type = "command", command = ${JSON.stringify(cmd)} }]`,
+      "",
+      "[[hooks.PostToolUse]]",
+      'matcher = "Shell"',
+      "",
+      "[[hooks.PostToolUse.hooks]]",
+      'type = "prompt"',
+      'prompt = "Check first"',
+      "",
+      "[[hooks.PostToolUse.hooks]]",
+      'type = "command"',
+      `command = ${JSON.stringify(cmd)}`,
+      "",
+    ].join("\n"));
 
     const hooks = engine.hooks({ harness: "grok" });
     const jsonHook = hooks.find((h) => h.sourceFile === jsonFile)!;
-    const tomlHook = hooks.find((h) => h.sourceFile === tomlFile)!;
-    const oldKey = (hook: typeof jsonHook, oldGrokName: string) =>
+    const tomlHook = hooks.find((h) => h.sourceFile === tomlFile && h.rawEvent === "PreToolUse")!;
+    const nestedAfterPromptHook = hooks.find((h) => h.sourceFile === tomlFile && h.rawEvent === "PostToolUse")!;
+    assert.equal(nestedAfterPromptHook.hookIndex, 1, "nested hookIndex counts prompt handler before command");
+    const oldKey = (hook: typeof jsonHook, oldGrokName: string, oldHookIndex = hook.hookIndex) =>
       createHash("sha256").update(JSON.stringify([
         hook.rootId, hook.sourceFile, hook.groupName, hook.partId, hook.rawEvent ?? hook.event, hook.matcher,
-        hook.groupIndex, hook.hookIndex, oldGrokName, hook.kind, hook.command, hook.argv,
+        hook.groupIndex, oldHookIndex, oldGrokName, hook.kind, hook.command, hook.argv,
       ]), "utf8").digest("hex");
 
     const jsonCaseId = "11111111-1111-4111-8111-111111111111";
     const tomlCaseId = "22222222-2222-4222-8222-222222222222";
+    const nestedCaseId = "33333333-3333-4333-8333-333333333333";
     const oldJsonId = "grok:global/guard:PreToolUse[0].hooks[0]";
     const oldTomlId = "grok:config.toml:PreToolUse[0].hooks[0]";
+    const oldNestedId = "grok:config.toml:PostToolUse[0].hooks[1]";
     fs.writeFileSync(path.join(homes.packdeck, "hook-guardrails.json"), JSON.stringify({
       version: 1,
       cases: [
@@ -816,6 +1030,16 @@ test("bounded check: pre-existing ~/.grok/disabled-hooks rules for hooks/*.json 
           event: "PreToolUse",
           stdinJson: '{"tool_name":"Shell","tool_input":{"command":"ls"}}',
         },
+        {
+          id: nestedCaseId,
+          hookId: oldNestedId,
+          hookKey: oldKey(nestedAfterPromptHook, "config.toml:PostToolUse[0].hooks[1]", 1),
+          name: "Allow shell check (nested after prompt)",
+          expect: "allow",
+          dialect: "grok",
+          event: "PostToolUse",
+          stdinJson: '{"tool_name":"Shell","tool_input":{"command":"ls"}}',
+        },
       ],
     }, null, 2));
 
@@ -823,6 +1047,7 @@ test("bounded check: pre-existing ~/.grok/disabled-hooks rules for hooks/*.json 
     for (const [hook, oldId, caseId] of [
       [jsonHook, oldJsonId, jsonCaseId],
       [tomlHook, oldTomlId, tomlCaseId],
+      [nestedAfterPromptHook, oldNestedId, nestedCaseId],
     ] as const) {
       assert.equal(hookGuardrails(homes, homes.packdeck, hook.id).length, 1);
       assert.equal(hookGuardrails(homes, homes.packdeck, oldId).length, 1);

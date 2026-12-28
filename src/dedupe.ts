@@ -2052,71 +2052,71 @@ function checkExecutableExtensions(dir: string, harness: HarnessId, warnings: De
   }
 }
 
-// Grok Build 2.0.15 maps these exact event spellings to canonical snake_case names in disabled-hooks.
-// SubagentEnd aliases print subagent_stop but are numbered in a separate group bucket from SubagentStop.
-const GROK_EVENT_SPECS: Record<string, { canonical: string; bucket: string }> = {
-  session_start: { canonical: "session_start", bucket: "session_start" },
-  SessionStart: { canonical: "session_start", bucket: "session_start" },
-  sessionStart: { canonical: "session_start", bucket: "session_start" },
-  user_prompt_submit: { canonical: "user_prompt_submit", bucket: "user_prompt_submit" },
-  UserPromptSubmit: { canonical: "user_prompt_submit", bucket: "user_prompt_submit" },
-  beforeSubmitPrompt: { canonical: "user_prompt_submit", bucket: "user_prompt_submit" },
-  pre_tool_use: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
-  PreToolUse: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
-  preToolUse: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
-  beforeShellExecution: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
-  beforeMCPExecution: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
-  beforeReadFile: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
-  post_tool_use: { canonical: "post_tool_use", bucket: "post_tool_use" },
-  PostToolUse: { canonical: "post_tool_use", bucket: "post_tool_use" },
-  postToolUse: { canonical: "post_tool_use", bucket: "post_tool_use" },
-  afterShellExecution: { canonical: "post_tool_use", bucket: "post_tool_use" },
-  afterMCPExecution: { canonical: "post_tool_use", bucket: "post_tool_use" },
-  afterFileEdit: { canonical: "post_tool_use", bucket: "post_tool_use" },
-  afterAgentResponse: { canonical: "post_tool_use", bucket: "post_tool_use" },
-  afterAgentThought: { canonical: "post_tool_use", bucket: "post_tool_use" },
-  post_tool_use_failure: { canonical: "post_tool_use_failure", bucket: "post_tool_use_failure" },
-  PostToolUseFailure: { canonical: "post_tool_use_failure", bucket: "post_tool_use_failure" },
-  postToolUseFailure: { canonical: "post_tool_use_failure", bucket: "post_tool_use_failure" },
-  stop: { canonical: "stop", bucket: "stop" },
-  Stop: { canonical: "stop", bucket: "stop" },
-  stop_failure: { canonical: "stop_failure", bucket: "stop_failure" },
-  StopFailure: { canonical: "stop_failure", bucket: "stop_failure" },
-  stopFailure: { canonical: "stop_failure", bucket: "stop_failure" },
-  stop_cancelled: { canonical: "stop_cancelled", bucket: "stop_cancelled" },
-  StopCancelled: { canonical: "stop_cancelled", bucket: "stop_cancelled" },
-  stopCancelled: { canonical: "stop_cancelled", bucket: "stop_cancelled" },
-  notification: { canonical: "notification", bucket: "notification" },
-  Notification: { canonical: "notification", bucket: "notification" },
-  permission_denied: { canonical: "permission_denied", bucket: "permission_denied" },
-  PermissionDenied: { canonical: "permission_denied", bucket: "permission_denied" },
-  permissionDenied: { canonical: "permission_denied", bucket: "permission_denied" },
-  subagent_start: { canonical: "subagent_start", bucket: "subagent_start" },
-  SubagentStart: { canonical: "subagent_start", bucket: "subagent_start" },
-  subagentStart: { canonical: "subagent_start", bucket: "subagent_start" },
-  subagent_stop: { canonical: "subagent_stop", bucket: "subagent_stop" },
-  SubagentStop: { canonical: "subagent_stop", bucket: "subagent_stop" },
-  subagentStop: { canonical: "subagent_stop", bucket: "subagent_stop" },
-  subagent_end: { canonical: "subagent_stop", bucket: "subagent_end" },
-  SubagentEnd: { canonical: "subagent_stop", bucket: "subagent_end" },
-  subagentEnd: { canonical: "subagent_stop", bucket: "subagent_end" },
-  pre_compact: { canonical: "pre_compact", bucket: "pre_compact" },
-  PreCompact: { canonical: "pre_compact", bucket: "pre_compact" },
-  preCompact: { canonical: "pre_compact", bucket: "pre_compact" },
-  post_compact: { canonical: "post_compact", bucket: "post_compact" },
-  PostCompact: { canonical: "post_compact", bucket: "post_compact" },
-  postCompact: { canonical: "post_compact", bucket: "post_compact" },
-  session_end: { canonical: "session_end", bucket: "session_end" },
-  SessionEnd: { canonical: "session_end", bucket: "session_end" },
-  sessionEnd: { canonical: "session_end", bucket: "session_end" },
+// Grok Build 2.0.15 maps these 54 event spellings to 15 canonical snake_case names in disabled-hooks.
+const GROK_EVENT_CANONICAL: Record<string, string> = {
+  session_start: "session_start",
+  SessionStart: "session_start",
+  sessionStart: "session_start",
+  user_prompt_submit: "user_prompt_submit",
+  UserPromptSubmit: "user_prompt_submit",
+  beforeSubmitPrompt: "user_prompt_submit",
+  pre_tool_use: "pre_tool_use",
+  PreToolUse: "pre_tool_use",
+  preToolUse: "pre_tool_use",
+  beforeShellExecution: "pre_tool_use",
+  beforeMCPExecution: "pre_tool_use",
+  beforeReadFile: "pre_tool_use",
+  post_tool_use: "post_tool_use",
+  PostToolUse: "post_tool_use",
+  postToolUse: "post_tool_use",
+  afterShellExecution: "post_tool_use",
+  afterMCPExecution: "post_tool_use",
+  afterFileEdit: "post_tool_use",
+  afterAgentResponse: "post_tool_use",
+  afterAgentThought: "post_tool_use",
+  post_tool_use_failure: "post_tool_use_failure",
+  PostToolUseFailure: "post_tool_use_failure",
+  postToolUseFailure: "post_tool_use_failure",
+  stop: "stop",
+  Stop: "stop",
+  stop_failure: "stop_failure",
+  StopFailure: "stop_failure",
+  stopFailure: "stop_failure",
+  stop_cancelled: "stop_cancelled",
+  StopCancelled: "stop_cancelled",
+  stopCancelled: "stop_cancelled",
+  notification: "notification",
+  Notification: "notification",
+  permission_denied: "permission_denied",
+  PermissionDenied: "permission_denied",
+  permissionDenied: "permission_denied",
+  subagent_start: "subagent_start",
+  SubagentStart: "subagent_start",
+  subagentStart: "subagent_start",
+  subagent_stop: "subagent_stop",
+  SubagentStop: "subagent_stop",
+  subagentStop: "subagent_stop",
+  subagent_end: "subagent_stop",
+  SubagentEnd: "subagent_stop",
+  subagentEnd: "subagent_stop",
+  pre_compact: "pre_compact",
+  PreCompact: "pre_compact",
+  preCompact: "pre_compact",
+  post_compact: "post_compact",
+  PostCompact: "post_compact",
+  postCompact: "post_compact",
+  session_end: "session_end",
+  SessionEnd: "session_end",
+  sessionEnd: "session_end",
 };
 
-export function grokEventSpec(rawEvent: string): { canonical: string; bucket: string } | null {
-  return Object.hasOwn(GROK_EVENT_SPECS, rawEvent) ? GROK_EVENT_SPECS[rawEvent] : null;
-}
+// Grok Build numbers SubagentEnd groups apart from SubagentStop groups although both print subagent_stop.
+const GROK_SUBAGENT_END_SPELLINGS = new Set(["subagent_end", "SubagentEnd", "subagentEnd"]);
 
-export function grokCanonicalEvent(rawEvent: string): string | null {
-  return grokEventSpec(rawEvent)?.canonical ?? null;
+export function grokEventSpec(rawEvent: string): { canonical: string; bucket: string } | null {
+  if (!Object.hasOwn(GROK_EVENT_CANONICAL, rawEvent)) return null;
+  const canonical = GROK_EVENT_CANONICAL[rawEvent];
+  return { canonical, bucket: GROK_SUBAGENT_END_SPELLINGS.has(rawEvent) ? "subagent_end" : canonical };
 }
 
 // Grok Build 2.0.15 numbers hook groups per canonical event bucket in file key order,
@@ -2145,18 +2145,27 @@ export function grokJsonHookNames(hooksObj: Record<string, unknown>, stem: strin
 
 // Canonical disabled-hooks names (indexed by position in layout.hooks) for Grok Build TOML hook files
 // (user: for config.toml, managed: for managed_config.toml, requirements/user: for unsigned requirements.toml).
+// TOML collects every [[hooks.<Event>]] under its key in first-seen key order; mirror that before assigning bucket indices.
 export function grokTomlHookNames(layout: TomlHookLayout, prefix: string): Map<number, string> {
   const out = new Map<number, string>();
   const mergedGroups = new Map<string, number>();
   const groupAssigned = new Map<number, { canonical: string; mergedGi: number }>();
+  const byEvent = new Map<string, number[]>();
   for (let i = 0; i < layout.groups.length; i += 1) {
     const g = layout.groups[i];
     if (g.kind === "direct") continue;
-    const spec = grokEventSpec(g.event);
+    const list = byEvent.get(g.event) ?? [];
+    list.push(i);
+    byEvent.set(g.event, list);
+  }
+  for (const [rawEvent, groupIndices] of byEvent) {
+    const spec = grokEventSpec(rawEvent);
     if (!spec) continue;
-    const mergedGi = mergedGroups.get(spec.bucket) ?? 0;
-    mergedGroups.set(spec.bucket, mergedGi + 1);
-    groupAssigned.set(i, { canonical: spec.canonical, mergedGi });
+    for (const gi of groupIndices) {
+      const mergedGi = mergedGroups.get(spec.bucket) ?? 0;
+      mergedGroups.set(spec.bucket, mergedGi + 1);
+      groupAssigned.set(gi, { canonical: spec.canonical, mergedGi });
+    }
   }
   for (let i = 0; i < layout.hooks.length; i += 1) {
     const h = layout.hooks[i];
