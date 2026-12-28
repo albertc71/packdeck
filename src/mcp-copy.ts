@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import type { ApplyOptions } from "./apply.ts";
 import { setsStartupEnv } from "./checks.ts";
-import { hasTokenShape } from "./doctor.ts";
+import { hasTokenShape, shownName } from "./doctor.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { loadStashedMcp, readRawInstalledMcpSource, type RawInstalledMcpSource } from "./mcp.ts";
 import {
@@ -23,24 +23,26 @@ import type { HarnessId, McpTransportKind } from "./types.ts";
 
 type Options = ApplyOptions & { home: string };
 
-const SAFE_FIELD_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 const ENV_REF_RE = /^\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]{0,127})\}$/;
 const OPENCODE_ENV_REF_RE = /^\{env:([A-Za-z_][A-Za-z0-9_]{0,127})\}$/;
 const DOLLAR_ENV_REF_RE = /^\$([A-Za-z_][A-Za-z0-9_]{0,127})$/;
-const BEARER_ENV_REF_RE = /^Bearer\s+(?:\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]{0,127})\}|\{env:([A-Za-z_][A-Za-z0-9_]{0,127})\}|\$([A-Za-z_][A-Za-z0-9_]{0,127}))$/i;
+const BEARER_ENV_REF_RE = /^Bearer\s+(?:\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]{0,127})\}|\{env:([A-Za-z_][A-Za-z0-9_]{0,127})\})$/i;
+const BEARER_DOLLAR_REF_RE = /^Bearer\s+\$([A-Za-z_][A-Za-z0-9_]{0,127})$/i;
 const KEY_SEGMENT_BEFORE_RE = /^(?:key|keys|token|tokens|secret|secrets|hook|hooks|webhook|webhooks|mcp-key|api-key|auth)$/i;
 const HEX_KEY_RE = /^[0-9a-f]{20,}$/i;
-const OPAQUE_KEY_RE = /^[A-Za-z0-9_-]{16,}$/;
+const BASE64_PAD_KEY_RE = /^[A-Za-z0-9_+/=-]{12,}={1,2}$/;
+const OPAQUE_KEY_RE = /^[A-Za-z0-9_.+/=-]{16,}$/;
+const PLUS_OR_SLASH_KEY_RE = /^[A-Za-z0-9_.+/=-]{12,}$/;
+const FILE_PATH_RE = /^(?:~?[\\/]|(?:\.\.?[\\/])|[A-Za-z]:[\\/])/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const MAX_ENV_VARS = 64;
 
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
-const safeName = (raw: string, fallback: string) => (SAFE_FIELD_NAME.test(raw) && !hasTokenShape(raw) ? raw : fallback);
 
 export interface McpCopyItem {
   field: string;
-  reason: string;
+  reason?: string;
 }
 
 export interface McpCopyTargetSummary {
@@ -118,21 +120,40 @@ function plainSkipReason(reason: string): string {
     case "paused in Packdeck":
       return "Paused in Packdeck";
     case "no documented environment reference for this entry":
-      return "This agent has no way to read environment variables here, so Packdeck will not copy this server there.";
+      return "This agent has no way to read environment variables here, so Packdeck will not copy this server there";
     case "a same-name server is stashed":
-      return "A server with this name is switched off in Packdeck.";
+      return "A server with this name is switched off in Packdeck";
     case "the journal already owns this name":
-      return "Packdeck already copied a server with this name here.";
+      return "Packdeck already copied a server with this name here";
     case "a same-name server is already configured in another settings file":
-      return "A server with this name is already in another settings file for this agent.";
+      return "A server with this name is already in another settings file for this agent";
     case "a same-name server is already configured or the container is defined inline":
-      return "A server with this name is already set up here, or its list cannot be edited safely.";
+      return "A server with this name is already set up here, or its list cannot be edited safely";
     default:
-      return reason;
+      return reason.replace(/\.+$/, "");
   }
 }
 
 function plainRefusal(message: string): string {
+  const runner = /it starts through the package runner ([^,]+), which downloads code each time/i.exec(message);
+  if (runner) {
+    return `This server starts through the package runner ${runner[1]}, which downloads code each time. Turn on package runners in Settings first, or use an installed program.`;
+  }
+  const runnerEnv = /it sets environment variables that redirect the package runner ([^,]+)/i.exec(message);
+  if (runnerEnv) {
+    return `This server sets variables that redirect the package runner ${runnerEnv[1]}, so Packdeck cannot copy it safely.`;
+  }
+  const notInPack = /it runs (\S+) with code that is not a file in the pack/i.exec(message);
+  if (notInPack) {
+    return `This server runs ${notInPack[1]} with a script or option instead of an installed program, so it cannot be copied here. Add it as a pack instead.`;
+  }
+  if (/it starts through a shell or script Packdeck cannot read/i.test(message)) {
+    return "This server starts through a shell or script Packdeck cannot verify, so it cannot be copied here.";
+  }
+  const wrongRunner = /it starts (\S+), which is (.+), not the package runner (\S+)/i.exec(message);
+  if (wrongRunner) {
+    return `This server starts ${wrongRunner[1]}, which points to ${wrongRunner[2]} instead of ${wrongRunner[3]}, so Packdeck cannot copy it safely.`;
+  }
   if (/the standalone translator only starts a native executable/i.test(message)) {
     return "This copy works only for installed programs. Add script-based servers as a pack instead.";
   }
@@ -157,9 +178,12 @@ function plainRefusal(message: string): string {
   return message;
 }
 
-function looksLikeCopiedKey(value: string): boolean {
+function looksLikeCopiedKey(value: string, allowSlash = true): boolean {
   if (hasTokenShape(value)) return true;
   if (HEX_KEY_RE.test(value)) return true;
+  if (!allowSlash && FILE_PATH_RE.test(value) && !value.includes("+") && !value.endsWith("=")) return false;
+  if (BASE64_PAD_KEY_RE.test(value) && /[A-Za-z]/.test(value)) return true;
+  if (PLUS_OR_SLASH_KEY_RE.test(value) && /[A-Za-z]/.test(value) && /[+/]/.test(value)) return true;
   if (OPAQUE_KEY_RE.test(value) && /[A-Za-z]/.test(value) && /[0-9]/.test(value)) return true;
   return false;
 }
@@ -172,7 +196,7 @@ function safeDecodeSegment(segment: string): string {
   }
 }
 
-function findUrlCopiedKeys(rawUrl: string): McpCopyItem[] {
+function findUrlCopiedKeys(rawUrl: string, prefix = ""): McpCopyItem[] {
   const items: McpCopyItem[] = [];
   let parsed: URL;
   try {
@@ -184,19 +208,13 @@ function findUrlCopiedKeys(rawUrl: string): McpCopyItem[] {
   segments.forEach((rawSegment, index) => {
     const seg = safeDecodeSegment(rawSegment);
     const prev = index > 0 ? safeDecodeSegment(segments[index - 1]) : "";
-    if (looksLikeCopiedKey(seg) || (KEY_SEGMENT_BEFORE_RE.test(prev) && seg.length >= 8)) {
-      items.push({
-        field: `Address path part ${index + 1}`,
-        reason: "Looks like a key and will be copied as written.",
-      });
+    if (looksLikeCopiedKey(seg, true) || (KEY_SEGMENT_BEFORE_RE.test(prev) && seg.length >= 8) || (prev === "s" && seg.length >= 12)) {
+      items.push({ field: prefix ? `${prefix} address path part ${index + 1}` : `Address path part ${index + 1}` });
     }
   });
   for (const [key, value] of parsed.searchParams.entries()) {
-    if (looksLikeCopiedKey(value)) {
-      items.push({
-        field: `Address parameter ?${safeName(key, "(parameter)")}`,
-        reason: "Looks like a key and will be copied as written.",
-      });
+    if (looksLikeCopiedKey(value, true)) {
+      items.push({ field: prefix ? `${prefix} address parameter ?${shownName(key)}` : `Address parameter ?${shownName(key)}` });
     }
   }
   return items;
@@ -206,43 +224,52 @@ function findArgCopiedKeys(args: string[]): McpCopyItem[] {
   const items: McpCopyItem[] = [];
   args.forEach((arg, index) => {
     const eqAt = arg.indexOf("=");
-    if (eqAt > 0) {
+    const flagEq = arg.startsWith("-") && eqAt > 1 && eqAt < arg.length - 1;
+    const nameEq = eqAt > 0 && eqAt < arg.length - 1 && /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(arg.slice(0, eqAt)) && !arg.slice(eqAt + 1).startsWith("=");
+    if (flagEq || nameEq) {
       const left = arg.slice(0, eqAt);
       const right = arg.slice(eqAt + 1);
-      if (looksLikeCopiedKey(right)) {
-        items.push({
-          field: `Argument ${index + 1} (${safeName(left, "value")})`,
-          reason: "Looks like a key and will be copied as written.",
-        });
-      }
+      const label = `Argument ${index + 1} (${shownName(left)})`;
+      if (right.includes("://")) items.push(...findUrlCopiedKeys(right, label));
+      else if (looksLikeCopiedKey(right, false)) items.push({ field: label });
       return;
     }
-    if (looksLikeCopiedKey(arg)) {
+    if (arg.includes("://")) {
+      items.push(...findUrlCopiedKeys(arg, `Argument ${index + 1}`));
+      return;
+    }
+    if (looksLikeCopiedKey(arg, false)) {
       const prev = index > 0 ? args[index - 1] : "";
-      const flag = prev.startsWith("-") && !prev.includes("=") ? ` after ${safeName(prev, "flag")}` : "";
-      items.push({
-        field: `Argument ${index + 1}${flag}`,
-        reason: "Looks like a key and will be copied as written.",
-      });
+      const flag = prev.startsWith("-") && !prev.includes("=") ? ` after ${shownName(prev)}` : "";
+      items.push({ field: `Argument ${index + 1}${flag}` });
     }
   });
   return items;
 }
 
-function extractEnvRef(value: unknown): string | null {
+function extractEnvRef(value: unknown, allowDollar: boolean): string | null {
   if (typeof value !== "string") return null;
   const braced = ENV_REF_RE.exec(value);
   if (braced) return braced[1];
   const opencode = OPENCODE_ENV_REF_RE.exec(value);
   if (opencode) return opencode[1];
-  const dollar = DOLLAR_ENV_REF_RE.exec(value);
-  return dollar ? dollar[1] : null;
+  if (allowDollar) {
+    const dollar = DOLLAR_ENV_REF_RE.exec(value);
+    if (dollar) return dollar[1];
+  }
+  return null;
 }
 
-function extractBearerRef(value: unknown): string | null {
+function extractBearerRef(value: unknown, allowDollar: boolean): string | null {
   if (typeof value !== "string") return null;
-  const match = BEARER_ENV_REF_RE.exec(value.trim());
-  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
+  const trimmed = value.trim();
+  const match = BEARER_ENV_REF_RE.exec(trimmed);
+  if (match) return match[1] ?? match[2] ?? null;
+  if (allowDollar) {
+    const dollar = BEARER_DOLLAR_REF_RE.exec(trimmed);
+    if (dollar) return dollar[1];
+  }
+  return null;
 }
 
 function detectSourceTransport(entry: Record<string, unknown>, opencodeStyle: boolean): McpTransportKind {
@@ -288,7 +315,7 @@ function collectExtraFields(
       if (isRecord(value) && Object.keys(value).length > 0) {
         for (const hKey of Object.keys(value).sort()) {
           settingsNotCopied.push({
-            field: `env_http_headers.${safeName(hKey, "(header)")}`,
+            field: `env_http_headers.${shownName(hKey)}`,
             reason: "Header read from a variable",
           });
         }
@@ -301,13 +328,10 @@ function collectExtraFields(
       const value = rawEntry[key];
       if (isRecord(value)) {
         for (const eKey of Object.keys(value).sort()) {
-          valuesLeftOut.push({
-            field: `${key}.${safeName(eKey, "(env)")}`,
-            reason: "Not used on a remote server.",
-          });
+          valuesLeftOut.push({ field: `${key}.${shownName(eKey)}`, reason: "Not used on a remote server" });
         }
       } else {
-        valuesLeftOut.push({ field: key, reason: "Not used on a remote server." });
+        valuesLeftOut.push({ field: key, reason: "Not used on a remote server" });
       }
       continue;
     }
@@ -315,7 +339,7 @@ function collectExtraFields(
       const value = rawEntry[key];
       if (Array.isArray(value) && value.length > 0) {
         for (const item of value) {
-          const name = typeof item === "string" ? safeName(item, "(entry)") : "(entry)";
+          const name = typeof item === "string" ? shownName(item) : "(entry)";
           settingsNotCopied.push({
             field: `env_vars.${name}`,
             reason: "Environment variable list not used on a remote server",
@@ -330,13 +354,10 @@ function collectExtraFields(
       const value = rawEntry[key];
       if (isRecord(value)) {
         for (const hKey of Object.keys(value).sort()) {
-          valuesLeftOut.push({
-            field: `${key}.${safeName(hKey, "(header)")}`,
-            reason: "Not used on a local server.",
-          });
+          valuesLeftOut.push({ field: `${key}.${shownName(hKey)}`, reason: "Not used on a local server" });
         }
       } else {
-        valuesLeftOut.push({ field: key, reason: "Not used on a local server." });
+        valuesLeftOut.push({ field: key, reason: "Not used on a local server" });
       }
       continue;
     }
@@ -344,56 +365,42 @@ function collectExtraFields(
       settingsNotCopied.push({ field: "bearer_token_env_var", reason: "Bearer variable not used on a local server" });
       continue;
     }
-    settingsNotCopied.push({ field: safeName(key, "(field)"), reason: unsupportedReason(key) });
+    settingsNotCopied.push({ field: shownName(key), reason: unsupportedReason(key) });
   }
 }
 
 function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
   const { rawEntry, name, opencodeStyle } = source;
+  const allowDollar = source.harnesses.includes("gemini-cli");
   const transport = detectSourceTransport(rawEntry, opencodeStyle);
   const referencedEnvVars: string[] = [];
   const valuesLeftOut: McpCopyItem[] = [];
   const settingsNotCopied: McpCopyItem[] = [];
   const copiedAsWritten: McpCopyItem[] = [];
+  const refuse = (refusal: string, kind: McpTransportKind = transport): ExtractedSpec => ({
+    transport: kind,
+    specBytes: null,
+    refusal,
+    referencedEnvVars,
+    valuesLeftOut,
+    settingsNotCopied,
+    copiedAsWritten,
+  });
 
   if (!SERVER_NAME.test(name) || Object.hasOwn(Object.prototype, name)) {
-    return {
-      transport,
-      specBytes: null,
-      refusal: plainRefusal("the MCP spec needs a valid server name"),
-      referencedEnvVars,
-      valuesLeftOut,
-      settingsNotCopied,
-      copiedAsWritten,
-    };
+    return refuse(plainRefusal("the MCP spec needs a valid server name"));
   }
 
   const rawType = typeof rawEntry.type === "string" ? rawEntry.type.toLowerCase() : "";
   if (rawType === "sse" || transport === "sse") {
     collectExtraFields(rawEntry, new Set(["type", "url", "serverUrl", "httpUrl"]), settingsNotCopied, valuesLeftOut);
-    return {
-      transport: "sse",
-      specBytes: null,
-      refusal: "Legacy event-stream servers cannot be copied here. Use an HTTPS web address if the server offers one.",
-      referencedEnvVars,
-      valuesLeftOut,
-      settingsNotCopied,
-      copiedAsWritten,
-    };
+    return refuse("Legacy event-stream servers cannot be copied here. Use an HTTPS web address if the server offers one.", "sse");
   }
 
   const urlFields = (["url", "serverUrl", "httpUrl"] as const).filter((k) => rawEntry[k] !== undefined);
   const hasCommand = rawEntry.command !== undefined;
   if (urlFields.length > 0 && hasCommand) {
-    return {
-      transport,
-      specBytes: null,
-      refusal: "This server lists both a command and a web address, so Packdeck cannot copy it safely.",
-      referencedEnvVars,
-      valuesLeftOut,
-      settingsNotCopied,
-      copiedAsWritten,
-    };
+    return refuse("This server lists both a command and a web address, so Packdeck cannot copy it safely.");
   }
 
   if (urlFields.length > 0) {
@@ -401,15 +408,7 @@ function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
     const urlValues = urlFields.map((k) => rawEntry[k]);
     if (!urlValues.every((v): v is string => typeof v === "string") || new Set(urlValues).size > 1) {
       collectExtraFields(rawEntry, consumed, settingsNotCopied, valuesLeftOut);
-      return {
-        transport: "http",
-        specBytes: null,
-        refusal: "This server has missing or conflicting web addresses, so Packdeck cannot copy it safely.",
-        referencedEnvVars,
-        valuesLeftOut,
-        settingsNotCopied,
-        copiedAsWritten,
-      };
+      return refuse("This server has missing or conflicting web addresses, so Packdeck cannot copy it safely.", "http");
     }
 
     const rawUrl = urlValues[0];
@@ -419,7 +418,7 @@ function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
         bearerTokenEnvVar = rawEntry.bearer_token_env_var;
         referencedEnvVars.push(bearerTokenEnvVar);
       } else {
-        valuesLeftOut.push({ field: "bearer_token_env_var", reason: "Not a plain variable name." });
+        valuesLeftOut.push({ field: "bearer_token_env_var", reason: "Not a plain variable name" });
       }
     }
 
@@ -427,35 +426,26 @@ function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
       const container = rawEntry[hField];
       if (container === undefined) continue;
       if (!isRecord(container)) {
-        valuesLeftOut.push({ field: hField, reason: "Unreadable header settings." });
+        valuesLeftOut.push({ field: hField, reason: "Unreadable header settings" });
         continue;
       }
       for (const hKey of Object.keys(container).sort()) {
-        const label = `${hField}.${safeName(hKey, "(header)")}`;
+        const label = `${hField}.${shownName(hKey)}`;
         const hVal = container[hKey];
         if (hKey.toLowerCase() === "authorization") {
-          const ref = extractBearerRef(hVal);
+          const ref = extractBearerRef(hVal, allowDollar);
           if (ref) {
             if (!bearerTokenEnvVar) {
               bearerTokenEnvVar = ref;
               referencedEnvVars.push(ref);
             } else if (bearerTokenEnvVar !== ref) {
-              valuesLeftOut.push({
-                field: label,
-                reason: "Conflicts with the bearer variable; kept that one.",
-              });
+              valuesLeftOut.push({ field: label, reason: "Conflicts with bearer variable" });
             }
           } else {
-            valuesLeftOut.push({
-              field: label,
-              reason: "Plain sign-in value.",
-            });
+            valuesLeftOut.push({ field: label, reason: "Plain sign-in value" });
           }
         } else {
-          valuesLeftOut.push({
-            field: label,
-            reason: "Custom header; only a bearer sign-in variable carries over.",
-          });
+          valuesLeftOut.push({ field: label, reason: "Custom header" });
         }
       }
     }
@@ -487,15 +477,7 @@ function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
     if (opencodeStyle && Array.isArray(rawEntry.command)) {
       if (rawEntry.command.length === 0 || !rawEntry.command.every((v): v is string => typeof v === "string")) {
         collectExtraFields(rawEntry, consumed, settingsNotCopied, valuesLeftOut);
-        return {
-          transport: "stdio",
-          specBytes: null,
-          refusal: "This server has an invalid command list, so Packdeck cannot copy it safely.",
-          referencedEnvVars,
-          valuesLeftOut,
-          settingsNotCopied,
-          copiedAsWritten,
-        };
+        return refuse("This server has an invalid command list, so Packdeck cannot copy it safely.", "stdio");
       }
       command = rawEntry.command[0];
       args = rawEntry.command.slice(1);
@@ -508,51 +490,26 @@ function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
       else if (Array.isArray(rawEntry.args) && rawEntry.args.every((v): v is string => typeof v === "string")) args = rawEntry.args;
       else {
         collectExtraFields(rawEntry, consumed, settingsNotCopied, valuesLeftOut);
-        return {
-          transport: "stdio",
-          specBytes: null,
-          refusal: "This server has invalid arguments, so Packdeck cannot copy it safely.",
-          referencedEnvVars,
-          valuesLeftOut,
-          settingsNotCopied,
-          copiedAsWritten,
-        };
+        return refuse("This server has invalid arguments, so Packdeck cannot copy it safely.", "stdio");
       }
     } else {
       collectExtraFields(rawEntry, consumed, settingsNotCopied, valuesLeftOut);
-      return {
-        transport: "stdio",
-        specBytes: null,
-        refusal: "This server has an invalid command, so Packdeck cannot copy it safely.",
-        referencedEnvVars,
-        valuesLeftOut,
-        settingsNotCopied,
-        copiedAsWritten,
-      };
+      return refuse("This server has an invalid command, so Packdeck cannot copy it safely.", "stdio");
     }
 
     const envVars: string[] = [];
     const seenUpper = new Set<string>();
     const addEnvRef = (key: string, fieldPrefix: string) => {
       if (setsStartupEnv({ [key]: "" })) {
-        settingsNotCopied.push({
-          field: `${fieldPrefix}.${safeName(key, "(env)")}`,
-          reason: "Startup variable blocked by Packdeck",
-        });
+        settingsNotCopied.push({ field: `${fieldPrefix}.${shownName(key)}`, reason: "Startup variable blocked by Packdeck" });
         return;
       }
       if (seenUpper.has(key.toUpperCase())) {
-        settingsNotCopied.push({
-          field: `${fieldPrefix}.${safeName(key, "(env)")}`,
-          reason: "Duplicate variable name",
-        });
+        settingsNotCopied.push({ field: `${fieldPrefix}.${shownName(key)}`, reason: "Duplicate variable name" });
         return;
       }
       if (envVars.length >= MAX_ENV_VARS) {
-        settingsNotCopied.push({
-          field: `${fieldPrefix}.${safeName(key, "(env)")}`,
-          reason: `Over the ${MAX_ENV_VARS}-variable limit`,
-        });
+        settingsNotCopied.push({ field: `${fieldPrefix}.${shownName(key)}`, reason: `Over the ${MAX_ENV_VARS}-variable limit` });
         return;
       }
       seenUpper.add(key.toUpperCase());
@@ -564,28 +521,22 @@ function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
       const container = rawEntry[envField];
       if (container === undefined) continue;
       if (!isRecord(container)) {
-        valuesLeftOut.push({ field: envField, reason: "Unreadable environment settings." });
+        valuesLeftOut.push({ field: envField, reason: "Unreadable environment settings" });
         continue;
       }
       for (const eKey of Object.keys(container).sort()) {
-        const field = `${envField}.${safeName(eKey, "(env)")}`;
+        const field = `${envField}.${shownName(eKey)}`;
         if (!ENV_NAME.test(eKey)) {
-          valuesLeftOut.push({ field, reason: "Not a plain variable name." });
+          valuesLeftOut.push({ field, reason: "Not a plain variable name" });
           continue;
         }
-        const ref = extractEnvRef(container[eKey]);
+        const ref = extractEnvRef(container[eKey], allowDollar);
         if (ref === eKey) {
           addEnvRef(eKey, envField);
         } else if (ref !== null) {
-          valuesLeftOut.push({
-            field,
-            reason: "Points to a different variable name; this copy cannot map it.",
-          });
+          valuesLeftOut.push({ field, reason: "Points to another variable" });
         } else {
-          valuesLeftOut.push({
-            field,
-            reason: "Plain value.",
-          });
+          valuesLeftOut.push({ field, reason: "Plain value" });
         }
       }
     }
@@ -596,8 +547,8 @@ function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
       } else {
         for (const item of rawEntry.env_vars) {
           if (typeof item !== "string" || !ENV_NAME.test(item)) {
-            const label = typeof item === "string" ? `env_vars.${safeName(item, "(entry)")}` : "env_vars.(entry)";
-            valuesLeftOut.push({ field: label, reason: "Not a plain variable name." });
+            const label = typeof item === "string" ? `env_vars.${shownName(item)}` : "env_vars.(entry)";
+            valuesLeftOut.push({ field: label, reason: "Not a plain variable name" });
             continue;
           }
           addEnvRef(item, "env_vars");
@@ -627,15 +578,7 @@ function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
   }
 
   collectExtraFields(rawEntry, new Set(["type"]), settingsNotCopied, valuesLeftOut);
-  return {
-    transport: "unknown",
-    specBytes: null,
-    refusal: "This server has neither a command nor a web address, so Packdeck cannot copy it.",
-    referencedEnvVars,
-    valuesLeftOut,
-    settingsNotCopied,
-    copiedAsWritten,
-  };
+  return refuse("This server has neither a command nor a web address, so Packdeck cannot copy it.", "unknown");
 }
 
 function loadSourceOrThrow(id: string, options: Options): RawInstalledMcpSource {

@@ -27,7 +27,7 @@ function ItemList({ testId, title, note, items, warn = false }: {
         {items.map((item) => (
           <li key={item.field} className="grid gap-0.5 [overflow-wrap:anywhere]">
             <code className="font-mono text-foreground">{item.field}</code>
-            <span className="text-muted-foreground">{item.reason}</span>
+            {item.reason ? <span className="text-muted-foreground">{item.reason}</span> : null}
           </li>
         ))}
       </ul>
@@ -215,8 +215,6 @@ export function McpCopyDialog({ target }: { target: { id: string; name: string }
                   <Alert variant="destructive" data-testid="mcp-copy-refusal">
                     <AlertDescription className="[overflow-wrap:anywhere]">{preview.refusal}</AlertDescription>
                   </Alert>
-                  <ItemList testId="mcp-copy-values-left-out" title="Values left out" note="Not read, shown, or copied." items={preview.valuesLeftOut} warn />
-                  <ItemList testId="mcp-copy-unsupported" title="Settings not copied" items={preview.settingsNotCopied} />
                 </>
               ) : matchesSelected ? (
                 <>
@@ -224,51 +222,53 @@ export function McpCopyDialog({ target }: { target: { id: string; name: string }
                     <Alert data-testid="mcp-copy-skipped" className="border-warning-border bg-warning-soft text-warning-foreground">
                       <TriangleAlertIcon className="size-4 shrink-0" />
                       <AlertDescription className="[overflow-wrap:anywhere]">
-                        {`${activeTarget.label} cannot receive this copy: ${activeTarget.reason ?? "destination unavailable"}.`}
+                        {`${activeTarget.label} cannot receive this copy: ${(activeTarget.reason ?? "destination unavailable").replace(/\.+$/, "")}.`}
                       </AlertDescription>
                     </Alert>
                   ) : null}
 
-                  <ItemList testId="mcp-copy-as-written" title="Looks like a key (copied as written)" note="Check before confirming. These parts go into the other agent's file unchanged." items={preview.copiedAsWritten} warn />
-                  <ItemList
-                    testId="mcp-copy-values-left-out"
-                    title="Values left out"
-                    note={activeTarget ? `Not read, shown, or copied. Set them in ${activeTarget.label} if needed.` : "Not read, shown, or copied."}
-                    items={preview.valuesLeftOut}
-                    warn
-                  />
-                  <ItemList testId="mcp-copy-unsupported" title="Settings not copied" items={preview.settingsNotCopied} />
-
-                  {preview.referencedEnvVars.length > 0 ? (
-                    <section data-testid="mcp-copy-env-refs" className="flex flex-col gap-1.5 border-t pt-3.5">
-                      <h3 className="text-xs font-medium text-foreground">Variables kept by name</h3>
-                      <p className="text-xs text-muted-foreground">Values are never read or shown.</p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {preview.referencedEnvVars.map((name) => (
-                          <code key={name} className="rounded bg-secondary px-2 py-0.5 font-mono text-xs text-foreground">{name}</code>
-                        ))}
-                      </div>
-                    </section>
-                  ) : null}
-
                   {preview.write ? (
-                    <section className="flex flex-col gap-2 border-t pt-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h3 className="text-xs font-medium text-foreground">Destination file</h3>
-                        <Badge variant="secondary" className="text-xs font-normal">
-                          {preview.write.createsFile ? "New file" : "Adds to existing file"}
-                        </Badge>
-                      </div>
-                      <code data-testid="mcp-copy-file" className="font-mono text-xs break-all text-foreground">{preview.write.file}</code>
-                      <div className="mt-1 flex flex-col gap-1.5">
-                        <h3 className="text-xs font-medium text-foreground">Exact text to add</h3>
-                        <pre
-                          data-testid="mcp-copy-added"
-                          className="max-h-52 overflow-auto rounded-lg bg-secondary px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-foreground"
-                        >{preview.write.added}</pre>
-                        <p className="text-xs text-muted-foreground">Recorded so Restore in Settings takes this copy back with everything else Packdeck changed (exact bytes if nothing else in the file changed).</p>
-                      </div>
-                    </section>
+                    <>
+                      <ItemList testId="mcp-copy-as-written" title="Looks like a key" note="These parts go into the other agent's file as written. Check before confirming." items={preview.copiedAsWritten} warn />
+                      <ItemList
+                        testId="mcp-copy-values-left-out"
+                        title="Values left out"
+                        note={activeTarget ? `Not shown or copied. Set them in ${activeTarget.label} if needed.` : "Not shown or copied."}
+                        items={preview.valuesLeftOut}
+                        warn
+                      />
+                      <ItemList testId="mcp-copy-unsupported" title="Settings not copied" items={preview.settingsNotCopied} />
+
+                      {preview.referencedEnvVars.length > 0 ? (
+                        <section data-testid="mcp-copy-env-refs" className="flex flex-col gap-1.5 border-t pt-3.5">
+                          <h3 className="text-xs font-medium text-foreground">Variables kept by name</h3>
+                          <p className="text-xs text-muted-foreground">Values are never read or shown.</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {preview.referencedEnvVars.map((name) => (
+                              <code key={name} className="rounded bg-secondary px-2 py-0.5 font-mono text-xs text-foreground">{name}</code>
+                            ))}
+                          </div>
+                        </section>
+                      ) : null}
+
+                      <section className="flex flex-col gap-2 border-t pt-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="text-xs font-medium text-foreground">Destination file</h3>
+                          <Badge variant="secondary" className="text-xs font-normal">
+                            {preview.write.createsFile ? "New file" : "Adds to existing file"}
+                          </Badge>
+                        </div>
+                        <code data-testid="mcp-copy-file" className="font-mono text-xs break-all text-foreground">{preview.write.file}</code>
+                        <div className="mt-1 flex flex-col gap-1.5">
+                          <h3 className="text-xs font-medium text-foreground">Exact text to add</h3>
+                          <pre
+                            data-testid="mcp-copy-added"
+                            className="max-h-52 overflow-auto rounded-lg bg-secondary px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-foreground"
+                          >{preview.write.added}</pre>
+                          <p className="text-xs text-muted-foreground">Recorded so Restore in Settings takes this copy back with everything else Packdeck changed (exact bytes if nothing else in the file changed).</p>
+                        </div>
+                      </section>
+                    </>
                   ) : null}
                 </>
               ) : null}
