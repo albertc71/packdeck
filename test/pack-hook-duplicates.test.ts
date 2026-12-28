@@ -844,7 +844,7 @@ test("bounded check: after a pack's hook changes, Claude Code and Grok Build mar
 });
 
 // Intent: when comparing a personal hook in Claude Code's settings against an old plugin copy, Claude Code must use its
-// own Windows home-path reading (Git Bash or PowerShell) rather than hookHome.everywhere, agreeing with packdeck dedupe --check.
+// own Windows home-path reading (Git Bash or PowerShell) rather than the shared reading, agreeing with packdeck dedupe --check.
 test("bounded check: on Windows, a changed pack's old plugin copy matches Claude Code settings hooks through Claude Code's own home-path reading only (64 combinations)", (t) => {
   const old = "process.exit(0);\n", edited = "process.exit(1);\n";
   const root = scratchFolder(t, "packdeck-changed-win-home-");
