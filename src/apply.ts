@@ -5098,8 +5098,8 @@ function pathExists(target: string): boolean {
   }
 }
 
-// The first part of a folder that cannot be opened, if there is one within the number of entries a copy is read to. Links
-// are not followed.
+// The first part of a folder, by name, that cannot be opened, if there is one within the number of entries a copy is read
+// to. Links are not followed.
 function unopenedIn(folder: string): ClosedFolder | undefined {
   let left = SOURCE_LIMITS.files;
   let at = folder;
@@ -5109,9 +5109,13 @@ function unopenedIn(folder: string): ClosedFolder | undefined {
     if (stat.isFile()) fs.closeSync(fs.openSync(target, OPEN_PLAIN));
     if (!stat.isDirectory()) return;
     const names: string[] = [];
-    eachEntry(target, (entry) => names.push(entry.name) <= left);
-    left -= names.length;
-    for (const name of names) open(path.join(target, name));
+    eachEntry(target, (entry) => {
+      if (left <= 0) return false;
+      left -= 1;
+      names.push(entry.name);
+      return true;
+    });
+    for (const name of names.sort()) open(path.join(target, name));
   };
   try {
     open(folder);
@@ -5170,14 +5174,14 @@ export function grokCustodyOf(home: string, dest: string): { key: string; custod
 }
 
 // The Grok Build plugin folders a profile change can publish or take away: one per profile, and every one Packdeck
-// published. A folder Packdeck did not publish is no target, so an edit of a person's own plugin never blocks Undo. Nor
-// is one that cannot be opened: no copy of it can be kept for Undo, and a switch leaves it as it is.
+// published. What is there already is a target only while it is still that folder, by the check every write makes: a switch
+// leaves anything else as it is, so Undo needs no copy of it, and an edit of a person's own plugin never blocks Undo.
 export function grokPluginTargets(options: ApplyOptions, state: StateFile, profileNames: string[]): string[] {
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked) return [];
   const dests = new Set(profileNames.map((name) => path.join(checked.folder, pluginSlug(name))));
   for (const recorded of Object.keys(state.grokPlugins ?? {})) if (path.dirname(recorded) === checked.folder) dests.add(recorded);
-  return [...dests].filter((dest) => pathExists(dest) ? state.grokPlugins?.[copyKey(dest)] !== undefined && !unopenedIn(dest) : true);
+  return [...dests].filter((dest) => !pathExists(dest) || sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null));
 }
 
 // Throws when dest no longer lies where the checked plugins folder put it, or, given what it should hold, is no longer

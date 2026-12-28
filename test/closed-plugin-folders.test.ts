@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { computeLoadout } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { tomlStringArrayItems } from "../src/toml-edit.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
 import { tree } from "./build-draft-fixture.ts";
@@ -296,7 +297,7 @@ const switchSet = ({ engine }: Pick<ReturnType<typeof daily>, "engine">, name: s
 };
 const enabledInGrok = (home: string) => tomlStringArrayItems(fs.readFileSync(path.join(home, ".grok/config.toml"), "utf8"), "plugins", "enabled").map((item) => item.value);
 const custody = (home: string) => (JSON.parse(fs.readFileSync(path.join(home, ".packdeck/state.json"), "utf8")) as { grokPlugins?: Record<string, unknown> }).grokPlugins?.[path.join(home, GROK)];
-const NOT_PACKDECKS = /did not publish|no longer exactly|is not one Packdeck published/;
+const NOT_PACKDECKS = /did not publish|no longer exactly|is not one Packdeck published|is not a plain folder Packdeck made/;
 const leftClosed = (place: string, retry: "switch" | "run Restore") => `Packdeck could not open ${place} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, ${retry} again.`;
 
 // Intent: a report that beside a closed ~/.grok/plugins/pd-daily, which Packdeck had published itself, a switch, All off and
@@ -390,9 +391,28 @@ test("a closed plugin of Grok Build that opens while a previewed switch runs sto
   }
 });
 
+test("of two closed parts of a Grok Build plugin a switch names the first by name, and it looks at no more of the plugin than Packdeck reads of a copy", { skip }, (t) => {
+  for (const made of [["a-notes", "z-notes"], ["z-notes", "a-notes"]]) {
+    const { engine, at } = daily(t, true);
+    const parts = made.map((name) => at(`${GROK}/${name}`));
+    for (const part of parts) fs.mkdirSync(part);
+    closed(parts, () => { assert.deepEqual(engine.off("Daily").effects.filter((line) => line.includes("could not open")), [leftClosed(at(`${GROK}/a-notes`), "switch")]); });
+  }
+  const { engine, at } = daily(t, true);
+  fs.mkdirSync(at(`${GROK}/many`));
+  for (let file = 0; file < SOURCE_LIMITS.files; file++) fs.writeFileSync(at(`${GROK}/many/${file}`), "");
+  fs.mkdirSync(at(`${GROK}/z-notes/closed`), { recursive: true });
+  closed([at(`${GROK}/z-notes/closed`)], () => {
+    const { effects } = engine.off("Daily");
+    assert.deepEqual(effects.filter((line) => line.includes("could not open")), []);
+    assert.ok(effects.some((line) => line.includes(at(GROK)) && line.includes("no longer exactly")), effects.join("\n"));
+  });
+});
+
 // A closed folder is named only while Packdeck's record is of that very folder. Every other one stays foreign, and so does
-// Packdeck's own once it was edited. No step changes the folder or the record, so one home serves them all.
-test("a closed folder that is not Packdeck's, and an open one that was edited, are still left as not Packdeck's", { skip }, (t) => {
+// Packdeck's own once it was edited. No step changes the folder or the record, so one home serves them all. A previewed
+// switch goes through beside each, since it needs no copy for Undo of what it leaves alone.
+test("a closed folder that is not Packdeck's, a link in its plugin's place, and an open one that was edited, are still left as not Packdeck's", { skip }, (t) => {
   const mine = (at: (file: string) => string) => {
     fs.rmSync(at(GROK), { recursive: true, force: true });
     fs.mkdirSync(at(GROK));
@@ -402,6 +422,7 @@ test("a closed folder that is not Packdeck's, and an open one that was edited, a
     "a folder with no record": { on: false, closes: true, change: mine },
     "another folder in the plugin's place": { on: true, closes: true, change: mine },
     "a copy of the plugin in its place": { on: true, closes: true, change: (at) => { fs.cpSync(at(GROK), at("copy"), { recursive: true }); fs.rmSync(at(GROK), { recursive: true }); fs.renameSync(at("copy"), at(GROK)); } },
+    "a link to the plugin in its place": { on: true, closes: false, change: (at) => { fs.renameSync(at(GROK), at("moved")); fs.symlinkSync(at("moved"), at(GROK)); } },
     "an edited plugin": { on: true, closes: false, change: (at) => fs.writeFileSync(path.join(at(GROK), "mine.txt"), "mine") },
   };
   for (const [what, { on, closes, change }] of Object.entries(cases)) {
@@ -418,7 +439,8 @@ test("a closed folder that is not Packdeck's, and an open one that was edited, a
       ...(on ? { Restore: () => ({ effects: engine.restore() }) } : {}),
     };
     change(at);
-    const before = { plugin: tree(at(GROK)), custody: custody(home) };
+    const found = () => ({ plugin: tree(at(GROK)), link: fs.lstatSync(at(GROK)).isSymbolicLink(), custody: custody(home) });
+    const before = found();
     assert.equal(before.custody !== undefined, on);
     for (const [name, step] of Object.entries(steps)) {
       closed(closes ? [at(GROK)] : [], () => {
@@ -426,7 +448,9 @@ test("a closed folder that is not Packdeck's, and an open one that was edited, a
         assert.ok(effects.some((line) => line.includes(at(GROK)) && NOT_PACKDECKS.test(line)), `${name}, ${what}: ${effects.join("\n")}`);
         assert.deepEqual(effects.filter((line) => line.includes("could not open")), [], `${name}, ${what}`);
       });
-      assert.deepEqual({ plugin: tree(at(GROK)), custody: custody(home) }, before, `${name}, ${what}`);
+      assert.deepEqual(found(), before, `${name}, ${what}`);
     }
+    const mineElsewhere = [...tree(home, GROK).keys()].filter((file) => file.endsWith("/mine.txt"));
+    assert.deepEqual(mineElsewhere, [], `Packdeck keeps no copy of ${what}`);
   }
 });
