@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexPluginUpdates, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -3348,9 +3348,18 @@ export function openEngine(options: EngineOptions) {
       unopened?: DiscoverOptions["unopened"],
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
       unopenedPlugins?: DiscoverOptions["unopened"],
-      plan?: DedupeReport["harnesses"],
+      harnesses?: DedupeReport["harnesses"],
     ): HookRecord[] {
-      const all = scanHooks(options.homes, options.home, { unopened, unopenedPlugins, rejectedAntigravityFile, plan });
+      let codex: ReturnType<typeof codexPluginUpdates> | undefined;
+      const all = scanHooks(options.homes, options.home, {
+        unopened,
+        unopenedPlugins,
+        rejectedAntigravityFile,
+        plan: harnesses && {
+          harnesses,
+          codex: () => codex ??= harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off",
+        },
+      });
       if (!filters) return all.map(publicHookRecord);
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;

@@ -4131,12 +4131,17 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[] | Found
   }
 }
 
+interface HookDedupePlan {
+  harnesses: readonly HarnessDedupeSelection[];
+  codex: () => "off" | "blocked" | "on";
+}
+
 interface LoadedPackHooks {
-  loaded: Map<string, { harness: HarnessId; slug: string; canReplace: () => boolean; standsBy?: string }[]>;
+  loaded: Map<string, { harness: HarnessId; slug: string; canReplace: (plan: HookDedupePlan) => boolean; standsBy?: string }[]>;
   // A missing hook is only known to be left out once the profile's hook file has been inspected.
   inspected: Map<HarnessId, Set<string>>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
-  held: Map<HarnessId, { slug: string; identity: CanonicalIdentity; stale?: boolean }[]>;
+  held: Map<HarnessId, { slug: string; identity: CanonicalIdentity; stale?: boolean; canReplace: (plan: HookDedupePlan) => boolean }[]>;
 }
 
 function pluginJson(file: string): Record<string, unknown> {
@@ -4202,10 +4207,12 @@ function loadedPackHooks(
   };
   // Antigravity can load an installed copy even when every profile is off or deleted.
   for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home), undefined, unopenedPlugins, unopenedPlugins, "hooks").plugins) {
-    // Checking ownership reads the whole plugin. Do it once per folder, only for a planned change to a loaded hook.
+    // Checking ownership can read the whole plugin. Do it once per folder, only for a possible fix.
     let owned: boolean | undefined;
-    const canReplace = () => {
-      if (harness !== "grok") return harness !== "antigravity";
+    const canReplace = (plan: HookDedupePlan) => {
+      if (harness === "antigravity" || plan.codex() === "blocked") return false;
+      if (installedInCodex) return plan.codex() === "on";
+      if (harness !== "grok") return true;
       if (owned === undefined) {
         const { custody, recorded } = grokCustodyOf(home, folder);
         owned = sameCustody(custody, recorded);
@@ -4252,7 +4259,7 @@ function loadedPackHooks(
         // A fallback cannot run beside the matching direct start. Counting it would mark the settings hook as running
         // twice even after the plugin installed the replacement.
         if (asksFirst || (harness === "antigravity" && !antigravityEvents.has(hookMeta!.event))) continue;
-        copies.push({ slug, identity, stale: plain !== undefined && !plain.some((other) => sameContent(identity, other.identity)) });
+        copies.push({ slug, identity, canReplace, stale: plain !== undefined && !plain.some((other) => sameContent(identity, other.identity)) });
       }
       if (copies.length) held.set(harness, copies);
     }
@@ -4596,16 +4603,23 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan: readonly HarnessDedupeSelection[]): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan?: HookDedupePlan): void {
   // The report's top-level standbys describe copies already standing by, not what the next switch will write.
   // A profile may already omit a hook that another profile still loads.
   const removable = new Set<string>();
-  for (const { harness, omissions, standbys } of plan) {
+  if (plan) for (const { harness, omissions, standbys } of plan.harnesses) {
     for (const { kind, slug, partId } of [...omissions, ...standbys]) {
       if (kind !== "hook" || !partId) continue;
-      if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy && copy.canReplace())) {
+      if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy && copy.canReplace(plan))) {
         removable.add(`${harness}:${partId}`);
       }
+    }
+  }
+  // A rebuild also drops still-active copies whose approval no longer covers the pack. These have no planned omission.
+  if (plan) for (const hook of records) {
+    if (hook.approvalStatus !== "still-active") continue;
+    for (const copy of loaded.get(hook.id) ?? []) {
+      if (!copy.standsBy && copy.canReplace(plan)) removable.add(`${copy.harness}:${hook.id}`);
     }
   }
   const isActiveStatus = (status: EntityStateStatus) =>
@@ -4713,7 +4727,14 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       const { everywhere, claude } = hookHome(hook);
       const home = harness === "claude" && hook.rootId === "claude" ? claude : everywhere;
       const own = comparedBy(hook, undefined, home, hook.matcher);
-      return copies.filter(({ identity }) => sameContent(own, identity)).map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
+      const matches = copies.filter(({ identity }) => sameContent(own, identity));
+      // A plugin can still run a changed or removed pack's old hook. Rebuilding clears it unless the same
+      // profile sends the agent another equivalent hook.
+      const selection = plan?.harnesses.find((entry) => entry.harness === harness);
+      if (plan && selection && matches.some((copy) => copy.canReplace(plan) && !selection.emittedProfileItems.some((item) =>
+        item.kind === "hook" && item.slug === copy.slug && same.get(readingOf(harness))!.some((other) => other.id === item.partId),
+      ))) hook.canDeduplicate = true;
+      return matches.map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
     };
     const alsoIn = (mine: HarnessId[]) => {
       const found = mine.map((harness) => ({ harness, from: loadedFrom(harness) })).filter(({ from }) => from.length > 0);
@@ -4795,7 +4816,7 @@ type HookScanOptions = Pick<DiscoverOptions, "unopened"> & {
   unopenedPlugins?: DiscoverOptions["unopened"];
   readSettings?: SettingsReader;
   rejectedAntigravityFile?: AntigravityRejectionReader;
-  plan?: readonly HarnessDedupeSelection[];
+  plan?: HookDedupePlan;
 };
 
 function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings, rejectedAntigravityFile }: HookScanOptions) {
@@ -4828,7 +4849,7 @@ function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugi
 export function scanHooks(homes: Homes, home: string, options: HookScanOptions = {}): HookRecord[] {
   const { records, library } = scanHookInventory(homes, home, options);
   assignSettingsTagKeys(records);
-  annotateHookDuplicates(records, library, homes, options.plan ?? []);
+  annotateHookDuplicates(records, library, homes, options.plan);
   return records;
 }
 
