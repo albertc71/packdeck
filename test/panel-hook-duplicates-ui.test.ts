@@ -8,6 +8,8 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { installStandIns } from "./agent-env.ts";
+import { passesThrough } from "./agent-folders.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 
 installStandIns("sh", "echo");
@@ -327,4 +329,40 @@ test("Hooks names the old Codex copy only when it supplies the extra run", async
   fs.rmSync(installed, { recursive: true });
   fs.cpSync(offered, installed, { recursive: true });
   assert.deepEqual(requests["packdeck.hooks.list"]({}).map(row => row.duplicateStatus.codexCopies), [undefined, undefined]);
+});
+
+// Intent source: the report that Packdeck passed over a closed skills folder in a copy of a profile's plugin and answered as
+// if the copy held no skill. A person who presses Deduplicate must read which folder could not be checked, and not that no
+// duplicate is left.
+test("Deduplicate names a closed skills folder in Grok Build's copy of a profile and claims nothing about it", { skip: readsEverything || passesThrough }, async (t) => {
+  const { dir, requests, doc, refresh } = await setup(t, undefined, (dir) => ({
+    homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [{ id: "claude", path: path.join(dir, "claude", "skills"), harnesses: ["claude"], configHarnesses: ["claude"] }] },
+  }));
+  const skill = (folder: string) => { fs.mkdirSync(folder, { recursive: true }); fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: sprint-notes\ndescription: Writes the notes of a sprint\n---\n\nRead the project first.\n"); };
+  const pack = path.join(dir, "team");
+  skill(path.join(pack, "skills", "sprint-notes"));
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: "team" });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  const copy = path.join(dir, "grok", "plugins", "pd-work", "skills");
+  assert.ok(fs.existsSync(path.join(copy, "sprint-notes")), "Grok Build has its copy of the skill");
+  skill(path.join(dir, "claude", "skills", "sprint-notes"));
+  const said = () => doc.querySelector("#messages")?.textContent ?? "";
+  const press = async (key: string) => {
+    await waitForDom(doc, `${key}, to press`, () => doc.querySelector(`[data-focus-key="${key}"]:not(:disabled)`));
+    doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();
+  };
+  const reopen = denyRead(copy);
+  try {
+    refresh();
+    await press("dedupe-details-toggle");
+    await press("dedupe-fix");
+    await waitForDom(doc, "what Deduplicate did", () => said().includes("Deduplication"));
+    const named = `Packdeck could not open ${copy} (EACCES), so it cannot check which skills Grok Build terminal loads from there`;
+    assert.equal(said().split(named).length - 1, 1, said());
+    assert.match(said(), /no active duplicate loads remain in what Packdeck could check\./);
+  } finally {
+    reopen();
+  }
 });

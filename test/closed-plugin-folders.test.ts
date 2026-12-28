@@ -11,11 +11,14 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { grokCustodyOf } from "../src/apply.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { computeLoadout } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { insideRoot } from "../src/paths.ts";
 import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { tomlStringArrayItems } from "../src/toml-edit.ts";
+import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
 import { tree } from "./build-draft-fixture.ts";
 import { denyEntry, denyList, denyRead, readsEverything } from "./deny-read.ts";
@@ -28,14 +31,18 @@ const ANTIGRAVITY = `${ABOVE_ANTIGRAVITY}/pd-daily`;
 const OWN = ".packdeck/generated/marketplace/plugins/pd-daily";
 // Codex keeps each version it installed of a plugin in a folder of its own.
 const CODEX = ".codex/plugins/cache/packdeck/pd-daily";
+const CODEX_VERSION = `${CODEX}/0.0.0`;
 const ABOVE_CODEX = [".codex/plugins", ".codex/plugins/cache", ".codex/plugins/cache/packdeck"];
 
 // The folders whose closing keeps Packdeck from checking what an agent loads, and that agent. Antigravity loads the copy an
 // earlier version installed for it whether or not the profile is on. The fix writes the plugin in Packdeck's own folder again,
 // which opens it, so there only the check has to stop. Codex's copy stops neither, and nor does a folder above that copy or
 // Antigravity's: the check warns and goes on. Only listing the plugin's folder in Codex tells which version Codex runs, so one
-// that can only be entered counts as closed too.
-type Stop = { agent: string; off?: true; mends?: true; warns?: true; lists?: true };
+// that can only be entered counts as closed too. A folder of skills or subagents stops neither in any copy, and also has to be listed.
+// Codex reads no subagents from a plugin.
+type Stop = { agent: string; off?: true; mends?: true; warns?: string; lists?: true };
+const readsIn = (copy: string, agent: string, subagents: boolean, off?: true) => Object.fromEntries(["skills", "skills/sprint-notes", "skills/meeting-notes", ...subagents ? ["agents"] : []]
+  .map((folder): [string, Stop] => [`${copy}/${folder}`, { agent, warns: `${copy}/${folder}`, lists: true, off }]));
 const STOPS: Record<string, Stop> = {
   ".grok/plugins": { agent: "Grok Build terminal", off: true },
   [GROK]: { agent: "Grok Build terminal" },
@@ -45,10 +52,14 @@ const STOPS: Record<string, Stop> = {
   [`${OWN}/.claude-plugin`]: { agent: "Claude Code", mends: true },
   [`${OWN}/.codex-plugin`]: { agent: "Codex", mends: true },
   [`${OWN}/hooks`]: { agent: "Claude Code", mends: true },
-  ...Object.fromEntries([`${CODEX}/0.0.0`, `${CODEX}/0.0.0/.codex-plugin`, `${CODEX}/0.0.0/hooks`].map((folder): [string, Stop] => [folder, { agent: "Codex", warns: true }])),
-  ...Object.fromEntries(ABOVE_CODEX.map((folder): [string, Stop] => [folder, { agent: "Codex", warns: true }])),
-  [ABOVE_ANTIGRAVITY]: { agent: "Antigravity", off: true, warns: true },
-  [CODEX]: { agent: "Codex", warns: true, lists: true },
+  ...Object.fromEntries([CODEX_VERSION, `${CODEX_VERSION}/.codex-plugin`, `${CODEX_VERSION}/hooks`].map((folder): [string, Stop] => [folder, { agent: "Codex", warns: CODEX_VERSION }])),
+  ...Object.fromEntries(ABOVE_CODEX.map((folder): [string, Stop] => [folder, { agent: "Codex", warns: folder }])),
+  [ABOVE_ANTIGRAVITY]: { agent: "Antigravity", off: true, warns: ABOVE_ANTIGRAVITY },
+  [CODEX]: { agent: "Codex", warns: CODEX, lists: true },
+  ...readsIn(GROK, "Grok Build terminal", true),
+  ...readsIn(ANTIGRAVITY, "Antigravity", true, true),
+  ...readsIn(OWN, "Claude Code", true),
+  ...readsIn(CODEX_VERSION, "Codex", false),
 };
 
 // A profile Daily with a pack that has two skills, a hook a person said yes to and a subagent, its plugin in every place an
@@ -68,7 +79,7 @@ function daily(t: TestContext, on: boolean, also: (engine: ReturnType<typeof age
   engine.addToProfile("Daily", engine.add(at("team")).id);
   for (const part of engine.parts()) if ("hash" in part && part.hash) engine.allowPart(part.id, part.hash);
   engine.on("Daily");
-  for (const copy of [ANTIGRAVITY, `${CODEX}/0.0.0`]) fs.cpSync(at(OWN), at(copy), { recursive: true });
+  for (const copy of [ANTIGRAVITY, CODEX_VERSION]) fs.cpSync(at(OWN), at(copy), { recursive: true });
   if (!on) engine.off("Daily");
   fs.mkdirSync(at(".grok/plugins"), { recursive: true });
   skill(".claude/skills/sprint-notes", "Writes the notes of a sprint");
@@ -90,7 +101,7 @@ const cannotCheck = (folder: string, agent: string, outcome = "") => `Packdeck c
 // when the duplicate check stops at it or warns of it. Deduplicate then refuses by the same name and changes no file, or,
 // where the check only warns and for a copy it writes again itself, goes through. Each folder is tried closed, listable only
 // and enterable only, with the profile on and off.
-for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and any one folder of its plugin closed, the app shows everything and names the folder that stops the duplicate check or hides a copy from it, and Deduplicate changes nothing when it refuses`, { skip }, (t) => {
+for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and any one folder of its plugin closed, the app shows everything and names the folder that stops the duplicate check or hides something from it, and Deduplicate changes nothing when it refuses`, { skip }, (t) => {
   const { home, homes, engine, at, snapshot, requests, files } = daily(t, on, on ? undefined : release);
   const every = [".grok/plugins", ABOVE_ANTIGRAVITY, ...ABOVE_CODEX, ...[GROK, ANTIGRAVITY, OWN, CODEX].filter((folder) => fs.existsSync(at(folder))).flatMap((folder) => folderAndThoseIn(home, folder))];
   const stops = Object.keys(STOPS).filter((folder) => on || STOPS[folder].off);
@@ -114,6 +125,7 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
     const label = `${folder}, ${how}`;
     const stop = stopOf(folder, how);
     const above = folder === ABOVE_ANTIGRAVITY || ABOVE_CODEX.includes(folder);
+    const copyWarning = above || stop?.warns === CODEX || stop?.warns === CODEX_VERSION ? stop?.warns : undefined;
     const kind = folder === ".grok/plugins" ? { pluginFolder: true } : above ? { pluginFolder: true, switchesGoOn: true } : { profilePlugin: true };
     closed([at(folder)], () => {
       assert.deepEqual(shows(), { shown: everything, unopenedFolders: stop ? [{ path: at(folder), code: "EACCES", ...kind }] : [] }, `the app, ${label}`);
@@ -121,9 +133,15 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
       else {
         const { warnings } = engine.dedupe();
         const unread = [ABOVE_ANTIGRAVITY, ...ABOVE_CODEX, CODEX, `${CODEX}/0.0.0`].filter((copy) => warnings.some(({ message }) => message === `${at(copy)} could not be read (EACCES)`));
-        assert.deepEqual(unread, stop?.warns ? [folder.startsWith(`${CODEX}/`) ? `${CODEX}/0.0.0` : folder] : [], `the check, ${label}`);
+        assert.deepEqual(unread, copyWarning ? [copyWarning] : [], `the check, `);
+        // Every agent that reads from there is warned of it once. One warning serves two agents when it names neither.
+        const warned = warnings.filter(({ code }) => code === "unreadable-path");
+        const readers = stop?.warns ? [stop.agent, ...folder.startsWith(`${OWN}/skills`) && !fs.existsSync(at(ABOVE_CODEX[0])) ? ["Codex"] : []] : [];
+        const told = readers.slice(0, folder.endsWith("/skills") ? undefined : Math.max(1, warned.length));
+        assert.deepEqual(warned.map(({ harness }) => agentName(harness!)), told, `the check, ${label}`);
+        for (const { path: place, message } of warned) assert.ok(insideRoot(place!, [at(stop!.warns!)]) && message.includes(at(stop!.warns!)) && message.includes("(EACCES)"), `${message}, ${label}`);
       }
-      if (stop?.warns) {
+      if (copyWarning) {
         const paths = computeBlindSpots(homes, homes.packdeck).warnings.map((warning) => warning.path);
         assert.equal(paths.filter((item) => item === at(folder)).length, 1, `blind-spots names it once, ${label}`);
       }
@@ -705,4 +723,41 @@ test("Grok Build's plugins folder that closes while a profile is switched on sto
     reopen?.();
   }
   assert.deepEqual(state(), before);
+});
+
+// The report behind this one: with only the skills folder of a copy closed, the check stopped counting that agent's duplicate
+// and gave no warning, so a person read that the agent loads the skill once.
+test("packdeck dedupe names a closed skills folder in a copy of a profile's plugin, and --fix takes the duplicates out everywhere else", { skip }, (t) => {
+  for (const [copy, agent] of [[GROK, "Grok Build terminal"], [ANTIGRAVITY, "Antigravity"], [CODEX_VERSION, "Codex"]]) {
+    const { home, at } = daily(t, true);
+    const folder = `${copy}/skills`, env = fileOnlyEnv(home);
+    const packdeck = (...args: string[]) => {
+      const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../src/bin.js", import.meta.url)), ...args], { env, encoding: "utf8", timeout: 30_000 });
+      return { status, stderr, lines: stdout.split("\n").map((line) => line.trim()) };
+    };
+    const warning = `warning   [unreadable-path]: Packdeck could not open ${at(folder)} (EACCES), so it cannot check which skills ${agent} loads from there`;
+    const published = at(`${OWN}/skills/sprint-notes/SKILL.md`), kept = () => tree(at(folder)), before = tree(home, ".packdeck"), copied = kept();
+    closed([at(folder)], () => {
+      const check = packdeck("dedupe");
+      assert.deepEqual({ status: check.status, stderr: check.stderr, warnings: check.lines.filter((line) => line.startsWith("warning")) }, { status: 1, stderr: "", warnings: [warning] }, `dedupe beside ${folder}`);
+      assert.ok(check.lines.some((line) => line.startsWith("duplicate [claude/skill]")), "the duplicates it can see are still listed");
+    });
+    assert.deepEqual(tree(home, ".packdeck"), before, `the check beside ${folder} changes no agent's file`);
+    assert.ok(fs.existsSync(published));
+    closed([at(folder)], () => {
+      const fix = packdeck("dedupe", "--fix");
+      assert.deepEqual({ status: fix.status, warnings: fix.lines.filter((line) => line.startsWith("warning")) }, { status: 0, warnings: [warning] }, `dedupe --fix beside ${folder}`);
+      assert.ok(!fix.lines.some((line) => line.startsWith("duplicate [claude/skill]")), "it takes out the duplicate it can see");
+    });
+    assert.ok(!fs.existsSync(published), "the plugin in Packdeck's own folder goes without the skill");
+    assert.deepEqual(kept(), copied, `the closed ${folder} stays as it was`);
+  }
+});
+
+test("a file that cannot be read in a copy of a profile's plugin is warned of by its own name, and the app names no folder for it", { skip }, (t) => {
+  const { at, snapshot } = daily(t, true);
+  for (const file of [`${GROK}/skills/meeting-notes/SKILL.md`, `${GROK}/agents/tester.md`, `${CODEX_VERSION}/skills/meeting-notes/SKILL.md`]) closed([at(file)], () => {
+    const { dedupe, unopenedFolders } = snapshot();
+    assert.deepEqual({ warned: dedupe.warnings.map(({ message }) => message), unopenedFolders }, { warned: [`${at(file)} could not be read (EACCES)`], unopenedFolders: [] }, file);
+  });
 });

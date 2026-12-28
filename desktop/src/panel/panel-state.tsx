@@ -1,5 +1,6 @@
 import * as React from "react"
 import { AgentContext, harnessIconKeyFromPackId, type AgentIdentity } from "@/components/harness-icons"
+import type { DedupeReport } from "../../../src/dedupe"
 import type { ActiveSend, SendOutcome, SendScope } from "../../../src/panel-requests.ts"
 import type { PermissionAsk } from "../../../src/types.ts"
 import { HARNESSES } from "../../../src/harness-registry"
@@ -1237,12 +1238,15 @@ function usePanelState() {
         const res = await request("packdeck.dedupe", { fix: true })
         const counts = dedupeIssueCounts(res)
         const effects = [...((res?.applied?.effects ?? []) as string[])]
+        // What the check could not read may still hold a duplicate.
+        const unread = ((res?.warnings ?? []) as DedupeReport["warnings"]).filter(({ code }) => code === "unreadable-path").map(({ message }) => message)
+        const checked = unread.length ? " in what Packdeck could check" : ""
         const summary = counts.activeDuplicates === 0 && counts.leakedFallbacks === 0
           ? counts.shadowed > 0
-            ? `Deduplication applied. Zero active duplicates remain; ${count(counts.shadowed, "manual on-disk shadow")} left untouched for your review.`
-            : "Deduplication complete: no active duplicate loads remain."
+            ? `Deduplication applied. Zero active duplicates remain${checked}; ${count(counts.shadowed, "manual on-disk shadow")} left untouched for your review.`
+            : `Deduplication complete: no active duplicate loads remain${checked}.`
           : `Deduplication applied. ${count(counts.activeDuplicates, "duplicate load")} and ${count(counts.shadowed, "shadowed item")} remain. Open Home to see why.`
-        effects.push(summary)
+        effects.push(...unread.filter((message) => !effects.some((line) => line.includes(message))), summary)
         return { effects, commands: res?.applied?.commands ?? [] }
       }, "Running deduplication"),
     setSkillTags: (skillKey: string, nextTags: string[]) =>

@@ -1605,6 +1605,7 @@ function publishedSkillDirs(
   manifest: Record<string, unknown> | null,
   slug: string,
   boundary?: { root: string; realRoot: string; warnings: DedupeWarning[]; harness: HarnessId },
+  unopened?: (closed: ClosedFolder) => void,
 ) {
   const rawSkillRoots = manifest?.skills;
   const skillRoots = typeof rawSkillRoots === "string"
@@ -1643,8 +1644,8 @@ function publishedSkillDirs(
       continue;
     }
     try {
-      if (!fs.existsSync(absRoot)) continue;
-      for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, {
+      const met: ClosedFolder[] = [];
+      const skills = discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, {
         keepUnreadable: true,
         ...(view ? { view } : {}),
         ...(boundary ? {
@@ -1657,8 +1658,13 @@ function publishedSkillDirs(
               message: `${place} could not be opened (${error.code ?? "error"})`,
             });
           },
-        } : {}),
-      })) {
+        } : { unopened: (folder: string, error: NodeJS.ErrnoException) => met.push({ path: folder, error }) }),
+      });
+      // The identity check reports a closed folder inside a skill we found. Only missing skills need a warning here.
+      for (const folder of met) {
+        if (!skills.some((skill) => insideSource(folder.path, skill.directory))) unopened?.(outermostClosed(folder.path) ?? folder);
+      }
+      for (const skill of skills) {
         if (boundary) {
           if (skill.unreadable) {
             const file = path.join(skill.directory, "SKILL.md");
@@ -3525,10 +3531,11 @@ function scanPublishedPluginForHarness(
   slug: string,
   harness: CopyHarness,
   warnings: DedupeWarning[],
-  options: { itemsManifest?: Record<string, unknown> | null; enforceBoundary?: boolean; scanItems?: boolean } = {},
+  options: { itemsManifest?: Record<string, unknown> | null; enforceBoundary?: boolean; scanItems?: boolean; unopenedPlugin?: UnopenedPlugin } = {},
 ): DedupeItem[] {
   if (!fs.existsSync(pluginDir)) return [];
   const items: DedupeItem[] = [];
+  const known = warnings.length;
   const enforceBoundary = options.enforceBoundary === true;
   let realRoot: string | undefined;
   if (enforceBoundary) {
@@ -3563,7 +3570,9 @@ function scanPublishedPluginForHarness(
 
   // 1. Published skills from the harness's manifest roots.
   if (scanItems) {
-    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, itemsManifest, slug, boundary)) {
+    const uncheckable = (closed: ClosedFolder) =>
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: closed.path, message: `${couldNotOpen(closed)}, so it cannot check which skills ${agentName(harness)} loads from there` });
+    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, itemsManifest, slug, boundary, uncheckable)) {
       const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot, undefined, boundary?.realRoot);
       if (!identity) continue;
       items.push({
@@ -3665,6 +3674,12 @@ function scanPublishedPluginForHarness(
     }
   }
 
+  if (scanItems && options.unopenedPlugin) {
+    for (const { path: at } of warnings.slice(known)) {
+      const closed = at === undefined ? undefined : closedAt(at, boundary);
+      if (closed) options.unopenedPlugin(closed.path, closed.error);
+    }
+  }
   return items;
 }
 
@@ -3688,6 +3703,26 @@ function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: Dedupe
 function closedAround(error: unknown): ClosedFolder | undefined {
   const { path: at } = error as NodeJS.ErrnoException;
   return at === undefined ? undefined : outermostClosed(at);
+}
+
+// The closed folder a warning about something in a plugin is due to, or undefined when only a file could not be read, or a
+// link leads back to itself. outermostClosed passes over a folder that refuses its listing alone.
+function closedAt(at: string, boundary?: { root: string; realRoot: string }): ClosedFolder | undefined {
+  // A former copy can warn about a route it rejected. Never list that route to explain the warning.
+  if (boundary) {
+    const checked = resolveWithinPlugin(at, boundary.root, boundary.realRoot);
+    if (checked.status === "closed") return { path: checked.folder, error: checked.error };
+    if (checked.status !== "inside") return undefined;
+    at = checked.realPath;
+  }
+  const closed = outermostClosed(at);
+  if (closed) return closed.error.code === "ELOOP" ? undefined : closed;
+  try {
+    fs.readdirSync(at);
+    return undefined;
+  } catch (error) {
+    return isGone(error) ? undefined : { path: at, error: error as NodeJS.ErrnoException };
+  }
 }
 
 // For the duplicate fix, before it writes anything: the check after it stops at a closed folder in a plugin an agent loads,
@@ -3714,7 +3749,8 @@ export function runDedupeCheck(
   registered: Homes,
   // While showing, unopened hears of Grok Build's plugins folder and unopenedPlugin of a profile's plugin, a folder in it or
   // one above it, that could not be looked inside. A check that does not only show stops there instead, except at the copy
-  // installed in Codex, one kept for a former profile or a folder above Codex's or Antigravity's copy. It warns there instead.
+  // installed in Codex, one kept for a former profile, a folder above Codex's or Antigravity's copy, or a folder of skills
+  // or subagents in any copy. It warns about those and goes on.
   options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
@@ -3832,13 +3868,15 @@ export function runDedupeCheck(
             agyLoad.manifestStatus === "checked" &&
             agyLoad.manifest !== null,
           );
+          const unopenedPlugin = isShowing() ? options?.unopenedPlugin : undefined;
           const items = isFormerAgy
             ? scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings, {
                 itemsManifest: agyAdmitted ? agyLoad!.manifest : null,
                 enforceBoundary: true,
                 scanItems: agyAdmitted,
+                unopenedPlugin,
               })
-            : scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings);
+            : scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings, { unopenedPlugin });
           // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
           // skill. Keep each record local so one copy cannot hide a sibling copy's skill.
           const commandSkills = isFormerAgy && !agyAdmitted ? new Set<string>() : readCopyCommandSkills(folder, isFormerAgy);

@@ -1662,12 +1662,8 @@ journey("Grok Build's plugins folder closed while Claude Code lists a profile's 
   }
 });
 
-// Intent: a report that the Library showed only a raw permission error, and no skill, when the folder of one profile's plugin
-// was closed, and that Deduplicate changed agents' files before it failed there. Opening the Library and pressing Refresh
-// must keep every readable skill and name the folder, and Deduplicate must refuse by that name with every file as it was.
-journey("the closed folder of one profile's plugin is named in the Library, every skill stays through Refresh, and Deduplicate refuses in plain words before it changes a file", {
-  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
-}, async (t) => {
+// A profile Daily with a skill of Codex's, which Grok Build loads from the profile's plugin and from a copy of the person's own.
+function dailyTwiceInGrok(t: TestContext) {
   const root = scratchRoot(t);
   const env = scratch(root);
   const deploy = path.join(env.PACKDECK_CODEX_SKILLS!, "deploy-checks");
@@ -1684,7 +1680,16 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
   fs.cpSync(deploy, path.join(env.PACKDECK_GROK_SKILLS!, "deploy-checks"), { recursive: true });
   const agentFiles = () => ["CLAUDE", "CODEX", "GEMINI", "GROK"].flatMap((name) => fs.readdirSync(env[`PACKDECK_${name}_HOME`]!, { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name)).sort().map((file) => [path.relative(root, file), fs.readFileSync(file, "utf8")]));
+  return { root, env, plugin, agentFiles };
+}
 
+// Intent: a report that the Library showed only a raw permission error, and no skill, when the folder of one profile's plugin
+// was closed, and that Deduplicate changed agents' files before it failed there. Opening the Library and pressing Refresh
+// must keep every readable skill and name the folder, and Deduplicate must refuse by that name with every file as it was.
+journey("the closed folder of one profile's plugin is named in the Library, every skill stays through Refresh, and Deduplicate refuses in plain words before it changes a file", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
+}, async (t) => {
+  const { root, env, plugin, agentFiles } = dailyTwiceInGrok(t);
   let reopen = denyRead(plugin);
   try {
     const { page } = await launch(root, env);
@@ -1901,6 +1906,48 @@ journey("Third-party plugins shows a folderless Antigravity entry as Off without
   assert.equal(await present.getByRole("region", { name: "Warnings for team-live" }).count(), 0);
   await missing.locator("details summary").click();
   await missing.locator("details").getByText("State: No matching folder in plugins/", { exact: true }).waitFor();
+});
+
+// Intent: a report that a closed skills folder in a copy of a profile's plugin was passed over, so a person read that the agent
+// loads nothing twice when Packdeck could not look. The Library must name it, and Deduplicate must go on, leave that copy as it
+// is and say what it could not check.
+journey("a closed skills folder in Grok Build's copy of a profile's plugin is named in the Library, and Deduplicate goes on and names it", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
+}, async (t) => {
+  const { root, env, plugin, agentFiles } = dailyTwiceInGrok(t);
+  const skills = path.join(plugin, "skills");
+  let reopen = denyRead(skills);
+  try {
+    const { page } = await launch(root, env);
+    const messages = page.locator("#messages");
+    await tab(page, "Installed");
+    await page.locator('[data-skill-key="installed:codex:deploy-checks"]').first().waitFor();
+    await namesClosed(page, "Profile plugin", skills, "opening the Library");
+    await shot(page, "closed-profile-plugin-skills-folder");
+    reopen();
+    await click(page, "Refresh");
+    await closedNotice(page, "Profile plugin").waitFor({ state: "detached" });
+
+    await tab(page, "Home");
+    await click(page, "Show duplicates");
+    const before = agentFiles();
+    reopen = denyRead(skills);
+    await page.locator('[data-focus-key="dedupe-fix"]').click();
+    await messages.getByText(`Packdeck could not open ${skills} (EACCES), so it cannot check which skills Grok Build terminal loads from there`).waitFor();
+    await messages.getByText("no active duplicate loads remain in what Packdeck could check.").waitFor();
+    await idle(page);
+    await shot(page, "closed-profile-plugin-skills-folder-deduplicate");
+    reopen();
+    assert.deepEqual(agentFiles().filter(([file]) => file.includes("pd-daily")), before.filter(([file]) => file.includes("pd-daily")), "the copy with the closed folder stays as it was");
+
+    await click(page, "Refresh");
+    await click(page, "Show duplicates");
+    await page.locator('[data-focus-key="dedupe-fix"]').click();
+    await messages.getByText("Deduplication complete: no active duplicate loads remain.").waitFor();
+    assert.ok(!fs.existsSync(path.join(skills, "deploy-checks")), "with the folder open, Deduplicate takes the skill out of that copy");
+  } finally {
+    reopen();
+  }
 });
 
 // An unreadable agent plugins folder used to leave the tab claiming the inventory was empty.
