@@ -12,7 +12,7 @@ import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from 
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
-import { readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
+import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PARTS_RECORD, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
@@ -402,19 +402,6 @@ export function quotedShellWords(command: string, options?: { posixBlanks?: bool
 
 export function unquoteShellWord(word: string): string {
   return word.replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? "");
-}
-
-// The readers here remove quotes and no backslash, so a hook is compared with its backslashes respelled as sh reads them,
-// each in single quotes: the character after one that sh removes, or the backslash itself where double quotes keep it. In
-// PowerShell, or a shell that is not known, only the '\'' a generated plugin holds for an apostrophe is respelled, since
-// any other backslash can separate folders there. A quote that is never closed runs to the end, and is left as written.
-function plainlyQuoted(command: string, posix: boolean): string {
-  return command.replace(/\\([^])|"((?:[^"\\]|\\[^])*)(?:(")|\\?$)|'[^']*(?:'(?:\\''[^']*')*)?/g, (part, escaped: string | undefined, inside: string, closed: string | undefined) => {
-    if (part.startsWith("'")) return part.replaceAll("'\\''", `'"'"'`);
-    if (!posix) return part;
-    if (escaped !== undefined) return escaped === "\n" ? "" : escaped === "'" ? `"'"` : `'${escaped}'`;
-    return closed ? `"${inside.replace(/\\(["\\$`\n])?/g, (_, char = "\\") => (char === "\n" ? "" : `"'${char}'"`))}"` : part;
-  });
 }
 
 // True when a POSIX shell rejects the command for an unclosed single or double quote.

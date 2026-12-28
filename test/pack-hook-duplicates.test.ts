@@ -326,10 +326,12 @@ test("bounded check: a settings hook that names its script through the home fold
 // The shell gets the declared HOME, not the one Packdeck used to find the settings. PowerShell's quoted path is text.
 test("bounded check: only a matching shell and home suppress a pack hook in the list and generated plugins", { skip: process.platform === "win32" && "uses the system sh" }, (t) => {
   const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
-  const at = ".claude/hooks/check.sh", script = "#!/bin/sh\necho checked\n", away = path.join(home, "other");
-  write(path.join(home, at), script);
-  // A second command cannot execute this script directly. Only the interpreter can read it.
-  fs.chmodSync(path.join(home, at), 0o644);
+  const at = ".claude/hooks/check.sh", plainAt = "check.sh", script = '#!/bin/sh\nprintf "checked:%s\\n" "$1"\n', away = path.join(home, "other");
+  for (const file of [at, plainAt]) {
+    write(path.join(home, file), script);
+    // A second command cannot execute this script directly. Only the interpreter can read it.
+    fs.chmodSync(path.join(home, file), 0o644);
+  }
   // A fallback to reading the unexpanded word beside the settings would also find matching bytes.
   for (const word of ["~", "$HOME"]) write(path.join(homes.claude, word, at), script);
   const settings = path.join(homes.claude, "settings.json"), local = path.join(homes.claude, "settings.local.json");
@@ -340,10 +342,17 @@ test("bounded check: only a matching shell and home suppress a pack hook in the 
   ]);
   entries.push({ command: `"$HOME/${at}"`, shell: "powershell", direct: true }, { command: `sh "$HOME/${at}` },
     { command: `sh "$HOME/${at}"\r\n# note` }, { command: `sh "$HOME/${at}" # note\r\n` },
-    { command: `sh # note\n"$HOME/${at}"` }, { command: `# note\nsh "$HOME/${at}"` });
+    { command: `sh # note\n"$HOME/${at}"` }, { command: `# note\nsh "$HOME/${at}"` },
+    { command: `sh \\\n~/${plainAt}` }, { command: `sh \\\n~/${at}` }, { command: `sh "${path.join(home, at)}" \\\n~/notes`, argument: " '~/notes'" });
   for (const argument of ["", " '~/notes'", " text~/notes", ' "~/notes"']) {
     entries.push({ command: `sh "${path.join(home, at)}"${argument}`, argument });
   }
+  const expected = entries.map(({ argument = "" }) => {
+    const run = spawnSync("/bin/sh", ["-c", `sh "${path.join(home, at)}"${argument}`], { cwd: homes.claude, env: { PATH: "/usr/bin:/bin", HOME: home }, encoding: "utf8" });
+    assert.ifError(run.error);
+    assert.equal(run.status, 0);
+    return run.stdout;
+  });
   const hooks = entries.map(({ command, shell, env }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command, shell, env }] }));
   add("guard", hooks.map(({ matcher }, i) => ({ matcher, command: `${entries[i].direct ? "" : "sh "}"${ROOT}/check.sh"${entries[i].argument ?? ""}` })), { "check.sh": script });
   allowAll();
@@ -363,11 +372,11 @@ test("bounded check: only a matching shell and home suppress a pack hook in the 
       write(settings, JSON.stringify({ ...original, hooks: { PreToolUse: hooks }, env: file === settings ? env : undefined }));
       write(local, JSON.stringify({ env: file === local ? env : undefined }));
     }
-    const runs = entries.map(({ command, shell, env: own }) => {
+    const runs = entries.map(({ command, shell, env: own }, i) => {
       if (shell === "powershell") return false;
       const run = spawnSync(shell === "bash" ? "/bin/bash" : "/bin/sh", ["-c", command], { cwd: homes.claude, env: { PATH: "/usr/bin:/bin", ...env, ...own }, encoding: "utf8" });
       assert.ifError(run.error);
-      return run.stdout === "checked\n";
+      return run.status === 0 && run.stdout === expected[i];
     });
     panel["packdeck.dedupe"]({ fix: true });
     const packs = list("library");
@@ -382,6 +391,16 @@ test("bounded check: only a matching shell and home suppress a pack hook in the 
       assert.deepEqual(written.hooks.PreToolUse.map((group: Hook) => group.matcher).sort(), held.map(({ matcher }) => matcher).sort(), `${where} ${directory}`);
     }
   }
+  // Escaped $HOME inside double quotes stays literal even when HOME is overridden, so a genuine settings duplicate still matches.
+  const escaped = `sh "${path.join(home, at)}" "\\$HOME/notes"`, literal = `sh "${path.join(home, at)}" '$HOME/notes'`;
+  const runLiteral = (command: string, folder: string) => spawnSync("/bin/sh", ["-c", command], { cwd: homes.claude, env: { PATH: "/usr/bin:/bin", HOME: folder }, encoding: "utf8" }).stdout;
+  assert.equal(runLiteral(escaped, away), runLiteral(literal, home));
+  write(local, "{}");
+  write(settings, JSON.stringify({ ...original, env: { HOME: away }, hooks: { PreToolUse: [{ matcher: "EscapedDollar", hooks: [{ type: "command", command: escaped }] }] } }));
+  write(grok, `[[hooks.pre_tool_use]]\nmatcher = "EscapedDollar"\ncommand = ${JSON.stringify(literal)}\n`);
+  assert.deepEqual(list("installed").filter((item) => item.matcher === "EscapedDollar").map((item) => [item.rootId, item.duplicateStatus.status, item.duplicateStatus.harnesses]),
+    [["claude", "active-duplicate", ["grok"]], ["grok", "active-duplicate", ["grok"]]]);
+  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind, name }) => kind === "hook" && name.includes(":EscapedDollar:")).map(({ harness }) => harness), ["grok"]);
 });
 
 // The same handler can be written several ways in Grok's TOML. Only the one given the matching HOME may replace a pack copy.
