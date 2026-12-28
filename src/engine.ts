@@ -305,8 +305,8 @@ export function openEngine(options: EngineOptions) {
   };
   refreshAgents();
   // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
-  const closedFolders = (homes: Homes = registry().homes) => {
-    const agents = foldersToLeaveOut(options.home, homes);
+  const closedFolders = (homes: Homes = registry().homes, restoring = false) => {
+    const agents = foldersToLeaveOut(options.home, homes, restoring);
     return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
   };
   onWithdrawnRecovery(options.home, (withheld) => {
@@ -1018,14 +1018,15 @@ export function openEngine(options: EngineOptions) {
     }
   };
   // Skill and profile switches, All off, the duplicate fix, the Grok setting and Restore go on for everything else while
-  // an agent's own folder or one of its subagents' is closed or emptied, and say so for each folder they left out. The
-  // result a receipt keeps is this one, so it names the folders too.
+  // an agent's own folder or one of its subagents' is closed or emptied, or missing for Restore, and say so for each folder
+  // they left out. The result a receipt keeps is this one, so it names the folders too.
   type Outcome = (once: string) => string;
   const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome: Outcome = (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again.`, subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
     const closed = [...agents, ...subagents];
     if (!closed.length) return run(closed);
     const line = (folder: ClosedFolder, said: Outcome) => {
       if (folder.emptied) return `${couldNotOpen(folder)}, so ${said("Once its files are back")} If you emptied it yourself, put any file in it first.`;
+      if (folder.missing) return `${couldNotOpen(folder)}, so ${said("Once that folder is back")} If you removed it yourself, make it again with any file in it first.`;
       return `${couldNotOpen(folder)}, so ${said("Once you can open that folder")}${folder.record ? ` If it will not come back, move ${folder.record} elsewhere, and Packdeck goes on without it.` : ""}`;
     };
     return name(leavingOut(closed, () => run(closed)), [...agents.map((folder) => line(folder, outcome)), ...subagents.map((folder) => line(folder, subagentOutcome))]);
@@ -3972,7 +3973,8 @@ export function openEngine(options: EngineOptions) {
         notices = locked(() => {
           const result = leavingClosed(() => engine.restore(includeReloads), (notices, lines) => [...notices, ...lines],
             (once) => `it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${once}, run Restore again.`,
-            (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`);
+            (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`,
+            closedFolders(registry().homes, true));
           recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
