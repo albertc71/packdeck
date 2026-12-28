@@ -10,7 +10,7 @@ import path from "node:path";
 import { agentName } from "./harness-registry.ts";
 import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
-import { documentedBlocking } from "./hook-blocking.ts";
+import { documentedBlocking, documentedEvent } from "./hook-blocking.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
@@ -489,7 +489,7 @@ function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undef
     userpromptsubmitted: "UserPromptSubmit",
     hookscript: "PreToolUse",
   };
-  return map[norm] ?? (rawEvent?.trim() || "PreToolUse");
+  return map[norm] ?? (documentedEvent(dialect, rawEvent?.trim() ?? "") || "PreToolUse");
 }
 
 export function buildHookStdinPreset(
@@ -2373,7 +2373,7 @@ function readHookAnswer(params: HookOutcome): HookVerdict {
   }
 
   if (dialect === "antigravity") {
-    return parseAntigravityJson(parsed, base);
+    return parseAntigravityJson(parsed, { ...base, event: documentedEvent(dialect, event) });
   }
   if (dialect === "cursor") {
     return parseCursorJson(parsed, base);

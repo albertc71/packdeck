@@ -112,6 +112,7 @@ const pages: Record<HookDialect, Page> = {
   },
 };
 const dialects = Object.keys(pages) as HookDialect[];
+const snakeCase = (event: string) => event.replace(/(?<=[a-z])[A-Z]/g, "_$&").toLowerCase();
 const has = (events: string | undefined, event: string) => (events ?? "").split(" ").includes(event);
 const blockableEvents = (dialect: HookDialect) => new Set(Object.values(pages[dialect].blockedBy).join(" ").split(" "));
 const otherEvents = (dialect: HookDialect) => [...Object.keys(pages[dialect].afterwards ?? {}), ...pages[dialect].unblockable.split(" ")];
@@ -161,32 +162,36 @@ const failures: Record<string, { how: string; run: Run; kind?: string }[]> = {
 // plainly whenever the agent documents that no hook can block the event. The check gives each failed hook its failure
 // policy. It leaves out a failed hook set to fail open on an event where a page lets a failed hook block, since what
 // happens there is the agent's own default.
-test("bounded check: a tested hook blocks only where its agent documents it (every documented event of 6 agents and one unknown event, each listed answer with and without continue: false and under both failure policies, each listed failure under a given policy)", (t) => {
+test("bounded check: a tested hook blocks only where its agent documents it (every documented event of 6 agents, in its own spelling and in snake case, and one unknown event, each listed answer with and without continue: false and under both failure policies, each listed failure under a given policy)", (t) => {
   let checked = 0;
   for (const dialect of dialects) {
     const { agent, blockedBy, unblockable, endsTurn, afterwards } = pages[dialect];
     const known = blockableEvents(dialect);
     for (const event of [...known, ...otherEvents(dialect), "SomeFutureEvent"]) {
-      const expected = (kind: string, answers: string[]): { blocks: boolean; note?: string } => {
-        const cannot = `A hook cannot block ${event} in ${agent}`;
+      const expected = (kind: string, answers: string[], spelled: string): { blocks: boolean; note?: string } => {
+        const cannot = `A hook cannot block ${spelled} in ${agent}`;
         if (has(unblockable, event)) return { blocks: false, note: `${cannot}.` };
         const after = afterwards?.[event];
         if (after) {
-          const does = !answers.length ? "" : answers.some((answer) => after.answers.includes(answer)) ? ", as this answer does"
-            : `, but ${agent}'s documentation does not say that ${answers[0]} does`;
+          const acting = answers.find((answer) => after.answers.includes(answer));
+          const does = !answers.length ? "" : !acting ? `, but ${agent}'s documentation does not say that ${answers[0]} does`
+            : kind === "deny" && acting === "unusable output" ? `, as ${agent} does here because it cannot use this answer`
+            : ", as this answer does";
           return { blocks: false, note: `${cannot}, ${after.still}${does}.` };
         }
         if (!answers.length) return { blocks: false, note: undefined };
-        if (!known.has(event)) return { blocks: false, note: `${agent}'s documentation does not say that a hook can block ${event}.` };
-        if (has(endsTurn, event) && answers.includes("continue: false")) return { blocks: false, note: `A hook that returns continue: false cannot block ${event} in ${agent}.` };
+        if (!known.has(event)) return { blocks: false, note: `${agent}'s documentation does not say that a hook can block ${spelled}.` };
+        if (has(endsTurn, event) && answers.includes("continue: false")) return { blocks: false, note: `A hook that returns continue: false cannot block ${spelled} in ${agent}.` };
         const blocking = answers.find((answer) => has(blockedBy[answer], event));
-        if (!blocking) return { blocks: false, note: `${agent}'s documentation does not say that ${answers[0]} blocks ${event}.` };
-        return { blocks: true, note: kind === "deny" && blocking === "unusable output" ? `${agent} blocks ${event} because it cannot use this answer.` : undefined };
+        if (!blocking) return { blocks: false, note: `${agent}'s documentation does not say that ${answers[0]} blocks ${spelled}.` };
+        return { blocks: true, note: kind === "deny" && blocking === "unusable output" ? `${agent} blocks ${spelled} because it cannot use this answer.` : undefined };
       };
       const check = (how: string, run: Run, kind: string, answers: string[]) => {
-        const verdict = parseHookVerdict({ dialect, event, ...run });
-        assert.deepEqual({ kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote }, { kind, ...expected(kind, answers) }, `${agent} ${event}: the hook ${how}`);
-        checked += 1;
+        for (const spelled of new Set([event, event === "SomeFutureEvent" ? event : snakeCase(event)])) {
+          const verdict = parseHookVerdict({ dialect, event: spelled, ...run });
+          assert.deepEqual({ kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote }, { kind, ...expected(kind, answers, spelled) }, `${agent} ${spelled}: the hook ${how}`);
+          checked += 1;
+        }
       };
       const checkDenial = (how: string, json: object, answers: string[]) => {
         // "For permission hooks", "a response that doesn't match the hook's schema blocks the action", so one without a
@@ -248,6 +253,7 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["claude", "TeammateIdle", prints(goes, exit2), "A hook that returns continue: false cannot block TeammateIdle in Claude Code."],
     // The teammate goes idle "with the task still in progress".
     ["claude", "TaskCompleted", prints(goes, exit2)],
+    ["claude", "task_completed", ran({ exitCode: 2, stderr: "sh: check.sh: No such file or directory" }), "Claude Code's documentation does not say that exit code 2 with a missing-file error blocks task_completed."],
     // "Claude Code assumes a missing script, so exit 2 is a non-blocking error."
     ["claude", "Stop", ran({ exitCode: 2, stderr: "sh: check.sh: No such file or directory" }), "Claude Code's documentation does not say that exit code 2 with a missing-file error blocks Stop."],
     ["claude", "PreToolUse", ran({ exitCode: 2, stderr: "sh: check.sh: No such file or directory" })],
@@ -290,13 +296,15 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["codex", "PermissionRequest", ran({ exitCode: 2, ...closed }), "Codex blocks PermissionRequest because it cannot use this answer."],
     // Codex "replaces the tool result" with the hook's feedback, unless the answer has a field this event does not support.
     ["codex", "PostToolUse", prints({ decision: "block", reason, suppressOutput: true }), "A hook cannot block PostToolUse in Codex, because the tool already ran. It can still withhold the tool's result from the model, but Codex's documentation does not say that a denial sent with suppressOutput or updatedMCPToolOutput does."],
+    ["codex", "PostToolUse", ran({ exitCode: 2, ...closed }), "A hook cannot block PostToolUse in Codex, because the tool already ran. It can still withhold the tool's result from the model, as Codex does here because it cannot use this answer."],
+    ["codex", "PostCompact", ran({ ...exit2, ...closed }), "A hook cannot block PostCompact in Codex, because the chat is already compacted. It can still make Codex stop there, as Codex does here because it cannot use this answer."],
     // Copilot: "exit 2 always denies", and an agentStop block needs a nonempty reason.
     ["copilot", "preToolUse", prints({ permissionDecision: "allow" }, exit2)],
     ["copilot", "agentStop", prints({ decision: "block" }), "GitHub Copilot CLI's documentation does not say that decision: block without a reason blocks agentStop."],
   ];
   for (const [dialect, event, run, note] of rows) {
     const { kind, blocksAction, blockNote } = parseHookVerdict({ dialect, event, ...run });
-    const blocks = !note || note.endsWith("because it cannot use this answer.");
+    const blocks = !note || / blocks \w+ because it cannot use this answer\.$/.test(note);
     assert.deepEqual({ kind, blocksAction, blockNote }, { kind: "deny", blocksAction: blocks, blockNote: note }, `${dialect} ${event} exits ${run.exitCode} and prints ${run.stdout}`);
   }
   // "Plain-text stdout from a command hook isn't a failure" in Claude Code, and Codex wants JSON only from a stop hook.
@@ -322,6 +330,11 @@ function openHome(t: TestContext) {
   };
   const freeze = script("freeze.mjs", `process.stderr.write(${JSON.stringify(reason)});\nprocess.exit(2);\n`)();
   const log = script("log.mjs", "process.exit(0);\n")();
+  // Repeats the event name from its input, as Claude Code requires beside a permissionDecision.
+  const echo = script("echo.mjs", `import fs from "node:fs";
+const { hook_event_name } = JSON.parse(fs.readFileSync(0, "utf8"));
+console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: hook_event_name, permissionDecision: "deny", permissionDecisionReason: ${JSON.stringify(reason)} } }));
+`)();
   // Keeps Copilot working only when the input has the fields that its page lists for the event name the hook is set on.
   const keepWorking = script("keep-working.mjs", `import fs from "node:fs";
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -336,7 +349,7 @@ console.log(JSON.stringify({ decision: "block", reason: "Run the tests first." }
 `);
   fs.mkdirSync(homes.codex, { recursive: true });
   fs.mkdirSync(homes.copilot!, { recursive: true });
-  fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({ hooks: { Interrupt: [freeze, log], PreToolUse: [{ matcher: "Bash", ...freeze }] } }));
+  fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({ hooks: { Interrupt: [freeze, log], PreToolUse: [{ matcher: "Bash", ...freeze }], SessionStart: [echo] } }));
   fs.writeFileSync(path.join(homes.copilot!, "hooks.json"), JSON.stringify({ version: 1, hooks: { agentStop: keepWorking("agentStop").hooks, Stop: keepWorking("Stop").hooks } }));
   return { root, homes };
 }
@@ -360,7 +373,7 @@ test("packdeck hooks test says that a hook cannot block Codex Interrupt, whether
   assert.deepEqual(lines(run(hook("Interrupt", "log.mjs"))), ["Verdict:  allow", "Blocking: A hook cannot block Interrupt in Codex."]);
   assert.deepEqual(lines(run(hook("PreToolUse", "freeze.mjs"))), ["Verdict:  deny (blocks action)"]);
 
-  // Both cases pass alike, so only the line under a case tells which of them cannot block.
+  // All three cases pass alike, so only the line under a case tells which of them cannot block.
   packdeck("test", interrupt, "--save-case", "Freeze interrupts", "--expect", "deny");
   packdeck("test", interrupt, "--event", "PreToolUse", "--save-case", "Freeze commands", "--expect", "deny");
   packdeck("test", interrupt, "--event", "SessionEnd", "--save-case", "Freeze exits", "--expect", "deny");
@@ -374,7 +387,7 @@ test("packdeck hooks test says that a hook cannot block Codex Interrupt, whether
   ].join("\n"));
 });
 
-test("every event Test Run offers is one its agent documents, and a Copilot stop hook gets the input of the event name it is set on, which it can block", async (t) => {
+test("every event Test Run offers is one its agent documents, and a Copilot stop hook gets the input of the event name it is set on, which it can block, as an event typed in snake case gets its agent's name", async (t) => {
   const { root, homes } = openHome(t);
   const engine = openEngine({
     home: homes.packdeck, homes, crewEnv: { ...stripAgentEnv(), HOME: root, USERPROFILE: root }, allowRoots: entityAllowRoots(homes), registerWithCli: false,
@@ -392,4 +405,9 @@ test("every event Test Run offers is one its agent documents, and a Copilot stop
     assert.deepEqual([preview.event, event, stderr], [rawEvent, rawEvent, ""]);
     assert.deepEqual([verdict.kind, verdict.blocksAction, verdict.blockNote], ["deny", true, undefined], rawEvent);
   }
+  // An event typed in snake case still reaches the hook under the agent's own name, so a hook that repeats it blocks.
+  const echo = engine.hooks({ harness: "codex" }).find(({ command }) => command?.includes("echo.mjs"))!;
+  const typed = { dialect: "claude" as const, event: "pre_skill_shell_command" };
+  const { event, verdict } = await engine.runHookTest(echo.id, { ...typed, confirmed: true, previewHash: engine.previewHookTest(echo.id, typed).previewHash });
+  assert.deepEqual([event, verdict.blocksAction, verdict.blockNote], ["PreSkillShellCommand", true, undefined]);
 });
