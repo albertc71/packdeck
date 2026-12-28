@@ -30,35 +30,23 @@ const agentHomes = (homes: Homes): Record<string, string[]> => ({
 function files(dir: string, out = new Map<string, string>()): Map<string, string> {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) { out.set(full, "dir"); files(full, out); }
+    if (entry.isSymbolicLink()) out.set(full, `link:${fs.readlinkSync(full)}`);
+    else if (entry.isDirectory()) { out.set(full, "dir"); files(full, out); }
     else out.set(full, fs.readFileSync(full, "utf8"));
   }
   return out;
 }
 
-// Restores the exact post-scan tree between allowed requests so saved paths stay valid without re-scanning or copying unchanged files.
+// Restores the exact post-scan tree between allowed requests so saved paths stay valid without re-scanning.
 function restoreSnapshot(dir: string, snapshot: Map<string, string>): void {
-  const clean = (current: string) => {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-      const full = path.join(current, entry.name);
-      const want = snapshot.get(full);
-      if (want === undefined || entry.isSymbolicLink() || (want === "dir") !== entry.isDirectory()) {
-        fs.rmSync(full, { recursive: true, force: true });
-      } else if (entry.isDirectory()) {
-        clean(full);
-      } else if (fs.readFileSync(full, "utf8") !== want) {
-        fs.writeFileSync(full, want);
-      }
-    }
-  };
-  clean(dir);
+  const now = files(dir);
+  for (const [full, value] of now) {
+    if (snapshot.get(full) !== value) fs.rmSync(full, { recursive: true, force: true });
+  }
   for (const [full, want] of snapshot) {
-    if (fs.lstatSync(full, { throwIfNoEntry: false })) continue;
+    if (now.get(full) === want && fs.lstatSync(full, { throwIfNoEntry: false })) continue;
     if (want === "dir") fs.mkdirSync(full, { recursive: true });
-    else {
-      fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, want);
-    }
+    else { fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, want); }
   }
 }
 
@@ -135,8 +123,7 @@ function checkSet(scratch: string, rootId: string, readers: HarnessId[], found: 
       }
     }
 
-    for (const [index, request] of allowed.entries()) {
-      if (index > 0) restoreSnapshot(workRoot, before);
+    for (const request of allowed) {
       const engine = openEngine(config);
       const name = caseName(request);
       // Switching for all moves the folder when a found reader cannot switch it by settings; switching by name for all
@@ -149,6 +136,8 @@ function checkSet(scratch: string, rootId: string, readers: HarnessId[], found: 
         for (const dir of owned[spec.id]) assert.equal(fs.existsSync(dir), false, `${name}: no folder of ${spec.id} is created`);
         assert.ok(!report.effects.includes(reloadLine(spec)), `${name}: no reload step for ${spec.id}`);
       }
+      restoreSnapshot(workRoot, before);
+      assert.deepEqual(files(workRoot), before, `${name}: restored before the next request`);
       cases++;
     }
     return cases;

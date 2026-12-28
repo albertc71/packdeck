@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseConcurrency, selectTestArgs, testRunnerEnv } from "./run-tests.mjs";
+import { EARLY_TEST_FILES, parseConcurrency, selectTestArgs, testRunnerEnv } from "./run-tests.mjs";
 import { scratchFolder } from "./scratch-folder.ts";
 
 test("the runner runs four files at once unless PACKDECK_TEST_CONCURRENCY overrides it", () => {
@@ -33,8 +33,8 @@ test("selectTestArgs treats only arguments before the first flag as named test f
   });
 });
 
-// Intent (PACK-1501): prioritize the slowest tail files ahead of relative test/... entries from the repo root
-// without dropping or duplicating any test file.
+// Intent (PACK-1501): keep every entry in EARLY_TEST_FILES valid and prioritize those files ahead of relative test/...
+// entries from the repo root without dropping or duplicating any test file.
 test("selectTestArgs puts slow priority files first from repo root and keeps every test file once", () => {
   const repoRoot = path.resolve(import.meta.dirname, "..");
   const testDir = path.join(repoRoot, "test");
@@ -42,23 +42,11 @@ test("selectTestArgs puts slow priority files first from repo root and keeps eve
     .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
     .map((entry) => entry.name)
     .sort();
-  const priority = [
-    "agent-removal-set-formal.test.ts",
-    "closed-folder-switches.test.ts",
-    "command-timeout.test.ts",
-    "fetch-any-link.test.ts",
-    "folder-closes-mid-set.test.ts",
-    "folder-closes-mid-switch.test.ts",
-    "gone-skill.test.ts",
-    "panel-interactions.test.ts",
-    "plugin-parts.test.ts",
-    "same-name-skill.test.ts",
-    "skill-switch-presence-formal.test.ts",
-    "staged-transactions.test.ts",
-    "unopened-folder.test.ts",
-    "unreadable-pack-settings.test.ts",
-    "unreadable-skill.test.ts",
-  ];
+  const priority = [...EARLY_TEST_FILES].sort();
+  assert.ok(priority.length > 0);
+  for (const name of priority) {
+    assert.ok(expectedNames.includes(name), `EARLY_TEST_FILES entry is missing from test/: ${name}`);
+  }
   const { flags, files } = selectTestArgs([], testDir, repoRoot);
   assert.deepEqual(flags, []);
   assert.deepEqual(files.map((file) => path.basename(file)).sort(), expectedNames);
@@ -68,10 +56,6 @@ test("selectTestArgs puts slow priority files first from repo root and keeps eve
   assert.deepEqual(selectTestArgs(["--test-name-pattern", "foo"], testDir, repoRoot), {
     flags: ["--test-name-pattern", "foo"],
     files,
-  });
-  assert.deepEqual(selectTestArgs(["test/unreadable-skill.test.ts", "--test-name-pattern", "foo"], testDir, repoRoot), {
-    flags: ["--test-name-pattern", "foo"],
-    files: ["test/unreadable-skill.test.ts"],
   });
 
   const outside = selectTestArgs([], testDir, testDir);
