@@ -1056,8 +1056,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const moved: StateFile["files"] = {};
     for (const [key, journal] of Object.entries(state.files)) {
       // The caller names the folder once for everything in it.
-      if (isLeftOut(journal.path)) {
-        run?.note("kept", "its settings", journal.path, "Packdeck cannot open this agent's folder");
+      const out = leftOutAt(journal.path);
+      if (out) {
+        run?.note("kept", "its settings", journal.path, couldNotOpen(out));
         moved[key] = journal;
         continue;
       }

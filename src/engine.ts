@@ -308,7 +308,7 @@ export function openEngine(options: EngineOptions) {
     const agents = foldersToLeaveOut(options.home, homes);
     return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
   };
-  // What Restore knows before its first step: the yes for code views it takes back, and the folders it cannot open.
+  // What Restore knows before its first step: the yes for code views it takes back, and the folders it leaves out.
   const noteBefore = (run: RestoreRun, views: boolean, closed: ClosedFolder[]) => {
     if (views) run.note("permission", "your yes for local code views");
     for (const folder of closed) run.note("kept", "agent folder", folder.path, couldNotOpen(folder));

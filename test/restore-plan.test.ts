@@ -198,6 +198,35 @@ test("a settings entry edited by hand and a folder whose place was taken are lis
   assert.equal(JSON.parse(fs.readFileSync(made.settings, "utf8")).enabledPlugins["pd-daily@packdeck"], false);
 });
 
+// A drive that drops out leaves an agent's folder empty, and Restore leaves such a folder alone.
+test("an agent's emptied folder is listed as left, and one emptied after the list stops Restore held to it", (t) => {
+  const made = library(t, new Set<Feature>(["profile", "hooksOff", "serverOff"]));
+  const emptied = [made.homes.claude, made.homes.codex];
+  const whole = made.open().restorePlan();
+  for (const folder of emptied) for (const name of fs.readdirSync(folder)) fs.rmSync(path.join(folder, name), { recursive: true });
+  const before = tree(made.root);
+  assert.throws(() => made.open().restore(false, { expect: whole.sha256 }), /has changed since that list, so it changed nothing/);
+  assert.deepEqual(differences(before, tree(made.root)), [], "a refused Restore wrote files");
+
+  const plan = made.open().restorePlan();
+  assert.deepEqual(differences(before, tree(made.root)), [], "listing changed files");
+  const left = (name: string, file: string, reason: string) => ({ group: "kept", name, file, reason });
+  const empty = (folder: string) => `Packdeck found ${folder} empty`;
+  assert.deepEqual(plan.changes.filter((change) => change.group === "kept"), [
+    ...emptied.map((folder) => left("agent folder", folder, "Packdeck found it empty")),
+    left("its settings", made.settings, empty(made.homes.claude)),
+    left("its settings", made.config, empty(made.homes.codex)),
+    left("hook PostToolUse:Edit:echo own-two", made.settings, empty(made.homes.claude)),
+    left("hook PreToolUse:Bash:echo own-one", made.settings, empty(made.homes.claude)),
+    left("tool server notes", made.config, empty(made.homes.codex)),
+  ]);
+  let done: RestorePlan | undefined;
+  made.open().restore(false, { expect: plan.sha256, done: (told) => { done = told; } });
+  assert.deepEqual(done?.changes, plan.changes);
+  assertListTrue(made, before, tree(made.root), plan.changes, "emptied folders");
+  assert.deepEqual(emptied.map((folder) => fs.readdirSync(folder)), [[], []]);
+});
+
 test("a switched-off subagent and command stay where they are while listed, and Restore puts them back", (t) => {
   const made = library(t, new Set<Feature>());
   const files = [path.join(made.homes.claude, "agents", "planner.md"), path.join(made.homes.claude, "commands", "ship.md")];
