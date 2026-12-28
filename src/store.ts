@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { insideClosed, isLeftOut, type ClosedFolder } from "./closed-folders.ts";
+import { INVISIBLE } from "./line-diff.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
 import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
@@ -96,10 +97,6 @@ export class StopNotConfirmed extends PackdeckError {}
 export const STOP_CONFIRM_MS = 10_000;
 
 // Characters a reader cannot see are written as escapes, so the text shown is every character that is copied.
-// Control characters other than tab and line feed are among them: a terminal would act on them, rewriting or
-// hiding what it shows.
-const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]|\uDB40[\uDC00-\uDC7F]/g;
-
 export function visible(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(INVISIBLE, (match) => Array.from({ length: match.length }, (_, index) => `\\u${match.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
 }

@@ -16,7 +16,7 @@ export const readerId = (reader: ReaderTarget): string =>
   : JSON.stringify([reader.pack, reader.skill, reader.relativePath, reader.studioKey])
 
 // Escape first belongs to a field that holds text, such as the search box, which clears.
-const holdsText = (target: EventTarget | null) =>
+export const holdsText = (target: EventTarget | null) =>
   (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type !== "checkbox")) && target.value !== ""
 
 export function ItemPanel({ children }: { children: React.ReactNode }) {
@@ -33,9 +33,12 @@ export function ItemPanel({ children }: { children: React.ReactNode }) {
 
   const close = React.useRef(actions.closeReader)
   close.current = actions.closeReader
+  // An update review covers the panel, so Escape is the review's until it closes.
+  const covered = React.useRef(false)
+  covered.current = Boolean(state.updateReview)
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || holdsText(event.target)) return
+      if (event.key !== "Escape" || event.defaultPrevented || holdsText(event.target) || covered.current) return
       close.current()
     }
     window.addEventListener("keydown", onKeyDown)

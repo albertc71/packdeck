@@ -680,7 +680,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.skillSwitchMany(items),
     "packdeck.setting": ({ enabled }: { enabled: boolean }) => engine.setSingleSkillSwitch(enabled),
     "packdeck.setting.packUpdates": ({ enabled }: { enabled: boolean }) => engine.setPackUpdates(enabled),
-    "packdeck.update": ({ id }: { id: string }) => engine.update(id),
+    "packdeck.update": ({ id, approved }: { id: string; approved?: string }) => engine.update(id, approved),
     "packdeck.setting.batchLibrary": ({ enabled }: { enabled: boolean }) => engine.setBatchLibrarySwitch(enabled),
     "packdeck.setting.withdrawBeforeRemoval": ({ enabled }: { enabled: boolean }) => engine.setWithdrawBeforeRemoval(enabled),
     "packdeck.setting.packageRunners": ({ enabled }: { enabled: boolean }) => engine.setPackageRunners(enabled === true),

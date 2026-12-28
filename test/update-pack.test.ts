@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import tls from "node:tls";
 import { openEngine } from "../src/engine.ts";
+import { updateAndApply } from "./apply-update.ts";
 import type { NetworkOptions } from "../src/net-guard.ts";
 import { gitSkillTrees } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
@@ -35,7 +36,7 @@ test("only an enabled Update replaces an unedited library copy", async (t) => {
     if (action === "add") reopened.add(source);
     else if (!enabled || edit) await assert.rejects(reopened.update(pack.id), enabled ? /edited locally/ : /Allow pack updates/);
     else {
-      assert.equal((await reopened.update(pack.id)).changed, true);
+      assert.equal((await updateAndApply(reopened, pack.id)).changed, true);
       assert.equal((await reopened.update(pack.id)).changed, false);
     }
     assert.equal(fs.readFileSync(saved, "utf8"), edit ? local : enabled && action === "update" ? latest : first);
@@ -65,7 +66,7 @@ test("updating a folder import keeps the chosen skill and refuses its removal", 
   skill("articles");
   fs.appendFileSync(notes, "Group by feature.\n");
   const latest = fs.readFileSync(notes, "utf8");
-  await engine.update("writing");
+  await updateAndApply(engine, "writing");
   const files = path.join(packDir(homes.packdeck, "writing"), "files");
   assert.deepEqual(fs.readdirSync(files), ["notes"]);
   fs.unlinkSync(notes);
@@ -100,7 +101,7 @@ test("an older Git checkout updates from its branch without changing profile mem
   runGit(repo, ["commit", "-am", "Clarify test order"]);
   const latest = runGit(repo, ["rev-parse", "HEAD"]);
   engine.setPackUpdates(true);
-  const result = await engine.update(pack.id);
+  const result = await updateAndApply(engine, pack.id);
   assert.equal(result.after, latest);
   assert.equal(JSON.parse(fs.readFileSync(record, "utf8")).commit, latest);
   assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(file, "utf8"));
@@ -124,7 +125,7 @@ test("a folder added through a link keeps its source and library id", async (t) 
   fs.unlinkSync(alias);
   fs.appendFileSync(file, "Group by feature.\n");
   engine.setPackUpdates(true);
-  await engine.update(pack.id);
+  await updateAndApply(engine, pack.id);
   assert.equal(fs.readFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "utf8"), fs.readFileSync(file, "utf8"));
 });
 
@@ -176,7 +177,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
       if (expectedChanged) current = head;
       const trees = chosen.toSorted().map((folder) => ({ folder, sha: runGit(repo, ["rev-parse", `${current}:${folder}`]) }));
       for (const [engine, pack, homes] of installed) {
-        const update = await engine.update(pack.id);
+        const update = await updateAndApply(engine, pack.id);
         assert.equal(update.changed, expectedChanged, `${homes === directHomes ? "direct" : "staged"}, changed folders ${mask.toString(2)}`);
         assert.equal(update.after, current);
         if (!expectedChanged) assert.deepEqual(update.effects, [`${pack.id} is up to date at ${current.slice(0, 12)}.`]);
@@ -192,7 +193,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
     // The manifest belongs to the selected skills' plugin, even though it sits outside both skill trees.
     fs.writeFileSync(path.join(repo, "plugin.json"), '{"name":"mattpocock-skills","author":{"name":"Matt Pocock"},"description":"Skills for software development"}\n');
     runGit(repo, ["commit", "-qam", "Describe the selected plugin"]);
-    for (const [engine, pack] of installed) assert.equal((await engine.update(pack.id)).changed, true);
+    for (const [engine, pack] of installed) assert.equal((await updateAndApply(engine, pack.id)).changed, true);
 
     // Staged imports leave unchosen nested skills out, even when Git includes them in a selected parent tree.
     const nested = path.join(repo, chosen[0], "review-tests");
@@ -201,7 +202,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
     runGit(repo, ["add", "."]);
     runGit(repo, ["commit", "-qm", "Add a nested test-review skill"]);
     assert.equal((await staged.update(imported.id)).changed, false);
-    assert.equal((await direct.update(added.id)).changed, true);
+    assert.equal((await updateAndApply(direct, added.id)).changed, true);
     assert.ok(direct.list().skills.some(({ name }) => name === "review-tests"));
 
     // A direct --skills container folder picks up a new sibling skill even when every saved skill tree stays unchanged.
@@ -214,7 +215,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
     fs.writeFileSync(path.join(sibling, "SKILL.md"), "---\nname: check-docs\ndescription: Check changed docs.\n---\nCompare doc claims against behavior.\n");
     runGit(repo, ["add", "."]);
     runGit(repo, ["commit", "-qm", "Add a sibling docs-check skill"]);
-    assert.equal((await container.update(wholeFolder.id)).changed, true);
+    assert.equal((await updateAndApply(container, wholeFolder.id)).changed, true);
     assert.ok(container.list().skills.some(({ name }) => name === "check-docs"));
 
     // The update rule also preserves an existing pack's plugin parts when it contains no skills.
@@ -230,7 +231,7 @@ test("Git updates compare each selected tree across direct adds and staged impor
     fs.writeFileSync(path.join(repo, "commands", "review-release.md"), command);
     runGit(repo, ["add", "."]);
     runGit(repo, ["commit", "-qm", "Add the release review command"]);
-    assert.equal((await plugin.update(noSkills.id)).changed, true);
+    assert.equal((await updateAndApply(plugin, noSkills.id)).changed, true);
     assert.equal(fs.readFileSync(path.join(packDir(pluginHomes.packdeck, noSkills.id), "files", "commands", "review-release.md"), "utf8"), command);
   } finally {
     await server.close();

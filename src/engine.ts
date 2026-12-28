@@ -3157,11 +3157,12 @@ export function openEngine(options: EngineOptions) {
         return { packUpdates };
       });
     },
-    update(id: string) {
+    // Without approved, a pack whose files would differ is left alone and its review is returned.
+    update(id: string, approved?: string) {
       return updatePack(options.home, id, locked, reservedRoots, (source, kind) => {
         if (kind === "link") assertLinkSourceOn(source);
         else assertOn(`link-source:${kind}`, "Links from this kind of source");
-      }, options.network);
+      }, options.network, approved);
     },
     setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
       const before = loadSettings(options.home);

@@ -8,6 +8,7 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadPacks } from "../src/store.ts";
+import { updateAndApply } from "./apply-update.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -488,7 +489,7 @@ for (const whole of [false, true]) test(`whatever has become of the installed sk
   engine.setPackUpdates(true);
   const source = path.join(root, "handbook");
   const library = (pack: string) => path.join(homes.packdeck, "library", pack);
-  const ways: Record<string, () => unknown> = { update: () => engine.update("handbook"), add: () => bringing.add(source), import: () => bringing.import(source) };
+  const ways: Record<string, () => unknown> = { update: () => updateAndApply(engine, "handbook"), add: () => bringing.add(source), import: () => bringing.import(source) };
   const kept = () => {
     const file = path.join(library("handbook"), "files", "skills", "api-design", "SKILL.md");
     return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "not in the library";
@@ -717,7 +718,7 @@ test("a profile that is off keeps no name from a lost library pack, so another p
   const source = path.join(root, "handbook");
   const taken = path.join(source, "skills", "pull-requests");
   const brought = path.join(library, "handbook", "files", "skills", "pull-requests", "SKILL.md");
-  const ways: Record<string, () => unknown> = { update: () => engine.update("handbook"), add: () => bringing.add(source), import: () => bringing.import(source) };
+  const ways: Record<string, () => unknown> = { update: () => updateAndApply(engine, "handbook"), add: () => bringing.add(source), import: () => bringing.import(source) };
   for (const [way, bring] of Object.entries(ways)) {
     lose(way === "update" ? ["house-rules"] : ["house-rules", "handbook"]);
     skill(taken, "pull-requests");
@@ -973,7 +974,7 @@ test("a skill put by hand into a folder a profile holds whole, under a name its 
   engine.scan();
   assert.deepEqual(engine.status().goneNames, []);
   fs.writeFileSync(path.join(source, "skills", "api-design", "SKILL.md"), `${text("api-design")}Second version.\n`);
-  return engine.update("handbook");
+  return updateAndApply(engine, "handbook");
 });
 
 // Intent: "that skill's name stays taken until it is removed from the profile, so no pack can bring a second skill under

@@ -10,6 +10,7 @@ import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { Inventory } from "../src/plugin-parts.ts";
+import { updateAndApply } from "./apply-update.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -282,7 +283,7 @@ test("Restore updates helper files for library packs, built-in agent scoped copi
   writeFile(path.join(handbookSource, "skills", "api-design", "SKILL.md"), skillText("api-design", "api v2"));
   writeFile(path.join(handbookSource, "skills", "api-design", "new-guide.md"), "new guide\n");
   writeFile(path.join(handbookSource, "skills", "api-design", "examples", "rest.md"), "rest example\n");
-  await engine.update("handbook");
+  await updateAndApply(engine, "handbook");
 
   fs.rmSync(path.join(draftSkill.directory, "old-draft.md"));
   fs.rmSync(path.join(draftSkill.directory, "old-guide.md"), { force: true });

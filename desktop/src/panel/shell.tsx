@@ -152,7 +152,7 @@ export function PanelSidebar() {
 export function ViewHead() {
   const { state, actions } = usePanel()
   const view = shownView(state)
-  if (view === "profiles" || view === "skills") return null
+  if (view === "profiles" || view === "skills" || state.updateReview) return null
   return (
     <header id="top" className="flex shrink-0 flex-wrap items-center gap-2 px-5 pt-5 pb-3 max-[700px]:px-4">
       <h1 className="mr-auto text-2xl leading-tight font-[650] tracking-tight">{VIEW_NAMES[view]}</h1>

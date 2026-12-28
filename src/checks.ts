@@ -695,8 +695,8 @@ const REACH_EXAMPLES = 5;
 // A line this long is minified or generated; the rest of it is not read.
 const REACH_LINE_CHARS = 4000;
 
-const REACH_KINDS = ["privateData", "untrustedContent", "network", "unpinned", "shell", "files"] as const;
-type ReachKind = typeof REACH_KINDS[number];
+export const REACH_KINDS = ["privateData", "untrustedContent", "network", "unpinned", "shell", "files"] as const;
+export type ReachKind = typeof REACH_KINDS[number];
 
 const PRIVATE_DATA: [RegExp, string][] = [
   [/\.ssh(?![\w-])|\bid_(?:rsa|ed25519|ecdsa|dsa)\b/, "SSH keys"],
@@ -819,6 +819,11 @@ class ReachFacts {
     }
   }
 
+  // Every different thing seen of each kind, which the card's few examples do not list.
+  whats(): Record<ReachKind, string[]> {
+    return Object.fromEntries(REACH_KINDS.map((kind) => [kind, [...new Set([...this.seen[kind]].map((key) => key.split("\0")[0]))]])) as Record<ReachKind, string[]>;
+  }
+
   card(): ReachCard {
     const group = (kind: ReachKind): ReachGroup => ({ total: this.seen[kind].size, examples: [...this.examples[kind]] });
     const card: ReachCard = {
@@ -935,6 +940,7 @@ export class Collector implements Sink {
 
 export interface ScanResult {
   reach: ReachCard;
+  reachWhats: Record<ReachKind, string[]>;
   findings: Finding[];
   truncated: number;
   switchOnBlocked: SwitchOnBlock[];
@@ -1041,7 +1047,7 @@ export function scanTree(root: string, skills: ScanSkill[], options: ScanOptions
     if (total > LIMITS.skillBytes) sink.add({ rule: "oversize", severity: "blocker", file: skills.find((item) => item.key === skill)!.folder || ".", line: null, message: `The skill holds ${total} bytes; the limit is ${LIMITS.skillBytes}.`, skill });
   }
   scanPluginParts(sink, out, texts, files.filter((file) => !file.link).map((file) => file.relative), skillOf, options.parts, label, options.step, false, options.allowPackageRunners === true);
-  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort(), reach: out.reach.card() };
+  return { findings: out.findings, truncated: out.truncated, switchOnBlocked: out.switchOnBlocked, parts: [...out.parts], partFiles: [...out.partFiles].sort(), reach: out.reach.card(), reachWhats: out.reach.whats() };
 }
 
 // Documentation and tests outside any skill describe a pack without being something an agent loads, so naming a secret

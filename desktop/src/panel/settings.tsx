@@ -12,7 +12,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
 import { harnessCapabilities, isUpdatablePack } from "./hub-shared"
 import { agentName } from "../../../src/harness-registry"
-import { request, type CliShimStatus, type TrayKeep } from "./model"
+import { packTitle, request, type CliShimStatus, type TrayKeep } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
 
@@ -250,7 +250,7 @@ function CommandLineTool() {
 }
 
 function PackUpdates() {
-  const { state, run } = usePanel()
+  const { state, run, actions } = usePanel()
   const enabled = state.data?.packUpdates === "on"
   const [id, choose] = React.useState("")
   const packs = (state.data?.packs ?? []).filter(isUpdatablePack)
@@ -269,7 +269,7 @@ function PackUpdates() {
                 <NativeSelectOption value="">Choose a pack</NativeSelectOption>
                 {packs.map((pack) => <NativeSelectOption key={pack.id} value={pack.id}>{pack.id}</NativeSelectOption>)}
               </NativeSelect>
-              <Button size="sm" disabled={state.busy || !selected} onClick={() => void run(() => request("packdeck.update", { id }), `Updating ${id}`)}>Update</Button>
+              <Button size="sm" disabled={state.busy || !selected} onClick={() => selected && actions.updatePack(selected.id, packTitle(selected))}>Update</Button>
             </div>
             {selected && <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{selected.source}{selected.commit && ` · ${selected.commit.slice(0, 12)}`}</span>}
           </> : <span className="text-xs text-muted-foreground">Add a pack from a link or folder to update it here.</span>}

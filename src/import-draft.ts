@@ -307,7 +307,7 @@ export function listTree(root: string): string[] {
   return found;
 }
 
-function findManifests(root: string, selected: string, totals?: SourceTotals): string[] {
+export function findManifests(root: string, selected: string, totals?: SourceTotals): string[] {
   const found: string[] = [];
   function visit(folder: string) {
     for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {

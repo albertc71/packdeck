@@ -24,6 +24,7 @@ import { Plugins } from "./plugins"
 import { ProfileImpact } from "./profile-impact"
 import { Live } from "./live-reply"
 import { PanelSidebar, ViewHead } from "./shell"
+import { UpdateReviewPage } from "./update-review"
 import { Library } from "./library"
 import { BottomMessage } from "./undo"
 import { SwitchOffAnyway } from "./switch-off-anyway"
@@ -252,11 +253,16 @@ function Panel() {
           <main id="content" className="flex min-h-0 min-w-0 flex-1">
             {state.busy && !state.data ? (
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
-            ) : shown === "profiles" ? <Home /> : shown === "skills" ? <Library /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
+            ) : state.updateReview ? <UpdateReviewPage pending={state.updateReview} />
+            : shown === "profiles" ? <Home /> : shown === "skills" ? <Library /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
           </main>
           {/* One panel stands beside the screen at a time: the open item, or Ask Packdeck. A failed check takes both away
               with the last library, as nothing fresh says what they show is still so. */}
-          {state.data && state.reader && !draft ? <ItemPanel><Reader /></ItemPanel> : docked && state.data ? <AskDock /> : null}
+          {/* A review takes the screen alone. The open item stays mounted beside it, out of sight, so Not now returns
+              the keyboard to the button that asked. */}
+          <div className={state.updateReview ? "hidden" : "contents"}>
+            {state.data && state.reader && !draft ? <ItemPanel><Reader /></ItemPanel> : docked && state.data ? <AskDock /> : null}
+          </div>
         </div>
         {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
         <CommandPalette />

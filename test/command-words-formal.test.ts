@@ -18,7 +18,7 @@ const MEMBER = "--pack= --skill= --hook= --agent= --mcp= --command=";
 // What README.md gives each command, and --preset, another name for --event: how many words it reads, then its flags, with
 // = after one that takes a value.
 const FORMS: Record<string, [number, string?]> = {
-  add: [1, "--skills="], update: [1], remove: [1], list: [0], scan: [0], status: [0], fingerprint: [0], routes: [0], harnesses: [0], restore: [0],
+  add: [1, "--skills="], update: [1, "--apply="], remove: [1], list: [0], scan: [0], status: [0], fingerprint: [0], routes: [0], harnesses: [0], restore: [0],
   "native-plugins": [0], instructions: [0], on: [1], off: [1], "pack on": [1], "pack off": [1],
   "profile create": [1], "profile add": [1, MEMBER], "profile remove": [1, MEMBER], "profile export": [0, "--profile= --out="], "profile import": [1, "--preview --apply --mode= --digest= --use="],
   bind: [2], "bind list": [0], "bind add": [2], "bind resolve": [1], "bind remove": [1],

@@ -28,7 +28,7 @@ function usePackCare(p: Pack | undefined) {
     // Grok Build's own skills and a pack kept in the library only cannot go into a profile whole.
     joins: !grokOnly(p) && !p.libraryOnly,
     toggle: () => actions.togglePack(p.id, !sw.checked),
-    update: () => updates ? void run(() => request("packdeck.update", { id: p.id }), `Updating ${title}`) : actions.go("settings"),
+    update: () => updates ? actions.updatePack(p.id, title) : actions.go("settings"),
     addTo: (profile: Profile) => void run(() => request("packdeck.profile.add", { name: profile.name, pack: p.id }), `Adding ${title} to ${profile.name}`),
     holds: (profile: Profile) => profile.members.some((m) => isWholePackMember(m) && m.packId === p.id),
     // The next scan lists an agent's own folder again, so removing it would change nothing.

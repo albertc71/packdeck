@@ -472,7 +472,7 @@ Packs and profiles:
 packdeck add <github-link-or-folder> [--skills <folder>]
 packdeck add builtin:packdeck-tools
 packdeck setting pack-updates on|off
-packdeck update <pack-id>
+packdeck update <pack-id> [--apply <review-sha256>]
 packdeck remove <pack>
 packdeck list
 packdeck profile create <name>
@@ -742,11 +742,15 @@ When you add or update a pack, Packdeck skips a `plugin.json` that is a link or 
 
 ### Updating a pack
 
-Updates are off by default. To update a pack, go to **Settings → Pack updates**, turn on **Allow pack updates**, choose a pack and press **Update**. From the terminal, run `packdeck setting pack-updates on` and then `packdeck update <pack-id>`. Turning updates on, adding a pack again and switching profiles never check for updates.
+Updates are off by default. To update a pack, turn on **Settings → Pack updates → Allow pack updates**, then press **Update** there or **Update pack** on the pack. From the terminal, run `packdeck setting pack-updates on` and then `packdeck update <pack-id>`. Turning updates on, adding a pack again and switching profiles never check for updates.
+
+You see what changes before anything is replaced. When the files differ, Packdeck shows the hooks and tool servers that are new, changed or gone, access the pack did not have, such as the network, new warnings, and each added, removed and changed file with its changed lines. The same checks read the saved copy and the new one, also for a pack you added directly. **Update** replaces the files; **Not now** leaves the library as it is. The command prints the same review and replaces nothing until you run it again with the value it gives, `packdeck update <pack-id> --apply <review-sha256>`. If the source or the saved copy changed in between, nothing is replaced and you get the new review.
+
+The access lines say what the checks read in the files, not what a run was seen to do. A very long file, a file that is not text and changed lines past the review's limit are named without their lines.
 
 An update reads the original folder or link again, following the branch you selected or the source's default branch. An explicit commit stays pinned. Packdeck reports the old and new commits or content fingerprints, or says the copy is current. For a Git source it compares the Git trees of the chosen skills. Changes to unrelated folders do not count as updates, but changes to plugin files the pack uses do. A pack you added directly keeps its `--skills` folders and picks up new skills inside them. A staged import keeps the chosen skills and their retained files, and does not take every new skill in the source.
 
-Before you update, turn off the profiles that use the pack and withdraw its hook and tool server approvals. An update changes the library, not agent settings. Review the new files before you approve parts and turn profiles back on. If a selected skill is missing, a file was edited locally or the fetch fails, the pack is left alone.
+Before you update, turn off the profiles that use the pack and withdraw its hook and tool server approvals. An update changes the library, not agent settings. Every hook and tool server of the updated pack waits for your yes again. If a selected skill is missing, a file was edited locally or the fetch fails, the pack is left alone.
 
 Older copies without a saved fingerprint need a matching source or a reproducible Git revision. If the older copy is a direct Git checkout, Packdeck keeps the original in backups the first time it updates it. If Packdeck cannot verify a copy, keep any local edits separately and import it again. Sources chosen by a code parser need a fresh review through Add a link or folder.
 
