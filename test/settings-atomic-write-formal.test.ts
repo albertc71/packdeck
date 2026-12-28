@@ -34,6 +34,7 @@ import { assignableSecondaryGid } from "./assignable-gid.ts";
 import { scratch as harnessScratch } from "./harness-fixture.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder } from "./scratch-folder.ts";
+import { writtenPath } from "./written-path.ts";
 
 // Intent: A program that reads an agent's settings file while Packdeck switches something finds the old text or the new
 // text, never an empty file; links stay links, and the file's mode, owner, and custom access rules are preserved across
@@ -152,22 +153,6 @@ function makeHomes(t: TestContext, createSettings = true) {
 
 function readMaybe(file: string): string | null {
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
-}
-
-// A Windows write can retain its original handle across a deny-write ACL. Match that handle to the
-// actual directory entry so the same failure injections and publication checks still observe the write.
-function writtenPath(target: fs.PathOrFileDescriptor, dirs: string[]): string | undefined {
-  if (typeof target === "string") return path.resolve(target);
-  if (typeof target !== "number") return undefined;
-  const open = fs.fstatSync(target, { bigint: true });
-  for (const dir of dirs) {
-    if (!fs.existsSync(dir)) continue;
-    for (const name of fs.readdirSync(dir)) {
-      const file = path.resolve(dir, name);
-      const entry = fs.lstatSync(file, { bigint: true });
-      if (entry.dev === open.dev && entry.ino === open.ino) return file;
-    }
-  }
 }
 
 function strayTemps(dirs: string[]): string[] {
