@@ -263,7 +263,7 @@ A hook that starts an installed program is the same hook whether your settings g
 
 - the same item in two places of your own, such as a hook in both Claude Code's settings and the Grok Build terminal's config
 - the same item in two profiles that are on
-- a hook that a pack's skill declares, which Claude Code runs beside your own copy while the skill is in use
+- a hook that a pack's skill declares, which Claude Code runs beside your own copy while the skill is in use. If the pack has since changed or dropped that hook, `--fix` takes the old one out of the plugin and `--check` says so
 - a pack's hook that names the program before its script, such as `node "${CLAUDE_PLUGIN_ROOT}/check.mjs"`, beside a hook of yours that starts the same script directly
 - an old plugin copy in Antigravity
 

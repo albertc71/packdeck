@@ -2595,6 +2595,9 @@ export function buildProfileItems(
   includeInactive = false,
   homes?: Homes,
   skillsOf: typeof inventorySkills = pluginSkills,
+  // Receives the hooks written back into each skill, apart from the items a selection works on: the writer keeps such a
+  // hook with its skill whatever the settings hold, so a selection could only claim to leave it out.
+  skillHooks?: DedupeItem[],
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
@@ -2670,7 +2673,7 @@ export function buildProfileItems(
         for (const hook of parts.hooks) {
           if (!isWhole && !selectedHookIds.has(hook.id)) continue;
           if (seenHooks.has(hook.id)) continue;
-          if (hook.inText || !approvedNow([...approvals], hook)) continue;
+          if ((hook.inText && !(skillHooks && isWhole)) || !approvedNow([...approvals], hook)) continue;
           seenHooks.add(hook.id);
           // Direct executables sit in entryPoints at launch[0]; interpreter-launched pack scripts leave
           // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
@@ -2727,7 +2730,7 @@ export function buildProfileItems(
             const program = ask ? askedProgram(hook) : null;
             const inCodex = program ? targetEntry(hook, "codex") : null;
             const codexCommand = inCodex && !("reason" in inCodex) ? String(inCodex.entry.command) : undefined;
-            items.push({
+            (hook.inText ? skillHooks! : items).push({
               id,
               kind: "hook",
               name: `${normEvent}:${normMatcher || "*"}:${normTarget}`,
@@ -2736,6 +2739,7 @@ export function buildProfileItems(
               profileName: profile.name,
               slug,
               partId: hook.id,
+              ...(hook.inText ? { skillKey: path.dirname(path.resolve(parts.root, hook.config)) } : {}),
               path: path.join(parts.root, hook.config),
               identity: { ...identity, ...(startedDirectly ? { startedDirectly } : {}) },
               targetHarnesses,
@@ -2755,8 +2759,8 @@ export function buildProfileItems(
             `profile:${slug}:hook:${hook.id}`,
             claudeEntry,
             claudeEntry?.matcher ?? "",
-            COPY_HARNESSES.filter((harness) => harness !== "antigravity"),
-            true,
+            hook.inText ? ["claude"] : COPY_HARNESSES.filter((harness) => harness !== "antigravity"),
+            !hook.inText,
           );
           // Antigravity's hooks.json holds only what targetEntry writes there, with Antigravity's tool names and no
           // matcher outside grouped tool events, so hooks Packdeck leaves out for Antigravity never produce omissions.
@@ -3388,7 +3392,7 @@ function scanPublishedPluginForHarness(
 
 function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean): string {
   const what = `${pub.kind} ${pub.name}`;
-  if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} declares ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; Packdeck leaves both in place`;
+  if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} ${writtenAgain ? "declares" : "still declares"} ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; ${writtenAgain ? "Packdeck leaves both in place" : "run packdeck dedupe --fix to regenerate"}`;
   if (twin.sourceKind === "root") {
     if (writtenAgain && harness !== "antigravity") return `${installedInCodex ? `The copy of ${pub.slug} installed in Codex` : `Published plugin ${pub.slug}`} carries ${what}, which ${harness} also loads from ${twin.root}; Packdeck leaves both in place`;
     if (installedInCodex) return `The copy of ${pub.slug} installed in Codex still carries ${what} while Codex also loads it from ${twin.root}; run packdeck dedupe --fix to install the plugin again`;
@@ -3423,7 +3427,8 @@ export function runDedupeCheck(
   // with the same homes, and an absent agent has no settings that could change what it finds.
   const { items: rootItems, warnings, grokCompat } = scanRootItems(registered, home, grokMode);
   if (switchesError) warnings.push({ code: "unreadable-path", path: path.join(home, SWITCHES_FILE), message: switchesError });
-  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes);
+  const skillHooks: DedupeItem[] = [];
+  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes, pluginSkills, skillHooks);
 
   const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings);
 
@@ -3463,6 +3468,13 @@ export function runDedupeCheck(
       });
       selection.publishedSkills = publishedItems.flatMap((item) => item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" && !commandSkills.has(normalizePath(item.path)) ? [item.name] : []);
       const loadedHooks: DedupeItem[] = [];
+      const startsSame = (hook: DedupeItem, item: DedupeItem) => sameContentIn(copyHarness, item, hook) ||
+        (hook.identity.startedDirectly !== undefined && !hook.asksFirst && identityIn(copyHarness, item).sha256 === hook.identity.startedDirectly);
+      // What --fix writes back into the skills it keeps, each with the skill's folder in the plugin.
+      const writtenBack = skillHooks.flatMap((hook) => {
+        const skill = selection.emittedProfileItems.find((item) => item.kind === "skill" && item.slug === hook.slug && item.skillKey === hook.skillKey);
+        return skill ? [{ hook, folder: skillLinkName(skill.name) }] : [];
+      });
       // A skill's own hooks come last and never join loadedHooks: they run while their skill is in use, beside every
       // hook that always runs but not beside another skill's.
       for (const pub of [...publishedItems.filter((item) => !item.declaredBySkill), ...publishedItems.filter((item) => item.declaredBySkill)]) {
@@ -3478,13 +3490,7 @@ export function runDedupeCheck(
         const standby = pub.asksFirst ? undefined : planned;
         // Like the Hooks list, this counts a settings hook with a condition or an option that may keep it from running.
         // Only a copy that would stand by for it needs to know that it always runs.
-        const { startedDirectly } = pub.identity;
-        const matches = (item: DedupeItem) => sameContentIn(copyHarness, item, pub) || item.id === standby?.coveredBy ||
-          (startedDirectly !== undefined && !pub.asksFirst && identityIn(copyHarness, item).sha256 === startedDirectly);
-        // Regenerating the plugin writes the same start again unless the pack's hook will stand by or is no longer written.
-        const writtenAgain = startedDirectly !== undefined && !standby && selection.emittedProfileItems.some((item) =>
-          item.slug === pub.slug && item.identity.startedDirectly === startedDirectly &&
-          !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId));
+        const matches = (item: DedupeItem) => startsSame(pub, item) || item.id === standby?.coveredBy;
         const rootMatch = selection.activeItems.find(
           (active) => active.kind === pub.kind && (sameRealPath(active.identity.realPath, pub.identity.realPath) || matches(active)),
         );
@@ -3495,6 +3501,24 @@ export function runDedupeCheck(
         if (pub.kind === "hook" && !pub.declaredBySkill) loadedHooks.push(pub);
         const twin = rootMatch ?? loadedMatch;
         if (!twin) continue;
+        const { startedDirectly } = pub.identity;
+        let writtenAgain: boolean;
+        if (pub.declaredBySkill) {
+          // The folder keeps the name the library has for the skill, while its text may give another one by now.
+          const holder = path.basename(path.dirname(pub.path));
+          const at = writtenBack.findIndex(({ hook, folder }) => hook.slug === pub.slug && folder === holder && (rootMatch
+            ? startsSame(hook, rootMatch)
+            // A copy in a plugin stays only if that one is written again too.
+            : hook.name === pub.name && selection.emittedProfileItems.some((item) => sameContentIn(copyHarness, item, hook))));
+          writtenAgain = at >= 0;
+          // A skill can declare one hook twice, and one written back keeps only one of the two.
+          if (writtenAgain) writtenBack.splice(at, 1);
+        } else {
+          // Regenerating the plugin writes the same start again unless the pack's hook will stand by or is no longer written.
+          writtenAgain = startedDirectly !== undefined && !standby && selection.emittedProfileItems.some((item) =>
+            item.slug === pub.slug && item.identity.startedDirectly === startedDirectly &&
+            !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId));
+        }
         selection.activeDuplicates.push({
           classification: "active-duplicate",
           harness: copyHarness,
