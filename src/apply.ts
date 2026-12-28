@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
-import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
+import { buildApplyDedupePlan, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
@@ -25,7 +25,7 @@ import { skillsKeptByPlugins } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settings-access.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
 
 const GROK_NAME = agentName("grok");
@@ -259,6 +259,8 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
   const state = loadState(home);
   const report = { clashes: clashes(home), effects: ["Codex: start a new session"], commands: [] };
   return settingsTransaction(home, options, (writeOptions) => {
+    // No profile is written here, which would record the agents' own copies again. The setting reaches a link to the skill too.
+    rememberCopies(state, (state.installedCopies ?? []).map((copy) => [copy.path, copy.realPath].includes(path.dirname(skillMd)) ? { ...copy, loadedBy: copy.loadedBy.filter((agent) => agent !== "codex") } : copy));
     editOwned(home, state, file, writeOptions, (text, place) => {
       if (skillsConfigValue(text, skillMd) === "false") throw new PackdeckError("the suggested skill is already switched off in Codex");
       return rememberSkillsConfig(state, place, text, skillMd, false);
@@ -362,6 +364,7 @@ export function apply(
     ];
     settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs, readIf, settingsEdit);
+      rememberCopies(state, dedupePlan.installed);
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => editOwned(home, state, file, writeOptions, mutate, confirm, agent);
       if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
         releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
@@ -924,6 +927,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   // or was run by Packdeck 0.3.0 or earlier.
   const claudeHomes = new Set([placeKey(options.homes.claude), ...declaring(), ...claudePlugins.keys()]);
   settingsTransaction(home, options, (writeOptions) => {
+    // Restore may switch one of an agent's own copies on or off, and only the next switch reads them all again.
+    rememberCopies(state, copiesOutOfSight(home, options.homes, state.installedCopies));
+    saveState(home, state);
     const moved: StateFile["files"] = {};
     for (const [key, journal] of Object.entries(state.files)) {
       // The caller names the folder once for everything in it.
@@ -1606,6 +1612,7 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
       }
       for (const book of kept) restored.files[book.path] = book;
       if (kept.length > 0) restored.agentHomes = now.agentHomes;
+      if (left.size > 0) rememberCopies(restored, loadedBothWays(restored.installedCopies, now.installedCopies));
       saveState(home, restored);
     }
     const files = [...left.keys()].join(", ");
@@ -6238,6 +6245,18 @@ export function keepStoppedWrite(home: string, options: ApplyOptions, book: File
 function rememberHomes(state: StateFile, homes: Homes): void {
   const add = (list: string[] = [], item: string) => (!isFolder(item) || list.includes(placeKey(item)) ? list : [...list, placeKey(item)]);
   state.agentHomes = { codex: add(state.agentHomes?.codex, homes.codex), gemini: add(state.agentHomes?.gemini, homes.gemini), grok: add(state.agentHomes?.grok, homes.grok), claude: add(state.agentHomes?.claude, homes.claude) };
+}
+
+function rememberCopies(state: StateFile, installed: InstalledCopy[]): void {
+  if (installed.length > 0) state.installedCopies = installed;
+  else delete state.installedCopies;
+}
+
+// Settings a rollback had to leave as the change wrote them can have a copy off that was on before, or the reverse for
+// settings the change never reached. So an agent counts as loading a copy only if it did before and would have after.
+function loadedBothWays(before: InstalledCopy[] = [], after: InstalledCopy[] = []): InstalledCopy[] {
+  const loaders = new Map(after.map((copy) => [`${copy.kind}\0${copy.path}`, copy.loadedBy]));
+  return before.map((copy) => ({ ...copy, loadedBy: copy.loadedBy.filter((agent) => loaders.get(`${copy.kind}\0${copy.path}`)?.includes(agent)) }));
 }
 
 // Two spellings of one file, such as a relative and an absolute path, by the identity the file system gives it.

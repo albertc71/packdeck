@@ -1208,7 +1208,9 @@ function journalView(file: string): { digest: string; reversible: string } | nul
     const text = bytes.toString("utf8");
     const state = JSON.parse(text) as StateFile;
     if (!bytes.equals(Buffer.from(JSON.stringify(state, null, 2) + "\n"))) return null;
-    const { antigravityCopies, files, ...rest } = state;
+    // A later switch reads the agents' own copies again, so a skill the person installed since the set is no reason to
+    // refuse Undo.
+    const { antigravityCopies, installedCopies, files, ...rest } = state;
     const clean = Object.fromEntries(Object.entries(files).flatMap(([place, book]) => {
       const { codexInstalls, codexCopies, ...owned } = book;
       return codexInstalls?.length && owned.entries.length === 0 ? [] : [[place, owned]];
