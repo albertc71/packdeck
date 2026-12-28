@@ -43,20 +43,28 @@ test("Test Run says that a hook cannot block Codex Interrupt, also beside a save
   await press("Hooks", at('[data-focus-key="hub-tab:hooks"]'));
   assert.deepEqual(await testRun("Interrupt"), { badge: "Deny · does not block", cannotBlock: "A hook cannot block Interrupt in Codex." });
 
-  const name = guardrails()!.querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!;
-  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(name, "Freeze deploys");
-  name.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-  const expected = guardrails()!.querySelector<HTMLSelectElement>('[aria-label="Expected decision"]')!;
-  Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, "value")!.set!.call(expected, "deny");
-  expected.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
-  await press("Save case", guardrailButton("Save case"));
+  const choose = (field: HTMLInputElement | HTMLSelectElement, value: string) => {
+    const kind = field.tagName === "SELECT" ? dom.window.HTMLSelectElement : dom.window.HTMLInputElement;
+    Object.getOwnPropertyDescriptor(kind.prototype, "value")!.set!.call(field, value);
+    field.dispatchEvent(new dom.window.Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+  };
+  const saveDeny = async (name: string, saved: number) => {
+    choose(guardrails()!.querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!, name);
+    choose(guardrails()!.querySelector<HTMLSelectElement>('[aria-label="Expected decision"]')!, "deny");
+    await press("Save case", guardrailButton("Save case"));
+    await waitForDom(doc, `the saved case ${name}`, () => guardrails()!.querySelectorAll('button[aria-label^="Remove "]').length === saved);
+  };
+  await saveDeny("Freeze interrupts", 1);
+  choose(doc.querySelector<HTMLSelectElement>('[aria-label="Event preset"]')!, "PreToolUse");
+  await saveDeny("Freeze commands", 2);
   await press("Preview saved cases", guardrailButton("Preview saved cases"));
   await press("Verify saved cases", guardrailButton("Verify saved cases"));
   const results = () => doc.querySelectorAll('ul[aria-label="Guardrail results"] li');
   await waitForDom(doc, "the guardrail results", () => results().length);
-  assert.deepEqual([...results()].map((row) => row.textContent), [
-    "PassFreeze deploys · Expected deny, observed deny",
-    "A hook cannot block Interrupt in Codex.",
+  // Both cases pass alike, so only the sentence in a case's own row tells which of them cannot block.
+  assert.deepEqual([...results()].map((row) => [...row.querySelectorAll("p")].map((line) => line.textContent)), [
+    ["Freeze interrupts · Expected deny, observed deny", "A hook cannot block Interrupt in Codex."],
+    ["Freeze commands · Expected deny, observed deny"],
   ]);
 
   await press("Close inspector", at('button[aria-label="Close inspector"]'));

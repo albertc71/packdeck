@@ -152,14 +152,16 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
         </section>
       ) : null}
       {results ? (
-        <ul aria-label="Guardrail results" aria-live="polite" className="flex flex-col gap-1">
+        <ul aria-label="Guardrail results" aria-live="polite" className="flex flex-col gap-2">
           {results.map((result) => (
-            <li key={result.id} className="flex flex-wrap items-center gap-2">
+            <li key={result.id} className="flex items-baseline gap-2">
               <Badge variant={result.passed ? "success" : "destructive"}>{result.passed ? "Pass" : "Fail"}</Badge>
-              <span>{result.name} · Expected {result.expect}, observed {result.actual}</span>
+              <div className="min-w-0">
+                <p>{result.name} · Expected {result.expect}, observed {result.actual}</p>
+                {result.blockNote ? <p className="font-semibold">{result.blockNote}</p> : null}
+              </div>
             </li>
           ))}
-          {[...new Set(results.flatMap((result) => result.blockNote ?? []))].map((note) => <li key={note} className="font-semibold">{note}</li>)}
         </ul>
       ) : null}
     </section>
