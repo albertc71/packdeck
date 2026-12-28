@@ -100,6 +100,34 @@ test("packdeck opens a profile in Codex through a profile file it owns, and Rest
   assert.equal(fs.existsSync(codexFile), false);
 });
 
+// An off profile's edits publish nothing, so Codex's copy and the published plugin can agree and both be old.
+test("Codex is refused while its copy is older than the profile, and opens once the profile has been on again", async (t) => {
+  const { skill, engine, pack, open, codexFile } = setup(t);
+  engine.on("writing");
+  engine.off("writing");
+  const refused = async (change: string) => {
+    const { status, stderr } = await open("codex");
+    assert.equal(status, 1, change);
+    assert.match(stderr, /Turn writing on once/, change);
+    assert.equal(fs.existsSync(codexFile), false, change);
+  };
+  const current = async (change: string) => {
+    engine.on("writing");
+    engine.off("writing");
+    assert.equal((await open("codex")).status, 0, change);
+    fs.rmSync(codexFile);
+  };
+
+  fs.appendFileSync(path.join(pack.skills[0].directory, "SKILL.md"), "\nNew words.\n");
+  await refused("a skill's file was edited");
+  await current("a skill's file was edited");
+
+  skill("more-pack/skills/beta");
+  engine.addToProfile("writing", engine.add(path.join(path.dirname(path.dirname(codexFile)), "more-pack"), []).id);
+  await refused("a pack was added to the profile");
+  await current("a pack was added to the profile");
+});
+
 test("packdeck leaves a Codex profile file it did not write", async (t) => {
   const { open, codexFile, engine } = setup(t);
   engine.on("writing");
