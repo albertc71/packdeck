@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { shellVariables } from "../src/hook-home.ts";
 import {
   computeLoadout,
   computeProfileImpact,
@@ -15,7 +18,8 @@ import {
 } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
-import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { antigravityMatcher } from "../src/plugin-parts.ts";
+import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // Deterministic Mulberry32 PRNG for reproducible property checks (no external dependency).
@@ -712,4 +716,414 @@ test("bounded check: Antigravity Loadout handles grouped tool events, bare Sessi
     }
   }
   assert.equal(checked, 4 * cases.length);
+});
+
+// Intent: Loadout treats a hook command written with ~/ and with the same full path as one command, as applying a
+// profile does on macOS and Linux, so it reports the repeat.
+// Rule: on macOS and Linux, for two active command hooks of the same agent sharing normalized event and comparable
+// matcher, Loadout marks the second Duplicate exactly when POSIX sh expands their words to the same program and
+// arguments (within Packdeck's supported literal/home forms: unquoted ~ and ~/, shell-expanded $HOME/${HOME}, and
+// POSIX quotes), and keeps them separate for quoted/escaped tildes, explicit args lists, ~name, option values like
+// --out=~/..., distinct arguments, or distinct programs, without modifying any settings file.
+test("bounded check: Loadout reports a hook repeat across ~/ and full-path spellings exactly when POSIX sh passes the same words (2 homes, 22 spellings, settings/profile/workspace/program pairs)", { skip: process.platform === "win32" && "asks macOS or Linux /bin/sh directly" }, (t) => {
+  const quotePosix = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+  const digest = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+
+  type Candidate = { label: string; command: string; args?: string[]; refArg: (home: string) => string };
+  const rel = ".claude/hooks/notes.txt";
+  const candidates: Candidate[] = [
+    { label: "unquoted ~/", command: `echo ~/${rel}`, refArg: (h) => `${h}/${rel}` },
+    { label: "unquoted ~/ + double-quoted rest", command: `echo ~/"${rel}"`, refArg: (h) => `${h}/${rel}` },
+    { label: "unquoted ~/ + single-quoted rest", command: `echo ~/'${rel}'`, refArg: (h) => `${h}/${rel}` },
+    { label: "bare ~", command: "echo ~", refArg: (h) => h },
+    { label: "double-quoted ~/", command: `echo "~/${rel}"`, refArg: (h) => `${h}/${rel}` },
+    { label: "single-quoted ~/", command: `echo '~/${rel}'`, refArg: (h) => `${h}/${rel}` },
+    { label: "empty-quoted prefix before ~/", command: `echo ""~/${rel}`, refArg: (h) => `${h}/${rel}` },
+    { label: "tilde before quoted slash", command: `echo ~"/${rel}"`, refArg: (h) => `${h}/${rel}` },
+    { label: "escaped tilde", command: `echo \\~/${rel}`, refArg: (h) => `${h}/${rel}` },
+    { label: "other user ~other/", command: `echo ~other/${rel}`, refArg: (h) => `${h}/${rel}` },
+    { label: "option value --out=~/", command: `echo --out=~/${rel}`, refArg: (h) => `--out=${h}/${rel}` },
+    { label: "bare $HOME/", command: `echo $HOME/${rel}`, refArg: (h) => `${h}/${rel}` },
+    { label: "double-quoted $HOME/", command: `echo "$HOME/${rel}"`, refArg: (h) => `${h}/${rel}` },
+    { label: "double-quoted $HOME + bare rest", command: `echo "$HOME"/${rel}`, refArg: (h) => `${h}/${rel}` },
+    { label: "single-quoted $HOME/", command: `echo '$HOME/${rel}'`, refArg: (h) => `${h}/${rel}` },
+    { label: "bare ${HOME}/", command: `echo \${HOME}/${rel}`, refArg: (h) => `${h}/${rel}` },
+    { label: "double-quoted ${HOME}/", command: `echo "\${HOME}/${rel}"`, refArg: (h) => `${h}/${rel}` },
+    { label: "single-quoted ${HOME}/", command: `echo '\${HOME}/${rel}'`, refArg: (h) => `${h}/${rel}` },
+    { label: "wrong variable $HOMES/", command: `echo $HOMES/${rel}`, refArg: (h) => `${h}/${rel}` },
+    { label: "explicit args list with ~/", command: "echo", args: [`~/${rel}`], refArg: (h) => `${h}/${rel}` },
+    { label: "distinct subpath", command: "echo ~/.claude/hooks/other.txt", refArg: (h) => `${h}/${rel}` },
+    { label: "extra flag", command: `echo ~/${rel} --extra`, refArg: (h) => `${h}/${rel}` },
+  ];
+
+  // Independent oracle: ask /bin/sh directly what words each spelling passes, rather than calling the reader under test.
+  const shWords = (home: string, candidate: Candidate): string[] => {
+    if (candidate.args) return [candidate.command, ...candidate.args];
+    const probe = candidate.command.replace(/^echo\b/, 'printf "%s\\0" echo');
+    const res = spawnSync("/bin/sh", ["-c", probe], {
+      env: { HOME: home, PATH: "/usr/bin:/bin" },
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, `sh failed on ${candidate.command}: ${res.stderr}`);
+    return res.stdout.split("\0").slice(0, -1);
+  };
+
+  let checkedSettings = 0;
+  let checkedMatches = 0;
+  for (const homeName of ["plain", "First $& O'Last"]) {
+    const root = scratchFolder(t, "packdeck-loadout-tilde-");
+    const home = path.join(root, homeName);
+    const bin = path.join(root, "bin");
+    for (const name of ["echo", "sh", "true"]) writeExecutableStandIn(bin, name);
+    restoreLoadoutPath();
+    const restorePath = scopeExecutableSearch(bin);
+    const restoreHome = scopeHomeFolder(home);
+    restoreLoadoutPath = () => {
+      restoreHome();
+      restorePath();
+      restoreLoadoutPath = () => {};
+    };
+    t.after(() => restoreLoadoutPath());
+
+    const homes = defaultHomes(home);
+    for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+    const write = (file: string, text: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text, "utf8");
+    };
+
+    const claudeSettings = path.join(homes.claude, "settings.json");
+    const claudeLocal = path.join(homes.claude, "settings.local.json");
+    write(
+      claudeSettings,
+      JSON.stringify({
+        hooks: {
+          PreToolUse: candidates.map((c, idx) => ({
+            matcher: `Case${idx}`,
+            hooks: [{ type: "command", command: c.command, ...(c.args ? { args: c.args } : {}) }],
+          })),
+        },
+      }, null, 2),
+    );
+    write(
+      claudeLocal,
+      JSON.stringify({
+        hooks: {
+          PreToolUse: candidates.map((c, idx) => ({
+            matcher: `Case${idx}`,
+            hooks: [{ type: "command", command: `echo ${quotePosix(c.refArg(home))}` }],
+          })),
+        },
+      }, null, 2),
+    );
+
+    const codexHooks = path.join(homes.codex, "hooks.json");
+    write(
+      codexHooks,
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { matcher: "Bash", hooks: [{ type: "command", command: `sh ~/${rel} --strict` }, { type: "command", command: `sh ${quotePosix(`${home}/${rel}`)} --strict` }] },
+            { matcher: "Read", hooks: [{ type: "command", command: `~/${rel} --strict` }, { type: "command", command: `${quotePosix(`${home}/${rel}`)} --strict` }] },
+            // Distinct stand-in programs share identical bytes, so command identity must stay keyed by program path.
+            { matcher: "Glob", hooks: [{ type: "command", command: `${quotePosix(path.join(bin, "echo"))} ~/${rel}` }, { type: "command", command: `${quotePosix(path.join(bin, "true"))} ${quotePosix(`${home}/${rel}`)}` }] },
+          ],
+        },
+      }, null, 2),
+    );
+    const agyHooks = path.join(homes.gemini, "hooks.json");
+    write(
+      agyHooks,
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { matcher: "run_command", hooks: [{ type: "command", command: `echo ~/${rel}` }, { type: "command", command: `echo ${quotePosix(`${home}/${rel}`)}` }] },
+            { matcher: "view_file", hooks: [{ type: "command", command: `echo '~/${rel}'` }, { type: "command", command: `echo ${quotePosix(`${home}/${rel}`)}` }] },
+          ],
+        },
+      }, null, 2),
+    );
+    const grokConfig = path.join(homes.grok, "config.toml");
+    write(
+      grokConfig,
+      [
+        "[[hooks.PreToolUse]]",
+        'matcher = "Write"',
+        `command = ${JSON.stringify(`echo ~/${rel}`)}`,
+        "",
+        "[[hooks.PreToolUse]]",
+        'matcher = "Write"',
+        `command = ${JSON.stringify(`echo ${quotePosix(`${home}/${rel}`)}`)}`,
+        "",
+      ].join("\n"),
+    );
+    const workspace = path.join(root, "workspace");
+    const wsClaude = path.join(workspace, ".claude", "settings.json");
+    write(
+      wsClaude,
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { matcher: "WsTilde", hooks: [{ type: "command", command: `echo ~/${rel}` }] },
+            { matcher: "WsQuoted", hooks: [{ type: "command", command: `echo '~/${rel}'` }] },
+          ],
+        },
+      }, null, 2),
+    );
+    const localDoc = JSON.parse(fs.readFileSync(claudeLocal, "utf8")) as { hooks: { PreToolUse: unknown[] } };
+    localDoc.hooks.PreToolUse.push(
+      { matcher: "WsTilde", hooks: [{ type: "command", command: `echo ${quotePosix(`${home}/${rel}`)}` }] },
+      { matcher: "WsQuoted", hooks: [{ type: "command", command: `echo ${quotePosix(`${home}/${rel}`)}` }] },
+    );
+    write(claudeLocal, JSON.stringify(localDoc, null, 2));
+
+    const tracked = [claudeSettings, claudeLocal, codexHooks, agyHooks, grokConfig, wsClaude];
+    const beforeHashes = tracked.map(digest);
+
+    const report = computeLoadout(homes, homes.packdeck, { workspaceDir: workspace });
+    assert.deepEqual(tracked.map(digest), beforeHashes, `computeLoadout must not modify settings (${homeName})`);
+
+    const claude = report.agents.find((a) => a.harness === "claude")!;
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const c = candidates[idx];
+      const actualWords = shWords(home, c);
+      const expectedDup = actualWords.length === 2 && actualWords[0] === "echo" && actualWords[1] === c.refArg(home);
+      const rows = claude.entries.filter((e) => e.kind === "hook" && e.matcher === `Case${idx}`);
+      assert.equal(rows.length, 2, `${homeName} / ${c.label}: expected 2 rows`);
+      const resolutions = rows.map((r) => r.resolution).sort();
+      assert.deepEqual(
+        resolutions,
+        expectedDup ? ["active", "duplicate"] : ["active", "active"],
+        `${homeName} / ${c.label} (${c.command})`,
+      );
+      checkedSettings++;
+      if (expectedDup) checkedMatches++;
+    }
+
+    assert.deepEqual(
+      claude.entries.filter((e) => e.kind === "hook" && e.matcher === "WsTilde").map((e) => e.resolution).sort(),
+      ["active", "duplicate"],
+      `${homeName} workspace ~/ vs installed full path`,
+    );
+    assert.deepEqual(
+      claude.entries.filter((e) => e.kind === "hook" && e.matcher === "WsQuoted").map((e) => e.resolution).sort(),
+      ["active", "active"],
+      `${homeName} workspace quoted tilde must stay separate`,
+    );
+
+    const codex = report.agents.find((a) => a.harness === "codex")!;
+    assert.deepEqual(codex.entries.filter((e) => e.matcher === "Bash").map((e) => e.resolution).sort(), ["active", "duplicate"], `${homeName} codex sh ~/`);
+    assert.deepEqual(codex.entries.filter((e) => e.matcher === "Read").map((e) => e.resolution).sort(), ["active", "duplicate"], `${homeName} codex program ~/`);
+    assert.deepEqual(codex.entries.filter((e) => e.matcher === "Glob").map((e) => e.resolution).sort(), ["active", "active"], `${homeName} codex distinct programs`);
+
+    const agy = report.agents.find((a) => a.harness === "antigravity")!;
+    assert.deepEqual(agy.entries.filter((e) => e.matcher === "run_command").map((e) => e.resolution).sort(), ["active", "duplicate"], `${homeName} antigravity ~/`);
+    assert.deepEqual(agy.entries.filter((e) => e.matcher === "view_file").map((e) => e.resolution).sort(), ["active", "active"], `${homeName} antigravity quoted ~/`);
+
+    const grok = report.agents.find((a) => a.harness === "grok")!;
+    assert.deepEqual(grok.entries.filter((e) => e.matcher === "Write").map((e) => e.resolution).sort(), ["active", "duplicate"], `${homeName} grok toml ~/`);
+  }
+
+  // Plain home matches 9 of 22 (4 tilde + 5 $HOME/${HOME}); spaced home splits bare $HOME/${HOME}, matching 7 of 22.
+  assert.deepEqual([checkedSettings, checkedMatches], [2 * 22, 9 + 7]);
+
+  // Pack hooks refuse literal $ in raw command strings, so full-path pack tests use a spaced apostrophe home without $.
+  for (const homeName of ["plain", "First O'Last"]) {
+    const root = scratchFolder(t, "packdeck-loadout-tilde-profile-");
+    const home = path.join(root, homeName);
+    const bin = path.join(root, "bin");
+    for (const name of ["echo", "sh"]) writeExecutableStandIn(bin, name);
+    restoreLoadoutPath();
+    const restorePath = scopeExecutableSearch(bin);
+    const restoreHome = scopeHomeFolder(home);
+    restoreLoadoutPath = () => {
+      restoreHome();
+      restorePath();
+      restoreLoadoutPath = () => {};
+    };
+    t.after(() => restoreLoadoutPath());
+
+    const homes = defaultHomes(home);
+    for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+    const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
+    const write = (file: string, text: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text, "utf8");
+    };
+
+    const fullPath = `${home}/notes.txt`;
+    // Pack hooks refuse unquoted backslashes, so quote an apostrophe with '"'"' rather than '\''.
+    const fullQuoted = `'${fullPath.replaceAll("'", `'"'"'`)}'`;
+    const guardScript = "#!/bin/sh\nexit 0\n";
+    const packDir = path.join(root, "guard");
+    write(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+    write(path.join(packDir, "hooks", "guard.sh"), guardScript);
+    write(
+      path.join(packDir, "hooks", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { matcher: "Bash", hooks: [{ type: "command", command: `echo ${fullQuoted}` }] },
+            { matcher: "Write", hooks: [{ type: "command", command: "echo ~/notes.txt" }] },
+            { matcher: "Read", hooks: [{ type: "command", command: "echo '~/notes.txt'" }] },
+            { matcher: "Grep", hooks: [{ type: "command", command: "echo ~/other.txt" }] },
+            {
+              matcher: "Task",
+              hooks: [
+                { type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" "a b"' },
+                { type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" a b' },
+              ],
+            },
+            { matcher: "Glob", hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" --strict' }] },
+            { matcher: "WebFetch", hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" ~/notes.txt' }] },
+          ],
+        },
+      }, null, 2),
+    );
+    const twinDir = path.join(root, "twin");
+    write(path.join(twinDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "twin", version: "1.0.0" }));
+    write(path.join(twinDir, "hooks", "guard.sh"), guardScript);
+    write(
+      path.join(twinDir, "hooks", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { matcher: "Glob", hooks: [{ type: "command", command: 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" --strict' }] },
+            { matcher: "WebFetch", hooks: [{ type: "command", command: `sh "\${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" ${fullQuoted}` }] },
+          ],
+        },
+      }, null, 2),
+    );
+    const added = panel["packdeck.add"]({ source: packDir, folders: [] }) as { id: string };
+    const addedTwin = panel["packdeck.add"]({ source: twinDir, folders: [] }) as { id: string };
+    for (const h of panel["packdeck.hooks.list"]({ sourceKind: "library" })) {
+      panel["packdeck.part.allow"]({ id: h.id, hash: h.approvalHash! });
+    }
+    panel["packdeck.profile.create"]({ name: "Work" });
+    panel["packdeck.profile.add"]({ name: "Work", pack: added.id });
+    panel["packdeck.profile.add"]({ name: "Work", pack: addedTwin.id });
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+    const installedDoc = (translateAgy = false) => ({
+      hooks: {
+        PreToolUse: [
+          { matcher: translateAgy ? antigravityMatcher("Bash")! : "Bash", hooks: [{ type: "command", command: "echo ~/notes.txt" }] },
+          { matcher: translateAgy ? antigravityMatcher("Write")! : "Write", hooks: [{ type: "command", command: `echo ${fullQuoted}` }] },
+          { matcher: translateAgy ? antigravityMatcher("Read")! : "Read", hooks: [{ type: "command", command: `echo ${fullQuoted}` }] },
+          { matcher: translateAgy ? antigravityMatcher("Grep")! : "Grep", hooks: [{ type: "command", command: `echo ${fullQuoted}` }] },
+        ],
+      },
+    });
+    write(path.join(homes.claude, "settings.json"), JSON.stringify(installedDoc(false), null, 2));
+    write(path.join(homes.codex, "hooks.json"), JSON.stringify(installedDoc(false), null, 2));
+    write(path.join(homes.gemini, "hooks.json"), JSON.stringify(installedDoc(true), null, 2));
+
+    const report = computeLoadout(homes, homes.packdeck);
+    for (const harness of ["claude", "codex", "grok"] as const) {
+      const agent = report.agents.find((a) => a.harness === harness)!;
+      assert.equal(agent.entries.find((e) => e.scope === "profile" && e.matcher === "Bash")?.resolution, "duplicate", `${homeName} / ${harness}: installed ~/ vs pack full`);
+      assert.equal(agent.entries.find((e) => e.scope === "profile" && e.matcher === "Write")?.resolution, "duplicate", `${homeName} / ${harness}: installed full vs pack ~/`);
+      assert.equal(agent.entries.find((e) => e.scope === "profile" && e.matcher === "Read")?.resolution, "active", `${homeName} / ${harness}: pack quoted ~/ vs installed full`);
+      assert.equal(agent.entries.find((e) => e.scope === "profile" && e.matcher === "Grep")?.resolution, "active", `${homeName} / ${harness}: distinct argument`);
+      assert.deepEqual(
+        {
+          Task: agent.entries.filter((e) => e.scope === "profile" && e.matcher === "Task").map((e) => e.resolution).sort(),
+          Glob: agent.entries.filter((e) => e.scope === "profile" && e.matcher === "Glob").map((e) => e.resolution).sort(),
+          WebFetch: agent.entries.filter((e) => e.scope === "profile" && e.matcher === "WebFetch").map((e) => e.resolution).sort(),
+        },
+        {
+          Task: ["active", "active"],
+          Glob: ["active", "duplicate"],
+          WebFetch: ["active", "duplicate"],
+        },
+        `${homeName} / ${harness}: pack script "a b" vs a b stays separate while same pack script across two packs reports Duplicate`,
+      );
+      assert.equal(agent.totals.duplicate, 4, `${homeName} / ${harness}: expected 4 duplicates (Bash, Write, Glob, WebFetch)`);
+    }
+
+    const agy = report.agents.find((a) => a.harness === "antigravity")!;
+    assert.deepEqual(
+      agy.entries.filter((e) => e.scope === "profile" && e.matcher === "find_by_name").map((e) => e.resolution).sort(),
+      ["active", "duplicate"],
+      `${homeName} / antigravity: same pack script across two packs must report Duplicate`,
+    );
+    if (homeName === "plain") {
+      // Plain home has no spaces so Antigravity writes Bash, Write, Grep, Glob, WebFetch and unquoted Task.
+      assert.equal(agy.totals.duplicate, 4, "plain / antigravity: Bash, Write, Glob and WebFetch match via Antigravity tool names");
+      assert.equal(agy.entries.find((e) => e.scope === "profile" && e.matcher === "run_command")?.resolution, "duplicate");
+      assert.equal(agy.entries.find((e) => e.scope === "profile" && e.matcher === "write_to_file|write_file")?.resolution, "duplicate");
+      assert.equal(agy.entries.find((e) => e.scope === "profile" && e.matcher === "grep_search")?.resolution, "active");
+      assert.deepEqual(
+        agy.entries.filter((e) => e.scope === "profile" && e.matcher === "read_url_content").map((e) => e.resolution).sort(),
+        ["active", "duplicate"],
+      );
+    } else {
+      // Spaced home requires quoting on home-path hooks, leaving only unquoted Glob (2) and unquoted Task (1).
+      assert.equal(agy.totals.duplicate, 1, "spaced / antigravity: only unquoted Glob script duplicates");
+      assert.equal(agy.entries.filter((e) => e.scope === "profile").length, 3, "spaced / antigravity skips quoted commands");
+    }
+  }
+});
+
+// Intent: Loadout follows readHookHome's platform rule on Windows too, expanding ~/ only for Claude Code hooks
+// when Git Bash is confirmed and keeping Grok Build and PowerShell separate.
+test("Loadout respects Windows shell home rules through homes.windowsEnv", (t) => {
+  const root = scratchFolder(t, "packdeck-loadout-win-tilde-");
+  const home = path.join(root, "First Last");
+  const bin = path.join(root, "bin");
+  writeExecutableStandIn(bin, "echo");
+  restoreLoadoutPath();
+  const restorePath = scopeExecutableSearch(bin);
+  restoreLoadoutPath = () => {
+    restorePath();
+    restoreLoadoutPath = () => {};
+  };
+  t.after(() => restoreLoadoutPath());
+
+  const gitBash = path.join(root, "Git", "bin", "bash.exe");
+  const gitExe = path.join(root, "Git", "cmd", "git.exe");
+  for (const file of [gitBash, gitExe]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "", "utf8");
+  }
+  const drive = path.parse(home).root.replace(/[\\/]$/, "");
+  const baseWinEnv = { HOMEDRIVE: drive || "/", HOMEPATH: home.slice(drive.length || 1), USERPROFILE: home };
+  const fullPosix = `${home.replaceAll("\\", "/")}/notes.txt`;
+
+  for (const hasGitBash of [false, true]) {
+    const winEnv = shellVariables(hasGitBash ? { ...baseWinEnv, CLAUDE_CODE_GIT_BASH_PATH: gitBash } : baseWinEnv);
+    const homes = { ...defaultHomes(home), windowsEnv: winEnv };
+    for (const dir of [homes.claude, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(homes.claude, "settings.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { matcher: "DefaultShell", hooks: [{ type: "command", command: "echo ~/notes.txt" }, { type: "command", command: `echo "${fullPosix}"` }] },
+            { matcher: "PowerShell", hooks: [{ type: "command", command: "echo ~/notes.txt", shell: "powershell" }, { type: "command", command: `echo "${fullPosix}"`, shell: "powershell" }] },
+          ],
+        },
+      }, null, 2),
+      "utf8",
+    );
+
+    const report = computeLoadout(homes, homes.packdeck);
+    const claude = report.agents.find((a) => a.harness === "claude")!;
+    const grok = report.agents.find((a) => a.harness === "grok")!;
+    assert.deepEqual(
+      claude.entries.filter((e) => e.matcher === "DefaultShell").map((e) => e.resolution).sort(),
+      hasGitBash ? ["active", "duplicate"] : ["active", "active"],
+      `claude default shell (gitBash=${hasGitBash})`,
+    );
+    assert.deepEqual(
+      claude.entries.filter((e) => e.matcher === "PowerShell").map((e) => e.resolution).sort(),
+      ["active", "active"],
+      `claude powershell never expands ~/ (gitBash=${hasGitBash})`,
+    );
+    assert.deepEqual(
+      grok.entries.filter((e) => e.matcher === "DefaultShell").map((e) => e.resolution).sort(),
+      ["active", "active"],
+      `grok on Windows never expands ~/ (gitBash=${hasGitBash})`,
+    );
+  }
 });
