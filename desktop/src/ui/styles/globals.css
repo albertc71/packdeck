@@ -170,7 +170,7 @@
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
-  /* The fill of a quiet button or a field. A tinted box sets --control to the sheet, or they would vanish on it. */
+  /* The fill of a quiet button or a field, which the fill of the box around it sets. */
   --color-control: var(--control);
   --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
@@ -230,6 +230,20 @@
 @layer base {
   * {
     @apply border-border;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+  }
+  /* A quiet button or field takes the tint on the sheet and the sheet on the tint, or it would vanish into its box. A
+     box whose tint comes and goes, as on hover, sets --control beside it. */
+  .bg-background,
+  .bg-card,
+  .bg-popover {
+    --control: var(--muted);
+  }
+  .bg-muted,
+  .bg-surface {
+    --control: var(--background);
   }
   html,
   body {

@@ -61,7 +61,7 @@ export function ItemPanel({ over, children }: { over: boolean; children: React.R
       aria-labelledby="item-panel-name"
       data-item-panel
       data-over={over ? "" : undefined}
-      className={`group/panel flex flex-col bg-muted outline-none [--control:var(--background)] duration-160 ease-out animate-in fade-in-0 slide-in-from-right-2.5 ${over ? "absolute inset-0 z-20" : "my-2 mr-2 w-[340px] shrink-0 rounded-lg"}`}
+      className={`group/panel flex flex-col bg-muted outline-none duration-160 ease-out animate-in fade-in-0 slide-in-from-right-2.5 ${over ? "absolute inset-0 z-20" : "my-2 mr-2 w-[340px] shrink-0 rounded-lg"}`}
     >
       <FoldsContext.Provider value={folds}>{children}</FoldsContext.Provider>
     </aside>

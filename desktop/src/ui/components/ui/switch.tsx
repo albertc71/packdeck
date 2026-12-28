@@ -11,7 +11,7 @@ function Switch({ className, idle = false, ...props }: SwitchPrimitive.Root.Prop
       data-slot="switch"
       data-idle={idle ? "" : undefined}
       className={cn(
-        "peer group/switch relative inline-flex h-[22px] w-9 shrink-0 cursor-pointer rounded-full shadow-[inset_0_0_0_1.5px_var(--switch-off)] transition-[background-color,box-shadow] duration-160 before:absolute before:-inset-1.5 data-disabled:cursor-not-allowed data-disabled:opacity-50 data-checked:not-data-idle:bg-switch data-checked:not-data-idle:shadow-none forced-colors:border",
+        "peer group/switch relative inline-flex h-[22px] w-9 shrink-0 cursor-pointer rounded-full shadow-[inset_0_0_0_1.5px_var(--switch-off)] transition-[background-color,box-shadow] duration-160 before:absolute before:-inset-1.5 focus-visible:outline-offset-2 data-disabled:cursor-not-allowed data-disabled:opacity-50 data-checked:not-data-idle:bg-switch data-checked:not-data-idle:shadow-none forced-colors:border",
         className
       )}
       {...props}

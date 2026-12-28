@@ -10,8 +10,8 @@ import { contentsOf, loadedCoverage } from "./home-model"
 import type { Profile, Reload } from "./model"
 import { usePanel } from "./panel-state"
 
-// Every page starts 48 px from the sheet's left edge, under one 26 px top, so no title moves between screens. A narrow
-// window keeps 32 px there: a Library row's tick box stands in that margin.
+// Every page starts 48 px from the sheet's left edge, under one 26 px top, so the titles of Home, Library and Settings
+// stand still. A narrow window keeps 32 px there: a Library row's tick box and its focus ring stand in that margin.
 export const EDGE = "px-12 max-[900px]:pr-4 max-[900px]:pl-8"
 export const COLUMN = `w-full max-w-[1016px] ${EDGE}`
 export const PAGE = `${COLUMN} pt-[26px] pb-[84px] max-[900px]:pt-5`

@@ -95,7 +95,7 @@ Write the colour names as Tailwind classes, such as `bg-background`, `text-muted
 | `background`, `foreground`, `surface`, `card`, `popover`, `muted`, `accent`, `border`, `input`, `ring` | shadcn's surfaces, text and lines |
 | `primary`, `secondary`, `destructive`, `destructive-foreground` | shadcn's buttons and errors; `destructive-foreground` is error text on a tinted fill |
 | `sidebar`, `sidebar-foreground`, `sidebar-primary`, `sidebar-accent`, `sidebar-border` | the window's ground and the sidebar on it |
-| `control` | the fill of a quiet button or a field; a tinted part sets it to `background`, so they still show there |
+| `control` | the fill of a quiet button or a field, which follows the box around it: the tint on `background`, `card` and `popover`, and `background` on `muted` and `surface` |
 | `brand`, `brand-soft`, `brand-border`, `brand-foreground` | Packdeck's indigo: information and reload hints |
 | `brand-button`, `brand-button-hover` | the one filled button of a view |
 | `success`, `success-soft`, `success-border`, `success-foreground` | something on or up to date |

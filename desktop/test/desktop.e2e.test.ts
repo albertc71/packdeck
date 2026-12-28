@@ -2884,10 +2884,13 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   await panel.waitFor({ state: "detached" });
   await page.setViewportSize({ width: 760, height: 760 });
   await limits("at 760 px");
-  // The list is at its narrowest beside the panel in that window, with the filters and the batch bar out.
   await view(page, "Filter by tag");
   await view(page, "Select several");
+  // Its ring reaches 4 px past the tick box, which stands in the page's margin.
+  const margin = await rows.first().getByRole("checkbox").evaluate((node) => node.getBoundingClientRect().left - node.closest("[data-testid=sheet]")!.getBoundingClientRect().left);
+  assert.ok(margin >= 4, `the tick box starts ${margin} px from the sheet's edge`);
   await rows.first().getByRole("checkbox").click();
+  // The panel lies over the list in that window, whose filters and batch bar stay out behind it.
   await openItem(page, rows.first());
   await openPart(page, "files");
   await settled(page);
@@ -2934,8 +2937,8 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   await quit(t, again);
 });
 
-// The approved calm look: "one place for page titles", which stays "even when a side panel opens"; and text in five sizes
-// and two weights.
+// The approved calm look: "one place for page titles", Home, Library and Settings, which stays "even when a side panel
+// opens"; and text in five sizes and two weights. A profile's name starts at their left edge, below the way back to Home.
 journey("every page's title starts at one place, also beside a side panel, and its text keeps the calm sizes and weights", { timeout: 180_000 + 10 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-titles-");
   const demo: Record<string, string> = createDemoHome(path.join(root, "demo"));
@@ -2965,7 +2968,11 @@ journey("every page's title starts at one place, also beside a side panel, and i
     await tab(page, "Home");
     const home = await titled("Home");
     await openProfile(page, "Daily");
-    assert.deepEqual(await titled("Profile"), home, `a profile's page at ${width} px`);
+    // The way back to Home stands above a profile's name, with room for its 4 px ring on both sides.
+    const [left, top] = await titled("Profile");
+    assert.equal(left, home[0], `a profile's page at ${width} px`);
+    const back = await page.locator('[data-focus-key="profile-back"]').evaluate((node) => ({ top: node.getBoundingClientRect().top - node.closest("[data-testid=sheet]")!.getBoundingClientRect().top, bottom: node.getBoundingClientRect().bottom }));
+    assert.ok(back.top >= 4 && back.bottom + 4 <= top, `the way back ends at ${back.bottom} px, ${back.top} px into the sheet, above a name at ${top} px`);
     await tab(page, "Installed");
     assert.deepEqual(await titled("Library"), home, `Library at ${width} px`);
     await openItem(page, page.locator("[data-skill-key]").first());

@@ -114,7 +114,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       data-focus-key={`${PREFIX[entry.kind]}-select:${entry.key}`}
       onCheckedChange={() => set((s) => ({ selectedKeys: s.selectedKeys.includes(entry.key) ? s.selectedKeys.filter((key) => key !== entry.key) : [...s.selectedKeys, entry.key] }))}
       // The pointer can cross from the row to the box in the margin without leaving either.
-      className={`z-10 size-[17px] before:absolute before:-inset-x-2 before:-inset-y-5 ${onRequest} group-data-picking/list:opacity-100 ${tile ? "absolute! top-3.5 right-3.5 before:-inset-2" : "absolute! top-[17px] -left-[21px]"}`}
+      className={`z-10 size-[17px] before:absolute before:-inset-x-2 before:-inset-y-5 ${onRequest} group-data-picking/list:opacity-100 ${tile ? "absolute! top-3.5 right-3.5 before:-inset-2" : "absolute! top-[17px] -left-[21px] max-[900px]:-left-5"}`}
     />
   )
   const note = tile ? tileNote(entry) : ""
@@ -157,7 +157,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const place = { [ITEM_ATTRIBUTE[entry.kind]]: entry.key, "data-item": entry.key, "aria-setsize": size, "aria-posinset": position }
   return tile ? (
     <div role="listitem" {...place} style={{ height: tileHeight(details, entry.kind) }}
-      className={`group/item relative flex min-w-0 flex-col rounded-xl bg-muted p-3.5 [--control:var(--background)] ${open || selected ? "ring-2 ring-brand-border" : "hover:ring-1 hover:ring-input"}`}>
+      className={`group/item relative flex min-w-0 flex-col rounded-xl bg-muted p-3.5 ${open || selected ? "ring-2 ring-brand-border" : "hover:ring-1 hover:ring-input"}`}>
       {tick}
       {name}
       <span className="flex min-h-8 min-w-0 items-center gap-2">
@@ -167,7 +167,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
     </div>
   ) : (
     <div role="listitem" {...place}
-      className={`group/item relative flex h-full items-center gap-3.5 rounded-lg px-2.5 transition-colors duration-120 ${open || selected ? "bg-muted [--control:var(--background)]" : "hover:bg-muted hover:[--control:var(--background)]"}`}>
+      className={`group/item relative flex h-full items-center gap-3.5 rounded-lg px-2.5 transition-colors duration-120 max-[900px]:px-1.5 ${open || selected ? "bg-muted" : "hover:bg-muted hover:[--control:var(--background)]"}`}>
       {tick}
       {name}
       {trouble}{test}
@@ -245,7 +245,7 @@ export function LibraryList({ kind, entries, groups, heading, tiles, resetKey, o
               if (line.type === "group") {
                 return <div key={line.key} role="listitem" aria-setsize={size} aria-posinset={places[index]} data-item={line.key} className="absolute inset-x-0" style={at}>{heading(line.packId, line.size)}</div>
               }
-              if (line.type === "row") return <div key={line.key} role="presentation" className="absolute -inset-x-2.5" style={at}>{item(line.entry, places[index])}</div>
+              if (line.type === "row") return <div key={line.key} role="presentation" className="absolute -inset-x-2.5 max-[900px]:-inset-x-1.5" style={at}>{item(line.entry, places[index])}</div>
               return (
                 <div key={line.key} role="presentation" className="absolute inset-x-0 grid items-start gap-3.5" style={{ ...at, gridTemplateColumns: `repeat(${across}, minmax(0, 1fr))` }}>
                   {line.entries.map((entry, column) => item(entry, places[index] + column))}

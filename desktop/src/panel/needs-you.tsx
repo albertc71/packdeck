@@ -34,17 +34,17 @@ export function NeedsYou() {
   const unfolds = (need: Row): need is Unfolding => need.kind !== "clash" && need.kind !== "approval" && need.kind !== "staged" && !again(need) && !serverPage(need)
   const button = (need: Row) => {
     const server = serverPage(need)
-    if (need.kind === "clash") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={need.versions === 1 ? `Choose which profile keeps ${need.clash.name}` : `Choose a version of ${need.clash.name}`}
+    if (need.kind === "clash") return <Button variant="ghost" className={SMALL} data-focus-key={need.id} aria-label={need.versions === 1 ? `Choose which profile keeps ${need.clash.name}` : `Choose a version of ${need.clash.name}`}
       onClick={() => ((need.clash.kind ?? "skill") === "skill" ? setClash(need) : actions.openProfile(need.clash.profiles[0]))}>Choose</Button>
-    if (need.kind === "approval") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Review ${need.title}`} onClick={() => review(need)}>Review</Button>
-    if (need.kind === "staged") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={need.label} onClick={actions.reviewStaged}>Review</Button>
-    if (need.kind === "duplicates") return <Button variant="outline" className={SMALL} data-focus-key="dedupe-details-toggle" aria-label="Show duplicates" aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
-    if (again(need)) return <Button variant="outline" className={SMALL} data-focus-key={need.id} disabled={state.busy} onClick={actions.refresh}>Check again</Button>
-    if (server) return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Open the ${server.server} tool server`} onClick={() => actions.openMcpInspector(server.id!, "config")}>Open</Button>
-    if (need.kind !== "reload") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Show details: ${need.title}`} aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
+    if (need.kind === "approval") return <Button variant="ghost" className={SMALL} data-focus-key={need.id} aria-label={`Review ${need.title}`} onClick={() => review(need)}>Review</Button>
+    if (need.kind === "staged") return <Button variant="ghost" className={SMALL} data-focus-key={need.id} aria-label={need.label} onClick={actions.reviewStaged}>Review</Button>
+    if (need.kind === "duplicates") return <Button variant="ghost" className={SMALL} data-focus-key="dedupe-details-toggle" aria-label="Show duplicates" aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
+    if (again(need)) return <Button variant="ghost" className={SMALL} data-focus-key={need.id} disabled={state.busy} onClick={actions.refresh}>Check again</Button>
+    if (server) return <Button variant="ghost" className={SMALL} data-focus-key={need.id} aria-label={`Open the ${server.server} tool server`} onClick={() => actions.openMcpInspector(server.id!, "config")}>Open</Button>
+    if (need.kind !== "reload") return <Button variant="ghost" className={SMALL} data-focus-key={need.id} aria-label={`Show details: ${need.title}`} aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
     return open === need.id
-      ? <Button variant="outline" className={SMALL} data-focus-key="reload-steps" onClick={() => { setOpen(""); set({ reload: [] }) }}>Done</Button>
-      : <Button variant="outline" className={SMALL} data-focus-key="reload-steps" aria-label="Show how to tell your agents" onClick={() => setOpen(need.id)}>Show how</Button>
+      ? <Button variant="ghost" className={SMALL} data-focus-key="reload-steps" onClick={() => { setOpen(""); set({ reload: [] }) }}>Done</Button>
+      : <Button variant="ghost" className={SMALL} data-focus-key="reload-steps" aria-label="Show how to tell your agents" onClick={() => setOpen(need.id)}>Show how</Button>
   }
   const row = (need: Row) => {
     const Icon = ICONS[need.kind]
@@ -63,7 +63,7 @@ export function NeedsYou() {
   }
   return (
     <>
-      <ul aria-label="Needs you" className="mb-[34px] list-none rounded-xl bg-muted px-0 py-1 [--control:transparent]">
+      <ul aria-label="Needs you" className="mb-[34px] list-none rounded-xl bg-muted px-0 py-1">
         {needs.map((need) => need.kind === "smaller" ? (
           <React.Fragment key={need.id}>
             <li data-need={need.kind}>

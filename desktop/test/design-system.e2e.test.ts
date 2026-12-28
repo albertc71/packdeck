@@ -1,8 +1,9 @@
 // Checks the design system's Packdeck changes in the built gallery (npm run test:ui), from the approved plan
 // for adopting shadcn/ui and the one for the calm look: the slim sidebar stays in the window at the 760 px minimum with
 // a name under each icon and collapses to an icon rail, Input and Textarea keep 14 px text there, a switch shows its
-// three states apart, scroll bars are thin, the bundled Geist font loads, and nothing the design system needs is packed
-// into the installer. It needs no engine, so it is also the check of these on Windows and macOS.
+// three states apart, quiet controls show on every fill, the control under the keyboard has the look's ring, scroll bars
+// are thin, the bundled Geist font loads, and nothing the design system needs is packed into the installer. It needs no
+// engine, so it is also the check of these on Windows and macOS.
 import { offlineArgs } from "../platform/offline.ts";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -162,6 +163,35 @@ test("a switch shows on, allowed but not active, and off apart in both themes, l
   await off.click();
   assert.equal(await off.getAttribute("aria-checked"), "true");
   await off.click();
+});
+
+// The calm look sets buttons and fields apart by a tint, not a line, and its review found them gone on tinted panels and
+// on white boxes inside those. Named by the fill each one stands on.
+test("a quiet button and a field show on the sheet, on a tinted box and on a sheet-coloured box inside one, in both themes", async () => {
+  const fills = await page.evaluate(() => Object.fromEntries(["light", "dark"].map((theme) => [theme, Object.fromEntries([...document.querySelectorAll(`[data-theme=${theme}] [data-quiet-on]`)]
+    .map((row) => [row.getAttribute("data-quiet-on"), [...row.children].map((control) => getComputedStyle(control).backgroundColor)]))])));
+  const [sheet, tint, darkSheet, darkTint] = ["rgb(255, 255, 255)", "rgb(245, 245, 247)", "rgb(27, 27, 30)", "rgb(35, 35, 39)"].map((fill) => [fill, fill]);
+  assert.deepEqual(fills, {
+    light: { "bg-muted": sheet, "bg-surface": sheet, "bg-background": tint, "bg-card": tint, "bg-popover": tint },
+    dark: { "bg-muted": darkSheet, "bg-surface": darkSheet, "bg-background": darkTint, "bg-card": darkTint, "bg-popover": darkTint },
+  });
+});
+
+// The calm look's preview draws a 2 px violet ring around whatever the keyboard is on, and its review found switches
+// left with the browser's own.
+test("every kind of control the keyboard reaches shows the look's own ring", async () => {
+  const slots = ["button", "checkbox", "switch", "input", "textarea", "native-select", "toggle", "tabs-trigger"];
+  await page.keyboard.press("Tab");
+  const rings: Record<string, string> = {};
+  for (const slot of slots) rings[slot] = await page.evaluate(async (slot) => {
+    const control = document.querySelector<HTMLElement>(`[data-theme=light] [data-slot=${slot}]`)!;
+    control.focus({ preventScroll: true });
+    // Some fade the ring in from their text's colour.
+    await Promise.all(control.getAnimations().map((animation) => animation.finished.catch(() => undefined)));
+    const { outlineStyle, outlineWidth, outlineColor } = getComputedStyle(control);
+    return [control === document.activeElement, outlineStyle, outlineWidth, outlineColor].join(" ");
+  }, slot);
+  assert.deepEqual(rings, Object.fromEntries(slots.map((slot) => [slot, "true solid 2px rgb(106, 102, 224)"])));
 });
 
 // The calm look plan: "Scroll bars are thin and have no arrows", on every system. macOS lays its own over the page, where

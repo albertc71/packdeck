@@ -105,6 +105,15 @@ function Row({ children }: { children: React.ReactNode }) {
   return <div className="flex flex-wrap items-center gap-2">{children}</div>
 }
 
+function Quiet({ on }: { on: string }) {
+  return (
+    <div data-quiet-on={on} className="flex items-center gap-2">
+      <Button size="sm" variant="outline">{on}</Button>
+      <Input aria-label={`Field on ${on}`} />
+    </div>
+  )
+}
+
 function Showcase() {
   const id = React.useId()
   return (
@@ -242,6 +251,15 @@ function Showcase() {
           <Switch aria-label="Allowed, not active" idle defaultChecked />
           <Switch aria-label="Disabled" disabled />
         </Row>
+      </Section>
+
+      <Section title="Quiet controls on each fill">
+        {([["bg-muted", ["bg-background"]], ["bg-surface", ["bg-card", "bg-popover"]]] as const).map(([tint, inside]) => (
+          <div key={tint} className={`grid gap-2 rounded-xl p-3 ${tint}`}>
+            <Quiet on={tint} />
+            {inside.map((fill) => <div key={fill} className={`rounded-lg p-3 ${fill}`}><Quiet on={fill} /></div>)}
+          </div>
+        ))}
       </Section>
 
       <Section title="Toggle">

@@ -90,8 +90,8 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
   const empty = !p.members.length
 
   return (
-    <div className={`relative ${PAGE}`} data-testid="profile-page">
-      <Button variant="ghost" className={`${QUIET} absolute top-[3px] -ml-1.5 h-6 gap-0.5 py-0 pr-1.5 pl-0 text-[13px] font-normal max-[900px]:top-0`} data-focus-key="profile-back" onClick={() => actions.go("profiles")}><ChevronLeftIcon />Home</Button>
+    <div className={PAGE} data-testid="profile-page">
+      <Button variant="ghost" className={`${QUIET} -mt-2.5 mb-1.5 -ml-1.5 h-6 gap-0.5 py-0 pr-1.5 pl-0 text-[13px] font-normal`} data-focus-key="profile-back" onClick={() => actions.go("profiles")}><ChevronLeftIcon />Home</Button>
       <div className="mb-[22px] flex min-h-[50px] items-start gap-3">
         <div className="min-w-0 flex-1">
           <ScreenHeading className="text-2xl">{p.name}</ScreenHeading>
@@ -112,7 +112,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
       </div>
       {partsError ? <Refusal>{partsError}</Refusal> : null}
       {empty ? (
-        <div className="rounded-xl bg-muted px-5 py-9 text-center [--control:var(--background)]">
+        <div className="rounded-xl bg-muted px-5 py-9 text-center">
           <p className="font-medium">No skills in this profile yet</p>
           <p className="mt-1 text-[13px] text-muted-foreground">{packs.length ? "Pick them from your library." : "Add a pack someone shared, or look for the skills your agents have."}</p>
           <div className="mt-4 flex flex-wrap justify-center gap-2">
