@@ -41,6 +41,7 @@ import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { absentAgents, harnessReports, unreadableGeminiCliFiles, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
+import { savedProfileCopies } from "./saved-copies.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
@@ -1162,6 +1163,13 @@ export function openEngine(options: EngineOptions) {
     });
     return lines.length ? [...lines, CREW_RELOAD] : [];
   };
+  const desktopCopies = (profiles: Profile[]) => absentAgents(options.homes).has("cursor") || options.homes.inactiveAgents?.includes("cursor")
+    ? [] : savedProfileCopies(crewHome, options.home, profiles);
+  // Claude Code's own switch and Packdeck's plugin leave the saved copy as it was, so a switch off says how to renew it.
+  const desktopCopyEffects = (off: string[]) => desktopCopies(loadProfiles(options.home)).flatMap((copy) => {
+    const names = [...new Set(off)].filter((name) => copy.behind.includes(name));
+    return names.length ? [`${agentName("cursor")} still loads ${names.join(", ")} from Claude Code's saved copy of ${copy.profile}. To take ${names.length === 1 ? "it" : "them"} out, run ${copy.refresh.map((command) => `\`${command}\``).join(" and then ")}.`] : [];
+  });
   const libraryReaders = () => {
     const readers = configHarnessesForRoot("library");
     const active = readers.filter((id) => !options.homes.inactiveAgents?.includes(id));
@@ -1198,6 +1206,7 @@ export function openEngine(options: EngineOptions) {
     const crew = crewReading();
     const result = applySwitches(packs, remaining, targeted);
     if (crew.state === "on") result.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), changes.map((change) => skillLinkName(change.name))));
+    result.effects.push(...desktopCopyEffects(changes.filter((change) => !change.enabled).map((change) => skillLinkName(change.name))));
     return result;
   };
   const assertSendRoute = (agent: string) => {
@@ -3239,6 +3248,8 @@ export function openEngine(options: EngineOptions) {
           ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath))];
         report.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), touched));
       }
+      report.effects.push(...desktopCopyEffects([...configOps.filter((op) => !op.enabled).map((op) => skillLinkName(op.name)),
+        ...appliedQuarantine.filter((op) => op.action === "quarantine").map((op) => path.basename(op.entry.originalPath))]));
       return report;
     },
     crewHarness() {
@@ -3296,6 +3307,7 @@ export function openEngine(options: EngineOptions) {
       return { state, source, badges };
     },
     profileOmissions: (profile: Profile, present: Set<HarnessId>) => profileOmissions(options.home, profile, present),
+    savedCopies: desktopCopies,
     closedAgentFolders() {
       return closedAgentFolders(registry().homes);
     },

@@ -3,9 +3,10 @@
 
 import type { AgentIdentity } from "@/components/harness-icons"
 import { agentName, HARNESSES } from "../../../src/harness-registry.ts"
+import { skillLinkName } from "../../../src/skill-folder.ts"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
-import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord, UnreadPackFile } from "../../../src/types"
+import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SavedCopy, SlashCommandRecord, UnreadPackFile } from "../../../src/types"
 import type { CatalogSkill, HarnessSkillState, InstalledSkill, Member, Pack, PartItem, Profile, Skill, SkillOmission } from "./model"
 import type { HubTab } from "./panel-state"
 
@@ -854,5 +855,33 @@ export function summarizeContents(input: {
     needsApproval: needsIds.size,
     refused: refusedIds.size,
     total: input.skills + hooksCount + input.agents + mcpCount + input.commands,
+  }
+}
+
+// The desktop app has what Claude Code's saved copy of a profile holds, whatever its folders and Packdeck's switches say,
+// so it is never shown as off for such a skill.
+export function withSavedCopies<T extends Omit<CatalogSkill, "signature" | "searchText">>(item: T, copies: SavedCopy[]): T {
+  const desktop: HarnessId = "cursor"
+  const name = skillLinkName(item.name)
+  const held = copies.filter((copy) => copy.skills.includes(name))
+  if (!held.length) return item
+  const names = held.map((copy) => copy.profile)
+  const through = `through the ${wordList(names)} ${names.length === 1 ? "profile" : "profiles"}`
+  const own = item.states.find((s) => s.harness === desktop)
+  // A folder that still gives the skill keeps its own line and switch.
+  const folder = own && (own.status === "on" || own.status === "custom-external" || own.status === "on-elsewhere") ? own : undefined
+  const state: HarnessSkillState = folder ?? { harness: desktop, status: "on", detail: `On ${through}`, canToggle: false, mode: "config" }
+  // A row that reads as off says that the desktop app still has the skill.
+  const reads = item.isOn && (Boolean(item.installed) || item.activeInProfile !== false)
+  return {
+    ...item,
+    states: own ? item.states.map((s) => s === own ? state : s) : [...item.states, state],
+    harnesses: item.harnesses.includes(desktop) ? item.harnesses : [...item.harnesses, desktop],
+    kept: !reads && !item.kept.includes(desktop) ? [...item.kept, desktop] : item.kept,
+    saved: {
+      through,
+      only: !folder,
+      refresh: held.filter((copy) => copy.behind.includes(name)).map((copy) => ({ profile: copy.profile, commands: copy.refresh })),
+    },
   }
 }

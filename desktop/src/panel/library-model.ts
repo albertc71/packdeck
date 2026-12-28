@@ -266,7 +266,8 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
     const { quarantined, kept } = entry.record
     // A moved folder is itself off, including when no agent Packdeck found reads it. One agent may still load the skill
     // from another folder, so it is asked for its own state.
-    if (quarantined && (status === "quarantined" || (status === "off" && agent === "all"))) return true
+    // A saved profile copy keeps the skill on for the desktop app although its folder was moved.
+    if (quarantined && (status === "quarantined" || (status === "off" && agent === "all")) && !(agent === "cursor" && entry.record.saved)) return true
     // An agent that kept the skill has it, though the row's switch is off. An agent the active profile left out does not.
     if (status === "on") return states.some((s) => (isOnState(s.status) && ((entry.on && !entry.record.missingFor?.includes(s.harness)) || kept.includes(s.harness))) || (agent !== "all" && s.status === "on-elsewhere"))
     if (status === "idle") return entry.control.type === "switch" && entry.control.idle && !entry.control.profilesUnread

@@ -5,6 +5,7 @@ import { HARNESSES, configReadersOfRoot, loadsSkillAt, readersOfRoot } from "./h
 import { shellVariables } from "./hook-home.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
+import { skillLinkName } from "./skill-folder.ts";
 
 interface SkillRootSpec {
   id: string;
@@ -635,11 +636,7 @@ export function indexFolderSpellings(folders: readonly string[]) {
   };
 }
 
-export function skillLinkName(name: string): string {
-  // Windows rejects a colon in a folder name, and some installed skills use one.
-  const safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[. ]+$/g, "");
-  return safe || "skill";
-}
+export { skillLinkName };
 
 // Two skills with one key would take one folder where letter case is ignored.
 export function skillNameKey(name: string): string {

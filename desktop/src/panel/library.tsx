@@ -29,6 +29,7 @@ import { PackHeading } from "./pack-care"
 import { NOT_PICKING, useMods, usePanel, type HubTab, type SkillsLayout, type State } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
+import { DesktopNotice } from "./desktop-notice"
 import { ClosedAgentFolders, UnreadNotices, UnreadPackNotices } from "./unread-notices"
 
 const focusSoon = (selector: string) => setTimeout(() => document.querySelector<HTMLElement>(selector)?.focus())
@@ -184,6 +185,7 @@ export function Library() {
         </div>
         <ClosedAgentFolders />
         {kind === "skills" ? <UnreadNotices /> : null}
+        {kind === "skills" ? <DesktopNotice /> : null}
         <UnreadPackNotices tab={hubTab} />
         {rejection ? (
           <div className={`${COLUMN} pb-3`}>
