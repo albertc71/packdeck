@@ -417,6 +417,36 @@ function plainlyQuoted(command: string, posix: boolean): string {
   });
 }
 
+// True when a POSIX shell rejects the command for an unclosed single or double quote.
+function hasUnclosedPosixQuote(command: string): boolean {
+  let quote: "'" | '"' | null = null;
+  let wordStart = true;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === "\\") i += 1;
+    } else if (ch === "\\") {
+      // A backslash before a newline joins the surrounding words without starting a new one.
+      if (command[i + 1] !== "\n") wordStart = false;
+      i += 1;
+    } else if (wordStart && ch === "#") {
+      const end = command.indexOf("\n", i);
+      if (end < 0) break;
+      i = end;
+      wordStart = true;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      wordStart = false;
+    } else {
+      wordStart = ch === " " || ch === "\t" || ch === "\n" || ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")" || ch === "<" || ch === ">";
+    }
+  }
+  return quote !== null;
+}
+
 const SHELL_KEYWORDS = new Set([
   "if",
   "then",
@@ -1784,6 +1814,10 @@ export function writtenHookIdentity(
   baseDir: string | null,
   options?: { within?: string; anyLauncher?: boolean; home?: HomeReader | null; plain?: boolean },
 ): CanonicalIdentity {
+  if (hook.hookType === "command" && !hook.argv?.length && process.platform !== "win32" && hasUnclosedPosixQuote(hook.target)) {
+    // Give an unclosed POSIX quote its own hook type so it never matches a valid hook and skips normalizeHookTarget's word split.
+    return comparableHookIdentity(hook.event, hook.matcher, "unclosed command", hook.target);
+  }
   const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
   const script = hook.hookType !== "command"
     ? null
