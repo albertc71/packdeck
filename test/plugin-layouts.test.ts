@@ -117,7 +117,7 @@ test("a copy's manifest is named for every route Packdeck does not write there, 
   const pack = engine.add(toolkit);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
-  for (const label of ["hook on PostToolUse matching Edit|Write", "tool server notes"]) {
+  for (const label of ["hook on PostToolUse matching Edit|Write", "MCP server notes"]) {
     const part = engine.parts().find((item) => "label" in item && item.label === label) as { id: string; hash: string };
     engine.allowPart(part.id, part.hash);
   }

@@ -181,7 +181,7 @@ export function Approval({ kind, part, activeIn, canAllow, canTakeBack, onAllow,
       {children}
       {canAllow ? <p className="mt-2 text-[13px] text-muted-foreground">If the file changes, Packdeck asks again.</p>
         : part.refused || said.tone !== "warn" ? null : <p className="mt-2 text-[13px] text-warning-foreground">Packdeck has no exact file to allow here, so it stays off.</p>}
-      {part.oldCopies?.length ? <div className="mt-2"><OldCopies what={kind === "hook" ? "hook" : "tool server"} places={part.oldCopies} /></div> : null}
+      {part.oldCopies?.length ? <div className="mt-2"><OldCopies what={kind === "hook" ? "hook" : "MCP server"} places={part.oldCopies} /></div> : null}
       {canAllow || canTakeBack ? (
         <div ref={buttons} className="mt-3 flex flex-wrap gap-2 *:flex-1">
           {canAllow ? <Button variant="brand" className={MEDIUM} data-focus-key={`${kind}-approve`} disabled={state.busy} onClick={press(onAllow)}>Allow this file</Button> : null}

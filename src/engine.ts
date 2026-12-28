@@ -1244,7 +1244,7 @@ export function openEngine(options: EngineOptions) {
         for (const packId of removed) {
           if (loadSwitches(base).some((item) => item.packId === packId && !existingSwitches.has(JSON.stringify(item)))) return `${packId} has switches in agent settings made since; use Restore settings first`;
           if (loadQuarantine(base).some((item) => item.packId === packId && !existingQuarantine.has(item.id))) return `${packId} has a quarantined skill; put it back first`;
-          if (loadApprovals(base).some((item) => item.packId === packId)) return `${packId} has a yes for hooks or tool servers given since; take it back first`;
+          if (loadApprovals(base).some((item) => item.packId === packId)) return `${packId} has a yes for hooks or MCP servers given since; take it back first`;
         }
         const going = new Set(removed);
         // When the set left profiles.json alone, today's profiles are the ones that stay.
@@ -1463,7 +1463,7 @@ export function openEngine(options: EngineOptions) {
     const homes = registry().homes;
     const allAgents = foldersToLeaveOut(options.home, homes);
     return leavingClosed(run, named,
-      (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again or, for a pack's hook or tool server, switch its profile off and on.`,
+      (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again or, for a pack's hook or MCP server, switch its profile off and on.`,
       undefined, {
         agents: allAgents.filter((folder) => folder.record || folder.emptied || folder.missing),
         subagents: [],
@@ -4505,7 +4505,7 @@ export function openEngine(options: EngineOptions) {
           // from; otherwise the cleanup above stands and the rest is said to be undone. The check runs once the switched-off
           // profiles are written aside, just before they replace the file, so only an edit landing between that read and
           // the replacement itself can still be lost.
-          const partial = (why: string) => new PackdeckError(`every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: ${why}`);
+          const partial = (why: string) => new PackdeckError(`every yes for hooks and MCP servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: ${why}`);
           if (!dry) saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })), () => {
             // The file itself is compared, not what it reads as, so a profiles file removed since is not written back.
             let now: string | null;
@@ -4886,7 +4886,7 @@ export function openEngine(options: EngineOptions) {
               throw error;
             }
           }, (notices, lines) => [...notices, ...lines],
-            (once) => `it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${once}, run Restore again.`,
+            (once) => `it restored nothing there and kept its record of what it wrote there; hooks and MCP servers there may still run. ${once}, run Restore again.`,
             (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`,
             closedFolders(options.homes, true),
             "it restored nothing for Gemini CLI.",
@@ -5609,7 +5609,7 @@ function findPart(home: string, id: string): ExecPart {
       if (found) return found;
     }
   }
-  throw new PackdeckError(`no hook or tool server ${id}`, "NOT_FOUND");
+  throw new PackdeckError(`no hook or MCP server ${id}`, "NOT_FOUND");
 }
 
 // Whether a profile that is on may hold hooks or tool servers of these packs.
@@ -5753,7 +5753,7 @@ function profileMcpMember(found: McpServerRecord): MemberEligibility {
     return { ok: false, error: `only library pack MCP servers can be added to a profile so user credentials stay local; toggle installed server ${found.id} directly` };
   }
   if (found.declaredIn) {
-    return { ok: false, error: `embedded MCP server ${found.id} is refused: ${found.refused ?? "agents do not start tool servers declared in front matter"}` };
+    return { ok: false, error: `embedded MCP server ${found.id} is refused: ${found.refused ?? "agents do not start MCP servers declared in front matter"}` };
   }
   return { ok: true, member: { packId: found.packId, kind: "mcp", memberId: found.id, memberName: found.name } };
 }

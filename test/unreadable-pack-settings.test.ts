@@ -20,7 +20,7 @@ const DEPLOY = "---\ndescription: Deploys the branch to staging\n---\n\nDeploy t
 const GUARD = JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/scripts/guard.js" }] }] } });
 const NOTES = { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/notes.js"] } };
 const SCRIPTS = { "scripts/guard.js": "process.exit(0);\n", "scripts/notes.js": "process.stdin.resume();\n" };
-const EVERY_KIND = "commands, subagents, hooks and tool servers";
+const EVERY_KIND = "commands, subagents, hooks and MCP servers";
 const LINKED = "it is a link, which Packdeck does not follow";
 
 // A library holding one pack of these files, an installed skill to switch, and the profile Daily holding the whole pack,
@@ -59,7 +59,7 @@ function library(t: TestContext, files: Record<string, string>) {
         ...(file("commands/deploy.md") ? ["command"] : []),
         ...(file("agents/tester.md") ? ["subagent"] : []),
         ...(file("hooks/hooks.json").includes("guard.js") ? ["hook"] : []),
-        ...(file(".mcp.json").includes("notes.js") ? ["tool server"] : []),
+        ...(file(".mcp.json").includes("notes.js") ? ["MCP server"] : []),
       ];
     },
   };
@@ -133,7 +133,7 @@ test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json
   for (const profile of ["Picked", "Reader"]) engine.on(profile);
   const allowed = loadApprovals(homes.packdeck);
   assert.equal(allowed.length, 2);
-  const every = ["command", "subagent", "hook", "tool server"];
+  const every = ["command", "subagent", "hook", "MCP server"];
   assert.deepEqual([published("Daily"), published("Picked"), published("Reader")], [every, every, []]);
 
   const isOn = (name: string) => engine.status().profiles.find((profile) => profile.name === name)!.on;
@@ -172,12 +172,12 @@ test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json
     const says = [
       ...(faulty.has(manifest) ? [message("Daily", `any ${EVERY_KIND} that need .claude-plugin/plugin.json`, named(manifest))] : []),
       ...(faulty.has(hooks) ? [message("Daily", "any hooks declared in hooks/hooks.json", named(hooks))] : []),
-      ...(faulty.has(servers) ? [message("Daily", "any tool servers declared in .mcp.json", named(servers))] : []),
-      ...([["command deploy"], ["subagent tester"], ["hook on PreToolUse matching Bash", hooks], ["tool server notes", servers]] as const)
+      ...(faulty.has(servers) ? [message("Daily", "any MCP servers declared in .mcp.json", named(servers))] : []),
+      ...([["command deploy"], ["subagent tester"], ["hook on PreToolUse matching Bash", hooks], ["MCP server notes", servers]] as const)
         .filter(([, own]) => lost(own).length > 0).map(([part, own]) => message("Picked", `the ${part}`, ...lost(own).map(named))),
     ].sort();
     const which = [...faulty].map(([file, fault]) => `${file} ${fault}`).join(", ") || "every file fine";
-    const readable = every.filter((part) => lost(part === "hook" ? hooks : part === "tool server" ? servers : undefined).length === 0);
+    const readable = every.filter((part) => lost(part === "hook" ? hooks : part === "MCP server" ? servers : undefined).length === 0);
     const step = (what: string, from: string) => {
       const label = `${what} from ${from}, ${which}`;
       assert.deepEqual(leftOut(actions[what]()), says, label);
@@ -225,12 +225,12 @@ test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json
     { kind: "command", member: "command", words: "commands", needs: [manifest] },
     { kind: "agent", member: "agent", words: "subagents", needs: [manifest] },
     { kind: "hook", member: "hook", words: "hooks", needs: [manifest, hooks], exported: "hook on PreToolUse matching Bash" },
-    { kind: "server", member: "mcp", words: "tool servers", needs: [manifest, servers], exported: "tool server notes" },
+    { kind: "server", member: "mcp", words: "MCP servers", needs: [manifest, servers], exported: "MCP server notes" },
   ];
   const lines = <T>(closed: string[], words: string, own: string[], line: (what: string, file: string) => T) => [
     ...(closed.includes(manifest) ? [line(`any ${words} that need ${manifest}`, manifest)] : []),
     ...(closed.includes(hooks) && own.includes(hooks) ? [line(`any hooks declared in ${hooks}`, hooks)] : []),
-    ...(closed.includes(servers) && own.includes(servers) ? [line(`any tool servers declared in ${servers}`, servers)] : []),
+    ...(closed.includes(servers) && own.includes(servers) ? [line(`any MCP servers declared in ${servers}`, servers)] : []),
   ];
   const sorted = (rows: ReturnType<typeof row>[]) => rows.sort((a, b) => a.reason.localeCompare(b.reason));
   // The hooks and tool servers the published copy still holds are listed as unknown once their file is closed.
@@ -254,7 +254,7 @@ test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json
     assert.deepEqual(engine.parts("Reader"), [], label);
     for (const [profiles, tags] of [[undefined, ""], [["Daily"], ", and may leave out their tags"]] as const) {
       const { bundle, warnings } = engine.exportProfiles(profiles && { profiles: [...profiles] });
-      assert.deepEqual(leavesOut(warnings), lines(closed, "hooks and tool servers", [hooks, servers], (what, file) => warning(what, file, tags)).sort(), `export of ${profiles ?? "all"}, ${label}`);
+      assert.deepEqual(leavesOut(warnings), lines(closed, "hooks and MCP servers", [hooks, servers], (what, file) => warning(what, file, tags)).sort(), `export of ${profiles ?? "all"}, ${label}`);
       assert.deepEqual(bundle.packs[0].parts.map((part) => part.label).sort(), readable.flatMap(({ exported }) => exported ?? []).sort(), `export of ${profiles ?? "all"}, ${label}`);
       // Which tags each export then holds, as the warning says.
       const held = Object.keys(tagged).filter((key) => !profiles || readable.some(({ member }) => key.startsWith(`${member}:`)));
@@ -281,14 +281,14 @@ test("a closed folder, a file the manifest names and a pack without skills are n
     { shape: "a skill's own closed folder", files: { ...skill, "plugin.json": JSON.stringify({ name: "team-pack" }) }, close: ["skills/sql-tuning"], notOnWindows: true,
       says: [["the skill sql-tuning", "skills/sql-tuning/SKILL.md"], [`any ${EVERY_KIND} of any plugin in a closed folder`, "skills/sql-tuning"]] },
     { shape: "configs the manifest names", files: { ...skill, ...SCRIPTS, ".claude-plugin/plugin.json": named, "config/guards.json": GUARD, "config/servers.json": JSON.stringify(NOTES) }, close: ["config/guards.json", "config/servers.json"],
-      says: [["any hooks declared in config/guards.json", "config/guards.json"], ["any tool servers declared in config/servers.json", "config/servers.json"]] },
-    { shape: "one file for hooks and tool servers", files: { ...skill, ...SCRIPTS, "plugin.json": JSON.stringify({ name: "team-pack", hooks: "./setup.json", mcpServers: "./setup.json" }), "setup.json": JSON.stringify({ ...JSON.parse(GUARD), mcpServers: NOTES }) }, close: ["setup.json"],
-      says: [["any hooks and tool servers declared in setup.json", "setup.json"]] },
+      says: [["any hooks declared in config/guards.json", "config/guards.json"], ["any MCP servers declared in config/servers.json", "config/servers.json"]] },
+    { shape: "one file for hooks and MCP servers", files: { ...skill, ...SCRIPTS, "plugin.json": JSON.stringify({ name: "team-pack", hooks: "./setup.json", mcpServers: "./setup.json" }), "setup.json": JSON.stringify({ ...JSON.parse(GUARD), mcpServers: NOTES }) }, close: ["setup.json"],
+      says: [["any hooks and MCP servers declared in setup.json", "setup.json"]] },
     { shape: "a pack without skills", files: { ...SCRIPTS, ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack", mcpServers: NOTES }), "commands/deploy.md": DEPLOY, "hooks/hooks.json": GUARD }, close: [".claude-plugin/plugin.json", "hooks/hooks.json"],
       says: [[`any ${EVERY_KIND} that need .claude-plugin/plugin.json`, ".claude-plugin/plugin.json"], ["any hooks declared in hooks/hooks.json", "hooks/hooks.json"]] },
-    { shape: "the portable format's tool servers", files: { ...skill, ...SCRIPTS, "plugin.json": portable, "mcp.json": portableServers }, close: ["mcp.json"], says: [["any tool servers declared in mcp.json", "mcp.json"]] },
+    { shape: "the portable format's MCP servers", files: { ...skill, ...SCRIPTS, "plugin.json": portable, "mcp.json": portableServers }, close: ["mcp.json"], says: [["any MCP servers declared in mcp.json", "mcp.json"]] },
     { shape: "the portable format's manifest beside another", files: { ...skill, ...SCRIPTS, ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }), "plugin.json": portable, "mcp.json": portableServers }, close: ["plugin.json"],
-      says: [["any tool servers that need plugin.json", "plugin.json"]] },
+      says: [["any MCP servers that need plugin.json", "plugin.json"]] },
     { shape: "manifests that come after the one Packdeck reads", files: { ...skill, ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }), "plugin.json": JSON.stringify({ name: "team-pack" }), ".codex-plugin/plugin.json": JSON.stringify({ name: "team-pack" }) }, close: ["plugin.json", ".codex-plugin/plugin.json"], says: [] },
   ];
   for (const { shape, files, close, says } of shapes.filter((item) => process.platform !== "win32" || !item.notOnWindows)) {
@@ -299,7 +299,7 @@ test("a closed folder, a file the manifest names and a pack without skills are n
     const parts = says.filter(([what]) => !what.startsWith("the skill "));
     try {
       assert.deepEqual(notShown(engine.parts() as Row[]), parts.map(([what, file]) => row(what, file)).sort((a, b) => a.reason.localeCompare(b.reason)), `${shape}, the parts list`);
-      assert.deepEqual(leavesOut(engine.exportProfiles().warnings), parts.map(([what, file]) => warning(what.replace(EVERY_KIND, "hooks and tool servers"), file)).sort(), `${shape}, an export`);
+      assert.deepEqual(leavesOut(engine.exportProfiles().warnings), parts.map(([what, file]) => warning(what.replace(EVERY_KIND, "hooks and MCP servers"), file)).sort(), `${shape}, an export`);
       assert.deepEqual(leftOut(engine.restore()), expected, `${shape}, Restore`);
       assert.deepEqual(leftOut(switchSkill()), expected, `${shape}, a switch`);
     } finally {
@@ -327,15 +327,15 @@ test("a settings file whose JSON is broken, or that a link leads to, is named wh
   const FILES_LINKED = "the pack's files folder is a link, which Packdeck does not follow";
   const shapes: Shape[] = [
     { shape: "an empty file and JSON that is a list", files: { ...pack, ".mcp.json": JSON.stringify(NOTES) }, spoil: (at) => { fs.writeFileSync(at("hooks/hooks.json"), ""); fs.writeFileSync(at(".mcp.json"), "[]"); },
-      says: [["any hooks declared in hooks/hooks.json", "hooks/hooks.json", BROKEN], ["any tool servers declared in .mcp.json", ".mcp.json", "its JSON is not an object"]] },
+      says: [["any hooks declared in hooks/hooks.json", "hooks/hooks.json", BROKEN], ["any MCP servers declared in .mcp.json", ".mcp.json", "its JSON is not an object"]] },
     { shape: "a file larger than 5 MB", files: pack, spoil: (at) => fs.appendFileSync(at("hooks/hooks.json"), " ".repeat(5 * 1024 * 1024)),
       says: [["any hooks declared in hooks/hooks.json", "hooks/hooks.json", "it is larger than 5 MB"]] },
     { shape: "a config the manifest names", files: { ...skill, ...SCRIPTS, "plugin.json": named, "config/guards.json": GUARD }, spoil: (at) => cut(at("config/guards.json")),
       says: [["any hooks declared in config/guards.json", "config/guards.json", BROKEN]] },
-    { shape: "the portable format's tool servers", files: { ...skill, ...SCRIPTS, ...portable }, spoil: (at) => cut(at("mcp.json")), says: [["any tool servers declared in mcp.json", "mcp.json", BROKEN]] },
-    { shape: "the portable format's manifest beside another", files: { ...pack, ...portable }, spoil: (at) => cut(at("plugin.json")), says: [["any tool servers that need plugin.json", "plugin.json", BROKEN]] },
-    { shape: "the portable format's manifest beside another, with its tool servers behind a link", files: { ...pack, ...portable }, spoil: (at, outside) => { cut(at("plugin.json")); link(at("mcp.json"), outside); }, links: true,
-      says: [["any tool servers that need plugin.json", "plugin.json", BROKEN]] },
+    { shape: "the portable format's MCP servers", files: { ...skill, ...SCRIPTS, ...portable }, spoil: (at) => cut(at("mcp.json")), says: [["any MCP servers declared in mcp.json", "mcp.json", BROKEN]] },
+    { shape: "the portable format's manifest beside another", files: { ...pack, ...portable }, spoil: (at) => cut(at("plugin.json")), says: [["any MCP servers that need plugin.json", "plugin.json", BROKEN]] },
+    { shape: "the portable format's manifest beside another, with its MCP servers behind a link", files: { ...pack, ...portable }, spoil: (at, outside) => { cut(at("plugin.json")); link(at("mcp.json"), outside); }, links: true,
+      says: [["any MCP servers that need plugin.json", "plugin.json", BROKEN]] },
     { shape: "a manifest that comes after the one Packdeck reads", files: { ...pack, "plugin.json": manifest }, spoil: (at) => cut(at("plugin.json")), says: [] },
     { shape: "linked folders of the manifest and the hooks", files: pack, spoil: (at, outside) => { link(at(".claude-plugin"), outside); link(at("hooks"), outside); },
       says: [[allNeeding(".claude-plugin/plugin.json"), ".claude-plugin/plugin.json", { folder: ".claude-plugin" }], ["any hooks declared in hooks/hooks.json", "hooks/hooks.json", { folder: "hooks" }]] },
@@ -355,8 +355,8 @@ test("a settings file whose JSON is broken, or that a link leads to, is named wh
     { shape: "links to a README and to nowhere in a pack without skills", files: { ...withoutSkill, "README.md": "Guards each deploy.\n", "docs/setup.md": "Run the setup once.\n" }, spoil: (at, outside) => { link(at("README.md"), outside); fs.rmSync(link(at("docs"), outside), { recursive: true }); }, links: true, says: [] },
     { shape: "a manifest that is a link to the one Packdeck reads", files: { ...pack, "plugin.json": manifest }, spoil: (at) => { fs.rmSync(at(".claude-plugin/plugin.json")); fs.symlinkSync("../plugin.json", at(".claude-plugin/plugin.json"), "file"); }, links: true, says: [] },
     { shape: "a link to the manifest Packdeck reads, beside an mcp.json", files: { ...pack, "mcp.json": portable["mcp.json"] }, spoil: (at) => fs.symlinkSync(".claude-plugin/plugin.json", at("plugin.json"), "file"), links: true, says: [] },
-    { shape: "a link to a manifest of the portable format, beside its tool servers", files: { ...pack, ".claude-plugin/plugin.json": portable["plugin.json"], "mcp.json": portable["mcp.json"] }, spoil: (at) => fs.symlinkSync(".claude-plugin/plugin.json", at("plugin.json"), "file"), links: true,
-      says: [["any tool servers that need plugin.json", "plugin.json", LINKED]] },
+    { shape: "a link to a manifest of the portable format, beside its MCP servers", files: { ...pack, ".claude-plugin/plugin.json": portable["plugin.json"], "mcp.json": portable["mcp.json"] }, spoil: (at) => fs.symlinkSync(".claude-plugin/plugin.json", at("plugin.json"), "file"), links: true,
+      says: [["any MCP servers that need plugin.json", "plugin.json", LINKED]] },
   ];
   for (const { shape, files, spoil: change, says, links } of shapes) {
     const { root, engine, at, switchSkill } = library(t, files);
@@ -366,7 +366,7 @@ test("a settings file whose JSON is broken, or that a link leads to, is named wh
     change(at, outside);
     const reasons = says.map(([what, file, why]) => ({ what, file, why: ` (${typeof why === "string" ? why : `its folder ${why.folder} is a link, which Packdeck does not follow`})` }));
     assert.deepEqual(notShown(engine.parts() as Row[]), reasons.map(({ what, file, why }) => row(what, file, why)).sort((a, b) => a.reason.localeCompare(b.reason)), `${shape}, the parts list`);
-    assert.deepEqual(leavesOut(engine.exportProfiles().warnings), reasons.map(({ what, file, why }) => warning(what.replace(EVERY_KIND, "hooks and tool servers"), file + why)).sort(), `${shape}, an export`);
+    assert.deepEqual(leavesOut(engine.exportProfiles().warnings), reasons.map(({ what, file, why }) => warning(what.replace(EVERY_KIND, "hooks and MCP servers"), file + why)).sort(), `${shape}, an export`);
     const expected = reasons.map(({ what, file, why }) => message("Daily", what, at(file) + why)).sort();
     assert.deepEqual(leftOut(switchSkill()), expected, `${shape}, a switch`);
     assert.deepEqual(leftOut(engine.restore()), expected, `${shape}, Restore`);

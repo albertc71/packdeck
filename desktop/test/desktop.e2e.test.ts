@@ -1014,9 +1014,9 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   await confirmImpactIfOpen(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
   const packFiles = [
-    ["any commands, subagents, hooks and tool servers that need .claude-plugin/plugin.json", inPack(".claude-plugin/plugin.json")],
+    ["any commands, subagents, hooks and MCP servers that need .claude-plugin/plugin.json", inPack(".claude-plugin/plugin.json")],
     ["any hooks declared in hooks/hooks.json", inPack("hooks/hooks.json")],
-    ["any tool servers declared in .mcp.json", inPack(".mcp.json")],
+    ["any MCP servers declared in .mcp.json", inPack(".mcp.json")],
   ];
   for (const file of [notes, template, reviewer, ship, ...packFiles.map(([, file]) => file)]) denyRead(file);
   reopen = denyRead(assets);
@@ -1915,7 +1915,7 @@ journey("a subagent folder the app cannot open is named beside every type while 
     await hubTab(page, "mcp").click();
     const server = page.locator("[data-mcp-id]", { has: page.getByText("docs", { exact: true }) });
     await server.waitFor();
-    await namesClosed(page, "Subagent", reviewer, "its tool servers");
+    await namesClosed(page, "Subagent", reviewer, "its MCP servers");
     await opensWith(page, server, "says", '"command": "docs-server"');
     await closeInspector(page);
 
@@ -6208,7 +6208,7 @@ journey("a tool server's panel keeps its state on disk separate from Connection 
   await page.locator('[data-focus-key="hub-tab:mcp"]').click();
 
   // Stash local-stdio via the real UI switch so disabled-mcp.json contains a Packdeck-stashed entry.
-  const stashToggle = page.getByRole("switch", { name: "Toggle tool server local-stdio" });
+  const stashToggle = page.getByRole("switch", { name: "Toggle MCP server local-stdio" });
   await reveal(page, page.locator('[data-mcp-id="claude-json:mcp:local-stdio"]'));
   await stashToggle.click();
   await idle(page);
@@ -8475,12 +8475,12 @@ test("crew badges, Loadout, Codex states and servers switched together show what
   const choose = async () => { for (const name of servers) await page.getByRole("checkbox", { name: `Select ${name}`, exact: true }).check(); };
   await choose();
   await page.locator(".batch-toolbar").getByRole("button", { name: "Turn off", exact: true }).click();
-  for (const name of servers) await page.locator(`[role="switch"][aria-label="Toggle tool server ${name}"][aria-checked="false"]`).waitFor();
+  for (const name of servers) await page.locator(`[role="switch"][aria-label="Toggle MCP server ${name}"][aria-checked="false"]`).waitFor();
   await same("four servers off");
   assert.deepEqual(listed(), []);
   await shot(page, "rare-servers-off");
   await page.locator(".batch-toolbar").getByRole("button", { name: "Turn on", exact: true }).click();
-  for (const name of servers) await page.locator(`[role="switch"][aria-label="Toggle tool server ${name}"][aria-checked="true"]`).waitFor();
+  for (const name of servers) await page.locator(`[role="switch"][aria-label="Toggle MCP server ${name}"][aria-checked="true"]`).waitFor();
   const back = await same("four servers on");
   assert.deepEqual(listed(), [...servers].sort());
 
@@ -8774,7 +8774,7 @@ journey("unreadable library pack files stay visible on the matching tabs with am
 
     const tabs = [
       ["hooks", "Pack hook files Packdeck could not read", "Pack hook files could not be read", "No hooks yet"],
-      ["mcp", "Pack tool server files Packdeck could not read", "Pack tool server files could not be read", "No tool servers here yet"],
+      ["mcp", "Pack MCP server files Packdeck could not read", "Pack MCP server files could not be read", "No MCP servers here yet"],
       ["commands", "Pack command files Packdeck could not read", "Pack command files could not be read", "No commands here yet"],
       ["agents", "Pack subagent files Packdeck could not read", "Pack subagent files could not be read", "No subagents here yet"],
     ] as const;
@@ -8802,7 +8802,7 @@ journey("unreadable library pack files stay visible on the matching tabs with am
 
     await hubTab(page, "mcp").click();
     await page.locator("#content").getByText("notes").first().waitFor();
-    assert.equal(await page.getByRole("region", { name: "Pack tool server files Packdeck could not read" }).count(), 0);
+    assert.equal(await page.getByRole("region", { name: "Pack MCP server files Packdeck could not read" }).count(), 0);
 
     await hubTab(page, "commands").click();
     const cmdRegion = page.getByRole("region", { name: "Pack command files Packdeck could not read" });

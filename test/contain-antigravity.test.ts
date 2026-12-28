@@ -109,7 +109,7 @@ test("profile changes, approval withdrawal and Restore never launch agy", { skip
   assert.ok(!JSON.stringify(revoked).includes("reinstall the plugin there"));
   engine.off("Work");
   const notices = engine.restore();
-  assert.ok(effects.some((line) => line.includes("may still run hooks or tool servers")));
+  assert.ok(effects.some((line) => line.includes("may still run hooks or MCP servers")));
   assert.ok(notices.some((line) => line.includes(existing)));
   assert.equal(fs.readFileSync(hook, "utf8"), originalHook);
   assert.equal(fs.existsSync(path.join(bin, "agy.log")), false);

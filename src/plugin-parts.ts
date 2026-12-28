@@ -175,7 +175,7 @@ export type UnreadConfig = { place: string; is: "config" | "manifest" | "folder"
 // Those that may take a hook or tool server with them.
 export type UnreadSettings = UnreadConfig & { is: Exclude<UnreadConfig["is"], "part-folder"> };
 
-export const PART_WORDS: Record<PartKind, string> = { command: "command", agent: "subagent", hook: "hook", server: "tool server" };
+export const PART_WORDS: Record<PartKind, string> = { command: "command", agent: "subagent", hook: "hook", server: "MCP server" };
 const wordList = new Intl.ListFormat("en-GB");
 const plurals = (kinds: readonly PartKind[]): string => wordList.format(kinds.map((kind) => `${PART_WORDS[kind]}s`));
 const codeOf = (error: unknown): string => (error as NodeJS.ErrnoException)?.code ?? String(error);
@@ -865,7 +865,7 @@ function supportFiles(named: string[], context: RootContext): { files: Map<strin
   return result;
 }
 
-const TOO_MANY = "the files its plugin's hooks and tool servers bring are too many or too large";
+const TOO_MANY = "the files its plugin's hooks and MCP servers bring are too many or too large";
 export const unlistedFolder = (folder: string): string => `${folder} is a folder in the pack that could not be listed`;
 // The words every notice of a search for plugin manifests that could not list some folders ends with.
 export const unsearchedFolders = (folders: readonly string[]): string => `could not list ${folders.join(", ")} while looking for plugins and their parts`;
@@ -1062,10 +1062,10 @@ function portableServer(source: Record<string, unknown>): { entry: Record<string
 function serverPart(context: RootContext, config: string, name: string, server: Record<string, unknown>, occurrence?: number, standard?: { bytes: string[]; refusal?: string }): ExecPart {
   context.reader.checkpoint();
   const key = name;
-  const base = { id: partId(context.packId, context.rootName, "server", config, key, occurrence), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `tool server ${name}`, entry: server, ...(occurrence !== undefined ? { occurrence } : {}) };
+  const base = { id: partId(context.packId, context.rootName, "server", config, key, occurrence), packId: context.packId, kind: "server" as const, root: context.rootName, alias: context.alias, config, key, label: `MCP server ${name}`, entry: server, ...(occurrence !== undefined ? { occurrence } : {}) };
   const nested = beyondLimits(server, () => context.reader.checkpoint());
   const declared = { name, server: nested ? NESTED : server, ...(standard ? { standard: standard.bytes } : {}) };
-  const conflict = standard?.refusal ? refusedAs(standard.refusal) : occurrence === undefined ? null : refusedAs(`another tool server in ${config} is also named ${name}, and an agent runs only one tool server of a name`);
+  const conflict = standard?.refusal ? refusedAs(standard.refusal) : occurrence === undefined ? null : refusedAs(`another MCP server in ${config} is also named ${name}, and an agent runs only one MCP server of a name`);
   // Every word of its program and arguments that is text, up to as many arguments as Packdeck reads, names the files it
   // runs, also when another argument or field keeps it from being shown or switched on.
   const words = [server.command, ...(Array.isArray(server.args) ? server.args.slice(0, WIDEST) : [])]
@@ -1209,9 +1209,9 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
 // subagents, and it ran no hook a plugin command declared and started no tool server a skill declared when tried with
 // Claude Code 2.1.336. Those are refused, so no yes is asked for a part nothing would run.
 export function frontMatterIgnored(holder: "command" | "agent" | "skill", kind: ExecPart["kind"]): string | null {
-  if (holder === "agent") return "Claude Code ignores the hooks and tool servers a plugin's subagent declares in its front matter, and no other agent reads them";
-  if (holder === "command") return "Claude Code runs no hooks or tool servers a plugin's command declares in its front matter, and no other agent reads them";
-  return kind === "server" ? "Claude Code starts no tool servers a skill declares in its front matter, and no other agent reads them" : null;
+  if (holder === "agent") return "Claude Code ignores the hooks and MCP servers a plugin's subagent declares in its front matter, and no other agent reads them";
+  if (holder === "command") return "Claude Code runs no hooks or MCP servers a plugin's command declares in its front matter, and no other agent reads them";
+  return kind === "server" ? "Claude Code starts no MCP servers a skill declares in its front matter, and no other agent reads them" : null;
 }
 
 // The hooks and tool servers a file's front matter declares, as parts of their own, and what is written back as is.
@@ -1786,7 +1786,7 @@ export function packHookEventRejection(part: ExecPart, target: "claude" | "grok"
 // reads headers as http_headers. asks writes a hook that has an askedProgram so that it asks for the program first.
 export function targetEntry(part: ExecPart, target: HookTarget, asks = false, platform: NodeJS.Platform = process.platform): Written {
   const place = `parts/${part.alias}`;
-  if (part.inText && target !== "claude") return { reason: `${target === "codex" ? "Codex" : target === "grok" ? "Grok Build terminal" : "Antigravity"} reads no hooks or tool servers from a command's, subagent's or skill's front matter` };
+  if (part.inText && target !== "claude") return { reason: `${target === "codex" ? "Codex" : target === "grok" ? "Grok Build terminal" : "Antigravity"} reads no hooks or MCP servers from a command's, subagent's or skill's front matter` };
   if (target === "claude" || target === "grok") {
     const rejected = packHookEventRejection(part, target);
     if (rejected) return { reason: rejected };
@@ -1906,7 +1906,7 @@ const withoutAsking = (form: Target, entry: unknown): unknown => {
 const hookDeclaration = (form: Target, event: string, matcher: unknown, entry: unknown): Declaration =>
   audited(entry) ? { kind: "hook", name: `hook on ${event}`, text: "", unverified: `a hook on ${event} ${TOO_BIG}` } : { kind: "hook", name: `hook on ${event}`, text: canonical({ form, kind: "hook", event, matcher: matcher ?? null, entry: withoutAsking(form, entry) }) };
 const serverDeclaration = (form: Target, name: string, entry: unknown): Declaration =>
-  audited(entry) ? { kind: "server", name: `tool server ${name}`, text: "", unverified: `a tool server ${name} ${TOO_BIG}` } : { kind: "server", name: `tool server ${name}`, text: canonical({ form, kind: "server", name, entry }) };
+  audited(entry) ? { kind: "server", name: `MCP server ${name}`, text: "", unverified: `an MCP server ${name} ${TOO_BIG}` } : { kind: "server", name: `MCP server ${name}`, text: canonical({ form, kind: "server", name, entry }) };
 
 // Each hook and tool server a declaration value holds, or null when the whole value is not in a shape Packdeck writes,
 // so where one declaration ends and the next begins cannot be told. An item or event whose own shape is not one
@@ -1920,11 +1920,11 @@ function readDeclarations(form: Target, kind: ExecPart["kind"], value: unknown, 
       for (const item of servers) {
         // A named reference to a server declared elsewhere decides which server runs here, so it is compared by its name.
         if (typeof item === "string") {
-          out.push({ kind: "server", name: `tool server reference ${item}`, text: canonical({ form, kind: "server", reference: item }), reference: true });
+          out.push({ kind: "server", name: `MCP server reference ${item}`, text: canonical({ form, kind: "server", reference: item }), reference: true });
           continue;
         }
         if (!isMap(item) || Object.keys(item).length !== 1) {
-          out.push(unverifiedAs("server", "a tool server list item Packdeck cannot read"));
+          out.push(unverifiedAs("server", "an MCP server list item Packdeck cannot read"));
           continue;
         }
         const [name, entry] = Object.entries(item)[0];
@@ -2141,7 +2141,7 @@ export function readPayload(source: PayloadSource): Payload {
   const payload: Payload = { declarations: [], files: new Map(), unreadable: [], routes: new Map() };
   const spell = (relative: string) => source.spell?.(relative) ?? samePath(relative);
   const add = (declarations: Declaration[] | null, file: string, inText: boolean) => {
-    if (declarations === null) payload.unreadable.push({ what: "hooks or tool servers Packdeck cannot read", file });
+    if (declarations === null) payload.unreadable.push({ what: "hooks or MCP servers Packdeck cannot read", file });
     else {
       for (const { name, text, unverified, reference } of declarations) {
         if (unverified) payload.unreadable.push({ what: unverified, file });

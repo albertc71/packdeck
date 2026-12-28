@@ -384,9 +384,11 @@ export function filterOptions(kind: LibraryKind, entries: LibraryEntry[], filter
 }
 
 export const TYPES: Array<[HubTab, string]> = [
-  ["skills", "Skills"], ["hooks", "Hooks"], ["agents", "Subagents"], ["mcp", "Tool servers"], ["commands", "Commands"], ["native-plugins", "Plugins"], ["instructions", "Instructions"],
+  ["skills", "Skills"], ["hooks", "Hooks"], ["agents", "Subagents"], ["mcp", "MCP"], ["commands", "Commands"], ["native-plugins", "Plugins"], ["instructions", "Instructions"],
 ]
 export const typeLabel = (tab: HubTab) => TYPES.find(([id]) => id === tab)![1]
+// The type's name inside a sentence. Its button says MCP, which neither lowercases nor counts.
+export const typeNoun = (tab: HubTab) => tab === "mcp" ? "MCP servers" : typeLabel(tab).toLowerCase()
 
 export type TypeButton = { id: HubTab; label: string; count: number | null; mods?: string[]; waits: number; unread?: string }
 

@@ -83,7 +83,7 @@ test('the inspector says why a change made in it was refused', async t => {
   button('Close panel').click();
 
   await inspect('mcp', '[data-focus-key="mcp-inspect:codex:mcp:docs"]');
-  await press('Switch tool server docs', () => fs.writeFileSync(files.config, ''));
+  await press('Switch MCP server docs', () => fs.writeFileSync(files.config, ''));
   assert.match(alerts(), /no MCP server found/);
   button('Close panel').click();
 

@@ -269,7 +269,7 @@ test('restore explains what happens to quarantined folders, hooks, tool servers 
   await until('the Restore window opens', () => restoreButton(doc));
   const text = doc.querySelector('[role="dialog"]')!.textContent ?? '';
   assert.ok(text.includes('returns quarantined folders'), text);
-  assert.ok(text.includes('removes hooks and tool servers from generated plugins and clears their approvals'), text);
+  assert.ok(text.includes('removes hooks and MCP servers from generated plugins and clears their approvals'), text);
   assert.ok(text.includes('Your library stays intact'), text);
 });
 
@@ -296,7 +296,7 @@ test('removing a pack shows the copies that still hold its parts', async t => {
   fs.writeFileSync(path.join(copy, '.mcp.json'), JSON.stringify({ mcpServers: { notes: { command: 'node', args: ['notes.js'] } } }));
   await nav('library'); await chooseMenu(doc, 'More for pstack', 'Remove pack'); button('Confirm remove').click(); await tick(); await tick();
   assert.ok(!doc.querySelector('#messages .error'));
-  assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, `tool server notes without a current yes is still in ${path.join(copy, '.mcp.json')}; remove that copy or reinstall the plugin there to take it out`);
+  assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, `MCP server notes without a current yes is still in ${path.join(copy, '.mcp.json')}; remove that copy or reinstall the plugin there to take it out`);
 });
 
 // Copy must not replace the clipboard with nothing after a file failed to load.

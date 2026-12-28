@@ -15,8 +15,8 @@ const MATT = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 
 // One part of each kind: its label, the generated file that declares it and text only that declaration holds.
 const HOOK = { label: "hook on PostToolUse matching Edit|Write", file: "hooks/hooks.json", mark: "format.js" };
-const SERVER = { label: "tool server notes", file: ".mcp.json", mark: "notes.js" };
-const RUNNER = { label: "tool server github", file: ".mcp.json", mark: "server-github@2025.4.8" };
+const SERVER = { label: "MCP server notes", file: ".mcp.json", mark: "notes.js" };
+const RUNNER = { label: "MCP server github", file: ".mcp.json", mark: "server-github@2025.4.8" };
 type Known = typeof HOOK;
 
 function setup(t: TestContext) {
@@ -124,7 +124,7 @@ for (const way of WAYS) test(`a deleted or renamed profile's generated plugin go
       assert.deepEqual(lines.filter((line) => line.includes("is still in")), [], which);
       if (!removesPack) for (const { label } of way.taken) assert.equal(part(label).activeIn, undefined, `${which}: ${label}`);
     } else {
-      assert.deepEqual(about, [`Packdeck left ${work} as it is: no profile uses it any more, but ${folder.left}, so it may still hold hooks or tool servers`], which);
+      assert.deepEqual(about, [`Packdeck left ${work} as it is: no profile uses it any more, but ${folder.left}, so it may still hold hooks or MCP servers`], which);
       assert.deepEqual(snapshot(real), before, which);
     }
     // The plugin of a profile that is still there stays, less what was taken back.
@@ -208,7 +208,7 @@ test("Restore removes a deleted profile's plugin even when it cannot rewrite the
   assert.ok(holds(HOOK) && holds(SERVER), "the case needs a plugin that holds both parts");
   fs.writeFileSync(path.join(defaultHomes(root).packdeck, "library", other, "pack.json"), "{");
   assert.throws(() => engine.restore(), (error: Error) => {
-    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore stopped before it finished: /);
+    assert.match(error.message, /^every yes for hooks and MCP servers was taken back, but Restore stopped before it finished: /);
     assert.ok(error.message.includes(`Packdeck removed ${work}, the plugin it generated for a profile that was deleted or renamed`), error.message);
     return true;
   });
@@ -240,7 +240,7 @@ test("a file added to the plugin while Packdeck checks it is kept, with the plug
   const { effects } = engine.denyPart(hook);
   listing.mock.restore();
   reading.mock.restore();
-  assert.ok(effects.includes(`Packdeck left ${work} as it is: no profile uses it any more, but ${FOREIGN}, so it may still hold hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Packdeck left ${work} as it is: no profile uses it any more, but ${FOREIGN}, so it may still hold hooks or MCP servers`), effects.join("\n"));
   assert.deepEqual(snapshot(work).filter(([name]) => name !== "notes.md"), before);
   assert.equal(fs.readFileSync(path.join(work, "notes.md"), "utf8"), "mine\n");
 });

@@ -42,7 +42,7 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
     commands: { support: "as-skill", note: "Codex deprecated custom prompts; a command can be offered as a skill." },
     agents: { support: "no", note: "Codex plugins do not document subagents." },
     hooks: { support: "loads", runsCode: true, note: "Codex runs a plugin hook, in its app and its command line, only after you review and trust it in Codex as well." },
-    mcpServers: { support: "loads", runsCode: true, note: "Codex reads plugin tool servers from the file its manifest names, reaches a remote server only as streamable HTTP with http_headers, and gives a server no plugin root." },
+    mcpServers: { support: "loads", runsCode: true, note: "Codex reads plugin MCP servers from the file its manifest names, reaches a remote server only as streamable HTTP with http_headers, and gives a server no plugin root." },
     lspServers: { support: "no" },
   },
   antigravity: {
@@ -50,7 +50,7 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
     commands: { support: "as-skill", note: "Antigravity plugins have no commands; Packdeck gives it each command as a skill, as for Codex." },
     agents: { support: "loads", note: "Antigravity skips a subagent whose tools are a comma list, so Packdeck writes that list as a YAML list, which Claude Code reads the same; it also skips a subagent whose mcpServers names a server, so Packdeck leaves those names out." },
     hooks: { support: "loads", runsCode: true, note: "Antigravity reads hooks only from hooks.json at the plugin root, with its own tool names." },
-    mcpServers: { support: "loads", runsCode: true, note: "Antigravity reads tool servers only from mcp_config.json, and reaches a remote server only as streamable HTTP." },
+    mcpServers: { support: "loads", runsCode: true, note: "Antigravity reads MCP servers only from mcp_config.json, and reaches a remote server only as streamable HTTP." },
     lspServers: { support: "no" },
   },
   grok: {
@@ -93,7 +93,7 @@ export const PACKDECK_WRITES: Record<"command" | "agent" | "hook" | "server", st
 // reads it there; what a command or subagent declares there no agent runs (see frontMatterIgnored).
 export const PACKDECK_WRITES_IN_TEXT = ["Claude Code, while the skill that declares it is in use"];
 const IN_TEXT_NOTE = "Declared in a skill's front matter, so it runs only while that skill is in use.";
-const IN_TEXT_ELSEWHERE = "reads no hooks or tool servers from a command's, subagent's or skill's front matter.";
+const IN_TEXT_ELSEWHERE = "reads no hooks or MCP servers from a command's, subagent's or skill's front matter.";
 const ALSO_IN_TEXT_NOTE = "Some are declared in a skill's front matter, so they run only while that skill is in use.";
 const ALSO_IN_TEXT_ELSEWHERE = "loads those a config declares, but";
 

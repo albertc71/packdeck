@@ -238,7 +238,7 @@ const unusable: Unusable[] = [
   { what: "has an old place in a folder that cannot be entered", from: " from installed:claude", why: (_, own) => closed(own), after: (_, own) => denyRead(path.dirname(own)), stays: true, skip: NO_CLOSED_FOLDER },
   { what: "was moved to a folder that cannot be entered", from: " from installed:claude", why: closed, after: (moved) => denyRead(path.dirname(moved)), stays: true, skip: NO_CLOSED_FOLDER },
   { what: "cannot be read", from: " from installed:claude", why: closed, after: denyRead, skip: readsEverything },
-  { what: "has front matter that never ends", from: " from installed:claude", why: () => "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see", before: (own) => fs.writeFileSync(own, ENDLESS), left: { moved: null, own: ENDLESS } },
+  { what: "has front matter that never ends", from: " from installed:claude", why: () => "its front matter is in a form Packdeck does not read, so it could declare hooks or MCP servers Packdeck cannot see", before: (own) => fs.writeFileSync(own, ENDLESS), left: { moved: null, own: ENDLESS } },
 ];
 for (const { what, why, from = "", before, after, left, on, stays, skip } of unusable) {
   test(`a switched-off command whose file ${what} is left out as switched off, by a switch and by Restore`, { skip }, (t) => {

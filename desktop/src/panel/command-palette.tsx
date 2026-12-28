@@ -38,7 +38,7 @@ type PaletteItem = {
   subtitle: string
   // Found by a search but not shown: the names an agent had before.
   words?: string
-  // Words a search also finds it by: a name the title shortens, and what its state was called before.
+  // Words a search also finds it by: a name the title shortens, and what its kind or state was called before.
   also?: string
   badge?: string
   badgeTitle?: string
@@ -261,8 +261,9 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-mcp",
       kind: "action",
-      title: "Go to Tool servers",
+      title: "Go to MCP servers",
       subtitle: "The MCP servers your agents can use. Say yes, take it back or switch one",
+      also: "tool servers",
       badge: "View",
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "mcp") },
@@ -405,10 +406,10 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       id: `mcp:${mcp.id}`,
       kind: "mcp",
       title: mcp.name,
-      subtitle: `Tool server · ${mcp.transport} · ${where} · ${harnessNames} · ${flags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
+      subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames} · ${flags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
       words: oldAgentNames(mcp.harnesses).join(" "),
-      also: formerStateWords(mcp),
-      badge: `Tool server · ${status}`,
+      also: `tool server ${formerStateWords(mcp)}`,
+      badge: `MCP · ${status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openMcpInspector(mcp.id) },
     })

@@ -27,7 +27,7 @@ for (const { why, own, on } of [
   { why: "changed since its yes", own: "changed", on: true },
   { why: "changed and approved again", own: "allowed", on: true },
   { why: "changed and approved again with its profile off", own: "allowed", on: false },
-] as const) test(`a tool server ${why} is still active only for the agents whose own copy holds the old one`, (t) => {
+] as const) test(`an MCP server ${why} is still active only for the agents whose own copy holds the old one`, (t) => {
   const root = scratchFolder(t, "packdeck-server-copy-agents-");
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });

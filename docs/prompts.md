@@ -10,11 +10,11 @@ You can keep your own copy of any prompt in [Plugins](plugins.md). `packdeck pro
 
 | Prompt | Id | Version | When it is used | Values |
 | --- | --- | --- | --- | --- |
-| [Build a skill](#build-a-skill) | `build-skill` | 2 | Ask an AI to write a new Agent Skills skill from a description. | `{{request}}`, `{{agents}}` |
-| [Build a plugin](#build-a-plugin) | `build-plugin` | 3 | Ask an AI to write a plugin of skills, commands and subagents from a description. | `{{request}}`, `{{agents}}` |
-| [Fix findings](#fix-findings) | `fix-findings` | 4 | Send Packdeck's findings back with the skill files and ask for corrected skill files. | `{{name}}`, `{{findings}}`, `{{files}}` |
-| [Revise](#revise) | `revise` | 1 | Send the person's follow-up words back with the skill files and ask for revised skill files. | `{{name}}`, `{{request}}`, `{{files}}` |
-| [Security review](#security-review) | `security-review` | 1 | Ask an AI to review skill or plugin files for security risks; its findings are advisory. | `{{findings}}`, `{{files}}` |
+| [Build a skill](#build-a-skill) | `build-skill` | 3 | Ask an AI to write a new Agent Skills skill from a description. | `{{request}}`, `{{agents}}` |
+| [Build a plugin](#build-a-plugin) | `build-plugin` | 4 | Ask an AI to write a plugin of skills, commands and subagents from a description. | `{{request}}`, `{{agents}}` |
+| [Fix findings](#fix-findings) | `fix-findings` | 5 | Send Packdeck's findings back with the skill files and ask for corrected skill files. | `{{name}}`, `{{findings}}`, `{{files}}` |
+| [Revise](#revise) | `revise` | 2 | Send the person's follow-up words back with the skill files and ask for revised skill files. | `{{name}}`, `{{request}}`, `{{files}}` |
+| [Security review](#security-review) | `security-review` | 2 | Ask an AI to review skill or plugin files for security risks; its findings are advisory. | `{{findings}}`, `{{files}}` |
 | [Compatibility review](#compatibility-review) | `compatibility-review` | 1 | Ask an AI which agents can use these files and what would not load; its findings are advisory. | `{{agents}}`, `{{compatibility}}`, `{{files}}` |
 | [Mix a profile](#mix-a-profile) | `mix` | 1 | Ask an AI to choose skills and packs from existing profiles for a new profile. | `{{request}}`, `{{choices}}` |
 | [Organize the library](#organize-the-library) | `organize` | 1 | Ask an AI to suggest tags and to point out duplicate or drifted skills from names, short descriptions and fingerprints. | `{{skills}}` |
@@ -26,7 +26,7 @@ You can keep your own copy of any prompt in [Plugins](plugins.md). `packdeck pro
 ## Build a skill
 
 - **Id:** `build-skill`
-- **Version:** 2
+- **Version:** 3
 - **When it is used:** Ask an AI to write a new Agent Skills skill from a description.
 - **Values:** `{{request}}`, `{{agents}}`
 
@@ -52,7 +52,7 @@ The checks also warn about these, which a person must read before saving; avoid 
 - reading secrets such as SSH keys, cloud credentials, .env files, keychains or browser profiles
 - wording that tells an agent to skip approval, act silently or hide what it does
 - broad allowed-tools, such as an unscoped shell or every tool
-- hooks and tool servers; a tool server started through a package runner is never switched on
+- hooks and MCP servers; an MCP server started through a package runner is never switched on
 
 Write one skill. Put SKILL.md at <name>/SKILL.md and any reference files beside it. Prefer instructions over scripts; add a script only when the task cannot be done without one, and keep it short and readable.
 
@@ -64,7 +64,7 @@ At most 40 files, 128 KB each and 512 KB in total. Paths are relative, use forwa
 ## Build a plugin
 
 - **Id:** `build-plugin`
-- **Version:** 3
+- **Version:** 4
 - **When it is used:** Ask an AI to write a plugin of skills, commands and subagents from a description.
 - **Values:** `{{request}}`, `{{agents}}`
 
@@ -90,13 +90,13 @@ The checks also warn about these, which a person must read before saving; avoid 
 - reading secrets such as SSH keys, cloud credentials, .env files, keychains or browser profiles
 - wording that tells an agent to skip approval, act silently or hide what it does
 - broad allowed-tools, such as an unscoped shell or every tool
-- hooks and tool servers; a tool server started through a package runner is never switched on
+- hooks and MCP servers; an MCP server started through a package runner is never switched on
 
 Lay the plugin out as:
 - .claude-plugin/plugin.json and plugin.json with "name", "description" and "version"
 - skills/<name>/SKILL.md for each skill
 - commands/<name>.md for each command, and agents/<name>.md for each subagent, only when they are needed
-Add hooks or tool servers only when the person asked for them, and then name every command they run in full. Never start a tool server through a package runner such as npx, uvx, bunx, pnpm dlx or pipx.
+Add hooks or MCP servers only when the person asked for them, and then name every command they run in full. Never start an MCP server through a package runner such as npx, uvx, bunx, pnpm dlx or pipx.
 
 Reply with one JSON object and nothing else: no prose, no Markdown fences, no comments. Keys not named below are refused, and so is a reply over the size limit.
 {"name": "<skill or plugin name>", "description": "<1 to 1024 characters>", "files": [{"path": "<relative path>", "text": "<UTF-8 file text>"}]}
@@ -106,7 +106,7 @@ At most 40 files, 128 KB each and 512 KB in total. Paths are relative, use forwa
 ## Fix findings
 
 - **Id:** `fix-findings`
-- **Version:** 4
+- **Version:** 5
 - **When it is used:** Send Packdeck's findings back with the skill files and ask for corrected skill files.
 - **Values:** `{{name}}`, `{{findings}}`, `{{files}}`
 
@@ -137,9 +137,9 @@ The checks also warn about these, which a person must read before saving; avoid 
 - reading secrets such as SSH keys, cloud credentials, .env files, keychains or browser profiles
 - wording that tells an agent to skip approval, act silently or hide what it does
 - broad allowed-tools, such as an unscoped shell or every tool
-- hooks and tool servers; a tool server started through a package runner is never switched on
+- hooks and MCP servers; an MCP server started through a package runner is never switched on
 
-Return every file shown here, changed or not; a file you leave out is dropped. You may add a file inside a skill's folder. A plugin's other parts, such as its manifest, hooks, commands, subagents and tool server settings, are not shown: they stay as they are on the person's computer, and a reply that writes one of them is refused.
+Return every file shown here, changed or not; a file you leave out is dropped. You may add a file inside a skill's folder. A plugin's other parts, such as its manifest, hooks, commands, subagents and MCP server settings, are not shown: they stay as they are on the person's computer, and a reply that writes one of them is refused.
 
 Reply with one JSON object and nothing else: no prose, no Markdown fences, no comments. Keys not named below are refused, and so is a reply over the size limit.
 {"fix": true, "name": "<the same name>", "description": "<1 to 1024 characters>", "files": [{"path": "<relative path>", "text": "<UTF-8 file text>"}]}
@@ -149,7 +149,7 @@ Keep "fix": true: it tells Packdeck that the reply holds skill files only. At mo
 ## Revise
 
 - **Id:** `revise`
-- **Version:** 1
+- **Version:** 2
 - **When it is used:** Send the person's follow-up words back with the skill files and ask for revised skill files.
 - **Values:** `{{name}}`, `{{request}}`, `{{files}}`
 
@@ -180,9 +180,9 @@ The checks also warn about these, which a person must read before saving; avoid 
 - reading secrets such as SSH keys, cloud credentials, .env files, keychains or browser profiles
 - wording that tells an agent to skip approval, act silently or hide what it does
 - broad allowed-tools, such as an unscoped shell or every tool
-- hooks and tool servers; a tool server started through a package runner is never switched on
+- hooks and MCP servers; an MCP server started through a package runner is never switched on
 
-Return every file shown here, changed or not; a file you leave out is dropped. You may add a file inside a skill's folder. A plugin's other parts, such as its manifest, hooks, commands, subagents and tool server settings, are not shown: they stay as they are on the person's computer, and a reply that writes one of them is refused.
+Return every file shown here, changed or not; a file you leave out is dropped. You may add a file inside a skill's folder. A plugin's other parts, such as its manifest, hooks, commands, subagents and MCP server settings, are not shown: they stay as they are on the person's computer, and a reply that writes one of them is refused.
 
 Reply with one JSON object and nothing else: no prose, no Markdown fences, no comments. Keys not named below are refused, and so is a reply over the size limit.
 {"fix": true, "name": "<the same name>", "description": "<1 to 1024 characters>", "files": [{"path": "<relative path>", "text": "<UTF-8 file text>"}]}
@@ -192,12 +192,12 @@ Keep "fix": true: it tells Packdeck that the reply holds skill files only. At mo
 ## Security review
 
 - **Id:** `security-review`
-- **Version:** 1
+- **Version:** 2
 - **When it is used:** Ask an AI to review skill or plugin files for security risks; its findings are advisory.
 - **Values:** `{{findings}}`, `{{files}}`
 
 ```text
-Review these agent skill or plugin files for security risks before a person installs them. Look for: downloads or installs, especially piped to a shell; hidden or encoded content; reading secrets, keys, credentials or browser data; sending data out; wording that tells an agent to skip approval, act silently or hide actions; hooks and tool servers and the exact programs they start; and anything else that would surprise the person.
+Review these agent skill or plugin files for security risks before a person installs them. Look for: downloads or installs, especially piped to a shell; hidden or encoded content; reading secrets, keys, credentials or browser data; sending data out; wording that tells an agent to skip approval, act silently or hide actions; hooks and MCP servers and the exact programs they start; and anything else that would surprise the person.
 
 Packdeck's own findings so far (you cannot remove or downgrade these; add only what they miss):
 BEGIN DATA

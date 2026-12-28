@@ -268,17 +268,17 @@ test("parts lists each hook and tool server with its exact command, refusing pac
     },
     { label: "hook on PreToolUse matching Bash", command: "npx -y toolkit-guard", launch: ["npx", "-y", "toolkit-guard"], host: undefined, status: "refused", refused: "it starts through the package runner npx, which downloads code each time", writes: undefined },
     {
-      label: "tool server notes", command: "node ${CLAUDE_PLUGIN_ROOT}/servers/notes.js", launch: ["node", "${CLAUDE_PLUGIN_ROOT}/servers/notes.js"], host: undefined, status: "needs-yes", refused: undefined,
+      label: "MCP server notes", command: "node ${CLAUDE_PLUGIN_ROOT}/servers/notes.js", launch: ["node", "${CLAUDE_PLUGIN_ROOT}/servers/notes.js"], host: undefined, status: "needs-yes", refused: undefined,
       writes: {
         claude: { command: "<node>", args: [`\${CLAUDE_PLUGIN_ROOT}/parts/${alias}/servers/notes.js`] },
         codex: { command: "<node>", args: [`./parts/${alias}/servers/notes.js`], cwd: "." },
         antigravity: { command: "<node>", args: [`\${PLUGIN_ROOT}/parts/${alias}/servers/notes.js`] },
       },
     },
-    { label: "tool server github", command: "npx -y @modelcontextprotocol/server-github", launch: ["npx", "-y", "@modelcontextprotocol/server-github"], host: undefined, status: "refused", refused: "it starts through the package runner npx, which downloads code each time", writes: undefined },
-    { label: "tool server linter", command: "toolkit-lint-server --stdio", launch: ["toolkit-lint-server", "--stdio"], host: undefined, status: "refused", refused: "it runs toolkit-lint-server, which is neither inside the pack nor installed on this computer", writes: undefined },
+    { label: "MCP server github", command: "npx -y @modelcontextprotocol/server-github", launch: ["npx", "-y", "@modelcontextprotocol/server-github"], host: undefined, status: "refused", refused: "it starts through the package runner npx, which downloads code each time", writes: undefined },
+    { label: "MCP server linter", command: "toolkit-lint-server --stdio", launch: ["toolkit-lint-server", "--stdio"], host: undefined, status: "refused", refused: "it runs toolkit-lint-server, which is neither inside the pack nor installed on this computer", writes: undefined },
     {
-      label: "tool server docs", command: "https://docs.example.com/mcp", launch: undefined, host: "docs.example.com", status: "needs-yes", refused: undefined,
+      label: "MCP server docs", command: "https://docs.example.com/mcp", launch: undefined, host: "docs.example.com", status: "needs-yes", refused: undefined,
       writes: { claude: { type: "http", url: "https://docs.example.com/mcp" }, codex: { url: "https://docs.example.com/mcp" }, antigravity: { url: "https://docs.example.com/mcp" } },
     },
   ]);
@@ -295,9 +295,9 @@ test("a yes switches on exactly that hook or tool server, with the files it was 
   engine.on("Work");
   const format = byLabel("hook on PostToolUse matching Edit|Write");
   engine.allowPart(format.id, format.hash);
-  const notes = byLabel("tool server notes");
+  const notes = byLabel("MCP server notes");
   engine.allowPart(notes.id, notes.hash);
-  const docs = byLabel("tool server docs");
+  const docs = byLabel("MCP server docs");
   engine.allowPart(docs.id, docs.hash);
 
   assert.deepEqual(hookCommands(), [`PostToolUse: ${nodeRun} "\${CLAUDE_PLUGIN_ROOT}"/parts/${alias}/hooks/format.js`]);
@@ -307,7 +307,7 @@ test("a yes switches on exactly that hook or tool server, with the files it was 
   });
   assert.deepEqual(fs.readFileSync(path.join(plugin, "parts", alias, "hooks", "format.js")), fs.readFileSync(path.join(toolkit, "hooks", "format.js")));
   assert.ok(files().includes(`parts/${alias}/servers/notes.js`));
-  assert.equal(byLabel("tool server notes").status, "allowed");
+  assert.equal(byLabel("MCP server notes").status, "allowed");
   assert.equal(byLabel("hook on PreToolUse matching Bash", "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh").status, "needs-yes");
   // The yes is for the hash the person was shown.
   const guard = byLabel("hook on PreToolUse matching Bash", "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh");
@@ -323,7 +323,7 @@ test("a changed file asks again and its new bytes are never written", (t) => {
   engine.on("Work");
   const format = byLabel("hook on PostToolUse matching Edit|Write");
   engine.allowPart(format.id, format.hash);
-  const notes = byLabel("tool server notes");
+  const notes = byLabel("MCP server notes");
   engine.allowPart(notes.id, notes.hash);
   assert.equal(hookCommands().length, 1);
 
@@ -344,7 +344,7 @@ test("a changed file asks again and its new bytes are never written", (t) => {
   // The other way round: a changed server file takes back only that server's yes.
   fs.appendFileSync(path.join(homes.packdeck, "library", "toolkit", "files", "servers", "notes.js"), "process.stdout.write('changed');\n");
   engine.on("Work");
-  assert.equal(byLabel("tool server notes").status, "changed");
+  assert.equal(byLabel("MCP server notes").status, "changed");
   assert.deepEqual(servers(), {});
   assert.equal(hookCommands().length, 1, "an unchanged hook keeps its yes");
 });
@@ -354,7 +354,7 @@ test("restore takes every hook and tool server out and forgets each yes", (t) =>
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
-  for (const label of ["hook on PostToolUse matching Edit|Write", "tool server notes", "tool server docs"]) {
+  for (const label of ["hook on PostToolUse matching Edit|Write", "MCP server notes", "MCP server docs"]) {
     const part = byLabel(label);
     engine.allowPart(part.id, part.hash);
   }
@@ -402,7 +402,7 @@ for (const failing of ["once", "always"] as const) test(`restore that stops befo
     return read(...args);
   });
   assert.throws(() => engine.restore(), (error: Error) => {
-    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore stopped before it finished: i\/o error; /);
+    assert.match(error.message, /^every yes for hooks and MCP servers was taken back, but Restore stopped before it finished: i\/o error; /);
     const plugin = path.join(generated, "marketplace", "plugins", pluginSlug("Work"));
     // Each line naming something in the plugin is followed by what Restore says it did with that plugin.
     if (failing === "once") {
@@ -411,7 +411,7 @@ for (const failing of ["once", "always"] as const) test(`restore that stops befo
       for (const match of said) assert.equal(match[2], "Packdeck did not finish rewriting the generated plugin it is in, so it gives no advice for it");
     } else {
       assert.ok(error.message.includes("; the agents' copies could not be checked: i/o error; "), error.message);
-      assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking ${path.dirname(plugin)}; parts of it may have been changed and it may still hold hooks or tool servers`), error.message);
+      assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking ${path.dirname(plugin)}; parts of it may have been changed and it may still hold hooks or MCP servers`), error.message);
     }
     assert.doesNotMatch(error.message, /remove it|remove that copy/);
     return true;
@@ -441,7 +441,7 @@ test("restore cleans from the profiles it checked and leaves them switched on, s
     return read(...args);
   });
   assert.throws(() => engine.restore(), (error: Error) => {
-    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: Packdeck could not read its profiles again \(EIO\)/);
+    assert.match(error.message, /^every yes for hooks and MCP servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: Packdeck could not read its profiles again \(EIO\)/);
     return true;
   });
   t.mock.restoreAll();
@@ -482,7 +482,7 @@ for (const change of ["edited", "removed", "edited, and the copy aside cannot be
     return remove(...args);
   });
   assert.throws(() => engine.restore(), (error: Error) => {
-    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: its profiles changed while Restore ran/);
+    assert.match(error.message, /^every yes for hooks and MCP servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: its profiles changed while Restore ran/);
     if (change === "edited, and the copy aside cannot be removed") assert.ok(error.message.includes(`; ${path.basename(aside!)} was left beside profiles.json: operation not permitted`), error.message);
     return true;
   });
@@ -530,7 +530,7 @@ test("a copy that cannot be told apart from a folder Restore did not finish is n
   const about = lines.filter((line) => line.includes(` is still in ${plugin}`));
   assert.ok(about.length > 0, lines.join(String.fromCharCode(10)));
   for (const line of about) assert.ok(line.endsWith("; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it"), line);
-  assert.ok(lines.includes(`Packdeck did not finish rewriting or checking ${unfinished}; parts of it may have been changed and it may still hold hooks or tool servers`), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.includes(`Packdeck did not finish rewriting or checking ${unfinished}; parts of it may have been changed and it may still hold hooks or MCP servers`), lines.join(String.fromCharCode(10)));
   assert.doesNotMatch(lines.join(String.fromCharCode(10)), /remove it|remove that copy|reinstall/);
 });
 
@@ -548,7 +548,7 @@ function auditTree(t: TestContext) {
   fs.writeFileSync(path.join(copy, ".mcp.json"), "{}");
   const items = [
     { id: "hook on PostToolUse matching Edit|Write", where: path.join(copy, "hooks", "hooks.json"), copy },
-    { id: "tool server docs", where: path.join(copy, ".mcp.json"), copy },
+    { id: "MCP server docs", where: path.join(copy, ".mcp.json"), copy },
   ];
   // failing: how many looks at the generated folder fail before the rest succeed; Infinity for every look.
   const failLooks = (failing: number) => {
@@ -615,9 +615,9 @@ test("restore that stops part way through the generated plugins and cannot audit
     return read(...args);
   });
   assert.throws(() => engine.restore(), (error: Error) => {
-    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore stopped before it finished: i\/o error; /);
+    assert.match(error.message, /^every yes for hooks and MCP servers was taken back, but Restore stopped before it finished: i\/o error; /);
     assert.ok(error.message.includes("; the agents' copies could not be checked: pack record gone; "), error.message);
-    assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking ${plugins}; parts of it may have been changed and it may still hold hooks or tool servers`), error.message);
+    assert.ok(error.message.endsWith(`; Packdeck did not finish rewriting or checking ${plugins}; parts of it may have been changed and it may still hold hooks or MCP servers`), error.message);
     assert.doesNotMatch(error.message, /as it is|remove it|remove that copy/);
     return true;
   });
@@ -653,7 +653,7 @@ for (const { file, what, opened: when } of UNREAD_CASES) {
     const agents = [homes.claude, homes.codex, homes.gemini, homes.grok].filter((home) => fs.existsSync(home));
     const untouched = [contents(generated), ...agents.map(contents)];
     assert.throws(() => opened.restore(), (error: Error) => {
-      assert.match(error.message, new RegExp(`^every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} \\(.+\\); Packdeck did not check or clean its generated plugins or the agents' copies and settings$`));
+      assert.match(error.message, new RegExp(`^every yes for hooks and MCP servers was taken back, but Packdeck could not read ${what} \\(.+\\); Packdeck did not check or clean its generated plugins or the agents' copies and settings$`));
       return true;
     });
     assert.deepEqual(loadApprovals(homes.packdeck), []);
@@ -672,7 +672,7 @@ test("parts allow asks a person in a terminal and records nothing from a script"
   const env = { ...process.env, PACKDECK_HOME: path.join(home, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(home, "claude"), PACKDECK_CODEX_HOME: path.join(home, "codex"), PACKDECK_GEMINI_HOME: path.join(home, "gemini"), PACKDECK_GROK_HOME: path.join(home, "grok"), PACKDECK_AGENTS_SKILLS: path.join(home, "agents"), PACKDECK_GEMINI_SKILLS: path.join(home, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
   const run = (...args: string[]) => spawnSync(process.execPath, ["--experimental-strip-types", path.join(repo, "src", "cli.ts"), ...args, "--json"], { env, encoding: "utf8", input: "yes\n" });
   assert.equal(run("add", toolkit).status, 0);
-  const id = byLabel("tool server notes").id;
+  const id = byLabel("MCP server notes").id;
   const allowed = run("parts", "allow", id);
   assert.equal(allowed.status, 4);
   assert.match(allowed.stderr, /parts allow asks you in a terminal/);
@@ -689,7 +689,7 @@ test("parts allow records the yes a person types in a terminal", { skip: termina
   const env = { ...process.env, PACKDECK_HOME: path.join(home, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(home, "claude"), PACKDECK_CODEX_HOME: path.join(home, "codex"), PACKDECK_GEMINI_HOME: path.join(home, "gemini"), PACKDECK_GROK_HOME: path.join(home, "grok"), PACKDECK_AGENTS_SKILLS: path.join(home, "agents"), PACKDECK_GEMINI_SKILLS: path.join(home, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
   const cli = (...args: string[]) => [process.execPath, "--experimental-strip-types", path.join(repo, "src", "cli.ts"), ...args];
   assert.equal(spawnSync(cli("add", toolkit)[0], cli("add", toolkit).slice(1), { env, encoding: "utf8" }).status, 0);
-  const part = byLabel("tool server notes");
+  const part = byLabel("MCP server notes");
   const typed = await runInTerminal(cli("parts", "allow", part.id), { env, prompt: "Type yes to switch it on", answer: "yes" });
   assert.equal(typed.status, 0, typed.text);
   assert.match(typed.text, /Type yes to switch it on/);
@@ -705,7 +705,7 @@ test("parts allow records nothing from an answer longer than the line it reads",
   const env = { ...process.env, PACKDECK_HOME: path.join(home, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(home, "claude"), PACKDECK_CODEX_HOME: path.join(home, "codex"), PACKDECK_GEMINI_HOME: path.join(home, "gemini"), PACKDECK_GROK_HOME: path.join(home, "grok"), PACKDECK_AGENTS_SKILLS: path.join(home, "agents"), PACKDECK_GEMINI_SKILLS: path.join(home, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
   const cli = (...args: string[]) => [process.execPath, "--experimental-strip-types", path.join(repo, "src", "cli.ts"), ...args];
   assert.equal(spawnSync(cli("add", toolkit)[0], cli("add", toolkit).slice(1), { env, encoding: "utf8" }).status, 0);
-  const part = byLabel("tool server notes");
+  const part = byLabel("MCP server notes");
   const typed = await runInTerminal(cli("parts", "allow", part.id), { env, prompt: "Type yes to switch it on", answer: `yes${" ".repeat(80)}` });
   assert.equal(typed.status, 4, typed.text);
   assert.match(typed.text, /nothing was switched on/);
@@ -777,8 +777,8 @@ test("a yes writes Antigravity's own hook and tool server files with its tool na
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
   const format = byLabel("hook on PostToolUse matching Edit|Write");
-  const notes = byLabel("tool server notes");
-  const docs = byLabel("tool server docs");
+  const notes = byLabel("MCP server notes");
+  const docs = byLabel("MCP server docs");
   const approved = [format, notes, docs];
   for (const part of approved) engine.allowPart(part.id, part.hash);
 
@@ -831,7 +831,7 @@ test("hooks and tool servers declared in front matter each wait for their own ye
   // a plugin subagent's servers.
   const deployBare = "---\ndescription: Deploy the current branch to staging\n---\n\nBuild the branch, deploy it to staging and report the address.\n";
   const managerBare = "---\nname: release-manager\ndescription: Prepares a release and checks the changelog.\n---\n\nYou prepare releases. Check the changelog, bump the version and list what ships.\n";
-  assert.ok(effects.includes(`Work: left out the tool server names the subagent release-manager.md from ${pack.id} lists in its front matter; Claude Code ignores a plugin subagent's tool servers and Antigravity skips a subagent that names one`), effects.join("\n"));
+  assert.ok(effects.includes(`Work: left out the MCP server names the subagent release-manager.md from ${pack.id} lists in its front matter; Claude Code ignores a plugin subagent's MCP servers and Antigravity skips a subagent that names one`), effects.join("\n"));
   const watchBare = "---\nname: watch-tests\ndescription: Re-run the test file after every edit while you work on it.\n---\n\nAfter each edit, read the test output and fix the first failure.\n";
   assert.equal(read("commands/deploy.md"), deployBare);
   assert.equal(read("agents/release-manager.md"), managerBare);
@@ -839,8 +839,8 @@ test("hooks and tool servers declared in front matter each wait for their own ye
   assert.deepEqual(fs.readFileSync(path.join(plugin, "skills", "changelog", "SKILL.md")), fs.readFileSync(path.join(embedded, "skills", "changelog", "SKILL.md")));
   assert.deepEqual(parts().map(({ label, status, refused, declaredIn, loadedBy }) => ({ label, status, refused, declaredIn, loadedBy })), [
     { label: "hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md", status: "needs-yes", refused: undefined, declaredIn: "skills/watch-tests/SKILL.md", loadedBy: ["Claude Code, while the skill that declares it is in use"] },
-    { label: "hook on Stop in commands/deploy.md", status: "refused", refused: "Claude Code runs no hooks or tool servers a plugin's command declares in its front matter, and no other agent reads them", declaredIn: "commands/deploy.md", loadedBy: [] },
-    { label: "tool server tracker in agents/release-manager.md", status: "refused", refused: "Claude Code ignores the hooks and tool servers a plugin's subagent declares in its front matter, and no other agent reads them", declaredIn: "agents/release-manager.md", loadedBy: [] },
+    { label: "hook on Stop in commands/deploy.md", status: "refused", refused: "Claude Code runs no hooks or MCP servers a plugin's command declares in its front matter, and no other agent reads them", declaredIn: "commands/deploy.md", loadedBy: [] },
+    { label: "MCP server tracker in agents/release-manager.md", status: "refused", refused: "Claude Code ignores the hooks and MCP servers a plugin's subagent declares in its front matter, and no other agent reads them", declaredIn: "agents/release-manager.md", loadedBy: [] },
   ]);
 
   const watch = part("hook on PostToolUse matching Edit|Write in skills/watch-tests/SKILL.md");
@@ -893,17 +893,17 @@ test("tool servers sharing a name in one front matter list each have their own i
   engine.add(source);
   const servers = (engine.parts() as (Part & { id: string; launch?: string[]; host?: string })[]).filter((part) => part.declaredIn === "agents/release-manager.md");
   const shown = (label: string) => servers.filter((part) => part.label === label).map(({ refused, launch, host }) => ({ refused, launch, host }));
-  const conflict = (name: string) => `another tool server in agents/release-manager.md is also named ${name}, and an agent runs only one tool server of a name`;
+  const conflict = (name: string) => `another MCP server in agents/release-manager.md is also named ${name}, and an agent runs only one MCP server of a name`;
   const trackerLaunch = ["node", "${CLAUDE_PLUGIN_ROOT}/servers/tracker.js"];
-  assert.deepEqual(shown("tool server tracker in agents/release-manager.md"), [
+  assert.deepEqual(shown("MCP server tracker in agents/release-manager.md"), [
     { refused: conflict("tracker"), launch: trackerLaunch, host: undefined },
     { refused: conflict("tracker"), launch: trackerLaunch, host: undefined },
   ]);
-  assert.deepEqual(shown("tool server remote in agents/release-manager.md"), [
+  assert.deepEqual(shown("MCP server remote in agents/release-manager.md"), [
     { refused: conflict("remote"), launch: undefined, host: "mcp.example.com" },
     { refused: conflict("remote"), launch: undefined, host: "mcp.example.com" },
   ]);
-  assert.deepEqual(shown("tool server tracker/1 in agents/release-manager.md"), [{ refused: "Claude Code ignores the hooks and tool servers a plugin's subagent declares in its front matter, and no other agent reads them", launch: trackerLaunch, host: undefined }]);
+  assert.deepEqual(shown("MCP server tracker/1 in agents/release-manager.md"), [{ refused: "Claude Code ignores the hooks and MCP servers a plugin's subagent declares in its front matter, and no other agent reads them", launch: trackerLaunch, host: undefined }]);
   assert.equal(new Set(servers.map((part) => part.id)).size, servers.length);
 });
 
@@ -939,14 +939,14 @@ test("a declaration nested too deep to read is refused on its own, and listing a
   const edited = packs(true);
   const nests = "it nests lists or maps more than 64 deep or holds more than 1024 values in one, more than Packdeck reads";
   const refused = edited.parts.filter((part) => part.refused === nests);
-  assert.deepEqual(refused.map((part) => part.label).sort(), ["hook on Stop in commands/deploy.md", "tool server deep", "tool server deep in agents/release-manager.md"]);
+  assert.deepEqual(refused.map((part) => part.label).sort(), ["hook on Stop in commands/deploy.md", "MCP server deep", "MCP server deep in agents/release-manager.md"]);
   const kept = ({ id, hash, label, declaredIn, refused, command }: Part) => ({ id, hash, label, declaredIn, refused, command });
   assert.deepEqual(edited.parts.filter((part) => part.refused !== nests).map(kept), plain.parts.map(kept));
   assert.deepEqual(readPayload(folderSource(edited.source)).unreadable.sort((a, b) => a.file.localeCompare(b.file)), [
-    { what: "a tool server deep nested too deep or too wide for Packdeck to read", file: "agents/release-manager.md" },
+    { what: "an MCP server deep nested too deep or too wide for Packdeck to read", file: "agents/release-manager.md" },
     { what: "a hook on Stop nested too deep or too wide for Packdeck to read", file: "commands/deploy.md" },
   ]);
-  assert.deepEqual(readPayload(folderSource(edited.kit)).unreadable, [{ what: "a tool server deep nested too deep or too wide for Packdeck to read", file: ".mcp.json" }]);
+  assert.deepEqual(readPayload(folderSource(edited.kit)).unreadable, [{ what: "an MCP server deep nested too deep or too wide for Packdeck to read", file: ".mcp.json" }]);
   assert.deepEqual(edited.audit, plain.audit);
 });
 
@@ -972,7 +972,7 @@ test("a tool server too deep or too wide to read still shows the program or addr
   engine.add(kit);
   const parts = new Map((engine.parts() as Part[]).map((part) => [part.label, part]));
   const shown = (name: string) => {
-    const part = parts.get(`tool server ${name}`)!;
+    const part = parts.get(`MCP server ${name}`)!;
     assert.match(part.refused ?? "", /more than Packdeck reads/, name);
     assert.equal(part.status, "refused", name);
     return { command: part.command, launch: part.launch ?? null, host: part.host ?? null };
@@ -1013,9 +1013,9 @@ test("the copy audit names a hook group, event or list item it cannot read and s
   assert.deepEqual(antigravity.declarations.map((item) => item.name), ["hook on Stop"]);
   assert.deepEqual(antigravity.unreadable.map((item) => item.what), ["the hooks under bad are not a map of events Packdeck can read"]);
   const servers = folder({ "commands/x.md": "---\nmcpServers:\n  - ok:\n      command: node\n  - a:\n      command: node\n    b:\n      command: node\n---\nx\n" });
-  assert.deepEqual(servers.declarations.map((item) => item.name), ["tool server ok"]);
-  assert.deepEqual(servers.unreadable.map((item) => item.what), ["a tool server list item Packdeck cannot read"]);
-  assert.deepEqual(folder({ "hooks/hooks.json": JSON.stringify({ hooks: "x" }) }).unreadable.map((item) => item.what), ["hooks or tool servers Packdeck cannot read"]);
+  assert.deepEqual(servers.declarations.map((item) => item.name), ["MCP server ok"]);
+  assert.deepEqual(servers.unreadable.map((item) => item.what), ["an MCP server list item Packdeck cannot read"]);
+  assert.deepEqual(folder({ "hooks/hooks.json": JSON.stringify({ hooks: "x" }) }).unreadable.map((item) => item.what), ["hooks or MCP servers Packdeck cannot read"]);
 });
 
 // The block form of front matter refuses a hook nested too deep on its own too, so a yes for the hook beside it stands
@@ -1078,12 +1078,12 @@ test("a plugin manifest with deep metadata or one deep route still follows its o
   assert.ok(plain.commands.includes("ship.md"), plain.commands.join(", "));
   // The tool server in the routed file is read only if the audit opens that file, so it shows whether the file was read.
   const ping = (payload: typeof plain.payload) => payload.declarations.filter((item) => item.file === "extra/ship.md").map((item) => item.name);
-  assert.deepEqual(ping(plain.payload), ["tool server ping"]);
+  assert.deepEqual(ping(plain.payload), ["MCP server ping"]);
   const metadata = kit((text) => text.replace('"name": "toolkit",', `"name": "toolkit", "keywords": ${deep},`));
   assert.deepEqual(metadata.commands, plain.commands);
   assert.deepEqual(metadata.payload.unreadable, []);
   assert.deepEqual(metadata.payload.routes, plain.payload.routes);
-  assert.deepEqual(ping(metadata.payload), ["tool server ping"]);
+  assert.deepEqual(ping(metadata.payload), ["MCP server ping"]);
   const route = kit((text) => text.replace('"name": "toolkit",', `"name": "toolkit", "agents": ${deep},`));
   assert.deepEqual(route.commands, plain.commands);
   assert.deepEqual(route.payload.unreadable, [{ what: "a plugin manifest's agents nested too deep or too wide for Packdeck to read", file: ".claude-plugin/plugin.json" }]);
@@ -1091,11 +1091,11 @@ test("a plugin manifest with deep metadata or one deep route still follows its o
   // A list of places holding one that is too deep still has its plain places followed and audited.
   const mixed = kit((text) => text.replace('"commands": ["./extra/ship.md"]', `"commands": ["./extra/ship.md", ${deep}]`));
   assert.deepEqual(mixed.payload.unreadable, [{ what: "a plugin manifest's commands nested too deep or too wide for Packdeck to read", file: ".claude-plugin/plugin.json" }]);
-  assert.deepEqual(ping(mixed.payload), ["tool server ping"]);
+  assert.deepEqual(ping(mixed.payload), ["MCP server ping"]);
   // A list of more places than a list may hold is still followed for the places Packdeck can read.
   const places = Array.from({ length: 1100 }, (_, index) => `"./nope/${index}.md"`).join(",");
   const long = kit((text) => text.replace('"commands": ["./extra/ship.md"]', `"commands": ["./extra/ship.md", ${places}]`));
-  assert.deepEqual(ping(long.payload), ["tool server ping"]);
+  assert.deepEqual(ping(long.payload), ["MCP server ping"]);
   assert.ok(long.payload.unreadable.some((item) => item.what === "a plugin manifest's commands nested too deep or too wide for Packdeck to read"));
   const routed = (payload: typeof plain.payload) => JSON.parse(payload.routes!.get(".claude-plugin/plugin.json") ?? "null") as { commands: unknown; agents: unknown } | null;
   assert.deepEqual(routed(route.payload)?.commands, ["./extra/ship.md"]);
@@ -1114,7 +1114,7 @@ test("a manifest route naming more places than Packdeck reads is followed up to 
   ]));
   let spelled = 0;
   const payload = readPayload({ ...source, spell: (relative) => (spelled += 1, path.posix.normalize(relative)) });
-  assert.deepEqual(payload.declarations.filter((item) => item.file === "extra/ship.md").map((item) => item.name), ["tool server ping"]);
+  assert.deepEqual(payload.declarations.filter((item) => item.file === "extra/ship.md").map((item) => item.name), ["MCP server ping"]);
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [
     { what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" },
     { what: "the agents route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" },
@@ -1134,7 +1134,7 @@ test("a route repeating one place leaves the places of a readable route beside i
     [".claude-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: spellings, agents: ["./other/two.md"] }))],
   ]));
   const payload = readPayload(source);
-  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:tool server ping", "other/two.md:tool server pong"]);
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:MCP server ping", "other/two.md:MCP server pong"]);
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), []);
 });
 
@@ -1149,7 +1149,7 @@ test("a place named by two routes takes one place, and a repeating route leaves 
     [".claude-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: repeats, agents: ["./other/two.md"] }))],
   ]));
   const payload = readPayload(source);
-  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:tool server ping", "other/two.md:tool server pong"]);
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:MCP server ping", "other/two.md:MCP server pong"]);
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
 
   // Two routes naming the same places take them once, so a place after them still fits.
@@ -1176,12 +1176,12 @@ test("aliases of one place take one place and a spelling not looked up is named 
   const aliased: typeof base = { ...base, spell: (relative) => (/^A\d+\.md$/.test(relative) ? "a.md" : path.posix.normalize(relative)) };
   const manifest = (route: unknown) => ({ ...aliased, read: (relative: string) => (relative === ".claude-plugin/plugin.json" ? Buffer.from(JSON.stringify(route)) : aliased.read(relative)) });
   const many = readPayload(manifest({ name: "pack", commands: aliases, agents: ["./other/two.md"] }));
-  assert.deepEqual(many.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["a.md:tool server one", "other/two.md:tool server two"]);
+  assert.deepEqual(many.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["a.md:MCP server one", "other/two.md:MCP server two"]);
   assert.deepEqual(many.unreadable.filter((item) => item.what.includes("places")), []);
 
   const unasked = { ...aliased, unchecked: (relative: string) => relative.startsWith("u") };
   const some = readPayload({ ...unasked, read: (relative) => (relative === ".claude-plugin/plugin.json" ? Buffer.from(JSON.stringify({ name: "pack", commands: ["./u1.md", "./ok.md", "./u2.md"] })) : unasked.read(relative)) });
-  assert.deepEqual(some.declarations.map((item) => `${item.file}:${item.name}`), ["ok.md:tool server three"]);
+  assert.deepEqual(some.declarations.map((item) => `${item.file}:${item.name}`), ["ok.md:MCP server three"]);
   assert.deepEqual(some.unreadable.filter((item) => item.what.includes("places")), [{ what: "the commands route names more places than Packdeck reads", file: ".claude-plugin/plugin.json" }]);
 });
 
@@ -1197,7 +1197,7 @@ test("the usual folders are read once when a route names them in another spellin
   fs.mkdirSync(path.join(root, ".claude-plugin"));
   fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pack", commands: ["./COMMANDS", ...missing] }));
   const payload = readPayload(folderSource(root));
-  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`), ["Commands/one.md:tool server one"]);
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`), ["Commands/one.md:MCP server one"]);
 });
 
 // Places past the limit are named once and do not hide places the route already counted before or after them.
@@ -1210,7 +1210,7 @@ test("a route past its places keeps following the places already counted", () =>
     [".claude-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: ["./extra/ship.md", ...gone, "./never/seen.md", "./extra/ship.md"], agents: ["./extra/ship.md", "./never/seen.md", "./other/two.md"] }))],
   ]));
   const payload = readPayload(source);
-  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:tool server ping"]);
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`).sort(), ["extra/ship.md:MCP server ping"]);
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")).map((item) => item.what), ["the commands route names more places than Packdeck reads", "the agents route names more places than Packdeck reads"]);
 });
 
@@ -1226,7 +1226,7 @@ test("a folder named as skills and again as commands after the limit is read as 
     [".codex-plugin/plugin.json", Buffer.from(JSON.stringify({ name: "pack", commands: [...gone, "./never/seen.md", "./d"] }))],
   ]));
   const payload = readPayload(source);
-  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`), ["d/run.md:tool server run"]);
+  assert.deepEqual(payload.declarations.map((item) => `${item.file}:${item.name}`), ["d/run.md:MCP server run"]);
   assert.deepEqual(payload.unreadable.filter((item) => item.what.includes("more places")), [{ what: "the commands route names more places than Packdeck reads", file: ".codex-plugin/plugin.json" }]);
 });
 
@@ -1379,7 +1379,7 @@ test("the copy audit compares a named server reference, a null matcher and a lau
   };
   const reference = (name: string) => folder({ "commands/x.md": `---\nmcpServers:\n  - ${name}\n---\nx\n` });
   const tracker = reference("tracker");
-  assert.deepEqual(tracker.declarations.map((item) => item.name), ["tool server reference tracker"]);
+  assert.deepEqual(tracker.declarations.map((item) => item.name), ["MCP server reference tracker"]);
   assert.notEqual(tracker.declarations[0].text, reference("other").declarations[0].text);
   const command = { type: "command", command: "a" };
   const matcher = (value: unknown) => folder({ "hooks/hooks.json": JSON.stringify({ hooks: { Stop: [{ matcher: value, hooks: [command] }] } }) });
@@ -1389,7 +1389,7 @@ test("the copy audit compares a named server reference, a null matcher and a lau
   assert.equal(matcher("x".repeat(512)).declarations.length, 1);
   const args = (count: number) => folder({ ".mcp.json": JSON.stringify({ mcpServers: { many: { command: "node", args: Array.from({ length: count }, (_, index) => `a${index}`) } } }) });
   assert.equal(args(1026).declarations.length, 1);
-  assert.deepEqual(args(1027).unreadable.map((item) => item.what), ["a tool server many nested too deep or too wide for Packdeck to read"]);
+  assert.deepEqual(args(1027).unreadable.map((item) => item.what), ["an MCP server many nested too deep or too wide for Packdeck to read"]);
 });
 
 // Fail closed without stopping: a tool server whose type is an object that has no text form is refused like any other
@@ -1410,10 +1410,10 @@ test("a tool server whose type is not text is refused, and listing still finishe
   engine.add(source);
   const servers = (engine.parts() as Part[]).filter((part) => part.declaredIn === "agents/release-manager.md");
   const refused = (label: string) => servers.filter((part) => part.label === label).map((part) => part.refused);
-  assert.deepEqual(refused("tool server odd in agents/release-manager.md"), ["its type is not text"]);
-  const twin = "another tool server in agents/release-manager.md is also named twin, and an agent runs only one tool server of a name";
-  assert.deepEqual(refused("tool server twin in agents/release-manager.md"), [twin, twin]);
-  assert.deepEqual(refused("tool server tracker in agents/release-manager.md"), ["Claude Code ignores the hooks and tool servers a plugin's subagent declares in its front matter, and no other agent reads them"]);
+  assert.deepEqual(refused("MCP server odd in agents/release-manager.md"), ["its type is not text"]);
+  const twin = "another MCP server in agents/release-manager.md is also named twin, and an agent runs only one MCP server of a name";
+  assert.deepEqual(refused("MCP server twin in agents/release-manager.md"), [twin, twin]);
+  assert.deepEqual(refused("MCP server tracker in agents/release-manager.md"), ["Claude Code ignores the hooks and MCP servers a plugin's subagent declares in its front matter, and no other agent reads them"]);
 });
 
 // Fail closed: a front matter block Packdeck's reader cannot read as YAML reads it gives no file at all, and a value it
@@ -1467,7 +1467,7 @@ test("each plugin in a pack has its own parts and yeses", (t) => {
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
   const pack = engine.add(market);
-  const notes = (engine.parts() as Part[]).filter((part) => part.label === "tool server notes") as (Part & { id: string; hash: string; root: string })[];
+  const notes = (engine.parts() as Part[]).filter((part) => part.label === "MCP server notes") as (Part & { id: string; hash: string; root: string })[];
   assert.deepEqual(notes.map((part) => part.root), ["plugins/toolkit", "plugins/toolkit-lite"]);
   assert.notEqual(notes[0].id, notes[1].id);
   assert.notEqual(notes[0].hash, notes[1].hash);
@@ -1475,7 +1475,7 @@ test("each plugin in a pack has its own parts and yeses", (t) => {
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
   engine.allowPart(notes[1].id, notes[1].hash);
-  const statuses = (engine.parts() as Part[]).filter((part) => part.label === "tool server notes").map((part) => part.status);
+  const statuses = (engine.parts() as Part[]).filter((part) => part.label === "MCP server notes").map((part) => part.status);
   assert.deepEqual(statuses, ["needs-yes", "allowed"]);
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const liteAlias = createHash("sha256").update(`${pack.id}\0plugins/toolkit-lite`).digest("hex").slice(0, 12);
@@ -1510,7 +1510,7 @@ test("a copy an agent still holds is named after a yes is taken back and after r
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
-  const notes = byLabel("tool server notes");
+  const notes = byLabel("MCP server notes");
   engine.allowPart(notes.id, notes.hash);
   // Antigravity's plugin install copies the folder as it is.
   const copy = path.join(homes.gemini, "plugins", "pd-work");
@@ -1527,24 +1527,24 @@ test("a copy an agent still holds is named after a yes is taken back and after r
 
   const report = engine.denyPart(notes.id);
   assert.ok(report.effects.includes(notice));
-  const listed = byLabel("tool server notes");
+  const listed = byLabel("MCP server notes");
   assert.equal(listed.status, "still-active");
   assert.deepEqual(listed.activeIn, [copy]);
   // Restore leaves the retained copy as it is and names each file that still declares or brings the server.
   const held = (what: string, file: string) => `${what} is still in ${path.join(copy, file)}; Antigravity may still use it`;
   assert.deepEqual(engine.restore(), [
-    `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`,
+    `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`,
     // Its Codex manifest still names the server file, which Packdeck no longer writes once the yes is gone.
     held("a plugin manifest that points an agent elsewhere than Packdeck writes", ".codex-plugin/plugin.json"),
-    held("tool server notes without a current yes", ".mcp.json"),
-    held("tool server notes without a current yes", "codex-mcp.json"),
-    held("tool server notes without a current yes", "mcp_config.json"),
+    held("MCP server notes without a current yes", ".mcp.json"),
+    held("MCP server notes without a current yes", "codex-mcp.json"),
+    held("MCP server notes without a current yes", "mcp_config.json"),
     held("a file no part with a current yes brings", `parts/${alias}/servers/notes.js`),
     `${notes.id} is still in ${copy}; Antigravity may still use it`,
   ]);
   assert.ok(fs.existsSync(path.join(copy, ".packdeck-parts.json")));
   fs.rmSync(copy, { recursive: true });
-  assert.equal(byLabel("tool server notes").status, "needs-yes");
+  assert.equal(byLabel("MCP server notes").status, "needs-yes");
 });
 
 // The captain chose desktop hooks for Codex: Codex runs a plugin's hooks, in its app and its command line, from the file
@@ -1579,15 +1579,15 @@ test("editing one entry of a shared tool server config keeps the yes of the othe
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
-  const notes = byLabel("tool server notes");
+  const notes = byLabel("MCP server notes");
   engine.allowPart(notes.id, notes.hash);
   const config = path.join(homes.packdeck, "library", "toolkit", "files", ".mcp.json");
   const before = fs.readFileSync(config, "utf8");
   fs.writeFileSync(config, before.replace("@modelcontextprotocol/server-github", "@modelcontextprotocol/server-github@2"));
   assert.notEqual(fs.readFileSync(config, "utf8"), before);
   engine.on("Work");
-  assert.equal(byLabel("tool server notes").status, "allowed");
-  assert.equal(byLabel("tool server notes").hash, notes.hash);
+  assert.equal(byLabel("MCP server notes").status, "allowed");
+  assert.equal(byLabel("MCP server notes").hash, notes.hash);
   assert.deepEqual(Object.keys(servers()), ["notes"]);
 });
 
@@ -1622,12 +1622,12 @@ test("an agent copy is named by the hooks and tool servers it holds, whatever it
   const effects = engine.on("Work").effects.filter((line) => line.includes(cache));
   assert.deepEqual(effects, [
     named("hook on Stop without a current yes", path.join(declared, "commands/commit.md")),
-    named("tool server extra without a current yes", path.join(unlisted, ".mcp.json")),
-    named("unreadable list of hooks and tool servers", unreadable),
+    named("MCP server extra without a current yes", path.join(unlisted, ".mcp.json")),
+    named("unreadable list of hooks and MCP servers", unreadable),
   ]);
   // A server no pack declares any more is still listed among the parts, so the list holds everything an agent may run.
-  assert.deepEqual((engine.parts() as Part[]).find((part) => part.id === "tool server extra without a current yes"), {
-    id: "tool server extra without a current yes",
+  assert.deepEqual((engine.parts() as Part[]).find((part) => part.id === "MCP server extra without a current yes"), {
+    id: "MCP server extra without a current yes",
     kind: "unknown",
     status: "still-active",
     activeIn: [path.join(unlisted, ".mcp.json")],
@@ -1644,7 +1644,7 @@ test("a copy may hold an agreed part only where, as often as and for the profile
   engine.createProfile("Home");
   engine.on("Work");
   const format = byLabel("hook on PostToolUse matching Edit|Write");
-  const notes = byLabel("tool server notes");
+  const notes = byLabel("MCP server notes");
   engine.allowPart(format.id, format.hash);
   engine.allowPart(notes.id, notes.hash);
   const cache = path.join(homes.codex, "plugins", "cache", "packdeck");
@@ -1692,15 +1692,15 @@ test("a copy may hold an agreed part only where, as often as and for the profile
   const active = (engine.parts() as Part[]).flatMap((part) => (part.activeIn ?? []).map((where) => `${part.id} in ${where}`));
   for (const line of [
     `hook on PostToolUse beyond what Packdeck writes there in ${path.join(twice, "hooks/hooks.json")}`,
-    `tool server notes beyond what Packdeck writes there in ${path.join(moved, "agents/code-reviewer.md")}`,
-    `tool server notes beyond what Packdeck writes there in ${path.join(pointed, "elsewhere/servers.json")}`,
-    `tool server notes without a current yes in ${path.join(home, ".mcp.json")}`,
-    `tool server notes without a current yes in ${path.join(gone, ".mcp.json")}`,
+    `MCP server notes beyond what Packdeck writes there in ${path.join(moved, "agents/code-reviewer.md")}`,
+    `MCP server notes beyond what Packdeck writes there in ${path.join(pointed, "elsewhere/servers.json")}`,
+    `MCP server notes without a current yes in ${path.join(home, ".mcp.json")}`,
+    `MCP server notes without a current yes in ${path.join(gone, ".mcp.json")}`,
     `a plugin manifest that points an agent elsewhere than Packdeck writes in ${path.join(routed, ".codex-plugin/plugin.json")}`,
     `a copy Packdeck does not follow, since it is a link in ${linkedCopy}`,
     `a missing plugin manifest, so an agent looks elsewhere than Packdeck writes in ${path.join(unmanifested, ".codex-plugin/plugin.json")}`,
   ]) assert.ok(active.includes(line), `${line}\n${active.join("\n")}`);
-  assert.ok(active.includes(`hooks or tool servers Packdeck cannot read in ${path.join(linkedInside, "hooks/hooks.json")}`), active.join("\n"));
+  assert.ok(active.includes(`hooks or MCP servers Packdeck cannot read in ${path.join(linkedInside, "hooks/hooks.json")}`), active.join("\n"));
   const lines = (engine.parts() as Part[]).flatMap((part) => (part.activeIn ?? []).map(() => part.status));
   assert.ok(lines.length > 0 && lines.every((status) => status === "still-active"), lines.join(", "));
   assert.deepEqual(active.filter((line) => line.includes(clean)), []);
@@ -1714,7 +1714,7 @@ test("adding a pack to a profile that is on names no agreed part as left behind"
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
-  const notes = byLabel("tool server notes");
+  const notes = byLabel("MCP server notes");
   engine.allowPart(notes.id, notes.hash);
   engine.createProfile("Home");
   engine.on("Home");
@@ -1910,7 +1910,7 @@ test("on Windows a network path is not looked up by name and a batch file on PAT
   engine.add(source);
   const all = engine.parts() as Part[];
   assert.equal(all.find((part) => part.command === "${CLAUDE_PLUGIN_ROOT}/hooks/shared.sh")?.refused, `its first line starts ${share}, which is not installed on this computer`);
-  assert.equal(all.find((part) => part.label === "tool server batch")?.refused, `it runs notes-runner, which is ${path.join(bin, "notes-runner.CMD")}, not a Windows program Packdeck can check`);
+  assert.equal(all.find((part) => part.label === "MCP server batch")?.refused, `it runs notes-runner, which is ${path.join(bin, "notes-runner.CMD")}, not a Windows program Packdeck can check`);
 });
 
 // Only the plugin root a part names reads as one: a word a pack writes, however its quotes join, is read as the agent
@@ -1942,7 +1942,7 @@ test("a launch names a file through the plugin root only as the agent is given i
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
   engine.add(source);
   const all = engine.parts() as Part[];
-  const refused = (name: string) => all.find((part) => part.label === `tool server ${name}`)?.refused;
+  const refused = (name: string) => all.find((part) => part.label === `MCP server ${name}`)?.refused;
   const notAFile = "it runs node with code that is not a file in the pack, such as an option or inline code";
   assert.equal(refused("literal"), notAFile);
   assert.equal(all.find((part) => part.command === 'node "packdeck-plugin"-root/servers/notes.js')?.refused, notAFile);
@@ -1967,7 +1967,7 @@ test("a launch is written with the path through the plugin root that was checked
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
-  for (const part of engine.parts() as (Part & { id: string; hash: string })[]) if (part.label === "tool server spelled" || part.label === "hook on Stop") engine.allowPart(part.id, part.hash);
+  for (const part of engine.parts() as (Part & { id: string; hash: string })[]) if (part.label === "MCP server spelled" || part.label === "hook on Stop") engine.allowPart(part.id, part.hash);
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const servers = JSON.parse(fs.readFileSync(path.join(plugin, ".mcp.json"), "utf8")).mcpServers;
   assert.deepEqual(servers.spelled.args, [`\${CLAUDE_PLUGIN_ROOT}/parts/${alias}/servers/notes.js`]);
@@ -1992,7 +1992,7 @@ test("a hook script run directly keeps its executable mode and one without it is
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
   const guardOf = () => (engine.parts() as Part[]).find((part) => part.command === "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh")! as Part & { id: string; hash: string };
-  const shelled = (engine.parts() as Part[]).find((part) => part.label === "tool server shelled")! as Part & { id: string; hash: string };
+  const shelled = (engine.parts() as Part[]).find((part) => part.label === "MCP server shelled")! as Part & { id: string; hash: string };
   engine.allowPart(guardOf().id, guardOf().hash);
   const written = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "parts", alias, "hooks", "guard.sh");
   assert.equal(fs.statSync(written).mode & 0o777, 0o755);
@@ -2052,7 +2052,7 @@ test("a program found elsewhere on PATH asks again for the hook and the server t
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
-  for (const label of ["hook on PostToolUse matching Edit|Write", "tool server notes"]) {
+  for (const label of ["hook on PostToolUse matching Edit|Write", "MCP server notes"]) {
     const part = byLabel(label);
     engine.allowPart(part.id, part.hash);
   }
@@ -2073,20 +2073,20 @@ test("a program found elsewhere on PATH asks again for the hook and the server t
       fs.writeFileSync(path.join(plain, "node"), "", { mode: 0o644 });
       process.env[pathKey] = `${plain}${path.delimiter}${before}`;
       engine.on("Work");
-      assert.equal(byLabel("tool server notes").status, "allowed");
+      assert.equal(byLabel("MCP server notes").status, "allowed");
       assert.equal(hookCommands().length, 1);
     }
     process.env[pathKey] = `${bin}${path.delimiter}${before}`;
     engine.on("Work");
     assert.equal(byLabel("hook on PostToolUse matching Edit|Write").status, "changed");
-    assert.equal(byLabel("tool server notes").status, "changed");
+    assert.equal(byLabel("MCP server notes").status, "changed");
     assert.deepEqual(hookCommands(), []);
     assert.deepEqual(servers(), {});
   } finally {
     process.env[pathKey] = before;
   }
   engine.on("Work");
-  assert.equal(byLabel("tool server notes").status, "allowed");
+  assert.equal(byLabel("MCP server notes").status, "allowed");
 });
 
 // A hook is known by what it declares, not by where it sits: adding hooks around it keeps its yes, and a second hook
@@ -2164,8 +2164,8 @@ test("Codex gets its own tool server file, and an SSE server is written for Clau
     },
   });
   assert.deepEqual(json(".mcp.json").mcpServers.events, { type: "sse", url: "https://events.example.com/sse" });
-  assert.ok(effects.includes("Codex: left out the tool server events from toolkit; Codex reaches an address only as streamable HTTP, and this server uses SSE"));
-  assert.ok(effects.includes("Antigravity: left out the tool server events from toolkit; Antigravity reaches an address only as streamable HTTP, and this server uses SSE"));
+  assert.ok(effects.includes("Codex: left out the MCP server events from toolkit; Codex reaches an address only as streamable HTTP, and this server uses SSE"));
+  assert.ok(effects.includes("Antigravity: left out the MCP server events from toolkit; Antigravity reaches an address only as streamable HTTP, and this server uses SSE"));
   for (const part of (engine.parts() as Part[]).filter((item) => item.kind === "server")) engine.denyPart(part.id!);
   assert.equal(json("codex-mcp.json"), null);
   assert.equal(json(".codex-plugin/plugin.json").mcpServers, undefined, "Codex reads .mcp.json when no file is named, so the pointer goes with the file");
@@ -2195,12 +2195,12 @@ test("a server's Codex-form headers reach every agent, and a field Packdeck does
   const servers = (engine.parts() as Part[]).filter((item) => item.kind === "server");
   const refused = Object.fromEntries(servers.map((part) => [part.label, part.refused ?? null]));
   assert.deepEqual(refused, {
-    "tool server status": null,
-    "tool server twice": "it names its headers twice",
-    "tool server helper": "it sets headersHelper, which Packdeck does not write, so the server would not run as shown",
-    "tool server timed": "it sets startup_timeout_sec, which Packdeck does not write, so the server would not run as shown",
+    "MCP server status": null,
+    "MCP server twice": "it names its headers twice",
+    "MCP server helper": "it sets headersHelper, which Packdeck does not write, so the server would not run as shown",
+    "MCP server timed": "it sets startup_timeout_sec, which Packdeck does not write, so the server would not run as shown",
   });
-  const status = servers.find((part) => part.label === "tool server status")!;
+  const status = servers.find((part) => part.label === "MCP server status")!;
   assert.deepEqual(status.writes, {
     claude: { type: "http", url, headers: { "X-Team": "(value hidden)" } },
     codex: { url, http_headers: { "X-Team": "(value hidden)" } },
@@ -2229,7 +2229,7 @@ function withRunner(t: test.TestContext, run: (homes: ReturnType<typeof defaultH
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
-  const notes = () => (engine.parts() as Part[]).find((part) => part.label === "tool server notes")! as Part & { id: string; hash: string };
+  const notes = () => (engine.parts() as Part[]).find((part) => part.label === "MCP server notes")! as Part & { id: string; hash: string };
   return { homes, engine, plugin, notes, pack };
 }
 
@@ -2308,7 +2308,7 @@ test("a yes is on record when Codex copies its part, and is withdrawn only once 
   garbled = "list";
   failing = true;
   assert.throws(() => engine.allowPart(id, notes().hash), (error: Error) => {
-    assert.ok(error.message.includes("the yes stays recorded while these copies hold it: unreadable list of hooks and tool servers is still in "), error.message);
+    assert.ok(error.message.includes("the yes stays recorded while these copies hold it: unreadable list of hooks and MCP servers is still in "), error.message);
     return true;
   });
   assert.deepEqual(cached(), [], "the copy holds no server file");
@@ -2366,7 +2366,7 @@ test("restore forgets every yes even when it cannot write the plugins", (t) => {
   const makeRoom = fillDisk(t, homes);
   assert.throws(() => engine.restore(), (error: Error) => {
     assert.match(error.message, /Restore stopped before it finished: ENOSPC/);
-    assert.ok(error.message.includes(`tool server notes without a current yes is still in ${path.join(plugin, ".mcp.json")}`), error.message);
+    assert.ok(error.message.includes(`MCP server notes without a current yes is still in ${path.join(plugin, ".mcp.json")}`), error.message);
     return true;
   });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8")).approvals, []);
@@ -2388,7 +2388,7 @@ test("taking a yes back clears the generated plugin and names the copy an agent 
   assert.equal(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8").includes(id), false);
   assert.ok(effects.some((line) => line.startsWith("Packdeck took the yes back, but could not refresh the agents' copies: Codex plugin pd-work@packdeck is installed")), effects.join("\n"));
   assert.ok(effects.includes(`${id} is still in ${copy}; remove that copy or reinstall the plugin there to take it out`));
-  assert.ok(effects.includes(`tool server notes without a current yes is still in ${path.join(copy, "codex-mcp.json")}; remove that copy or reinstall the plugin there to take it out`));
+  assert.ok(effects.includes(`MCP server notes without a current yes is still in ${path.join(copy, "codex-mcp.json")}; remove that copy or reinstall the plugin there to take it out`));
 });
 
 test("a yes, a deny and a switch leave an Antigravity copy Packdeck did not install as it is", (t) => {
@@ -2399,7 +2399,7 @@ test("a yes, a deny and a switch leave an Antigravity copy Packdeck did not inst
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   fs.cpSync(plugin, copy, { recursive: true });
   fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
-  const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`;
   const id = notes().id;
   const settings = path.join(homes.gemini, "config.json");
   const enabled = fs.readFileSync(settings, "utf8");
@@ -2430,7 +2430,7 @@ test("a deny names copies in agent homes Packdeck wrote to before", (t) => {
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   engine.on("Work");
-  const notes = byLabel("tool server notes");
+  const notes = byLabel("MCP server notes");
   engine.allowPart(notes.id, notes.hash);
   const cached = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", "1.0.0");
   const installed = path.join(homes.gemini, "plugins", "pd-work");
@@ -2466,7 +2466,7 @@ test("restore leaves the setting of an Antigravity copy replaced while it runs",
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   const effects = engine.restore();
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins?.["pd-work"], setting);
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`), effects.join("\n"));
 });
 
 // Intent: Undo restores the pack and the profile together and keeps withdrawn approval off (the captain's standing decision), so a
@@ -2969,7 +2969,7 @@ test("restore leaves the setting of an Antigravity copy Packdeck did not install
   const elsewhere = { ...homes, gemini: path.join(path.dirname(homes.packdeck), "other-gemini") };
   const effects = openEngine({ home: homes.packdeck, homes: elsewhere, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false }).restore();
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins?.["pd-work"], setting);
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`), effects.join("\n"));
   assert.deepEqual(agyCalls, []);
 });
 
@@ -3044,7 +3044,7 @@ test("an Antigravity copy changed in place or holding a link is left as it is", 
   const { homes, engine, plugin, notes } = withRunner(t, (_homes, agent) => { sent.push(agent); });
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   fs.cpSync(plugin, copy, { recursive: true });
-  const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`;
   const id = notes().id;
   const nested = path.join(copy, "skills", "review-pr", "notes.txt");
   fs.writeFileSync(nested, "added by hand");
@@ -3078,7 +3078,7 @@ test("an Antigravity copy replaced while the other agents update is left as it i
   replace = true;
   const { effects } = engine.allowPart(notes().id, notes().hash);
   assert.ok(!sent.includes("agy"));
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`), effects.join("\n"));
   assert.equal(fs.readFileSync(path.join(copy, "mine.txt"), "utf8"), "put here by hand");
 });
 
@@ -3222,7 +3222,7 @@ test("a pack whose plugin has a generated plugin's name leaves an Antigravity co
   fs.writeFileSync(path.join(copy, "mine.txt"), "put here by hand");
   const settings = path.join(homes.gemini, "config.json");
   const enabled = fs.readFileSync(settings, "utf8");
-  const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`;
+  const notice = `Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`;
   for (const step of [() => engine.off("Work"), () => engine.on("Work")]) {
     const { effects } = step();
     assert.ok(effects.includes(notice), effects.join("\n"));
@@ -3315,7 +3315,7 @@ test("agy is not told to switch an Antigravity copy whose setting Packdeck leave
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   const { effects } = engine.on("Work");
-  assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`), effects.join("\n"));
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-other"], { enabled: false });
   assert.deepEqual(switched.filter((line) => line.endsWith(" pd-other")), [], switched.join("\n"));
 });
@@ -3610,7 +3610,7 @@ test.skip("restore replaces only the Antigravity copy Packdeck installed and che
   allow();
   fs.rmSync(copy, { recursive: true });
   fs.cpSync(plugin, copy, { recursive: true });
-  assert.ok(engine.restore().includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`));
+  assert.ok(engine.restore().includes(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or MCP servers`));
   fs.rmSync(copy, { recursive: true });
 
   allow();
@@ -3647,12 +3647,12 @@ test("restore preserves Antigravity copies with retained or changed server refer
     }
     const before = fs.readFileSync(file);
     const secondBefore = fs.readFileSync(second);
-    assert.deepEqual(readPayload(folderSource(copy)).declarations.map((item) => item.name), [`tool server reference ${reference === "moved" ? "github" : reference}`]);
+    assert.deepEqual(readPayload(folderSource(copy)).declarations.map((item) => item.name), [`MCP server reference ${reference === "moved" ? "github" : reference}`]);
     const lines = engine.restore();
     assert.deepEqual(fs.readFileSync(file), before);
     assert.deepEqual(fs.readFileSync(second), secondBefore);
     assert.ok(lines.some((line) => line.includes(copy) && line.includes("left it as it is")), lines.join("\n"));
-    if (reference !== "github") assert.ok(lines.some((line) => line.includes("tool server reference") && line.includes(reference === "moved" ? "second" : "other")), lines.join("\n"));
+    if (reference !== "github") assert.ok(lines.some((line) => line.includes("MCP server reference") && line.includes(reference === "moved" ? "second" : "other")), lines.join("\n"));
     assert.ok(!sent.includes("agy"));
   }
 });
@@ -4450,7 +4450,7 @@ test("the copy audit tells a runnable server named like a reference from a refer
   const entry = { mcpServers: { "reference x": { command: "node", args: ["x.js"] } } };
   const copy = readPayload(filesSource(new Map([[".mcp.json", Buffer.from(JSON.stringify(entry))]])));
   const none = { declarations: [], files: new Map<string, string>(), unreadable: [] };
-  assert.deepEqual(unexpectedPayload(copy, none, true).map((item) => item.what), ["tool server reference x without a current yes"]);
+  assert.deepEqual(unexpectedPayload(copy, none, true).map((item) => item.what), ["MCP server reference x without a current yes"]);
   const at = (file: string) => readPayload(filesSource(new Map([[file, Buffer.from('---\nmcpServers: ["github"]\n---\nx\n')]])));
   const kept = at("agents/a.md");
   assert.deepEqual(unexpectedPayload(at("agents/a.md"), kept, true), []);
@@ -4477,7 +4477,7 @@ test("an approved direct-script tool server with the most arguments the source a
     const pack = engine.add(source);
     engine.createProfile("Work");
     engine.addToProfile("Work", pack.id);
-    const inert = () => (engine.parts() as (Part & { id: string; hash: string; runWith?: string[] })[]).find((part) => part.label === "tool server inert")!;
+    const inert = () => (engine.parts() as (Part & { id: string; hash: string; runWith?: string[] })[]).find((part) => part.label === "MCP server inert")!;
     return { homes, engine, inert };
   };
   assert.match(open(1025).inert().refused ?? "", /more than Packdeck reads/);
@@ -4508,7 +4508,7 @@ test("an approved direct-script tool server with the most arguments the source a
   assert.deepEqual(copy.unreadable, []);
   // Codex gives a server no plugin root, so it is written there only when an interpreter, not the script, is the command.
   const files = process.platform === "win32" ? [".mcp.json", "codex-mcp.json", "mcp_config.json"] : [".mcp.json", "mcp_config.json"];
-  assert.deepEqual(copy.declarations.filter((item) => item.name === "tool server inert").map((item) => item.file).sort(), files);
+  assert.deepEqual(copy.declarations.filter((item) => item.name === "MCP server inert").map((item) => item.file).sort(), files);
 });
 
 // A removal has already happened when the agents' copies are checked, so a check that fails or is cut short is named
@@ -4534,7 +4534,7 @@ for (const { fault, damage, says } of [
   const { homes, engine, pack, byLabel } = setup(t);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
-  const notes = byLabel("tool server notes");
+  const notes = byLabel("MCP server notes");
   engine.allowPart(notes.id, notes.hash);
   engine.removeFromProfile("Work", pack.id);
   const stays = engine.add(embedded);
@@ -4867,7 +4867,7 @@ test("a plugins folder linked to an existing copy does not pass the Antigravity 
   assert.deepEqual(JSON.parse(fs.readFileSync(settings, "utf8")).plugins["pd-work"], { enabled: true });
   assert.deepEqual(sent.filter((args) => args.includes("pd-work") || args.some((arg) => arg.endsWith("pd-work"))), []);
   const copyPlace = path.join(fs.realpathSync.native(homes.gemini), "plugins", "pd-work");
-  assert.ok(effects.includes(`Antigravity's copy at ${copyPlace} could not be checked, since a folder on the way to it is a link or could not be checked, so Packdeck left it as it is; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${copyPlace} could not be checked, since a folder on the way to it is a link or could not be checked, so Packdeck left it as it is; it may still run hooks or MCP servers`), effects.join("\n"));
 });
 
 // An agent home Packdeck wrote to before is read as the place it was: once a folder above it is a link, what is there
@@ -4958,7 +4958,7 @@ test("restore under Grok's protection reports a generated rewrite it skipped beh
   fs.writeFileSync(grok, "[plugins]\npaths = []\n");
   state.files[grok] = { path: grok, backup: null, created: false, entries: [{ pointer: "tarray:plugins.paths/x", before: "absent" }] };
   fs.writeFileSync(statePath, JSON.stringify(state));
-  assert.throws(() => engine.restore(), (error: Error) => /did not finish rewriting/.test(error.message) && !/hold no hooks or tool servers/.test(error.message), "the skipped rewrite is reported");
+  assert.throws(() => engine.restore(), (error: Error) => /did not finish rewriting/.test(error.message) && !/hold no hooks or MCP servers/.test(error.message), "the skipped rewrite is reported");
   assert.equal(readPayload(folderSource(behind)).declarations.length, before, "nothing was written behind the link");
 });
 
@@ -4968,7 +4968,7 @@ test("restore still cleans the generated plugins of other profiles when one prof
   engine.createProfile("Play");
   engine.addToProfile("Play", pack.id);
   engine.on("Play");
-  const part = (engine.parts() as Array<{ id: string; hash: string; label: string }>).find((item) => item.label === "tool server notes")!;
+  const part = (engine.parts() as Array<{ id: string; hash: string; label: string }>).find((item) => item.label === "MCP server notes")!;
   engine.allowPart(part.id, part.hash);
   const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
   assert.ok(readPayload(folderSource(path.join(plugins, "pd-work"))).declarations.length > 0);
@@ -5337,7 +5337,7 @@ test("restore leaves Codex's manifest when a file it reads for its version is re
   assert.ok(fs.readFileSync(manifest).equals(manifestBefore), "Codex's manifest was not replaced");
   assert.ok(lines.some((line) => line.includes("pd-work (the folder at its name does not match Packdeck's record of the plugin it published there") && line.includes("Packdeck had already removed")), lines.join(String.fromCharCode(10)));
   // A plugin Restore had changed before it refused is named as not finished, never as left as it was.
-  assert.ok(lines.includes(`Packdeck did not finish rewriting or checking ${plugin}; parts of it may have been changed and it may still hold hooks or tool servers`), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.includes(`Packdeck did not finish rewriting or checking ${plugin}; parts of it may have been changed and it may still hold hooks or MCP servers`), lines.join(String.fromCharCode(10)));
   assert.ok(!lines.some((line) => line.includes("Packdeck left that generated plugin as it is") || line.includes(`Packdeck left ${plugin} as it is`)), lines.join(String.fromCharCode(10)));
 });
 
@@ -6314,7 +6314,7 @@ test("staging names in the generated plugins are kept rows in Deny and Parts, ne
   fs.cpSync(cached, elsewhere, { recursive: true });
   fs.symlinkSync(elsewhere, staging, "junction");
   const stagingId = "the name a write builds a generated plugin under before putting it in place";
-  const kept = (where: string) => `${where} is ${stagingId}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
+  const kept = (where: string) => `${where} is ${stagingId}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or MCP servers`;
   // Every place Parts and the audit list or open is recorded, to show the staging name is never read as a copy.
   const touched: string[] = [];
   for (const name of ["opendirSync", "readdirSync", "openSync", "readFileSync"] as const) {
@@ -6348,7 +6348,7 @@ test("the aside name earlier versions used is a kept row, never a copy to remove
   fs.cpSync(plugin, previous, { recursive: true });
   const id = "the name earlier versions of Packdeck moved a replaced generated plugin aside to";
   const lines = activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)).map(activeLine);
-  assert.deepEqual(lines.filter((line) => line.includes(previous)), [`${previous} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`]);
+  assert.deepEqual(lines.filter((line) => line.includes(previous)), [`${previous} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or MCP servers`]);
   const listed = engine.parts("Work") as { id: string; kind: string; status?: string; activeIn?: string[]; keptIn?: string[] }[];
   assert.deepEqual(listed.filter((row) => row.kind === "kept").map(({ id, keptIn }) => ({ id, keptIn })), [{ id, keptIn: [previous] }]);
   assert.deepEqual(listed.flatMap((row) => (row.status === "still-active" ? row.activeIn ?? [] : [])).filter((where) => where.startsWith(previous)), []);
@@ -6412,7 +6412,7 @@ for (const how of Object.keys(UNCOMPARED) as (keyof typeof UNCOMPARED)[]) test(`
   leaveUncompared(t, how, spelled);
   const id = "the name a write builds a generated plugin under before putting it in place";
   const lines = activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)).filter((item) => item.where.toLowerCase().startsWith(spelled.toLowerCase())).map(activeLine);
-  assert.deepEqual(lines, [`${spelled} may be ${id}, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`]);
+  assert.deepEqual(lines, [`${spelled} may be ${id}, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or MCP servers`]);
   for (const rows of [engine.parts(), engine.parts("Work")]) {
     const listed = rows as { id: string; kind: string; status?: string; activeIn?: string[]; keptIn?: string[]; unchecked?: boolean }[];
     assert.deepEqual(listed.filter((row) => row.kind === "kept"), [{ id, kind: "kept", status: "kept", keptIn: [spelled], unchecked: true }]);
@@ -6468,7 +6468,7 @@ test("an uncompared staging-form name neither holds a failed yes back nor reads 
   const spelled = path.join(homes.packdeck, "generated", "marketplace", "plugins", "PD-Other.Next");
   fs.mkdirSync(spelled, { recursive: true });
   leaveUncompared(t, "the look fails", spelled);
-  const line = `${spelled} may be the name a write builds a generated plugin under before putting it in place, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
+  const line = `${spelled} may be the name a write builds a generated plugin under before putting it in place, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or MCP servers`;
   failing = true;
   assert.throws(() => engine.allowPart(part.id, part.hash), (error: Error) => {
     assert.match(error.message, /an agent command is still running/);
@@ -6496,7 +6496,7 @@ test("a staging name spelled in other letter case is kept where the volume treat
     return;
   }
   const effects = activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)).map(activeLine);
-  const line = `${spelled} is the name a write builds a generated plugin under before putting it in place; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
+  const line = `${spelled} is the name a write builds a generated plugin under before putting it in place; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or MCP servers`;
   assert.deepEqual(effects.filter((item) => item.toLowerCase().includes(spelled.toLowerCase())), [line]);
   for (const rows of [engine.parts(), engine.parts("Work")]) {
     const listed = rows as { kind: string; status?: string; activeIn?: string[]; keptIn?: string[] }[];
@@ -6810,7 +6810,7 @@ test("restore leaves a plugin that does not match Packdeck's record of what it p
   const before = (fs.readdirSync(plugin, { recursive: true }) as string[]).sort();
   const lines = engine.restore();
   assert.deepEqual((fs.readdirSync(plugin, { recursive: true }) as string[]).sort(), before, "the plugin folder was not changed");
-  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("does not match Packdeck's record of the plugin it published there") && line.includes("may still hold hooks or tool servers")), lines.join(String.fromCharCode(10)));
+  assert.ok(lines.some((line) => line.includes("pd-work") && line.includes("does not match Packdeck's record of the plugin it published there") && line.includes("may still hold hooks or MCP servers")), lines.join(String.fromCharCode(10)));
   assert.ok(lines.some((line) => line.includes(path.join(plugin, "codex-mcp.json")) && line.includes("Packdeck left that generated plugin as it is")), lines.join(String.fromCharCode(10)));
   assert.ok(!lines.some((line) => line.includes(plugin) && /\bremove\b/.test(line)), lines.join(String.fromCharCode(10)));
 });
@@ -6860,7 +6860,7 @@ test("restore still names a skipped generated plugin when a later plugin's rewri
   engine.createProfile("Play");
   engine.addToProfile("Play", pack.id);
   engine.on("Play");
-  const part = (engine.parts() as Array<{ id: string; hash: string; label: string }>).find((item) => item.label === "tool server notes")!;
+  const part = (engine.parts() as Array<{ id: string; hash: string; label: string }>).find((item) => item.label === "MCP server notes")!;
   engine.allowPart(part.id, part.hash);
   const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
   const behind = path.join(path.dirname(homes.packdeck), "behind-plugin");
@@ -6957,7 +6957,7 @@ test.skip("an Antigravity install is not recorded for a home that leads elsewher
   const { effects } = engine.on("Work");
   const recorded = Object.keys(JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8")).antigravityCopies ?? {});
   assert.deepEqual(recorded.filter((key) => key.startsWith(fs.realpathSync.native(second))), []);
-  assert.ok(effects.includes(`Antigravity's copy at ${path.join(fs.realpathSync.native(first), "plugins", "pd-work")} could not be checked after its install, since the Antigravity home now leads elsewhere, so Packdeck does not count it as its own; it may still run hooks or tool servers`), effects.join("\n"));
+  assert.ok(effects.includes(`Antigravity's copy at ${path.join(fs.realpathSync.native(first), "plugins", "pd-work")} could not be checked after its install, since the Antigravity home now leads elsewhere, so Packdeck does not count it as its own; it may still run hooks or MCP servers`), effects.join("\n"));
 });
 
 // Dormant containment sends no agy command even if the configured home changes during a profile switch.
@@ -8642,7 +8642,7 @@ test("a recovery that cannot read the live generated folder leaves nothing activ
 test("a retried recovery keeps off the live path a saved plugin that lists a part withdrawn after the first run", (t) => {
   let second!: Part & { id: string; hash: string };
   const { homes, engine, id, block, plugin, live } = interruptedApply(t, (homes, engine) => {
-    second = (engine.parts() as (Part & { id: string; hash: string })[]).find((part) => part.label === "tool server docs")!;
+    second = (engine.parts() as (Part & { id: string; hash: string })[]).find((part) => part.label === "MCP server docs")!;
     engine.allowPart(second.id, second.hash);
     const other = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-other");
     fs.mkdirSync(other, { recursive: true });
@@ -8678,7 +8678,7 @@ for (const [name, extra, stays] of [
 ] as const) {
   test(`a recovery ${stays ? "keeps in place" : "moves aside"} a saved plugin with ${name} when every part it lists keeps its yes`, (t) => {
     const { homes, engine, id, block, live } = interruptedApply(t, (homes, engine) => {
-      const other = (engine.parts() as (Part & { id: string; hash: string })[]).find((part) => part.label === "tool server docs")!;
+      const other = (engine.parts() as (Part & { id: string; hash: string })[]).find((part) => part.label === "MCP server docs")!;
       engine.allowPart(other.id, other.hash);
       const dir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-other");
       fs.mkdirSync(path.join(dir, ".claude-plugin"), { recursive: true });
@@ -9321,7 +9321,7 @@ test("each output separately never rises after a withdrawal: Restore with a reco
 test("two Parts denials of yeses held only by an interrupted set are both honoured on retry", (t) => {
   const { homes, engine, plugin, notes } = withRunner(t, () => {});
   const parts = engine.parts() as (Part & { id: string; hash: string })[];
-  const second = parts.find((part) => part.label === "tool server docs")!;
+  const second = parts.find((part) => part.label === "MCP server docs")!;
   engine.allowPart(second.id, second.hash);
   const first = notes();
   engine.allowPart(first.id, first.hash);

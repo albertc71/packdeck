@@ -132,7 +132,7 @@ function batchOf(kind: LibraryKind, picked: LibraryEntry[], all: LibraryEntry[],
     const servers = records(kind)
     return {
       ...bySwitch(free, actions.toggleMcpBatch),
-      notes: own(servers.filter((server) => server.sourceKind === "library").length, "tool server from a pack", "tool servers from packs"),
+      notes: own(servers.filter((server) => server.sourceKind === "library").length, "MCP server from a pack", "MCP servers from packs"),
       members: (profile) => servers.filter((server) => canAddMcpToProfile(server, profile)).map((server) => member("mcp", server)),
     }
   }
