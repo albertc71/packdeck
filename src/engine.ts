@@ -46,12 +46,12 @@ import { holdsSkill, skillNamesIn } from "./skill-folder.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { hookReaders, hookReadersAt, isCodexConfigTomlHook, legacyHookRefOf, LIBRARY_HOOK_HARNESSES, loadStashedHooks, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
+import { hookReaders, hookReadersAt, isCodexConfigTomlHook, legacyHookRefOf, LIBRARY_HOOK_HARNESSES, displayHookEvent, loadStashedHooks, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { agentReaders, agentReadersAt, LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentSwitch, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
-import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, loadStashedMcp, mcpReaders, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
+import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, loadStashedMcp, mcpReaders, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, shownLaunch, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
 import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations, translatedAgents } from "./mcp-translate.ts";
 import { commandReaders, LIBRARY_COMMAND_HARNESSES, libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
 import {
@@ -72,7 +72,9 @@ import {
   type TerminalTestTarget,
   type TerminalTestTargetInfo,
 } from "./terminal-launch.ts";
-import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
+import { approvedNow, declinedNow, dropRefusals, loadApprovals, loadRefusals, saveApprovals, saveRefusals, type Approval } from "./approvals.ts";
+import { pickShown, type PackReview, type ReviewPart, type ShownPart } from "./pack-review.ts";
+import { partReach } from "./checks.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { MOD_LEFT_OUT } from "./mod-words.ts";
 import { modsBesideParts, packMods, type ListedMod } from "./mods.ts";
@@ -2805,6 +2807,7 @@ export function openEngine(options: EngineOptions) {
       if (ownSwitches.length) saveSwitches(options.home, switches.filter((item) => item.packId !== packId));
       const standing = loadApprovals(options.home);
       const approvals = standing.filter((approval) => approval.packId !== packId);
+      dropRefusals(options.home, (refusal) => refusal.packId === packId);
       const effects: string[] = [];
       if (approvals.length !== standing.length) {
         saveApprovals(options.home, approvals);
@@ -4148,8 +4151,28 @@ export function openEngine(options: EngineOptions) {
       if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
       if (part.hash !== hash) throw new PackdeckError(`the ${part.label} changed since it was shown; list it again`);
       const approvals = loadApprovals(options.home).filter((approval) => approval.id !== id);
-      approvals.push({ id, packId: part.packId, kind: part.kind, config: part.config, key: part.key, hash: part.hash, command: part.command, at: new Date().toISOString() });
-      return reapply(options, part.packId, approvals);
+      approvals.push(yesFor(part, new Date().toISOString()));
+      const report = reapply(options, part.packId, approvals);
+      dropRefusals(options.home, (refusal) => refusal.id === id);
+      return report;
+    },
+    // One pack's whole list waiting for a yes, with what each part runs.
+    packReview(packId: string): PackReview {
+      return packReview(options, packId);
+    },
+    // One yes for the picked parts of the list the person was shown, all recorded in one write.
+    allowPack(packId: string, shown: ShownPart[], picked: string[]): ApplyReport | { effects: string[] } {
+      const chosen = pickShown(waitingParts(options, packId).map((row) => row.part), shown, picked);
+      const at = new Date().toISOString();
+      const approvals = loadApprovals(options.home).filter((approval) => !chosen.some((part) => part.id === approval.id));
+      return reapply(options, packId, [...approvals, ...chosen.map((part) => yesFor(part, at))]);
+    },
+    refusePack(packId: string, shown: ShownPart[], picked: string[]): { effects: string[] } {
+      const chosen = pickShown(waitingParts(options, packId).map((row) => row.part), shown, picked);
+      const at = new Date().toISOString();
+      const standing = loadRefusals(options.home).filter((refusal) => !chosen.some((part) => part.id === refusal.id));
+      saveRefusals(options.home, [...standing, ...chosen.map((part) => ({ id: part.id, packId, hash: part.hash, at }))]);
+      return { effects: [] };
     },
     denyPart(id: string): ApplyReport | { effects: string[] } {
       const destination = publicationHome(options.home);
@@ -4690,6 +4713,8 @@ export function openEngine(options: EngineOptions) {
       undo: (...args: Parameters<typeof engine.plugins.undo>) => locked(() => engine.plugins.undo(...args)),
     },
     allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => switching(() => engine.allowPart(...args), nextSwitch)),
+    allowPack: (...args: Parameters<typeof engine.allowPack>) => locked(() => switching(() => engine.allowPack(...args), nextSwitch)),
+    refusePack: (...args: Parameters<typeof engine.refusePack>) => locked(() => engine.refusePack(...args)),
     denyPart: (...args: Parameters<typeof engine.denyPart>) => {
       let trouble: string | null = null;
       const result = locked(() => switching(() => engine.denyPart(...args), nextSwitch), (error) => { trouble = error instanceof Error ? error.message : String(error); });
@@ -5274,6 +5299,58 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
     ...(part.inText ? { declaredIn: part.config } : {}),
     loadedBy: part.ignored ? [] : part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES[part.kind],
   };
+}
+
+function yesFor(part: ExecPart, at: string): Approval {
+  return { id: part.id, packId: part.packId, kind: part.kind, config: part.config, key: part.key, hash: part.hash, command: part.command, at };
+}
+
+// The parts of one pack that are on its list for a yes: those waiting for one and not refused by the person, and those
+// Packdeck refuses, which are listed with their reason. No other pack's part can be on it.
+function waitingParts(options: EngineOptions, packId: string, inventory: Inventory = new Map()): { part: ExecPart; changed: boolean }[] {
+  const pack = loadPacks(options.home).find((item) => item.id === packId);
+  if (!pack) throw new PackdeckError(`no pack ${packId}`);
+  const approvals = loadApprovals(options.home);
+  const refusals = loadRefusals(options.home);
+  const active = activeCopies(options.home, options.homes, approvals, inventory).filter((item) => !item.kept);
+  const read = packParts(packFilesRoot(options.home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(options.home) });
+  return read.flatMap((parts) => [...parts.hooks, ...parts.servers]).flatMap((part) => {
+    const { status } = describePart(part, approvals, active, [], true);
+    const listed = status === "refused" || ((status === "needs-yes" || status === "changed") && !declinedNow(refusals, part));
+    return listed ? [{ part, changed: status === "changed" }] : [];
+  });
+}
+
+function reviewPart(part: ExecPart, changed: boolean): ReviewPart {
+  const launch = part.kind === "server" ? shownLaunch(part) : part.host !== null ? { url: part.command } : { command: part.command };
+  const files = [...part.support].map(([file, bytes]) => ({ file, text: bytes.toString("utf8") }));
+  const name = part.kind === "hook" ? displayHookEvent(part.event ?? "Hook") : part.key;
+  return {
+    id: part.id,
+    kind: part.kind,
+    hash: part.hash,
+    refused: part.refused,
+    changed,
+    name,
+    ...(part.matcher ? { matcher: part.matcher } : {}),
+    ...launch,
+    files: files.map(({ file }) => file),
+    reach: partReach({ config: part.config, ...(part.kind === "hook" ? { event: name } : {}), ...launch, credentialNames: [...("envKeys" in launch ? launch.envKeys ?? [] : []), ...("headerKeys" in launch ? launch.headerKeys ?? [] : [])] }, files),
+  };
+}
+
+function packReview(options: EngineOptions, packId: string): PackReview {
+  const inventory: Inventory = new Map();
+  const parts = waitingParts(options, packId, inventory).map(({ part, changed }) => reviewPart(part, changed));
+  const packs = loadPacks(options.home);
+  const pack = packs.find((item) => item.id === packId)!;
+  const read = packParts(packFilesRoot(options.home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(options.home) });
+  const unread = read.unreadFiles.flatMap((found) => {
+    const kinds = found.kinds.filter((kind) => kind === "hook" || kind === "server");
+    return kinds.length > 0 ? [{ file: found.file, reason: unreadPackFileReason(found, kinds) }] : [];
+  });
+  const ownPlugins = discoverTakeovers({ ...options.homes, inactiveAgents: [] }, packs).filter((item) => item.packId === packId).map(({ agent, pluginId }) => ({ agent, pluginId }));
+  return { packId, parts, unread, ownPlugins };
 }
 
 function findPart(home: string, id: string): ExecPart {

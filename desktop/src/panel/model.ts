@@ -34,6 +34,7 @@ export type PartItem = {
   host?: string
   files?: string[]
   hash?: string
+  declined?: true
   status?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active" | "kept"
   refused?: string
   activeIn?: string[]

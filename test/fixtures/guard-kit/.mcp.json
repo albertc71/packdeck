@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "guard": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/server.js"
+      ]
+    },
+    "reviews": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@guard-kit/reviews"
+      ]
+    }
+  }
+}

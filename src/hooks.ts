@@ -118,7 +118,7 @@ const DISPLAY_EVENTS: Record<string, string> = {
   aftertool: "PostToolUse",
 };
 
-function displayHookEvent(rawEvent: string): string {
+export function displayHookEvent(rawEvent: string): string {
   const norm = normalizeHookEvent(rawEvent);
   return DISPLAY_EVENTS[norm] ?? rawEvent;
 }

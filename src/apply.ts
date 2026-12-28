@@ -9,7 +9,7 @@ import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts"
 import { antigravityPluginEnabled, assertPluginsOpen, buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, streamPlainFile, tomlScalarParts, type ApplyDedupePlan, type DedupeApplyPreview, type DedupeCopyChange, type DedupeOmission, type ProfilePluginDedupe } from "./dedupe.ts";
 import { withPlannedPlugins, type PlannedFile, type PluginPlan } from "./planned-skills.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
-import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
+import { approvedNow, loadApprovals, saveApprovals, dropRefusals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, installedAgentPlace, installedCommandPlace, isPluginSlug, linkedTargets, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, readRegularText, resolvedPlace, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, whileShowing, type ClosedFolder } from "./closed-folders.ts";
@@ -948,6 +948,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   const full = scope.kind === "all";
   const approved = run && full ? approvalsToName(home) : null;
   if (!listing && full) saveApprovals(home, [], "all");
+  if (!listing && full) dropRefusals(home, () => true);
   // The parts are named last: naming them reads the pack records, and a read before the cleanup's own would take the
   // failure the cleanup stops on and reports.
   try {

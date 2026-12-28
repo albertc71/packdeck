@@ -10,6 +10,7 @@ import { agentReach } from "./home-model"
 import { AgentStack, MEDIUM, MENU, MENU_ITEM, PAGE, ScreenHeading, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { count, type Profile } from "./model"
 import { NeedsYou } from "./needs-you"
+import { PackReviewPage } from "./pack-review-page"
 import { usePanel, viewOn } from "./panel-state"
 import { PanelSwitch } from "./parts"
 import { ProfilePage } from "./profile-page"
@@ -22,17 +23,24 @@ export function Home() {
   const { state, set, profiles, profilesError, profileFor } = usePanel()
   const [sync, setSync] = React.useState<{ mode: ProfileSyncMode; first?: string } | null>(null)
   const open = profileFor(state.profileOpen)
+  // The control on the profiles themselves that opened the page now showing, which takes the keyboard back.
+  const inside = state.profileOpen ? `profile:${state.profileOpen}` : state.packReview ? `approval:${state.packReview}` : ""
   const came = React.useRef("")
   React.useEffect(() => {
-    if (state.profileOpen) { came.current = state.profileOpen; return }
+    if (inside) { came.current = inside; return }
     const back = came.current
     came.current = ""
-    if (back && document.activeElement === document.body) document.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(`profile:${back}`)}"]`)?.focus()
-  }, [state.profileOpen])
+    // The page heading takes the keyboard when nothing else holds it; the pack's Review, where it is still listed, is closer.
+    const free = document.activeElement === document.body || (back.startsWith("approval:") && document.activeElement?.tagName === "H1")
+    if (!back || !free) return
+    const opener = [...document.querySelectorAll<HTMLElement>("[data-focus-key]")].find((node) => node.dataset.focusKey === back)
+    ;(opener ?? document.querySelector<HTMLElement>("h1"))?.focus()
+  }, [inside])
   const done = state.firstDone && profileFor(state.firstDone.name)?.on ? state.firstDone : null
   return (
     <div className="min-w-0 flex-1 overflow-auto text-sm">
       {open ? <ProfilePage key={open.name} profile={open} onExport={() => setSync({ mode: "export", first: open.name })} />
+        : state.packReview ? <PackReviewPage key={state.packReview} packId={state.packReview} />
         : done ? <FirstDone done={done} />
         : !state.data ? <Unread />
         : profilesError ? <UnreadProfiles />

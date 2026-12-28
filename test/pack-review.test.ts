@@ -1,0 +1,175 @@
+// One yes over one pack's full list. The ask: "gives one yes for the full list shown", "Each can be left out or refused
+// alone", "a list that changed since it was shown is refused, and a changed file needs a new yes. No yes covers another
+// pack." VISION.md: a yes covers a hook or tool server's exact config and files.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { loadApprovals } from "../src/approvals.ts";
+import { openEngine } from "../src/engine.ts";
+import { LIST_CHANGED, type ShownPart } from "../src/pack-review.ts";
+import { defaultHomes } from "../src/paths.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+const hook = (command: string) => ({ type: "command", command });
+const FIXTURE = fileURLToPath(new URL("fixtures/guard-kit/", import.meta.url));
+const GUARD = Object.fromEntries([".claude-plugin/plugin.json", "hooks/hooks.json", ".mcp.json", "after-edit.sh", "check.js", "server.js"]
+  .map((file) => [file, fs.readFileSync(path.join(FIXTURE, file), "utf8")]));
+const HOOKS = JSON.parse(GUARD["hooks/hooks.json"]) as { hooks: Record<string, unknown[]> };
+const SERVERS = JSON.parse(GUARD[".mcp.json"]) as { mcpServers: Record<string, unknown> };
+const OTHER: Record<string, string> = {
+  ".claude-plugin/plugin.json": JSON.stringify({ name: "other-kit" }),
+  "hooks/hooks.json": JSON.stringify({ hooks: { Stop: [{ hooks: [hook("node ${CLAUDE_PLUGIN_ROOT}/done.js")] }] } }),
+  "done.js": "console.log('done')\n",
+};
+// The file each guard-kit part runs, which is how a case names a part.
+const RUNS = ["after-edit.sh", "check.js", "server.js"] as const;
+
+function setup(t: TestContext) {
+  const root = scratchFolder(t, "packdeck-pack-review-");
+  const homes = defaultHomes(root);
+  for (const folder of [homes.claude, homes.codex]) fs.mkdirSync(folder, { recursive: true });
+  const bin = path.join(root, "bin");
+  for (const name of ["node", "sh", "npx"]) writeExecutableStandIn(bin, name);
+  t.after(scopeExecutableSearch(bin));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
+  const [guard, other] = [["guard-kit", GUARD], ["other-kit", OTHER]].map(([name, files]) => {
+    const source = path.join(root, name as string);
+    for (const [file, text] of Object.entries(files as Record<string, string>)) {
+      fs.mkdirSync(path.dirname(path.join(source, file)), { recursive: true });
+      fs.writeFileSync(path.join(source, file), text);
+    }
+    return engine.add(source).id;
+  });
+  // The library's copy is what an agent would run, so it is what a case edits.
+  const filesRoot = path.join(homes.packdeck, "library", guard, "files");
+  const list = (pack: string) => engine.packReview(pack).parts;
+  const running = (file: string, pack = guard) => list(pack).find((part) => part.files.includes(file))!.id;
+  const yeses = () => loadApprovals(homes.packdeck).map(({ id, hash }) => ({ id, hash })).sort((a, b) => a.id.localeCompare(b.id));
+  const forget = () => {
+    for (const file of ["approvals.json", "refusals.json"]) fs.rmSync(path.join(homes.packdeck, file), { force: true });
+  };
+  return { engine, homes, guard, other, filesRoot, list, running, yeses, forget };
+}
+
+function subsets<T>(items: readonly T[]): T[][] {
+  return items.reduce<T[][]>((all, item) => [...all, ...all.map((some) => [...some, item])], [[]]);
+}
+
+test("a pack's list holds its waiting hooks and tool servers, and names why one is refused", (t) => {
+  const { guard, list } = setup(t);
+  const rows = list(guard).map(({ kind, name, matcher, command, args, files, refused }) => ({ kind, name, matcher, command: [command, ...(args ?? [])].join(" "), files, refused: refused !== null }));
+  assert.deepEqual(rows, [
+    { kind: "hook", name: "PostToolUse", matcher: "Edit|Write", command: "sh ${CLAUDE_PLUGIN_ROOT}/after-edit.sh", files: ["after-edit.sh"], refused: false },
+    { kind: "hook", name: "SessionStart", matcher: undefined, command: "node ${CLAUDE_PLUGIN_ROOT}/check.js", files: ["check.js"], refused: false },
+    { kind: "server", name: "guard", matcher: undefined, command: "node ${CLAUDE_PLUGIN_ROOT}/server.js", files: ["server.js"], refused: false },
+    { kind: "server", name: "reviews", matcher: undefined, command: "npx -y @guard-kit/reviews", files: [], refused: true },
+  ]);
+  assert.match(list(guard)[3].refused!, /package runner|downloads/);
+  assert.equal(list(guard)[2].reach.network.total > 0, true, "the file the server runs names a network request");
+});
+
+test("bounded check: one yes records the picked parts of exactly the list shown, and nothing else", (t) => {
+  const { engine, guard, other, list, running, yeses, forget } = setup(t);
+  const current: ShownPart[] = list(guard);
+  const foreign: ShownPart = list(other)[0];
+  const allowable = RUNS.map((file) => running(file));
+  const stale = (part: ShownPart) => ({ ...part, hash: part.hash.replace(/^./, (first) => (first === "0" ? "1" : "0")) });
+  const variants: { name: string; shown: ShownPart[] }[] = [
+    { name: "the list as it is", shown: current },
+    { name: "another pack's part added", shown: [...current, foreign] },
+    ...current.flatMap((part, at) => [
+      { name: `part ${at} missing`, shown: current.filter((item) => item !== part) },
+      { name: `part ${at} shown with other bytes`, shown: current.map((item) => (item === part ? stale(item) : item)) },
+      { name: `part ${at} shown as refused or allowed the other way`, shown: current.map((item) => (item === part ? { ...item, refused: item.refused === null ? "a reason it was not shown with" : null } : item)) },
+      { name: `part ${at} listed twice`, shown: [...current, part] },
+    ]),
+  ];
+  let cases = 0;
+  for (const { name, shown } of variants) {
+    for (const picked of subsets([...current.map((part) => part.id), foreign.id])) {
+      forget();
+      cases += 1;
+      const what = `${name}, picked ${picked.join(" ") || "nothing"}`;
+      const good = shown === current && picked.length > 0 && picked.every((id) => allowable.includes(id));
+      if (good) {
+        engine.allowPack(guard, shown, picked);
+        assert.deepEqual(yeses(), current.filter((part) => picked.includes(part.id)).map(({ id, hash }) => ({ id, hash })).sort((a, b) => a.id.localeCompare(b.id)), what);
+      } else {
+        assert.throws(() => engine.allowPack(guard, shown, picked), what);
+        assert.deepEqual(yeses(), [], what);
+      }
+    }
+  }
+  assert.equal(cases, 576);
+});
+
+test("a file or declaration changed after the list was shown refuses the yes; another pack's change does not", (t) => {
+  const changes: { name: string; file: string; text: string }[] = [
+    ...RUNS.map((file) => ({ name: `${file} edited`, file, text: `${GUARD[file]}# changed\n` })),
+    { name: "a hook added", file: "hooks/hooks.json", text: JSON.stringify({ hooks: { ...HOOKS.hooks, Stop: [{ hooks: [hook("node ${CLAUDE_PLUGIN_ROOT}/check.js")] }] } }) },
+    { name: "a tool server removed", file: ".mcp.json", text: JSON.stringify({ mcpServers: { guard: SERVERS.mcpServers.guard } }) },
+  ];
+  const { engine, homes, guard, other, filesRoot, list, running, yeses } = setup(t);
+  const shown = list(guard);
+  const picked = RUNS.map((file) => running(file));
+  for (const { name, file, text } of changes) {
+    fs.writeFileSync(path.join(filesRoot, file), text);
+    assert.throws(() => engine.allowPack(guard, shown, picked), { message: LIST_CHANGED }, name);
+    assert.deepEqual(yeses(), [], name);
+    fs.writeFileSync(path.join(filesRoot, file), GUARD[file]);
+  }
+  fs.appendFileSync(path.join(homes.packdeck, "library", other, "files", "done.js"), "// changed\n");
+  engine.allowPack(guard, shown, picked);
+  assert.deepEqual(yeses().map(({ id }) => id), [...picked].sort());
+  assert.deepEqual(list(other).map((part) => part.changed), [false], "the other pack still waits for its own yes");
+});
+
+test("after a yes, a changed file asks again", (t) => {
+  const { engine, guard, filesRoot, list, running } = setup(t);
+  engine.allowPack(guard, list(guard), RUNS.map((file) => running(file)));
+  assert.deepEqual(list(guard).map((part) => part.refused !== null), [true], "only the refused server is left");
+  fs.appendFileSync(path.join(filesRoot, "check.js"), "// changed\n");
+  assert.deepEqual(list(guard).filter((part) => part.refused === null).map(({ name, changed }) => ({ name, changed })), [{ name: "SessionStart", changed: true }]);
+});
+
+test("bounded check: a refusal silences a part only until its files change, and switches nothing on", (t) => {
+  const { engine, homes, guard, filesRoot, list, running, yeses, forget } = setup(t);
+  const settings = () => [homes.claude, homes.codex].flatMap((folder) => fs.readdirSync(folder, { recursive: true, encoding: "utf8" })).sort();
+  const before = settings();
+  const id = Object.fromEntries(RUNS.map((file) => [file, running(file)]));
+  const declined = () => new Set(engine.mcpSnapshot().partSummaries.filter((part) => part.declined).map((part) => part.id));
+  for (const refused of subsets(RUNS)) {
+    for (const edited of [null, ...RUNS]) {
+      forget();
+      const what = `refused ${refused.join(" ") || "nothing"}, then edited ${edited ?? "nothing"}`;
+      if (refused.length > 0) engine.refusePack(guard, list(guard), refused.map((file) => id[file]));
+      if (edited) fs.appendFileSync(path.join(filesRoot, edited), "# changed\n");
+      const silent = refused.filter((file) => file !== edited);
+      assert.deepEqual(declined(), new Set(silent.map((file) => id[file])), what);
+      assert.deepEqual(RUNS.filter((file) => list(guard).some((part) => part.files.includes(file))), RUNS.filter((file) => !silent.includes(file)), what);
+      assert.deepEqual(yeses(), [], what);
+      if (edited) fs.writeFileSync(path.join(filesRoot, edited), GUARD[edited]);
+    }
+  }
+  assert.deepEqual(settings(), before);
+});
+
+test("a yes for one part, removing the pack and Restore each forget a refusal", (t) => {
+  const { engine, homes, guard, list, running } = setup(t);
+  const refuseAll = () => engine.refusePack(guard, list(guard), RUNS.map((file) => running(file)));
+  const refusals = () => JSON.parse(fs.readFileSync(path.join(homes.packdeck, "refusals.json"), "utf8")).refusals.length;
+  const summary = (file: number) => engine.mcpSnapshot().partSummaries.filter((part) => part.declined)[file];
+  refuseAll();
+  const first = summary(0);
+  engine.allowPart(first.id!, first.hash!);
+  engine.denyPart(first.id!);
+  assert.equal(refusals(), 2, "taking the yes back asks again");
+  engine.restore();
+  assert.equal(refusals(), 0, "after Restore");
+  refuseAll();
+  engine.removePack(guard);
+  assert.equal(refusals(), 0, "after the pack is removed");
+});

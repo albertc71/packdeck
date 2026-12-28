@@ -9,7 +9,7 @@ import { HealthDetails } from "./health-details"
 import { clashChoice, nameList, type ClashNeed, type Need } from "./home-model"
 import { MEDIUM, ReloadSteps, Refusal, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
 import { isWholePackMember, packTitle } from "./model"
-import { acting, applyChecked, useDescription, usePanel, viewOn } from "./panel-state"
+import { acting, applyChecked, useDescription, usePanel } from "./panel-state"
 
 const ICONS = { clash: TriangleAlertIcon, approval: ShieldCheckIcon, staged: BotIcon, duplicates: GitCompareIcon, reload: RefreshCwIcon, unseen: TriangleAlertIcon, secret: ShieldCheckIcon, clipped: TriangleAlertIcon, unread: TriangleAlertIcon, unchecked: TriangleAlertIcon }
 type Row = Exclude<Need, { kind: "smaller" }>
@@ -23,9 +23,8 @@ export function NeedsYou() {
   if (!needs.length) return null
   const review = (need: Extract<Need, { kind: "approval" }>) => {
     const part = need.parts.find((item) => item.id && (item.kind === "hook" || item.kind === "server"))
-    if (!part || !viewOn(state.data, "inspector")) actions.go("skills", "all", part?.kind === "server" ? "mcp" : "hooks")
-    else if (part.kind === "hook") actions.openHookInspector(part.id!)
-    else actions.openMcpInspector(part.id!)
+    if (part?.packId) actions.openPackReview(part.packId)
+    else actions.go("skills", "all", part?.kind === "server" ? "mcp" : "hooks")
   }
   const again = (need: Row) => need.kind === "unchecked" || (need.kind === "unread" && need.files.length === 1)
   const serverPage = (need: Row) => (need.kind === "secret" && need.servers.length === 1 && need.servers[0].id && viewOn(state.data, "inspector") ? need.servers[0] : undefined)
