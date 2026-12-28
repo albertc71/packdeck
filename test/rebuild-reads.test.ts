@@ -310,7 +310,7 @@ function watching(t: TestContext, reads: () => RebuildReads, { refreshes = false
 }
 
 // Rule: every way a listed file can change is reported under the path on the list, wherever the file is kept.
-// Small batches also leave room for Windows' per-folder change buffer when replacements produce several notifications.
+// Leave room in a report for the folder and other listed paths when the system omits names.
 const AT_ONCE = 8;
 
 for (const [layout, options] of Object.entries(LAYOUTS)) {
@@ -348,7 +348,7 @@ for (const [layout, options] of Object.entries(LAYOUTS)) {
     if (!canLinkFiles(t, home)) return;
     const targets = new Map<string, string>();
     await inBatches((file) => {
-      const target = path.join(elsewhere, `${made++}-${path.basename(file)}`);
+      const target = path.join(elsewhere, `group-${Math.floor(made / 8)}`, `${made++}-${path.basename(file)}`);
       put(target, "kept elsewhere");
       targets.set(file, target);
       fs.rmSync(file);

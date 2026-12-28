@@ -104,7 +104,7 @@ const requests = createRequests({
   stopFailed: (message) => dialog.showErrorBox("Packdeck could not confirm that its AI work stopped", message),
   onFsChange: (event) => {
     if (window && !window.isDestroyed()) window.webContents.send("packdeck:fs-changed", event);
-    if (tray && changesTrayMenu(event.paths, event.incomplete)) void trayFollower.refresh();
+    if (tray && changesTrayMenu(event.paths)) void trayFollower.refresh();
   },
   onSends: (sends) => {
     const had = trayController.sends.length > 0;

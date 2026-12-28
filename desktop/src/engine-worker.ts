@@ -44,7 +44,8 @@ export function createWorker(
   const reads = options.watcherOptions?.reads ?? (() => readsForWatchEnv(env));
   const lastRead = createLastRead(reads);
   const onChange = (event: FsChangeEvent) => {
-    if (!event.incomplete && event.paths.length < MAX_PENDING_PATHS && lastRead.stillHolds(event.paths)) return;
+    if (event.paths.length >= MAX_PENDING_PATHS) lastRead.forget();
+    else if (lastRead.stillHolds(event.paths)) return;
     options.onFsChange?.(event);
   };
   const startWatcher = () => {
