@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchGrokFolder, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -4510,6 +4510,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
     // could stay on record after a refusal that nothing about the part caused.
     loadSwitches(options.home);
     const changed = new Set<string>();
+    const lostFromGrok = watchGrokFolder(options.home, options);
     saveApprovals(options.home, approvals);
     try {
       if (holds) return apply(options.home, options, { approvals, plugins: { changed } });
@@ -4518,9 +4519,12 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
     } catch (error) {
       const problems: string[] = [];
       const leftOut: string[] = [];
+      let outOfReach: string[] = [];
       try {
+        const { folders, copies } = lostFromGrok();
+        outOfReach = copies.map((copy) => `the copy at ${copy}, which Packdeck could not reach`);
         // An agent's folder that closed during the write would stop this too, and leave the part in the other agents' plugins.
-        leavingOut(foldersToLeaveOut(options.home, options.homes), () => {
+        leavingOut([...foldersToLeaveOut(options.home, options.homes), ...folders], () => {
           const plugins = { only: changed, leftOut };
           if (holds) apply(options.home, options, { approvals: previous, plugins });
           else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes, plugins);
@@ -4539,6 +4543,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       } catch (auditError) {
         held = [`the agents' copies could not be checked: ${message(auditError)}`];
       }
+      held.push(...outOfReach);
       if (held.length === 0) saveApprovals(options.home, previous);
       else problems.push(`the yes stays recorded while these copies hold it: ${held.join("; ")}`);
       if (problems.length > 0 && error instanceof Error) error.message += `; ${problems.join("; ")}`;
