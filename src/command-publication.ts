@@ -4,6 +4,7 @@ import path from "node:path";
 import { parse, type TomlTable } from "smol-toml";
 import { codexVersion } from "./dedupe.ts";
 import { grokCustodyOf, type ProfileFilePreview, publishedCommandName, publishedPluginReader, sameCustody } from "./apply.ts";
+import { grokSelectors } from "./native-plugins.ts";
 import { installedCommandRoots, missingPlainly, pluginSlug, readPlain, realPath, resolveHarnessHomes, routeLeaf } from "./paths.ts";
 import { COMMANDS_RECORD, commandSkillName, SOURCE_LIMITS } from "./plugin-parts.ts";
 import { isWholePackMember } from "./store.ts";
@@ -30,10 +31,10 @@ function table(value: unknown): TomlTable {
   return value as TomlTable;
 }
 
-function selectors(value: unknown): Set<string> {
-  if (value === undefined) return new Set();
-  if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || item.includes("${"))) throw new Error("Unresolved plugin selectors");
-  return new Set(value);
+// A selector naming a variable can match any plugin, because Grok's terminal environment is not ours to read.
+function unlessDynamic({ dynamic }: { dynamic: boolean }, on: boolean): boolean {
+  if (dynamic) throw new Error("Unresolved plugin selectors");
+  return on;
 }
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -65,7 +66,7 @@ function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string
     const ours = source.source_type === "local" && source.source === path.resolve(marketplace).replaceAll("\\", "/");
     return (slug) => ours && table(plugins[`${slug}@packdeck`]).enabled === true;
   }
-  const enabled = selectors(plugins.enabled), disabled = selectors(plugins.disabled);
+  const enabled = grokSelectors(plugins.enabled), disabled = grokSelectors(plugins.disabled);
   const imported = table(config.claude_compat).imported;
   if (imported !== undefined && typeof imported !== "boolean") throw new Error("Unresolved Claude import");
   let fallback: TomlTable | undefined;
@@ -74,17 +75,17 @@ function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string
     if (missingPlainly(folder, base)) return false;
     if (!routeLeaf(folder, base)?.isDirectory()) throw new Error("Unverified Grok plugin folder");
     const id = grokId(folder, slug);
-    if (disabled.has(slug) || disabled.has(id)) return false;
-    if (enabled.has(slug)) return true;
+    if (disabled.entries.has(slug) || disabled.entries.has(id)) return false;
+    if (enabled.entries.has(slug)) return unlessDynamic(disabled, true);
     // Only an explicit name suppresses Claude inheritance. A full ID still loses to an inherited disable.
     if (!imported) {
       const claude = realPath(path.join(resolveHarnessHomes(homes).userHome, ".claude"));
       fallback ??= table(JSON.parse(decoder.decode(readUnder(claude, path.join(claude, "settings.json"), 8 << 20)) || "{}").enabledPlugins);
       const matches = Object.entries(fallback).filter(([key]) => key.split("@")[0] === slug).map(([, value]) => value);
-      if (matches.includes(false)) return false;
-      if (matches.includes(true)) return true;
+      if (matches.includes(false)) return unlessDynamic(enabled, false);
+      if (matches.includes(true)) return unlessDynamic(disabled, true);
     }
-    return enabled.has(id);
+    return enabled.entries.has(id) ? unlessDynamic(disabled, true) : unlessDynamic(enabled, false);
   };
 }
 
@@ -238,8 +239,9 @@ export function projectedCommands(homes: Homes, profile: Profile, preview: Profi
       const slug = pluginSlug(profile.name);
       const base = ownFolder(homes, "grok");
       const text = readUnder(base, path.join(base, "config.toml"), 8 << 20);
-      const disabled = selectors(table(parse(decoder.decode(text)).plugins).disabled);
-      if (disabled.has(grokId(path.join(base, "plugins", slug), slug))) continue;
+      const disabled = grokSelectors(table(parse(decoder.decode(text)).plugins).disabled);
+      if (disabled.entries.has(grokId(path.join(base, "plugins", slug), slug))) continue;
+      unlessDynamic(disabled, true);
     }
     copies(profile, agent, (file) => preview.files.get(file), receive, () => { throw new Error("Incomplete command preview"); });
   }

@@ -1892,7 +1892,7 @@ function grokClaudeSettings({ userHome, claude }: ReturnType<typeof resolveHarne
   return settings;
 }
 
-function grokSelectors(value: unknown) {
+export function grokSelectors(value: unknown) {
   const entries = new Set<string>();
   let dynamic = false;
   // Grok reads just the strings in each array. Its terminal environment is private and can differ from ours.
