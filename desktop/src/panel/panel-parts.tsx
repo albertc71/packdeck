@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input"
 
 import { MEDIUM, Refusal, SMALL } from "./home-parts"
 import { useFolds } from "./item-panel"
-import { entityStateLabel } from "./hub-shared"
+import { duplicateLabel } from "./hub-shared"
 import { isWholePackMember, tagBadgeClass, wordList, type DuplicateStatus, type HarnessId, type HookRecord, type McpServerRecord, type Member, type Profile } from "./model"
 import { OldCopies } from "./old-copies"
 import { PackCare } from "./pack-care"
@@ -324,7 +324,7 @@ export function DuplicateBox({ duplicate, fixable = true }: { duplicate: Duplica
   const { state, actions } = usePanel()
   if (!duplicate || duplicate.status === "unique") return null
   return (
-    <StateBox tone={duplicate.status === "symlink-alias" ? "plain" : "warn"} title={entityStateLabel(duplicate.status)} detail={duplicate.detail}>
+    <StateBox tone={duplicate.status === "symlink-alias" ? "plain" : "warn"} testId="duplicate-status" title={duplicateLabel(duplicate)} detail={duplicate.detail}>
       {duplicate.status === "active-duplicate" && fixable ? <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} data-focus-key="panel-deduplicate" disabled={state.busy} onClick={actions.runDeduplicate}><GitCompareIcon data-icon="inline-start" />Deduplicate</Button> : null}
     </StateBox>
   )

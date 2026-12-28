@@ -3,7 +3,7 @@
 import { oldAgentNames } from "../../../src/harness-registry.ts"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
-  agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
+  agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, duplicateLabel, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
   hookTitle, hubTabShown, keptByLink, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, omissionLabel, omissionReason, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
@@ -80,7 +80,7 @@ const leftOut = (item: CatalogSkill) => item.omissions?.length
   : null
 
 const loadsTwice = (duplicate: DuplicateStatus | undefined) =>
-  duplicate?.status === "active-duplicate" ? { text: entityStateLabel(duplicate.status), why: duplicate.detail } : null
+  duplicate?.status === "active-duplicate" ? { text: duplicateLabel(duplicate), why: duplicate.detail } : null
 
 const searchText = (words: Array<string | null | undefined>, harnesses: HarnessId[], labels: Record<string, string>, tags: string[]) =>
   [...words, ...harnesses, ...oldAgentNames(harnesses), ...harnesses.map((id) => labels[id] ?? id), ...tags].filter(Boolean).join(" ").toLowerCase()

@@ -24,6 +24,12 @@ export function ItemPanel({ children }: { children: React.ReactNode }) {
   const frame = React.useRef<HTMLElement>(null)
   // Kept while the panel stands, so a person comparing items finds the same parts open on each.
   const [open, setOpen] = React.useState<string[]>([])
+  // Home can point straight at a saved key, including when another item's panel is already open.
+  React.useLayoutEffect(() => {
+    if (state.reader?.kind === "mcp" && state.reader.section === "config") {
+      setOpen((now) => now.includes("says") ? now : [...now, "says"])
+    }
+  }, [state.reader])
   const folds = React.useMemo(() => ({
     open,
     toggle: (id: string) => setOpen((now) => (now.includes(id) ? now.filter((item) => item !== id) : [...now, id])),
