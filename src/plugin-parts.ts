@@ -1793,7 +1793,7 @@ export function targetEntry(part: ExecPart, target: Target, asks = false, platfo
     const placed = spelled.map((word) => word.replaceAll(ROOT_WORD, `./${place}`));
     // Antigravity's hook shell is not documented, so a hook whose words need quoting is not written for it.
     if (!placed.every((word) => PLAIN_WORD.test(word))) return { reason: "its command has words that need quoting, and Packdeck does not know which shell Antigravity reads them with" };
-    return { entry: { type: "command", command: placed.join(" "), ...timeout }, ...(translated ? { matcher: translated } : {}) };
+    return { entry: { type: "command", command: placed.join(" "), ...timeout }, ...(translated && antigravityHookGrouped(part.event) ? { matcher: translated } : {}) };
   }
   const program = asks ? askedProgram(part) : null;
   const posixCommand = (root: string) =>
