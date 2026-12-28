@@ -41,13 +41,13 @@ function byFile(changes: RestoreChange[]): Array<{ file?: string; items: Restore
   return [...files].map(([file, items]) => ({ file, items }))
 }
 
-function RestoreList({ plan }: { plan: RestorePlan }) {
+function RestoreList({ plan, refused }: { plan: RestorePlan; refused: boolean }) {
   if (plan.changes.length === 0) return <p className="mt-3.5 text-sm text-muted-foreground">Restore has nothing to put back.</p>
   return (
-    // The second bound leaves room for the sheet's title, note and buttons, so the smallest window at 100% zoom scrolls
-    // only the list; its floor keeps several items in view when zoomed in.
+    // The second bound leaves room for the sheet's title, note and buttons, and for a two-line refusal once one shows, so
+    // the smallest window at 100% zoom scrolls only the list; its floor keeps several items in view when zoomed in.
     <div role="region" aria-label="What Restore will do" tabIndex={0} data-testid="restore-list"
-      className="mt-3.5 grid max-h-[min(46vh,max(10rem,calc(88vh_-_17rem)))] gap-3 overflow-y-auto rounded-[9px] border p-3 text-[13px] [overflow-wrap:anywhere]">
+      className={`mt-3.5 grid ${refused ? "max-h-[min(46vh,max(10rem,calc(88vh_-_22rem)))]" : "max-h-[min(46vh,max(10rem,calc(88vh_-_17rem)))]"} gap-3 overflow-y-auto rounded-[9px] border p-3 text-[13px] [overflow-wrap:anywhere]`}>
       {(Object.keys(RESTORE_GROUPS) as RestoreGroup[]).map((group) => {
         const changes = plan.changes.filter((change) => change.group === group)
         return changes.length === 0 ? null : (
@@ -103,7 +103,7 @@ export function RestoreDialog() {
   return (
     <Sheet wide title="Restore agent settings?" description="Puts back every setting Packdeck changed in your agents. Your skills stay on this computer." busy={acting(state)} onClose={close}>
       {listed === null ? <p role="status" className="mt-3.5 text-sm text-muted-foreground">Reading what Restore would change…</p> : null}
-      {listed?.plan ? <RestoreList plan={listed.plan} /> : null}
+      {listed?.plan ? <RestoreList plan={listed.plan} refused={refused !== ""} /> : null}
       {listed?.plan ? <p className="mt-2 text-[12px] text-muted-foreground">Agent copies that still hold a hook or tool server are named after Restore runs.</p> : null}
       {listed?.why ? <Refusal>{`Packdeck could not list what Restore would change. ${listed.why}`}</Refusal> : null}
       <Fold title="How Restore works">
