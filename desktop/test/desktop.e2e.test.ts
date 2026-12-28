@@ -7048,7 +7048,11 @@ journey("copying an installed tool server previews exact text, guards secrets, r
   await dialog.waitFor();
   await page.getByTestId("mcp-copy-target:antigravity").click();
   await page.getByTestId("mcp-copy-skipped").waitFor();
-  assert.match(await page.getByTestId("mcp-copy-skipped").innerText(), /environment variables/i);
+  const skippedText = await page.getByTestId("mcp-copy-skipped").innerText();
+  assert.match(skippedText, /environment variables/i);
+  assert.equal(skippedText.includes(".."), false, "skip reason must have one full stop");
+  assert.equal(await page.getByTestId("mcp-copy-values-left-out").count(), 0, "unavailable target shows no copy lists");
+  assert.equal(await page.getByTestId("mcp-copy-env-refs").count(), 0, "unavailable target shows no env refs list");
   assert.equal(await page.getByTestId("mcp-copy-confirm").isDisabled(), true);
 
   await page.getByTestId("mcp-copy-target:codex").click();
@@ -7082,7 +7086,20 @@ journey("copying an installed tool server previews exact text, guards secrets, r
   await page.getByText(/Copied linear to Codex\. Restore in Settings takes it back together with everything else Packdeck changed\./).waitFor();
   const bodyText = await page.locator("body").innerText();
   assert.equal(bodyText.includes("Codex: Codex:"), false, "reload line must not repeat the agent name");
-  assert.match(bodyText, /Codex/);
+  await page.locator('[data-focus-key="nav:profiles"]').click();
+  const reloadNeed = page.locator('[data-need="reload"]');
+  await reloadNeed.waitFor();
+  const reloadButton = reloadNeed.locator("button").first();
+  if ((await reloadButton.count()) > 0 && (await reloadNeed.locator('[aria-label="How to tell each agent"]').count()) === 0) {
+    await reloadButton.click();
+  }
+  const reloadList = reloadNeed.locator('[aria-label="How to tell each agent"]');
+  await reloadList.waitFor();
+  assert.match(await reloadList.innerText(), /Codex/);
+  assert.match(await reloadList.innerText(), /start a new|restart/i);
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+  await openItem(page, page.locator('[data-mcp-id="claude-json:mcp:linear"]'));
 
   assert.ok(fs.readFileSync(codexToml, "utf8").includes(previewAdded));
   assert.equal(digest(grokToml), preGrokHash);
@@ -7112,6 +7129,10 @@ journey("copying an installed tool server previews exact text, guards secrets, r
   for (const key of ["Address path part 2", "headers.Authorization", "headers.X-Api-Key", "env.API_TOKEN", "cwd", "timeout", "disabled"]) {
     assert.ok(mixedText.includes(key), `expected ${key} named in dialog`);
   }
+  assert.equal(mixedText.includes("Not read, shown, or copied"), false, "must not claim values were not read");
+  assert.ok(mixedText.includes("Not shown or copied"));
+  const asWrittenText = await page.getByTestId("mcp-copy-as-written").innerText();
+  assert.equal(asWrittenText.includes("Looks like a key and will be copied as written"), false, "must not repeat key warning per row");
   const orderOk = await page.evaluate(() => {
     const asWritten = document.querySelector('[data-testid="mcp-copy-as-written"]');
     const leftOut = document.querySelector('[data-testid="mcp-copy-values-left-out"]');
@@ -7135,6 +7156,8 @@ journey("copying an installed tool server previews exact text, guards secrets, r
   const sseText = await dialog.innerText();
   assert.match(sseText, /Legacy event-stream/i);
   assert.equal(sseText.includes(secretSse), false);
+  assert.equal(await page.getByTestId("mcp-copy-values-left-out").count(), 0, "refused server shows no copy lists");
+  assert.equal(await page.getByTestId("mcp-copy-unsupported").count(), 0, "refused server shows no unsupported list");
   assert.equal(await page.getByTestId("mcp-copy-confirm").isDisabled(), true);
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await dialog.waitFor({ state: "detached" });

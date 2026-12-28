@@ -8,6 +8,7 @@ import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import type { SettingsReader } from "./harness-state.ts";
+import { sensitiveName } from "./doctor.ts";
 import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
@@ -200,11 +201,11 @@ function guardedWriteMcpFile(
 }
 
 function isSensitiveArgFlag(flag: string): boolean {
-  return SENSITIVE_ARG_FLAG_RE.test(flag) || (flag.startsWith("-") && isSensitiveEnvVar(flag));
+  return SENSITIVE_ARG_FLAG_RE.test(flag) || (flag.startsWith("-") && sensitiveName(flag.replace(/^--?/, "")));
 }
 
 function redactArg(arg: string, prevArg?: string): { text: string; hidden: boolean } {
-  if (prevArg && !prevArg.includes("=") && isSensitiveArgFlag(prevArg)) return { text: HIDDEN_VALUE, hidden: true };
+  if (prevArg && !arg.startsWith("-") && !prevArg.includes("=") && isSensitiveArgFlag(prevArg)) return { text: HIDDEN_VALUE, hidden: true };
   const eqAt = arg.indexOf("=");
   if (eqAt > 0) {
     const left = arg.slice(0, eqAt);

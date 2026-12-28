@@ -141,26 +141,30 @@ function nativeEntry(target: Target, spec: Server, program: string | null): Reco
 
 type Snapshot = { file: string; parent: fs.BigIntStats; stat?: fs.BigIntStats; text: string | null; sha256: string | null };
 
+function statPlainFile(file: string, limit: number, missingOk: true): { parent: fs.BigIntStats; stat: fs.BigIntStats | undefined };
+function statPlainFile(file: string, limit: number, missingOk: false): { parent: fs.BigIntStats; stat: fs.BigIntStats | undefined } | null;
+function statPlainFile(file: string, limit: number, missingOk: boolean): { parent: fs.BigIntStats; stat: fs.BigIntStats | undefined } | null {
+  const folder = path.dirname(file);
+  const parent = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
+  if (!parent && !missingOk) return null;
+  if (!parent || !parent.isDirectory() || parent.ino === 0n) throw new PackdeckError("the settings folder cannot be identified safely");
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return missingOk ? { parent, stat } : null;
+  if (!stat.isFile() || stat.nlink !== 1n || stat.ino === 0n || stat.size > limit) throw new PackdeckError("not a plain unlinked file within the size limit");
+  return { parent, stat };
+}
+
 function read(file: string, limit: number): Snapshot {
   checkWriteRoute(file);
-  const folder = path.dirname(file);
-  const parent = fs.lstatSync(folder, { bigint: true });
-  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!parent.isDirectory() || parent.ino === 0n) throw new PackdeckError("the settings folder cannot be identified safely");
+  const { parent, stat } = statPlainFile(file, limit, true);
   if (!stat) return { file, parent, text: null, sha256: null };
-  if (!stat.isFile() || stat.nlink !== 1n || stat.ino === 0n || stat.size > limit) throw new PackdeckError("not a plain unlinked file within the size limit");
   return { file, parent, stat, ...readText(file, stat) };
 }
 
 export function readPlainFile(file: string, limit: number): string | null {
-  const folder = path.dirname(file);
-  const parent = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
-  if (!parent) return null;
-  if (!parent.isDirectory() || parent.ino === 0n) throw new PackdeckError("the settings folder cannot be identified safely");
-  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!stat) return null;
-  if (!stat.isFile() || stat.nlink !== 1n || stat.ino === 0n || stat.size > limit) throw new PackdeckError("not a plain unlinked file within the size limit");
-  return readText(file, stat).text;
+  const checked = statPlainFile(file, limit, false);
+  if (!checked?.stat) return null;
+  return readText(file, checked.stat).text;
 }
 
 function readText(file: string, stat: fs.BigIntStats): { text: string; sha256: string } {
@@ -277,28 +281,22 @@ function programDigest(program: string): string {
 
 export type ReviewedProgram = { path: string; file: string; sha256: string };
 
-export function reviewTranslationProgram(bytes: Buffer, options: Options): ReviewedProgram | null {
-  const spec = serverSpec(bytes);
+function reviewProgramForSpec(spec: Server, options: Options): ReviewedProgram | null {
   if (spec.transport !== "stdio") return null;
   const launch = reviewInstalledServerLaunch([spec.command, ...spec.args], Object.fromEntries(spec.envVars.map((key) => [key, ""])), packageRunnersAllowed(options.home));
   if (!plainWord(launch.path) || !plainWord(launch.file)) throw new PackdeckError("the installed program path is not portable without interpolation");
   return { ...launch, sha256: programDigest(launch.file) };
 }
 
+export function reviewTranslationProgram(bytes: Buffer, options: Options): ReviewedProgram | null {
+  return reviewProgramForSpec(serverSpec(bytes), options);
+}
+
 function plan(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[], preReviewedProgram?: ReviewedProgram | null) {
   const spec = serverSpec(bytes);
   const journal = loadJournal(options.home);
   const stashed = loadStashedMcp(options.home);
-  let program: ReviewedProgram | null = null;
-  if (spec.transport === "stdio") {
-    if (preReviewedProgram !== undefined) {
-      program = preReviewedProgram;
-    } else {
-      const launch = reviewInstalledServerLaunch([spec.command, ...spec.args], Object.fromEntries(spec.envVars.map((key) => [key, ""])), packageRunnersAllowed(options.home));
-      if (!plainWord(launch.path) || !plainWord(launch.file)) throw new PackdeckError("the installed program path is not portable without interpolation");
-      program = { ...launch, sha256: programDigest(launch.file) };
-    }
-  }
+  const program = preReviewedProgram !== undefined ? preReviewedProgram : reviewProgramForSpec(spec, options);
   const changes: Array<{ target: Target; before: Snapshot; edit: Added; next: string }> = [];
   const skipped: Array<{ harness: string; reason: string }> = [];
   const found = targets(options.homes);

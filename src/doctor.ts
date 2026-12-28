@@ -92,7 +92,7 @@ export function hasTokenShape(value: string): boolean {
   return TOKEN_SHAPES.some((shape) => shape.test(value));
 }
 
-function sensitiveName(name: string): boolean {
+export function sensitiveName(name: string): boolean {
   if (NOT_A_SECRET_NAME.test(name) || NOT_A_SECRET_CAMEL.test(name)) return false;
   return SENSITIVE_NAME.test(name) || SENSITIVE_CAMEL.test(name);
 }
