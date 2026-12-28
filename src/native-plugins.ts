@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PREFIX } from "./agent-plugin-format.ts";
 import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
@@ -589,10 +590,17 @@ function collectMcpNames(value: unknown, target: Set<string>): void {
   }
 }
 
-const MANIFEST_ORDER = [".claude-plugin/plugin.json", ".grok-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"];
+const MANIFEST_ORDER = [".claude-plugin/plugin.json", "plugin.json"];
 // MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build): Grok Build uses the first of these that
 // is a file and reads no other manifest, so a plugin with only a Codex manifest goes by its folder's name.
 const GROK_MANIFEST_ORDER = ["plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"];
+// Checked with agy 1.6.4 (plugin validate and plugin list): Antigravity uses these three in order and ignores
+// .claude-plugin, .codex-plugin, .grok-plugin and .cursor-plugin.
+const ANTIGRAVITY_MANIFEST_ORDER = [".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"];
+// DISCOVERABLE_PLUGIN_MANIFEST_PATHS in codex-rs/exec-server-protocol/src/protocol.rs (openai/codex) and
+// find_plugin_manifest_path in codex-rs/utils/plugins/src/plugin_namespace.rs, checked with codex-cli 0.180.0.
+const CODEX_LEGACY_MANIFEST_ORDER = [".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"];
+const CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS = new Set([AGENT_PLUGIN_SCHEMA_1_0]);
 
 // Grok deserializes a typed manifest and author, but accepts repeated unknown fields and arbitrary server JSON.
 const GROK_FIELDS = new Set(["name", "version", "description", "author", "homepage", "repository", "license", "keywords",
@@ -614,6 +622,77 @@ function validGrokFields(text: string, fields = GROK_FIELDS): boolean {
 }
 
 type ManifestStatus = "checked" | "rejected" | "unknown";
+
+function inspectCodexManifest(
+  root: string,
+  realRoot: string,
+  warnings: string[],
+  recordUnopened: UnopenedRecorder,
+): Record<string, unknown> | null {
+  const checkEntry = (
+    target: string,
+    parent: string,
+    kind: "file" | "dir",
+    outsideWarning: string,
+  ): "found" | "absent" | "stop" => {
+    const probe = probeLstat(target);
+    if (!probe.ok) {
+      if (probe.gone) return "absent";
+      recordUnopened(parent, probe.error);
+      return "stop";
+    }
+    if (probe.stat.isSymbolicLink()) {
+      const resolved = resolveWithinPlugin(target, root, realRoot);
+      if (resolved.status === "closed") recordUnopened(resolved.folder, resolved.error);
+      else if (resolved.status === "outside") warnings.push(outsideWarning);
+      return "stop";
+    }
+    return (kind === "file" ? probe.stat.isFile() : probe.stat.isDirectory()) ? "found" : "stop";
+  };
+
+  const rootFile = path.join(root, "plugin.json");
+  const rootStatus = checkEntry(rootFile, root, "file", "Skipped symlink outside boundary: plugin.json");
+  if (rootStatus === "stop") return null;
+  if (rootStatus === "found") {
+    const text = safeReadText(rootFile, realRoot, MAX_JSON_BYTES, warnings, "plugin.json");
+    if (text !== null) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (isRecord(parsed) && typeof parsed.$schema === "string") {
+          if (CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS.has(parsed.$schema)) {
+            // Codex drops skills, hooks and mcpServers from Agent Plugins root plugin.json (AGENT_PLUGIN_FIELDS).
+            return {
+              ...(parsed.name !== undefined ? { name: parsed.name } : {}),
+              ...(parsed.version !== undefined ? { version: parsed.version } : {}),
+              ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+            };
+          }
+          if (parsed.$schema.startsWith(AGENT_PLUGIN_SCHEMA_PREFIX)) {
+            warnings.push(`Unsupported Agent Plugins schema in plugin.json: ${parsed.$schema}`);
+            return null;
+          }
+        }
+      } catch {
+        // Codex treats non-JSON or non-Agent-Plugins root plugin.json as unrelated and falls through.
+      }
+    }
+  }
+
+  for (const rel of CODEX_LEGACY_MANIFEST_ORDER) {
+    const [dir, fileName] = rel.split("/");
+    const dirPath = path.join(root, dir);
+    const dirStatus = checkEntry(dirPath, root, "dir", `Skipped ${dir}/ symlink outside plugin root`);
+    if (dirStatus === "absent") continue;
+    if (dirStatus === "stop") return null;
+
+    const filePath = path.join(dirPath, fileName);
+    const fileStatus = checkEntry(filePath, dirPath, "file", `Skipped symlink outside boundary: ${rel}`);
+    if (fileStatus === "absent") continue;
+    if (fileStatus === "stop") return null;
+    return safeReadJson(filePath, realRoot, warnings, rel);
+  }
+  return null;
+}
 
 function inspectManifestAt(
   root: string,
@@ -700,7 +779,12 @@ function resolveManifestSubpath(
 function inspectPluginDirectory(
   installPath: string,
   warnings: string[],
-  options: { preloadedManifest?: Record<string, unknown> | null; initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>; manifestOrder?: readonly string[] } = {},
+  options: {
+    preloadedManifest?: Record<string, unknown> | null;
+    initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
+    manifestOrder?: readonly string[];
+    readManifest?: typeof inspectCodexManifest;
+  } = {},
 ): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
@@ -740,7 +824,9 @@ function inspectPluginDirectory(
 
   const { manifest, status } = options.preloadedManifest !== undefined
     ? { manifest: options.preloadedManifest, status: "checked" as const }
-    : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
+    : options.readManifest
+      ? { manifest: options.readManifest(installPath, realRoot, warnings, tracker.record), status: undefined }
+      : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
   const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
 
   const finalized = tracker.finalize();
@@ -749,7 +835,7 @@ function inspectPluginDirectory(
     manifest,
     parts,
     realRoot,
-    manifestStatus: status,
+    ...(status && { manifestStatus: status }),
     unopenedFolders: finalized.map(({ folder, path: at, code }) => ({ folder, path: at, code })),
   };
 }
@@ -1378,9 +1464,11 @@ function scanCodexPlugins(
             probeLstat(path.join(pluginDir, "plugin.json")).ok
             || probeLstat(path.join(pluginDir, ".codex-plugin", "plugin.json")).ok
             || probeLstat(path.join(pluginDir, ".claude-plugin", "plugin.json")).ok
+            || probeLstat(path.join(pluginDir, ".cursor-plugin", "plugin.json")).ok
             || probeLstat(path.join(pluginDir, "SKILL.md")).ok
             || directManifestDirClosed(".codex-plugin")
-            || directManifestDirClosed(".claude-plugin");
+            || directManifestDirClosed(".claude-plugin")
+            || directManifestDirClosed(".cursor-plugin");
           if (directManifest) {
             cachedMap.set(pluginId, { marketplace: marketEntry.name, pluginName: pluginEntry.name, installPath: pluginDir });
             continue;
@@ -1425,6 +1513,7 @@ function scanCodexPlugins(
       || (marketplace && folders.blocked.has(path.join(cacheDir, marketplace))));
     if (cached) {
       const inspected = inspectPluginDirectory(cached.installPath, warnings, {
+        readManifest: inspectCodexManifest,
         ...(cached.versionsError ? { initialUnopened: [{ folder: cached.installPath, error: cached.versionsError }] } : {}),
       });
       manifest = inspected.manifest;
@@ -1730,7 +1819,7 @@ function scanAntigravityPlugins(
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
     if (folder) {
-      const inspected = inspectPluginDirectory(folder, warnings);
+      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: ANTIGRAVITY_MANIFEST_ORDER });
       manifest = inspected.manifest;
       parts = inspected.parts;
       unopenedFolders = inspected.unopenedFolders;
