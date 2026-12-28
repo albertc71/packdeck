@@ -37,6 +37,7 @@ The `packdeck` command uses saxes and xmlchars to parse SVG logos and smol-toml 
 | [clsx](https://github.com/lukeed/clsx) | 2.1.1 | MIT | Copyright (c) Luke Edwards |
 | [cn](https://www.npmjs.com/package/cn) | 0.5.2 | MIT | Copyright (c) 2026 shadcn |
 | [lucide-react](https://github.com/lucide-icons/lucide) (lucide icons) | 1.87.0 | ISC, and MIT for the icons derived from Feather | Copyright (c) 2026 Lucide Icons and Contributors; Copyright (c) 2013-present Cole Bemis |
+| [prismjs](https://github.com/PrismJS/prism) (syntax colors) | 1.30.0 | MIT | Copyright (c) 2012 Lea Verou |
 | [react](https://github.com/facebook/react) | 19.3.1 | MIT | Copyright (c) Meta Platforms, Inc. and affiliates |
 | [react-dom](https://github.com/facebook/react) | 19.3.1 | MIT | Copyright (c) Meta Platforms, Inc. and affiliates |
 | [scheduler](https://github.com/facebook/react) | 0.28.0 | MIT | Copyright (c) Meta Platforms, Inc. and affiliates |

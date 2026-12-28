@@ -554,6 +554,8 @@ test("A subagent's panel shows frontmatter, model, tools, raw prompt and toggles
   await waitForDom(doc, "agent raw prompt loaded", () =>
     doc.querySelector('[data-testid="agent-raw-prompt"]')?.textContent?.includes("Review every diff for edge cases"),
   );
+  // The prompt's numbers are the lines it holds in its file, past the settings above it.
+  assert.equal(doc.querySelector('[data-testid="agent-raw-prompt"] .code-line')!.getAttribute("data-n"), "10");
   assert.match(doc.querySelector('[data-testid="agent-model"]')!.textContent!, /claude-sonnet-4-5/);
   assert.match(doc.querySelector('[data-testid="agent-tools"]')!.textContent!, /Read/);
   assert.match(doc.querySelector('[data-testid="agent-tools"]')!.textContent!, /Grep/);

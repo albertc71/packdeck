@@ -5,9 +5,10 @@ import * as React from "react"
 import { FileIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 
+import { CodeView } from "./code/view"
 import { MEDIUM, Refusal, Sheet, SheetEnd, SMALL } from "./home-parts"
 import { isMarkdown, Markdown } from "./markdown"
-import { Code, CopyButton } from "./panel-parts"
+import { CopyButton } from "./panel-parts"
 import { usePanel } from "./panel-state"
 
 export function DraftFiles() {
@@ -24,7 +25,7 @@ export function DraftFiles() {
         ))}
       </ul>
       <div className="mt-3.5 text-[13px]">
-        {state.readerError ? <Refusal>{state.readerError}</Refusal> : text === null ? <p className="text-muted-foreground">Loading…</p> : isMarkdown(file) && !raw ? <Markdown text={text} /> : <Code tall>{text}</Code>}
+        {state.readerError ? <Refusal>{state.readerError}</Refusal> : text === null ? <p className="text-muted-foreground">Loading…</p> : isMarkdown(file) && !raw ? <Markdown text={text} file={file} /> : <CodeView text={text} file={file} tall />}
       </div>
       <SheetEnd>
         {isMarkdown(file) && !state.readerError ? <Button variant="ghost" className={SMALL} aria-pressed={raw} data-focus-key="draft-raw" onClick={() => setRaw(!raw)}>Raw text</Button> : null}

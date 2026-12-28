@@ -1,9 +1,10 @@
 // A slash command's panel: what it does, whether agents have it and what stands in its way, then its folded parts.
 import * as React from "react"
 
+import { CodeView } from "./code/view"
 import { canAddCommandToProfile, commandCanDirectToggle, commandDuplicateState, commandIsOn, commandTagKey, entityStateLabel, verifiedCommandAgents } from "./hub-shared"
 import { wordList, type Profile, type SlashCommandRecord } from "./model"
-import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, PROFILES_UNREAD, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, CopyButton, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, PROFILES_UNREAD, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 
@@ -65,7 +66,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
         <ReadText text={state.commandRead?.content} error={state.readerError}>{(content) => (
           <>
             <CopyButton key={content} text={content} />
-            <Code testId="command-source">{content}</Code>
+            <CodeView testId="command-source" text={content} file={cmd.sourceFile} />
           </>
         )}</ReadText>
       </Part>

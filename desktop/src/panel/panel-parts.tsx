@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 
+import { CodeView } from "./code/view"
 import { MEDIUM, Refusal, SMALL } from "./home-parts"
 import { useFolds } from "./item-panel"
 import { ACTIVE_UNKNOWN, duplicateLabel } from "./hub-shared"
@@ -120,10 +121,6 @@ export function CopyButton({ text, label = "Copy", disabled }: { text: string | 
   )
 }
 
-export function Code({ children, testId, tall }: { children: React.ReactNode; testId?: string; tall?: boolean }) {
-  return <pre data-testid={testId} className={`rounded-lg bg-background px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground ${tall ? "break-all" : "max-h-72 overflow-auto [overflow-wrap:anywhere]"}`}>{children}</pre>
-}
-
 // A file read for the panel: its text once it is here, why it could not be read, or that it is on its way.
 export function ReadText({ text, error, children }: { text: string | null | undefined; error?: string; children: (text: string) => React.ReactNode }) {
   if (error) return <Refusal>{error}</Refusal>
@@ -136,12 +133,14 @@ export type AgentLine = { harness: HarnessId; on: boolean; idle?: boolean; text:
 // `packdeck` command prints it, such as \u{202e}. Line breaks and tabs can be seen as they are.
 export const seen = (text: string) => text.replace(/(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => `\\u{${character.codePointAt(0)!.toString(16)}}`)
 
-// The whole command or address, never shortened: a yes covers exactly this.
-export function RunsExactly({ what, text }: { what: string; text: string }) {
+// The whole command or address, never shortened: a yes covers exactly this. A character that draws nothing, or turns
+// the text around, could make it read as another one, so each shows named as the `packdeck` command prints it. A
+// carriage return is named even before a line feed: it is part of what the shell gets.
+export function RunsExactly({ what, text, address }: { what: string; text: string; address?: boolean }) {
   return (
     <div className="mt-3.5 grid grid-cols-[minmax(0,1fr)] gap-1.5">
       <h3 className="text-[13px] text-muted-foreground">{what}</h3>
-      <Code testId="runs-exactly" tall>{seen(text)}</Code>
+      <CodeView testId="runs-exactly" text={text} lang={address ? null : "bash"} checkAs={address ? null : "command.sh"} showReturns tall />
     </div>
   )
 }

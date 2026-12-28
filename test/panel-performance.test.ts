@@ -453,7 +453,7 @@ function verifyRows(panel: LargePanel, expected: ExpectedSkill[], grid: boolean,
 
 // The Library counts plugins, instruction files and, with Show details on, mods again after a refresh, for their type
 // buttons, and the panel reads the sets a coding agent staged after every request.
-const READS = ["packdeck.read", "packdeck.doctor", "packdeck.snapshot", "packdeck.parts", "packdeck.draft.list", "packdeck.nativePlugins.list", "packdeck.instructions.list", "packdeck.plugins.staged", "packdeck.mods.list"];
+const READS = ["packdeck.read", "packdeck.code.flags", "packdeck.doctor", "packdeck.snapshot", "packdeck.parts", "packdeck.draft.list", "packdeck.nativePlugins.list", "packdeck.instructions.list", "packdeck.plugins.staged", "packdeck.mods.list"];
 
 // The request names one displayed identity. Its advertised scope can include same-name copies or a shared folder.
 async function clickSwitch(panel: LargePanel, row: HTMLElement, agent: boolean) {
@@ -816,7 +816,7 @@ test("the inspector shows the file during refresh and reverses an outside switch
   } finally { release(); }
   await idle();
   // Home's look for problems comes a second after the library settles, at any point of a slow run.
-  assert.deepEqual(calls.slice(start).map(({ name }) => name).filter((name) => !["packdeck.read", "packdeck.doctor", "packdeck.nativePlugins.list", "packdeck.instructions.list", "packdeck.plugins.staged"].includes(name)),
+  assert.deepEqual(calls.slice(start).map(({ name }) => name).filter((name) => !["packdeck.read", "packdeck.code.flags", "packdeck.doctor", "packdeck.nativePlugins.list", "packdeck.instructions.list", "packdeck.plugins.staged"].includes(name)),
     ["packdeck.snapshot", "packdeck.draft.list"]);
   assert.equal(toggle().getAttribute("aria-checked"), "false");
   toggle().click();

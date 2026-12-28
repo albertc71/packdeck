@@ -103,6 +103,15 @@
   --scrollbar: #d3d3d9;
   --deck-raised: #ffffff;
   --raise: 0 0 0 1px rgb(20 20 30 / 0.07), 0 6px 18px -8px rgb(20 20 30 / 0.16);
+  /* Syntax colors in code boxes, each at least 4.5:1 on the box and on a flagged line's tint. */
+  --code-comment: #586473;
+  --code-string: #166534;
+  --code-variable: #9a3412;
+  --code-keyword: #7c3aed;
+  --code-function: #1d4ed8;
+  --code-flag: #92400e;
+  --code-number: #9d174d;
+  --code-deleted: #b91c1c;
 
   @variant dark {
     color-scheme: dark;
@@ -152,6 +161,14 @@
     --scrollbar: #3d3d45;
     --deck-raised: #2b2b30;
     --raise: 0 0 0 1px rgb(255 255 255 / 0.07), 0 8px 20px -10px rgb(0 0 0 / 0.6);
+    --code-comment: #9aa4b2;
+    --code-string: #86efac;
+    --code-variable: #fdba74;
+    --code-keyword: #c4b5fd;
+    --code-function: #93c5fd;
+    --code-flag: #fcd34d;
+    --code-number: #f9a8d4;
+    --code-deleted: #fca5a5;
   }
 }
 
@@ -380,6 +397,101 @@
   .deck[data-on]::after {
     opacity: 1;
     transform: none;
+  }
+}
+
+/* Code, wherever the panel shows it (src/panel/code). Line numbers are drawn from data-n, so they are never part of
+   the text that is read or copied. */
+@layer components {
+  .code-box {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    padding: 8px 0;
+    color: var(--foreground);
+    direction: ltr;
+  }
+  .code-box,
+  .code-text {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.7;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    tab-size: 4;
+  }
+  .code-box:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 1px;
+  }
+  .code-line {
+    position: relative;
+    display: block;
+    min-height: 1.7em;
+    padding: 0 12px 0 calc(var(--code-gutter, 2ch) + 22px);
+  }
+  .code-line::before {
+    content: attr(data-n) / "";
+    position: absolute;
+    left: 0;
+    width: calc(var(--code-gutter, 2ch) + 10px);
+    color: var(--muted-foreground);
+    text-align: right;
+    user-select: none;
+  }
+  .code-line[data-flagged],
+  .code-cell[data-flagged] {
+    background: var(--warning-soft);
+  }
+  .code-number-cell::before {
+    content: attr(data-n) / "";
+  }
+  /* A string of right-to-left letters stays inside its own piece instead of reordering the code around it. */
+  :is(.code-box, .code-text) span:not(.code-line) {
+    unicode-bidi: isolate;
+  }
+  .code-comment {
+    color: var(--code-comment);
+    font-style: italic;
+  }
+  .code-string,
+  .code-inserted {
+    color: var(--code-string);
+  }
+  .code-variable {
+    color: var(--code-variable);
+  }
+  .code-keyword {
+    color: var(--code-keyword);
+    font-weight: 600;
+  }
+  .code-function {
+    color: var(--code-function);
+    font-weight: 600;
+  }
+  .code-flag {
+    color: var(--code-flag);
+  }
+  .code-number {
+    color: var(--code-number);
+  }
+  .code-url {
+    color: var(--code-string);
+    text-decoration: underline;
+  }
+  .code-deleted {
+    color: var(--code-deleted);
+  }
+  .code-hidden {
+    margin: 0 1px;
+    border: 1px solid var(--warning-border);
+    border-radius: 4px;
+    background: var(--warning-soft);
+    padding: 0 2px;
+    color: var(--warning-foreground);
+    font-size: 11px;
+    font-style: normal;
+    font-weight: 400;
   }
 }
 

@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input"
 
 import { agentName } from "../../../src/harness-registry"
 import { skillNameKey } from "../../../src/skill-folder"
+import { CodeView } from "./code/view"
 import { AgentInspector } from "./agent-inspector"
 import { CommandInspector } from "./command-inspector"
 import { clashEffect, type ClashNeed } from "./home-model"
@@ -37,7 +38,7 @@ import {
   type CatalogSkill,
 } from "./model"
 import { ClashDialog } from "./needs-you"
-import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, howToTurnOn, PanelShell, Part, Path, PROFILES_UNREAD, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, CopyButton, Doings, DuplicateBox, Facts, howToTurnOn, PanelShell, Part, Path, PROFILES_UNREAD, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel, viewOn, type ReaderTarget } from "./panel-state"
 import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
@@ -130,7 +131,7 @@ function SkillReader({ r }: { r: SkillReaderTarget }) {
       {item ? <SkillAgents r={r} item={item} /> : null}
       <SkillProfiles r={r} />
       <Part id="says" title="What it says" note={state.readerError ? "Can't be read" : undefined}>
-        <ReadText text={state.text} error={state.readerError}>{(text) => isMarkdown(state.file) ? <Markdown text={text} /> : <Code>{text}</Code>}</ReadText>
+        <ReadText text={state.text} error={state.readerError}>{(text) => isMarkdown(state.file) ? <Markdown text={text} file={state.file} /> : <CodeView text={text} file={state.file} />}</ReadText>
       </Part>
       <Part id="check" title="Safety check" note={details ? reachNote(details.reach) : undefined}>
         <ReadText text={state.text} error={state.readerError}>{() => (
@@ -342,7 +343,7 @@ function RawFile({ file, text, error }: { file: string; text: string | null; err
     <ReadText text={text}>{(shown) => (
       <>
         <div className="flex items-center justify-between gap-2"><Path>{file || "No file"}</Path><CopyButton key={shown} text={shown} /></div>
-        <Code testId="raw-text">{shown}</Code>
+        <CodeView testId="raw-text" text={shown} file={file} />
       </>
     )}</ReadText>
   )

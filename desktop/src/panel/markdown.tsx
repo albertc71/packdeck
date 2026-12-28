@@ -1,6 +1,9 @@
 // The Markdown skill files use, drawn as elements. It never reads HTML, so a file cannot put its own markup in the panel.
 import * as React from "react"
 
+import { CodeView, FlagNotes, useFlags, withMarks } from "./code/view"
+import { fenceLanguage } from "./code/text"
+import type { LineFlag } from "../../../src/checks.ts"
 import { frontMatter } from "./model"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
@@ -8,24 +11,32 @@ function inline(value: string): React.ReactNode[] {
   const out: React.ReactNode[] = []
   let last = 0
   for (const match of value.matchAll(/(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g)) {
-    out.push(value.slice(last, match.index))
+    out.push(withMarks(value.slice(last, match.index)))
     const token = match[0], key = out.length
-    if (token.startsWith("`")) out.push(<code key={key}>{token.slice(1, -1)}</code>)
-    else if (token.startsWith("**")) out.push(<strong key={key}>{token.slice(2, -2)}</strong>)
-    else if (token.startsWith("*")) out.push(<em key={key}>{token.slice(1, -1)}</em>)
-    else out.push(`${token.slice(1, token.indexOf("]"))} (${token.slice(token.indexOf("(") + 1, -1)})`)
+    if (token.startsWith("`")) out.push(<code key={key}>{withMarks(token.slice(1, -1))}</code>)
+    else if (token.startsWith("**")) out.push(<strong key={key}>{withMarks(token.slice(2, -2))}</strong>)
+    else if (token.startsWith("*")) out.push(<em key={key}>{withMarks(token.slice(1, -1))}</em>)
+    else out.push(withMarks(`${token.slice(1, token.indexOf("]"))} (${token.slice(token.indexOf("(") + 1, -1)})`))
     last = match.index! + token.length
   }
-  out.push(value.slice(last))
-  return out
+  out.push(withMarks(value.slice(last)))
+  return out.map((node, key) => <React.Fragment key={key}>{node}</React.Fragment>)
 }
 
 // The subset of Markdown skill files use: headings, paragraphs, lists and fenced code.
-function markdown(text: string): React.ReactNode[] {
+function markdown(text: string, file: string, flags: LineFlag[]): React.ReactNode[] {
   const { lines } = frontMatter(text)
+  // The front matter is not drawn, so a block's numbers start past the lines it held.
+  const skipped = text.split(/\r\n?|\n/).length - lines.length
   const blocks: React.ReactNode[] = []
   type List = { tag: "ul" | "ol"; items: string[] }
-  let paragraph: string[] = [], list = null as List | null, pre = null as string[] | null
+  let paragraph: string[] = [], list = null as List | null, pre = null as { lines: string[]; line: number; lang: string } | null
+  const flushPre = () => {
+    if (!pre) return
+    const code = pre.lines.map((item) => `${item}\n`).join("")
+    blocks.push(<div key={blocks.length} className="mb-2.5"><CodeView text={code} file={file} lang={fenceLanguage(pre.lang, code)} checked={text} startLine={pre.line} flags={flags} /></div>)
+    pre = null
+  }
   const flushParagraph = () => { if (paragraph.length) { blocks.push(<p key={blocks.length}>{inline(paragraph.join(" "))}</p>); paragraph = [] } }
   const flushList = () => {
     if (!list) return
@@ -34,13 +45,15 @@ function markdown(text: string): React.ReactNode[] {
     list = null
   }
   const flush = () => { flushParagraph(); flushList() }
-  for (const line of lines) {
-    if (/^\s*```/.test(line)) {
+  for (const [index, line] of lines.entries()) {
+    const fence = /^\s*```+\s*([\w+-]*)/.exec(line)
+    if (fence) {
       flush()
-      if (pre) { blocks.push(<pre key={blocks.length}>{pre.map((item) => `${item}\n`).join("")}</pre>); pre = null } else pre = []
+      if (pre) flushPre()
+      else pre = { lines: [], line: skipped + index + 2, lang: fence[1].toLowerCase() }
       continue
     }
-    if (pre) { pre.push(line); continue }
+    if (pre) { pre.lines.push(line); continue }
     if (!line.trim()) { flush(); continue }
     const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line)
     if (heading) {
@@ -63,15 +76,22 @@ function markdown(text: string): React.ReactNode[] {
   }
   // An unclosed fence still shows its lines.
   flush()
-  if (pre) blocks.push(<pre key={blocks.length}>{(pre as string[]).map((item) => `${item}\n`).join("")}</pre>)
+  flushPre()
   return blocks
 }
 
-const drawn = "document text-[13px] leading-relaxed text-sidebar-foreground [overflow-wrap:anywhere] [&_:is(h4,h5,h6)]:mt-4 [&_:is(h4,h5,h6)]:mb-1.5 [&_:is(h4,h5,h6)]:text-sm [&_:is(h4,h5,h6)]:font-semibold [&_:is(h4,h5,h6)]:text-foreground [&_h4:first-child]:mt-0 [&_p]:mb-2.5 [&_:is(ul,ol)]:mb-2.5 [&_:is(ul,ol)]:pl-5 [&_ul]:list-disc [&_ol]:list-decimal [&_strong]:text-foreground [&_code]:rounded-[5px] [&_code]:bg-secondary [&_code]:px-[5px] [&_code]:py-px [&_code]:font-mono [&_code]:text-xs [&_code]:text-foreground [&_pre]:mb-2.5 [&_pre]:rounded-lg [&_pre]:bg-secondary [&_pre]:px-3 [&_pre]:py-2.5 [&_pre]:font-mono [&_pre]:text-xs [&_pre]:whitespace-pre-wrap [&_pre]:text-foreground"
+const drawn = "document text-[13px] leading-relaxed text-sidebar-foreground [overflow-wrap:anywhere] [&_:is(h4,h5,h6)]:mt-4 [&_:is(h4,h5,h6)]:mb-1.5 [&_:is(h4,h5,h6)]:text-sm [&_:is(h4,h5,h6)]:font-semibold [&_:is(h4,h5,h6)]:text-foreground [&_h4:first-child]:mt-0 [&_p]:mb-2.5 [&_:is(ul,ol)]:mb-2.5 [&_:is(ul,ol)]:pl-5 [&_ul]:list-disc [&_ol]:list-decimal [&_strong]:text-foreground [&_code]:rounded-[5px] [&_code]:bg-secondary [&_code]:px-[5px] [&_code]:py-px [&_code]:font-mono [&_code]:text-xs [&_code]:text-foreground"
 
 export const isMarkdown = (file: string) => /\.(?:md|markdown)$/i.test(file)
 
-export function Markdown({ text }: { text: string }) {
-  const blocks = React.useMemo(() => markdown(text), [text])
-  return blocks.length ? <div className={drawn}>{blocks}</div> : <p>This file has no text.</p>
+export function Markdown({ text, file }: { text: string; file: string }) {
+  const { flags, failed } = useFlags(file, text)
+  const blocks = React.useMemo(() => markdown(text, file, flags), [text, file, flags])
+  if (!blocks.length) return <p>This file has no text.</p>
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-2.5">
+      <div className={drawn}>{blocks}</div>
+      <FlagNotes flags={flags} failed={failed} />
+    </div>
+  )
 }

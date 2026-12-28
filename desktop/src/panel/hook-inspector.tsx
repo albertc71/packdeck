@@ -30,8 +30,8 @@ import {
   type ClaudeToolEvent,
   type TriggerStatus,
 } from "../../../src/hook-trigger-preview"
+import { CodeView } from "./code/view"
 import { HookGuardrails } from "./hook-guardrails"
-import { hookSyntax } from "./hook-syntax"
 import {
   buildHookTestRequest,
   canAddHookToProfile,
@@ -65,7 +65,7 @@ import {
   type HookTestResult,
   type Profile,
 } from "./model"
-import { AgentsPart, Approval, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Approval, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
@@ -88,17 +88,6 @@ function verdictStyle({ kind, blocksAction }: HookTestResult["verdict"]): {
   }
 }
 
-const sourceColors = {
-  key: "text-brand-foreground",
-  string: "text-success-foreground",
-  literal: "text-warning-foreground",
-  comment: "text-muted-foreground",
-}
-
-const HookCode = React.memo(function HookCode({ source, path }: { source: string; path: string }) {
-  return <Code>{hookSyntax(source, path).map(({ text, tone }, index) => tone === "plain" ? text : <span key={index} className={sourceColors[tone]}>{text}</span>)}</Code>
-})
-
 export function HookInspector({ hookId }: { hookId: string }) {
   const { state, hooks, profiles, labels, actions } = usePanel()
   const hook = state.data ? findOpenHook(hooks, hookId, state.openHook) : state.openHook
@@ -110,7 +99,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const library = hook.sourceKind === "library"
   const shared = hook.states.some((s) => sharedHookAgents(hook, s.harness).length > 0)
   const holds = (profile: Profile) => holdsMember(profile, hook.packId, (m) => m.kind === "hook" && (m.memberId === hook.id || (m.packId === hook.packId && m.memberName === hook.name)))
-  const runs = hook.url ? <RunsExactly what="It sends to exactly this address" text={hook.url} />
+  const runs = hook.url ? <RunsExactly what="It sends to exactly this address" text={hook.url} address />
     : hook.command ? <RunsExactly what="It runs exactly this" text={hook.command} />
     : <Said>Packdeck found no command in this hook. Read the file below to see all of it.</Said>
   return (
@@ -144,11 +133,11 @@ export function HookInspector({ hookId }: { hookId: string }) {
         <ReadText text={read?.content} error={state.readerError}>{(content) => (
           <>
             <div className="flex items-center justify-between gap-2"><Path>{read!.hook.sourceFile}</Path><CopyButton key={content} text={content} /></div>
-            <HookCode path={read!.hook.sourceFile} source={content} />
+            <CodeView text={content} file={read!.hook.sourceFile} />
             {read!.scriptPath && read!.scriptContent !== undefined ? (
               <>
                 <div className="mt-2 flex items-center justify-between gap-2"><span>The script it runs: <Path>{read!.scriptPath}</Path></span><CopyButton key={read!.scriptContent} label="Copy script" text={read!.scriptContent} /></div>
-                <HookCode path={read!.scriptPath} source={read!.scriptContent} />
+                <CodeView text={read!.scriptContent} file={read!.scriptPath} />
               </>
             ) : null}
           </>
@@ -854,9 +843,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                   <TerminalIcon className="size-3.5" />
                   <span>Resolved command ({preview.useShell ? "shell" : "direct argv"}):</span>
                 </div>
-                <pre className="rounded bg-muted px-2.5 py-1.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
-                  {preview.resolvedCommand ?? preview.argv.join(" ")}
-                </pre>
+                <CodeView text={preview.resolvedCommand ?? preview.argv.join(" ")} lang="bash" checkAs="command.sh" showReturns />
               </div>
             ) : null}
 
@@ -1019,9 +1006,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                       </span>
                     </div>
                     {entry.diff ? (
-                      <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-background p-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
-                        {entry.diff}
-                      </pre>
+                      <div className="mt-1.5"><CodeView text={entry.diff} lang="diff" checkAs={null} /></div>
                     ) : null}
                   </div>
                 ))}

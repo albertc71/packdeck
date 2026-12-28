@@ -8,6 +8,7 @@ import { Undo2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
+import { CodeView } from "./code/view"
 import { stagedTitle } from "./home-model"
 import { request } from "./model"
 import { usePanel, type ChangeSet, type PlanRecord } from "./panel-state"
@@ -42,7 +43,7 @@ function StagedCard({ item }: { item: StagedSet }) {
       {item.decision === "unconfirmed" ? <Note>Apply was pressed, but its outcome was not recorded. Check History before anything else.</Note> : null}
       <details className="text-xs">
         <summary className="cursor-pointer [overflow-wrap:anywhere]">Staged file <span className="font-mono">{item.name}</span></summary>
-        <pre aria-label="Staged file" tabIndex={0} className="mt-1 max-h-60 overflow-auto rounded-md bg-muted px-2.5 py-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{item.file}</pre>
+        <div className="mt-1"><CodeView label="Staged file" text={item.file} file={item.name} checkAs={null} /></div>
       </details>
       {open ? (
         <div className="flex gap-1.5">

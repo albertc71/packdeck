@@ -8,12 +8,14 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 
 import { secretAdvice } from "./health-details"
+import { languageOf } from "./code/text"
+import { CodeView } from "./code/view"
 import { SMALL } from "./home-parts"
 import { canAddMcpToProfile, canApproveMcp, canDenyMcp, entityStateLabel, mcpCanDirectToggle, mcpIsOn, mcpTagKey, nameList } from "./hub-shared"
 import { serverLine } from "./library-model"
 import { buildMcpConnectionGuidance, CONNECTION_NOT_CHECKED_LABEL } from "./mcp-guidance"
 import type { HarnessId, McpServerRecord } from "./model"
-import { AgentsPart, Approval, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Approval, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
@@ -34,7 +36,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
   const on = mcpIsOn(mcp)
   const canToggle = mcpCanDirectToggle(mcp)
   const reach = state.mcpRead?.mcp.reach
-  const runs = mcp.url ? <RunsExactly what="It connects to exactly this address" text={mcp.url} />
+  const runs = mcp.url ? <RunsExactly what="It connects to exactly this address" text={mcp.url} address />
     : mcp.command ? <RunsExactly what="It runs exactly this" text={[mcp.command, ...(mcp.args ?? [])].map(shown).join(" ")} />
     : <Said>Packdeck found no command or address here. Read its settings below to see all of it.</Said>
   return (
@@ -72,7 +74,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
           <ReadText text={state.mcpRead?.content} error={state.readerError}>{(content) => (
             <>
               <div className="flex items-center justify-between gap-2"><span>Hidden values stay hidden here.</span><CopyButton key={content} text={content} /></div>
-              <Code>{content}</Code>
+              <CodeView text={content} file={state.mcpRead!.mcp.sourceFile} lang={languageOf(undefined, content) ?? languageOf(state.mcpRead!.mcp.sourceFile, content)} />
             </>
           )}</ReadText>
         </div>
@@ -81,7 +83,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
           ["Headers it sends", mcp.headerKeys?.length ? <Hidden key="headers" names={mcp.headerKeys} values={mcp.headers} /> : null],
         ]} />
         {mcp.writes ? Object.entries(mcp.writes).map(([agent, entry]) => (
-          <div key={agent} className="grid grid-cols-[minmax(0,1fr)] gap-1.5"><h4>{`What ${labels[agent] ?? agent} gets`}</h4><Code>{JSON.stringify(entry, null, 2)}</Code></div>
+          <div key={agent} className="grid grid-cols-[minmax(0,1fr)] gap-1.5"><h4>{`What ${labels[agent] ?? agent} gets`}</h4><CodeView text={JSON.stringify(entry, null, 2)} lang="json" checkAs="server.json" /></div>
         )) : null}
       </Part>
       <Part id="connect" title="Check it in your agent" note="Not checked"><Connection mcp={mcp} /></Part>

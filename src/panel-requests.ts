@@ -12,7 +12,7 @@ import { AGENT_LABELS, DEFAULT_MODELS, SEND_OUTPUT_BYTES, sendableAgents, type A
 import { CLAUDE_DEFAULT_MODEL } from "./claude-code.ts";
 import type { RequestAsk } from "./threads.ts";
 import type { HookDialect, HookGuardrailInput } from "./hook-runner.ts";
-import { hookReach, mcpReach, skillDetails } from "./checks.ts";
+import { flagLines, hookReach, mcpReach, skillDetails } from "./checks.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
 import { insideClosed, whileShowing } from "./closed-folders.ts";
 import { shownMod } from "./mods.ts";
@@ -798,6 +798,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.commands.list": ({ harness, sourceKind }: { harness?: HarnessId; sourceKind?: "installed" | "library" } = {}) =>
       engine.commands({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}) }),
     "packdeck.commands.read": ({ id }: { id: string }) => engine.readCommand(id),
+    // Marks for a text the panel already shows; nothing is read from disk or kept.
+    "packdeck.code.flags": ({ file, text }: { file: string; text: string }) =>
+      typeof file === "string" && typeof text === "string" ? flagLines(file, text) : [],
     "packdeck.commands.toggle": ({ id, enabled }: { id: string; enabled: boolean }) =>
       engine.toggleCommand(id, enabled),
     "packdeck.commands.toggleMany": ({ items }: { items: Array<{ expect?: string; id: string; enabled: boolean }> }) =>

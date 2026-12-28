@@ -4,6 +4,7 @@
 import type { AgentIdentity } from "@/components/harness-icons"
 import { agentName, HARNESSES } from "../../../src/harness-registry.ts"
 import { copyHoldsFolders, holdsSkill, skillNameKey } from "../../../src/skill-folder.ts"
+import { visible } from "./code/hidden.ts"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SavedCopy, SlashCommandRecord, UnreadPackFile } from "../../../src/types"
@@ -346,6 +347,10 @@ const ROOTED = /^(?:~|\$\{?\w+\}?|%\w+%|[A-Za-z]:)?[\\/]/
 // keeps the command alone, with "…/" where a long path to a file is left out. A pack's hook is "hook on" its event and
 // matcher, and goes by those alone here as it does before a profile turns on.
 export function hookTitle(hook: Pick<HookRecord, "id" | "name" | "event" | "matcher">): string {
+  return visible(shortTitle(hook))
+}
+
+function shortTitle(hook: Pick<HookRecord, "id" | "name" | "event" | "matcher">): string {
   const name = hook.name ?? hook.id, when = `${hook.event}:${(hook.matcher ?? "").trim() || "*"}:`
   if (hook.event && name.startsWith(`hook on ${hook.event}`)) return name.slice("hook on ".length)
   if (!name.startsWith(when)) return name

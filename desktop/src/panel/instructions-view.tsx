@@ -76,6 +76,8 @@ function DriftDiffPanel({ pair }: { pair: InstructionDriftPair }) {
           {pair.rows ? (
             <SideBySideTable
               rows={pair.rows}
+              leftFile={pair.leftPath}
+              rightFile={pair.rightPath}
               ariaLabel={`Side by side: ${pair.leftPath} vs ${pair.rightPath}`}
               leftHeader={pair.leftPath}
               rightHeader={pair.rightPath}

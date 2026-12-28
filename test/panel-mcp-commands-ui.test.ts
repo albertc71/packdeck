@@ -636,7 +636,9 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
   doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-guidance-agent:grok"]')!.click();
   await waitForDom(doc, "grok unsupported limit on library server", () => Boolean(doc.querySelector('[data-testid="mcp-unsupported-limit"]')));
 
-  assert.deepEqual(called.slice(callsBeforeInspect), [], "inspecting and switching guidance needs no backend call");
+  // Inspecting and switching guidance never launches agy, and asks the engine only to mark the lines of the command
+  // shown, which reads and changes nothing.
+  assert.deepEqual(called.slice(callsBeforeInspect).filter((name) => name !== "packdeck.code.flags"), [], "inspecting and switching guidance needs no other backend call");
   assert.equal(fs.existsSync(env.agyLog), false);
   assert.equal(loadApprovals(env.packdeck).length, 0);
 });

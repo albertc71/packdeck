@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import type { HookExpectation, HookGuardrail, HookGuardrailInput, HookGuardrailResult, HookGuardrailReview } from "../../../src/hook-runner"
+import { CodeView } from "./code/view"
 import { formatTimeoutLabel } from "./hub-shared"
 import { request } from "./model"
 import { Cap } from "./parts"
@@ -140,14 +141,14 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
       {current ? (
         <section aria-label="Guardrail preview" className="flex flex-col gap-2 rounded-lg bg-muted p-2.5">
           <p>Review what will run. Each case uses a fresh scratch folder. A scratch folder does not prevent a script from reaching other files or the network.</p>
-          <p><strong>Command:</strong> <code className="font-mono">{current.cases[0]?.preview.resolvedCommand}</code></p>
+          <div className="grid grid-cols-[minmax(0,1fr)] gap-1"><strong>Command:</strong><CodeView text={current.cases[0]?.preview.resolvedCommand ?? ""} lang="bash" checkAs="command.sh" showReturns tall /></div>
           <p><strong>Script SHA-256:</strong> <code className="font-mono break-all">{current.cases[0]?.preview.scriptSha256}</code></p>
           <p><strong>Preview SHA-256:</strong> <code className="font-mono break-all">{current.previewHash}</code></p>
           {current.cases.map(({ fixture, preview }) => (
             <div key={fixture.id}>
               <details>
                 <summary className="cursor-pointer">{fixture.name} · {preview.dialect} · {preview.event} · {formatTimeoutLabel(preview.timeoutMs)}</summary>
-                <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap font-mono">{preview.stdinJson}</pre>
+                <div className="mt-1"><CodeView text={preview.stdinJson} lang="json" checkAs={null} /></div>
               </details>
               {preview.warnings.length ? (
                 <ul className="mt-1 list-disc space-y-1 pl-4 text-warning-foreground">

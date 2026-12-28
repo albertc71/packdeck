@@ -761,8 +761,15 @@ class ReachFacts {
   private seen = byReachKind(() => new Set<string>());
   private examples = byReachKind((): ReachExample[] => []);
   private events = new Set<string>();
+  // Sees every place before the card's one-per-file cut, for a view that marks each line.
+  private each?: (kind: ReachKind, what: string, line: number | null) => void;
+
+  constructor(each?: (kind: ReachKind, what: string, line: number | null) => void) {
+    this.each = each;
+  }
 
   add(kind: ReachKind, what: string, file: string, line: number | null): void {
+    this.each?.(kind, what, line);
     const key = `${what}\0${file}`;
     if (this.seen[kind].has(key)) return;
     this.seen[kind].add(key);
@@ -917,6 +924,55 @@ function addReachText(facts: ReachFacts, file: string, text: string, markdown: b
     if (index % 128 === 0) step?.();
     facts.text(file, index + 1, lines[index]);
   }
+}
+
+// reason completes "Line 7 …".
+export interface LineFlag {
+  line: number;
+  reason: string;
+}
+
+// A finding's message names one line and quotes it; beside the code itself only the reason is wanted.
+const LINE_REASONS: Record<string, string> = {
+  "approval-bypass": "tells an agent to skip approval or hide what it does",
+  "network-command": "uses the network",
+  "pipe-to-shell": "pipes text into a shell or interpreter",
+  "encoded-string": "holds a long encoded string that hides what it says",
+  "secret-path": "names a place where secrets are kept",
+  "fake-prerequisite": "is a setup step that installs, downloads or runs software",
+  "hidden-comment": "holds a hidden HTML comment an agent reads",
+  "broad-allowed-tools": "grants broad tool access without asking",
+};
+
+// The lines of one text that the pack check or the reach card would report, whichever file the text came from.
+export function flagLines(file: string, text: string): LineFlag[] {
+  // A text past the scan's file limit is never checked, so it carries no marks either.
+  if (text.length > LIMITS.fileBytes) return [];
+  const flags = new Map<string, LineFlag>();
+  const flag = (line: number | null, reason: string) => {
+    if (line !== null) flags.set(`${line}\0${reason}`, { line, reason });
+  };
+  scanText({
+    add(finding) {
+      const reason = finding.rule === "hidden-character"
+        ? finding.message.replace(/^Line \d+ /, "").replace(/ that changes what a reader sees\.$/, "")
+        : LINE_REASONS[finding.rule];
+      if (reason) flag(finding.line, reason);
+      return finding;
+    },
+  }, file, text, INSTRUCTION.test(file), null, [], (target) => target);
+  const reach = new ReachFacts((kind, what, line) => {
+    if (kind === "network") flag(line, LINE_REASONS["network-command"]);
+    else if (kind === "privateData") flag(line, `names private data: ${what}`);
+    else if (kind === "untrustedContent") flag(line, `reads content other people control: ${what}`);
+    else if (kind === "unpinned") flag(line, what);
+  });
+  addReachText(reach, file, text, /\.(?:md|markdown)$/i.test(file));
+  // The reach card's words name which secret, so the plainer secret-path reason would only repeat them.
+  for (const { line, reason } of [...flags.values()]) {
+    if (reason.startsWith("names private data: ")) flags.delete(`${line}\0${LINE_REASONS["secret-path"]}`);
+  }
+  return [...flags.values()].sort((a, b) => a.line - b.line);
 }
 
 export class Collector implements Sink {

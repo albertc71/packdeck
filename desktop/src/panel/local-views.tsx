@@ -1,6 +1,7 @@
 import * as React from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { CodeView } from "./code/view"
 import { usePanel } from "./panel-state"
 import { routeLabel } from "./send-rule"
 import { Cap } from "./parts"
@@ -164,9 +165,9 @@ export function LocalViews() {
             <b>Turn {literal(proposal.skill)} {proposal.enabled ? "on" : "off"} for {proposal.agent}</b>
             <p><code>{literal(proposal.file)}</code> · <code>{proposal.field}</code></p>
             <span className="text-muted-foreground">Now</span>
-            <pre className="overflow-x-auto rounded border bg-card p-2 whitespace-pre-wrap" aria-label="Before">{proposal.change.before}</pre>
+            <CodeView label="Before" text={proposal.change.before} file={proposal.file} checkAs={null} />
             <span className="text-muted-foreground">After Apply</span>
-            <pre className="overflow-x-auto rounded border bg-card p-2 whitespace-pre-wrap" aria-label="After">{proposal.change.after}</pre>
+            <CodeView label="After" text={proposal.change.after} file={proposal.file} checkAs={null} />
             <div className="flex gap-2">{control("switch", "Apply", item.id)}{control("close", "Cancel", "")}</div>
           </section>}
           {!proposal && control("close", "Close skills", "")}

@@ -5,10 +5,13 @@ import * as React from "react"
 import { Button } from "@/components/ui/button"
 
 import { splitLines, type DiffRow } from "../../../src/line-diff.ts"
+import { codeLines, hiddenPieces, languageOf, type Piece } from "./code/text"
+import { copySource, FlagNotes, Pieces, selectAllWithin, useFlags } from "./code/view"
 
+// The tint alone: the text keeps its syntax colors.
 const SIDE_CLASS = {
-  removed: "bg-warning-soft text-warning-foreground",
-  added: "bg-success-soft text-success-foreground",
+  removed: "bg-warning-soft",
+  added: "bg-success-soft",
   same: "",
 } as const
 
@@ -49,7 +52,7 @@ export function SideBySideWhole({
   return (
     <div className="px-2.5 py-1.5 text-muted-foreground">
       <div>{`Too long to compare line by line, so both sides are shown whole, each ${PAGE} lines at a time. A boxed CRLF is a Windows line ending and a boxed CR a lone carriage return; typed characters are never boxed.`}</div>
-      <div className="grid grid-cols-2 gap-2 font-mono text-xs">
+      <div className="grid grid-cols-2 gap-2 text-foreground">
         {sides.map(({ side, key, label, text, ariaLabel, lines }) => {
           const page = at[side]
           const pages = Math.max(1, Math.ceil(lines.length / PAGE))
@@ -62,10 +65,15 @@ export function SideBySideWhole({
                 <span data-page={key}>{`Page ${page + 1} of ${pages}`}</span>
               </div>
               <div>{`The ${label} ${text.endsWith("\n") || text.endsWith("\r") ? "ends with a" : "has no"} final line break.`}</div>
-              <pre key={page} aria-label={ariaLabel ?? `Whole ${label}`} className="max-h-72 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
+              <pre key={page} aria-label={ariaLabel ?? `Whole ${label}`} tabIndex={0} className="code-box max-h-72 overflow-auto"
+                style={{ "--code-gutter": `${String(lines.length).length}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
                 {lines.slice(page * PAGE, (page + 1) * PAGE).map((line, i) => {
                   const end = line.endsWith("\r\n") ? "CRLF" : line.endsWith("\r") ? "CR" : undefined
-                  return end ? <React.Fragment key={i}>{line.slice(0, end === "CRLF" ? -2 : -1)}<EndingMark end={end} />{"\n"}</React.Fragment> : line
+                  return (
+                    <span key={i} className="code-line" data-n={page * PAGE + i + 1}>
+                      {end ? <><Pieces pieces={hiddenPieces(line.slice(0, end === "CRLF" ? -2 : -1))} /><EndingMark end={end} />{"\n"}</> : <Pieces pieces={hiddenPieces(line)} />}
+                    </span>
+                  )
                 })}
               </pre>
             </div>
@@ -82,15 +90,27 @@ export function SideBySideTable({
   leftHeader,
   rightHeader,
   maxHeightClass = "max-h-72",
+  leftFile,
+  rightFile,
+  checked,
 }: {
   rows: DiffRow[]
   ariaLabel: string
   leftHeader?: string
   rightHeader?: string
   maxHeightClass?: string
+  // The files the sides came from, which name their languages.
+  leftFile: string
+  rightFile: string
+  // The right side is a text the checks read, so its flagged lines are marked.
+  checked?: boolean
 }) {
+  const sides = React.useMemo(() => ({ left: sideOf(rows, "left", leftFile), right: sideOf(rows, "right", rightFile) }), [rows, leftFile, rightFile])
+  const { flags, failed } = useFlags(checked ? rightFile : null, sides.right.text)
+  const flagged = new Set(flags.map((flag) => flag.line))
   return (
-    <div role="table" aria-label={ariaLabel} className={`${maxHeightClass} overflow-auto font-mono text-xs`}>
+    <>
+    <div role="table" aria-label={ariaLabel} tabIndex={0} className={`${maxHeightClass} overflow-auto bg-surface`} onCopy={(event) => copySource(event, "[role=cell]")} onKeyDown={selectAllWithin}>
       {leftHeader !== undefined && rightHeader !== undefined ? (
         <div role="row" className="sticky top-0 grid grid-cols-2 border-b bg-muted/60 px-2 py-1 font-sans text-xs font-medium text-muted-foreground">
           <div role="columnheader" className="truncate">{leftHeader}</div>
@@ -107,15 +127,28 @@ export function SideBySideTable({
               <div
                 role="cell"
                 key={side}
-                className={`flex min-w-0 gap-2 px-2 py-px whitespace-pre-wrap [overflow-wrap:anywhere] ${side === "right" && leftHeader !== undefined ? "border-l" : ""} ${line && row.kind !== "same" && (side === "left") === (row.kind === "removed") ? SIDE_CLASS[row.kind] : ""}`}
+                data-flagged={side === "right" && line && flagged.has(line.n) ? "" : undefined}
+                className={`code-cell flex min-w-0 gap-2 px-2 py-px ${side === "right" && leftHeader !== undefined ? "border-l" : ""} ${line && row.kind !== "same" && (side === "left") === (row.kind === "removed") ? SIDE_CLASS[row.kind] : ""}`}
               >
-                <span className="w-8 shrink-0 text-right text-muted-foreground tabular-nums">{line?.n ?? ""}</span>
-                <span className="min-w-0 flex-1">{line?.text ?? ""}{ending ? <EndingMark end={ending} /> : null}</span>
+                <span className="code-number-cell code-text min-w-8 shrink-0 text-right text-muted-foreground tabular-nums select-none" data-n={line?.n ?? ""} />
+                <span className="code-text min-w-0 flex-1">{line ? <Pieces pieces={sides[side].lines[line.n - 1] ?? []} /> : null}{ending ? <EndingMark end={ending} /> : null}</span>
               </div>
             )
           })}
         </div>
       ))}
     </div>
+    {checked && (flags.length || failed) ? <div className="border-t px-2.5 py-1.5"><FlagNotes flags={flags} failed={failed} /></div> : null}
+    </>
   )
+}
+
+// One side's whole text, colored in one reading so a string or comment that runs over lines keeps its color.
+function sideOf(rows: DiffRow[], side: "left" | "right", file: string): { text: string; lines: Piece[][] } {
+  const text = rows.flatMap((row) => row[side] ? [row[side].text] : []).join("\n")
+  const lines = codeLines(text, languageOf(file, text)).map((pieces) => {
+    const last = pieces.at(-1)
+    return last?.text.endsWith("\n") && last.hidden === undefined ? [...pieces.slice(0, -1), { ...last, text: last.text.slice(0, -1) }] : pieces
+  })
+  return { text, lines }
 }

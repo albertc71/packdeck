@@ -4,10 +4,11 @@ import * as React from "react"
 import { TerminalIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 
+import { CodeView } from "./code/view"
 import { MEDIUM } from "./home-parts"
 import { agentCanDirectToggle, agentIsOn, agentStatusLabel, agentTagKey, canAddAgentToProfile, entityStateLabel } from "./hub-shared"
 import { wordList, type Profile } from "./model"
-import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, PROFILES_UNREAD, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, CopyButton, Doings, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, PROFILES_UNREAD, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 
@@ -52,7 +53,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
         <ReadText text={read?.content} error={state.readerError}>{(content) => (
           <>
             <div className="flex flex-wrap gap-2"><CopyButton key={read!.body} label="Copy prompt" text={read!.body} /><CopyButton key={content} label="Copy whole file" text={content} /></div>
-            <Code testId="agent-raw-prompt">{read!.body.trim() || "This file holds no prompt."}</Code>
+            <AgentPrompt body={read!.body.trim()} content={content} />
           </>
         )}</ReadText>
       </Part>
@@ -79,3 +80,13 @@ export function AgentInspector({ agentId }: { agentId: string }) {
 const SettingsList = ({ settings }: { settings: Array<[string, unknown]> }) => (
   <ul className="grid gap-0.5">{settings.map(([field, value]) => <li key={field} className="font-mono text-xs"><span className="text-muted-foreground">{field}: </span>{setting(value)}</li>)}</ul>
 )
+
+// The prompt, numbered and checked as the lines it holds in its file. A TOML subagent keeps its prompt as a value
+// that the file does not spell line by line, so that one is numbered on its own.
+function AgentPrompt({ body, content }: { body: string; content: string }) {
+  if (!body) return <p>This file holds no prompt.</p>
+  const at = content.indexOf(body)
+  return at < 0
+    ? <CodeView testId="agent-raw-prompt" text={body} lang="markdown" checkAs="prompt.md" />
+    : <CodeView testId="agent-raw-prompt" text={body} lang="markdown" checkAs="prompt.md" checked={content} startLine={content.slice(0, at).split("\n").length} />
+}
