@@ -1584,15 +1584,25 @@ function removeSpanForProperty(
 }
 
 function assertJsoncEditable(text: string, containerPath: string[], serverKey?: string): void {
+  const parsed = parseJsonOrJsonc(text);
+  if (!parsed || !isRecord(parsed.value)) {
+    throw new PackdeckError("top-level JSON/JSONC value is not an editable object");
+  }
   const rootSpan = findObjectSpanJsonc(text, []);
   if (!rootSpan) throw new PackdeckError("top-level JSON/JSONC value is not an editable object");
   if (hasDuplicateKeysInObjectJsonc(text, rootSpan)) {
     throw new PackdeckError("top-level config contains duplicate keys; refusing to edit");
   }
-  const containerSpan = findObjectSpanJsonc(text, containerPath);
-  if (!containerSpan) throw new PackdeckError(`missing ${containerPath.join(".")} object`);
-  if (hasDuplicateKeysInObjectJsonc(text, containerSpan)) {
-    throw new PackdeckError(`${containerPath.join(".")} contains duplicate keys; refusing to edit`);
+  if (containerPath.length > 0) {
+    const containerSpan = findObjectSpanJsonc(text, containerPath);
+    if (!containerSpan) {
+      const parentSpan = findObjectSpanJsonc(text, containerPath.slice(0, -1));
+      const existing = parentSpan ? findPropertyInObjectJsonc(text, parentSpan, containerPath[containerPath.length - 1]) : null;
+      throw new PackdeckError(existing ? `${containerPath.join(".")} is not an object` : `missing ${containerPath.join(".")} object`);
+    }
+    if (hasDuplicateKeysInObjectJsonc(text, containerSpan)) {
+      throw new PackdeckError(`${containerPath.join(".")} contains duplicate keys; refusing to edit`);
+    }
   }
   if (serverKey !== undefined) {
     const entrySpan = findObjectSpanJsonc(text, [...containerPath, serverKey]);
@@ -1904,10 +1914,21 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
       return { enabled: server.enabled !== false, record, rawEntry: server.rawValues, fullHash, nonFlagHash: sha256Text(def.nonFlagCanonical) };
     }
     const containerKey = target.storage === "json-opencode" ? "mcp" : "mcpServers";
+    assertJsoncEditable(raw, []);
+    const rootSpan = findObjectSpanJsonc(raw, [])!;
+    if (
+      enabled &&
+      existingStash?.action === "stash" &&
+      target.storage === "json-mcp-servers" &&
+      !findPropertyInObjectJsonc(raw, rootSpan, containerKey)
+    ) {
+      return null;
+    }
     assertJsoncEditable(raw, [containerKey], target.name);
     const parsed = parseJsonOrJsonc(raw);
     if (!parsed || !isRecord(parsed.value) || !isRecord(parsed.value[containerKey])) return null;
-    const rawEntry = (parsed.value[containerKey] as Record<string, unknown>)[target.name];
+    const container = parsed.value[containerKey] as Record<string, unknown>;
+    const rawEntry = Object.hasOwn(container, target.name) ? container[target.name] : undefined;
     if (!isRecord(rawEntry)) return null;
     const isDisabledFlag = target.storage === "json-opencode" ? rawEntry.enabled === false : rawEntry.disabled === true || rawEntry.enabled === false;
     const record = makeRedactedRecordFromEntry(rawEntry, {
@@ -2290,14 +2311,17 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, plac
       return { kind: "write", nextText: exact };
     }
   }
-  assertJsoncEditable(currentText, stash.containerPath);
-  const object = findObjectSpanJsonc(currentText, stash.containerPath);
-  if (!object) {
-    throw new PackdeckError(`cannot restore ${stash.serverKey}: ${stash.containerPath.join(".")} no longer exists in ${stash.sourceFile}`);
-  }
-  const existing = findPropertyInObjectJsonc(currentText, object, stash.serverKey);
-  if (existing) {
-    throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`);
+  assertJsoncEditable(currentText, []);
+  const root = findObjectSpanJsonc(currentText, [])!;
+  const missingTopContainer =
+    stash.containerPath.length === 1 && !findPropertyInObjectJsonc(currentText, root, stash.containerPath[0]);
+  if (!missingTopContainer) {
+    assertJsoncEditable(currentText, stash.containerPath);
+    const object = findObjectSpanJsonc(currentText, stash.containerPath)!;
+    const existing = findPropertyInObjectJsonc(currentText, object, stash.serverKey);
+    if (existing) {
+      throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`);
+    }
   }
   const entryValue = extractEntryValueFromStash(stash, true);
   if (!stash.serverSnapshot.definitionHash) {
@@ -2305,6 +2329,12 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, plac
   }
   if (definitionHashFromRaw(entryValue, false) !== stash.serverSnapshot.definitionHash) {
     throw new PackdeckError(`MCP server "${stash.serverKey}" backup does not match its recorded definition; leaving file and stash untouched`);
+  }
+  if (missingTopContainer) {
+    return {
+      kind: "write",
+      nextText: setPropertyInObjectJsonc(currentText, [], stash.containerPath[0], { [stash.serverKey]: entryValue }),
+    };
   }
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, stash.containerPath, stash.serverKey, entryValue) };
 }

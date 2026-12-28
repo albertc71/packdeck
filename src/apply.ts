@@ -1061,11 +1061,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           if (made !== undefined ? tomlKeyExists(next, "plugins", made) : entry.pointer === "toml-present:[plugins]" && tableExists(next, "[plugins]")) left.unshift(entry);
         }
       }
-      // Another record's entry is still in the file, or goes back into it below, so the file stays, and what it was before
-      // Packdeck stays known for finishRestore.
+      // Another record's entry is still in the file, or goes back into it below, so the file stays a valid JSON object
+      // when it started empty, and what it was before Packdeck stays known for finishRestore.
       const shared = places.some((file) => sameFile(file, journal.path));
       const earlier = withoutPackdeck(journal, next, options);
-      const original = shared ? earlier ?? next : earlier;
+      const original = shared && (earlier === null || (jsonFileEmpty(next) && !earlier.trim())) ? next : earlier;
       if (grokJournal && original !== read) grokTouched = true;
       const grokSlugs = grokJournal
         ? journal.entries.flatMap((entry) => {
