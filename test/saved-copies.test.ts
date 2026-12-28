@@ -73,6 +73,26 @@ test("a profile's skill stays on for the desktop app until Claude Code's saved c
   assert.deepEqual(snapshot().savedCopies, [], "a plugin Claude Code has turned off loads nowhere");
 });
 
+// The same intents for a skill that is gone from its folder while a profile holds it: taking it out goes through, and the
+// commands name it, not its folder.
+test("a skill that is gone can be taken out of a profile the saved copy still holds it for", (t) => {
+  const { root, engine, install } = library(t);
+  const folder = path.join(root, ".codex", "skills", "notes");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "SKILL.md"), "---\nname: team:notes\ndescription: Team notes.\n---\nNotes.\n");
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:codex", "team:notes");
+  engine.on("Daily");
+  install();
+  fs.rmSync(folder, { recursive: true });
+  engine.scan();
+
+  const { profile, report } = engine.removeFromProfile("Daily", "installed:codex", "team:notes");
+  assert.deepEqual(profile.members, []);
+  assert.ok(report!.effects.some((effect) => effect.startsWith("Grok Build desktop still loads team:notes from Claude Code's saved copy of Daily.")), report!.effects.join("\n"));
+});
+
 test("without the desktop app's folder, no saved copy is read", (t) => {
   const { root, engine, snapshot, install } = library(t);
   const pack = engine.add(matt);

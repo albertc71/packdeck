@@ -1057,14 +1057,14 @@ export function openEngine(options: EngineOptions) {
       }
     }
     if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
-    const previousProfiles = structuredClone(profiles);
     // By copy: a skill one saved copy already lags on can be new to another.
     const behindBefore = new Map(desktopCopies(profiles).map((copy) => [copy.profile, new Set(copy.behind)]));
     profile.members.splice(index, 1);
     const report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     saveProfiles(base, profiles);
-    const packs = loadPacks(options.home);
-    const held = previousProfiles.flatMap((item) => profileSkills(item, packs)).map((skill) => skill.name);
+    // The profiles are saved by now, so naming must not throw as profileSkills does on a pack or skill that is gone. The
+    // removed one may be gone from every pack.
+    const held = [...loadPacks(options.home).flatMap((pack) => pack.skills.map((skill) => skill.name)), ...(skillName === undefined ? [] : [skillName])];
     report.effects.push(...desktopCopies(profiles).flatMap((copy) =>
       renewEffects(copy, skillNamesIn(copy.behind.filter((folder) => !behindBefore.get(copy.profile)?.has(folder)), held))));
     return { profile, report };
