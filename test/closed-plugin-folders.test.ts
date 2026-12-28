@@ -102,7 +102,8 @@ const cannotCheck = (folder: string, agent: string, outcome = "") => `Packdeck c
 // profile's plugin and each copy with every folder in it, the app shows every skill and hook, and names that folder exactly
 // when the duplicate check stops at it or warns of it. Deduplicate then refuses by the same name and changes no file, or,
 // where the check only warns and for a copy it writes again itself, goes through. Each folder is tried closed, listable only
-// and enterable only, with the profile on and off.
+// and enterable only, with the profile on and off. The app and check see every folder before the first successful fix,
+// which removes a skill. The fix is then tried beside every folder that remains.
 for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and any one folder of its plugin closed, the app shows everything and names the folder that stops the duplicate check or hides something from it, and Deduplicate changes nothing when it refuses`, { skip }, (t) => {
   const { home, homes, engine, at, snapshot, requests, files } = daily(t, on, on ? undefined : release);
   const every = [".grok/plugins", ABOVE_ANTIGRAVITY, ...ABOVE_CODEX, ...[GROK, ANTIGRAVITY, OWN, CODEX].filter((folder) => fs.existsSync(at(folder))).flatMap((folder) => folderAndThoseIn(home, folder))];
@@ -159,7 +160,8 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
   };
   const deduplicate = () => requests["packdeck.dedupe"]({ fix: true });
 
-  // The refusals come first, while the fix still has something to write. It takes the folder of one skill out.
+  // All of these come before the first fix that goes through, which takes the folder of one skill out: a refusal has to leave
+  // something unwritten, and that folder has to be tried too.
   const before = files();
   const refused = cases.filter(({ folder, how }) => refuses(folder, how));
   assert.equal(refused.length, on ? 8 : 4);
@@ -171,14 +173,22 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
     });
     assert.deepEqual(files(), before, `files once Deduplicate refused, ${item.folder}, ${item.how}`);
   }
+  const goesOn = cases.filter(({ folder, how }) => !refuses(folder, how));
+  for (const item of goesOn) tryOne(item, () => {});
+  const own = cases.filter(({ folder }) => folder.startsWith(OWN));
+  fs.renameSync(at(ABOVE_CODEX[0]), at("codex-plugins-aside"));
+  for (const item of own) tryOne(item, () => {});
+  fs.renameSync(at("codex-plugins-aside"), at(ABOVE_CODEX[0]));
+  assert.deepEqual(files(), before, "the app and the check write nothing");
   const agentsBefore = tree(home, ".packdeck");
   deduplicate();
   assert.notDeepEqual(tree(home, ".packdeck"), agentsBefore, "with every folder open the fix changes an agent's file");
-  const goesOn = cases.filter(({ folder, how }) => !refuses(folder, how) && fs.existsSync(at(folder)));
-  assert.ok(goesOn.some(({ folder }) => folder.endsWith("/meeting-notes")), "a skill's own folder is tried too");
-  for (const item of goesOn) tryOne(item, () => { deduplicate(); });
+  const takenOut = every.filter((folder) => !fs.existsSync(at(folder)));
+  assert.deepEqual(takenOut, [...on ? [GROK] : [], OWN].map((copy) => `${copy}/skills/sprint-notes`), "the fix goes through beside every other folder");
+  const left = ({ folder }: (typeof cases)[number]) => !takenOut.includes(folder);
+  for (const item of goesOn.filter(left)) tryOne(item, () => { deduplicate(); });
   fs.rmSync(at(ABOVE_CODEX[0]), { recursive: true });
-  for (const item of cases.filter(({ folder }) => folder.startsWith(OWN) && fs.existsSync(at(folder)))) tryOne(item, () => { deduplicate(); });
+  for (const item of own.filter(left)) tryOne(item, () => { deduplicate(); });
 });
 
 // Bounded check of one rule on the real engine: beside each closed copy of a profile's plugin, and beside Antigravity's or
