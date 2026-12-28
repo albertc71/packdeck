@@ -4415,7 +4415,9 @@ function loadedPackHooks(
     if (inSkills) {
       // A caller that neither only shows nor hears of closed folders may be about to write, so it stops there by name.
       if (manifestClosed && !isShowing() && !unopenedPlugins) throw cannotCheckPlugins(harness, manifestClosed);
-      pluginItems.push(...pluginSkillHooks(folder, slug, true, manifestClosed ? null : undefined, (closed) => {
+      // The audit can still identify a retained hook when the manifest directory cannot be opened.
+      const skillManifest = manifestClosed ? null : pluginJson(path.join(folder, ".claude-plugin", "plugin.json"));
+      pluginItems.push(...pluginSkillHooks(folder, slug, true, skillManifest, (closed) => {
         closedSkills.set(closed.path, closed.error);
         hidden.push(closed.path);
       }));
