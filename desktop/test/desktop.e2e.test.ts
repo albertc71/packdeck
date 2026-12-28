@@ -5374,7 +5374,8 @@ test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoe
   await dock.getByRole("button", { name: "Show request", exact: true }).click();
   const request = dock.locator('[aria-label="Request text"]');
   await request.waitFor();
-  const text = await request.innerText();
+  // Each drawn line holds its own line feed, which innerText would double at the line's box.
+  const text = (await request.textContent())!;
   assert.match(text, /^route:grok \| route \| on \| Grok Build: Send a request through this AI$/m);
   assert.doesNotMatch(text, /Write a failing test first/, "no skill file leaves");
   await dock.getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor({ timeout: ROUTES_CHECK_MS });
