@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PREFIX, agentPluginMcpSchema } from "./agent-plugin-format.ts";
+import { AGENT_PLUGIN_MCP_FILE, AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PREFIX, agentPluginMcpSchema } from "./agent-plugin-format.ts";
 import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
@@ -677,6 +677,11 @@ function antigravityLoadKey(folder: string): string {
 
 type ManifestStatus = "checked" | "rejected" | "unknown";
 
+// How an agent that loads the Agent Plugins format reads its mcp.json, checked with codex-cli 0.180.0 (mcp list) and
+// agy 1.6.4 (plugin validate): Codex ("exact") refuses a link, a missing $schema and any field besides mcpServers;
+// Antigravity ("lenient") accepts all three. Claude Code and Grok Build do not load the format.
+type AgentPluginMcpReading = "exact" | "lenient";
+
 function inspectCodexManifest(
   root: string,
   realRoot: string,
@@ -716,6 +721,7 @@ function inspectCodexManifest(
           if (CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS.has(parsed.$schema)) {
             // Codex drops skills, hooks and mcpServers from Agent Plugins root plugin.json (AGENT_PLUGIN_FIELDS).
             return {
+              $schema: parsed.$schema,
               ...(parsed.name !== undefined ? { name: parsed.name } : {}),
               ...(parsed.version !== undefined ? { version: parsed.version } : {}),
               ...(parsed.description !== undefined ? { description: parsed.description } : {}),
@@ -743,7 +749,10 @@ function inspectCodexManifest(
     const fileStatus = checkEntry(filePath, dirPath, "file", `Skipped symlink outside boundary: ${rel}`);
     if (fileStatus === "absent") continue;
     if (fileStatus === "stop") return null;
-    return safeReadJson(filePath, realRoot, warnings, rel);
+    const legacy = safeReadJson(filePath, realRoot, warnings, rel);
+    // Codex loads the Agent Plugins format from a root plugin.json alone, so a $schema here must not bring in mcp.json.
+    if (legacy) delete legacy.$schema;
+    return legacy;
   }
   return null;
 }
@@ -860,6 +869,7 @@ function inspectPluginDirectory(
     initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
     manifestOrder?: readonly string[];
     readManifest?: typeof inspectCodexManifest;
+    agentPluginMcp?: AgentPluginMcpReading;
   } = {},
 ): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
   const rootProbe = probeLstat(installPath);
@@ -903,7 +913,7 @@ function inspectPluginDirectory(
     : options.readManifest
       ? { manifest: options.readManifest(installPath, realRoot, warnings, tracker.record), status: undefined }
       : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
-  const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
+  const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker, options.agentPluginMcp);
 
   const finalized = tracker.finalize();
   for (const item of finalized) warnings.push(item.warning);
@@ -922,6 +932,7 @@ function inspectPluginParts(
   manifest: Record<string, unknown> | null,
   warnings: string[],
   tracker: ReturnType<typeof createUnopenedTracker>,
+  agentPluginMcp?: AgentPluginMcpReading,
 ): NativePluginParts {
   const parts = EMPTY_PARTS();
   const readPluginJson = (file: string, rel: string, seen?: Set<string>): Record<string, unknown> | null => {
@@ -1137,6 +1148,22 @@ function inspectPluginParts(
     if (!probeLstat(file).ok) continue;
     const parsed = readPluginJson(file, rel, seenMcpFiles);
     if (parsed) collectMcpNames(parsed, mcpNames);
+  }
+  const portableSchema = agentPluginMcp && manifest ? agentPluginMcpSchema(manifest) : null;
+  const portableFile = path.join(installPath, AGENT_PLUGIN_MCP_FILE);
+  const portableProbe = probeLstat(portableFile);
+  if (portableSchema && portableProbe.ok) {
+    const exact = agentPluginMcp === "exact";
+    if (portableProbe.stat.isSymbolicLink() ? exact : !portableProbe.stat.isFile()) {
+      warnings.push(`Skipped ${AGENT_PLUGIN_MCP_FILE}: it is not a regular file`);
+    } else {
+      const parsed = readPluginJson(portableFile, AGENT_PLUGIN_MCP_FILE, seenMcpFiles);
+      const fits = parsed && isRecord(parsed.mcpServers)
+        && (parsed.$schema === portableSchema || (!exact && parsed.$schema === undefined))
+        && (!exact || Object.keys(parsed).every((key) => key === "$schema" || key === "mcpServers"));
+      if (fits) collectMcpNames(parsed, mcpNames);
+      else if (parsed) warnings.push(`Skipped ${AGENT_PLUGIN_MCP_FILE}: it does not fit ${portableSchema}`);
+    }
   }
   if (manifest?.mcpServers) {
     if (isRecord(manifest.mcpServers)) {
@@ -1590,6 +1617,7 @@ function scanCodexPlugins(
     if (cached) {
       const inspected = inspectPluginDirectory(cached.installPath, warnings, {
         readManifest: inspectCodexManifest,
+        agentPluginMcp: "exact",
         ...(cached.versionsError ? { initialUnopened: [{ folder: cached.installPath, error: cached.versionsError }] } : {}),
       });
       manifest = inspected.manifest;
@@ -1898,7 +1926,7 @@ function scanAntigravityPlugins(
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
     let manifestStatus: ManifestStatus | undefined;
     if (folder) {
-      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: ANTIGRAVITY_MANIFEST_ORDER });
+      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: ANTIGRAVITY_MANIFEST_ORDER, agentPluginMcp: "lenient" });
       manifest = inspected.manifest;
       manifestStatus = inspected.manifestStatus;
       parts = inspected.parts;
