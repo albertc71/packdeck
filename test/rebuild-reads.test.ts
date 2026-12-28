@@ -348,13 +348,14 @@ for (const [layout, options] of Object.entries(LAYOUTS)) {
     if (!canLinkFiles(t, home)) return;
     const targets = new Map<string, string>();
     await inBatches((file) => {
-      const target = path.join(elsewhere, `group-${Math.floor(made / 8)}`, `${made++}-${path.basename(file)}`);
+      const target = path.join(elsewhere, `group-${Math.floor(made / 32)}`, `${made++}-${path.basename(file)}`);
       put(target, "kept elsewhere");
       targets.set(file, target);
       fs.rmSync(file);
       fs.symlinkSync(target, file);
     }, "linked");
     watcher.refresh();
+    assert.equal(watcher.isLimited(), false, "link targets fit within the watcher limit");
     await delay(4 * DEBOUNCE_MS);
     await inBatches((file) => ways.replaced(targets.get(file)!), "replaced where its link leads");
   });

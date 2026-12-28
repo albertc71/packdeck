@@ -9,10 +9,10 @@ import { MAX_PENDING_PATHS, type FsChangeEvent } from "../desktop/src/requests.t
 import { changesTrayMenu, createTrayController, createTrayFollower } from "../desktop/src/tray.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-function setup(t: TestContext) {
+function setup(t: TestContext, otherCount = 2) {
   const dir = scratchFolder(t, "packdeck-watcher-incomplete-");
   const profiles = path.join(dir, "profiles.json");
-  const others = Array.from({ length: MAX_PENDING_PATHS }, (_, i) => path.join(dir, `settings-${i}.json`));
+  const others = Array.from({ length: otherCount }, (_, i) => path.join(dir, `settings-${i}.json`));
   const writeProfiles = (name: string) => fs.writeFileSync(profiles, JSON.stringify([{ name, on: true }]));
   writeProfiles("Daily");
   for (const file of others) fs.writeFileSync(file, "{}");
@@ -58,6 +58,7 @@ test("bounded check: a nameless folder report keeps the hidden tray right when a
     fixture.callback("change", form === "null" ? null : path.basename(fixture.dir));
     await fixture.waitForEvents(1);
     assert.deepEqual(fixture.tray.snapshot?.profiles, [{ name: "Review", on: true }]);
+    assert.ok(fixture.events[0]!.paths.length < MAX_PENDING_PATHS);
     assert.ok(fixture.events[0]!.paths.includes(fixture.profiles));
     fixture.writeProfiles("Daily");
     fixture.callback("change", path.basename(fixture.profiles));
@@ -71,7 +72,7 @@ test("bounded check: a nameless folder report keeps the hidden tray right when a
 });
 
 test("a full path report forgets unreported files before a profile changes back", async (t) => {
-  const fixture = setup(t);
+  const fixture = setup(t, MAX_PENDING_PATHS);
   fixture.writeProfiles("Review");
   for (const file of fixture.others) {
     fs.writeFileSync(file, '{"env":{}}');
