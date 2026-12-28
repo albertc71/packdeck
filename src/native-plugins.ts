@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PREFIX } from "./agent-plugin-format.ts";
+import { AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PREFIX, agentPluginMcpSchema } from "./agent-plugin-format.ts";
 import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
@@ -594,8 +594,9 @@ const MANIFEST_ORDER = [".claude-plugin/plugin.json", "plugin.json"];
 // MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build): Grok Build uses the first of these that
 // is a file and reads no other manifest, so a plugin with only a Codex manifest goes by its folder's name.
 const GROK_MANIFEST_ORDER = ["plugin.json", ".grok-plugin/plugin.json", ".claude-plugin/plugin.json"];
-// Checked with agy 1.6.4 (plugin validate and plugin list): Antigravity uses these three in order and ignores
-// .claude-plugin, .codex-plugin, .grok-plugin and .cursor-plugin.
+// Checked with agy 1.6.4 (plugin validate and the skills a new session offers): Antigravity uses these three in order and
+// ignores .claude-plugin, .codex-plugin, .grok-plugin and .cursor-plugin. The first entry with the file's name decides:
+// when it is a folder or a link to nothing, agy loads nothing from the plugin, although plugin list still shows it.
 const ANTIGRAVITY_MANIFEST_ORDER = [".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"];
 // DISCOVERABLE_PLUGIN_MANIFEST_PATHS in codex-rs/exec-server-protocol/src/protocol.rs (openai/codex) and
 // find_plugin_manifest_path in codex-rs/utils/plugins/src/plugin_namespace.rs, checked with codex-cli 0.180.0.
@@ -619,6 +620,59 @@ function validGrokFields(text: string, fields = GROK_FIELDS): boolean {
     } else if (!wellFormedJsonStrings(text, span)) return false;
   }
   return true;
+}
+
+// The JSON agy 1.6.4 takes beyond the standard: a leading byte order mark, comments that are closed (a line comment by a
+// newline), one trailing comma after a value, and null for an empty manifest. Text it refuses stays invalid here.
+function antigravityJson(text: string): string {
+  const out: string[] = [];
+  let before = "";
+  let last = "";
+  let lastAt = -1;
+  for (let at = text.startsWith("\uFEFF") ? 1 : 0; at < text.length;) {
+    let end = at + 1;
+    if (text[at] === "/" && (text[end] === "/" || text[end] === "*")) {
+      const close = text[end] === "/" ? "\n" : "*/";
+      const closedAt = text.indexOf(close, at + 2);
+      if (closedAt < 0) return text;
+      out.push(" ");
+      at = closedAt + close.length;
+      continue;
+    }
+    if (text[at] === '"') {
+      while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      end += 1;
+    }
+    const token = text.slice(at, end);
+    if ((token === "}" || token === "]") && last === "," && !["{", "[", ","].includes(before)) out[lastAt] = "";
+    if (!" \t\r\n".includes(token)) [before, last, lastAt] = [last, token, out.length];
+    out.push(token);
+    at = end;
+  }
+  const json = out.join("");
+  return /^[ \t\r\n]*null[ \t\r\n]*$/.test(json) ? "{}" : json;
+}
+
+// The fields whose wrong type makes agy 1.6.4 skip the whole plugin. It takes any value in every other field.
+function antigravityManifestFault(manifest: Record<string, unknown>): string | null {
+  const isText = (value: unknown) => value === null || typeof value === "string";
+  const isTexts = (value: unknown) => value === null || (Array.isArray(value) && value.every(isText));
+  const accepts: Record<string, (value: unknown) => boolean> = {
+    name: isText, version: isText, description: isText, displayName: isText, display_name: isText, logo: isText,
+    disabled: (value) => value === null || typeof value === "boolean",
+    skills: (value) => isText(value) || isTexts(value),
+    suggestedPrompts: isTexts, suggested_prompts: isTexts,
+  };
+  const wrong = Object.keys(accepts).find((field) => Object.hasOwn(manifest, field) && !accepts[field](manifest[field]));
+  if (wrong) return `wrong type of value in "${wrong}"`;
+  const schema = manifest.$schema;
+  return typeof schema === "string" && schema.startsWith(AGENT_PLUGIN_SCHEMA_PREFIX) && schema.endsWith("/plugin.schema.json")
+    && !agentPluginMcpSchema(manifest) ? "unsupported Agent Plugins version" : null;
+}
+
+// agy 1.6.4 goes through plugin folders by their URL-escaped path, so review-1.0/ comes before review/.
+function antigravityLoadKey(folder: string): string {
+  return `${encodeURI(folder.toWellFormed()).replace(/[!#'()*?]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}/`;
 }
 
 type ManifestStatus = "checked" | "rejected" | "unknown";
@@ -701,8 +755,10 @@ function inspectManifestAt(
   recordUnopened: UnopenedRecorder,
   order: readonly string[],
 ): { manifest: Record<string, unknown> | null; status: ManifestStatus } {
-  // A later manifest can still supply display metadata, but cannot establish Grok's identity if we skipped an earlier one.
-  let skipped = false;
+  const antigravity = order === ANTIGRAVITY_MANIFEST_ORDER;
+  // A later manifest can still supply display metadata, but an earlier one we skipped, or one Antigravity stops at, settles
+  // whether the agent loads the plugin.
+  let settled: ManifestStatus | undefined;
   const candidates = order.map((rel) => {
     const [first, ...rest] = rel.split("/");
     return { dir: rest.length > 0 ? first : undefined, file: path.join(root, first, ...rest), rel };
@@ -712,53 +768,73 @@ function inspectManifestAt(
       const dirPath = path.join(root, candidate.dir);
       const dirProbe = probeLstat(dirPath);
       if (!dirProbe.ok) {
-        if (!dirProbe.gone) skipped = true;
+        if (!dirProbe.gone) settled ??= "unknown";
         continue;
       }
       const dirResolved = resolveWithinPlugin(dirPath, root, realRoot);
       if (dirResolved.status === "closed") {
-        skipped = true;
+        settled ??= "unknown";
         recordUnopened(dirResolved.folder, dirResolved.error);
         continue;
       }
       if (dirResolved.status === "outside") {
-        skipped = true;
+        settled ??= "unknown";
         warnings.push(`Skipped ${candidate.dir}/ symlink outside plugin root`);
         continue;
       }
       if (dirResolved.status !== "inside") continue;
     }
+    if (antigravity) {
+      // agy matches the file's name in any letter case, also on a disk that tells the cases apart.
+      const folder = path.dirname(candidate.file);
+      try {
+        const name = fs.readdirSync(folder).filter((entry) => entry.toLowerCase() === "plugin.json").sort()[0];
+        if (!name) continue;
+        candidate.file = path.join(folder, name);
+        candidate.rel = candidate.dir ? `${candidate.dir}/${name}` : name;
+      } catch (error) {
+        if (!isGone(error)) {
+          settled ??= "unknown";
+          recordUnopened(folder, error as NodeJS.ErrnoException);
+        }
+        continue;
+      }
+    }
     const fileProbe = probeLstat(candidate.file);
     if (!fileProbe.ok) {
       if (!fileProbe.gone) {
-        skipped = true;
+        settled ??= "unknown";
         if (candidate.dir) recordUnopened(path.dirname(candidate.file), fileProbe.error);
       }
       continue;
     }
     const resolved = resolveWithinPlugin(candidate.file, root, realRoot);
-    if (resolved.status === "closed" || resolved.status === "outside") skipped = true;
+    if (resolved.status === "closed" || resolved.status === "outside") settled ??= "unknown";
     if (resolved.status === "closed") {
       recordUnopened(resolved.folder, resolved.error);
       continue;
     }
     if (resolved.status !== "inside") {
       if (resolved.status === "outside") warnings.push(`Skipped symlink outside boundary: ${candidate.rel}`);
+      else if (antigravity) settled ??= "rejected";
       continue;
     }
     const found = safeLstat(resolved.realPath);
-    if (found && !found.isFile()) continue;
+    if (found && !found.isFile()) {
+      if (antigravity) settled ??= "rejected";
+      continue;
+    }
     const bytes = safeReadBytes(candidate.file, realRoot, MAX_JSON_BYTES, warnings, candidate.rel);
-    if (!bytes) return { manifest: null, status: "unknown" };
+    if (!bytes) return { manifest: null, status: settled ?? "unknown" };
     const text = bytes.toString("utf8");
-    let manifest = parseJsonRecord(text, warnings, candidate.rel);
+    let manifest = parseJsonRecord(antigravity ? antigravityJson(text) : text, warnings, candidate.rel);
     if (manifest && order === GROK_MANIFEST_ORDER && (!isUtf8(bytes) || !validGrokFields(text))) {
       warnings.push(`Invalid text or duplicate field in ${candidate.rel}`);
       manifest = null;
     }
-    return { manifest, status: skipped ? "unknown" : manifest ? "checked" : "rejected" };
+    return { manifest, status: settled ?? (manifest ? "checked" : "rejected") };
   }
-  return { manifest: null, status: skipped ? "unknown" : "checked" };
+  return { manifest: null, status: settled ?? "checked" };
 }
 
 function resolveManifestSubpath(
@@ -1811,16 +1887,20 @@ function scanAntigravityPlugins(
   const folderMap = folders.directPlugins(pluginsDir, geminiHome, "skipped plugins symlink outside Gemini config home");
 
   const allIds = new Set<string>([...Object.keys(configPlugins), ...folderMap.keys()]);
-  for (const pluginId of [...allIds].sort((a, b) => a.localeCompare(b))) {
+  const loadOrder = [...allIds].map((pluginId) => ({ pluginId, key: antigravityLoadKey(pluginId) })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const loadedNames = new Set<string>();
+  for (const { pluginId } of loadOrder) {
     const warnings: string[] = [];
     const folder = folderMap.get(pluginId) ?? null;
     const rawSetting = Object.hasOwn(configPlugins, pluginId) ? configPlugins[pluginId] : undefined;
     let manifest: Record<string, unknown> | null = null;
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
+    let manifestStatus: ManifestStatus | undefined;
     if (folder) {
       const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: ANTIGRAVITY_MANIFEST_ORDER });
       manifest = inspected.manifest;
+      manifestStatus = inspected.manifestStatus;
       parts = inspected.parts;
       unopenedFolders = inspected.unopenedFolders;
     } else if (rawSetting !== undefined && !folders.blocked.has(pluginsDir)) {
@@ -1829,7 +1909,14 @@ function scanAntigravityPlugins(
 
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Present in Antigravity plugins folder";
-    if (configUnread) {
+    const fault = manifest && manifestStatus === "checked" ? antigravityManifestFault(manifest) : null;
+    if (manifestStatus === "checked" && !manifest) {
+      stateKind = "off";
+      stateDetail = "No Antigravity plugin manifest in this folder";
+    } else if (manifestStatus === "rejected" || fault) {
+      stateKind = "off";
+      stateDetail = `Antigravity rejects this plugin manifest${fault ? ` (${fault})` : ""}`;
+    } else if (configUnread) {
       stateDetail = configJson ? "Could not read config.json plugins" : "Could not read config.json";
     } else if (rawSetting === true || (isRecord(rawSetting) && rawSetting.enabled === true)) {
       stateKind = "on";
@@ -1843,6 +1930,21 @@ function scanAntigravityPlugins(
     } else if (folder) {
       stateKind = "on";
       stateDetail = "Present in plugins folder (no explicit disable in config.json)";
+    }
+    if (folder && stateKind === "on") {
+      const loadedName = typeof manifest?.name === "string" && manifest.name ? manifest.name : pluginId;
+      if (manifestStatus !== "checked") {
+        stateKind = "unknown";
+        stateDetail = "Could not verify the plugin manifest or folder";
+      } else if (manifest?.disabled === true && !(isRecord(rawSetting) && rawSetting.enabled === true)) {
+        stateKind = "off";
+        stateDetail = "Disabled in the plugin's own manifest";
+      } else if (loadedNames.has(loadedName)) {
+        stateKind = "off";
+        stateDetail = "Antigravity uses an earlier copy of this plugin";
+      } else {
+        loadedNames.add(loadedName);
+      }
     }
 
     const isOwned = folder ? ownedCopies.has(normalizeKeyPath(folder)) : false;

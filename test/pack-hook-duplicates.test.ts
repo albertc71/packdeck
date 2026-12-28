@@ -25,8 +25,11 @@ import { scratchFolder } from "./scratch-folder.ts";
 const ROOT = "${CLAUDE_PLUGIN_ROOT}";
 type Hook = { event?: string; matcher?: string; command: string };
 type Agent = "claude" | "codex" | "antigravity" | "grok";
-// The events Packdeck knows Codex has.
-const codexSupported = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
+// Independent of the writer and duplicate matcher: HOOK_EVENT_NAMES in the Codex source (codex-rs/hooks/src/lib.rs).
+const codexSupported = new Set([
+  "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact",
+  "SessionStart", "SessionEnd", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt",
+]);
 
 function write(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1431,8 +1434,9 @@ test("Antigravity hook deduplication respects enabled: false groups and preserve
 // Rule: beside an active hook in Antigravity's settings with the same event, command and Antigravity matcher, an
 // approved pack hook is marked as a duplicate in Antigravity exactly when its event is one of Antigravity's four
 // events (PreToolUse, PostToolUse, SessionStart, Stop), and never for any event Antigravity lacks; other agents keep
-// matching the pack's event as before.
-test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity exactly for Antigravity's four events and never for events Antigravity lacks (19 events, 3 Antigravity settings layouts, with and without a plugin copy and sibling agents)", (t) => {
+// matching the pack's event as before. A settings hook under a snake-case name is not active, since Antigravity ignores
+// a name with an underscore: of the 19 names it runs only stop.
+test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity exactly for Antigravity's four events and never for events Antigravity lacks or snake-case names it ignores (19 events, 3 Antigravity settings layouts, with and without a plugin copy and sibling agents)", (t) => {
   const supported = new Set(["PreToolUse", "PostToolUse", "SessionStart", "Stop"]);
   const events: { event: string; snake: string; agyEvent?: string; matcher?: string; agyMatcher?: string }[] = [
     { event: "PreToolUse", snake: "pre_tool_use", matcher: "Bash", agyMatcher: "run_command" },
@@ -1523,7 +1527,7 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
         const packHook = packs.find((item) => item.rawEvent === event)!;
         const ownHook = installed.find((item) => item.command === `echo evt-${event}`)!;
         assert.equal(ownHook.states[0].status, "on", `settings hook state: ${where}`);
-        if (supported.has(event)) {
+        if (layout === "named-group-snake" ? event === "Stop" : supported.has(event)) {
           const expectedStatus = withCopy ? "active-duplicate" : "inactive-duplicate";
           assert.deepEqual(
             [packHook.duplicateStatus.status, packHook.duplicateStatus.harnesses, packHook.duplicateStatus.hookIds],
@@ -1601,18 +1605,20 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
   assert.equal(checked, 2 * 3 * events.length + 2 * events.length);
 });
 
-// Intent: the Hooks list, the Inspector and packdeck hooks never say a pack's hook is already active in Codex when its
-// event is one Packdeck knows Codex does not have.
-// Rule: beside the same active hook in settings Codex loads, an approved pack hook is marked as a duplicate in Codex, and
-// its mark names Codex's own hook, exactly when Codex has the pack hook's event. Other agents keep their marks.
-test("bounded check: a pack's hook is marked as active in Codex exactly on the events Codex has (19 events, 3 places for the settings hooks, profile on and off)", (t) => {
+// Intent (docs/plugin-parts.md and README.md): only approved hooks on Codex events go in its plugin. The duplicate
+// mark must agree with that event list and name the matching settings hook, without dropping other agents' matches.
+test("bounded check: a pack's hook is written and marked as a duplicate in Codex exactly on the events Codex has (3 places for the settings hooks, profile on and off)", (t) => {
   // BeforeTool and AfterTool are shown as PreToolUse and PostToolUse, and Pretooluse is compared as PreToolUse, so each
   // reads like an event Codex has, though Packdeck writes none of them for Codex.
   const events = [...codexSupported, "Notification", "PostToolUseFailure", "PreInvocation", "PostInvocation", "CustomEvent", "BeforeTool", "AfterTool", "Pretooluse"];
-  const { homes, panel, add, allowAll, profileOn, list } = open(t);
+  const { homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
   add("guard", events.map((event) => ({ event, command: `echo on-${event}` })));
-  allowAll();
+  const file = path.join(plugin, "hooks", "codex-hooks.json");
+  const written = () => fs.existsSync(file) ? Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).hooks).sort() : [];
   profileOn();
+  assert.deepEqual(written(), [], "no Codex hooks before approval");
+  allowAll();
+  assert.deepEqual(written(), [...codexSupported].sort(), "Codex plugin events after approval");
   const settings = declared(events.map((event) => ({ event: event === "Pretooluse" ? "PreToolUse" : event, command: `echo on-${event}` })));
   const claude = path.join(homes.claude, "settings.json"), codex = path.join(homes.codex, "hooks.json"), shared = path.join(homes.userHome!, ".agents", "hooks.json");
   const places: Record<string, { files: string[]; others: Agent[] }> = {
@@ -1650,7 +1656,7 @@ test("bounded check: a pack's hook is marked as active in Codex exactly on the e
       for (const file of files) fs.rmSync(file);
     }
   }
-  assert.equal(checked, 19 * 3 * 2);
+  assert.equal(checked, events.length * 3 * 2);
 });
 
 // Intent: packdeck dedupe counts a hook as loaded twice only where the agent loads both copies (README.md, Agents and
@@ -1721,6 +1727,136 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
     const { status: exit, stdout, stderr } = check();
     assert.equal(exit, status, `${event}: ${stdout}${stderr}`);
     assert.match(stdout, new RegExp(`^Active duplicates: ${count}$`, "m"));
+  }
+});
+
+// Intent: Packdeck counts a hook in Antigravity's own hooks.json or in a plugin copy as running only when Antigravity
+// accepts the way its event name is written. It counted pre_tool_use, which Antigravity ignores, so it called a guard
+// active that never ran, and left a pack's guard out of the plugin for it.
+// Rule: a hook there counts as running exactly when Antigravity accepts how its event name is written.
+// A session of agy 1.6.4 held each spelling in its settings and in a copy, both in Antigravity's own form, and in an
+// Agent Plugins 1.1.0 copy. The first two ran the same ones. Each table lists the spellings by the event they name.
+const antigravityRan = {
+  PreToolUse: ["PreToolUse", "pretooluse", "PRETOOLUSE", "preToolUse", "Pretooluse", "pReToOlUsE"],
+  PostToolUse: ["PostToolUse", "posttooluse", "POSTTOOLUSE", "postToolUse"],
+  SessionStart: ["SessionStart", "sessionstart", "SESSIONSTART", "sessionStart"],
+  Stop: ["Stop", "stop", "STOP", "sTOP"],
+  PreInvocation: ["PreInvocation", "preinvocation", "PREINVOCATION", "preInvocation"],
+  PostInvocation: ["PostInvocation", "postinvocation", "POSTINVOCATION", "postInvocation"],
+};
+const antigravityIgnored = {
+  PreToolUse: ["pre_tool_use", "Pre_Tool_Use", "pre-tool-use", "Pre-Tool-Use", "pre tool use", " PreToolUse", "PreToolUse ", "PreToolUse\t", "PreTool_Use"],
+  PostToolUse: ["post_tool_use", "post-tool-use"],
+  SessionStart: ["session_start", "session-start", " SessionStart"],
+  Stop: ["st_op", "s-top", "Stop ", " stop"],
+  PreInvocation: ["pre_invocation", "pre-invocation"],
+  PostInvocation: ["post_invocation", "post-invocation"],
+  UserPromptSubmit: ["UserPromptSubmit", "userpromptsubmit", "user_prompt_submit"],
+};
+const agentPluginsRan = ["PreToolUse", "PostToolUse", "SessionStart", "Stop", "UserPromptSubmit"];
+// Each hook has a command and, in Antigravity's own form, a group of its own, so none replaces or pairs with another's.
+const antigravitySpellings = [antigravityRan, antigravityIgnored].flatMap((table) => Object.entries(table).flatMap(([event, spellings]) =>
+  spellings.map((spelling) => ({ event, spelling, ran: table === antigravityRan })))).map((item, index) => ({ ...item, word: `case-${index}`, tool: /ToolUse$/.test(item.event) }));
+type Spelled = (typeof antigravitySpellings)[number];
+// The event name a place gives a hook: as spelled in the table, or the exact one.
+type EventName = (item: Spelled) => string;
+const asSpelled: EventName = ({ spelling }) => spelling, exactly: EventName = ({ event }) => event;
+const antigravityGroups = (name: EventName, matcher: { matcher?: string } = { matcher: "run_command" }) => JSON.stringify(Object.fromEntries(antigravitySpellings.map((item) => {
+  const hook = { type: "command", command: `echo ${item.word}` };
+  return [`by-hand-${item.word}`, { [name(item)]: [item.tool ? { ...matcher, hooks: [hook] } : hook] }];
+})));
+// The settings holding each hook twice: under the exact name, and as spelled.
+const antigravityTwice = JSON.stringify({ ...JSON.parse(antigravityGroups(exactly)), ...Object.fromEntries(Object.entries(JSON.parse(antigravityGroups(asSpelled))).map(([group, hooks]) => [`${group}-again`, hooks])) });
+const spellingsOf = (items: Spelled[]) => items.map(({ spelling }) => spelling).sort();
+const rowsOf = <Row extends { command?: string }>(rows: Row[], { word }: Spelled) => rows.filter(({ command }) => command?.endsWith(` ${word}`));
+// Beside a plugin copy or a pack's hook, the Hooks list compares only the four events Packdeck writes for Antigravity.
+const comparedSpellings = antigravitySpellings.filter(({ event }) => ["PreToolUse", "PostToolUse", "SessionStart", "Stop"].includes(event));
+
+test("bounded check: dedupe and the Hooks list count a hook in two of Antigravity's places exactly when Antigravity runs its event as each place spells it (51 spellings, 7 pairs of places)", (t) => {
+  assert.equal(antigravitySpellings.length, 51);
+  const { homes, panel, list } = open(t);
+  for (const name of ["Work", "Home"]) panel["packdeck.profile.create"]({ name });
+  const settingsFile = path.join(homes.gemini, "hooks.json"), plugins = path.join(homes.gemini, "plugins");
+  const copy = (slug: string, hooks: string, manifest = {}) => {
+    write(path.join(plugins, slug, "plugin.json"), JSON.stringify({ name: slug, ...manifest }));
+    write(path.join(plugins, slug, "hooks.json"), hooks);
+  };
+  const both = (settings: EventName, inCopy: EventName) => () => { write(settingsFile, antigravityGroups(settings)); copy("pd-work", antigravityGroups(inCopy)); };
+  const schemaOf = (file: string) => ({ $schema: `https://agent-plugins.org/schemas/1.1.0/${file}.schema.json` });
+  const agentPlugins = (slug: string, name: EventName) => {
+    const hooks: Record<string, unknown[]> = {};
+    for (const item of antigravitySpellings) (hooks[name(item)] ??= []).push({ command: "echo", args: [item.word] });
+    copy(slug, JSON.stringify({ ...schemaOf("hooks"), hooks }), schemaOf("plugin"));
+  };
+  // The Agent Plugins form has no matcher, so the settings hook beside it has none either.
+  const besideAgentPlugins = (settings: EventName, inCopy: EventName) => () => { write(settingsFile, antigravityGroups(settings, {})); agentPlugins("pd-work", inCopy); };
+  const pairs: Record<string, { place: () => void; runs: (item: Spelled) => boolean; compared?: Spelled[] }> = {
+    "settings as spelled and with the exact name": { place: () => write(settingsFile, antigravityTwice), runs: ({ ran }) => ran, compared: antigravitySpellings },
+    "settings as spelled, a copy with the exact name": { place: both(asSpelled, exactly), runs: ({ ran }) => ran },
+    "settings with the exact name, a copy as spelled": { place: both(exactly, asSpelled), runs: ({ ran }) => ran },
+    "settings and a copy as spelled": { place: both(asSpelled, asSpelled), runs: ({ ran }) => ran },
+    "settings as spelled, an Agent Plugins copy with the exact name": { place: besideAgentPlugins(asSpelled, exactly), runs: ({ event, ran }) => ran && agentPluginsRan.includes(event) },
+    "settings with the exact name, an Agent Plugins copy as spelled": { place: besideAgentPlugins(exactly, asSpelled), runs: ({ event, spelling }) => event in antigravityRan && agentPluginsRan.includes(spelling) },
+    "an Agent Plugins copy as spelled, one with the exact name": { place: () => { agentPlugins("pd-work", asSpelled); agentPlugins("pd-home", exactly); }, runs: ({ spelling }) => agentPluginsRan.includes(spelling) },
+  };
+  for (const [name, { place, runs, compared = comparedSpellings }] of Object.entries(pairs)) {
+    for (const file of [settingsFile, plugins]) fs.rmSync(file, { recursive: true, force: true });
+    place();
+    const found = panel["packdeck.dedupe"]({}).activeDuplicates.map((item) => `${item.harness} ${item.kind} ${item.name.split(" ").at(-1)}`).sort();
+    assert.deepEqual(found, antigravitySpellings.filter(runs).map(({ word }) => `antigravity hook ${word}`).sort(), `dedupe: ${name}`);
+    if (!fs.existsSync(settingsFile)) continue;
+    const rows = list("installed");
+    for (const item of compared) {
+      assert.deepEqual([...new Set(rowsOf(rows, item).map(({ duplicateStatus }) => duplicateStatus.status))], [runs(item) ? "active-duplicate" : "unique"], `the Hooks list: ${JSON.stringify(item.spelling)}, ${name}`);
+    }
+  }
+
+  // Other agents read ~/.agents/hooks.json too, and a name only Antigravity ignores keeps their mark.
+  for (const file of [settingsFile, plugins]) fs.rmSync(file, { recursive: true, force: true });
+  const shared = Object.fromEntries(antigravitySpellings.map(({ spelling, word }) => [spelling, ["", ""].map(() => ({ hooks: [{ type: "command", command: `echo ${word}` }] }))]));
+  write(path.join(homes.agents, "hooks.json"), JSON.stringify({ hooks: shared }));
+  const rows = list("installed");
+  for (const item of antigravitySpellings) {
+    const marked = rowsOf(rows, item).map(({ duplicateStatus: { harnesses = [] } }) => [harnesses.includes("claude"), harnesses.includes("antigravity")]);
+    assert.deepEqual(marked, [[true, item.ran], [true, item.ran]], `~/.agents/hooks.json, Claude Code then Antigravity: ${JSON.stringify(item.spelling)}`);
+  }
+});
+
+test("bounded check: a pack's hook is active twice in Antigravity, and is left out of the profile's plugin, exactly when Antigravity runs the event as its settings or the copy spells it (36 spellings)", (t) => {
+  assert.equal(comparedSpellings.length, 36);
+  const { homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+  add("guard", comparedSpellings.map(({ event, tool, word }) => ({ event, ...(tool ? { matcher: "Bash" } : {}), command: `echo ${word}` })));
+  allowAll();
+  profileOn();
+  // A pack's hook has its id as its group's name in the plugin.
+  const byId = new Map(list("library").map(({ id, command }) => [id, comparedSpellings.find(({ word }) => command!.endsWith(` ${word}`))!]));
+  const written = () => JSON.parse(fs.readFileSync(path.join(plugin, "hooks.json"), "utf8")) as Record<string, Record<string, unknown>>;
+  const spellingsIn = (hooks: object) => spellingsOf(Object.keys(hooks).map((id) => byId.get(id)!));
+  const whole = written();
+  assert.deepEqual(spellingsIn(whole), spellingsOf(comparedSpellings));
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const places = [
+    { where: "the copy", settings: exactly, inCopy: asSpelled, ignored: ["inactive-duplicate", "unique"] },
+    { where: "settings", settings: asSpelled, inCopy: exactly, ignored: ["unique", "unique"] },
+  ];
+  for (const { where, settings, inCopy, ignored } of places) {
+    write(path.join(homes.gemini, "hooks.json"), antigravityGroups(settings));
+    write(path.join(copy, "hooks.json"), JSON.stringify(Object.fromEntries(Object.entries(whole).map(([id, group]) => [id, { [inCopy(byId.get(id)!)]: Object.values(group)[0] }]))));
+    const packs = list("library"), mine = list("installed");
+    for (const item of comparedSpellings) {
+      assert.deepEqual([packs, mine].flatMap((rows) => rowsOf(rows, item).map(({ duplicateStatus }) => duplicateStatus.status)), item.ran ? ["active-duplicate", "active-duplicate"] : ignored, `${JSON.stringify(item.spelling)} in ${where}: the pack's hook, then the settings hook`);
+    }
+  }
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.deepEqual(spellingsIn(written()), spellingsOf(comparedSpellings.filter(({ ran }) => !ran)), "the hooks the plugin keeps beside the settings");
+
+  // The settings hold each hook under the exact name too. The pack's hook then names only the ones Antigravity runs.
+  write(path.join(homes.gemini, "hooks.json"), antigravityTwice);
+  const packs = list("library"), mine = list("installed");
+  for (const item of comparedSpellings) {
+    const running = rowsOf(mine, item).filter(({ rawEvent }) => rawEvent === item.event || (item.ran && rawEvent === item.spelling));
+    assert.deepEqual([...rowsOf(packs, item)[0].duplicateStatus.hookIds!].sort(), running.map(({ id }) => id).sort(), `the hooks named beside the pack's: ${JSON.stringify(item.spelling)}`);
   }
 });
 

@@ -479,7 +479,7 @@ export function sanitizeRemoteSource(
     return { source: cleaned, sourceKind: scp[1].toLowerCase() === "github.com" ? "github" : "git" };
   }
 
-  // The CLI add command ignores queries, fragments and trailing slashes in plain shorthands.
+  // Nothing here chose what a saved shorthand fetched: a query, a trailing slash, or the "#" part an older pack can hold.
   const beforeSuffix = trimmed.split(/[?#]/, 1)[0];
   const shorthand = GITHUB_SHORTHAND_RE.exec(beforeSuffix.includes("@") ? beforeSuffix : beforeSuffix.replace(/\/+$/, ""));
   if (shorthand) {

@@ -1683,6 +1683,20 @@ test('Add link or folder reviews a folder: source, version, license, findings by
   assert.deepEqual(requests['packdeck.snapshot']().packs.find((p: { id: string }) => p.id === 'review-me').skills.map((s: { name: string }) => s.name), ['grill-with-docs']);
 });
 
+test('the review of a link says which # part was ignored and what the copy is from', async t => {
+  let ignoredLinkPart: string | undefined = 'readme';
+  // A link needs the network, so a staged folder answers with what staging a GitHub link reports.
+  const { dir, doc, nav, stage, button, until } = await setup(t, (name, result) => name === 'packdeck.draft.inspect' ? { ...result, source: 'https://github.com/example/skills', branch: 'main', refKind: 'branch', ignoredLinkPart } : result);
+  const folder = path.join(dir, 'review-me');
+  fs.cpSync(path.join(dir, 'matt'), folder, { recursive: true });
+  nav('library');
+  await stage(folder);
+  assert.equal(doc.querySelector('[aria-label=Review] dd')!.textContent, 'https://github.com/example/skillsPackdeck ignored #readme at the end of the link. This copy is from the main branch.');
+  ignoredLinkPart = undefined;
+  button('Check choices').click();
+  await until('the review is read again', () => doc.querySelector('[aria-label=Review] dd')?.textContent === 'https://github.com/example/skills');
+});
+
 test('Mix a profile with AI under New stages a mix, shows the mix request and saves the picked profile', async t => {
   const { requests, doc, button, nav, tick, type, until, refresh } = await setup(t);
   for (const [name, pack] of [['Daily', 'pstack'], ['Review', 'matt']]) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack }); }

@@ -26,6 +26,8 @@ python3 -B platform/prepare.py <new-cache> --cli
 python3 -B platform/check.py <new-cache> root test/<name>.test.ts
 ```
 
-For a non-breaking fix rated low on every risk dimension, keep type checks, focused tests, required repeats and live proof before pushing. Keep all isolation rules and checks specifically required before push. If only a duplicate full Linux run remains queued, the independent reviewer may accept the equivalent mandatory GitHub batch check instead. Confirm coverage and the merge requirement first. State which suites still await GitHub. Require the full check to pass on the final batch before merge. If coverage differs, a check failed or the reviewer disagrees, keep the local check.
+For a non-breaking fix rated low or medium on every risk dimension, keep type checks, focused tests, required repeats and live proof before pushing. Keep all isolation rules and checks specifically required before push. If only a duplicate full Linux run remains queued, the independent reviewer may accept the equivalent mandatory GitHub batch check instead. Confirm coverage and the merge requirement first. State which suites still await GitHub. Require the full check to pass on the final batch before merge. If coverage differs, a check failed or the reviewer disagrees, keep the local check.
+
+After a rebase or replay, the independent reviewer compares the change’s own commits with git range-diff. A result that passed on the earlier version still counts when neither that difference nor the new base reaches what it checks. Rerun the type checks and every check they do reach, and name the version each kept result came from. The reviewer may agree to this in advance for later rebases that meet the same conditions. The mandatory GitHub batch check must still pass on the final batch before merge.
 
 The approved vision of what Packdeck is for is in VISION.md; a change should align with it, or be resisted by it.

@@ -19,6 +19,7 @@ import { programKind } from "./checks.ts";
 import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   antigravityPluginEnabled,
+  antigravityRuns,
   canonicalHookIdentity,
   comparableMatcher,
   enabledAntigravityGroup,
@@ -1678,8 +1679,11 @@ function loadedPackHooks(
         continue;
       }
       const holds = (asks = false) => {
-        // Antigravity's file names each hook by its id.
-        if (form === "antigravity") return enabledAntigravityGroup(configJson[hook.part.id]);
+        // Antigravity's file names each hook by its id. Antigravity takes the event under it in any letter case, but no other spelling.
+        if (form === "antigravity") {
+          const group = configJson[hook.part.id];
+          return enabledAntigravityGroup(group) && Object.keys(group).some((event) => event.toLowerCase() === hook.part.event?.toLowerCase());
+        }
         const entry = targetEntry(hook.part, form, asks);
         if ("reason" in entry) return false;
         const text = JSON.stringify({ ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}), hooks: [entry.entry] });
@@ -1960,8 +1964,11 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   // A yes alone runs nothing, and a still-active copy runs the pack's current hook only while that loaded copy still holds it.
   // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
   const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
+  // Antigravity ignores a settings hook whose event name it does not take, though the hook's own switch says on.
+  const readIn = (hook: HookRecord) =>
+    hook.states.filter((s) => s.harness !== "antigravity" || isHookFile(hook) || parts.has(hook.id) || antigravityRuns(hook.rawEvent ?? hook.event));
   const runsIn = (hook: HookRecord) =>
-    hook.states.filter((s) => {
+    readIn(hook).filter((s) => {
       if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
       return isActiveStatus(s.status);
     }).map((s) => s.harness);
@@ -1975,7 +1982,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   type Reading = keyof HookHome | "codex" | "antigravity";
   const readingOf = (harness: HarnessId): Reading => (harness === "claude" || harness === "codex" || harness === "antigravity" ? harness : "everywhere");
   const eventsIn: Partial<Record<Reading, ReadonlySet<string>>> = { codex: CODEX_EVENTS, antigravity: ANTIGRAVITY_EVENTS };
-  const readingsOf = (hook: HookRecord) => [...new Set(hook.states.map((s) => readingOf(s.harness)))];
+  const readingsOf = (hook: HookRecord) => [...new Set(readIn(hook).map((s) => readingOf(s.harness)))];
   // Only hooks that share an event and a matcher can be the same, so group the rows before reading their scripts again.
   const placeOf = (hook: HookRecord, reading: Reading) => {
     if (isHookFile(hook)) return JSON.stringify([reading]);

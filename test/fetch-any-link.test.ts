@@ -327,6 +327,9 @@ test("stages a direct SKILL.md link with its SHA-256 as the version", async (t) 
   assert.ok("choices" in draft);
   assert.deepEqual(draft.choices.map((choice) => choice.name), ["tdd"]);
   assert.equal(draft.version, `sha256:${sha(tddSkill)}`);
+  const withPart = await stageImport(env.PACKDECK_HOME, `${link}#usage`, undefined, { network });
+  assert.ok("choices" in withPart);
+  assert.deepEqual([draft.ignoredLinkPart, withPart.ignoredLinkPart, withPart.source], [undefined, "usage", link]);
   await assert.rejects(stageImport(env.PACKDECK_HOME, "https://example.com/notes/SKILL.md", undefined, { network }), /frontmatter/);
   for (const name of ["open", "dashes", "longer"]) {
     await assert.rejects(stageImport(env.PACKDECK_HOME, `https://example.com/${name}/SKILL.md`, undefined, { network }), /frontmatter/, name);
@@ -421,6 +424,8 @@ test("lists marketplace entries, stages one entry as its own draft and refuses n
     { name: "archive-ref", source: { source: "archive", url: "https://example.com/skills.tar.gz", ref: "main" } },
     { name: "path-number", source: { source: "github", repo: "example/skills", path: 7 } },
     { name: "local-ref", source: { source: "local", path: "./skills/tdd", ref: "main" } },
+    { name: "url-part", source: { source: "url", url: "https://github.com/example/skills.git#v1.2" } },
+    { name: "short-url-part", source: { source: "git-subdir", url: "example/skills#v1.2", path: "skills/tdd" } },
   ] });
   // The repository holds the catalog it is read from, so relative entries can be checked against it.
   const repo = localGithubFixture(dir, (folder) => {
@@ -431,7 +436,7 @@ test("lists marketplace entries, stages one entry as its own draft and refuses n
   const { network } = stubNetwork({ [link]: { body: marketplace } });
   const listing = await stageLocalGithub(env, repo, link, { network });
   assert.equal(listing.kind, "catalog");
-  assert.deepEqual((listing as { entries: { name: string; stageable: boolean }[] }).entries.map((entry) => [entry.name, entry.stageable]), [["tdd-plugin", true], ["from-npm", false], ["from-command", false], ["plain-http", false], ["subdir-no-path", false], ["archive-ref", false], ["path-number", false], ["local-ref", false]]);
+  assert.deepEqual((listing as { entries: { name: string; stageable: boolean }[] }).entries.map((entry) => [entry.name, entry.stageable]), [["tdd-plugin", true], ["from-npm", false], ["from-command", false], ["plain-http", false], ["subdir-no-path", false], ["archive-ref", false], ["path-number", false], ["local-ref", false], ["url-part", false], ["short-url-part", false]]);
   assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME, "drafts")), false);
   const draft = await stageLocalGithub(env, repo, link, { network, entry: "tdd-plugin" });
   assert.ok("choices" in draft);
@@ -439,6 +444,17 @@ test("lists marketplace entries, stages one entry as its own draft and refuses n
   assert.equal(draft.packId, "example/skills/skills/grill-with-docs");
   for (const entry of ["from-npm", "from-command"]) {
     await assert.rejects(stageLocalGithub(env, repo, link, { network, entry }), /never runs/);
+  }
+  for (const entry of ["url-part", "short-url-part"]) {
+    await assert.rejects(stageLocalGithub(env, repo, link, { network, entry }), /ref, sha and path given separately/);
+  }
+  // A saved marketplace source ends in its entry's name, so pasting one back ignores nothing.
+  for (const [part, ignored] of [["tdd-plugin", undefined], ["L3", "L3"]]) {
+    fs.rmSync(path.join(env.PACKDECK_HOME, "drafts"), { recursive: true, force: true });
+    const again = await stageLocalGithub(env, repo, `${link}#${part}`, { network, entry: "tdd-plugin" });
+    assert.ok("choices" in again);
+    assert.equal(again.ignoredLinkPart, ignored);
+    assert.equal(again.source, `${link}#tdd-plugin`);
   }
   // The served catalog came from another revision than the commit fetched: there tdd-plugin points
   // at another repository, and an entry the commit lacks is listed. Staging reads only the
