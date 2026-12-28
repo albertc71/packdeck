@@ -164,30 +164,39 @@ test("a switch shows on, allowed but not active, and off apart in both themes, l
   await off.click();
 });
 
-// The calm look plan asks for thin scroll bars on every system. macOS draws them over the page and they take no room.
-test("a list's scroll bar is thinner than the system's own and has the look's colour in both themes", async (t) => {
+// The calm look plan: "Scroll bars are thin and have no arrows", on every system. macOS lays its own over the page, where
+// they take no room, unless its settings always show them.
+test("a list's scroll bar is thinner than the system's own, has no arrows and takes the look's colour in both themes", async (t) => {
   const bars = await page.evaluate(() => {
-    const room = (width: string) => {
-      const box = document.createElement("div");
-      box.style.cssText = `position: fixed; width: 100px; height: 100px; overflow-y: scroll; scrollbar-width: ${width}`;
-      document.body.append(box);
-      const taken = box.offsetWidth - box.clientWidth;
-      box.remove();
-      return taken;
-    };
+    const box = document.createElement("div");
+    // A colour of its own keeps this box on the system's bar, which the stylesheet replaces outside macOS.
+    box.style.cssText = "all: initial; position: fixed; width: 100px; height: 100px; overflow-y: scroll; scrollbar-color: gray white";
+    document.body.append(box);
+    const own = box.offsetWidth - box.clientWidth;
+    box.remove();
     const pane = document.querySelector<HTMLElement>("[data-slot=sidebar-inset] > div")!;
+    const { right, bottom } = pane.getBoundingClientRect();
     return {
-      own: room("auto"),
+      own,
       pane: pane.offsetWidth - pane.clientWidth,
-      scrolls: pane.scrollHeight > pane.clientHeight,
-      colours: ["light", "dark"].map((theme) => getComputedStyle(document.querySelector(`[data-theme=${theme}] [data-slot=switch]`)!).scrollbarColor),
+      end: { x: right - (pane.offsetWidth - pane.clientWidth) / 2, y: bottom - 4 },
+      page: pane.clientHeight,
+      colours: ["light", "dark"].map((theme) => {
+        const inside = document.querySelector(`[data-theme=${theme}] [data-slot=switch]`)!;
+        const own = getComputedStyle(inside).scrollbarColor;
+        return own === "auto" ? getComputedStyle(inside, "::-webkit-scrollbar-thumb").backgroundColor : own.replace(" rgba(0, 0, 0, 0)", "");
+      }),
     };
   });
   t.diagnostic(`the system's own bar takes ${bars.own}px and a list's takes ${bars.pane}px`);
-  assert.equal(bars.scrolls, true);
-  assert.deepEqual(bars.colours, ["rgb(211, 211, 217) rgba(0, 0, 0, 0)", "rgb(61, 61, 69) rgba(0, 0, 0, 0)"]);
-  if (bars.own) assert.ok(bars.pane < bars.own && bars.pane > 0, `${bars.pane}px beside the system's ${bars.own}px`);
-  else assert.equal(bars.pane, 0);
+  assert.deepEqual(bars.colours, ["rgb(211, 211, 217)", "rgb(61, 61, 69)"]);
+  if (!bars.own) return assert.equal(bars.pane, 0);
+  assert.ok(bars.pane < bars.own && bars.pane > 0, `${bars.pane}px beside the system's ${bars.own}px`);
+  // An arrow there would move the list by a few lines; the bar itself moves it by most of a page.
+  await page.mouse.click(bars.end.x, bars.end.y);
+  await page.waitForFunction((least) => document.querySelector("[data-slot=sidebar-inset] > div")!.scrollTop >= least, bars.page / 2, { timeout: 5000 })
+    .catch(() => assert.fail("a press at the bar's end meets the bar, not an arrow"));
+  await page.evaluate(() => document.querySelector("[data-slot=sidebar-inset] > div")!.scrollTo({ top: 0, behavior: "instant" }));
 });
 
 test("status, error, tab and sidebar labels keep 4.5:1 contrast on what is drawn behind them in both themes", async () => {

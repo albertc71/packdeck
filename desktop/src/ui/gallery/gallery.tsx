@@ -2,6 +2,7 @@
 // Popups (menus, tooltips, dialogs) open on the page itself, so they follow the theme picked at the top.
 import * as React from "react"
 import { createRoot } from "react-dom/client"
+import "@/scroll-bars"
 import {
   BookOpenIcon,
   CircleAlertIcon,

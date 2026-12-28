@@ -245,13 +245,37 @@
   strong {
     font-weight: var(--font-weight-semibold);
   }
-  /* The colour is inherited and the width is not. Any ::-webkit-scrollbar rule would be ignored beside these two. */
-  :root,
-  [data-theme] {
+  /* macOS draws thin bars of its own over the page and only takes a colour, which is inherited, and a width, which is
+     not. Elsewhere those two bring an arrow to each end of a bar, and beside them any ::-webkit-scrollbar rule is
+     ignored, so there the bar is drawn here. High contrast keeps the system's bar, whose colours it picks. */
+  [data-scroll-bars="system"],
+  [data-scroll-bars="system"] [data-theme] {
     scrollbar-color: var(--scrollbar) transparent;
   }
-  * {
+  [data-scroll-bars="system"] * {
     scrollbar-width: thin;
+  }
+  @media not (forced-colors: active) {
+    :root:not([data-scroll-bars="system"]) {
+      & ::-webkit-scrollbar {
+        width: 10px;
+        height: 10px;
+      }
+      & ::-webkit-scrollbar-thumb {
+        min-height: 32px;
+        min-width: 32px;
+        border: 2px solid transparent;
+        border-radius: 5px;
+        background: var(--scrollbar) padding-box;
+      }
+      & ::-webkit-scrollbar-thumb:hover,
+      & ::-webkit-scrollbar-thumb:active {
+        background-color: color-mix(in srgb, var(--scrollbar) 75%, var(--foreground));
+      }
+      & ::-webkit-scrollbar-corner {
+        background: transparent;
+      }
+    }
   }
 }
 

@@ -2,6 +2,7 @@
 import * as React from "react"
 import { createRoot } from "react-dom/client"
 
+import "@/scroll-bars"
 import { SearchIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
