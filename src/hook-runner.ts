@@ -18,7 +18,7 @@ import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from 
 import { CODEX_EVENTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { removeTree } from "./remove-tree.ts";
 import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, StopNotConfirmed } from "./store.ts";
-import { parseTomlHooks } from "./toml-edit.ts";
+import { parseTomlHooks, stashedTomlHookText } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { Homes, HookKind, HookRecord } from "./types.ts";
 
@@ -1261,8 +1261,9 @@ function readHttpHeadersFromSource(homes: Homes, home: string, hook: HookRecord)
   if (hook.stashed) {
     const entry = loadStashedHooks(home).find((item) => item.id === hook.id);
     if (isRecord(entry?.entryJson)) return extractStringHeaders(entry.entryJson);
-    if (typeof entry?.tomlBlock === "string") {
-      const parsedToml = parseTomlHooks(entry.tomlBlock);
+    const tomlText = entry ? stashedTomlHookText(entry) : null;
+    if (tomlText) {
+      const parsedToml = parseTomlHooks(tomlText);
       const match = parsedToml.find((item) => item.url === hook.url) ?? parsedToml[0];
       return match?.headers ? { ...match.headers } : {};
     }

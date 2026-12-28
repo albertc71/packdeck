@@ -272,19 +272,17 @@ test("native toggles work for Antigravity hooks.json, Grok disabled-hooks, and P
 
     // Grok hooks/*.json + config.toml + enforced system requirements + signed user requirements
     fs.mkdirSync(path.join(homes.grok, "hooks"), { recursive: true });
-    fs.writeFileSync(
-      path.join(homes.grok, "hooks", "audit.json"),
-      JSON.stringify({
-        hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo grok-audit" }] }] },
-      }, null, 2),
-    );
-    fs.writeFileSync(
-      path.join(homes.grok, "config.toml"),
-      '[[hooks.PostToolUse]]\nmatcher = "Write"\nhooks = [{ type = "command", command = "echo grok-post" }]\n',
-    );
+    const grokAuditFile = path.join(homes.grok, "hooks", "audit.json");
+    const grokAuditBefore = JSON.stringify({
+      hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo grok-audit" }] }] },
+    }, null, 2);
+    fs.writeFileSync(grokAuditFile, grokAuditBefore);
+    const grokConfigFile = path.join(homes.grok, "config.toml");
+    const grokConfigBefore = '[[hooks.PostToolUse]]\nmatcher = "Write"\nhooks = [{ type = "command", command = "echo grok-post" }]\n';
+    fs.writeFileSync(grokConfigFile, grokConfigBefore);
     fs.writeFileSync(
       path.join(homes.grok, "disabled-hooks"),
-      "# user comment\nexisting/custom:Stop[0].hooks[0]\n",
+      "# user comment\nexisting/custom:stop[0].hooks[0]\n",
     );
     fs.mkdirSync(homes.grokSystem!, { recursive: true });
     fs.writeFileSync(
@@ -316,22 +314,21 @@ test("native toggles work for Antigravity hooks.json, Grok disabled-hooks, and P
     assert.equal(agyDocOff["safety-gate"].enabled, false);
     assert.equal(agyDocOff["other-group"].enabled, undefined);
 
-    // 2. Grok native disabled-hooks toggle
-    const grokJsonHook = all.find((h) => h.grokHookName === "global/audit:PreToolUse[0].hooks[0]")!;
-    const grokTomlHook = all.find((h) => h.grokHookName === "config.toml:PostToolUse[0].hooks[0]")!;
+    // 2. Grok own hooks/*.json and config.toml stash cleanly without writing disabled-hooks
+    const grokJsonHook = all.find((h) => h.grokHookName === "global/audit:pre_tool_use[0].hooks[0]")!;
+    const grokTomlHook = all.find((h) => h.sourceFile === grokConfigFile && h.command === "echo grok-post")!;
     const grokOff = engine.toggleHook(grokJsonHook.id, false);
     assert.equal(grokOff.changed, true);
-    assert.equal(grokOff.hook.states[0].status, "off-packdeck");
+    assert.equal(grokOff.hook.states[0].status, "stashed");
     engine.toggleHook(grokTomlHook.id, false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(grokAuditFile, "utf8")).hooks, {});
+    assert.equal(fs.readFileSync(grokConfigFile, "utf8"), "");
     const disabledText = fs.readFileSync(path.join(homes.grok, "disabled-hooks"), "utf8");
-    assert.match(disabledText, /# user comment/);
-    assert.match(disabledText, /existing\/custom:Stop\[0\]\.hooks\[0\]/);
-    assert.match(disabledText, /global\/audit:PreToolUse\[0\]\.hooks\[0\]/);
-    assert.match(disabledText, /config\.toml:PostToolUse\[0\]\.hooks\[0\]/);
+    assert.equal(disabledText, "# user comment\nexisting/custom:stop[0].hooks[0]\n");
 
     // 3. Enforced system and signed user requirements MUST refuse disable
     const sysEnforced = all.find((h) => h.rootId === "grok-system")!;
-    const signedEnforced = all.find((h) => h.grokHookName?.startsWith("requirements/signed:"))!;
+    const signedEnforced = all.find((h) => h.sourceFile === path.join(homes.grok, "requirements.toml"))!;
     assert.equal(sysEnforced.enforced, true);
     assert.equal(signedEnforced.enforced, true);
     assert.throws(() => engine.toggleHook(sysEnforced.id, false), /cannot be disabled|enforced/i);
@@ -346,11 +343,13 @@ test("native toggles work for Antigravity hooks.json, Grok disabled-hooks, and P
     const piSettings = JSON.parse(fs.readFileSync(path.join(homes.pi!, "settings.json"), "utf8"));
     assert.deepEqual(piSettings.extensions, [`-${piExt}`]);
 
-    // 5. Full restore puts every native config back cleanly
+    // 5. Full restore puts every native and stashed config back cleanly
     engine.restore(true);
     assert.equal(JSON.parse(fs.readFileSync(agyFile, "utf8"))["safety-gate"].enabled, undefined);
+    assert.equal(fs.readFileSync(grokAuditFile, "utf8"), grokAuditBefore);
+    assert.equal(fs.readFileSync(grokConfigFile, "utf8"), grokConfigBefore);
     const restoredDisabled = fs.readFileSync(path.join(homes.grok, "disabled-hooks"), "utf8");
-    assert.equal(restoredDisabled, "# user comment\nexisting/custom:Stop[0].hooks[0]\n");
+    assert.equal(restoredDisabled, "# user comment\nexisting/custom:stop[0].hooks[0]\n");
     assert.equal(fs.existsSync(path.join(homes.pi!, "settings.json")), false);
   } finally {
     cleanup();
@@ -896,11 +895,21 @@ test("native toggle scan/edit parity for Grok stem exclusions, Pi folder exclusi
     });
 
     const all = engine.hooks();
-    const stemHook = all.find((h) => h.grokHookName === "global/stem:PreToolUse[0].hooks[1]")!;
+    const stemHook = all.find((h) => h.grokHookName === "global/stem:pre_tool_use[0].hooks[1]")!;
     assert.ok(stemHook);
-    assert.equal(stemHook.states[0].status, "off-external");
-    assert.equal(stemHook.states[0].canToggle, false);
-    assert.equal(stemHook.states[0].mode, "read-only");
+    // File-level global/stem does not disable hooks in Grok Build 2.0.15, so stemHook stays on and toggleable.
+    assert.equal(stemHook.states[0].status, "on");
+    assert.equal(stemHook.states[0].canToggle, true);
+    assert.equal(stemHook.states[0].mode, "stash");
+
+    // Canonical snake_case entry in disabled-hooks marks hooks[1] off-external and omits it from dedupe,
+    // while an entry at index 0 (the empty command) leaves hooks[1] active in both hooks() and dedupe.
+    fs.writeFileSync(path.join(homes.grok, "disabled-hooks"), "global/stem:pre_tool_use[0].hooks[1]\n");
+    const extOff = engine.hooks().find((h) => h.id === stemHook.id)!;
+    assert.equal(extOff.states[0].status, "off-external");
+    assert.equal(extOff.states[0].mode, "disabled-hooks");
+    assert.equal(extOff.states[0].canToggle, true);
+    assert.ok(!scanRootItems(homesWithoutPi, homes.packdeck, "smart-omission").items.some((i) => i.kind === "hook" && i.root === "grok" && i.name.includes("active-after-empty")));
 
     // Multiline string in managed_config.toml did NOT suppress user config.toml hook
     const userStop = all.find((h) => h.command === "echo not-suppressed")!;
@@ -908,7 +917,7 @@ test("native toggle scan/edit parity for Grok stem exclusions, Pi folder exclusi
     assert.equal(userStop.states[0].canToggle, true);
 
     // Dedupe: empty command did NOT shift disabled-hooks index; Antigravity "hooks" group with enabled:false ignored while sibling kept
-    fs.writeFileSync(path.join(homes.grok, "disabled-hooks"), "global/stem:PreToolUse[0].hooks[0]\n");
+    fs.writeFileSync(path.join(homes.grok, "disabled-hooks"), "global/stem:pre_tool_use[0].hooks[0]\n");
     const rootScan = scanRootItems(homesWithoutPi, homes.packdeck, "smart-omission");
     assert.ok(rootScan.items.some((i) => i.kind === "hook" && i.root === "grok" && i.name.includes("active-after-empty")));
     assert.ok(rootScan.items.some((i) => i.kind === "hook" && i.root === "gemini" && i.name.includes("active-sibling")));

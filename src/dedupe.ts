@@ -2052,27 +2052,93 @@ function checkExecutableExtensions(dir: string, harness: HarnessId, warnings: De
   }
 }
 
-export function readGrokDisabledHookNames(grokHome: string, within?: string): Set<string> {
-  const file = path.join(grokHome, "disabled-hooks");
-  const out = new Set<string>();
-  try {
-    const stat = lstatOrAbsent(file, within);
-    if (!stat || !stat.isFile()) return out;
-    for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
-      const trimmed = raw.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      out.add(trimmed);
+// Grok Build 2.0.15 maps these exact JSON event spellings to its canonical snake_case event names in disabled-hooks.
+const GROK_EVENT_CANONICAL: Record<string, string> = {
+  session_start: "session_start",
+  SessionStart: "session_start",
+  sessionStart: "session_start",
+  user_prompt_submit: "user_prompt_submit",
+  UserPromptSubmit: "user_prompt_submit",
+  pre_tool_use: "pre_tool_use",
+  PreToolUse: "pre_tool_use",
+  preToolUse: "pre_tool_use",
+  post_tool_use: "post_tool_use",
+  PostToolUse: "post_tool_use",
+  postToolUse: "post_tool_use",
+  post_tool_use_failure: "post_tool_use_failure",
+  PostToolUseFailure: "post_tool_use_failure",
+  postToolUseFailure: "post_tool_use_failure",
+  stop: "stop",
+  Stop: "stop",
+  notification: "notification",
+  Notification: "notification",
+  subagent_start: "subagent_start",
+  SubagentStart: "subagent_start",
+  subagentStart: "subagent_start",
+  subagent_stop: "subagent_stop",
+  SubagentStop: "subagent_stop",
+  subagentStop: "subagent_stop",
+  pre_compact: "pre_compact",
+  PreCompact: "pre_compact",
+  preCompact: "pre_compact",
+  session_end: "session_end",
+  SessionEnd: "session_end",
+  sessionEnd: "session_end",
+};
+
+export function grokCanonicalEvent(rawEvent: string): string | null {
+  return Object.hasOwn(GROK_EVENT_CANONICAL, rawEvent) ? GROK_EVENT_CANONICAL[rawEvent] : null;
+}
+
+// Grok Build 2.0.15 numbers hook groups per canonical snake_case event in JSON key order across a hooks JSON file,
+// and keeps raw array indices inside each group's hooks array.
+export function grokJsonHookNames(hooksObj: Record<string, unknown>, stem: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const mergedGroups = new Map<string, number>();
+  for (const [rawEvent, groups] of Object.entries(hooksObj)) {
+    if (!Array.isArray(groups)) continue;
+    const canon = grokCanonicalEvent(rawEvent);
+    for (let gi = 0; gi < groups.length; gi += 1) {
+      const group = groups[gi];
+      if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+      const rec = group as Record<string, unknown>;
+      if (!Array.isArray(rec.hooks)) continue;
+      const mergedGi = canon ? (mergedGroups.get(canon) ?? 0) : -1;
+      if (canon) mergedGroups.set(canon, mergedGi + 1);
+      if (!canon) continue;
+      for (let hi = 0; hi < rec.hooks.length; hi += 1) {
+        out.set(`${rawEvent}\0${gi}\0${hi}`, `global/${stem}:${canon}[${mergedGi}].hooks[${hi}]`);
+      }
     }
-  } catch {
-    // Unreadable disabled-hooks leaves no guessed names.
   }
   return out;
 }
 
-export function isGrokHookDisabled(disabledSet: ReadonlySet<string>, grokHookName: string, stem?: string): boolean {
-  if (disabledSet.has(grokHookName)) return true;
-  if (stem && (disabledSet.has(`global/${stem}`) || disabledSet.has(stem))) return true;
-  return false;
+export function readGrokDisabledHooksState(grokHome: string, within?: string): { names: Set<string>; unreadable?: string } {
+  const file = path.join(grokHome, "disabled-hooks");
+  const names = new Set<string>();
+  try {
+    const stat = lstatOrAbsent(file, within);
+    if (!stat) return { names };
+    if (!stat.isFile()) return { names, unreadable: "not a plain file" };
+    for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      names.add(trimmed);
+    }
+    return { names };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return { names, unreadable: code ?? (error instanceof Error ? error.message : String(error)) };
+  }
+}
+
+export function readGrokDisabledHookNames(grokHome: string, within?: string): Set<string> {
+  return readGrokDisabledHooksState(grokHome, within).names;
+}
+
+export function isGrokHookDisabled(disabledSet: ReadonlySet<string>, grokHookName: string): boolean {
+  return disabledSet.has(grokHookName);
 }
 
 export function readGrokSubagentTogglesFromFile(grokConfigPath: string, warnings?: DedupeWarning[], within?: string): Record<string, boolean> {
@@ -2310,11 +2376,11 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         const parsed = readJsonSafe(full, warnings, "grok");
         if (!parsed) continue;
         const stem = entry.name.replace(/\.json$/i, "");
-        if (grokDisabledHooks.has(`global/${stem}`) || grokDisabledHooks.has(stem)) continue;
         const before = items.length;
         extractHooksFromObject(parsed, "grok", full, items, grokHooksDir, hookHome);
-        // Filter out individual handlers disabled in ~/.grok/disabled-hooks.
+        // Filter out individual handlers disabled in ~/.grok/disabled-hooks using Grok Build's canonical event names.
         if (grokDisabledHooks.size > 0 && parsed.hooks && typeof parsed.hooks === "object" && !Array.isArray(parsed.hooks)) {
+          const grokNames = grokJsonHookNames(parsed.hooks as Record<string, unknown>, stem);
           const disabledIndices = new Set<number>();
           let cursor = 0;
           for (const [ev, val] of Object.entries(parsed.hooks as Record<string, unknown>)) {
@@ -2330,8 +2396,8 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
                 const hr = h as Record<string, unknown>;
                 const rawTarget = typeof hr.command === "string" ? hr.command : typeof hr.url === "string" ? hr.url : "";
                 if (!rawTarget) continue;
-                const grokName = `global/${stem}:${ev}[${gi}].hooks[${hi}]`;
-                if (isGrokHookDisabled(grokDisabledHooks, grokName, stem)) disabledIndices.add(cursor);
+                const grokName = Array.isArray(rec.hooks) ? grokNames.get(`${ev}\0${gi}\0${hi}`) : undefined;
+                if (grokName && isGrokHookDisabled(grokDisabledHooks, grokName)) disabledIndices.add(cursor);
                 cursor += 1;
               }
             }
@@ -2347,7 +2413,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     }
   }
   const grokConfigText = readGrokConfigText(grokConfig, undefined, homeScope);
-  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, hookHome, grokDisabledHooks, "config.toml");
+  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, hookHome);
 
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
     const parsed = readJsonSafe(file, warnings, "claude", homeScope);
