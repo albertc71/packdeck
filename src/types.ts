@@ -513,6 +513,9 @@ export interface FileJournal {
   // change since the last restore. The backup file keeps the bytes from before Packdeck ever changed the file, so it
   // can be from an earlier on and restore.
   emptyOriginal?: string;
+  // The digest of a TOML file's last line before that same first change, and the line endings after it, since an edit can
+  // add a final line ending the file never had.
+  original?: { lastLine: string; ending: string };
   codexInstalls?: string[];
   // The identity of each owned plugin's cached copy, as Codex left it after Packdeck's install succeeded.
   codexCopies?: Record<string, string>;
