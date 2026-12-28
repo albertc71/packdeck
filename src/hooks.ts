@@ -132,6 +132,24 @@ function safeRealPath(target: string): string | null {
   }
 }
 
+// The places opening a file goes through, each in its folder as the file system resolves it: the file's own, then where
+// each link leads. A link that leads nowhere is followed too, since switching a hook on can put back what it leads to.
+function linkPlaces(file: string, hops = 40): string[] {
+  const dir = path.dirname(file);
+  let folder = dir;
+  try {
+    folder = fs.realpathSync.native(dir);
+  } catch {
+    if (dir !== file) folder = linkPlaces(dir, hops).at(-1)!;
+  }
+  const place = path.join(folder, path.basename(file));
+  try {
+    return hops > 0 ? [place, ...linkPlaces(path.resolve(folder, fs.readlinkSync(place)), hops - 1)] : [place];
+  } catch {
+    return [place];
+  }
+}
+
 function safeReadText(filePath: string, settings = false): string | null {
   try {
     const stat = fs.statSync(filePath);
@@ -922,6 +940,7 @@ function scanStandardJsonHookFile(
     records: HookRecord[] | FoundCommands;
   },
 ): void {
+  noteReaders(opts.records, filePath, opts.harnesses);
   const settings = opts.rootId === "claude" && opts.storage === "inline-json";
   const text = safeReadText(filePath, settings);
   if (!text) return;
@@ -1080,6 +1099,7 @@ function scanAntigravityHooksJson(
   reservedIds: ReadonlySet<string>,
   records: HookRecord[] | FoundCommands,
 ): void {
+  noteReaders(records, filePath, ["antigravity"]);
   const text = safeReadText(filePath);
   if (!text) return;
   const parsed = parseJsonOrJsonc(text);
@@ -1201,6 +1221,7 @@ function scanTomlHookFile(
     records: HookRecord[] | FoundCommands;
   },
 ): void {
+  noteReaders(opts.records, filePath, [opts.harness]);
   const text = safeReadText(filePath, true);
   if (!text) return;
   const parsed = settingsRead(filePath, () => parseTomlHooks(text), () => []);
@@ -1325,6 +1346,7 @@ function scanStandaloneHookDirectory(
     unopened: DiscoverOptions["unopened"];
   },
 ): void {
+  noteReaders(opts.records, dir, opts.harnesses, true);
   for (const entry of folderEntries(dir, opts.unopened)) {
     if (entry.name.startsWith(".")) continue;
     const full = path.join(dir, entry.name);
@@ -2117,6 +2139,57 @@ type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv
 class FoundCommands {
   readonly inSettings: FoundCommand[] = [];
   readonly scriptFiles: string[] = [];
+  readonly readBy?: HookReaders[];
+
+  constructor(readBy?: HookReaders[]) {
+    this.readBy = readBy;
+  }
+}
+
+// A settings file, or a folder whose entries are hooks, and the agents that read it now, whether or not it is there.
+interface HookReaders {
+  at: string;
+  agents: HarnessId[];
+  folder: boolean;
+}
+
+function noteReaders(records: HookRecord[] | FoundCommands, at: string, agents: HarnessId[], folder = false): void {
+  if (!Array.isArray(records)) records.readBy?.push({ at, agents, folder });
+}
+
+function hookReaders(homes: Homes, home: string): HookReaders[] {
+  const readBy: HookReaders[] = [];
+  scanInstalledHooks(homes, home, new FoundCommands(readBy));
+  return readBy;
+}
+
+const hookAgentList = new Intl.ListFormat("en-GB");
+
+// Why this switch cannot be for one agent alone, or null when it can or changes nothing. The readers are looked up now:
+// a hook's saved record names only those of when it was switched off, and a link can lead another agent to the same file.
+// An agent's own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent alone.
+// Grok Build's could name a hook in another agent's file, but only by its position, so a later edit of that file would
+// switch a different hook.
+function sharedHookHarness(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): string | null {
+  const { mode } = hook.states.find((state) => state.harness === harness)!;
+  if (mode !== "stash" && mode !== "quarantine") return null;
+  if (enabled !== Boolean(hook.stashed || hook.quarantined)) return null;
+  const [place] = linkPlaces(hook.sourceFile);
+  const opens = (file: string) => linkPlaces(file).some((at) => insideRoot(at, [place]));
+  const agents = new Set(readBy.filter(({ at, folder }) => {
+    if (!folder) return opens(at);
+    return [path.basename(place), ...linksIn(at)].some((name) => opens(path.join(at, name)));
+  }).flatMap(({ agents }) => agents));
+  if ([...agents].every((agent) => agent === harness)) return null;
+  return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.size === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
+}
+
+function linksIn(folder: string): string[] {
+  try {
+    return fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink() && !entry.name.startsWith(".")).map(({ name }) => name);
+  } catch {
+    return [];
+  }
 }
 
 // What a refresh looks up for the hooks in the agents' settings and those Packdeck took out of them, to tell equal hooks
@@ -2320,6 +2393,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
+  noteReaders(records, path.join(resolved.pi, "extensions"), ["pi"], true);
   if (Array.isArray(records)) scanPiExtensions(resolved.pi, state, records, unopened);
 
   scanStandardJsonHookFile(path.join(resolved.copilot, "hooks.json"), {
@@ -2387,6 +2461,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       records,
     });
   }
+  noteReaders(records, path.join(resolved.opencode, "plugins"), ["opencode"], true);
   if (Array.isArray(records)) scanOpenCodePlugins(resolved.opencode, records, unopened);
 
   const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && allowManagedOnly === false
@@ -2416,7 +2491,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
-  const sharedHarnesses = Array.isArray(records) ? sharedFolderAgents(homes) : [];
+  const sharedHarnesses = Array.isArray(records) || records.readBy ? sharedFolderAgents(homes) : [];
   scanStandardJsonHookFile(path.join(resolved.agents, "hooks.json"), {
     rootId: "agents",
     packId: "installed:agents",
@@ -2523,6 +2598,9 @@ function switchHook(
     denyPart: (partId: string) => { effects: string[] };
     approvalHash?: string;
   },
+  // For a command, which must not switch a hook for an agent it did not name. The app's main switch for a hook names its
+  // first agent and means all of them.
+  mode?: "named",
 ): HookToggleResult {
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
@@ -2581,6 +2659,10 @@ function switchHook(
     throw new PackdeckError(
       targetState.detail ?? `hook ${hook.name} cannot be toggled for ${targetState.harness}`,
     );
+  }
+  if (harness && mode === "named") {
+    const shared = sharedHookHarness(hookReaders(options.homes, home), hook, enabled, harness);
+    if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
   }
 
   const allowRoots = options.allowRoots;
@@ -2752,6 +2834,7 @@ export function switchNamedHooks(
   const inline = new Map<string, { text: string | null; hooks: HookRecord[] }>();
   const withdrawn = new Set<string>();
   const moved: HookRecord[] = [];
+  const readBy = harness ? hookReaders(options.homes, home) : [];
   const refuse = (id: string, error: unknown) => {
     reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
   };
@@ -2780,6 +2863,11 @@ export function switchNamedHooks(
       if (!state.canToggle || state.mode === "read-only") {
         if (enabled ? on : state.status === "off-external") continue;
         throw new PackdeckError(state.detail ?? "Packdeck cannot switch it");
+      }
+      const shared = harness && sharedHookHarness(readBy, hook, enabled, harness);
+      if (shared) {
+        reasons.push(shared);
+        continue;
       }
       if (state.mode === "quarantine") {
         const run = checkedMove(home, hookMove(hook), { enabled, quarantined: hook.quarantined }, allowRoots);
