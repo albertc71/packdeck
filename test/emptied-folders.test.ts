@@ -138,6 +138,26 @@ test("a change to a profile that is on is refused by name while an agent's folde
   assert.deepEqual(agentFiles(home), original);
 });
 
+// README.md: while an agent's folder cannot be opened, or one Packdeck wrote in is empty, it "goes by the skills and subagents it
+// found there at the last switch before that". The same for a closed folder is checked in test/closed-folder-copies.test.ts.
+test("a profile written again beside an emptied folder does not give the agent a second copy of a skill it has there", (t) => {
+  const world = agentFolders(t);
+  const { home, engine, skill, write } = world;
+  skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+  write("team/skills/code-review/SKILL.md", fs.readFileSync(path.join(home, ".claude/skills/code-review/SKILL.md"), "utf8"));
+  const { id } = engine.add(path.join(home, "team"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", id);
+  engine.on("Daily");
+  const plugin = path.join(home, ".packdeck/generated/marketplace/plugins/pd-daily");
+  const given = (name: string) => ["skills", "claude-skills"].filter((folder) => fs.existsSync(path.join(plugin, folder, name, "SKILL.md"))).length;
+  assert.deepEqual([given("sprint-notes"), given("code-review")], [1, 0], "Claude Code loads its own");
+  const putBack = dropOut(path.join(home, ".claude"));
+  assert.equal(saidEmpty(engine.skillSwitch("sprint-notes", false, id).effects).length, 1);
+  assert.deepEqual([given("sprint-notes"), given("code-review")], [0, 0]);
+  putBack();
+});
+
 // Each kind of thing Packdeck takes out of an agent's folder or puts in it without a profile, alone in its folder and on a
 // record of its own. turn switches it on or off; the translated server is only ever put in.
 const kinds: Record<string, { folder: string; find: (world: World) => string; turn: (world: World, id: string, on: boolean) => unknown }> = {
