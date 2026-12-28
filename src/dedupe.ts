@@ -695,7 +695,8 @@ function hookIdentity(
   const normEvent = normalizeHookEvent(event);
   const normMatcher = comparable ? comparableMatcher(matcher) : matcher.trim();
   const normType = (hookType || "command").trim().toLowerCase();
-  // Loadout gives a project's lines as they are written, with backslashes the readers below do not follow.
+  // The readers below follow no backslash. homeWrittenOut has respelled those in most lines, and this leaves such a line as
+  // it is, but Loadout gives a line as it is written when it knows no home folder.
   const posixTarget = comparable && normType === "command" && process.platform !== "win32" ? plainlyQuoted(target, true) : null;
   const words =
     comparable && normType === "command"
