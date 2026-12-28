@@ -16,7 +16,7 @@ import { antigravityHookGrouped, askedProgram, COMMANDS_RECORD, envProgram, gate
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { type inventorySkills, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { type inventorySkills, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
@@ -2275,7 +2275,7 @@ export function buildProfileItems(
   warnings: DedupeWarning[],
   includeInactive = false,
   homes?: Homes,
-  skillsOf: typeof inventorySkills = profileSkills,
+  skillsOf: typeof inventorySkills = pluginSkills,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
@@ -2529,7 +2529,7 @@ export function buildApplyDedupePlan(
   switches: readonly SkillSwitch[],
   grokMode: GrokDedupeMode,
   readSettings?: SettingsReader,
-  skillsOf: typeof inventorySkills = profileSkills,
+  skillsOf: typeof inventorySkills = pluginSkills,
 ): ApplyDedupePlan {
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode, readSettings);
   // Deduplicate inactive profiles too so generated plugin layouts stay consistent across off(), restore(), and activeCopies().
