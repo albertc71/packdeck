@@ -236,7 +236,8 @@ test("a tool server translated for every agent is not written in an emptied fold
 });
 
 // With every profile off Ask writes the one Codex setting itself, not through a profile's switch, so it has to refuse for
-// the same reason. Codex alone reads ~/.agents/skills once the other agents that do are switched off.
+// the same reason. It offers a skill only when Codex is the one agent that switches it by a setting, and Grok Build and Pi
+// switch the skills in ~/.agents/skills by a setting too, so those two are off here.
 test("a skill Ask offers to switch off is refused by name while Codex's folder is emptied, and Restore leaves nothing behind once its files are back", async (t) => {
   const { home, homes, engine: first, original, snapshot } = prepared(t, false);
   first.toggleMcpServer(snapshot().mcpServers.find((server) => server.name === "docs")!.id, false);
