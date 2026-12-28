@@ -10,6 +10,7 @@ import path from "node:path";
 import { agentName } from "./harness-registry.ts";
 import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
+import { documentedBlocking, type BlockingAnswer } from "./hook-blocking.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
@@ -67,7 +68,10 @@ export interface HookVerdict {
   kind: HookVerdictKind;
   dialect: HookDialect;
   event: string;
+  // Whether the agent documents that this answer blocks this event. A deny or fail-closed answer can be false.
   blocksAction: boolean;
+  // Why a hook on this event, or this answer, does not block.
+  blockNote?: string;
   reason?: string;
   userMessage?: string;
   agentMessage?: string;
@@ -221,6 +225,7 @@ export interface HookGuardrailResult {
   expect: HookExpectation;
   actual: HookVerdictKind;
   passed: boolean;
+  blockNote?: string;
 }
 
 export interface HookTestResult {
@@ -444,7 +449,8 @@ function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undef
     if (norm === "posttooluse") return "postToolUse";
     if (norm === "userpromptsubmit" || norm === "userpromptsubmitted") return "userPromptSubmitted";
     if (norm === "sessionstart") return "sessionStart";
-    if (norm === "sessionend" || norm === "stop") return "sessionEnd";
+    if (norm === "sessionend") return "sessionEnd";
+    if (norm === "stop" || norm === "agentstop") return "agentStop";
     if (norm === "posttoolusefailure" || norm === "erroroccurred") return "errorOccurred";
     return rawEvent?.trim() || "preToolUse";
   }
@@ -687,6 +693,15 @@ export function buildHookStdinPreset(
         label: "Copilot sessionEnd",
         description: "When a Copilot CLI session ends",
         payload: { ...common, reason: "complete" },
+      };
+    }
+    if (canonicalEvent === "agentStop") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Copilot agentStop",
+        description: "When Copilot CLI finishes a turn",
+        payload: { ...common, sessionId: "packdeck-test-session", transcriptPath: path.join(cwd, ".copilot-transcript.jsonl"), stopReason: "end_turn", stop_hook_active: false },
       };
     }
     if (canonicalEvent === "errorOccurred") {
@@ -945,6 +960,7 @@ const DIALECT_PRESET_EVENTS: Record<HookDialect, string[]> = {
     "userPromptSubmitted",
     "sessionStart",
     "sessionEnd",
+    "agentStop",
     "errorOccurred",
   ],
 };
@@ -1988,8 +2004,8 @@ export async function verifyHookGuardrails(homes: Homes, home: string, hookId: s
     if (result.cancelled) throw new PackdeckError("Guardrail verification cancelled.");
     if (!result.scratchCleanedUp) throw new PackdeckError(`Guardrail verification stopped: Packdeck could not remove scratch folder ${result.cwd}.`);
     if (result.stdoutTruncated) throw new PackdeckError(`Guardrail verification stopped: output was truncated for ${name}.`);
-    const actual = result.verdict.kind;
-    results.push({ id, name, expect, actual, passed: guardrailPasses(expect, actual) });
+    const { kind: actual, blockNote } = result.verdict;
+    results.push({ id, name, expect, actual, passed: guardrailPasses(expect, actual), ...(blockNote ? { blockNote } : {}) });
   }
   return results;
 }
@@ -2196,7 +2212,7 @@ const ANTIGRAVITY_ALLOWED_KEYS: Record<string, Set<string>> = {
   Stop: new Set(["decision", "reason"]),
 };
 
-export function parseHookVerdict(params: {
+interface HookOutcome {
   dialect: HookDialect;
   event: string;
   exitCode: number | null;
@@ -2208,8 +2224,27 @@ export function parseHookVerdict(params: {
   outputLimitExceeded?: boolean;
   startError?: string | null;
   stdoutTruncated?: boolean;
+  // Left out for a command hook. Null for an HTTP hook whose request got no response.
   httpStatus?: number | null;
-}): HookVerdict {
+}
+
+export function parseHookVerdict(params: HookOutcome): HookVerdict {
+  const answered = readHookAnswer(params);
+  if (answered.kind === "cancelled") return answered;
+  const { blocks, note } = documentedBlocking(params.dialect, params.event, answered.blocksAction ? blockingAnswer(params, answered) : null);
+  return { ...answered, blocksAction: blocks, ...(note ? { blockNote: note } : {}) };
+}
+
+function blockingAnswer(params: HookOutcome, { kind, continue: goesOn }: HookVerdict): BlockingAnswer {
+  if (kind === "deny") return goesOn === false ? "stop" : params.exitCode === 2 ? "exit" : "decision";
+  if (params.timedOut) return "timeout";
+  if (params.exitCode === 0 && !params.outputLimitExceeded) return "output";
+  return params.httpStatus === undefined ? "crash" : "http";
+}
+
+// What the hook's exit and output say. Here blocksAction means only that the hook answered in a way that blocks where
+// the agent lets it.
+function readHookAnswer(params: HookOutcome): HookVerdict {
   const { dialect, event, exitCode, stdout, stderr } = params;
   const failPolicy: "fail-open" | "fail-closed" = params.failClosed ? "fail-closed" : "fail-open";
   const base = { dialect, event, failPolicy };
@@ -2253,14 +2288,14 @@ export function parseHookVerdict(params: {
 
   // Exit code semantics differ by harness dialect:
   // - Antigravity treats every non-zero exit code as an execution error (fail-open / fail-closed).
-  // - Claude Code, Grok Build, Codex, Cursor, and Copilot treat exit code 2 as a blocking deny.
+  // - Claude Code, Grok Build, Codex, Cursor, and Copilot treat exit code 2 as a deny on the events it can block.
   if (exitCode !== 0 && exitCode !== null) {
     if (exitCode === 2 && dialect !== "antigravity") {
       return {
         ...base,
         kind: "deny",
         blocksAction: true,
-        reason: stderrTrim || stdout.trim() || "Blocked by exit code 2.",
+        reason: stderrTrim || stdout.trim() || "Exited with code 2.",
       };
     }
     return {
@@ -2544,7 +2579,7 @@ function parseCursorJson(
   };
 
   if (obj.continue === false) {
-    return { ...base, kind: "deny", blocksAction: true, continue: false, reason: reason ?? "Blocked (continue: false).", ...messages, parsedJson: obj };
+    return { ...base, kind: "deny", blocksAction: true, continue: false, reason: reason ?? "Returned continue: false.", ...messages, parsedJson: obj };
   }
 
   const rawPermVal = obj.permission !== undefined ? obj.permission : obj.decision;
@@ -2619,7 +2654,7 @@ function parseCopilotJson(
 ): HookVerdict {
   const reason = asNonEmptyString(obj.permissionDecisionReason) ?? asNonEmptyString(obj.reason);
   if (obj.continue === false) {
-    return { ...base, kind: "deny", blocksAction: true, continue: false, reason: reason ?? "Blocked (continue: false).", parsedJson: obj };
+    return { ...base, kind: "deny", blocksAction: true, continue: false, reason: reason ?? "Returned continue: false.", parsedJson: obj };
   }
   const rawDecisionVal = obj.permissionDecision !== undefined ? obj.permissionDecision : obj.decision;
   if (rawDecisionVal !== undefined && typeof rawDecisionVal !== "string") {
@@ -2682,7 +2717,7 @@ function parseClaudeFamilyJson(
       blocksAction: true,
       continue: false,
       ...(asNonEmptyString(obj.stopReason) ? { stopReason: asNonEmptyString(obj.stopReason) } : {}),
-      reason: reason ?? "Blocked (continue: false).",
+      reason: reason ?? "Returned continue: false.",
       parsedJson: obj,
     };
   }

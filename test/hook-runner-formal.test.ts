@@ -408,6 +408,9 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
     const event = dialect === "cursor" ? "beforeShellExecution" : dialect === "copilot" ? "preToolUse" : "PreToolUse";
     for (const failClosed of [false, true]) {
       const expectedFail = failClosed ? "fail-closed" : "fail-open";
+      // Codex documents no way to make a failed hook block, and Copilot documents that a timeout never does.
+      const failureBlocks = failClosed && dialect !== "codex";
+      const timeoutBlocks = failureBlocks && dialect !== "copilot";
 
       // Timeout, cancel, output flood, exit 1, exit 2
       const vCancel = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", failClosed, cancelled: true });
@@ -417,23 +420,23 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
 
       const vTimeout = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", failClosed, timedOut: true });
       assert.equal(vTimeout.kind, expectedFail);
-      assert.equal(vTimeout.blocksAction, failClosed);
+      assert.equal(vTimeout.blocksAction, timeoutBlocks);
       verdictCases += 1;
 
       const vFlood = parseHookVerdict({ dialect, event, exitCode: 0, stdout: "{}", stderr: "", failClosed, outputLimitExceeded: true });
       assert.equal(vFlood.kind, expectedFail);
-      assert.equal(vFlood.blocksAction, failClosed);
+      assert.equal(vFlood.blocksAction, failureBlocks);
       verdictCases += 1;
 
       const vExit1 = parseHookVerdict({ dialect, event, exitCode: 1, stdout: "", stderr: "err", failClosed });
       assert.equal(vExit1.kind, expectedFail);
-      assert.equal(vExit1.blocksAction, failClosed);
+      assert.equal(vExit1.blocksAction, failureBlocks);
       verdictCases += 1;
 
       const vExit2 = parseHookVerdict({ dialect, event, exitCode: 2, stdout: "", stderr: "block", failClosed });
       if (dialect === "antigravity") {
         assert.equal(vExit2.kind, expectedFail);
-        assert.equal(vExit2.blocksAction, failClosed);
+        assert.equal(vExit2.blocksAction, failureBlocks);
       } else {
         assert.equal(vExit2.kind, "deny");
         assert.equal(vExit2.blocksAction, true);
