@@ -1859,7 +1859,11 @@ function loadedPackHooks(
     const manifest = harness === "antigravity" ? pluginJson(path.join(folder, "plugin.json")) : null;
     const pluginItems = pluginHooks(configJson, manifest, hooksFile, folder, harness, slug, true);
     // Claude Code alone reads hooks from a published skill's front matter; skip walking skills when the plugin recorded no parts.
-    if (harness === "claude" && Array.isArray(written) && written.length > 0) pluginItems.push(...pluginSkillHooks(folder, slug, true));
+    if (harness === "claude" && Array.isArray(written) && written.length > 0) {
+      // The audit can still identify a retained hook when the manifest directory cannot be opened.
+      const skillManifest = pluginJson(path.join(folder, ".claude-plugin", "plugin.json"));
+      pluginItems.push(...pluginSkillHooks(folder, slug, true, skillManifest));
+    }
     if (!error && pluginItems.length) {
       // Only call a copy old when both selected routes are known and the replacement no longer runs this hook unconditionally.
       const next = path.join(home, "generated", "marketplace", "plugins", slug);
