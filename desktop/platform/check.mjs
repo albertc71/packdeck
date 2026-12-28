@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { failedOutput, roundDeadline, runStage, stageCap } from './stage.mjs';
 import { stoppedStep } from './steps.mjs';
 
-const [mode, port, revision, seconds] = process.argv.slice(2);
+const [mode, port, revision, seconds, ...tests] = process.argv.slice(2);
 const deadline = roundDeadline(seconds);
 const root = path.resolve('..');
 const cache = path.join(root, 'cache');
@@ -161,10 +161,6 @@ async function main() {
     journey();
     return finish();
   }
-  run('desktop-install', npm('ci'));
-  const electron = JSON.parse(fs.readFileSync('desktop/node_modules/electron/package.json')).version;
-  assert.match(electron, /^\d+\.\d+\.\d+$/);
-  console.log(`CHECK Electron ${electron} display=${linux ? 'Xvfb' : win ? 'Windows' : 'Aqua'}`);
   const suite = (name, command, exe) => {
     const env = { ...process.env, NODE_OPTIONS: reporter };
     if (exe) env.PACKDECK_DESKTOP_EXE = exe;
@@ -173,6 +169,15 @@ async function main() {
       process.stderr.write('ROOT ' + JSON.stringify({ name: skipped, unexpectedSkip: true }) + '\n');
     });
   };
+  if (mode === 'root') {
+    // The type check npm test runs first covers the desktop app too, whose packages this mode does not install.
+    suite('root', ['npm', 'test', '--ignore-scripts', '--', ...tests]);
+    return finish();
+  }
+  run('desktop-install', npm('ci'));
+  const electron = JSON.parse(fs.readFileSync('desktop/node_modules/electron/package.json')).version;
+  assert.match(electron, /^\d+\.\d+\.\d+$/);
+  console.log(`CHECK Electron ${electron} display=${linux ? 'Xvfb' : win ? 'Windows' : 'Aqua'}`);
   if (mode === 'broad' || mode === 'full') {
     // The CLI route and link parser tests need the real worker too.
     if (linux) run('build-runner', npm('run', 'build:runner'));
