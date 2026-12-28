@@ -3134,9 +3134,8 @@ export function openEngine(options: EngineOptions) {
         left = closed;
         return apply(options.home, options);
       }, named, "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again."));
-      // The check leaves out the folders the fix named and no others, so one that closed since then stops it by name. It
-      // looks only at the agents the fix looked at: the plugin of any other still holds each skill ~/.agents/skills gives
-      // that agent too, and running the fix again would not take those out.
+      // Only the folders the fix named are left out, so one that closed since then stops the check by name. The writer
+      // can omit recorded duplicates for a closed agent, but the report cannot check what that agent currently loads.
       return { ...leavingOut(left, () => check(registry().homes)), applied };
     },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {

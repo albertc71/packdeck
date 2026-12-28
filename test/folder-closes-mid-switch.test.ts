@@ -422,9 +422,8 @@ test("a yes for a hook that is refused because an agent's folder closed or empti
       assert.equal(agreed(), left.has(".grok/plugins/pd-daily"), `${label}, the yes is on record: ${said}`);
     }
     // Grok Build reads Cursor's folder itself, so Daily gives that skill to the other agents only, in a folder for each.
-    // Written again while Grok's folder is closed, Daily holds the same files with that skill in the one folder all share.
-    const compared = (all: typeof before) => folder !== ".grok" ? all : new Map([...all].filter(([file]) => left.size === 0 || !inside(file, [".grok/plugins/pd-daily", ...left])).map(([file, text]) =>
-      inside(file, [".packdeck/generated/marketplace/plugins/pd-daily"]) ? [file.replace(/\/\w+-skills\//, "/skills/"), file.endsWith("plugin.json") ? "" : text] : [file, text]));
+    const compared = (all: typeof before) => folder !== ".grok" || left.size === 0 ? all
+      : new Map([...all].filter(([file]) => !inside(file, [".grok/plugins/pd-daily", ...left])));
     assert.deepEqual(compared(files), compared(before), label);
     engine.restore();
     assert.deepEqual(agentFiles(home), original, `${label}, Restore`);
