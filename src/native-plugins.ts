@@ -860,6 +860,7 @@ function inspectPluginDirectory(
     initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
     manifestOrder?: readonly string[];
     readManifest?: typeof inspectCodexManifest;
+    stateOnly?: boolean;
   } = {},
 ): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
   const rootProbe = probeLstat(installPath);
@@ -903,7 +904,7 @@ function inspectPluginDirectory(
     : options.readManifest
       ? { manifest: options.readManifest(installPath, realRoot, warnings, tracker.record), status: undefined }
       : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
-  const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
+  const parts = options.stateOnly ? EMPTY_PARTS() : inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
 
   const finalized = tracker.finalize();
   for (const item of finalized) warnings.push(item.warning);
@@ -1762,6 +1763,7 @@ function scanGrokPlugins(
   homes: ReturnType<typeof resolveHarnessHomes>,
   state: StateFile,
   scan: PluginDiscovery,
+  stateOnly = false,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   const grokHome = homes.grok;
@@ -1786,7 +1788,7 @@ function scanGrokPlugins(
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Could not check the plugin folder";
     if (folder) {
-      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: GROK_MANIFEST_ORDER });
+      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: GROK_MANIFEST_ORDER, stateOnly });
       ({ manifest, parts, unopenedFolders } = inspected);
       // collect_plugin reserves the canonical path before validating the manifest or resolving name conflicts.
       const root = inspected.realRoot;
@@ -1860,9 +1862,10 @@ function scanGrokPlugins(
   return results;
 }
 
-// Grok Build's user plugins in the order it loads them, for a view that needs only which of them it uses.
+// Grok Build's user plugins in the order it loads them, for a view that needs only which of them it uses. Every read of
+// the commands asks, so it does not list what each plugin contains.
 export function grokPlugins(homes: Homes) {
-  return scanGrokPlugins(resolveHarnessHomes(homes), { version: 1, files: {}, takeovers: [] }, { warnings: [] });
+  return scanGrokPlugins(resolveHarnessHomes(homes), { version: 1, files: {}, takeovers: [] }, { warnings: [] }, true);
 }
 
 // Never runs agy; reads only plugin metadata files in the Antigravity config folder.
