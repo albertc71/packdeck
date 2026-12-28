@@ -628,57 +628,48 @@ function inspectCodexManifest(
   realRoot: string,
   warnings: string[],
   recordUnopened: UnopenedRecorder,
-): { manifest: Record<string, unknown> | null; status: ManifestStatus } {
+): Record<string, unknown> | null {
   const checkEntry = (
     target: string,
     parent: string,
     kind: "file" | "dir",
     outsideWarning: string,
-  ): "found" | "absent" | "rejected" | "unknown" => {
+  ): "found" | "absent" | "stop" => {
     const probe = probeLstat(target);
     if (!probe.ok) {
       if (probe.gone) return "absent";
       recordUnopened(parent, probe.error);
-      return "unknown";
+      return "stop";
     }
     if (probe.stat.isSymbolicLink()) {
       const resolved = resolveWithinPlugin(target, root, realRoot);
-      if (resolved.status === "closed") {
-        recordUnopened(resolved.folder, resolved.error);
-        return "unknown";
-      }
-      if (resolved.status === "outside") warnings.push(outsideWarning);
-      return "rejected";
+      if (resolved.status === "closed") recordUnopened(resolved.folder, resolved.error);
+      else if (resolved.status === "outside") warnings.push(outsideWarning);
+      return "stop";
     }
-    return (kind === "file" ? probe.stat.isFile() : probe.stat.isDirectory()) ? "found" : "rejected";
+    return (kind === "file" ? probe.stat.isFile() : probe.stat.isDirectory()) ? "found" : "stop";
   };
 
-  let skipped = false;
   const rootFile = path.join(root, "plugin.json");
   const rootStatus = checkEntry(rootFile, root, "file", "Skipped symlink outside boundary: plugin.json");
-  if (rootStatus === "rejected" || rootStatus === "unknown") return { manifest: null, status: rootStatus };
+  if (rootStatus === "stop") return null;
   if (rootStatus === "found") {
     const text = safeReadText(rootFile, realRoot, MAX_JSON_BYTES, warnings, "plugin.json");
-    if (text === null) {
-      skipped = true;
-    } else {
+    if (text !== null) {
       try {
         const parsed: unknown = JSON.parse(text);
         if (isRecord(parsed) && typeof parsed.$schema === "string") {
           if (CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS.has(parsed.$schema)) {
             // Codex drops skills, hooks and mcpServers from Agent Plugins root plugin.json (AGENT_PLUGIN_FIELDS).
             return {
-              manifest: {
-                ...(parsed.name !== undefined ? { name: parsed.name } : {}),
-                ...(parsed.version !== undefined ? { version: parsed.version } : {}),
-                ...(parsed.description !== undefined ? { description: parsed.description } : {}),
-              },
-              status: "checked",
+              ...(parsed.name !== undefined ? { name: parsed.name } : {}),
+              ...(parsed.version !== undefined ? { version: parsed.version } : {}),
+              ...(parsed.description !== undefined ? { description: parsed.description } : {}),
             };
           }
           if (parsed.$schema.startsWith(AGENT_PLUGIN_SCHEMA_PREFIX)) {
             warnings.push(`Unsupported Agent Plugins schema in plugin.json: ${parsed.$schema}`);
-            return { manifest: null, status: "rejected" };
+            return null;
           }
         }
       } catch {
@@ -692,18 +683,15 @@ function inspectCodexManifest(
     const dirPath = path.join(root, dir);
     const dirStatus = checkEntry(dirPath, root, "dir", `Skipped ${dir}/ symlink outside plugin root`);
     if (dirStatus === "absent") continue;
-    if (dirStatus !== "found") return { manifest: null, status: skipped ? "unknown" : dirStatus };
+    if (dirStatus === "stop") return null;
 
     const filePath = path.join(dirPath, fileName);
     const fileStatus = checkEntry(filePath, dirPath, "file", `Skipped symlink outside boundary: ${rel}`);
     if (fileStatus === "absent") continue;
-    if (fileStatus !== "found") return { manifest: null, status: skipped ? "unknown" : fileStatus };
-    const text = safeReadText(filePath, realRoot, MAX_JSON_BYTES, warnings, rel);
-    if (text === null) return { manifest: null, status: "unknown" };
-    const manifest = parseJsonRecord(text, warnings, rel);
-    return { manifest, status: skipped ? "unknown" : manifest ? "checked" : "rejected" };
+    if (fileStatus === "stop") return null;
+    return safeReadJson(filePath, realRoot, warnings, rel);
   }
-  return { manifest: null, status: skipped ? "unknown" : "checked" };
+  return null;
 }
 
 function inspectManifestAt(
@@ -795,12 +783,7 @@ function inspectPluginDirectory(
     preloadedManifest?: Record<string, unknown> | null;
     initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
     manifestOrder?: readonly string[];
-    readManifest?: (
-      root: string,
-      realRoot: string,
-      warnings: string[],
-      recordUnopened: UnopenedRecorder,
-    ) => { manifest: Record<string, unknown> | null; status: ManifestStatus };
+    readManifest?: typeof inspectCodexManifest;
   } = {},
 ): { manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
   const rootProbe = probeLstat(installPath);
@@ -842,7 +825,7 @@ function inspectPluginDirectory(
   const { manifest, status } = options.preloadedManifest !== undefined
     ? { manifest: options.preloadedManifest, status: "checked" as const }
     : options.readManifest
-      ? options.readManifest(installPath, realRoot, warnings, tracker.record)
+      ? { manifest: options.readManifest(installPath, realRoot, warnings, tracker.record), status: undefined }
       : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
   const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker);
 
@@ -852,7 +835,7 @@ function inspectPluginDirectory(
     manifest,
     parts,
     realRoot,
-    manifestStatus: status,
+    ...(status && { manifestStatus: status }),
     unopenedFolders: finalized.map(({ folder, path: at, code }) => ({ folder, path: at, code })),
   };
 }
