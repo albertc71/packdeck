@@ -601,6 +601,7 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, unverified:
   // advice on any row: each row is placed on its own, so one look that failed can place a copy's rows apart.
   const held = new Set(items.filter((item) => !settled(item)).map(groupOf));
   const lines = items.map((item) => {
+    if (item.unopened) return unopenedLine(item);
     if (item.unverified) return `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds`;
     if (item.kept) return keptLine(item);
     const { unfinished: partly, left } = placed.get(item)!;
@@ -686,6 +687,8 @@ const keptLine = ({ id, where, unchecked }: { id: string; where: string; uncheck
     ? `${where} may be ${id}, which Packdeck could not check; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`
     : `${where} is ${id}; Packdeck kept what is there as it is and did not check it, so it may still hold hooks or tool servers`;
 
+const unopenedLine = ({ where }: { where: string }) => `Packdeck could not check ${where}, since it cannot open it; it may still hold hooks or tool servers`;
+
 const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
 // A settings file Restore could not read is named apart from the yeses, which it took back before reading anything,
@@ -693,7 +696,7 @@ const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: tr
 const unreadSettings = (what: string, error: unknown) =>
   new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
 
-export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; antigravity?: true; claude?: true }) => item.kept ? keptLine(item) : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : item.claude ? `${item.id} is still in ${item.where}; remove that copy, or uninstall the plugin in Claude Code and install it again, to take it out` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
+export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; unopened?: true; antigravity?: true; claude?: true }) => item.kept ? keptLine(item) : item.unopened ? unopenedLine(item) : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : item.claude ? `${item.id} is still in ${item.where}; remove that copy, or uninstall the plugin in Claude Code and install it again, to take it out` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
 // from, which the caller holds its own later steps to. optionsFor gives the homes and the places
@@ -4087,9 +4090,12 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
 // reader, on a row for a part, is the agent that loads the folder holding it.
+// unopened marks the one row for a file or folder in Grok Build's copies, or their plugins folder, that cannot be opened.
+// Each copy or part looked for in there would be a row of its own, there or not, and a copy may be Packdeck's own with only
+// its permissions wrong. A row for the plugins folder names no copy.
 // Without the saved switches, a copy for a profile they decide is unverified and everything it holds is named; every other
 // profile is audited in full.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[], readSettings?: SettingsReader): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[], readSettings?: SettingsReader): { id: string; where: string; copy?: string; unverified?: true; unopened?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
   const found: ReturnType<typeof activeCopies> = [];
   const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
     const start = found.length;
@@ -4169,6 +4175,19 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
       return false;
     }
+  };
+  const unopened = new Set<string>();
+  const nameUnopened = (closed: ClosedFolder, copy?: string) => {
+    if (unopened.has(closed.path)) return;
+    unopened.add(closed.path);
+    found.push({ id: "a file or folder Packdeck cannot open", where: closed.path, ...(copy === undefined ? {} : { copy }), unverified: true, unopened: true });
+  };
+  const inGrok = (folder: string, within: string) => {
+    const plugins = path.dirname(folder);
+    const closed = reachedThroughLink(plugins, within) ? undefined : outermostClosed(plugins);
+    if (closed === undefined) return there(folder, within);
+    nameUnopened(closed);
+    return false;
   };
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const profiles = written ?? loadProfiles(home);
@@ -4284,7 +4303,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     // front matter is matched by text alone.
     for (const geminiHome of geminiHomes) if (mark("antigravity", () => there(path.join(geminiHome, "plugins", slug), geminiHome))) folders.push({ folder: path.join(geminiHome, "plugins", slug), reader: "antigravity", moved: true });
     // Grok Build loads a plugin folder of its own plugins folder and runs the hooks and tool servers in it.
-    for (const grokHome of grokHomes) if (there(path.join(grokHome, "plugins", slug), grokHome)) folders.push({ folder: path.join(grokHome, "plugins", slug), reader: "grok", moved: false, grok: true });
+    for (const grokHome of grokHomes) if (inGrok(path.join(grokHome, "plugins", slug), grokHome)) folders.push({ folder: path.join(grokHome, "plugins", slug), reader: "grok", moved: false, grok: true });
     // A copy Packdeck recorded is audited where it was put, which a plugins folder reached through an allowed link, or a
     // home no longer in use, makes another place than the ones above.
     for (const recorded of Object.keys(state.grokPlugins ?? {})) {
@@ -4296,7 +4315,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         if (!blockedByPlainFile(path.dirname(recorded)) && pathExists(recorded)) found.push({ id: `a ${GROK_NAME} plugin copy in a home Packdeck cannot verify`, where: recorded, unverified: true });
         continue;
       }
-      if (there(recorded, within)) folders.push({ folder: recorded, reader: "grok", moved: false, grok: true });
+      if (inGrok(recorded, within)) folders.push({ folder: recorded, reader: "grok", moved: false, grok: true });
     }
     // A profile that was never written has no record either, and no copy to name.
     if (unsure !== undefined && !(unrecorded && folders.length === 0)) found.push(unsure);
@@ -4306,7 +4325,17 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       const source = folderSource(folder);
       const copy = readPayload(source);
       const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
-      for (const { what, file } of unexpectedPayload(copy, isGrok ? expected.grok : claude ? expectedClaude : expected.plugin, moved, { layouts: isGrok ? "grok" : "plugin", whole: isGrok ? whole.grok : whole.plugin, idle: claude === true || profile?.on !== true })) found.push({ id: what, where: path.join(folder, file), copy: folder, ...agent, ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
+      // Only the place itself is tried, not what is in it, which would read past the limit the copy was read under.
+      const unread = (row: { id: string; where: string }, file: string) => {
+        const closed = isGrok ? unopenedIn(path.join(folder, file), 0) : undefined;
+        if (closed === undefined) found.push({ ...row, copy: folder, unverified: true, ...agent });
+        else nameUnopened(closed, folder);
+      };
+      for (const { what, file } of unexpectedPayload(copy, isGrok ? expected.grok : claude ? expectedClaude : expected.plugin, moved, { layouts: isGrok ? "grok" : "plugin", whole: isGrok ? whole.grok : whole.plugin, idle: claude === true || profile?.on !== true })) {
+        const row = { id: what, where: path.join(folder, file) };
+        if (unreadable.has(`${what}\0${file}`)) unread(row, file);
+        else found.push({ ...row, copy: folder, ...agent });
+      }
       const record = source.read(PARTS_RECORD);
       if (record === null) continue;
       let parts: unknown;
@@ -4316,7 +4345,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         parts = null;
       }
       if (!Array.isArray(parts) || !parts.every((part) => part && typeof part.id === "string" && typeof part.hash === "string")) {
-        found.push({ id: "unreadable list of hooks and tool servers", where: folder, copy: folder, unverified: true, ...agent });
+        unread({ id: "unreadable list of hooks and tool servers", where: folder }, PARTS_RECORD);
         continue;
       }
       for (const part of parts as { id: string; hash: string }[]) {
@@ -5150,10 +5179,9 @@ function pathExists(target: string): boolean {
   }
 }
 
-// The first part of a folder, by name, that cannot be opened, if there is one within the number of entries a copy is read
-// to. Links are not followed.
-function unopenedIn(folder: string): ClosedFolder | undefined {
-  let left = SOURCE_LIMITS.files;
+// The first part of a file or folder, by name, that cannot be opened, if there is one within left entries. Links are not
+// followed.
+function unopenedIn(folder: string, left: number = SOURCE_LIMITS.files): ClosedFolder | undefined {
   let at = folder;
   const open = (target: string): void => {
     at = target;
