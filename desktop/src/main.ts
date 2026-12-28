@@ -42,6 +42,10 @@ let window: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let rendererReadyForTray = false;
 let keepInTray = false;
+let quitting = false;
+let balloonClick: (() => void) | null = null;
+// Keep references to clickable notifications until they close so GC cannot drop their click handlers.
+const activeNotifications = new Set<Notification>();
 const invocation = parseCliInvocation(process.argv, app.isPackaged);
 const runner = app.isPackaged ? path.join(process.resourcesPath, "runner") : path.join(import.meta.dirname, "../dist-runner");
 
@@ -73,7 +77,7 @@ const local = localViews(runner);
 // so git and the agents' commands would not be found. The login shell has the user's PATH.
 // Its startup files may print text of their own, so the value travels between markers,
 // and the shell runs asynchronously so a slow startup does not hold the window.
-// All but the initial library and draft reads wait for this lookup, so it gives up at its own deadline:
+// Requests other than the initial library, draft and running Send reads wait for this lookup, so it has its own deadline:
 // a shell that ignores signals, or leaves a program holding its output open, never ends the lookup by itself.
 // A read answered before the lookup lets a person quit while the shell still runs, so the quit stops it, and only the
 // app that holds the single-instance lock starts one.
@@ -102,6 +106,11 @@ const requests = createRequests({
     if (window && !window.isDestroyed()) window.webContents.send("packdeck:fs-changed", event);
     if (tray && changesTrayMenu(event.paths)) void trayFollower.refresh();
   },
+  onSends: (sends) => {
+    const had = trayController.sends.length > 0;
+    trayController.updateSends(sends);
+    if (had && sends.length === 0 && resting()) releaseWhenIdle();
+  },
 });
 
 function isFromPanel(event: Electron.IpcMainInvokeEvent): boolean {
@@ -129,7 +138,7 @@ function applyZoom(action: ZoomAction): number {
 const resting = (): boolean => keepInTray && tray !== null && !window;
 
 const IDLE_MS = 3000;
-// How soon to look again when a sign-in or a Send outlives the window; nothing tells the main process when one ends.
+// How soon to look again when a sign-in or link import outlives the window; a Send reports its end through onSends.
 const STILL_BUSY_MS = 30_000;
 let idleTimer: NodeJS.Timeout | undefined;
 function releaseWhenIdle(wait = IDLE_MS): void {
@@ -160,12 +169,33 @@ function stopLibraryWatch(): void {
   libraryWatch = undefined;
 }
 
-function notify(title: string, body: string): void {
+function notify(title: string, body: string, onClick?: () => void): (() => void) | undefined {
   // Windows shows a notification only for an app registered with its Start menu, which the ZIP build is not.
   try {
-    if (process.platform === "win32") tray?.displayBalloon({ title, content: body || "Switched from the tray." });
-    else if (Notification.isSupported()) new Notification({ title, body, silent: true }).show();
-  } catch { /* A switch it told of is done, and the tray menu shows it. */ }
+    if (process.platform === "win32") {
+      balloonClick = onClick ?? null;
+      tray?.displayBalloon({ title, content: body || "Switched from the tray." });
+      return onClick ? () => {
+        if (balloonClick !== onClick) return;
+        balloonClick = null;
+        tray?.removeBalloon();
+      } : undefined;
+    } else if (Notification.isSupported()) {
+      const notice = new Notification({ title, body, silent: !onClick });
+      if (onClick) {
+        activeNotifications.add(notice);
+        const drop = () => activeNotifications.delete(notice);
+        notice.on("click", () => { drop(); onClick(); });
+        notice.on("close", drop);
+      }
+      notice.show();
+      return () => {
+        activeNotifications.delete(notice);
+        try { notice.close(); } catch { /* The desktop notification may already be closed. */ }
+      };
+    }
+  } catch { /* The tray menu still shows the profile state or waiting question. */ }
+  return undefined;
 }
 
 function createWindow(): void {
@@ -217,17 +247,23 @@ function createWindow(): void {
     local.close();
     rendererReadyForTray = false;
   });
+  window.on("show", () => trayController.windowVisibilityChanged());
+  window.on("hide", () => trayController.windowVisibilityChanged());
+  window.on("minimize", () => trayController.windowVisibilityChanged());
+  window.on("restore", () => trayController.windowVisibilityChanged());
   window.on("closed", () => {
     requests.stopWatching();
     local.close();
     rendererReadyForTray = false;
     window = null;
+    trayController.windowVisibilityChanged();
     if (resting()) {
       watchLibrary();
       releaseWhenIdle();
     }
   });
   rendererReadyForTray = false;
+  trayController.windowVisibilityChanged();
   void window.loadURL(panelUrl);
 }
 
@@ -259,6 +295,9 @@ const trayController = createTrayController({
   },
   quit: () => app.quit(),
   resting,
+  windowVisible: () => Boolean(window && !window.isDestroyed() && window.isVisible() && !window.isMinimized()),
+  canNotify: () => !quitting && (window && !window.isDestroyed() ? !window.isVisible() || window.isMinimized() : resting() || process.platform === "darwin"),
+  notifyPermission: (_send, notice, onClick) => notify(notice.title, notice.body, onClick),
   switchQuietly: async (command) => {
     const input = command.kind === "use" ? { name: command.name, exclusive: true } : { name: command.name, enabled: command.enabled };
     const answer = await requests.request("packdeck.profile.switchPreviewed", input);
@@ -282,8 +321,13 @@ function createTray(): void {
     const size = process.platform === "linux" ? 22 : 16;
     const trayIcon = baseIcon.isEmpty() ? baseIcon : baseIcon.resize({ width: size, height: size });
     tray = new Tray(trayIcon);
-    tray.setToolTip("Packdeck");
+    tray.setToolTip(trayController.tooltip());
     tray.on("click", () => showMainWindow());
+    tray.on("balloon-click", () => {
+      const handler = balloonClick;
+      balloonClick = null;
+      handler?.();
+    });
     tray.setContextMenu(Menu.buildFromTemplate(trayController.menuTemplate()));
   } catch {
     tray = null;
@@ -403,9 +447,13 @@ else {
   // The engine bounds its git and agent commands, and each program the packdeck command's PATH entry needs has 15
   // seconds, so a stuck one cannot hold the quit forever.
   app.on("before-quit", (event) => {
+    quitting = true;
+    trayController.beginQuit();
     if (requests.beginQuit()) event.preventDefault();
   });
   app.on("will-quit", () => {
+    quitting = true;
+    trayController.beginQuit();
     requests.stopWatching();
     clearTimeout(idleTimer);
     stopLibraryWatch();

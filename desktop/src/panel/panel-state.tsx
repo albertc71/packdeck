@@ -1,5 +1,6 @@
 import * as React from "react"
 import { AgentContext, harnessIconKeyFromPackId, type AgentIdentity } from "@/components/harness-icons"
+import type { ActiveSend, SendOutcome, SendScope } from "../../../src/panel-requests.ts"
 import type { PermissionAsk } from "../../../src/types.ts"
 import { HARNESSES } from "../../../src/harness-registry"
 import { createSnapshotHolder } from "../../../src/snapshot-parts"
@@ -13,7 +14,7 @@ import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitch
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
-import { finishOrganizerSend, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
+import { finishOrganizerSend, organizerBatch, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
 
 export type View = "profiles" | "skills" | "loadout" | "studio" | "live" | "plugins" | "settings"
 
@@ -177,6 +178,7 @@ export type State = {
   routesError: string
   // The Sends running now, by draft: a Send runs beside other work, so it keeps its own state, not the busy flag.
   sending: Record<string, Sending>
+  revealSend?: string
   // How each draft's newest Send ended, for the card that sent it: whether the reply was checked, or why not.
   sent: Record<string, SentOutcome>
   // A Codex or Grok Build sign-in in progress, kept here so leaving Settings keeps its link, code and Cancel. event is
@@ -223,6 +225,8 @@ export type PlanMessage = { role: "you" | "ai"; at: number; text: string; route?
 export type PlanConversation = { id: string; title: string; leftOut?: number; kind?: "plan"; messages: PlanMessage[] }
 export type PlanRequest = { sha256: string; bytes: number; history: number; dropped: number; plugins: number; leftOut: number; sendable: string[]; sendSystem?: { version: number; text: string }; prompt: { id: string; version: number; text: string } }
 type PlanState = { current: PlanConversation | null; list: AskSummary[]; text: string; shown: PlanRequest | null; pasted: string; refused: string }
+type SendTarget = Pick<ActiveSend, "send" | "target" | "scope" | "request" | "label" | "organizer">
+type OrganizerSendResult = { reply: OrganizerReply; warning?: string }
 
 export type Route = SendRoute & { account: string | null; signIn: string | null; note: string }
 export type Sending = { send: string; request: string; kind: string; label: string; model: string | null; startedAt: number; cancelling: boolean; stage: "starting" | "waiting" | "checking" | null
@@ -470,6 +474,7 @@ function usePanelState() {
       ...(shouldResetHarness(s.commandHarness) ? { commandHarness: "all" } : {}),
     }
   }
+  const sendsRestored = React.useRef(false)
   const run = React.useCallback(async (action: () => unknown, activity = "Working…", undo?: Undo, undoText?: (data: Snapshot) => string) => {
     if (busy.current) return
     busy.current = true
@@ -482,6 +487,7 @@ function usePanelState() {
     set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null, clipboardFailed: null, undo: null })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false, activity: "" }
+    let restored: ActiveSend[] = []
     try {
       const value = await action()
       const result = report(value, state.data?.agents)
@@ -517,6 +523,14 @@ function usePanelState() {
         }
       }
       done.drafts = await request("packdeck.draft.list")
+      if (!sendsRestored.current) {
+        const listed = await request("packdeck.send.list")
+        if (!Array.isArray(listed)) throw new Error("Packdeck could not read the running Sends.")
+        restored = listed
+        sendsRestored.current = true
+        // A tray command takes precedence over opening a running Send on its own.
+        await trayPendingReady.current
+      }
       Object.assign(done, await readOpenInspectorPatch(done.data, () => true))
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
@@ -527,15 +541,24 @@ function usePanelState() {
       if (said.length) done.notice = [done.notice ?? "", ...said].filter(Boolean).join("\n")
       if (done.undo) done.undo = { ...done.undo, until: Date.now() + UNDO_MS }
       busy.current = false
+      const attached = mounted.current && restored.length ? attachRunningSendsRef.current(restored) : null
       // A notice a background read added while the action ran is kept beside the action's own.
       set((s) => {
         // Merge against the current list so a dismissal during the request still takes effect.
         const pending = new Map(s.reload.map((step) => [step.agent, step]))
         for (const step of done.reload ?? []) pending.set(step.agent, step)
+        const nextData = done.data ?? s.data
+        const nextDrafts = done.drafts ?? s.drafts
+        const sending = attached ? { ...s.sending, ...attached } : s.sending
+        const nav = restored.length && deferredTrayCommands.current.length === 0 && s.view === "profiles" && !s.profileOpen && !s.confirmOff && !s.profileImpact && !s.reader
+          ? initialSendViewPatch(restored, nextData, nextDrafts, s)
+          : {}
         return applySnapshotPatch(s, {
           // A library from the last launch never outlives the check: without a fresh one it goes, before anything unlocks.
           ...(s.unchecked ? { unchecked: false, ...(done.data ? {} : { data: null, parts: [] }) } : {}),
           ...done,
+          ...nav,
+          sending,
           reload: [...pending.values()],
           notice: joinNotices(done.notice, s.notice),
         })
@@ -747,8 +770,15 @@ function usePanelState() {
     routesFor.current = routesOff
     if (routesCheck.current) void loadRoutes(true)
   }, [routesOff, loadRoutes])
-  // Sends that Cancel was pressed on, so their failure reads as cancelled rather than as an error.
+  // A direct Send can only report cancellation when Cancel was pressed and the engine confirms it.
   const cancelled = React.useRef(new Set<string>())
+  const mounted = React.useRef(true)
+  const sendPolls = React.useRef(new Map<string, ReturnType<typeof setInterval>>())
+  React.useEffect(() => () => {
+    mounted.current = false
+    for (const poll of sendPolls.current.values()) clearInterval(poll)
+    sendPolls.current.clear()
+  }, [])
   // Sign-ins that Cancel was pressed on, by session, so their end reads as cancelled.
   const signInCancelled = React.useRef(new Set<string>())
   const sendCount = React.useRef(0)
@@ -764,26 +794,188 @@ function usePanelState() {
     catch (error) { updatePlan({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
   }, [updatePlan])
 
-  const beginSend = (id: string, route: SendRoute, requestHash = "", kind = "") => {
-    const send = `send-${Date.now()}-${++sendCount.current}`
-    const startedAt = Date.now()
-    set((s) => ({ error: "", notice: "", sent: Object.fromEntries(Object.entries(s.sent).filter(([key]) => key !== id)), sending: { ...s.sending, [id]: { send, request: requestHash, kind, label: route.label, model: route.model, startedAt, cancelling: false, stage: null, reply: "", thinking: "", end: { reply: 0, thinking: 0 }, permission: null } } }))
+  const sendViewPatch = ({ target, scope, send }: Pick<ActiveSend, "target" | "scope" | "send">, data: Snapshot | null, drafts: DraftSummary[], current: State): Partial<State> => {
+    const clear = { reader: null, confirmPack: "", confirmRestore: false, focusConnections: false, focusAgents: false, revealSend: send }
+    if (scope === "draft") {
+      if (viewOn(data, "studio")) {
+        const known = drafts.some((d) => d.id === target) || Boolean(current.sending[target])
+        return {
+          ...clear,
+          view: "studio",
+          thread: known ? target : "",
+          ...(current.addOpen && current.addThread !== target ? { addOpen: false, addThread: "" } : {}),
+        }
+      }
+      if (data?.liveReply === "tab" && viewOn(data, "live")) return { ...clear, view: "live" }
+      return { ...clear, view: "studio", thread: target }
+    }
+    if (scope === "ask") return { ...clear, view: "studio", thread: "", compose: "ask", addOpen: false, addThread: "" }
+    if (scope === "plan") {
+      if (data?.askPanel === "studio") return { ...clear, view: "studio", thread: "", compose: "plan", addOpen: false, addThread: "" }
+      if (viewOn(data, "ask-packdeck")) return { askDock: true, revealSend: send }
+      return {}
+    }
+    return { ...clear, view: "studio", thread: "", compose: "organize", addOpen: false, addThread: "" }
+  }
+
+  const initialSendViewPatch = (active: ActiveSend[], data: Snapshot | null, drafts: DraftSummary[], current: State): Partial<State> => {
+    const asking = active.find((item) => item.permission !== null)
+    if (asking) return sendViewPatch(asking, data, drafts, current)
+    const draft = active.find((item) => item.scope === "draft")
+    if (draft && data?.liveReply === "tab" && viewOn(data, "live")) return { view: "live", reader: null, confirmPack: "", confirmRestore: false, revealSend: draft.send }
+    const first = active[0]
+    return first ? sendViewPatch(first, data, drafts, current) : {}
+  }
+
+  const stopSendPoll = (send: string) => {
+    clearInterval(sendPolls.current.get(send))
+    sendPolls.current.delete(send)
+  }
+  const failedSend = (send: string, error: unknown): SendOutcome => {
+    const message = (error as Error)?.message || String(error)
+    return cancelled.current.has(send) && /^Send cancelled\b/.test(message)
+      ? { status: "cancelled" }
+      : { status: "failed", message }
+  }
+  const finishSend = async (active: SendTarget, outcome: SendOutcome, options: { notes?: string[]; shown?: AskRequest | PlanRequest; reopened?: boolean } = {}) => {
+    const { target, send, scope } = active
+    stopSendPoll(send)
+    cancelled.current.delete(send)
+    if (!mounted.current) return
+    const checked = outcome.status === "checked"
+    const label = (checked && outcome.label) || active.label
+    const done: Partial<State> = {}
+    if (outcome.status === "cancelled") {
+      done.notice = scope === "ask" || scope === "plan"
+        ? `Send to ${label} cancelled. Nothing was kept.`
+        : `Send to ${label} cancelled. Nothing was applied.`
+    } else if (!checked) {
+      done.error = outcome.message
+    }
+    const finish = (patch: (s: State) => Partial<State>) => {
+      if (options.notes?.length) done.notice = joinNotices(done.notice, ...options.notes)
+      if (mounted.current) set((s) => {
+        if (s.sending[target]?.send !== send) return {}
+        const { [target]: _, ...sending } = s.sending
+        return { ...done, sending, ...patch(s) }
+      })
+    }
+    if (scope === "draft") {
+      if (checked) done.notice = `Sent to ${label}. The reply was checked as a pasted one would be.`
+      try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
+      finish((s) => ({ sent: { ...s.sent, [target]: { request: active.request, label, checked, text: done.error || done.notice || "" } } }))
+      return
+    }
+    const clearPreview = outcome.status === "stale-preview"
+    if (scope === "ask") {
+      const conversation = checked ? outcome.value as AskConversation : undefined
+      if (conversation) done.notice = `Sent to ${label}. The answer was kept in this conversation.`
+      finish((s) => conversation ? { ask: { ...s.ask, current: conversation, shown: null, text: "", attachment: "", pasted: "" } }
+        : clearPreview && s.ask.shown === options.shown ? { ask: { ...s.ask, shown: null, pasted: "" } } : {})
+      if (conversation) { await refreshAsk(); await refreshSendHistory() }
+      return
+    }
+    if (scope === "plan") {
+      const conversation = checked ? outcome.value as PlanConversation : undefined
+      if (conversation) done.notice = `Sent to ${label}. The answer was kept in this conversation; nothing changes until you press Apply.`
+      finish((s) => conversation ? { plan: { ...s.plan, current: conversation, shown: null, text: "", pasted: "" } }
+        : clearPreview && s.plan.shown === options.shown ? { plan: { ...s.plan, shown: null, pasted: "" } } : {})
+      if (conversation) { await refreshPlan(); await refreshSendHistory() }
+      return
+    }
+    const result = checked ? outcome.value as OrganizerSendResult : null
+    const completed = active.organizer && { ...active.organizer, sha256: active.request, send }
+    const stale = outcome.status === "failed" && Boolean(outcome.stale)
+    let restored: OrganizerRequest | undefined
+    let reply = result?.reply ?? null
+    if (result) {
+      done.notice = [`Sent to ${label}. The reply was checked; nothing changes until you apply tags.`, result.warning].filter(Boolean).join(" ")
+      if (options.reopened && completed) {
+        try {
+          const shown: OrganizerRequest = await request("packdeck.organize.request", { page: completed.page })
+          if (organizerBatch(shown) !== organizerBatch(completed)) throw new Error("The library changed after the Organizer Send. Show the new request before applying tags.")
+          if (!shown.reply && !result.warning) throw new Error(shown.replyWarning || "Packdeck could not read the checked Organizer reply.")
+          restored = shown
+          reply = shown.reply ?? result.reply
+        } catch (error) {
+          done.notice = ""
+          done.error = (error as Error)?.message || String(error)
+          reply = null
+        }
+      }
+    }
+    finish((s) => {
+      const selected = s.organizer ?? (restored && { shown: restored, reply: null, picked: [] })
+      if (!completed || !selected) return {}
+      // Do not replace another batch's reply or messages when an older Send ends.
+      if (organizerBatch(selected.shown) !== organizerBatch(completed)) return { error: s.error, notice: s.notice }
+      return finishOrganizerSend({ ...s, organizer: selected }, completed, done, reply, stale)
+    })
+    if (result) await refreshSendHistory()
+  }
+
+  // The original window gets the outcome on the Send call. A reopened window has only its status stream.
+  const pollSend = (target: string, sending: Sending, onFinished?: (outcome: SendOutcome) => void) => {
+    const { send } = sending
     let reading = false
-    let end = { reply: 0, thinking: 0 }
+    let end = sending.end
     const poll = setInterval(() => {
-      if (reading) return
+      if (reading || !mounted.current) return
       reading = true
       request("packdeck.send.status", { send, since: end }).then((answer) => {
+        if (!mounted.current || sendPolls.current.get(send) !== poll) return
+        if (onFinished && answer.running === false) {
+          onFinished(answer.outcome ?? { status: "failed", message: "Packdeck lost track of this Send. Its outcome is unknown." })
+          return
+        }
         end = answer.end
         set((s) => {
-          const now = s.sending[id]
+          const now = s.sending[target]
           if (now?.send !== send) return {}
-          return { sending: { ...s.sending, [id]: { ...now, stage: answer.stage, reply: now.reply + answer.reply, thinking: now.thinking + answer.thinking, end: answer.end, permission: answer.permission } } }
+          return { sending: { ...s.sending, [target]: {
+            ...now,
+            cancelling: now.cancelling || Boolean(answer.cancelling),
+            stage: answer.stage,
+            reply: now.reply + answer.reply,
+            thinking: now.thinking + answer.thinking,
+            end,
+            permission: answer.permission,
+          } } }
         })
       }, () => undefined).finally(() => { reading = false })
     }, 400)
-    const stopPolling = () => { clearInterval(poll); cancelled.current.delete(send) }
-    return { send, stopPolling }
+    sendPolls.current.set(send, poll)
+  }
+
+  const attachRunningSendsRef = React.useRef<(list: ActiveSend[]) => Record<string, Sending>>(() => ({}))
+  attachRunningSendsRef.current = (list: ActiveSend[]): Record<string, Sending> => {
+    const added: Record<string, Sending> = {}
+    for (const active of list) {
+      if (sendPolls.current.has(active.send)) continue
+      const { send, target, request: hash, kind, label, model, startedAt, cancelling, stage, reply, thinking, end, permission } = active
+      const sending = added[target] = { send, request: hash, kind, label, model, startedAt, cancelling, stage, reply, thinking, end, permission }
+      if ((active.scope === "ask" || active.scope === "plan") && active.conversation) {
+        const scope = active.scope
+        void request("packdeck.ask.get", { id: active.conversation }).then((conversation) => {
+          if (!mounted.current || !conversation) return
+          set((s) => s.sending[target]?.send !== send ? {} : scope === "ask"
+            ? { ask: { ...s.ask, current: conversation } }
+            : { plan: { ...s.plan, current: conversation } })
+        }, () => undefined)
+      }
+      pollSend(target, sending, (outcome) => { void finishSend(active, outcome, { reopened: true }) })
+    }
+    return added
+  }
+
+  const beginSend = (target: string, route: SendRoute, scope: SendScope, request = "", kind = "", organizer?: SendTarget["organizer"]): SendTarget => {
+    const startedAt = Date.now()
+    const send = `send-${startedAt}-${++sendCount.current}`
+    const { label, model } = route
+    const sending: Sending = { send, request, kind, label, model, startedAt, cancelling: false, stage: null, reply: "", thinking: "", end: { reply: 0, thinking: 0 }, permission: null }
+    set((s) => ({ error: "", notice: "", sent: Object.fromEntries(Object.entries(s.sent).filter(([key]) => key !== target)), sending: { ...s.sending, [target]: sending } }))
+    pollSend(target, sending)
+    return { send, target, scope, request, label, organizer }
   }
 
   const recentRoutes = [...new Set([...(state.routeHistory ?? []), ...state.drafts.flatMap((d) => d.routeUses ?? (d.sentAt === null ? [] : [{ at: d.sentAt, route: d.route }])),
@@ -1365,33 +1557,15 @@ function usePanelState() {
     sendPlan: async (route: SendRoute) => {
       const { current, shown, text } = state.plan
       if (!shown || state.sending.plan) return
-      const { send, stopPolling } = beginSend("plan", route)
-      const done: Partial<State> = {}
-      let conversation: PlanConversation | undefined
-      let stale = false
+      const active = beginSend("plan", route, "plan", shown.sha256)
+      let outcome: SendOutcome
       try {
-        const result = await request("packdeck.plan.send", { agent: route.agent, conversation: current?.id ?? null, text, request: shown.sha256, send })
-        if (result.status === "stale-preview") {
-          stale = true
-          done.error = result.message
-        } else {
-          conversation = result.conversation
-          done.notice = `Sent to ${route.label}. The answer was kept in this conversation; nothing changes until you press Apply.`
-        }
+        const result = await request("packdeck.plan.send", { agent: route.agent, conversation: current?.id ?? null, text, request: shown.sha256, send: active.send })
+        outcome = result.status === "stale-preview" ? result : { status: "checked", value: result.conversation }
       } catch (error) {
-        const message = (error as Error)?.message || String(error)
-        if (cancelled.current.has(send) && /^Send cancelled\b/.test(message)) done.notice = `Send to ${route.label} cancelled. Nothing was kept.`
-        else done.error = message
-      } finally {
-        stopPolling()
-        set((s) => {
-          const { plan: _, ...rest } = s.sending
-          const kept = conversation ? { plan: { ...s.plan, current: conversation, shown: null, text: "", pasted: "" } }
-            : stale && s.plan.shown === shown ? { plan: { ...s.plan, shown: null, pasted: "" } } : {}
-          return { ...done, ...kept, sending: rest }
-        })
+        outcome = failedSend(active.send, error)
       }
-      if (conversation) { await refreshPlan(); await refreshSendHistory() }
+      await finishSend(active, outcome, { shown })
     },
     keepAsk: async (current: AskConversation) => {
       updateAsk({ current, shown: null, text: "", attachment: "", pasted: "" })
@@ -1400,91 +1574,50 @@ function usePanelState() {
     sendAsk: async (route: SendRoute) => {
       const { current, shown, text, library, attachment } = state.ask
       if (!shown || state.sending.ask) return
-      const { send, stopPolling } = beginSend("ask", route)
-      const done: Partial<State> = {}
-      let conversation: AskConversation | undefined
-      let stale = false
+      const active = beginSend("ask", route, "ask", shown.sha256)
+      let outcome: SendOutcome
       try {
-        const result = await request("packdeck.ask.send", { agent: route.agent, conversation: current?.id ?? null, text, library, attachment: attachment || undefined, request: shown.sha256, send })
-        if (result.status === "stale-preview") {
-          stale = true
-          done.error = result.message
-        } else {
-          conversation = result.conversation
-          done.notice = `Sent to ${route.label}. The answer was kept in this conversation.`
-        }
+        const result = await request("packdeck.ask.send", { agent: route.agent, conversation: current?.id ?? null, text, library, attachment: attachment || undefined, request: shown.sha256, send: active.send })
+        outcome = result.status === "stale-preview" ? result : { status: "checked", value: result.conversation }
       } catch (error) {
-        const message = (error as Error)?.message || String(error)
-        if (cancelled.current.has(send) && /^Send cancelled\b/.test(message)) done.notice = `Send to ${route.label} cancelled. Nothing was kept.`
-        else done.error = message
-      } finally {
-        stopPolling()
-        set((s) => {
-          const { ask: _, ...rest } = s.sending
-          const kept = conversation ? { ask: { ...s.ask, current: conversation, shown: null, text: "", attachment: "", pasted: "" } }
-            : stale && s.ask.shown === shown ? { ask: { ...s.ask, shown: null, pasted: "" } } : {}
-          return { ...done, ...kept, sending: rest }
-        })
+        outcome = failedSend(active.send, error)
       }
-      if (conversation) { await refreshAsk(); await refreshSendHistory() }
+      await finishSend(active, outcome, { shown })
     },
-    // A Send carries the same text, fix or review the request on screen was rendered with, and its sha256, so the
-    // engine refuses it if the request it would send is not that one. It answers true once the reply was checked.
-    // With code, a route plugin chose the backend and model; the engine takes its destination in place of the agent.
+    // The engine checks the Send against the SHA-256 of the request shown before contacting a route.
     send: async (id: string, message: { sha256: string; kind?: string; revision?: string; ask?: { text?: string; fix?: boolean; revise?: boolean; review?: string } }, route: SendRoute, code?: { route: string; destination: string }) => {
-      const { send, stopPolling } = beginSend(id, route, message.sha256, message.kind ?? "")
-      const done: Partial<State> = {}
-      let checked = false
-      let notes: string[] = []
+      if (state.sending[id]) return false
+      const active = beginSend(id, route, "draft", message.sha256, message.kind ?? "")
+      let outcome: SendOutcome
+      let notes: string[]
       try {
         const { text, fix, revise, review } = message.ask ?? {}
-        notes = (await requestWithNotes("packdeck.send", { id, ...(code ?? { agent: route.agent }), request: message.sha256, ...(message.revision === undefined ? {} : { revision: message.revision }), ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send })).notes
-        done.notice = `Sent to ${route.label}. The reply was checked as a pasted one would be.`
-        checked = true
+        notes = (await requestWithNotes("packdeck.send", { id, ...(code ?? { agent: route.agent }), request: message.sha256, ...(message.revision === undefined ? {} : { revision: message.revision }), ...(text === undefined ? {} : { text }), ...(fix ? { fix } : {}), ...(revise ? { revise } : {}), ...(review ? { review } : {}), send: active.send })).notes
+        outcome = { status: "checked" }
       } catch (error) {
-        const text = (error as Error)?.message || String(error)
         notes = notesOf(error)
-        // Only the cancel itself reads as cancelled: any other failure, such as a stop Packdeck could not confirm,
-        // shows as the error it is.
-        if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
-        else done.error = text
-      } finally {
-        stopPolling()
-        if (notes.length) done.notice = joinNotices(done.notice, ...notes)
-        try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
-        const text = done.error || done.notice || ""
-        set((s) => { const { [id]: _, ...rest } = s.sending; return { ...done, sending: rest, sent: { ...s.sent, [id]: { request: message.sha256, label: route.label, checked, text } } } })
+        outcome = failedSend(active.send, error)
       }
-      return checked
+      await finishSend(active, outcome, { notes })
+      return outcome.status === "checked"
     },
-    // The Library Organizer's Send runs as a Send named "organizer": it shows the same progress and Cancel. It answers
-    // the checked reply, or null when the Send failed or was cancelled.
     sendOrganizer: async (sha256: string, snapshot: string, page: number, route: SendRoute) => {
       if (state.sending.organizer) return null
-      const { send, stopPolling } = beginSend("organizer", route)
-      const done: Partial<State> = {}
-      let result: { reply: OrganizerReply; warning?: string } | null = null
-      let stale = false
-      let notes: string[] = []
+      const active = beginSend("organizer", route, "organizer", sha256, "", { snapshot, page })
+      let outcome: SendOutcome
+      let result: OrganizerSendResult | null = null
+      let notes: string[]
       try {
-        const answer = await requestWithNotes("packdeck.organize.send", { agent: route.agent, request: sha256, snapshot, page, send })
+        const answer = await requestWithNotes("packdeck.organize.send", { agent: route.agent, request: sha256, snapshot, page, send: active.send })
         result = answer.value
         notes = answer.notes
-        done.notice = [`Sent to ${route.label}. The reply was checked; nothing changes until you apply tags.`, result?.warning].filter(Boolean).join(" ")
+        outcome = { status: "checked", value: result }
       } catch (error) {
-        const text = (error as Error)?.message || String(error)
         notes = notesOf(error)
-        if (cancelled.current.has(send) && /^Send cancelled\b/.test(text)) done.notice = `Send to ${route.label} cancelled. Nothing was applied.`
-        else done.error = text
-        stale = /library changed/.test(text)
-      } finally {
-        stopPolling()
-        if (notes.length) done.notice = joinNotices(done.notice, ...notes)
-        // The reply lands in the panel's state, not the Organizer's, so a Send that finishes while another view is open
-        // still shows its reply when the person comes back.
-        set((s) => finishOrganizerSend(s, { send, sha256, snapshot, page }, done, result?.reply ?? null, stale))
+        const failure = failedSend(active.send, error)
+        outcome = failure.status === "failed" && /library changed/.test(failure.message) ? { ...failure, stale: true } : failure
       }
-      if (result) await refreshSendHistory()
+      await finishSend(active, outcome, { notes })
       return result
     },
     // Improve and Fork copy a skill into a new thread; the original is never written.
@@ -1499,7 +1632,18 @@ function usePanelState() {
     }, mode === "fork" ? `Forking ${skill}` : `Improving ${skill} with AI`),
     answerPermission: (id: string, number: number, option: string) => {
       const sending = state.sending[id]
-      if (sending) void request("packdeck.send.permission", { send: sending.send, number, option }).catch((error) => set({ error: (error as Error)?.message || String(error) }))
+      if (!sending) return
+      void request("packdeck.send.permission", { send: sending.send, number, option }).then(
+        (result) => {
+          if (!mounted.current || !result?.answered) return
+          set((s) => {
+            const now = s.sending[id]
+            if (now?.send !== sending.send || now.permission?.number !== number) return {}
+            return { sending: { ...s.sending, [id]: { ...now, permission: null } } }
+          })
+        },
+        (error) => { if (mounted.current) set({ error: (error as Error)?.message || String(error) }) },
+      )
     },
     cancelSend: (id: string) => {
       const sending = state.sending[id]
@@ -1565,11 +1709,14 @@ function usePanelState() {
   const trayModalOpen = React.useRef(false)
   trayModalOpen.current = Boolean(state.profileImpact || state.confirmOff)
   const deferredTrayCommands = React.useRef<TrayCommand[]>([])
+  const trayPendingReady = React.useRef<Promise<void>>(Promise.resolve())
   const dispatchTrayCommand = React.useCallback((command: TrayCommand) => {
     if (command.kind === "confirmOff") {
       set({ confirmOff: "profiles" })
     } else if (command.kind === "failed") {
       set((s) => ({ ...s, error: command.message, notice: joinNotices(command.notes?.join("\n"), s.notice) }))
+    } else if (command.kind === "openSend") {
+      set((s) => sendViewPatch(command, s.data, s.drafts, s))
     } else if (command.kind === "toggle") {
       latestActions.current.toggleProfile(command.name, command.enabled, command.preview, command.notes)
     } else {
@@ -1589,7 +1736,7 @@ function usePanelState() {
       dispatchTrayCommand(command)
     }
     const offCommand = bridge.onCommand(handle)
-    void bridge.takePending().then((queued) => {
+    trayPendingReady.current = bridge.takePending().then((queued) => {
       for (const command of queued) handle(command)
     }).catch((error) => {
       if (active) set({ error: error instanceof Error ? error.message : String(error) })
