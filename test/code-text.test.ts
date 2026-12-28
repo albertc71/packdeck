@@ -107,12 +107,15 @@ test('a request or reply colors its JSON and fenced blocks, and leaves its prose
     'files:', '[', '  {', '    "path": "a.md"', '  }', ']',
     '```sh', 'ls -l', '```',
     'rawInput: {', '  "count": 2', '}',
+    'Also:', '{ "seen": 3 }', '{"first": "a } b",', '"last": 1}',
     'Then "stop" if it fails.', '',
   ].join('\n');
   assert.equal(kindOfWord(request, '"selection"'), 'function');
   assert.equal(kindOfWord(request, '"path"'), 'function');
   assert.equal(kindOfWord(request, 'ls'), 'function');
   assert.equal(kindOfWord(request, '"count"'), 'function');
+  assert.equal(kindOfWord(request, '"seen"'), 'function');
+  assert.equal(kindOfWord(request, '"last"'), 'function');
   const prose = codeLines(request, 'mixed').filter((line) => /Return one|^files|Then "stop"/.test(line.map((piece) => piece.text).join('')));
   assert.deepEqual(prose.map((line) => line.some((piece) => piece.kind)), [false, false, false]);
 });
@@ -122,10 +125,15 @@ test('a reply that is one long line of JSON, and a block still being written, ar
   assert.equal(kindOfWord(reply, '"files"'), 'function');
   assert.equal(kindOfWord('{"selection":["S1"],', '"selection"'), 'function');
   assert.equal(kindOfWord('Run this:\n```sh\nls -l', 'ls'), 'function');
+  assert.equal(kindOfWord('Writing it now.\n{ "answer": "The skill', '"answer"'), 'function');
 });
 
 test('output that holds no code or JSON has no colors', () => {
   assert.deepEqual(colored('[1] see the notes, if "a" is true then run it\ncurl: (6) Could not resolve host\n'), []);
+  assert.deepEqual(colored('[ ] rename "a" to "b"\n[x] run the 2 checks\n[INFO] "done" after 5 s\n'), []);
+  // What a hook prints after its JSON answer stays plain, on the same line and on the next.
+  const json = '{"hookSpecificOutput": {"permissionDecision": "allow"}}';
+  assert.deepEqual(colored(`${json} checked "rm" in 5 ms\nskipped "git" and 2 others\n`), colored(json));
 });
 
 test('a very large or long-lined text stays plain', () => {

@@ -114,23 +114,25 @@ function partEnd(text: string, from: number, lang: Lang): number {
 // The blocks of a mixed text that have a language; what lies between them is prose.
 type Block = { from: number; to: number; lang: Lang | null }
 
-const JSON_TEXT = /^\s*(?:\{\s*(?:["}]|$)|\[\s*(?:[[{"\]]|$))/
 const FENCE = /^[ \t]*(`{3,}|~{3,})[ \t]*([\w+-]*)[^`]*$/
-const JSON_LINE = /^(?:\{"|\[[[{"]).*[\]}],?$/
-// A bare bracket, or one after a label as in "rawInput: {".
-const JSON_OPEN = /^(?:[\w.-]+: )?[[{]$/
-const JSON_CLOSE = /^[\]}],?$/
+// The start of a line that opens JSON: an object with a key or nothing in it, an array of objects, strings or arrays,
+// or a bracket left open, alone or after a label as in "rawInput: {". A space or a word after "[" is a checkbox or a
+// log tag.
+const JSON_START = /^(?:\s*(?:\{\s*["}]|\[\s*(?:[{"]|\[\s*[[{"\d\]]))|(?:[\w.-]+: )?[[{]+$)/
+// Strings are matched whole, so a bracket inside one is not counted.
+const JSON_BRACKET = /"[^"\\]*(?:\\.[^"\\]*)*"?|[[\]{}]/g
 
 export function blocksOf(text: string): Block[] {
-  if (JSON_TEXT.test(text)) return [{ from: 0, to: text.length, lang: "json" }]
   const blocks: Block[] = []
   let fence: { marks: string; word: string; from: number } | null = null
   let json: number | null = null
+  let depth = 0
   const close = (to: number) => {
     if (fence) blocks.push({ from: fence.from, to, lang: fenceLanguage(fence.word, text.slice(fence.from, to)) })
     if (json !== null) blocks.push({ from: json, to, lang: "json" })
     fence = null
     json = null
+    depth = 0
   }
   for (let from = 0; from < text.length; ) {
     const end = text.indexOf("\n", from)
@@ -139,13 +141,23 @@ export function blocksOf(text: string): Block[] {
     if (fence) {
       const closing = line.trimStart()
       if (closing.startsWith(fence.marks) && closing === closing[0].repeat(closing.length)) close(from)
-    } else if (json !== null) {
-      if (JSON_CLOSE.test(line)) close(next)
     } else {
+      // No line of JSON reads as a fence, so one also ends a bracket that was never closed.
       const opening = FENCE.exec(line)
-      if (opening) fence = { marks: opening[1], word: opening[2].toLowerCase(), from: next }
-      else if (JSON_LINE.test(line)) blocks.push({ from, to: next, lang: "json" })
-      else if (JSON_OPEN.test(line)) json = from
+      if (opening) {
+        close(from)
+        fence = { marks: opening[1], word: opening[2].toLowerCase(), from: next }
+      } else if (json !== null || JSON_START.test(line)) {
+        json ??= from
+        for (const found of line.matchAll(JSON_BRACKET)) {
+          if (found[0] === "{" || found[0] === "[") depth++
+          else if ((found[0] === "}" || found[0] === "]") && --depth === 0) {
+            // What follows the closing bracket on its line is prose again.
+            close(from + found.index + 1)
+            break
+          }
+        }
+      }
     }
     from = next
   }
