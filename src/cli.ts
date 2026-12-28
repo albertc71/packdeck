@@ -925,7 +925,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const ids = positionalArgs(rest.slice(1));
       const id = required(ids[0], `agents ${action} needs an agent id`);
       if (ids.length === 1) {
-        const result = engine.toggleAgent(id, action === "on", harness);
+        const result = engine.toggleAgent(id, action === "on", harness, "named");
         emit(result);
         printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
         return;
