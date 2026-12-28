@@ -6,6 +6,7 @@ import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { redactMcpArg } from "../src/mcp.ts";
 import { entityAllowRoots } from "../src/paths.ts";
+import { saveSettings } from "../src/store.ts";
 import { linearUrl, translationSettings } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -86,7 +87,7 @@ test("property: copy preview guards secret values and names left-out, unsupporte
       entry.url = `https://events-${i}.example.test/sse?api_key=${addSecret("SSE_URL")}`;
       expectRefused = true;
     } else if (transport === "http") {
-      const urlCase = pick(rng, ["clean", "cred-url", "path-key", "b64-path-key", "dotted-path-key", "query-key"] as const);
+      const urlCase = pick(rng, ["clean", "cred-url", "path-key", "b64-path-key", "dotted-path-key", "query-key", "encoded-url-query"] as const);
       let url = `https://api-${i}.example.test/mcp`;
       if (urlCase === "cred-url") {
         url = `https://user:${addSecret("URL_PASS")}@api-${i}.example.test/mcp?token=${addSecret("URL_TOK")}`;
@@ -106,6 +107,9 @@ test("property: copy preview guards secret values and names left-out, unsupporte
         const keyVal = `f9e8d7c6b5a43210${i}ab`;
         url = `https://api-${i}.example.test/mcp?p=${keyVal}`;
         expectCopiedKeys.push("Address parameter ?p");
+      } else if (urlCase === "encoded-url-query") {
+        url = `https://api-${i}.example.test/mcp?next=${encodeURIComponent(`https://other-${i}.example.test/mcp/a1b2c3d4e5f67890xy`)}`;
+        expectCopiedKeys.push("Address parameter ?next address path part 2");
       }
       if (src === "antigravity") entry.serverUrl = url;
       else if (src === "gemini-cli") entry.httpUrl = url;
@@ -140,7 +144,21 @@ test("property: copy preview guards secret values and names left-out, unsupporte
         expectUnsupported.push("env_http_headers.X-Tenant");
       }
     } else {
-      const argCase = pick(rng, ["plain", "token-arg", "figma-flag", "opaque-arg", "b64-eq-arg", "url-flag-arg", "bare-url-arg"] as const);
+      const argCase = pick(rng, [
+        "plain",
+        "token-arg",
+        "figma-flag",
+        "opaque-arg",
+        "b64-eq-arg",
+        "dash-b64-eq",
+        "url-flag-arg",
+        "bare-url-arg",
+        "conn-string-semi",
+        "conn-string-space",
+        "account-key",
+        "header-colon",
+        "main-colon-key",
+      ] as const);
       let args = ["status"];
       if (argCase === "token-arg") {
         args = ["--token", addSecret("CLI_ARG")];
@@ -154,12 +172,30 @@ test("property: copy preview guards secret values and names left-out, unsupporte
       } else if (argCase === "b64-eq-arg") {
         args = ["AbCdEfGhIjKlMnOp="];
         expectCopiedKeys.push("Argument 1");
+      } else if (argCase === "dash-b64-eq") {
+        args = ["-AbCdEfGhIjKl=="];
+        expectCopiedKeys.push("Argument 1");
       } else if (argCase === "url-flag-arg") {
         args = [`--url=https://proxy-${i}.example.test/mcp/a1b2c3d4e5f67890xy`];
         expectCopiedKeys.push("Argument 1 (--url) address path part 2");
       } else if (argCase === "bare-url-arg") {
         args = [`https://proxy-${i}.example.test/mcp/a1b2c3d4e5f67890xy`];
         expectCopiedKeys.push("Argument 1 address path part 2");
+      } else if (argCase === "conn-string-semi") {
+        args = ["--connection-string", `Server=db.example;User Id=app;Password=pw_${i}`];
+        expectCopiedKeys.push("Argument 2 after --connection-string");
+      } else if (argCase === "conn-string-space") {
+        args = [`host=db.example user=app password=pw_${i}`];
+        expectCopiedKeys.push("Argument 1");
+      } else if (argCase === "account-key") {
+        args = [`AccountName=a;AccountKey=ak_${i}`];
+        expectCopiedKeys.push("Argument 1");
+      } else if (argCase === "header-colon") {
+        args = ["-H", `X-Api-Token: tok_${i}`];
+        expectCopiedKeys.push("Argument 2 after -H");
+      } else if (argCase === "main-colon-key") {
+        args = ["main:AbCd1234EfGh5678"];
+        expectCopiedKeys.push("Argument 1");
       }
       if (src === "opencode") {
         entry.type = "local";
@@ -302,6 +338,16 @@ test("Cursor ${env:NAME} and Gemini CLI $NAME references carry over, $NAME is le
         command: "git",
         args: ["--max-tokens", "4096", "--key-file", "/tmp/k", "--keyspace", "ns", "--allow-private-network", "true", "--api-key", "--verbose"],
       },
+      ordinary_values: {
+        type: "stdio",
+        command: "git",
+        args: ["--repo", "my-org/my-repo", "--tz", "Europe/London", "--mime", "application/json", "--model", "openai/gpt-4o-mini", "docs/projects/reports", "--host", "db1.internal.example.com"],
+      },
+      docs_path_url: {
+        type: "http",
+        url: "https://api.example.test/s/documentation",
+      },
+      dash_token: { type: "stdio", command: "git", args: ["--token", "-AbCdEfGhIjKl=="] },
       figma: { type: "stdio", command: "git", args: ["--figma-api-key", "figd_secret_1234"] },
     },
   }, null, 2) + "\n");
@@ -323,6 +369,21 @@ test("Cursor ${env:NAME} and Gemini CLI $NAME references carry over, $NAME is le
   assert.equal(redactMcpArg("--verbose", "--api-key"), "--verbose");
   const harmless = engine().previewMcpCopy("claude-json:mcp:harmless_flags", "codex");
   assert.equal(harmless.canCopy, true);
+
+  const ordinary = engine().previewMcpCopy("claude-json:mcp:ordinary_values", "codex");
+  assert.equal(ordinary.canCopy, true);
+  assert.deepEqual(ordinary.copiedAsWritten, []);
+
+  const docsUrl = engine().previewMcpCopy("claude-json:mcp:docs_path_url", "codex");
+  assert.equal(docsUrl.canCopy, true);
+  assert.deepEqual(docsUrl.copiedAsWritten, []);
+
+  assert.equal(redactMcpArg("-AbCdEfGhIjKl==", "--token"), "(value hidden)");
+  assert.equal(redactMcpArg("-secret_tok_1234", "--api-key"), "(value hidden)");
+  assert.equal(redactMcpArg("--123secret", "--password"), "(value hidden)");
+  const dashToken = engine().previewMcpCopy("claude-json:mcp:dash_token", "codex");
+  assert.equal(dashToken.canCopy, false);
+  assert.equal(JSON.stringify(dashToken).includes("-AbCdEfGhIjKl=="), false);
 
   assert.equal(redactMcpArg("figd_secret_1234", "--figma-api-key"), "(value hidden)");
   assert.equal(redactMcpArg("--figma-api-key=figd_secret_1234"), "--figma-api-key=(value hidden)");
@@ -523,7 +584,10 @@ test("stdio copy refuses script launchers and package runners, and copies and re
   fs.writeFileSync(files.claude, JSON.stringify({
     mcpServers: {
       scripted: { type: "stdio", command: process.execPath, args: ["server.js"] },
-      runner: { type: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem@2025.8.21", "/workspace"] },
+      runner: { type: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"] },
+      non_opt_in: { type: "stdio", command: "npm", args: ["exec", "@modelcontextprotocol/server-filesystem"] },
+      missing_bin: { type: "stdio", command: "packdeck-nonexistent-mcp-bin", args: [] },
+      ...(process.platform === "win32" ? {} : { wrapped: { type: "stdio", command: "env", args: ["git", "status"] } }),
     },
   }, null, 2) + "\n");
   const scripted = engine().previewMcpCopy("claude-json:mcp:scripted", "codex");
@@ -531,7 +595,23 @@ test("stdio copy refuses script launchers and package runners, and copies and re
   assert.match(scripted.refusal ?? "", /^This server runs .* with a script or option instead of an installed program/i);
   const runner = engine().previewMcpCopy("claude-json:mcp:runner", "codex");
   assert.equal(runner.canCopy, false);
-  assert.match(runner.refusal ?? "", /^This server starts through the package runner npx, which downloads code each time\./i);
+  assert.match(runner.refusal ?? "", /^This server starts through the package runner npx, which downloads code each time\. To copy it, turn on Allow package runners in Settings and pin an exact package version/i);
+  const nonOptIn = engine().previewMcpCopy("claude-json:mcp:non_opt_in", "codex");
+  assert.equal(nonOptIn.canCopy, false);
+  assert.match(nonOptIn.refusal ?? "", /^This server starts through npm exec, which downloads code each time and cannot be copied even with Allow package runners turned on\./i);
+  const missing = engine().previewMcpCopy("claude-json:mcp:missing_bin", "codex");
+  assert.equal(missing.canCopy, false);
+  assert.match(missing.refusal ?? "", /^This server runs packdeck-nonexistent-mcp-bin, which is not installed on this computer, so it cannot be copied here\.$/i);
+  if (process.platform !== "win32") {
+    const wrapped = engine().previewMcpCopy("claude-json:mcp:wrapped", "codex");
+    assert.equal(wrapped.canCopy, false);
+    assert.match(wrapped.refusal ?? "", /^This server starts through the wrapper env instead of naming its program directly, so it cannot be copied here\.$/i);
+  }
+  saveSettings(homes.packdeck, { singleSkillSwitch: "off", packageRunners: "on" });
+  const unpinned = engine().previewMcpCopy("claude-json:mcp:runner", "codex");
+  assert.equal(unpinned.canCopy, false);
+  assert.match(unpinned.refusal ?? "", /^This server starts through npx without an exact package version \(@modelcontextprotocol\/server-filesystem\)\. Pin an exact version such as name@1\.2\.3/i);
+  saveSettings(homes.packdeck, { singleSkillSwitch: "off" });
 
   fs.writeFileSync(files.codex, '[mcp_servers.git_tools]\ncommand = "git"\nargs = ["status"]\nenv_vars = ["GIT_AUTHOR_NAME"]\n');
   const preGrok = fs.readFileSync(files.grok);

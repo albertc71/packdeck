@@ -5,8 +5,8 @@
 // that looks like a key is named before confirm when copied as written.
 import { createHash } from "node:crypto";
 import type { ApplyOptions } from "./apply.ts";
-import { setsStartupEnv } from "./checks.ts";
-import { hasTokenShape, shownName } from "./doctor.ts";
+import { setsStartupEnv, OPT_IN_RUNNERS } from "./checks.ts";
+import { hasTokenShape, sensitiveName, shownName } from "./doctor.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { loadStashedMcp, readRawInstalledMcpSource, type RawInstalledMcpSource } from "./mcp.ts";
 import {
@@ -34,6 +34,9 @@ const BASE64_PAD_KEY_RE = /^[A-Za-z0-9_+/=-]{12,}={1,2}$/;
 const OPAQUE_KEY_RE = /^[A-Za-z0-9_.+/=-]{16,}$/;
 const PLUS_OR_SLASH_KEY_RE = /^[A-Za-z0-9_.+/=-]{12,}$/;
 const FILE_PATH_RE = /^(?:~?[\\/]|(?:\.\.?[\\/])|[A-Za-z]:[\\/])/;
+const PLAIN_HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
+const URL_IN_TEXT_RE = /https?:\/\/[^\s;,'"]+/gi;
+const NAME_COLON_VALUE_RE = /(?:^|[\s;,])([A-Za-z_][A-Za-z0-9_.-]*)\s*:\s*([^\s;,]+)/g;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const MAX_ENV_VARS = 64;
 
@@ -137,11 +140,65 @@ function plainSkipReason(reason: string): string {
 function plainRefusal(message: string): string {
   const runner = /it starts through the package runner ([^,]+), which downloads code each time/i.exec(message);
   if (runner) {
-    return `This server starts through the package runner ${runner[1]}, which downloads code each time. Turn on package runners in Settings first, or use an installed program.`;
+    const name = runner[1].trim();
+    if (OPT_IN_RUNNERS.has(name)) {
+      const example = name === "uvx" ? "name@1.2.3 or name==1.2.3" : name === "pipx run" ? "name==1.2.3" : "name@1.2.3";
+      return `This server starts through the package runner ${name}, which downloads code each time. To copy it, turn on Allow package runners in Settings and pin an exact package version (for example, ${example}), or use an installed program.`;
+    }
+    return `This server starts through ${name}, which downloads code each time and cannot be copied even with Allow package runners turned on. Use an installed program instead.`;
   }
   const runnerEnv = /it sets environment variables that redirect the package runner ([^,]+)/i.exec(message);
   if (runnerEnv) {
     return `This server sets variables that redirect the package runner ${runnerEnv[1]}, so Packdeck cannot copy it safely.`;
+  }
+  const unpinnedFrom = /it starts through ([^]+?) with unpinned (\S+) package ([^;]*); pin an exact version such as (.+)/i.exec(message);
+  if (unpinnedFrom) {
+    const spec = unpinnedFrom[3].trim();
+    return `This server starts through ${unpinnedFrom[1]} without an exact ${unpinnedFrom[2]} package version${spec ? ` (${spec})` : ""}. Pin an exact version such as ${unpinnedFrom[4]}, or use an installed program.`;
+  }
+  const unpinned = /it starts through ([^]+?) with unpinned package ([^;]*); pin an exact version such as (.+)/i.exec(message);
+  if (unpinned) {
+    const spec = unpinned[2].trim();
+    return `This server starts through ${unpinned[1]} without an exact package version${spec ? ` (${spec})` : ""}. Pin an exact version such as ${unpinned[3]}, or use an installed program.`;
+  }
+  const badFlag = /it passes (\S+) to ([^,]+), which Packdeck does not permit before the pinned package/i.exec(message);
+  if (badFlag) {
+    return `This server passes ${badFlag[1]} to ${badFlag[2]} before the package name, which Packdeck does not allow when copying.`;
+  }
+  const dupFlag = /it passes (\S+) to ([^,]+) more than once/i.exec(message);
+  if (dupFlag) {
+    return `This server passes ${dupFlag[1]} to ${dupFlag[2]} more than once, so Packdeck cannot copy it safely.`;
+  }
+  const noSpec = /it starts through ([^]+?) with no package name and version/i.exec(message);
+  if (noSpec) {
+    return `This server starts through ${noSpec[1]} without a package name and exact version, so it cannot be copied here.`;
+  }
+  const badCmd = /it starts through ([^]+?) with command (\S+), which is not a plain executable name/i.exec(message);
+  if (badCmd) {
+    return `This server starts through ${badCmd[1]} with command ${badCmd[2]}, which is not a plain program name, so it cannot be copied here.`;
+  }
+  if (/it names no program|it does not invoke an opt-in package runner directly/i.test(message)) {
+    return "This server does not name an installed program or supported package runner, so it cannot be copied here.";
+  }
+  const missing = /it runs ([^,]+), which is neither inside the pack nor installed on this computer/i.exec(message);
+  if (missing) {
+    return `This server runs ${shownName(missing[1].trim())}, which is not installed on this computer, so it cannot be copied here.`;
+  }
+  const notExecutable = /it runs ([^,]+) directly, which (?:is not marked executable|Windows would start by its file type)/i.exec(message);
+  if (notExecutable) {
+    return `This server runs ${shownName(notExecutable[1].trim())}, which Packdeck cannot verify as an installed program on this computer.`;
+  }
+  const winUnsupported = /it runs ([^,]+), which is (.+), not a Windows program Packdeck can check/i.exec(message);
+  if (winUnsupported) {
+    return `This server runs ${shownName(winUnsupported[1].trim())}, which is not a Windows program Packdeck can verify, so it cannot be copied here.`;
+  }
+  const fetcher = /it starts through ([^,]+), which can download and run code/i.exec(message);
+  if (fetcher) {
+    return `This server starts through ${fetcher[1].trim()}, which can download and run code, so it cannot be copied here.`;
+  }
+  const wrapper = /it starts through ([^;]+); Packdeck switches on a part only when it names its program directly/i.exec(message);
+  if (wrapper) {
+    return `This server starts through the wrapper ${wrapper[1].trim()} instead of naming its program directly, so it cannot be copied here.`;
   }
   const notInPack = /it runs (\S+) with code that is not a file in the pack/i.exec(message);
   if (notInPack) {
@@ -153,6 +210,9 @@ function plainRefusal(message: string): string {
   const wrongRunner = /it starts (\S+), which is (.+), not the package runner (\S+)/i.exec(message);
   if (wrongRunner) {
     return `This server starts ${wrongRunner[1]}, which points to ${wrongRunner[2]} instead of ${wrongRunner[3]}, so Packdeck cannot copy it safely.`;
+  }
+  if (/the server does not name an installed program/i.test(message)) {
+    return "This server does not name an installed program, so it cannot be copied here.";
   }
   if (/the standalone translator only starts a native executable/i.test(message)) {
     return "This copy works only for installed programs. Add script-based servers as a pack instead.";
@@ -178,13 +238,40 @@ function plainRefusal(message: string): string {
   return message;
 }
 
-function looksLikeCopiedKey(value: string, allowSlash = true): boolean {
+function looksLikeCopiedKey(value: string, isUrlPathPart = false): boolean {
   if (hasTokenShape(value)) return true;
   if (HEX_KEY_RE.test(value)) return true;
-  if (!allowSlash && FILE_PATH_RE.test(value) && !value.includes("+") && !value.endsWith("=")) return false;
+  if (PLAIN_HOSTNAME_RE.test(value)) return false;
+  if (!isUrlPathPart && FILE_PATH_RE.test(value) && !value.includes("+") && !value.endsWith("=")) return false;
+  if (!isUrlPathPart && value.includes("/") && !value.includes("+") && !value.endsWith("=")) {
+    if (!(/[a-z]/.test(value) && /[A-Z]/.test(value) && /[0-9]/.test(value))) return false;
+  }
   if (BASE64_PAD_KEY_RE.test(value) && /[A-Za-z]/.test(value)) return true;
   if (PLUS_OR_SLASH_KEY_RE.test(value) && /[A-Za-z]/.test(value) && /[+/]/.test(value)) return true;
   if (OPAQUE_KEY_RE.test(value) && /[A-Za-z]/.test(value) && /[0-9]/.test(value)) return true;
+  return false;
+}
+
+function pieceHasCredential(piece: string, isUrlPathPart: boolean): boolean {
+  const cleaned = piece.replace(/^["']+|["']+$/g, "").trim();
+  if (!cleaned) return false;
+  const eqAt = cleaned.indexOf("=");
+  if (eqAt > 0 && !/^=+$/.test(cleaned.slice(eqAt))) {
+    const key = cleaned.slice(0, eqAt).trim();
+    const val = cleaned.slice(eqAt + 1).replace(/^["']+|["']+$/g, "").trim();
+    if (sensitiveName(key) && val.length > 0) return true;
+    if (looksLikeCopiedKey(val, isUrlPathPart)) return true;
+  }
+  if (looksLikeCopiedKey(cleaned, isUrlPathPart)) return true;
+  if (cleaned.includes(":")) {
+    const colonAt = cleaned.indexOf(":");
+    const key = cleaned.slice(0, colonAt).trim();
+    const val = cleaned.slice(colonAt + 1).replace(/^["']+|["']+$/g, "").trim();
+    if (sensitiveName(key) && val.length > 0) return true;
+    for (const part of cleaned.split(":")) {
+      if (looksLikeCopiedKey(part.trim(), isUrlPathPart)) return true;
+    }
+  }
   return false;
 }
 
@@ -196,7 +283,40 @@ function safeDecodeSegment(segment: string): string {
   }
 }
 
-function findUrlCopiedKeys(rawUrl: string, prefix = ""): McpCopyItem[] {
+function findCopiedKeysInValue(rawValue: string, label: string, isUrlPathPart: boolean, depth = 0): McpCopyItem[] {
+  const value = !rawValue.includes("://") && rawValue.includes("%") && depth < 2 ? safeDecodeSegment(rawValue) : rawValue;
+  const items: McpCopyItem[] = [];
+  let remainder = value;
+  if (depth < 2 && value.includes("://")) {
+    remainder = value.replace(URL_IN_TEXT_RE, (matchedUrl) => {
+      items.push(...findUrlCopiedKeys(matchedUrl, label, depth + 1));
+      return " ";
+    });
+  }
+  NAME_COLON_VALUE_RE.lastIndex = 0;
+  let pair: RegExpExecArray | null;
+  let foundCredential = false;
+  while ((pair = NAME_COLON_VALUE_RE.exec(remainder)) !== null) {
+    if (sensitiveName(pair[1]) && pair[2].replace(/^["']+|["']+$/g, "").length > 0) {
+      foundCredential = true;
+      break;
+    }
+  }
+  if (!foundCredential) {
+    for (const piece of remainder.split(/[\s;,]+/)) {
+      if (pieceHasCredential(piece, isUrlPathPart)) {
+        foundCredential = true;
+        break;
+      }
+    }
+  }
+  if (foundCredential) {
+    items.push({ field: label });
+  }
+  return items;
+}
+
+function findUrlCopiedKeys(rawUrl: string, prefix = "", depth = 0): McpCopyItem[] {
   const items: McpCopyItem[] = [];
   let parsed: URL;
   try {
@@ -204,18 +324,23 @@ function findUrlCopiedKeys(rawUrl: string, prefix = ""): McpCopyItem[] {
   } catch {
     return items;
   }
+  if (prefix && (parsed.username || parsed.password)) {
+    items.push({ field: `${prefix} address sign-in` });
+  }
   const segments = parsed.pathname.split("/").filter(Boolean);
   segments.forEach((rawSegment, index) => {
     const seg = safeDecodeSegment(rawSegment);
     const prev = index > 0 ? safeDecodeSegment(segments[index - 1]) : "";
-    if (looksLikeCopiedKey(seg, true) || (KEY_SEGMENT_BEFORE_RE.test(prev) && seg.length >= 8) || (prev === "s" && seg.length >= 12)) {
-      items.push({ field: prefix ? `${prefix} address path part ${index + 1}` : `Address path part ${index + 1}` });
+    const label = prefix ? `${prefix} address path part ${index + 1}` : `Address path part ${index + 1}`;
+    if (KEY_SEGMENT_BEFORE_RE.test(prev) && seg.length >= 8) {
+      items.push({ field: label });
+    } else {
+      items.push(...findCopiedKeysInValue(seg, label, true, depth));
     }
   });
   for (const [key, value] of parsed.searchParams.entries()) {
-    if (looksLikeCopiedKey(value, true)) {
-      items.push({ field: prefix ? `${prefix} address parameter ?${shownName(key)}` : `Address parameter ?${shownName(key)}` });
-    }
+    const label = prefix ? `${prefix} address parameter ?${shownName(key)}` : `Address parameter ?${shownName(key)}`;
+    items.push(...findCopiedKeysInValue(value, label, false, depth));
   }
   return items;
 }
@@ -224,25 +349,18 @@ function findArgCopiedKeys(args: string[]): McpCopyItem[] {
   const items: McpCopyItem[] = [];
   args.forEach((arg, index) => {
     const eqAt = arg.indexOf("=");
-    const flagEq = arg.startsWith("-") && eqAt > 1 && eqAt < arg.length - 1;
-    const nameEq = eqAt > 0 && eqAt < arg.length - 1 && /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(arg.slice(0, eqAt)) && !arg.slice(eqAt + 1).startsWith("=");
-    if (flagEq || nameEq) {
+    const hasValueAfterEq = eqAt > 0 && !/^=+$/.test(arg.slice(eqAt));
+    const flagEq = arg.startsWith("-") && eqAt > 1 && hasValueAfterEq;
+    if (flagEq) {
       const left = arg.slice(0, eqAt);
       const right = arg.slice(eqAt + 1);
       const label = `Argument ${index + 1} (${shownName(left)})`;
-      if (right.includes("://")) items.push(...findUrlCopiedKeys(right, label));
-      else if (looksLikeCopiedKey(right, false)) items.push({ field: label });
+      items.push(...findCopiedKeysInValue(right, label, false));
       return;
     }
-    if (arg.includes("://")) {
-      items.push(...findUrlCopiedKeys(arg, `Argument ${index + 1}`));
-      return;
-    }
-    if (looksLikeCopiedKey(arg, false)) {
-      const prev = index > 0 ? args[index - 1] : "";
-      const flag = prev.startsWith("-") && !prev.includes("=") ? ` after ${shownName(prev)}` : "";
-      items.push({ field: `Argument ${index + 1}${flag}` });
-    }
+    const prev = index > 0 ? args[index - 1] : "";
+    const flag = prev.startsWith("-") && !prev.includes("=") ? ` after ${shownName(prev)}` : "";
+    items.push(...findCopiedKeysInValue(arg, `Argument ${index + 1}${flag}`, false));
   });
   return items;
 }
