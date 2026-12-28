@@ -1640,7 +1640,7 @@ function loadedPackHooks(
         continue;
       }
       const holds = (asks = false) => {
-        // Antigravity's file names each hook by its id, and Antigravity takes the event in it in any letter case only.
+        // Antigravity's file names each hook by its id. Antigravity takes the event under it in any letter case, but no other spelling.
         if (form === "antigravity") {
           const group = configJson[hook.part.id];
           return enabledAntigravityGroup(group) && Object.keys(group).some((event) => event.toLowerCase() === hook.part.event?.toLowerCase());
