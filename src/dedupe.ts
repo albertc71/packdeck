@@ -3470,6 +3470,9 @@ export function runDedupeCheck(
       const loadedHooks: DedupeItem[] = [];
       const startsSame = (hook: DedupeItem, item: DedupeItem) => sameContentIn(copyHarness, item, hook) ||
         (hook.identity.startedDirectly !== undefined && !hook.asksFirst && identityIn(copyHarness, item).sha256 === hook.identity.startedDirectly);
+      // A pack file that a program is given has one path in the library and another in the plugin, so there only the words agree.
+      const sameWords = ({ hookMeta: one }: DedupeItem, { hookMeta: other }: DedupeItem) => one!.event === other!.event && one!.hookType === other!.hookType &&
+        one!.target === other!.target && comparableMatcher(one!.matcher) === comparableMatcher(other!.matcher);
       // What --fix writes back into the skills it keeps, each with the skill's folder in the plugin.
       const writtenBack = skillHooks.flatMap((hook) => {
         const skill = selection.emittedProfileItems.find((item) => item.kind === "skill" && item.slug === hook.slug && item.skillKey === hook.skillKey);
@@ -3509,7 +3512,7 @@ export function runDedupeCheck(
           const at = writtenBack.findIndex(({ hook, folder }) => hook.slug === pub.slug && folder === holder && (rootMatch
             ? startsSame(hook, rootMatch)
             // A copy in a plugin stays only if that one is written again too.
-            : hook.name === pub.name && selection.emittedProfileItems.some((item) => sameContentIn(copyHarness, item, hook))));
+            : (sameContentIn(copyHarness, hook, pub) || sameWords(hook, pub)) && selection.emittedProfileItems.some((item) => sameContentIn(copyHarness, item, hook))));
           writtenAgain = at >= 0;
           // A skill can declare one hook twice, and one written back keeps only one of the two.
           if (writtenAgain) writtenBack.splice(at, 1);

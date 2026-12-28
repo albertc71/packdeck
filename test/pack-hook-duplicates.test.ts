@@ -2588,7 +2588,7 @@ test("after a pack is updated, packdeck dedupe names --fix for the copy Codex ke
 // Intent: once a pack changed, the report still said Packdeck leaves both in place for a hook the pack's skill had declared,
 // although --fix writes the plugin without it. Rule: for each hook a skill in Claude Code's plugin copy declares beside the
 // same start elsewhere, the report names --fix exactly when --fix ends that duplicate, and otherwise says both stay.
-test("bounded check: packdeck dedupe names --fix for a hook a pack's skill declares exactly when --fix ends the duplicate (3 ways to start it, 14 states of the pack)", (t) => {
+test("bounded check: packdeck dedupe names --fix for a hook a pack's skill declares exactly when --fix ends the duplicate (4 ways to run it twice, 15 states of the pack)", (t) => {
   type Declared = { event?: string; matcher?: string; command: string }[];
   const text = "#!/usr/bin/env node\nprocess.exit(0);\n", posix = process.platform !== "win32";
   // own is the start in Claude Code's settings; without it the pack's own hooks.json holds the other copy.
@@ -2596,6 +2596,7 @@ test("bounded check: packdeck dedupe names --fix for a hook a pack's skill decla
     "a script in the skill's folder": { file: "skills/ship/check.mjs", command: `node "${ROOT}/skills/ship/check.mjs" --strict`, own: (file) => `node ${file} --strict` },
     // On Windows no first line is read, so there the settings name the program.
     "a script beside the skills": { file: "check.mjs", command: posix ? `"${ROOT}/check.mjs" --strict` : `node "${ROOT}/check.mjs" --strict`, own: (file) => `${posix ? "" : "node "}${file} --strict` },
+    "a script the pack's own hooks.json starts too": { file: "check.mjs", command: `node "${ROOT}/check.mjs" --strict` },
     "an installed program given a file of the pack": { file: "check.mjs", command: `echo "${ROOT}/check.mjs"` },
   };
   const stays = "ship pretooluse stays", ends = "ship pretooluse ends";
@@ -2604,7 +2605,7 @@ test("bounded check: packdeck dedupe names --fix for a hook a pack's skill decla
     const { homes, home, panel, add, allowAll, profileOn, list } = open(t);
     const skill = (name: string, hooks: Declared) => `---\nname: ${name}\ndescription: Ships a release.\n${hooks.length ? `hooks: ${JSON.stringify(JSON.parse(declared(hooks)).hooks)}\n` : ""}---\nShip it.\n`;
     const twice = [{ event: "Stop", command }, { command }], inFolder = file.startsWith("skills/ship/");
-    const pack = { [file]: text, "hooks/hooks.json": declared(own ? [] : twice), "skills/ship/SKILL.md": skill("ship", [{ command }]), "skills/land/SKILL.md": skill("land", []) };
+    const pack = { [file]: text, "tools/check.mjs": text, "hooks/hooks.json": declared(own ? [] : twice), "skills/ship/SKILL.md": skill("ship", [{ command }]), "skills/land/SKILL.md": skill("land", []) };
     add("release", own ? [] : twice, pack);
     allowAll();
     profileOn();
@@ -2617,16 +2618,21 @@ test("bounded check: packdeck dedupe names --fix for a hook a pack's skill decla
     const files = list("library")[0].pluginRoot!, mine = path.join(homes.claude, "skills", "ship");
     const put = (parts: Record<string, string>) => { for (const [name, value] of Object.entries(parts)) write(path.join(files, name), value); };
     const ship = (hooks: Declared) => put({ "skills/ship/SKILL.md": skill("ship", hooks) });
+    const allow = () => { for (const { id, approvalHash, approvalStatus } of list("library")) if (approvalStatus !== "allowed") panel["packdeck.part.allow"]({ id, hash: approvalHash! }); };
+    const fix = () => panel["packdeck.dedupe"]({ fix: true });
+    const moved = [{ command: command.replace(file, "tools/check.mjs") }];
     // Each hook keeps its yes while another is allowed, unless its script shares a folder with the file that changed.
     const states: Record<string, { change: () => void; said: string[] }> = {
       "unchanged": { change: () => {}, said: [stays] },
-      "a matcher that also takes every tool, back from *": { change: () => { ship([{ matcher: "*", command }]); allowAll(); put(pack); }, said: [stays] },
+      "no matcher, once * with spaces around it": { change: () => { ship([{ matcher: " * ", command }]); allow(); put(pack); }, said: [stays] },
+      // The two paths hold one script, while a program is given another file.
+      "the script's other copy in the pack, allowed before": { change: () => { ship(moved); allow(); put(pack); fix(); ship(moved); }, said: [command.startsWith("echo") ? ends : stays] },
       "another script": { change: () => put({ [file]: `${text}// later\n` }), said: [ends] },
       "another argument": { change: () => ship([{ command: `${command} --later` }]), said: [ends] },
       "another tool": { change: () => ship([{ matcher: "Read", command }]), said: [ends] },
       "no hook": { change: () => ship([]), said: [ends] },
-      "one hook left of three": { change: () => { ship([...twice, { command }]); allowAll(); put(pack); }, said: inFolder ? [ends, ends, "ship stop ends"] : [ends, stays, "ship stop ends"] },
-      "the hook in another skill": { change: () => { put({ "skills/land/SKILL.md": skill("land", [{ command }]) }); allowAll(); ship([]); }, said: [inFolder ? "land pretooluse ends" : "land pretooluse stays", ends] },
+      "one hook left of three": { change: () => { ship([...twice, { command }]); allow(); put(pack); }, said: inFolder ? [ends, ends, "ship stop ends"] : [ends, stays, "ship stop ends"] },
+      "the hook in another skill": { change: () => { put({ "skills/land/SKILL.md": skill("land", [{ command }]) }); allow(); ship([]); }, said: [inFolder ? "land pretooluse ends" : "land pretooluse stays", ends] },
       "another name in the skill's text": { change: () => put({ "skills/ship/SKILL.md": skill("send", [{ command }]) }), said: [inFolder ? ends : stays] },
       "front matter that cannot be read": { change: () => put({ "skills/ship/SKILL.md": pack["skills/ship/SKILL.md"].replace("name: ship", "name: &a ship\n<<: *a") }), said: [ends] },
       "no such skill": { change: () => fs.rmSync(path.join(files, "skills", "ship", "SKILL.md")), said: [ends] },
@@ -2647,17 +2653,17 @@ test("bounded check: packdeck dedupe names --fix for a hook a pack's skill decla
       change();
       const at = `${form}, ${state}`;
       assert.deepEqual(said(), [...expected].sort(), at);
-      panel["packdeck.dedupe"]({ fix: true });
+      fix();
       // What --fix cannot end is still reported, under the name the skill then has.
       const left = expected.filter((line) => line.endsWith("stays"));
       assert.deepEqual(said(), state === "another name in the skill's text" ? left.map((line) => line.replace("ship", "send")) : left, `${at}, after --fix`);
       fs.rmSync(mine, { recursive: true, force: true });
       put(pack);
       fs.writeFileSync(chosen, wholePack);
-      allowAll();
-      panel["packdeck.dedupe"]({ fix: true });
+      allow();
+      fix();
       checked++;
     }
   }
-  assert.equal(checked, 42);
+  assert.equal(checked, 60);
 });
