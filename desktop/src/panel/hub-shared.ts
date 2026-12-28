@@ -36,7 +36,7 @@ export type HarnessCapabilitySummary = {
   infinitary: boolean
 }
 
-export function harnessCapabilities(agent: Pick<AgentIdentity, "roots" | "profile" | "restore" | "folderFound" | "folderClosed" | "folderEmptied" | "infinitary">): HarnessCapabilitySummary {
+export function harnessCapabilities(agent: Pick<AgentIdentity, "roots" | "profile" | "restore" | "folderFound" | "folderClosed" | "emptiedFolders" | "infinitary">): HarnessCapabilitySummary {
   const roots = agent.roots ?? []
   const settingsRoots = roots.filter((r) => r.switch === "settings")
   const folderRoots = roots.filter((r) => r.switch === "folders")
@@ -62,7 +62,7 @@ export function harnessCapabilities(agent: Pick<AgentIdentity, "roots" | "profil
     agentsSwitchMode,
     detected: agent.folderFound === true,
     closed: agent.folderClosed === true,
-    emptied: agent.folderEmptied === true,
+    emptied: Boolean(agent.emptiedFolders),
     infinitary: agent.infinitary === true,
   }
 }

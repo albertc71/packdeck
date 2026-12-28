@@ -360,7 +360,7 @@ type AgentLike = {
   display: string
   folderFound?: boolean
   folderClosed?: true
-  folderEmptied?: true
+  emptiedFolders?: string[]
   paused?: boolean
   roots?: Array<{ id: string }>
 }
@@ -395,7 +395,7 @@ export function matrixColumns(
       display: agent.display,
       detected: agent.folderFound === true,
       closed: agent.folderClosed === true,
-      emptied: agent.folderEmptied === true,
+      emptied: Boolean(agent.emptiedFolders),
       sharesAgents: Boolean(agent.roots?.some((r) => r.id === "agents" || r.id === "config-agents")),
     })
   }

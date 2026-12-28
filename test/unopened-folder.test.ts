@@ -18,7 +18,7 @@ import { computeLoadout, formatLoadoutText } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 import { agentFolders, closed, emptied, passesThrough } from "./agent-folders.ts";
-import { readsEverything } from "./deny-read.ts";
+import { denyEntry, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { switchOffWays } from "./switch-off-ways.ts";
 
@@ -206,7 +206,8 @@ function leavesOutAgents(t: TestContext, empty: boolean): void {
       assert.deepEqual(app.agents.filter((agent) => agent.folderFound).map((agent) => agent.id).sort(), open, `the app's agents, ${label}`);
       const without = app.agents.filter((agent) => agent.folderClosed);
       assert.deepEqual(without.map((agent) => agent.id).sort(), Object.keys(agents).filter((id) => !open.includes(id)).sort(), `the agents the app leaves out, ${label}`);
-      assert.ok(without.every((agent) => Boolean(agent.folderEmptied) === empty), `why the app leaves them out, ${label}`);
+      const outermost = (folder: string) => named.find((other) => within(folder) && `${path.join(home, folder)}/`.startsWith(`${other}/`))!;
+      for (const { id, emptiedFolders } of without) assert.deepEqual(emptiedFolders?.toSorted(), empty ? [...new Set(agents[id].map(outermost))].sort() : undefined, `why the app leaves out ${id}, ${label}`);
 
       const audit = computeBlindSpots(homes, homes.packdeck);
       assert.deepEqual(audit.warnings.map((warning) => warning.path).sort(), named, `blind-spots names, ${label}`);
@@ -251,10 +252,10 @@ test("an agent with an empty folder is counted until Packdeck has something in i
   const codex = path.join(home, ".codex");
   const seen = () => {
     const { agents, unopenedFolders } = snapshot();
-    const { folderFound, folderEmptied } = agents.find((agent) => agent.id === "codex")!;
-    return { folderFound, folderEmptied, named: unopenedFolders.map((folder) => folder.path) };
+    const { folderFound, emptiedFolders } = agents.find((agent) => agent.id === "codex")!;
+    return { folderFound, emptiedFolders, named: unopenedFolders.map((folder) => folder.path) };
   };
-  const counted = { folderFound: true, folderEmptied: undefined, named: [] };
+  const counted = { folderFound: true, emptiedFolders: undefined, named: [] };
   emptied([codex], () => assert.deepEqual(seen(), counted));
 
   skill("bugs/skills/triage", "Sorts new bugs by area");
@@ -269,10 +270,41 @@ test("an agent with an empty folder is counted until Packdeck has something in i
     throw new Error("the disk is full");
   };
   assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Release", enabled: true }] }), /the disk is full/);
-  assert.deepEqual(seen(), { folderFound: false, folderEmptied: true, named: [codex] });
+  assert.deepEqual(seen(), { folderFound: false, emptiedFolders: [codex], named: [codex] });
   fs.rmdirSync(codex);
   fs.renameSync(`${codex}.away`, codex);
   assert.deepEqual(seen(), counted);
+});
+
+// Kimi Code also reads ~/.config/agents as its own, and that alone shows it is set up here.
+test("an agent set up only through a skill folder of its own is left out by name when that folder is found empty", (t) => {
+  const { home, engine, snapshot } = agentFolders(t);
+  for (const folder of [".kimi", ".kimi-code"]) fs.rmSync(path.join(home, folder), { recursive: true });
+  const kimi = () => snapshot().agents.filter((agent) => agent.id === "kimi").map(({ folderFound, emptiedFolders }) => ({ folderFound, emptiedFolders }));
+  engine.toggleInstalledSkill({ packId: "installed:config-agents", relativePath: "onboarding", enabled: false });
+  assert.deepEqual(kimi(), [{ folderFound: true, emptiedFolders: undefined }]);
+  const own = path.join(home, ".config/agents");
+  emptied([own], () => assert.deepEqual(kimi(), [{ folderFound: false, emptiedFolders: [own] }]));
+});
+
+// A review found this one named twice, once as closed and once as empty: its list of names opens, and is empty, but nothing
+// tells whether anything is in it.
+test("an empty folder of an agent's that Packdeck may list but not look inside is named once, as one it cannot open", { skip: readsEverything || passesThrough }, (t) => {
+  const { home, homes, engine, snapshot } = agentFolders(t);
+  engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "deploy-checks", enabled: false });
+  const codex = path.join(home, ".codex");
+  emptied([codex], () => {
+    const reopen = denyEntry(codex);
+    try {
+      const { agents, unopenedFolders } = snapshot();
+      assert.deepEqual(unopenedFolders, [{ path: codex, code: "EACCES", agentFolder: true }]);
+      const { folderClosed, emptiedFolders } = agents.find((agent) => agent.id === "codex")!;
+      assert.deepEqual({ folderClosed, emptiedFolders }, { folderClosed: true, emptiedFolders: undefined });
+      assert.deepEqual(computeBlindSpots(homes, homes.packdeck).warnings, [{ path: codex, scope: "user", message: "Could not open an agent's folder: EACCES: permission denied" }]);
+    } finally {
+      reopen();
+    }
+  });
 });
 
 // Every folder Packdeck reads subagents from, each with a subagent's file and a folder that holds another. The app lists the

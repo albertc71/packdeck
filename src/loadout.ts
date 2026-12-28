@@ -1723,7 +1723,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
     const isPaused = paused.has(harness);
     const pendingReload = pendingSet.has(report.display) || pendingSet.has(reloadLine(HARNESSES.find((s) => s.id === harness)!));
     const reloadStatus: AgentLoadout["reloadStatus"] = report.folderClosed
-      ? report.folderEmptied ? "emptied" : "closed"
+      ? report.emptiedFolders ? "emptied" : "closed"
       : isPaused
         ? "paused"
         : pendingReload
@@ -1732,7 +1732,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
             ? "active"
             : "not-detected";
     const reloadDetail = report.folderClosed
-      ? `Packdeck ${report.folderEmptied ? "found this agent's folder empty" : "could not open this agent's folder"}, so what it loads is unknown`
+      ? `Packdeck ${report.emptiedFolders ? "found this agent's folder empty" : "could not open this agent's folder"}, so what it loads is unknown`
       : isPaused
         ? "Paused in Plugins"
         : pendingReload
@@ -1914,7 +1914,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       display: report.display,
       folderFound: report.folderFound,
       ...(report.folderClosed ? { folderClosed: true as const } : {}),
-      ...(report.folderEmptied ? { folderEmptied: true as const } : {}),
+      ...(report.emptiedFolders ? { folderEmptied: true as const } : {}),
       paused: isPaused,
       reload: report.reload,
       reloadStatus,

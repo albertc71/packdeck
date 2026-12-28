@@ -48,9 +48,11 @@ export function PanelSidebar() {
   const here = agentReach(agents).reached
   const unknown = agents.filter((agent) => !agent.paused && harnessCapabilities(agent).closed)
   const [closed, emptied] = [false, true].map((empty) => unknown.filter((agent) => harnessCapabilities(agent).emptied === empty))
+  // Agents can share a folder, and one agent can have two, so the empty folders are counted by themselves, as the Library does.
+  const empty = count(new Set(emptied.flatMap((agent) => agent.emptiedFolders ?? [])).size, "folder")
   const leftOut = [
     { those: closed, says: `${closed.length} can't open`, label: `${here.length ? closed.length : count(closed.length, "agent")} can't open` },
-    { those: emptied, says: `${count(emptied.length, "folder")} empty`, label: `${count(emptied.length, "folder")} empty` },
+    { those: emptied, says: `${empty} empty`, label: `${empty} empty` },
   ].filter(({ those }) => those.length)
   const agentsLabel = [...(here.length ? [`${count(here.length, "agent")} ready`] : []), ...leftOut.map(({ those, label }) => `${label}: ${nameList(those.map((agent) => agent.display))}`)].join(", ")
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
@@ -129,8 +131,9 @@ export function PanelSidebar() {
               >
                 {here.slice(0, 4).map((agent) => <HarnessIcon key={agent.id} harness={agent.id} className="size-[18px]!" />)}
                 {here.length ? <span className={`ml-0.5 ${words}`}>{here.length} ready{leftOut.length ? "," : ""}</span> : null}
-                {leftOut.map(({ says }) => (
-                  <span key={says} className="flex basis-full items-center gap-1.5 group-data-[collapsible=icon]:basis-auto">
+                {/* The icon rail shows no words, so a second mark would only repeat the first. */}
+                {leftOut.map(({ says }, index) => (
+                  <span key={says} className={`flex basis-full items-center gap-1.5 ${index ? words : "group-data-[collapsible=icon]:basis-auto"}`}>
                     <span className="grid size-[18px] shrink-0 place-items-center"><i aria-hidden="true" className="size-2 rounded-full bg-warning" /></span>
                     <span className={words}>{says}</span>
                   </span>

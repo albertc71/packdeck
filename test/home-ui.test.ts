@@ -506,6 +506,14 @@ test("Home leaves out an agent whose folder was emptied after a switch, the side
   refresh();
   await reads("4 agents ready");
   assert.equal(await underHeading(doc), "1 skill ready in all 4 agents");
+
+  // Antigravity's folder is inside Gemini CLI's, so one empty folder can leave out both.
+  const gemini = path.join(dir, "home", ".gemini");
+  fs.renameSync(gemini, `${gemini}.away`);
+  fs.mkdirSync(gemini);
+  refresh();
+  await reads("3 agents ready, 1 folder empty: Antigravity and Gemini CLI");
+  assert.equal(sidebar()!.textContent, "3 ready,1 folder empty");
 });
 
 test("Undo of Use only this profile turns the others back on together", async (t) => {

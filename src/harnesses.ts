@@ -50,8 +50,9 @@ export interface HarnessReport {
   folderFound: boolean;
   // The folder that decides folderFound is closed, or while showing emptied, so Packdeck cannot tell what this agent has.
   folderClosed?: true;
-  // Beside folderClosed: that folder opens but was found empty.
-  folderEmptied?: true;
+  // Beside folderClosed: the folders found empty that keep this agent's own out of sight. One can be above the agent's own,
+  // and the same one as another agent's.
+  emptiedFolders?: string[];
   settingsFile?: string;
   // switch says how Packdeck turns a skill in that root off for this harness: through the harness's settings, or by moving
   // the folder, which every harness that reads the root sees.
@@ -115,9 +116,10 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
     const home = spec.settings && homes[spec.settings.home];
     const deciding = spec.id === "gemini-cli" ? [geminiCliFolder(homes)] : ownHomeDirs(spec, homes);
     // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
-    const folderFound = !blocked.has(spec.id) && !(home && (isLeftOut(home) || closedWhileShowing(home))) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isOpenFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))));
+    const owned = roots.filter((root) => spec.own.includes(root.id) || Boolean(spec.manifest));
+    const folderFound = !blocked.has(spec.id) && !(home && (isLeftOut(home) || closedWhileShowing(home))) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isOpenFolder) || owned.some((root) => root.exists));
     const closed = !folderFound && deciding.some(closedBy);
-    const emptied = !folderFound && !closed && deciding.some(emptiedWhileShowing);
+    const emptied = folderFound || closed ? [] : [...new Set([...deciding, ...owned.map((root) => path.dirname(root.path))].flatMap((folder) => emptiedWhileShowing(folder) ?? []))];
     return {
       id: spec.id,
       label: spec.label,
@@ -127,8 +129,8 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
       infinitary: spec.infinitary,
       ...(spec.command ? { command: spec.command } : {}),
       folderFound,
-      ...(closed || emptied ? { folderClosed: true as const } : {}),
-      ...(emptied ? { folderEmptied: true as const } : {}),
+      ...(closed || emptied.length ? { folderClosed: true as const } : {}),
+      ...(emptied.length ? { emptiedFolders: emptied } : {}),
       ...(home && spec.settings ? { settingsFile: path.join(home, spec.settings.file) } : {}),
       roots,
     };
