@@ -41,7 +41,7 @@ const ABOVE_CODEX = [".codex/plugins", ".codex/plugins/cache", ".codex/plugins/c
 // that can only be entered counts as closed too. A folder of skills or subagents stops neither in any copy, and also has to be listed.
 // Codex reads no subagents from a plugin.
 type Stop = { agent: string; off?: true; mends?: true; warns?: string; lists?: true };
-const readsIn = (copy: string, agent: string, subagents: boolean, off?: true) => Object.fromEntries(["skills", "skills/sprint-notes", "skills/meeting-notes", ...subagents ? ["agents"] : []]
+const readsIn = (copy: string, agent: string, subagents: boolean, off?: true) => Object.fromEntries(["skills", "skills/sprint-notes", "skills/meeting-notes", "skills/meeting-notes/templates", ...subagents ? ["agents"] : []]
   .map((folder): [string, Stop] => [`${copy}/${folder}`, { agent, warns: `${copy}/${folder}`, lists: true, off }]));
 const STOPS: Record<string, Stop> = {
   ".grok/plugins": { agent: "Grok Build terminal", off: true },
@@ -69,6 +69,7 @@ function daily(t: TestContext, on: boolean, also: (engine: ReturnType<typeof age
   const at = (file: string) => path.join(home, file);
   skill("team/skills/sprint-notes", "Writes the notes of a sprint");
   skill("team/skills/meeting-notes", "Writes the notes of a meeting");
+  write("team/skills/meeting-notes/templates/weekly.md", "Decisions, then who does what.\n");
   write("team/.claude-plugin/plugin.json", JSON.stringify({ name: "team", version: "1.0.0", description: "The team's skills" }));
   write("team/hooks/hooks.json", JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/changed-files.sh" }] }] } }));
   write("team/hooks/changed-files.sh", "#!/bin/sh\ngit diff --name-only main\n");
@@ -132,13 +133,15 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
       if (stop && !stop.warns) assert.throws(() => engine.dedupe(), { message: cannotCheck(at(folder), stop.agent) }, `the check, ${label}`);
       else {
         const { warnings } = engine.dedupe();
-        const unread = [ABOVE_ANTIGRAVITY, ...ABOVE_CODEX, CODEX, `${CODEX}/0.0.0`].filter((copy) => warnings.some(({ message }) => message === `${at(copy)} could not be read (EACCES)`));
-        assert.deepEqual(unread, copyWarning ? [copyWarning] : [], `the check, `);
-        // Every agent that reads from there is warned of it once. One warning serves two agents when it names neither.
+        const unread = [ABOVE_ANTIGRAVITY, ...ABOVE_CODEX, CODEX, CODEX_VERSION].filter((copy) => warnings.some(({ message }) => message === `${at(copy)} could not be read (EACCES)`));
+        assert.deepEqual(unread, copyWarning ? [copyWarning] : [], `the check, ${label}`);
+        // Every agent that reads from there is warned of it once, or, for a skill's folder that only lists, once for its
+        // SKILL.md and once for the folder in it. A warning serves two agents when it names neither.
+        const parts = how === "listable only" && folder.endsWith("/meeting-notes") ? 2 : 1;
         const warned = warnings.filter(({ code }) => code === "unreadable-path");
         const readers = stop?.warns ? [stop.agent, ...folder.startsWith(`${OWN}/skills`) && !fs.existsSync(at(ABOVE_CODEX[0])) ? ["Codex"] : []] : [];
-        const told = readers.slice(0, folder.endsWith("/skills") ? undefined : Math.max(1, warned.length));
-        assert.deepEqual(warned.map(({ harness }) => agentName(harness!)), told, `the check, ${label}`);
+        const told = readers.slice(0, folder.endsWith("/skills") ? undefined : Math.max(1, warned.length / parts));
+        assert.deepEqual(warned.map(({ harness }) => agentName(harness!)), told.flatMap((agent) => Array<string>(parts).fill(agent)), `the check, ${label}`);
         for (const { path: place, message } of warned) assert.ok(insideRoot(place!, [at(stop!.warns!)]) && message.includes(at(stop!.warns!)) && message.includes("(EACCES)"), `${message}, ${label}`);
       }
       if (copyWarning) {
