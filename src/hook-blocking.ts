@@ -113,8 +113,13 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
 
 const BLOCKING = Object.fromEntries(Object.entries(DOCUMENTED).map(([dialect, rules]) => [
   dialect,
-  new Map(rules.flatMap(([events, ...answers]) => events.split(" ").map((event) => [normalizeHookEvent(event), answers] as const))),
-])) as Record<HookDialect, Map<string, Documented[]>>;
+  new Map(rules.flatMap(([events, ...rule]) => events.split(" ").map((event) => [normalizeHookEvent(event), { event, rule }] as const))),
+])) as Record<HookDialect, Map<string, { event: string; rule: Documented[] }>>;
+
+// The agent's own spelling of an event that a person may have typed another way, such as task_completed.
+export function documentedEvent(dialect: HookDialect, event: string): string {
+  return BLOCKING[dialect].get(normalizeHookEvent(event))?.event ?? event;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -233,13 +238,15 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
   const { dialect, event } = outcome;
   const agent = agentName(dialect);
   const cannot = `A hook cannot block ${event} in ${agent}`;
-  const rule = BLOCKING[dialect].get(normalizeHookEvent(event));
+  const rule = BLOCKING[dialect].get(normalizeHookEvent(event))?.rule;
   if (rule?.length === 0) return { blocks: false, note: `${cannot}.` };
-  const answers = verdict.blocksAction ? blockingAnswers(outcome, rule ?? [], verdict) : [];
+  const answers = verdict.blocksAction ? blockingAnswers({ ...outcome, event: documentedEvent(dialect, event) }, rule ?? [], verdict) : [];
   const accepted = answers.filter((answer) => rule?.includes(answer));
+  const unusable = verdict.kind === "deny" && accepted.length > 0 && accepted.every((answer) => answer === "unusable output");
   const afterwards = rule?.find((answer) => answer === AFTER_TOOL || answer === AFTER_COMPACTING);
   if (afterwards) {
-    const does = !answers.length ? "" : accepted.length ? ", as this answer does" : `, but ${agent}'s documentation does not say that ${answers[0]} does`;
+    const does = !answers.length ? "" : unusable ? `, as ${agent} does here because it cannot use this answer`
+      : accepted.length ? ", as this answer does" : `, but ${agent}'s documentation does not say that ${answers[0]} does`;
     return { blocks: false, note: `${cannot}, ${afterwards}${does}.` };
   }
   if (!answers.length) return { blocks: false };
@@ -248,8 +255,5 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
     return { blocks: false, note: `A hook that returns continue: false cannot block ${event} in ${agent}.` };
   }
   if (!accepted.length) return { blocks: false, note: `${agent}'s documentation does not say that ${answers[0]} blocks ${event}.` };
-  if (verdict.kind === "deny" && accepted.every((answer) => answer === "unusable output")) {
-    return { blocks: true, note: `${agent} blocks ${event} because it cannot use this answer.` };
-  }
-  return { blocks: true };
+  return unusable ? { blocks: true, note: `${agent} blocks ${event} because it cannot use this answer.` } : { blocks: true };
 }
