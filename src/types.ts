@@ -202,6 +202,8 @@ export interface DuplicateStatus {
   // Some agents read hooks alike, so an id can be a hook that none of this one's agents loads. Their sha256 can differ,
   // since it keeps the way each hook spells its program, its script and its matcher.
   hookIds?: string[];
+  // The installed Codex plugins that still load this hook while their replacements do not.
+  codexCopies?: string[];
   detail?: string;
 }
 

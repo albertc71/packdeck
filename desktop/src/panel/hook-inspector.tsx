@@ -50,6 +50,7 @@ import {
   firstToggleableHookHarness,
   hookCanDirectToggle,
   hookIsOn,
+  activeHookDuplicateLabel,
   hookStatusLabel,
   hookTagKey,
   hookTestInputKey,
@@ -175,7 +176,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
             {hook.enforced ? <Badge variant="warning" className="gap-1"><LockIcon className="size-2.5" />Enforced</Badge> : null}
             {hook.stashed ? <Badge variant="warning">Stashed</Badge> : null}
             {hook.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
-            {hook.duplicateStatus.status === "active-duplicate" ? <Badge variant="destructive">Duplicate load</Badge> : null}
+            {hook.duplicateStatus.status === "active-duplicate" ? <Badge variant="destructive">{activeHookDuplicateLabel(hook.duplicateStatus)}</Badge> : null}
             {hook.duplicateStatus.status === "standby-duplicate" ? <Badge variant="secondary">Duplicate, on standby</Badge> : null}
             {hook.duplicateStatus.status === "inactive-duplicate" ? <Badge variant="warning">Duplicate, not loaded</Badge> : null}
             {hook.duplicateStatus.status === "shadowed" ? <Badge variant="warning">Shadowed</Badge> : null}
