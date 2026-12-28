@@ -5037,11 +5037,13 @@ function refreshWithdrawnApprovals(
   try {
     const orphans = removeOrphanPlugins(base);
     effects = [...orphans];
+    const { state, error } = readState(base);
     const writtenSlugs = new Set<string>();
     const grokOverrides = new Map<string, GrokPluginOverrides>();
-    effects.push(...writeProfilePlugins(configured, approvals, inventory, undefined, undefined, options.homes, { base }, grokOverrides, writtenSlugs));
+    effects.push(...writeProfilePlugins(configured, approvals, inventory, undefined, undefined, options.homes, { base, withdrawalState: state }, grokOverrides, writtenSlugs));
     // The last record write may have reported a moved link only as a warning. Never register that new marketplace.
     destination.check();
+    if (error !== undefined) throw new PackdeckError(error);
     if (holds) {
       const report = apply(configured, options, { approvals, plugins: { base } });
       return { ...report, effects: [...orphans, ...report.effects] };
