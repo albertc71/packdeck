@@ -62,9 +62,9 @@ test("Test Run says that a hook cannot block Codex Interrupt, also beside a save
   const results = () => doc.querySelectorAll('ul[aria-label="Guardrail results"] li');
   await waitForDom(doc, "the guardrail results", () => results().length);
   // Both cases pass alike, so only the sentence in a case's own row tells which of them cannot block.
-  assert.deepEqual([...results()].map((row) => [...row.querySelectorAll("p")].map((line) => line.textContent)), [
-    ["Freeze interrupts · Expected deny, observed deny", "A hook cannot block Interrupt in Codex."],
-    ["Freeze commands · Expected deny, observed deny"],
+  assert.deepEqual([...results()].map((row) => row.textContent), [
+    "PassFreeze interrupts · Expected deny, observed denyA hook cannot block Interrupt in Codex.",
+    "PassFreeze commands · Expected deny, observed deny",
   ]);
 
   await press("Close inspector", at('button[aria-label="Close inspector"]'));

@@ -70,7 +70,7 @@ export interface HookVerdict {
   event: string;
   // Whether the agent documents that this answer blocks this event. A deny or fail-closed answer can be false.
   blocksAction: boolean;
-  // Why a hook on this event, or this answer, does not block.
+  // Why a hook on this event, or this answer, does not block, or that it blocks only because the agent cannot use it.
   blockNote?: string;
   reason?: string;
   userMessage?: string;
