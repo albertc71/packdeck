@@ -619,7 +619,9 @@ function usePanelState() {
     if (state.busy || !focus.current) return
     const { node, key, orHeading } = focus.current
     focus.current = null
-    if (document.activeElement && document.activeElement !== document.body) return
+    // A screen drawn anew focuses its own heading, sometimes before the request ends; with orHeading that is only the
+    // second choice.
+    if (document.activeElement && document.activeElement !== document.body && !(orHeading && document.activeElement.matches("#content h1[tabindex]"))) return
     const target = node?.isConnected ? node : (key && [...document.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === key))
       || (orHeading ? document.querySelector("#content h1[tabindex]") ?? document.querySelector("#top h1[tabindex]") : null)
     if (target instanceof HTMLElement && !target.matches(":disabled")) target.focus({ preventScroll: true })

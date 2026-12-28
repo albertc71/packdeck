@@ -57,6 +57,8 @@ test("Update pack opens the review; Escape and Not now replace nothing, and Upda
   assert.equal(lines.closest("li")!.textContent!.split("skills/tdd/SKILL.md").length - 1, 1);
   button("Update").click();
   await waitForDom(doc, "the review closes after updating", () => !review());
+  // Back to Update pack, as Not now does, though the Library under the review was drawn anew.
+  await waitForDom(doc, "focus returns to Update pack after updating", () => doc.activeElement === offered());
   assert.equal(fs.readFileSync(saved, "utf8"), fs.readFileSync(source, "utf8"));
   // The panel that stayed under the review reads the updated file.
   await waitForDom(doc, "the open skill shows its new text", () => itemPanel(doc)!.textContent!.includes("Run the failing test first."));
