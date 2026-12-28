@@ -1155,6 +1155,7 @@ test("bounded check: Loadout counts only events Antigravity reads in settings an
   const hooks = { $schema: `${schema}hooks.schema.json`, hooks: { enabled: false, ...commands }, extra: settings };
   for (const fixture of [
     { name: "native", plugin: { name: "pd-work" }, file: { guard: settings }, loaded: native },
+    { name: "mixed-case native", plugin: manifest, file: { guard: { preToolUse: settings.PreToolUse } }, loaded: ["PreToolUse"] },
     { name: "disabled group", plugin: manifest, file: { guard: { enabled: false, ...settings } }, loaded: [] },
     { name: "portable", plugin: manifest, file: hooks, loaded: portable },
     { name: "missing plugin schema", plugin: { name: "pd-work" }, file: hooks, loaded: [] },
@@ -1166,6 +1167,11 @@ test("bounded check: Loadout counts only events Antigravity reads in settings an
     const active = agy.entries.filter((e) => e.kind === "hook" && e.activeOnSession);
     const from = (label: string) => active.filter((e) => e.sourceLabel === label).map((e) => e.event).sort();
     assert.deepEqual(from("gemini/hooks.json"), [...native].sort(), fixture.name);
+    for (const event of ["pre_tool_use", "UserPromptSubmit"]) {
+      const row = agy.entries.find((entry) => entry.sourceLabel === "gemini/hooks.json" && entry.event === event);
+      assert.equal(row?.resolution, "disabled", event);
+      assert.equal(row?.statusDetail, `Antigravity ignores ${event} in settings`, event);
+    }
     assert.deepEqual(from("gemini/plugins/pd-work/hooks.json"), [...fixture.loaded].sort(), fixture.name);
     const matches = native.filter((event) => fixture.loaded.includes(event));
     assert.deepEqual(active.filter((e) => e.resolution === "duplicate").map((e) => e.event).sort(), matches.sort(), fixture.name);

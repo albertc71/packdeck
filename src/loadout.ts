@@ -1862,14 +1862,19 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       if (!state && !hook.harnesses.includes(harness)) continue;
       const rank = hook.enforced ? 0 : 20 + (hookOrder.get(hook.rootId) ?? 5);
       // An Agent Plugins copy can run UserPromptSubmit even though the same event in personal settings is ignored.
-      const ignored = harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(hook.rawEvent ?? hook.event);
+      const writtenEvent = hook.rawEvent ?? hook.event;
+      const ignored = harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(writtenEvent);
       const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && state?.status === "on");
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
       const homeReader = harness === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
       baseRaw.push({
-        ...installedHookFields(hook, hook.sourceFile, hook.storage === "standalone-file" ? null : homeReader),
+        ...installedHookFields(
+          ignored ? { ...hook, event: writtenEvent } : hook,
+          hook.sourceFile,
+          hook.storage === "standalone-file" ? null : homeReader,
+        ),
         id: `hook:${harness}:${hook.id}`,
         scope: hook.enforced ? "policy" : "installed",
         sourceLabel: hook.enforced ? "policy" : `${hook.rootId}/${hook.relativePath}`,
@@ -1877,7 +1882,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
         precedenceRank: rank,
         eligible,
         ...(!eligible ? { ineligibleResolution: "disabled" as const } : {}),
-        ...(ignored ? { statusDetail: "Antigravity ignores this event in settings" } : statusDetail ? { statusDetail } : {}),
+        ...(ignored ? { statusDetail: `Antigravity ignores ${writtenEvent} in settings` } : statusDetail ? { statusDetail } : {}),
         packId: hook.packId,
         reloadStatus: reloadDetail,
       });
