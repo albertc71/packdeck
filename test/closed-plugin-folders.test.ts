@@ -388,18 +388,43 @@ test("beside Grok Build's closed plugins folder a switch, All off and Restore na
   }
 });
 
-// The one line stands only for what is closed: a file somebody broke is still named with what to do about it.
-test("beside a closed folder in Grok Build's copy of a plugin, a broken file in that copy is still named on its own", { skip }, (t) => {
+// The one line stands only for what is closed: a file somebody broke, and one whose name is longer than a disk holds, are
+// still named with what to do about them.
+test("beside a closed folder in Grok Build's copy of a plugin, a broken file in that copy and one its manifest names that cannot exist are still named on their own", { skip }, (t) => {
   const { engine, at } = daily(t, true);
   const broken = at(`${GROK}/.mcp.json`);
   fs.writeFileSync(broken, "{");
+  const manifest = at(`${GROK}/.claude-plugin/plugin.json`);
+  const missing = `${"changed-files-".repeat(25)}.json`;
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), mcpServers: `./${missing}` }));
   closed([at(`${GROK}/skills`)], () => {
     const { effects } = engine.off("Daily");
     assert.deepEqual(effects.filter((line) => line.includes("could not check") || ADVICE.test(line)), [
-      `hooks or tool servers Packdeck cannot read is still in ${broken}; remove that copy or reinstall the plugin there to take it out`,
+      ...[broken, at(`${GROK}/${missing}`)].map((file) => `hooks or tool servers Packdeck cannot read is still in ${file}; remove that copy or reinstall the plugin there to take it out`),
       unchecked(at(`${GROK}/skills`)),
+      `a plugin manifest that points an agent elsewhere than Packdeck writes is still in ${manifest}; remove that copy or reinstall the plugin there to take it out`,
     ]);
   });
+});
+
+// Intent: "A copy is read without following links: a copy that is a link, or a file or folder in it reached through one, is
+// named rather than read" (docs/plugin-parts.md). What a link in the copy leads to may be somebody else's, so when that is
+// closed, or the link leads back to itself, the parts behind the link are named as behind any other link.
+test("in Grok Build's copy of a plugin, a hooks folder that is a link is named the same whether the link leads to an open folder, a closed one or itself", { skip }, (t) => {
+  const { engine, at } = daily(t, true);
+  const hooks = at(`${GROK}/hooks`);
+  const elsewhere = at("elsewhere/hooks");
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.rmSync(hooks, { recursive: true });
+  for (const [what, to, shut] of [["an open folder", elsewhere, []], ["a closed folder", elsewhere, [elsewhere]], ["itself", hooks, []]] as const) {
+    fs.symlinkSync(to, hooks);
+    closed([...shut], () => {
+      const { effects } = engine.off("Daily");
+      assert.deepEqual(effects.filter((line) => line.includes("could not check") || ADVICE.test(line)), ["hooks.json", "codex-hooks.json"].map((file) =>
+        `hooks or tool servers Packdeck cannot read is still in ${path.join(hooks, file)}; remove that copy or reinstall the plugin there to take it out`), what);
+    });
+    fs.unlinkSync(hooks);
+  }
 });
 
 // Intent: a yes stays on record while a copy that Packdeck cannot check may still hold its hook. The one line for a closed

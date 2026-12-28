@@ -4325,9 +4325,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       const source = folderSource(folder);
       const copy = readPayload(source);
       const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
-      // Only the place itself is tried, not what is in it, which would read past the limit the copy was read under.
       const unread = (row: { id: string; where: string }, file: string) => {
-        const closed = isGrok ? unopenedIn(path.join(folder, file), 0) : undefined;
+        const closed = isGrok ? closedPart(folder, file) : undefined;
         if (closed === undefined) found.push({ ...row, copy: folder, unverified: true, ...agent });
         else nameUnopened(closed, folder);
       };
@@ -5204,6 +5203,17 @@ function unopenedIn(folder: string, left: number = SOURCE_LIMITS.files): ClosedF
     if (isGone(error)) return undefined;
     return outermostClosed(at) ?? { path: at, error: error as NodeJS.ErrnoException };
   }
+}
+
+// The file or folder in a copy whose permissions keep one part of that copy from being read, if any do. A part that is a
+// link, is reached through one or is outside the copy is unread for that alone, and what is there may be somebody else's.
+// Only the part itself is tried, not what is in it, which would read past the limit the copy was read under.
+function closedPart(copy: string, file: string): ClosedFolder | undefined {
+  const part = path.join(copy, file);
+  let stopped = false;
+  if (routeLeaf(part, copy, undefined, () => { stopped = true; }) === null && !stopped) return undefined;
+  const closed = unopenedIn(part, 0);
+  return ["EACCES", "EPERM"].includes(closed?.error.code ?? "") ? closed : undefined;
 }
 
 // The part of a folder Packdeck published for Grok Build that cannot be opened, so that a message can name it. Only the
