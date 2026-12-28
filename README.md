@@ -450,7 +450,7 @@ The second is Claude Code or Codex, when the skill's pack is also [installed the
 
 The third is Codex, when it could not install a profile's updated plugin again and its old copy still holds the skill; Home still counts the skill for Codex until Codex has the new copy, and `packdeck dedupe --fix` tries installing the plugin again.
 
-The fourth is the Grok Build desktop app, when Claude Code's saved copy of an enabled profile still holds the skill. The skill then shows as on there through that profile, and [the panel names the commands that renew the copy](#what-each-agent-gets-from-a-switch).
+The fourth is the Grok Build desktop app, when Claude Code's saved copy of an enabled profile still holds the skill. The skill then shows as on there through that profile, and [the panel names the commands that renew the copy](#agents-and-folders).
 
 #### What you can do in the app
 
