@@ -402,6 +402,31 @@ test("beside a closed folder in Grok Build's copy of a plugin, a broken file in 
   });
 });
 
+// Intent: a yes stays on record while a copy that Packdeck cannot check may still hold its hook. The one line for a closed
+// copy must count as such a copy. Once the same failed save meets an open folder, the yes is taken back.
+test("when a yes cannot be put in place beside a closed plugin of Grok Build, it stays on record and that folder is named once", { skip }, (t) => {
+  let full = false;
+  const { engine, homes, at } = daily(t, true, undefined, { beforeWrite: (file) => {
+    if (!full || !file.endsWith(path.join(".claude", "settings.json"))) return;
+    full = false;
+    throw new Error("no space left on device");
+  } });
+  for (const copy of [ANTIGRAVITY, CODEX]) fs.rmSync(at(copy), { recursive: true });
+  const hook = engine.parts().find((part) => part.kind === "hook") as { id: string; hash: string };
+  const recorded = () => fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8").includes(hook.id);
+  const allow = () => {
+    full = true;
+    let said = "";
+    assert.throws(() => engine.allowPart(hook.id, hook.hash), (error: Error) => { said = error.message; return true; });
+    return said;
+  };
+  engine.denyPart(hook.id);
+  assert.equal(allow(), "no space left on device");
+  assert.equal(recorded(), false);
+  closed([at(GROK)], () => assert.equal(allow(), `no space left on device; the yes stays recorded while these copies hold it: ${unchecked(at(GROK))}`));
+  assert.equal(recorded(), true);
+});
+
 test("a previewed switch made beside a closed plugin of Grok Build can be undone, and the next switch takes that plugin away", { skip }, (t) => {
   for (const [name, enabled] of [["Daily", false], ["Release", true]] as const) {
     const world = daily(t, true, release);
