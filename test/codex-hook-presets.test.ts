@@ -76,6 +76,7 @@ test("a tested Codex hook on any event receives Codex's documented fields with t
     const preview = engine.previewHookTest(ids[index]);
     await engine.runHookTest(ids[index], { confirmed: true, previewHash: preview.previewHash });
     const input = received(index);
+    assert.deepEqual(Object.keys(input).sort(), documented[event].toSorted(), event);
     assert.equal(input.hook_event_name, event);
     for (const field of documented[event]) {
       if (["error", "token_usage", "tool_input", "tool_response"].includes(field)) continue;
