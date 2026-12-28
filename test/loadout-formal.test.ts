@@ -1137,6 +1137,42 @@ test("Loadout respects Windows shell home rules through homes.windowsEnv", (t) =
   }
 });
 
+// README, Agents and folders: an event ignored in either place cannot make an active duplicate.
+// The native and Agent Plugins event sets come from the formats accepted by agy plugin validate 1.6.4.
+test("bounded check: Loadout counts only events Antigravity reads in settings and the installed copy's format", (t) => {
+  const { homes, panel, write } = openLoadoutFixture(t);
+  panel["packdeck.profile.create"]({ name: "Work" });
+  const folder = path.join(homes.gemini, "plugins", "pd-work");
+  const native = ["SessionStart", "PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop"];
+  const portable = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"];
+  // Only native events ignore case, and neither format accepts inserted separators.
+  const events = [...native, "UserPromptSubmit", "Notification", "pre_tool_use", "pre-tool-use", "userpromptsubmit"];
+  const settings = Object.fromEntries(events.map((event) => [event, [{ type: "command", command: "echo guard" }]]));
+  const commands = Object.fromEntries(events.map((event) => [event, [{ command: "echo", args: ["guard"] }]]));
+  write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ mine: settings }));
+  const schema = "https://agent-plugins.org/schemas/1.1.0/";
+  const manifest = { name: "pd-work", $schema: `${schema}plugin.schema.json` };
+  const hooks = { $schema: `${schema}hooks.schema.json`, hooks: { enabled: false, ...commands }, extra: settings };
+  for (const fixture of [
+    { name: "native", plugin: { name: "pd-work" }, file: { guard: settings }, loaded: native },
+    { name: "disabled group", plugin: manifest, file: { guard: { enabled: false, ...settings } }, loaded: [] },
+    { name: "portable", plugin: manifest, file: hooks, loaded: portable },
+    { name: "missing plugin schema", plugin: { name: "pd-work" }, file: hooks, loaded: [] },
+    { name: "wrong hooks schema", plugin: manifest, file: { ...hooks, $schema: manifest.$schema }, loaded: [] },
+  ]) {
+    write(path.join(folder, "plugin.json"), JSON.stringify(fixture.plugin));
+    write(path.join(folder, "hooks.json"), JSON.stringify(fixture.file));
+    const agy = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+    const active = agy.entries.filter((e) => e.kind === "hook" && e.activeOnSession);
+    const from = (label: string) => active.filter((e) => e.sourceLabel === label).map((e) => e.event).sort();
+    assert.deepEqual(from("gemini/hooks.json"), [...native].sort(), fixture.name);
+    assert.deepEqual(from("gemini/plugins/pd-work/hooks.json"), [...fixture.loaded].sort(), fixture.name);
+    const matches = native.filter((event) => fixture.loaded.includes(event));
+    assert.deepEqual(active.filter((e) => e.resolution === "duplicate").map((e) => e.event).sort(), matches.sort(), fixture.name);
+    assert.equal(agy.totals.duplicate, matches.length, fixture.name);
+  }
+});
+
 // docs/plugin-parts.md: the switch changes an earlier installation only while Packdeck can verify its ownership.
 test("bounded check: Antigravity counts installed hooks, not profile comparisons, across profile, settings and copy states", (t) => {
   const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);

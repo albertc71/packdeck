@@ -56,7 +56,9 @@ Yes records live in `approvals.json` in the Packdeck home. A yes is saved before
 
 ## Antigravity copies
 
-In Loadout and `packdeck loadout`, **Comparison** means an approved profile hook is compatible with Antigravity, not that Packdeck installed it. For example, a profile's `Bash` hook can match `run_command` in settings without adding a second loaded hook. Loadout lists hooks in an installed copy of the profile plugin separately, under `gemini/plugins/`. Only enabled copies count toward the loaded total and possible duplicates. The switch preview includes a change to an earlier installation only when Packdeck can still verify that it installed that copy. A replacement with the same name keeps its own setting.
+In Loadout and `packdeck loadout`, **Comparison** means an approved profile hook is compatible with Antigravity, not that Packdeck installed it. For example, a profile's `Bash` hook can match `run_command` in settings without adding a second loaded hook. Loadout lists hooks in an installed copy of the profile plugin separately, under `gemini/plugins/`. Only enabled hooks on events Antigravity reads in each location count toward the loaded total and possible duplicates. For example, `UserPromptSubmit` can run from an Agent Plugins 1.1.0 copy when both `plugin.json` and `hooks.json` declare that format, but not from Antigravity's own settings.
+
+The switch preview includes a change to an earlier installation only when Packdeck can still verify that it installed that copy. A replacement with the same name keeps its own setting.
 
 A switch, approval or withdrawal does not run `agy`. Existing Antigravity plugin copies are left in place and can still run hooks or tool servers; Packdeck reports copies it finds and preserves its ownership records. `packdeck hooks` and `packdeck dedupe` count a profile's copy there as loaded unless Antigravity's `config.json` disables it, and `packdeck dedupe --fix` does not change it.
 

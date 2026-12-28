@@ -5,7 +5,7 @@ import { scanAgents } from "./agents.ts";
 import { antigravitySwitchPreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, antigravityPluginSetting, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName } from "./dedupe.ts";
+import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, profileCopiesHeldOff, type SettingsReader } from "./harness-state.ts";
@@ -15,7 +15,7 @@ import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders
 import { harnessReports } from "./harnesses.ts";
 import { antigravityGroupHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
+import { antigravityHookGrouped, antigravityMatcher, commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
@@ -835,7 +835,10 @@ function installedHookFields(hook: Parameters<typeof safeHookDisplay>[0], source
   const safeBytes = Buffer.byteLength(display.summary, "utf8");
   const target = hook.command ?? (hook.url ? redactUrlOrigin(hook.url) : sourcePath);
   return {
-    identityKey: hookIdentityKey(hook.event, hook.matcher, hook.kind, target, hook.explicitArgv ? hook.argv : undefined, homeReader),
+    identityKey: hookIdentityKey(
+      hook.event, hook.matcher, hook.kind, target, hook.explicitArgv ? hook.argv : undefined,
+      hook.kind === "command" && hook.command !== undefined ? homeReader : null,
+    ),
     kind: "hook" as const,
     name: display.name,
     sourcePath,
@@ -891,14 +894,13 @@ function antigravityCopies(home: string, gemini: string, packs: PackRecord[], pr
       warnings.push({ scope: "user", path: configFile, message: `Unknown Antigravity plugin setting for ${slug}` });
       continue;
     }
+    const manifest = groups.$schema === undefined ? null : antigravityJson(path.join(gemini, "plugins", slug, "plugin.json"), warnings);
     let index = 0;
-    for (const group of Object.values(groups)) {
-      if (!isRecord(group)) continue;
-      const reason = group.enabled === false ? "Hook group disabled in hooks.json" : undefined;
-      for (const { rawEvent, matcher, details } of antigravityGroupHooks(group)) {
-        if (!ANTIGRAVITY_EVENTS.has(rawEvent)) continue;
+    for (const group of antigravityCopyHooks(groups, manifest)) {
+      const reason = group.enabled ? undefined : "Hook group disabled in hooks.json";
+      for (const { normEvent, matcher, details } of antigravityGroupHooks(group.events)) {
         const entry: RawLoadoutEntry = {
-          ...installedHookFields({ ...details, event: rawEvent, matcher }, file, details.command !== undefined ? homeReader : null),
+          ...installedHookFields({ ...details, event: normEvent, matcher }, file, homeReader),
           id: `hook:antigravity:plugin:${slug}:${index++}`,
           scope: "installed",
           sourceLabel: `gemini/${relative}`,
@@ -1859,14 +1861,15 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       const state = hook.states.find((s) => s.harness === harness);
       if (!state && !hook.harnesses.includes(harness)) continue;
       const rank = hook.enforced ? 0 : 20 + (hookOrder.get(hook.rootId) ?? 5);
-      const eligible = hook.enforced ? true : (!hook.quarantined && !hook.stashed && state?.status === "on");
+      // An Agent Plugins copy can run UserPromptSubmit even though the same event in personal settings is ignored.
+      const ignored = harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(hook.rawEvent ?? hook.event);
+      const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && state?.status === "on");
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
-      const isShellCommand = hook.kind === "command" && hook.command !== undefined && hook.storage !== "standalone-file";
       const homeReader = harness === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
       baseRaw.push({
-        ...installedHookFields(hook, hook.sourceFile, isShellCommand ? homeReader : null),
+        ...installedHookFields(hook, hook.sourceFile, hook.storage === "standalone-file" ? null : homeReader),
         id: `hook:${harness}:${hook.id}`,
         scope: hook.enforced ? "policy" : "installed",
         sourceLabel: hook.enforced ? "policy" : `${hook.rootId}/${hook.relativePath}`,
@@ -1874,7 +1877,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
         precedenceRank: rank,
         eligible,
         ...(!eligible ? { ineligibleResolution: "disabled" as const } : {}),
-        ...(statusDetail ? { statusDetail } : {}),
+        ...(ignored ? { statusDetail: "Antigravity ignores this event in settings" } : statusDetail ? { statusDetail } : {}),
         packId: hook.packId,
         reloadStatus: reloadDetail,
       });

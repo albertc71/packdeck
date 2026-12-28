@@ -1647,8 +1647,12 @@ function extractHooksFromObject(
   }
 }
 
+function antigravityGroup(group: unknown): group is Record<string, unknown> {
+  return !!group && typeof group === "object" && !Array.isArray(group);
+}
+
 export function enabledAntigravityGroup(group: unknown): group is Record<string, unknown> {
-  return !!group && typeof group === "object" && !Array.isArray(group) && (group as Record<string, unknown>).enabled !== false;
+  return antigravityGroup(group) && group.enabled !== false;
 }
 
 // The events agy plugin validate 1.6.4 names for hooks.json, in Antigravity's own form and in the Agent Plugins 1.1.0 form.
@@ -1669,9 +1673,15 @@ function antigravityRunHooks(group: object, runs = antigravityRuns): Record<stri
 // agy plugin validate 1.6.4 reads a hooks.json with a $schema only as an Agent Plugins file whose plugin.json declares
 // the same version, and then only its "hooks" map, where "enabled" is an event it ignores and turns nothing off. It skips
 // the file with any other $schema, even Antigravity's own.
-function antigravityCopyHooks(declared: Record<string, unknown>, manifest: Record<string, unknown> | null): Record<string, unknown>[] {
-  if (declared.$schema === undefined) return Object.values(declared).filter(enabledAntigravityGroup).map((group) => antigravityRunHooks(group));
-  return declared.$schema === agentPluginHooksSchema(manifest ?? {}) ? [antigravityRunHooks(Object(declared.hooks), (event) => AGENT_PLUGIN_RUNS.has(event))] : [];
+export function antigravityCopyHooks(declared: Record<string, unknown>, manifest: Record<string, unknown> | null) {
+  if (declared.$schema === undefined) {
+    return Object.values(declared).filter(antigravityGroup).map((group) => ({
+      enabled: enabledAntigravityGroup(group), events: antigravityRunHooks(group),
+    }));
+  }
+  if (declared.$schema !== agentPluginHooksSchema(manifest ?? {})) return [];
+  const events = antigravityRunHooks(Object(declared.hooks), (event) => AGENT_PLUGIN_RUNS.has(event));
+  return [{ enabled: true, events }];
 }
 
 // Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
@@ -1679,8 +1689,10 @@ export function pluginHooks(
   declared: Record<string, unknown>, manifest: Record<string, unknown> | null, file: string, pluginRoot: string, harness: CopyHarness, slug: string, anyLauncher = false,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
-  const maps = harness === "antigravity" ? antigravityCopyHooks(declared, manifest) : [declared.hooks];
-  for (const hooks of maps) extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
+  const groups = harness === "antigravity" ? antigravityCopyHooks(declared, manifest) : [{ enabled: true, events: declared.hooks }];
+  for (const { enabled, events } of groups) {
+    if (enabled) extractHooksFromObject({ hooks: events }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
+  }
   return items;
 }
 
