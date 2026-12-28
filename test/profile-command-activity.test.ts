@@ -175,6 +175,21 @@ test("Grok command delivery follows the terminal's selectors before and after Cl
   fs.writeFileSync(file, `[plugins]\nenabled = ["${slug}"]\ndisabled = [`);
   assert.ok(!library().activeHarnesses?.includes("grok"));
   assert.match(library().states[0].detail!, /unverified.*Grok/);
+  // A variable's value in Grok's terminal is unknown, so it can neither confirm this plugin nor rule it out. A selector
+  // that already settles the plugin needs no variable, and Grok skips entries that are not text.
+  for (const [lists, expected] of [
+    [`enabled = ["${slug}"]\ndisabled = ["$OTHER"]`, "unverified"],
+    [`enabled = ["${id}"]\ndisabled = ["\${OTHER}"]`, "unverified"],
+    [`enabled = ["$OTHER"]`, "unverified"],
+    [`enabled = ["${slug}", "$OTHER"]`, "on"],
+    [`enabled = ["${slug}"]\ndisabled = ["$OTHER", "${slug}"]`, "off"],
+    [`enabled = ["${slug}"]\ndisabled = [false]`, "on"],
+  ]) {
+    fs.writeFileSync(file, `claude_compat.imported = true\n[plugins]\n${lists}\n`);
+    assert.equal(library().activeHarnesses?.includes("grok") ?? false, expected === "on", lists);
+    assert.equal(/unverified.*Grok/.test(library().states[0].detail ?? ""), expected === "unverified", lists);
+    assert.equal(engine.nativePlugins().plugins.some((p) => p.agent === "grok" && p.state === "on"), expected === "on", lists);
+  }
 });
 
 test("Codex command activity uses its installed version before the marketplace and checks the selected skill", (t) => {
