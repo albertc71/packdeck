@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { removeTree } from "../src/remove-tree.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -9,7 +9,8 @@ import { scratchFolder } from "./scratch-folder.ts";
 // 1. A tree whose folders the person owns is removed whole, whatever the modes of those folders.
 // 2. Removal changes nothing outside the tree: it follows no link, and a file outside keeps its mode even when a file
 //    inside the tree is a hard link to it. Source: VISION.md, "Packdeck changes only what it can match to its own record".
-// The expected answer needs no code under test: the tree is gone and a reading of everything outside it is unchanged.
+// Both hold however Node words the refusal: every case runs once with this system's own answer and once with the one some
+// Macs give. The expected answer needs no code under test: the tree is gone and a reading of everything outside it is unchanged.
 
 const SCALE = Math.max(1, Number(process.env.PACKDECK_PROPERTY_SCALE ?? 1));
 const SEED = 842;
@@ -40,10 +41,25 @@ function reading(folder: string): string[] {
   });
 }
 
-test("removing a tree takes all of it, whatever its folders' modes, and changes nothing outside it", {
+// Answers as Node 23 and later do on a Mac whose C++ library loses the refusal of an entry inside the tree: the folder
+// around it is then not empty. Only a top folder that cannot be opened at all still refuses by name.
+function answerAsMacs(t: TestContext) {
+  const rm = fs.rmSync;
+  return t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+    try {
+      rm(target, options);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EACCES" || !(fs.lstatSync(target).mode & 0o400)) throw error;
+      throw Object.assign(new Error(`ENOTEMPTY: Directory not empty: '${String(target)}'`), { code: "ENOTEMPTY" });
+    }
+  });
+}
+
+for (const answer of ["this system's", "some Macs'"]) test(`removing a tree takes all of it, whatever its folders' modes, and changes nothing outside it, with ${answer} answer to a closed folder`, {
   skip: process.platform === "win32" && "Windows has no folder write bit",
 }, (t) => {
   const root = scratchFolder(t, "packdeck-remove-tree-");
+  if (answer === "some Macs'") answerAsMacs(t);
   const random = seeded(SEED);
   for (let index = 0; index < CASES; index++) {
     const tree = path.join(root, `tree-${index}`);
@@ -86,4 +102,20 @@ test("removing a tree takes all of it, whatever its folders' modes, and changes 
     assert.deepEqual(reading(outside), before, note);
     fs.chmodSync(kept, 0o755);
   }
+});
+
+// Intent: VISION.md, "Packdeck changes only what it can match to its own record". A removal another program's new file
+// stops has no closed folder to open, so it stops there and the file stays.
+test("a file another program adds during a removal stays when no folder was closed", (t) => {
+  const tree = path.join(scratchFolder(t, "packdeck-remove-tree-"), "tree");
+  const added = path.join(tree, "skill", "added.txt");
+  fs.mkdirSync(path.dirname(added), { recursive: true });
+  const removal = t.mock.method(fs, "rmSync", () => {
+    fs.writeFileSync(added, "new");
+    throw Object.assign(new Error("ENOTEMPTY: directory not empty"), { code: "ENOTEMPTY" });
+  });
+  assert.throws(() => removeTree(tree), { code: "ENOTEMPTY" });
+  assert.equal(removal.mock.callCount(), 1);
+  removal.mock.restore();
+  assert.equal(fs.readFileSync(added, "utf8"), "new");
 });

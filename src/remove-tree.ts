@@ -6,9 +6,14 @@ export function removeTree(target: string, force = false, beforeRetry?: (error: 
     fs.rmSync(target, { recursive: true, force });
   } catch (error) {
     // Windows refuses with EPERM to remove a read-only file, such as a Git object, on some Node versions. Elsewhere a
-    // folder without its owner's write bit refuses with EACCES to give up its entries, and a copy keeps that mode.
+    // folder without its owner's write bit refuses with EACCES to give up its entries, and a copy keeps that mode. Some
+    // versions of the C++ library in macOS, which Node 23 and later remove trees with, go on to remove the folder around
+    // that entry and answer with the ENOTEMPTY from there instead.
     const windows = process.platform === "win32";
-    if ((error as NodeJS.ErrnoException).code !== (windows ? "EPERM" : "EACCES")) throw error;
+    const { code } = error as NodeJS.ErrnoException;
+    const mayHideRefusal = !windows && code === "ENOTEMPTY";
+    if (code !== (windows ? "EPERM" : "EACCES") && !mayHideRefusal) throw error;
+    let opened = false;
     const makeWritable = (entry: string): void => {
       const stat = fs.lstatSync(entry);
       if (stat.isSymbolicLink()) return;
@@ -18,11 +23,14 @@ export function removeTree(target: string, force = false, beforeRetry?: (error: 
       if ((stat.mode & needed) !== needed) {
         beforeRetry?.(error);
         fs.chmodSync(entry, stat.mode | needed);
+        opened = true;
       }
       if (stat.isDirectory()) for (const child of fs.readdirSync(entry)) makeWritable(path.join(entry, child));
     };
     beforeRetry?.(error);
     makeWritable(target);
+    // With no closed folder to blame, ENOTEMPTY is another program's new file, and deleting that is not Packdeck's to do.
+    if (mayHideRefusal && !opened) throw error;
     beforeRetry?.(error);
     fs.rmSync(target, { recursive: true, force });
   }
