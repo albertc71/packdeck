@@ -57,7 +57,7 @@ async function fetchCopy(scratch: string, old: ReturnType<typeof current>, netwo
     const folders = pack.refresh?.folders ?? skills.map(({ folder }) => path.posix.relative(pack.sourceSubpath || ".", folder || ".") || ".");
     return addPack(scratch, source, folders);
   }
-  const draft = local ? stageFolder(scratch, source) : await stageImport(scratch, source, undefined, { network, entry });
+  const draft = local ? stageFolder(scratch, source) : await stageImport(scratch, source, undefined, { network, entry, recorded: true });
   if (draft.kind !== "import" || draft.packId !== pack.id) throw new PackdeckError("The source no longer identifies the same pack");
   const selection = skills.map(({ name, folder }) => {
     const choice = draft.choices.find((item) => item.folder === folder && item.name === name);

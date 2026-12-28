@@ -28,6 +28,7 @@ import { SendControls } from "./send-controls"
 import { draftSending, SendCard } from "./live-reply"
 import { Cap, ListPane, Note, Row, Rows } from "./parts"
 import { HARNESSES } from "../../../src/harness-registry"
+import { ignoredLinkPartNotice } from "../../../src/ignored-link-part"
 import type { ReachCard } from "../../../src/checks"
 import { CapabilityReach } from "./reach-card"
 
@@ -522,7 +523,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
       </div>
       {kind === "import" ? (
         <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-xs">
-          <dt className="text-muted-foreground">Source</dt><dd className="min-w-0 font-mono text-[11px] break-all">{draft.source}</dd>
+          <dt className="text-muted-foreground">Source</dt><dd className="min-w-0"><span className="font-mono text-[11px] break-all">{draft.source}</span>{draft.ignoredLinkPart ? <p className="m-0 mt-0.5 wrap-anywhere">{ignoredLinkPartNotice(draft.ignoredLinkPart, draft)}</p> : null}</dd>
           <dt className="text-muted-foreground">Pinned version</dt><dd className="font-mono text-[11px]">{commit || "none"}</dd>
           <dt className="text-muted-foreground">License</dt>
           <dd>{draft.license ?? "No license found"}{draft.licenseExcerpt ? <details><summary className="cursor-pointer text-muted-foreground">License text</summary><pre className="mt-1 max-h-40 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{draft.licenseExcerpt}</pre></details> : null}</dd>

@@ -753,6 +753,7 @@ When you add or update a pack, Packdeck skips a `plugin.json` that is a link or 
 | A folder | That folder |
 | A skill file | The folder that holds it |
 | A commit or a branch | That version |
+| `owner/repo#version`, or a GitHub repository link ending in `#version` | That branch, tag or full commit. Any other part after `#`, such as `#readme`, is ignored, and Packdeck says so ([details](docs/importing-skills.md#a-version-at-the-end-of-a-link)) |
 
 - You cannot add the same pack from a different branch.
 - Adding the same pack again with `--skills` reads those folders from the copy already on this computer. It is refused if a profile still holds a skill those folders drop. It is also refused if they bring a second, different copy of a skill a profile holds by name, no longer have that skill at the path the profile recorded, or leave out the held skill's folder and bring a different skill of the same name from another folder.

@@ -27,6 +27,9 @@ export interface GitSource {
   fileDepth?: number;
   at?: string;
   ref?: string;
+  // What follows "#" on a link to a whole GitHub repository. It is fetched when the repository has a branch or tag of
+  // that name, or when it is a full commit; anything else, such as #readme, is no version and is ignored.
+  version?: string;
   sha?: string;
   subpath?: string;
   skill?: string;
@@ -51,13 +54,36 @@ function splitAt(value: string): { base: string; at?: string } {
   return { base: value.slice(0, index), at };
 }
 
+// A link's text before its first "#", and the part after it as the person wrote it.
+export function splitLinkPart(source: string): { link: string; part?: string } {
+  const index = source.indexOf("#");
+  if (index < 0) return { link: source };
+  const part = source.slice(index + 1).trim();
+  return { link: source.slice(0, index).trim(), ...(part ? { part } : {}) };
+}
+
+export function versionInPart(part: string): string {
+  try { return decodeURIComponent(part); } catch { return part; }
+}
+
+// GitHub's own link to a branch, tag or commit, which is what Packdeck saves for a version given after "#". Writing the
+// last dot of an archive or .git ending as %2E keeps it from being read as an archive link or dropped as a repository
+// suffix. Null for a name no such link can carry, such as marketplace.json, which is always read as a marketplace file.
+export function versionLink(repo: string, version: string): string | null {
+  const link = `https://github.com/${repo}/tree/${version.split("/").map(encodeURIComponent).join("/")}`.replace(/\.(zip|gz|tgz|git)$/i, "%2E$1");
+  const read = parseLink(link);
+  return read.kind === "git" && read.refpath === version ? link : null;
+}
+
 export function parseLink(input: string): LinkSource {
   const source = input.trim();
+  const { link, part } = splitLinkPart(source);
+  const version = part === undefined ? {} : { version: versionInPart(part) };
   if (/^git@|^[^/:@\s]+@[^/:\s]+:/.test(source)) throw new PackdeckError("ssh links are refused; use a public https link");
-  const shorthand = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+(?:@[^\s]+)?)$/.exec(source);
+  const shorthand = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+(?:@[^\s]+)?)$/.exec(link);
   if (shorthand && !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(source)) {
     const { base, at } = splitAt(shorthand[2]);
-    return githubRepo(shorthand[1], base, at ? { at } : {});
+    return githubRepo(shorthand[1], base, at ? { at } : version);
   }
   if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(source)) throw new PackdeckError("enter a public https link or owner/repo");
   const url = checkLink(source);
@@ -98,7 +124,7 @@ export function parseLink(input: string): LinkSource {
     const kind = parts[2];
     if (parts.length === 2) {
       const { base: repo, at } = splitAt(parts[1]);
-      return githubRepo(parts[0], repo, at ? { at } : {});
+      return githubRepo(parts[0], repo, at ? { at } : version);
     }
     if ((kind === "tree" || kind === "blob") && parts.length > 3) return githubRepo(parts[0], parts[1], { refpath: parts.slice(3).join("/"), blob: kind === "blob" });
     throw new PackdeckError("enter a GitHub repository, folder or SKILL.md link");
@@ -260,7 +286,7 @@ export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[]
       if ((type === "url" || type === "git" || type === "git-subdir") && typeof object.url === "string") {
         const parsed = parseLink(object.url);
         if (parsed.kind !== "git") throw new PackdeckError("entry url is not a Git repository");
-        if (parsed.refpath !== undefined || parsed.at !== undefined) throw new PackdeckError("entry url must name the repository only, with ref, sha and path given separately");
+        if (parsed.refpath !== undefined || parsed.at !== undefined || splitLinkPart(object.url).part !== undefined) throw new PackdeckError("entry url must name the repository only, with ref, sha and path given separately");
         const subpath = typeof object.path === "string" ? object.path.replace(/^\.\//, "") : "";
         if (subpath) safeSegments(subpath);
         return { name, description, source: `${type} ${object.url}${label}`, stage: { ...parsed, ...pins, ...(subpath ? { subpath } : {}) }, refused: null };
