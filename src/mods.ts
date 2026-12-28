@@ -179,7 +179,8 @@ const within = (file: string, folder: string): boolean => folder === "." || file
 
 // For a list that also names what the pack's part reader could not read. In a plugin folder that reader read, and for a
 // file it names, it has said what is lost, so each is named once. It reads only some plugin folders of a pack with skills,
-// and of a skill folder with no manifest only its SKILL.md.
+// and of a skill folder with no manifest only its SKILL.md. A folder at or inside a skill's is the skill's content, where
+// a switch names what it cannot read.
 export function modsBesideParts(filesRoot: string, pack: PackRecord, once?: Inventory): PackMod[] {
   const mods = packMods(filesRoot, pack, once);
   if (!mods.some((mod) => mod.unknown)) return mods;
@@ -187,10 +188,12 @@ export function modsBesideParts(filesRoot: string, pack: PackRecord, once?: Inve
   const readRoots = new Set(parts.filter(({ root }) => pluginRootOf(filesRoot, root) === root)
     .map(({ root }) => path.relative(filesRoot, root).split(path.sep).join("/") || "."));
   const named = parts.unreadFiles.map(({ file }) => file);
+  const skills = pack.skills.map(({ directory }) => path.relative(filesRoot, directory).split(path.sep).join("/") || ".");
   return mods.filter((mod) => {
     if (!mod.unknown) return true;
     // A folder that could not be searched has its own path in both, and a file named inside it names it too.
     const folder = mod.declaredIn === mod.root;
+    if (folder && skills.some((skill) => within(mod.root, skill))) return false;
     const at = folder ? mod.root : path.posix.join(mod.root, mod.declaredIn);
     return (folder || !readRoots.has(mod.root)) && !named.some((place) => within(at, place) || (folder && within(place, at)));
   });

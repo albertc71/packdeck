@@ -363,3 +363,27 @@ test("a skills folder entry Packdeck cannot open is named without being called a
     for (const folder of closed) fs.chmodSync(folder, 0o755);
   }
 });
+
+// A pack with skills has its parts read only at the plugins above them, so no other list would name this folder.
+test("a folder Packdeck cannot open in a pack's plugin without a skill is named", { skip: (process.platform === "win32" || process.getuid?.() === 0) && "the case needs a folder its own user cannot open" }, async (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "packdeck-mod-shut-"));
+  const env = fileOnlyEnv(root);
+  const run = (...args: string[]) => new Promise<string>((resolve, reject) => {
+    execFile(process.execPath, [BIN, ...args], { env, cwd: root }, (error, stdout, stderr) => (error ? reject(new Error(`${args.join(" ")}: ${stderr}`)) : resolve(stdout)));
+  });
+  const pair = path.join(root, "pair");
+  writeTree(pair, {
+    "alpha/.claude-plugin/plugin.json": JSON.stringify({ name: "alpha" }),
+    "alpha/skills/bow/SKILL.md": "---\nname: bow\ndescription: Ties a bow\n---\n\nTie it.\n",
+    "beta/.claude-plugin/plugin.json": JSON.stringify({ name: "beta" }),
+    "beta/servers/notes.txt": "notes\n",
+  });
+  await run("add", pair);
+  const shut = path.join(root, ".packdeck", "library", "pair", "files", "beta", "servers");
+  fs.chmodSync(shut, 0);
+  try {
+    assert.match(await run("hooks", "list"), /beta\/servers of the plugin pair, which Packdeck cannot read \(EACCES\)/);
+  } finally {
+    fs.chmodSync(shut, 0o755);
+  }
+});
