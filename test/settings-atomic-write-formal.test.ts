@@ -5,7 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { stripAgentEnv } from "./agent-env.ts";
-import { editGrokDisabledHook } from "../src/apply.ts";
+import { switchNativeHooks } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { recoverPluginWrites, replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
@@ -401,7 +401,7 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
   // Grok disabled-hooks created by Packdeck: re-enabling the only disabled hook removes it directly without emptying.
   {
     const hookOpts = { homes, allowRoots: [root], registerWithCli: false };
-    editGrokDisabledHook(homes.packdeck, hookOpts, "global/pre-commit", true);
+    switchNativeHooks(homes.packdeck, hookOpts, [{ agent: "grok", name: "global/pre-commit" }], false);
     assert.equal(readMaybe(files.grokHooks), "global/pre-commit\n");
     const observed: Array<string | null> = [];
     const origWrite = fs.writeFileSync;
@@ -411,7 +411,7 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
     t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof origWrite>) => { sample(); const out = origWrite(...args); sample(); return out; });
     t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => { sample(); const out = origRename(from, to); sample(); return out; });
     t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => { sample(); const out = origRm(target, options); sample(); return out; });
-    editGrokDisabledHook(homes.packdeck, hookOpts, "global/pre-commit", false);
+    switchNativeHooks(homes.packdeck, hookOpts, [{ agent: "grok", name: "global/pre-commit" }], true);
     t.mock.restoreAll();
     assert.equal(fs.existsSync(files.grokHooks), false);
     for (const value of observed) assert.ok(value === "global/pre-commit\n" || value === null, `disabled-hooks observed ${JSON.stringify(value)}`);
