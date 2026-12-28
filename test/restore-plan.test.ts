@@ -198,6 +198,25 @@ test("a settings entry edited by hand and a folder whose place was taken are lis
   assert.equal(JSON.parse(fs.readFileSync(made.settings, "utf8")).enabledPlugins["pd-daily@packdeck"], false);
 });
 
+test("a switched-off subagent and command stay where they are while listed, and Restore puts them back", (t) => {
+  const made = library(t, new Set<Feature>());
+  const files = [path.join(made.homes.claude, "agents", "planner.md"), path.join(made.homes.claude, "commands", "ship.md")];
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `---\nname: ${path.basename(file, ".md")}\ndescription: My own.\n---\nDo it my way.\n`);
+  }
+  const engine = made.open();
+  engine.toggleAgent(engine.agents().find((item) => item.name === "planner")!.id, false, "claude");
+  engine.toggleCommand(engine.commands().find((item) => item.name === "ship")!.id, false);
+  assert.deepEqual(files.map((file) => fs.existsSync(file)), [false, false]);
+  const start = tree(made.root);
+  const plan = made.open().restorePlan();
+  assert.deepEqual(differences(start, tree(made.root)), [], "listing changed files");
+  assert.deepEqual(plan.changes.filter((change) => change.group === "folder").map((change) => change.file).sort(), files);
+  made.open().restore(false, { expect: plan.sha256 });
+  assertListTrue(made, start, tree(made.root), plan.changes, "subagent and command");
+});
+
 test("a plugin left from a renamed profile is listed, removed or left with why", (t) => {
   for (const edited of [false, true]) {
     const made = library(t, new Set<Feature>(["profile"]));
