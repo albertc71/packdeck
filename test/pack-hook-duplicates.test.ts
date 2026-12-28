@@ -1816,7 +1816,8 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
 // Rule: for a hook held in Antigravity's hooks.json, ~/.agents/hooks.json and ~/.agents/hooks, any number of times each, both
 // call it a duplicate in Antigravity exactly when Antigravity's own file holds it twice under a name Antigravity runs.
 // Google's customization discovery page of December 2026 names ~/.agents for skills only, and sessions of agy 1.6.4 ran
-// ~/.agents/hooks.json only where the home folder was the project, and ~/.agents/hooks nowhere.
+// ~/.agents/hooks.json only where the home folder was the project, one added to it or its git root, and ~/.agents/hooks
+// nowhere.
 test("bounded check: dedupe and the Hooks list never count a hook in ~/.agents for Antigravity, whichever files hold it (51 spellings, 26 mixes of up to two copies in three files)", (t) => {
   const { homes, panel, list } = open(t);
   const own = path.join(homes.gemini, "hooks.json"), shared = path.join(homes.agents, "hooks.json"), folder = path.join(homes.agents, "hooks", "extra.json");
