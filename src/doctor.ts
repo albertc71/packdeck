@@ -88,7 +88,7 @@ function looksLikePath(value: string): boolean {
   return /^(?:[~.]?[\\/]|[A-Za-z]:[\\/])/.test(value.trim());
 }
 
-function hasTokenShape(value: string): boolean {
+export function hasTokenShape(value: string): boolean {
   return TOKEN_SHAPES.some((shape) => shape.test(value));
 }
 

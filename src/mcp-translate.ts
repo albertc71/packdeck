@@ -18,8 +18,8 @@ const JOURNAL = "translated-mcp.json";
 const SETTINGS_LIMIT = 2 * 1024 * 1024;
 const MCP_SPEC_LIMIT = 32 * 1024;
 const JOURNAL_LIMIT = 8 * 1024 * 1024;
-const SERVER_NAME = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+export const SERVER_NAME = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
+export const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const UNSAFE_TEXT = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}${}`]|%[A-Za-z_]\w*%/u;
 const SECRET_ARG = /(?:^(?:bearer\s|--?headers?(?:=|$))|\b(?:gh[pousr]_|github_pat_|sk-[a-z0-9_-]{12}|xox[baprs]-|AKIA[A-Z0-9]{16}))/i;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -152,6 +152,17 @@ function read(file: string, limit: number): Snapshot {
   return { file, parent, stat, ...readText(file, stat) };
 }
 
+export function readPlainFile(file: string, limit: number): string | null {
+  const folder = path.dirname(file);
+  const parent = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
+  if (!parent) return null;
+  if (!parent.isDirectory() || parent.ino === 0n) throw new PackdeckError("the settings folder cannot be identified safely");
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile() || stat.nlink !== 1n || stat.ino === 0n || stat.size > limit) throw new PackdeckError("not a plain unlinked file within the size limit");
+  return readText(file, stat).text;
+}
+
 function readText(file: string, stat: fs.BigIntStats): { text: string; sha256: string } {
   const bytes = readPlain(file, path.dirname(file), stat, (fd) => {
     const buffer = Buffer.alloc(Number(stat.size) + 1);
@@ -264,15 +275,29 @@ function programDigest(program: string): string {
   } finally { fs.closeSync(fd); }
 }
 
-function plan(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[]) {
+export type ReviewedProgram = { path: string; file: string; sha256: string };
+
+export function reviewTranslationProgram(bytes: Buffer, options: Options): ReviewedProgram | null {
+  const spec = serverSpec(bytes);
+  if (spec.transport !== "stdio") return null;
+  const launch = reviewInstalledServerLaunch([spec.command, ...spec.args], Object.fromEntries(spec.envVars.map((key) => [key, ""])), packageRunnersAllowed(options.home));
+  if (!plainWord(launch.path) || !plainWord(launch.file)) throw new PackdeckError("the installed program path is not portable without interpolation");
+  return { ...launch, sha256: programDigest(launch.file) };
+}
+
+function plan(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[], preReviewedProgram?: ReviewedProgram | null) {
   const spec = serverSpec(bytes);
   const journal = loadJournal(options.home);
   const stashed = loadStashedMcp(options.home);
-  let program: { path: string; file: string; sha256: string } | null = null;
+  let program: ReviewedProgram | null = null;
   if (spec.transport === "stdio") {
-    const launch = reviewInstalledServerLaunch([spec.command, ...spec.args], Object.fromEntries(spec.envVars.map((key) => [key, ""])), packageRunnersAllowed(options.home));
-    if (!plainWord(launch.path) || !plainWord(launch.file)) throw new PackdeckError("the installed program path is not portable without interpolation");
-    program = { ...launch, sha256: programDigest(launch.file) };
+    if (preReviewedProgram !== undefined) {
+      program = preReviewedProgram;
+    } else {
+      const launch = reviewInstalledServerLaunch([spec.command, ...spec.args], Object.fromEntries(spec.envVars.map((key) => [key, ""])), packageRunnersAllowed(options.home));
+      if (!plainWord(launch.path) || !plainWord(launch.file)) throw new PackdeckError("the installed program path is not portable without interpolation");
+      program = { ...launch, sha256: programDigest(launch.file) };
+    }
   }
   const changes: Array<{ target: Target; before: Snapshot; edit: Added; next: string }> = [];
   const skipped: Array<{ harness: string; reason: string }> = [];
@@ -322,8 +347,8 @@ function plan(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[]
   return { journal, changes, preview: { ...shown, sha256: digest(JSON.stringify(shown)) } };
 }
 
-export function previewMcpTranslation(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[]) {
-  return plan(bytes, options, onlyHarnesses).preview;
+export function previewMcpTranslation(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[], reviewedProgram?: ReviewedProgram | null) {
+  return plan(bytes, options, onlyHarnesses, reviewedProgram).preview;
 }
 
 function publish(before: Snapshot, next: string | null, options: Options): void {
@@ -334,9 +359,9 @@ function publish(before: Snapshot, next: string | null, options: Options): void 
   else atomicWriteSettings(before.file, next, { confirm: check, checkFolder: () => checkWriteRoute(before.file), createMode: process.platform === "win32" ? undefined : 0o600 });
 }
 
-export function applyMcpTranslation(bytes: Buffer, approved: string, options: Options, onlyHarnesses?: readonly string[]) {
+export function applyMcpTranslation(bytes: Buffer, approved: string, options: Options, onlyHarnesses?: readonly string[], reviewedProgram?: ReviewedProgram | null) {
   if (!SHA256.test(approved)) throw new PackdeckError("MCP translation needs approval for the preview SHA-256");
-  const { journal, changes, preview } = plan(bytes, options, onlyHarnesses);
+  const { journal, changes, preview } = plan(bytes, options, onlyHarnesses, reviewedProgram);
   if (preview.sha256 !== approved) throw new PackdeckError("the MCP translation changed; preview it again before applying");
   if (changes.length === 0) throw new PackdeckError("there are no writable destinations in this MCP preview");
   return withPluginWrites(options.home, () => {

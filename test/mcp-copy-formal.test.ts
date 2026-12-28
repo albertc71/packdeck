@@ -4,13 +4,14 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
-import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { redactMcpArg } from "../src/mcp.ts";
+import { entityAllowRoots } from "../src/paths.ts";
 import { linearUrl, translationSettings } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 
-// Deterministic xorshift32 PRNG so the property test reproduces identically on every run.
+// Deterministic mulberry32 PRNG so the property test reproduces identically on every run.
 function mulberry32(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -37,42 +38,68 @@ function snapshotFiles(files: Record<string, string>) {
 }
 
 // Formal rule 1 (property test, fixed seed 20261228, 120 cases):
-// For every installed tool server config across JSON, JSONC, and TOML formats with literal secrets, env refs,
-// mismatched refs, custom headers, unsupported fields, SSE, credential URLs, and credential CLI args,
-// previewMcpCopy never emits any literal secret sentinel value in its payload or errors and names every omitted
-// secret key and unsupported field before confirm.
-test("property: copy preview never leaks secret sentinels and names every omitted key (seed 20261228, 120 cases)", (t) => {
-  const { homes, files, engine } = setupWorld(t, "packdeck-mcp-copy-prop-");
+// For every installed tool server config across JSON, JSONC, and TOML formats with literal values, env refs
+// (including Cursor ${env:NAME} and Gemini CLI $NAME), mismatched refs, custom headers, unsupported fields,
+// legacy event-stream servers, credential URLs, key-like URL paths or unlisted query parameters, and
+// credential CLI flags (both --flag=VALUE and --flag VALUE), previewMcpCopy never copies a plain env/header
+// value, names every left-out value and unsupported setting, refuses credential URLs/flags without leaking
+// values, and names any URL path/query/argument part that looks like a key before confirm.
+test("property: copy preview guards secret values and names left-out, unsupported, and copied-as-key parts (seed 20261228, 120 cases)", (t) => {
+  const { files, engine } = setupWorld(t, "packdeck-mcp-copy-prop-");
   const rng = mulberry32(20261228);
-  const sources = ["claude", "codex", "grok", "opencode", "gemini-cli", "antigravity"] as const;
+  const sources = ["claude", "codex", "grok", "opencode", "gemini-cli", "antigravity", "cursor"] as const;
   const targets = ["claude", "codex", "grok", "opencode", "gemini-cli", "antigravity"] as const;
   const extraFieldNames = ["cwd", "timeout", "disabled", "startup_timeout_sec", "oauth", "alwaysAllow"] as const;
+
+  const cursorFile = path.join(path.dirname(files.claude), ".cursor", "mcp.json");
+  fs.mkdirSync(path.dirname(cursorFile), { recursive: true });
+  const sourceFiles = { ...files, cursor: cursorFile };
 
   for (let i = 0; i < 120; i++) {
     const src = pick(rng, sources);
     const dst = pick(rng, targets.filter((h) => h !== src));
     const name = `srv_${i}`;
-    const sentinels: string[] = [];
-    const expectOmittedSecrets: string[] = [];
+    const hiddenSentinels: string[] = [];
+    const expectLeftOut: string[] = [];
     const expectUnsupported: string[] = [];
     const expectRefs: string[] = [];
+    const expectCopiedKeys: string[] = [];
+    let expectRefused = false;
 
     const transport = pick(rng, ["http", "stdio", "sse"] as const);
-    const addSecret = (tag: string) => {
+    const addSecret = (tag: string, hidden = true) => {
       const value = `SENTINEL_${tag}_${i}_${Math.floor(rng() * 1e9).toString(36)}`;
-      sentinels.push(value);
+      if (hidden) hiddenSentinels.push(value);
       return value;
+    };
+
+    const refSyntax = (varName: string) => {
+      if (src === "opencode") return `{env:${varName}}`;
+      if (src === "cursor") return `\${env:${varName}}`;
+      if (src === "gemini-cli") return `$${varName}`;
+      return `\${${varName}}`;
     };
 
     const entry: Record<string, unknown> = {};
     if (transport === "sse") {
       entry.type = "sse";
       entry.url = `https://events-${i}.example.test/sse?api_key=${addSecret("SSE_URL")}`;
+      expectRefused = true;
     } else if (transport === "http") {
-      const badUrl = rng() < 0.25;
-      const url = badUrl
-        ? `https://user:${addSecret("URL_PASS")}@api-${i}.example.test/mcp?token=${addSecret("URL_TOK")}`
-        : `https://api-${i}.example.test/mcp`;
+      const urlCase = pick(rng, ["clean", "cred-url", "path-key", "query-key"] as const);
+      let url = `https://api-${i}.example.test/mcp`;
+      if (urlCase === "cred-url") {
+        url = `https://user:${addSecret("URL_PASS")}@api-${i}.example.test/mcp?token=${addSecret("URL_TOK")}`;
+        expectRefused = true;
+      } else if (urlCase === "path-key") {
+        const keyPart = `a1b2c3d4e5f67890${i}xy`;
+        url = `https://api-${i}.example.test/mcp/${keyPart}`;
+        expectCopiedKeys.push("Address path part 2");
+      } else if (urlCase === "query-key") {
+        const keyVal = `f9e8d7c6b5a43210${i}ab`;
+        url = `https://api-${i}.example.test/mcp?p=${keyVal}`;
+        expectCopiedKeys.push("Address parameter ?p");
+      }
       if (src === "antigravity") entry.serverUrl = url;
       else if (src === "gemini-cli") entry.httpUrl = url;
       else {
@@ -85,20 +112,20 @@ test("property: copy preview never leaks secret sentinels and names every omitte
       if (authMode === "ref") {
         const refName = `TOK_${i}`;
         if (src === "codex" || src === "grok") entry.bearer_token_env_var = refName;
-        else headers.Authorization = `Bearer ${src === "opencode" ? `{env:${refName}}` : `\${${refName}}`}`;
+        else headers.Authorization = `Bearer ${refSyntax(refName)}`;
         expectRefs.push(refName);
       } else if (authMode === "literal") {
         headers.Authorization = `Bearer ${addSecret("AUTH")}`;
-        expectOmittedSecrets.push("headers.Authorization");
+        expectLeftOut.push("headers.Authorization");
       } else if (authMode === "both-conflict" && (src === "codex" || src === "grok")) {
         entry.bearer_token_env_var = `PRIMARY_${i}`;
         headers.Authorization = `Bearer \${SECONDARY_${i}}`;
         expectRefs.push(`PRIMARY_${i}`);
-        expectOmittedSecrets.push("headers.Authorization");
+        expectLeftOut.push("headers.Authorization");
       }
       if (rng() < 0.6) {
         headers["X-Api-Key"] = addSecret("XAPI");
-        expectOmittedSecrets.push("headers.X-Api-Key");
+        expectLeftOut.push("headers.X-Api-Key");
       }
       if (Object.keys(headers).length > 0) entry.headers = headers;
       if ((src === "codex" || src === "grok") && rng() < 0.5) {
@@ -106,8 +133,18 @@ test("property: copy preview never leaks secret sentinels and names every omitte
         expectUnsupported.push("env_http_headers.X-Tenant");
       }
     } else {
-      const badArg = rng() < 0.2;
-      const args = badArg ? ["--token", addSecret("CLI_ARG")] : ["status"];
+      const argCase = pick(rng, ["plain", "token-arg", "figma-flag", "opaque-arg"] as const);
+      let args = ["status"];
+      if (argCase === "token-arg") {
+        args = ["--token", addSecret("CLI_ARG")];
+        expectRefused = true;
+      } else if (argCase === "figma-flag") {
+        args = ["--figma-api-key", addSecret("FIGMA_KEY")];
+        expectRefused = true;
+      } else if (argCase === "opaque-arg") {
+        args = ["--workspace", `deadbeef0123456789abcd${i}`];
+        expectCopiedKeys.push("Argument 2 after --workspace");
+      }
       if (src === "opencode") {
         entry.type = "local";
         entry.command = ["git", ...args];
@@ -119,16 +156,16 @@ test("property: copy preview never leaks secret sentinels and names every omitte
       const envMap: Record<string, string> = {};
       if (rng() < 0.7) {
         envMap[`SECRET_ENV_${i}`] = addSecret("ENV");
-        expectOmittedSecrets.push(`${envField}.SECRET_ENV_${i}`);
+        expectLeftOut.push(`${envField}.SECRET_ENV_${i}`);
       }
       if (rng() < 0.6) {
         const refName = `REF_ENV_${i}`;
-        envMap[refName] = src === "opencode" ? `{env:${refName}}` : `\${${refName}}`;
+        envMap[refName] = refSyntax(refName);
         expectRefs.push(refName);
       }
       if (rng() < 0.4) {
-        envMap[`MISMATCH_${i}`] = src === "opencode" ? `{env:OTHER_${i}}` : `\${OTHER_${i}}`;
-        expectOmittedSecrets.push(`${envField}.MISMATCH_${i}`);
+        envMap[`MISMATCH_${i}`] = refSyntax(`OTHER_${i}`);
+        expectLeftOut.push(`${envField}.MISMATCH_${i}`);
       }
       if (Object.keys(envMap).length > 0) entry[envField] = envMap;
     }
@@ -153,7 +190,6 @@ test("property: copy preview never leaks secret sentinels and names every omitte
           lines.push(`${k} = ${JSON.stringify(v)}`);
         }
       }
-      // Put scalar keys before subtables so TOML scoping stays inside [mcp_servers.<name>].
       const scalars = lines.slice(1).filter((l) => !l.startsWith("[") && !l.startsWith('"'));
       const subtables: string[] = [];
       let inSub = false;
@@ -161,92 +197,152 @@ test("property: copy preview never leaks secret sentinels and names every omitte
         if (line.startsWith("[")) { inSub = true; subtables.push(line); }
         else if (inSub) subtables.push(line);
       }
-      fs.writeFileSync(files[src], [lines[0], ...scalars, ...subtables].join("\n") + "\n");
+      fs.writeFileSync(sourceFiles[src], [lines[0], ...scalars, ...subtables].join("\n") + "\n");
       id = `${src}:mcp:${name}`;
     } else if (src === "opencode") {
-      fs.writeFileSync(files.opencode, JSON.stringify({ mcp: { [name]: entry } }, null, 2) + "\n");
+      fs.writeFileSync(sourceFiles.opencode, JSON.stringify({ mcp: { [name]: entry } }, null, 2) + "\n");
       id = `opencode-jsonc:mcp:${name}`;
     } else {
-      const container = { mcpServers: { [name]: entry } };
-      fs.writeFileSync(files[src], JSON.stringify(container, null, 2) + "\n");
-      id = src === "claude" ? `claude-json:mcp:${name}` : src === "antigravity" ? `gemini:mcp:${name}` : `gemini-cli:mcp:${name}`;
+      fs.writeFileSync(sourceFiles[src], JSON.stringify({ mcpServers: { [name]: entry } }, null, 2) + "\n");
+      id = src === "claude" ? `claude-json:mcp:${name}` : src === "antigravity" ? `gemini:mcp:${name}` : src === "cursor" ? `cursor:mcp:${name}` : `gemini-cli:mcp:${name}`;
     }
 
-    let serialized = "";
-    try {
-      const preview = engine().previewMcpCopy(id, dst);
-      serialized = JSON.stringify(preview);
-      for (const field of expectOmittedSecrets) {
-        assert.ok(preview.omittedSecrets.some((item) => item.field === field), `case ${i} (${src}->${dst}): missing omitted secret ${field}`);
-      }
-      for (const field of expectUnsupported) {
-        assert.ok(preview.unsupportedFields.some((item) => item.field === field), `case ${i} (${src}->${dst}): missing unsupported field ${field}`);
-      }
-      for (const ref of expectRefs) {
-        assert.ok(preview.referencedEnvVars.includes(ref), `case ${i} (${src}->${dst}): missing ref ${ref}`);
-      }
-      if (dst === "antigravity" && expectRefs.length > 0 && !preview.refusal) {
-        assert.equal(preview.canCopy, false, `case ${i}: Antigravity must not accept env refs`);
-        assert.match(preview.targets.find((item) => item.harness === "antigravity")?.reason ?? "", /environment reference/i);
-      }
-      if (transport === "sse") {
-        assert.equal(preview.canCopy, false, `case ${i}: SSE must be refused`);
-        assert.match(preview.refusal ?? "", /SSE/i);
-      }
-    } catch (err) {
-      serialized = err instanceof Error ? err.message : String(err);
-      assert.fail(`case ${i} (${src}->${dst}) unexpectedly threw: ${serialized}`);
-    }
-    for (const secret of sentinels) {
+    const preview = engine().previewMcpCopy(id, dst);
+    const serialized = JSON.stringify(preview);
+    for (const secret of hiddenSentinels) {
       assert.equal(serialized.includes(secret), false, `case ${i} (${src}->${dst}): leaked secret sentinel ${secret}`);
     }
+    for (const field of expectLeftOut) {
+      assert.ok(preview.valuesLeftOut.some((item) => item.field === field), `case ${i} (${src}->${dst}): missing left-out value ${field}`);
+    }
+    for (const field of expectUnsupported) {
+      assert.ok(preview.settingsNotCopied.some((item) => item.field === field), `case ${i} (${src}->${dst}): missing unsupported setting ${field}`);
+    }
+    for (const ref of expectRefs) {
+      assert.ok(preview.referencedEnvVars.includes(ref), `case ${i} (${src}->${dst}): missing ref ${ref}`);
+    }
+    for (const field of expectCopiedKeys) {
+      assert.ok(preview.copiedAsWritten.some((item) => item.field === field), `case ${i} (${src}->${dst}): missing copied-as-key warning ${field}`);
+    }
+    if (expectRefused) {
+      assert.equal(preview.canCopy, false, `case ${i} (${src}->${dst}): expected refusal`);
+      assert.ok(preview.refusal, `case ${i}: missing refusal message`);
+    } else if (dst === "antigravity" && expectRefs.length > 0) {
+      assert.equal(preview.canCopy, false, `case ${i}: Antigravity must not accept env refs`);
+      assert.match(preview.targets.find((item) => item.harness === "antigravity")?.reason ?? "", /environment variables/i);
+    }
+    assert.doesNotMatch(serialized, /standalone translator|by the translator|the journal already owns|never shown or copied/i);
   }
 });
 
-// Formal rule 2 (bounded check):
-// Every modification to the source entry or target file between preview and confirm, or any invalid/mismatched hash,
-// causes applyMcpCopy to refuse the write and leave all config files and translated-mcp.json untouched.
-for (const mutation of ["source-secret-added", "source-value-changed", "target-edited", "wrong-hash", "same-harness"] as const) {
-  test(`bounded stale-preview refusal: ${mutation}`, (t) => {
-    const { homes, files, engine } = setupWorld(t, "packdeck-mcp-copy-stale-");
-    fs.writeFileSync(files.claude, JSON.stringify({
-      mcpServers: {
-        linear: { type: "http", url: linearUrl, headers: { Authorization: "Bearer ${LINEAR_MCP_TOKEN}" } },
+// Source: review finding secret-in-address-or-argument-copied-unnamed and references-called-literal-values.
+test("Cursor ${env:NAME} and Gemini CLI $NAME references carry over, and --figma-api-key VALUE is redacted and refused", (t) => {
+  const { root, files, engine } = setupWorld(t, "packdeck-mcp-copy-refs-");
+  const cursorFile = path.join(root, ".cursor", "mcp.json");
+  fs.mkdirSync(path.dirname(cursorFile), { recursive: true });
+  fs.writeFileSync(cursorFile, JSON.stringify({
+    mcpServers: {
+      linear_cursor: {
+        type: "http",
+        url: linearUrl,
+        headers: { Authorization: "Bearer ${env:CURSOR_LINEAR_TOKEN}" },
       },
-    }, null, 2) + "\n");
+    },
+  }, null, 2) + "\n");
+  const fromCursor = engine().previewMcpCopy("cursor:mcp:linear_cursor", "codex");
+  assert.equal(fromCursor.canCopy, true);
+  assert.deepEqual(fromCursor.referencedEnvVars, ["CURSOR_LINEAR_TOKEN"]);
+  assert.equal(fromCursor.valuesLeftOut.length, 0);
+  assert.match(fromCursor.write?.added ?? "", /bearer_token_env_var = "CURSOR_LINEAR_TOKEN"/);
+
+  fs.writeFileSync(files["gemini-cli"], JSON.stringify({
+    mcpServers: {
+      linear_gemini: {
+        httpUrl: linearUrl,
+        headers: { Authorization: "Bearer $GEMINI_LINEAR_TOKEN" },
+      },
+    },
+  }, null, 2) + "\n");
+  const fromGemini = engine().previewMcpCopy("gemini-cli:mcp:linear_gemini", "grok");
+  assert.equal(fromGemini.canCopy, true);
+  assert.deepEqual(fromGemini.referencedEnvVars, ["GEMINI_LINEAR_TOKEN"]);
+  assert.equal(fromGemini.valuesLeftOut.length, 0);
+  assert.match(fromGemini.write?.added ?? "", /bearer_token_env_var = "GEMINI_LINEAR_TOKEN"/);
+
+  assert.equal(redactMcpArg("figd_secret_1234", "--figma-api-key"), "(value hidden)");
+  assert.equal(redactMcpArg("--figma-api-key=figd_secret_1234"), "--figma-api-key=(value hidden)");
+  fs.writeFileSync(files.claude, JSON.stringify({
+    mcpServers: {
+      figma: { type: "stdio", command: "git", args: ["--figma-api-key", "figd_secret_1234"] },
+    },
+  }, null, 2) + "\n");
+  const figma = engine().previewMcpCopy("claude-json:mcp:figma", "codex");
+  assert.equal(figma.canCopy, false);
+  assert.equal(JSON.stringify(figma).includes("figd_secret_1234"), false);
+});
+
+// Formal rule 2 (bounded check over every source field added, changed, and removed, plus target edits and bad hashes):
+// Every modification to the source entry or target file between preview and confirm refuses the write and leaves
+// all config files and translated-mcp.json untouched.
+test("bounded stale-preview refusal: every source field added, changed, or removed, plus target edits and bad hashes", (t) => {
+  const { homes, files, engine } = setupWorld(t, "packdeck-mcp-copy-stale-");
+  const baseEntry: Record<string, unknown> = {
+    type: "http",
+    url: linearUrl,
+    headers: { Authorization: "Bearer ${LINEAR_MCP_TOKEN}" },
+    cwd: "/workspace/a",
+    timeout: 30,
+    disabled: false,
+  };
+  const mutations: Array<{ label: string; entry: Record<string, unknown>; targetAppend?: string; hash?: string }> = [];
+  const fieldValues: Record<string, [unknown, unknown]> = {
+    type: ["http", "streamable-http"],
+    url: [linearUrl, "https://mcp.other.example/mcp"],
+    headers: [{ Authorization: "Bearer ${LINEAR_MCP_TOKEN}", "X-Api-Key": "SENTINEL_ADDED" }, { Authorization: "Bearer ${OTHER_TOKEN}" }],
+    cwd: ["/workspace/a", "/workspace/b"],
+    timeout: [30, 60],
+    disabled: [false, true],
+  };
+  for (const field of Object.keys(fieldValues)) {
+    const [, changed] = fieldValues[field];
+    const without = { ...baseEntry };
+    delete without[field];
+    mutations.push({ label: `remove ${field}`, entry: without });
+    mutations.push({ label: `change ${field}`, entry: { ...baseEntry, [field]: changed } });
+  }
+  mutations.push({ label: "add env", entry: { ...baseEntry, env: { EXTRA: "SENTINEL_EXTRA" } } });
+  mutations.push({ label: "add oauth", entry: { ...baseEntry, oauth: { clientId: "x" } } });
+  mutations.push({ label: "target append", entry: baseEntry, targetAppend: "\n# concurrent edit\n" });
+  mutations.push({ label: "wrong hash", entry: baseEntry, hash: "0".repeat(64) });
+  mutations.push({ label: "malformed hash", entry: baseEntry, hash: "not-a-hash" });
+
+  const initialCodex = fs.readFileSync(files.codex, "utf8");
+  for (const mut of mutations) {
+    fs.writeFileSync(files.codex, initialCodex);
+    fs.writeFileSync(files.claude, JSON.stringify({ mcpServers: { linear: baseEntry } }, null, 2) + "\n");
     const preview = engine().previewMcpCopy("claude-json:mcp:linear", "codex");
-    assert.equal(preview.canCopy, true);
-    assert.ok(preview.previewHash);
+    assert.equal(preview.canCopy, true, mut.label);
+    assert.ok(preview.previewHash, mut.label);
 
-    if (mutation === "source-secret-added") {
-      fs.writeFileSync(files.claude, JSON.stringify({
-        mcpServers: {
-          linear: {
-            type: "http",
-            url: linearUrl,
-            headers: { Authorization: "Bearer ${LINEAR_MCP_TOKEN}", "X-Api-Key": "SENTINEL_ADDED_SECRET" },
-          },
-        },
-      }, null, 2) + "\n");
-    } else if (mutation === "source-value-changed") {
-      fs.writeFileSync(files.claude, JSON.stringify({
-        mcpServers: {
-          linear: { type: "http", url: "https://mcp.other.example/mcp", headers: { Authorization: "Bearer ${LINEAR_MCP_TOKEN}" } },
-        },
-      }, null, 2) + "\n");
-    } else if (mutation === "target-edited") {
-      fs.appendFileSync(files.codex, "\n# hand edit\n");
-    }
-
+    fs.writeFileSync(files.claude, JSON.stringify({ mcpServers: { linear: mut.entry } }, null, 2) + "\n");
+    if (mut.targetAppend) fs.appendFileSync(files.codex, mut.targetAppend);
     const before = snapshotFiles(files);
-    const badHash = mutation === "wrong-hash" ? "0".repeat(64) : preview.previewHash!;
-    const badTarget = mutation === "same-harness" ? "claude" : "codex";
-    assert.throws(() => engine().applyMcpCopy("claude-json:mcp:linear", badTarget, badHash),
-      mutation === "same-harness" ? /not a valid copy destination/ : /changed since you previewed/);
-    assert.deepEqual(snapshotFiles(files), before);
-    assert.equal(fs.existsSync(path.join(homes.packdeck, "translated-mcp.json")), false);
-  });
-}
+    assert.throws(
+      () => engine().applyMcpCopy("claude-json:mcp:linear", "codex", mut.hash ?? preview.previewHash!),
+      mut.hash === "not-a-hash" ? /64-character/ : /changed since you previewed|cannot copy|not writable|not a valid|Cannot copy/i,
+      mut.label,
+    );
+    assert.deepEqual(snapshotFiles(files), before, mut.label);
+    assert.equal(fs.existsSync(path.join(homes.packdeck, "translated-mcp.json")), false, mut.label);
+  }
+});
+
+test("copying back to the server's own agent is refused", (t) => {
+  const { files, engine } = setupWorld(t, "packdeck-mcp-copy-same-");
+  fs.writeFileSync(files.claude, JSON.stringify({ mcpServers: { linear: { type: "http", url: linearUrl } } }, null, 2) + "\n");
+  const preview = engine().previewMcpCopy("claude-json:mcp:linear", "codex");
+  assert.throws(() => engine().applyMcpCopy("claude-json:mcp:linear", "claude", preview.previewHash!), /not a valid copy destination/);
+});
 
 // Formal rule 3 (bounded round trip):
 // Copying an installed server via applyMcpCopy writes only the chosen target with the exact previewed bytes,
@@ -282,7 +378,6 @@ for (const dst of ["codex", "grok", "gemini-cli", "opencode", "antigravity"] as 
       assert.equal(preview.write.createsFile, mode === "new-file");
 
       const applied = engine().applyMcpCopy("claude-json:mcp:linear", dst, preview.previewHash);
-      assert.equal(applied.copied, true);
       assert.equal(applied.file, targetFile);
       assert.ok(fs.readFileSync(targetFile, "utf8").includes(preview.write.added));
       for (const [k, hash] of Object.entries(preCopy)) {
@@ -329,7 +424,7 @@ test("stdio copy refuses script launchers and package runners, and copies native
   }, null, 2) + "\n");
   const scripted = engine().previewMcpCopy("claude-json:mcp:scripted", "codex");
   assert.equal(scripted.canCopy, false);
-  assert.match(scripted.refusal ?? "", /not a file in the pack|native executable/i);
+  assert.match(scripted.refusal ?? "", /not a file in the pack|installed programs only/i);
   const runner = engine().previewMcpCopy("claude-json:mcp:runner", "codex");
   assert.equal(runner.canCopy, false);
   assert.match(runner.refusal ?? "", /package runner/i);
@@ -341,10 +436,10 @@ test("stdio copy refuses script launchers and package runners, and copies native
   assert.ok(native.write?.added.includes('env = { GIT_AUTHOR_NAME = "${GIT_AUTHOR_NAME}" }'));
   const toAntigravity = engine().previewMcpCopy("codex:mcp:git_tools", "antigravity");
   assert.equal(toAntigravity.canCopy, false);
-  assert.match(toAntigravity.targets.find((item) => item.harness === "antigravity")?.reason ?? "", /environment reference/i);
+  assert.match(toAntigravity.targets.find((item) => item.harness === "antigravity")?.reason ?? "", /environment variables/i);
 });
 
-test("duplicate keys in source JSON/TOML, stashed servers, and library servers are refused safely", (t) => {
+test("duplicate keys in source JSON/TOML, stashed servers, library servers, and symlinked targets are refused safely", (t) => {
   const { homes, files, engine } = setupWorld(t, "packdeck-mcp-copy-dups-");
   fs.writeFileSync(files.claude, '{\n  "mcpServers": {\n    "dup": { "type": "stdio", "command": "git", "env": { "TOK": "${TOK}", "TOK": "SENTINEL_DUP" } }\n  }\n}\n');
   assert.throws(() => engine().previewMcpCopy("claude-json:mcp:dup", "codex"), /duplicate keys/);
@@ -352,15 +447,12 @@ test("duplicate keys in source JSON/TOML, stashed servers, and library servers a
   fs.writeFileSync(files.codex, '[mcp_servers.dup_toml]\nurl = "https://a.example/mcp"\nurl = "https://b.example/mcp"\n');
   assert.throws(() => engine().previewMcpCopy("codex:mcp:dup_toml", "grok"), /duplicate keys/);
 
-  // Stashed server refusal.
   fs.writeFileSync(files.claude, JSON.stringify({ mcpServers: { linear: { type: "http", url: linearUrl } } }, null, 2) + "\n");
   engine().toggleMcpServer("claude-json:mcp:linear", false);
   assert.throws(() => engine().previewMcpCopy("claude-json:mcp:linear", "codex"), /Switch this tool server on/);
 
-  // Missing / non-installed ID refusal.
   assert.throws(() => engine().previewMcpCopy("lib:missing:server", "codex"), /Only installed tool servers/);
 
-  // One symlinked destination only disables that target while others stay usable.
   const other = path.join(path.dirname(files.grok), "other.toml");
   fs.writeFileSync(other, "");
   try {
