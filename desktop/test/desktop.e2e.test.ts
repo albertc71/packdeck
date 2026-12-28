@@ -1022,6 +1022,44 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
 });
 
+// Intent: the Library's long hook command showed part of a third line below the ellipsis at both window widths.
+journey("a library hook command preview shows two complete lines and no part of a third", { timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const pack = path.join(root, "toolkit");
+  fs.cpSync(path.join(fixtures, "toolkit"), pack, { recursive: true });
+  const files = "src/components/AccountSettings.tsx src/components/AccountPreferences.tsx src/components/AccountSecurity.tsx src/components/AccountMenu.tsx";
+  const hooks = {
+    PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/format.js" ' + files }] }],
+    SessionStart: [{ hooks: [{ type: "command", command: "echo ready" }] }],
+  };
+  fs.writeFileSync(path.join(pack, "hooks", "hooks.json"), JSON.stringify({ hooks }));
+  engineFromEnv(env).add(pack);
+
+  const { page } = await launch(root, env);
+  await tab(page, "Installed");
+  await hubTab(page, "hooks").click();
+  const preview = page.locator(".hook-card code").filter({ hasText: "format.js" });
+  await preview.waitFor();
+  const readings = [];
+  for (const width of [760, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    await settled(page);
+    await shot(page, `hook-preview-${width}`);
+    const { visible, line, clipped } = await preview.evaluate((code) => {
+      const style = getComputedStyle(code);
+      // Overflow clips at the padding edge, so bottom padding on the clamped box exposes the next line.
+      const visible = code.getBoundingClientRect().height - parseFloat(style.paddingTop);
+      const clipped = style.overflowY !== "visible" && code.scrollHeight > code.clientHeight;
+      return { visible, line: parseFloat(style.lineHeight), clipped };
+    });
+    assert.ok(await page.getByTitle(files).isVisible(), "the full command stays available on hover");
+    t.diagnostic(`${width}px: ${visible}px visible for two ${line}px lines, clipped: ${clipped}`);
+    readings.push({ width, clipped, twoLines: Math.abs(visible - 2 * line) < 1 });
+  }
+  assert.deepEqual(readings, [760, 1440].map((width) => ({ width, clipped: true, twoLines: true })));
+});
+
 // Intent: a report that switching off your own copy of a hook a profile also holds left the profile without it until some
 // other switch, while Packdeck called its own plugin manifest stray. A hook switched in the app must reach the profile's
 // plugin in that same step.
