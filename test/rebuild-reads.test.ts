@@ -14,6 +14,7 @@ import { engineFromEnv } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { MANIFESTS } from "../src/plugin-parts.ts";
 import { claudeServersDigest, type RebuildReads } from "../src/rebuild-reads.ts";
+import { writeExecutableStandIn } from "./executable-stand-in.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -292,6 +293,30 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
     assert.deepEqual([home, path.dirname(kimi)].filter((folder) => listed.has(folder) || glanced.has(folder)), [], `folders that hold more than an agent's own: ${layout}`);
   }
   assert.deepEqual([...all].filter((entry) => !read.has(entry)), [], "on the list, and read in no layout");
+});
+
+// A zero timeout rules out the hook before launch inspection. The program is outside the refresh inventory even
+// when Loadout previews the profile that would claim it.
+test("Loadout leaves a refused pack hook alone without probing its launcher", (t) => {
+  const home = scratchFolder(t, "packdeck-refused-hook-");
+  liveIn(t, home);
+  const launcher = writeExecutableStandIn(path.join(home, "other-tools"), "node");
+  const source = path.join(home, "guard");
+  put(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  const hook = { type: "command", command: `"${launcher.replaceAll("\\", "/")}" --check`, timeout: 0 };
+  put(path.join(source, "hooks", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [hook] }] } }));
+  put(path.join(home, ".claude", "settings.json"), "{}");
+  const requests = createPanelRequests(engineFromEnv({ HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0" }));
+  const { id } = requests["packdeck.add"]({ source, folders: [] });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: id });
+
+  const { seen } = traced(() => {
+    const claude = requests["packdeck.loadout"]().agents.find(({ harness }) => harness === "claude")!;
+    assert.deepEqual(claude.entries.filter((entry) => entry.kind === "hook").map((entry) => entry.resolution), ["refused"]);
+    assert.equal(claude.profileImpacts.find(({ name }) => name === "Daily")?.addedItems, 0);
+  });
+  assert.deepEqual([...seen].filter((file) => inside(file, path.dirname(launcher))), []);
 });
 
 // A Windows launcher is checked by name only. Even a local-looking path can reach a disconnected share through a junction.
