@@ -6,9 +6,9 @@
 import { createHash } from "node:crypto";
 import type { ApplyOptions } from "./apply.ts";
 import { setsStartupEnv, OPT_IN_RUNNERS } from "./checks.ts";
-import { hasTokenShape, sensitiveName, shownName } from "./doctor.ts";
+import { hasTokenShape, shownName } from "./doctor.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
-import { loadStashedMcp, readRawInstalledMcpSource, type RawInstalledMcpSource } from "./mcp.ts";
+import { isSecretSettingName, loadStashedMcp, readRawInstalledMcpSource, type RawInstalledMcpSource } from "./mcp.ts";
 import {
   applyMcpTranslation,
   ENV_NAME,
@@ -36,7 +36,8 @@ const PLUS_OR_SLASH_KEY_RE = /^[A-Za-z0-9_.+/=-]{12,}$/;
 const FILE_PATH_RE = /^(?:~?[\\/]|(?:\.\.?[\\/])|[A-Za-z]:[\\/])/;
 const PLAIN_HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
 const URL_IN_TEXT_RE = /https?:\/\/[^\s;,'"]+/gi;
-const NAME_COLON_VALUE_RE = /(?:^|[\s;,])([A-Za-z_][A-Za-z0-9_.-]*)\s*:\s*([^\s;,]+)/g;
+const CRED_PAIR_RE = /(?:^|[\s;,])["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*([=:])\s*["']?([^\s;,'"]+)/g;
+const USER_PASS_AT_RE = /(?:^|[\s;,='"])(?!mailto:|tel:|email:)([A-Za-z0-9._%+-]+):([^\s/@]+@)/i;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const MAX_ENV_VARS = 64;
 
@@ -137,64 +138,22 @@ function plainSkipReason(reason: string): string {
   }
 }
 
-function plainRefusal(message: string): string {
+function plainRefusal(message: string, command?: string): string {
   const runner = /it starts through the package runner ([^,]+), which downloads code each time/i.exec(message);
   if (runner) {
     const name = runner[1].trim();
-    if (OPT_IN_RUNNERS.has(name)) {
+    const cmdName = command ? (command.split(/[\\/]/).pop() ?? "").toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "") : "";
+    const runnerCmd = name.split(" ")[0];
+    const direct = !command || cmdName === runnerCmd;
+    const windowsBlocked = process.platform === "win32" && (name === "npx" || name === "pnpm dlx");
+    if (OPT_IN_RUNNERS.has(name) && direct && !windowsBlocked) {
       const example = name === "uvx" ? "name@1.2.3 or name==1.2.3" : name === "pipx run" ? "name==1.2.3" : "name@1.2.3";
       return `This server starts through the package runner ${name}, which downloads code each time. To copy it, turn on Allow package runners in Settings and pin an exact package version (for example, ${example}), or use an installed program.`;
     }
     return `This server starts through ${name}, which downloads code each time and cannot be copied even with Allow package runners turned on. Use an installed program instead.`;
   }
-  const runnerEnv = /it sets environment variables that redirect the package runner ([^,]+)/i.exec(message);
-  if (runnerEnv) {
-    return `This server sets variables that redirect the package runner ${runnerEnv[1]}, so Packdeck cannot copy it safely.`;
-  }
-  const unpinnedFrom = /it starts through ([^]+?) with unpinned (\S+) package ([^;]*); pin an exact version such as (.+)/i.exec(message);
-  if (unpinnedFrom) {
-    const spec = unpinnedFrom[3].trim();
-    return `This server starts through ${unpinnedFrom[1]} without an exact ${unpinnedFrom[2]} package version${spec ? ` (${spec})` : ""}. Pin an exact version such as ${unpinnedFrom[4]}, or use an installed program.`;
-  }
-  const unpinned = /it starts through ([^]+?) with unpinned package ([^;]*); pin an exact version such as (.+)/i.exec(message);
-  if (unpinned) {
-    const spec = unpinned[2].trim();
-    return `This server starts through ${unpinned[1]} without an exact package version${spec ? ` (${spec})` : ""}. Pin an exact version such as ${unpinned[3]}, or use an installed program.`;
-  }
-  const badFlag = /it passes (\S+) to ([^,]+), which Packdeck does not permit before the pinned package/i.exec(message);
-  if (badFlag) {
-    return `This server passes ${badFlag[1]} to ${badFlag[2]} before the package name, which Packdeck does not allow when copying.`;
-  }
-  const dupFlag = /it passes (\S+) to ([^,]+) more than once/i.exec(message);
-  if (dupFlag) {
-    return `This server passes ${dupFlag[1]} to ${dupFlag[2]} more than once, so Packdeck cannot copy it safely.`;
-  }
-  const noSpec = /it starts through ([^]+?) with no package name and version/i.exec(message);
-  if (noSpec) {
-    return `This server starts through ${noSpec[1]} without a package name and exact version, so it cannot be copied here.`;
-  }
-  const badCmd = /it starts through ([^]+?) with command (\S+), which is not a plain executable name/i.exec(message);
-  if (badCmd) {
-    return `This server starts through ${badCmd[1]} with command ${badCmd[2]}, which is not a plain program name, so it cannot be copied here.`;
-  }
-  if (/it names no program|it does not invoke an opt-in package runner directly/i.test(message)) {
-    return "This server does not name an installed program or supported package runner, so it cannot be copied here.";
-  }
-  const missing = /it runs ([^,]+), which is neither inside the pack nor installed on this computer/i.exec(message);
-  if (missing) {
-    return `This server runs ${shownName(missing[1].trim())}, which is not installed on this computer, so it cannot be copied here.`;
-  }
-  const notExecutable = /it runs ([^,]+) directly, which (?:is not marked executable|Windows would start by its file type)/i.exec(message);
-  if (notExecutable) {
-    return `This server runs ${shownName(notExecutable[1].trim())}, which Packdeck cannot verify as an installed program on this computer.`;
-  }
-  const winUnsupported = /it runs ([^,]+), which is (.+), not a Windows program Packdeck can check/i.exec(message);
-  if (winUnsupported) {
-    return `This server runs ${shownName(winUnsupported[1].trim())}, which is not a Windows program Packdeck can verify, so it cannot be copied here.`;
-  }
-  const fetcher = /it starts through ([^,]+), which can download and run code/i.exec(message);
-  if (fetcher) {
-    return `This server starts through ${fetcher[1].trim()}, which can download and run code, so it cannot be copied here.`;
+  if (/which is neither inside the pack nor installed on this computer/i.test(message)) {
+    return "This server runs a program that is not installed on this computer, so it cannot be copied here.";
   }
   const wrapper = /it starts through ([^;]+); Packdeck switches on a part only when it names its program directly/i.exec(message);
   if (wrapper) {
@@ -206,13 +165,6 @@ function plainRefusal(message: string): string {
   }
   if (/it starts through a shell or script Packdeck cannot read/i.test(message)) {
     return "This server starts through a shell or script Packdeck cannot verify, so it cannot be copied here.";
-  }
-  const wrongRunner = /it starts (\S+), which is (.+), not the package runner (\S+)/i.exec(message);
-  if (wrongRunner) {
-    return `This server starts ${wrongRunner[1]}, which points to ${wrongRunner[2]} instead of ${wrongRunner[3]}, so Packdeck cannot copy it safely.`;
-  }
-  if (/the server does not name an installed program/i.test(message)) {
-    return "This server does not name an installed program, so it cannot be copied here.";
   }
   if (/the standalone translator only starts a native executable/i.test(message)) {
     return "This copy works only for installed programs. Add script-based servers as a pack instead.";
@@ -235,6 +187,9 @@ function plainRefusal(message: string): string {
   if (/bearerTokenEnvVar must name/i.test(message)) {
     return "The bearer sign-in variable must be a plain environment variable name.";
   }
+  if (message.startsWith("it ")) {
+    return `This server ${message.slice(3).replace(/\.+$/, "")}.`;
+  }
   return message;
 }
 
@@ -252,29 +207,6 @@ function looksLikeCopiedKey(value: string, isUrlPathPart = false): boolean {
   return false;
 }
 
-function pieceHasCredential(piece: string, isUrlPathPart: boolean): boolean {
-  const cleaned = piece.replace(/^["']+|["']+$/g, "").trim();
-  if (!cleaned) return false;
-  const eqAt = cleaned.indexOf("=");
-  if (eqAt > 0 && !/^=+$/.test(cleaned.slice(eqAt))) {
-    const key = cleaned.slice(0, eqAt).trim();
-    const val = cleaned.slice(eqAt + 1).replace(/^["']+|["']+$/g, "").trim();
-    if (sensitiveName(key) && val.length > 0) return true;
-    if (looksLikeCopiedKey(val, isUrlPathPart)) return true;
-  }
-  if (looksLikeCopiedKey(cleaned, isUrlPathPart)) return true;
-  if (cleaned.includes(":")) {
-    const colonAt = cleaned.indexOf(":");
-    const key = cleaned.slice(0, colonAt).trim();
-    const val = cleaned.slice(colonAt + 1).replace(/^["']+|["']+$/g, "").trim();
-    if (sensitiveName(key) && val.length > 0) return true;
-    for (const part of cleaned.split(":")) {
-      if (looksLikeCopiedKey(part.trim(), isUrlPathPart)) return true;
-    }
-  }
-  return false;
-}
-
 function safeDecodeSegment(segment: string): string {
   try {
     return decodeURIComponent(segment);
@@ -286,6 +218,9 @@ function safeDecodeSegment(segment: string): string {
 function findCopiedKeysInValue(rawValue: string, label: string, isUrlPathPart: boolean, depth = 0): McpCopyItem[] {
   const value = !rawValue.includes("://") && rawValue.includes("%") && depth < 2 ? safeDecodeSegment(rawValue) : rawValue;
   const items: McpCopyItem[] = [];
+  if (!isUrlPathPart && depth === 0 && !hasTokenShape(value) && FILE_PATH_RE.test(value) && value.includes(" ") && !/[=;+]/.test(value)) {
+    return items;
+  }
   let remainder = value;
   if (depth < 2 && value.includes("://")) {
     remainder = value.replace(URL_IN_TEXT_RE, (matchedUrl) => {
@@ -293,20 +228,42 @@ function findCopiedKeysInValue(rawValue: string, label: string, isUrlPathPart: b
       return " ";
     });
   }
-  NAME_COLON_VALUE_RE.lastIndex = 0;
-  let pair: RegExpExecArray | null;
-  let foundCredential = false;
-  while ((pair = NAME_COLON_VALUE_RE.exec(remainder)) !== null) {
-    if (sensitiveName(pair[1]) && pair[2].replace(/^["']+|["']+$/g, "").length > 0) {
-      foundCredential = true;
-      break;
+  let foundCredential = USER_PASS_AT_RE.test(remainder);
+  if (!foundCredential) {
+    CRED_PAIR_RE.lastIndex = 0;
+    let pair: RegExpExecArray | null;
+    while ((pair = CRED_PAIR_RE.exec(remainder)) !== null) {
+      const val = pair[3].replace(/^["']+|["']+$/g, "");
+      if (isSecretSettingName(pair[1]) && val.length > 0 && !/^=+$/.test(val)) {
+        foundCredential = true;
+        break;
+      }
     }
   }
   if (!foundCredential) {
-    for (const piece of remainder.split(/[\s;,]+/)) {
-      if (pieceHasCredential(piece, isUrlPathPart)) {
+    for (const rawPiece of remainder.split(/[\s;,]+/)) {
+      const piece = rawPiece.replace(/^["']+|["']+$/g, "").trim();
+      if (!piece) continue;
+      if (looksLikeCopiedKey(piece, isUrlPathPart)) {
         foundCredential = true;
         break;
+      }
+      const eqAt = piece.indexOf("=");
+      if (eqAt > 0 && !/^=+$/.test(piece.slice(eqAt))) {
+        const val = piece.slice(eqAt + 1).replace(/^["']+|["']+$/g, "").trim();
+        if (looksLikeCopiedKey(val, isUrlPathPart)) {
+          foundCredential = true;
+          break;
+        }
+      }
+      if (piece.includes(":")) {
+        for (const part of piece.split(":")) {
+          if (looksLikeCopiedKey(part.trim(), isUrlPathPart)) {
+            foundCredential = true;
+            break;
+          }
+        }
+        if (foundCredential) break;
       }
     }
   }
@@ -340,6 +297,10 @@ function findUrlCopiedKeys(rawUrl: string, prefix = "", depth = 0): McpCopyItem[
   });
   for (const [key, value] of parsed.searchParams.entries()) {
     const label = prefix ? `${prefix} address parameter ?${shownName(key)}` : `Address parameter ?${shownName(key)}`;
+    if (prefix && isSecretSettingName(key) && value.length > 0) {
+      items.push({ field: label });
+      continue;
+    }
     items.push(...findCopiedKeysInValue(value, label, false, depth));
   }
   return items;
@@ -772,11 +733,16 @@ function computePreview(
     throw new PackdeckError(`"${targetHarness}" is not a valid copy destination for this tool server.`);
   }
 
+  const sourceCommand = typeof source.rawEntry.command === "string"
+    ? source.rawEntry.command
+    : Array.isArray(source.rawEntry.command) && typeof source.rawEntry.command[0] === "string"
+      ? source.rawEntry.command[0]
+      : undefined;
   let reviewedProgram: ReviewedProgram | null = null;
   try {
     reviewedProgram = reviewTranslationProgram(extracted.specBytes, options);
   } catch (error) {
-    const message = plainRefusal(error instanceof Error ? error.message : String(error));
+    const message = plainRefusal(error instanceof Error ? error.message : String(error), sourceCommand);
     return refusedPreview(baseSource, candidates, targetHarness, extracted, message);
   }
 
@@ -803,7 +769,7 @@ function computePreview(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!message.startsWith(`${h}: `)) {
-        globalRefusal = plainRefusal(message);
+        globalRefusal = plainRefusal(message, sourceCommand);
         break;
       }
       targetSummaries.push({

@@ -37,7 +37,12 @@ export const RAW_MCP_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_STASH_FILE_BYTES = 8 * 1024 * 1024;
 
 const SENSITIVE_ARG_FLAG_RE = /^--?(?:api[-_]?key|apikey|token|access[-_]?token|auth[-_]?token|bearer|secret|client[-_]?secret|password|passwd|passphrase|auth|authorization|credential|private[-_]?key|session[-_]?key|cookie)$/i;
+const PASS_NAME_RE = /(?:^|[-_])pass$/i;
 const SENSITIVE_QUERY_KEY_RE = /(?:key|token|secret|pass|auth|sig|signature|credential|session|bearer|cookie|jwt)/i;
+
+export function isSecretSettingName(name: string): boolean {
+  return sensitiveName(name) || PASS_NAME_RE.test(name);
+}
 
 function sha256Text(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -201,7 +206,7 @@ function guardedWriteMcpFile(
 }
 
 function isSensitiveArgFlag(flag: string): boolean {
-  return SENSITIVE_ARG_FLAG_RE.test(flag) || (flag.startsWith("-") && sensitiveName(flag.replace(/^--?/, "")));
+  return SENSITIVE_ARG_FLAG_RE.test(flag) || (flag.startsWith("-") && isSecretSettingName(flag.replace(/^--?/, "")));
 }
 
 function redactArg(arg: string, prevArg?: string): { text: string; hidden: boolean } {
@@ -209,7 +214,7 @@ function redactArg(arg: string, prevArg?: string): { text: string; hidden: boole
   const eqAt = arg.indexOf("=");
   if (eqAt > 0) {
     const left = arg.slice(0, eqAt);
-    if (SENSITIVE_ARG_FLAG_RE.test(left) || isSensitiveEnvVar(left)) {
+    if (SENSITIVE_ARG_FLAG_RE.test(left) || isSensitiveEnvVar(left) || (left.startsWith("-") && PASS_NAME_RE.test(left.replace(/^--?/, "")))) {
       return { text: `${left}=${HIDDEN_VALUE}`, hidden: true };
     }
     if (arg.slice(eqAt + 1).includes("://")) {
