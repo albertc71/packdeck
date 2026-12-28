@@ -1938,6 +1938,8 @@ function scanAgentDirectory(
   harness?: HarnessId,
   within?: string,
   boundary?: { root: string; realRoot: string },
+  // A write must not take a closed folder for empty. A published copy is only checked for duplicates.
+  passOver = isShowing(),
 ): void {
   if (boundary) {
     const checked = resolveWithinPlugin(dir, boundary.root, boundary.realRoot);
@@ -1980,7 +1982,7 @@ function scanAgentDirectory(
     try {
       if (fs.lstatSync(nested, { throwIfNoEntry: false }) === undefined) return;
     } catch (error) {
-      if (!boundary && !isShowing()) throw error;
+      if (!boundary && !passOver) throw error;
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: parent, message: `${parent} could not be opened (${(error as NodeJS.ErrnoException).code ?? "error"})` });
       return;
     }
@@ -3664,6 +3666,7 @@ function scanPublishedPluginForHarness(
         harness,
         undefined,
         boundary ? { root: boundary.root, realRoot: boundary.realRoot } : undefined,
+        true,
       );
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";
