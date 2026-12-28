@@ -1727,6 +1727,13 @@ export function envProgram(bytes: Buffer | undefined): string | null {
   return line && installedAt(line[1]) ? line[2] : null;
 }
 
+// The program the system runs a script with, when its first line gives that program by full path or through env, and no
+// option that a start through the program alone would leave out.
+export function firstLineProgram(bytes: Buffer | undefined): string | null {
+  if (!bytes || process.platform === "win32") return null;
+  return /^#![ \t]*(\/[\w.+/-]+)[ \t]*\n/.exec(bytes.subarray(0, 127).toString("latin1"))?.[1] ?? envProgram(bytes);
+}
+
 export function askedProgram(part: ExecPart): string | null {
   return part.kind === "hook" && part.runWith && part.entryPoints.length === 1 ? envProgram(part.support.get(part.entryPoints[0])) : null;
 }

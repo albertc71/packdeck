@@ -13,7 +13,7 @@ import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, askedProgram, COMMANDS_RECORD, envProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, askedProgram, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
@@ -34,7 +34,8 @@ export interface CanonicalIdentity {
   // A settings hook that starts that script directly, by its full path and with nothing beside the command that could
   // change whether or where it runs, so it runs whenever the agent's shell finds the program its first line names.
   starts?: true;
-  // A plugin can still run a script from a removed pack. Its own bytes and pinned program must then identify a direct start.
+  // For a script a plugin starts through a program: what a settings hook that starts the same script directly is compared
+  // by. A plugin can still run a script from a removed pack, so its own bytes and pinned program must identify it.
   startedDirectly?: string;
   isSymlink: boolean;
   symlinkTarget?: string;
@@ -1813,6 +1814,13 @@ function canStart(file: string): boolean {
   }
 }
 
+// Packdeck pins the program a plugin's script starts through, even one outside the list of known interpreters. Only where
+// the script's first line agrees with that program does a direct start of the script run the same.
+function firstLineGives(program: string, bytes: Buffer | undefined): boolean {
+  const name = firstLineProgram(bytes);
+  return name !== null && (name === path.basename(program) || (path.isAbsolute(name) && normalizeProgramPath(name) === normalizeProgramPath(program)));
+}
+
 // What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report
 // agree; anyLauncher is for the list alone, which counts one script as one hook whichever program starts it.
 export function writtenHookIdentity(
@@ -1842,8 +1850,6 @@ export function writtenHookIdentity(
     hook.argv,
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
-  // Packdeck pins the program named after env, even one outside the list of known interpreters. Only a plugin's
-  // own script whose first line agrees with that program can be read as a direct start this way.
   if (options?.within && hook.hookType === "command" && !hook.argv && script?.launcher.length !== 0 && process.platform !== "win32") {
     const [program, file, ...argv] = splitShellWords(target, { posixBlanks: true });
     // Only Antigravity's copy names its script from the plugin's folder, where its hooks.json stands. The others keep
@@ -1851,8 +1857,7 @@ export function writtenHookIdentity(
     const from = baseDir === options.within ? baseDir : null;
     if (program && file && path.isAbsolute(program) && (from !== null || path.isAbsolute(file))) {
       const bytes = script?.bytes ?? resolveLocalScriptBytesFromTokens([file], from, options.within)?.bytes;
-      const name = envProgram(bytes);
-      if (name && (name === path.basename(program) || (path.isAbsolute(name) && normalizeProgramPath(name) === normalizeProgramPath(program)))) {
+      if (firstLineGives(program, bytes)) {
         const direct = comparableHookIdentity(hook.event, hook.matcher, hook.hookType, target, null, bytes, argv.join(" "), argv, null, options.anyLauncher ? null : []);
         if (options.anyLauncher) return direct;
         identity.startedDirectly = direct.sha256;
@@ -2548,6 +2553,10 @@ export function buildProfileItems(
             scriptArgs = scriptArgv.join(" ");
             scriptLauncher = normalizeLauncher([hook.program ?? hook.launch[0]]);
           }
+          // The program Packdeck writes before the pack's own script, whether the pack names it or its first line does.
+          const [pinned, [file = "", ...argv]] = hook.runWith ? [hook.runWith[0], hook.launch ?? []] : [hook.program, hook.launch?.slice(1) ?? []];
+          const startedBytes = file.startsWith(`${ROOT_WORD}/`) ? hook.support.get(path.posix.normalize(file.slice(ROOT_WORD.length).replace(/^\/+/, ""))) : undefined;
+          const startsDirectly = pinned !== null && firstLineGives(pinned, startedBytes);
           const addHookItem = (
             id: string,
             entry: { entry: Record<string, unknown>; matcher?: string } | null,
@@ -2576,6 +2585,7 @@ export function buildProfileItems(
             const normEvent = normalizeHookEvent(hook.event ?? "");
             const normMatcher = matcher.trim();
             const normTarget = target.trim();
+            const startedDirectly = startsDirectly ? comparableHookIdentity(hook.event ?? "", matcher, hookType, target, null, startedBytes, "", argv, null, []).sha256 : undefined;
             const program = ask ? askedProgram(hook) : null;
             const inCodex = program ? targetEntry(hook, "codex") : null;
             const codexCommand = inCodex && !("reason" in inCodex) ? String(inCodex.entry.command) : undefined;
@@ -2589,13 +2599,13 @@ export function buildProfileItems(
               slug,
               partId: hook.id,
               path: path.join(parts.root, hook.config),
-              identity,
+              identity: { ...identity, ...(startedDirectly ? { startedDirectly } : {}) },
               targetHarnesses,
               hookMeta: { event: normEvent, matcher: normMatcher, hookType, target: normTarget },
-              ...(program ? {
+              ...(program && startedDirectly ? {
                 asks: {
                   program,
-                  startedDirectly: comparableHookIdentity(hook.event ?? "", matcher, hookType, target, null, scriptBytes, scriptArgs, scriptArgv, null, []).sha256,
+                  startedDirectly,
                   plain: { claude: target, grok: target, ...(codexCommand ? { codex: codexCommand } : {}) },
                 },
               } : {}),
@@ -3238,10 +3248,11 @@ function scanPublishedPluginForHarness(
   return items;
 }
 
-function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean): string {
+function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean): string {
   const what = `${pub.kind} ${pub.name}`;
   if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} declares ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; Packdeck leaves both in place`;
   if (twin.sourceKind === "root") {
+    if (writtenAgain && harness !== "antigravity") return `${installedInCodex ? `The copy of ${pub.slug} installed in Codex` : `Published plugin ${pub.slug}`} carries ${what}, which ${harness} also loads from ${twin.root}; Packdeck leaves both in place`;
     if (installedInCodex) return `The copy of ${pub.slug} installed in Codex still carries ${what} while Codex also loads it from ${twin.root}; run packdeck dedupe --fix to install the plugin again`;
     return harness === "antigravity"
       ? `The copy of ${pub.slug} installed in Antigravity still carries ${what} while Antigravity also loads it from ${twin.root}; Packdeck leaves that copy in place`
@@ -3327,8 +3338,15 @@ export function runDedupeCheck(
           ? selection.standbys.find(({ slug, partId }) => slug === source.slug && partId === source.partId) : undefined;
         if (planned && pub.asksFirst) standbys.push(planned);
         const standby = pub.asksFirst ? undefined : planned;
+        // Like the Hooks list, this counts a settings hook with a condition or an option that may keep it from running.
+        // Only a copy that would stand by for it needs to know that it always runs.
+        const { startedDirectly } = pub.identity;
         const matches = (item: DedupeItem) => sameContentIn(copyHarness, item, pub) || item.id === standby?.coveredBy ||
-          (installed && !pub.asksFirst && item.identity.starts === true && item.identity.sha256 === pub.identity.startedDirectly);
+          (startedDirectly !== undefined && !pub.asksFirst && identityIn(copyHarness, item).sha256 === startedDirectly);
+        // Regenerating the plugin writes the same start again unless the pack's hook will stand by or is no longer written.
+        const writtenAgain = startedDirectly !== undefined && !standby && selection.emittedProfileItems.some((item) =>
+          item.slug === pub.slug && item.identity.startedDirectly === startedDirectly &&
+          !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId));
         const rootMatch = selection.activeItems.find(
           (active) => active.kind === pub.kind && (sameRealPath(active.identity.realPath, pub.identity.realPath) || matches(active)),
         );
@@ -3348,7 +3366,7 @@ export function runDedupeCheck(
           ...(standby ? { standbyPartId: standby.partId } : {}),
           sameContent: matches(twin),
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
-          detail: publishedTwinDetail(copyHarness, twin, pub, installed),
+          detail: publishedTwinDetail(copyHarness, twin, pub, installed, writtenAgain),
         });
       }
     }
