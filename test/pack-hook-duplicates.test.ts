@@ -1436,8 +1436,9 @@ test("Antigravity hook deduplication respects enabled: false groups and preserve
 // has, PreInvocation and PostInvocation among them.
 // Rule: beside an active hook in Antigravity's settings with the same event, command and Antigravity matcher, an
 // approved pack hook is marked as a duplicate in Antigravity exactly when its event is one of Antigravity's six events,
-// and never for any event Antigravity lacks; other agents keep matching the pack's event as before. A settings hook under a snake-case name is not active, since Antigravity ignores
-// a name with an underscore: of the 19 names it runs only stop.
+// and never for any event Antigravity lacks; other agents keep matching the pack's event as before. A settings hook
+// under a snake-case name is not active, since Antigravity ignores a name with an underscore: of the 19 names it runs
+// only stop.
 test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity exactly for Antigravity's six events and never for events Antigravity lacks or snake-case names it ignores (19 events, 3 Antigravity settings layouts, with and without a plugin copy and sibling agents)", (t) => {
   const supported = new Set(antigravitySupported);
   const events: { event: string; snake: string; agyEvent?: string; matcher?: string; agyMatcher?: string }[] = [
@@ -1770,8 +1771,8 @@ const antigravityGroups = (name: EventName, matcher: { matcher?: string } = { ma
 const antigravityTwice = JSON.stringify({ ...JSON.parse(antigravityGroups(exactly)), ...Object.fromEntries(Object.entries(JSON.parse(antigravityGroups(asSpelled))).map(([group, hooks]) => [`${group}-again`, hooks])) });
 const spellingsOf = (items: Spelled[]) => items.map(({ spelling }) => spelling).sort();
 const rowsOf = <Row extends { command?: string }>(rows: Row[], { word }: Spelled) => rows.filter(({ command }) => command?.endsWith(` ${word}`));
-// Beside a plugin copy or a pack's hook, the Hooks list compares only the four events Packdeck writes for Antigravity.
-const comparedSpellings = antigravitySpellings.filter(({ event }) => ["PreToolUse", "PostToolUse", "SessionStart", "Stop"].includes(event));
+// Beside a plugin copy or a pack's hook, the Hooks list compares only the events Packdeck writes for Antigravity.
+const comparedSpellings = antigravitySpellings.filter(({ event }) => antigravitySupported.includes(event));
 
 test("bounded check: dedupe and the Hooks list count a hook in two of Antigravity's places exactly when Antigravity runs its event as each place spells it (51 spellings, 7 pairs of places)", (t) => {
   assert.equal(antigravitySpellings.length, 51);
@@ -1823,8 +1824,8 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
   }
 });
 
-test("bounded check: a pack's hook is active twice in Antigravity, and is left out of the profile's plugin, exactly when Antigravity runs the event as its settings or the copy spells it (36 spellings)", (t) => {
-  assert.equal(comparedSpellings.length, 36);
+test("bounded check: a pack's hook is active twice in Antigravity, and is left out of the profile's plugin, exactly when Antigravity runs the event as its settings or the copy spells it (48 spellings)", (t) => {
+  assert.equal(comparedSpellings.length, 48);
   const { homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
   add("guard", comparedSpellings.map(({ event, tool, word }) => ({ event, ...(tool ? { matcher: "Bash" } : {}), command: `echo ${word}` })));
   allowAll();
