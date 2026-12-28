@@ -440,9 +440,10 @@ test("Codex manifest lookup handles symlinks, non-dir manifest parents, empty ma
   }
 });
 
-// Bounded check for Antigravity's manifest order (checked with agy 1.6.4 plugin validate and plugin list):
-// uses the first file among .antigravity-plugin/plugin.json, .gemini-plugin/plugin.json and root plugin.json,
-// stopping at broken JSON and ignoring .claude-plugin, .codex-plugin, .grok-plugin and .cursor-plugin.
+// Bounded check for the manifest an Antigravity plugin is listed by (checked with agy 1.6.4 plugin validate and plugin list):
+// the first file among .antigravity-plugin/plugin.json, .gemini-plugin/plugin.json and root plugin.json, stopping at broken
+// JSON and ignoring .claude-plugin, .codex-plugin, .grok-plugin and .cursor-plugin. Only the name passes over a folder in a
+// manifest's place: agy then loads nothing, which the tests of the state below hold.
 test("an Antigravity plugin is listed by the first manifest Antigravity finds, for every mix of manifests", (t) => {
   const homes = defaultHomes(makeTemp(t));
   const places = [".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"] as const;
