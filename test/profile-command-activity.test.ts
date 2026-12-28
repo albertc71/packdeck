@@ -591,4 +591,9 @@ test("commands published through a linked agent folder still count", (t) => {
   // Grok takes a name its own settings do not list from Claude Code's.
   fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
   assert.deepEqual(current(), delivered);
+  const elsewhere = scratchFolder(t, "packdeck-dotfiles-");
+  fs.cpSync(fs.realpathSync(homes.claude), path.join(elsewhere, "claude"), { recursive: true });
+  fs.unlinkSync(homes.claude);
+  fs.symlinkSync(path.join(elsewhere, "claude"), homes.claude, "junction");
+  assert.deepEqual(current(), delivered, "Claude Code's folder leads outside the home folder");
 });
