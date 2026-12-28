@@ -51,6 +51,7 @@ const state: StateFile = {
   files: {
     "/home/dev/.codex/config.toml": {
       path: "/home/dev/.codex/config.toml", backup: "backups/codex-config.toml", created: false, emptyOriginal: "\n",
+      original: { lastTable: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", ending: "\n" },
       entries: [{ pointer: "plugins.pd-daily@packdeck.enabled", before: "", wrote: "true", undoHeld: true, restoreIfUnchanged: true }],
       codexInstalls: ["pd-daily@packdeck"], codexCopies: { "pd-daily@packdeck": "66306:1441" },
     },
@@ -68,7 +69,7 @@ const state: StateFile = {
 // The fields a file may leave out: those added after the first version. Every other field is needed.
 const later: Record<Name, string[]> = {
   "profiles.json": ["skillName", "relativePath", "kind", "memberId", "memberName"],
-  "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "codexInstalls", "codexCopies", "antigravityCopies", "agentHomes", "codex", "gemini", "grok", "claude", "grokPlugins", "installedCopies"],
+  "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "original", "codexInstalls", "codexCopies", "antigravityCopies", "agentHomes", "codex", "gemini", "grok", "claude", "grokPlugins", "installedCopies"],
 };
 // Kinds a value may also be: the version is not read, a backup is null for a file Packdeck made, a flag may be off, and an
 // Antigravity copy was once a bare hash.
