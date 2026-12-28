@@ -6,12 +6,14 @@ import type { HookDialect, HookOutcome, HookVerdict } from "./hook-runner.ts";
 type BlockingAnswer =
   | "exit code 2"
   | "permissionDecision: deny"
+  | "permissionDecision: block"
   | "permission: deny"
   | "decision: block"
   | "decision: deny"
   | "decision: continue"
   | "terminationBehavior: terminate"
   | "continue: false"
+  | "additionalContext"
   | "a failed hook" // could not start, another exit code, a signal or Packdeck's output limit
   | "a failed HTTP hook" // no response, or a status outside 2xx
   | "unusable output" // exit 0 with output the agent cannot use
@@ -20,20 +22,29 @@ type BlockingAnswer =
   | "exit code 2 without a reason on stderr"
   | "exit code 2 with a missing-file error"
   | "exit code 2 with JSON on stdout"
+  | "plain text on stdout"
   | "permissionDecision: deny without a reason"
   | "permissionDecision: deny without a matching hookEventName"
   | "permissionDecision: deny outside hookSpecificOutput"
   | "decision: block without a reason"
+  | "a denial sent with an unsupported decision"
   | "a denial sent with continue: false, stopReason, suppressOutput or updatedInput"
+  | "a denial sent with suppressOutput or updatedMCPToolOutput"
   | "this decision";
 
 // Packdeck reads these as an attempt to block only from a hook set to fail closed.
 const FAILED: BlockingAnswer[] = ["a failed hook", "a failed HTTP hook", "unusable output", "a hook timeout"];
+// Codex has no HTTP hooks.
+const CODEX_FAILED = FAILED.filter((answer) => answer !== "a failed HTTP hook");
 
 // On these events continue: false ends the turn even when the same hook also asks to keep the agent working.
 const ENDS_TURN = "continue: false ends the turn";
 
-type Documented = BlockingAnswer | typeof ENDS_TURN;
+// These events come after their action, so the answers listed with them do not block it but do what is said here.
+const AFTER_TOOL = "because the tool already ran. It can still withhold the tool's result from the model";
+const AFTER_COMPACTING = "because the chat is already compacted. It can still make Codex stop there";
+
+type Documented = BlockingAnswer | typeof ENDS_TURN | typeof AFTER_TOOL | typeof AFTER_COMPACTING;
 type Rule = readonly [events: string, ...answers: Documented[]];
 
 // The events each agent documents, with the answers it documents as blocking the event or, for a stop event, as keeping
@@ -56,9 +67,9 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
   ],
   // https://docs.x.ai/build/features/hooks and the user guide's hooks page in https://github.com/xai-org/grok-build.
   grok: [
-    ["PreToolUse", "exit code 2", "permissionDecision: deny", "decision: deny", "decision: block", ...FAILED],
+    ["PreToolUse", "exit code 2", "permissionDecision: deny", "permissionDecision: block", "decision: deny", "decision: block", ...FAILED],
     ["UserPromptSubmit", "exit code 2", "decision: block", ...FAILED],
-    ["Stop SubagentStop SubagentEnd", "exit code 2", "decision: block", ENDS_TURN],
+    ["Stop SubagentStop SubagentEnd", "exit code 2", "decision: block", "additionalContext", ENDS_TURN],
     ["PostToolUse PostToolUseFailure PermissionDenied StopFailure StopCancelled Notification SubagentStart SessionStart SessionEnd PreCompact PostCompact"],
   ],
   // https://antigravity.google/docs/hooks. Every exit code but 0 is a failure, so none is a decision.
@@ -68,17 +79,20 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
     ["Stop", "decision: continue"],
     ["PostToolUse SessionStart"],
   ],
-  // https://learn.chatgpt.com/docs/hooks. The page gives PermissionRequest only decision.behavior, but Codex's published
-  // source, codex-rs/hooks/src/events/permission_request.rs in https://github.com/openai/codex, also denies the request
-  // on exit code 2 with a reason on stderr. SessionStart's continue: false ends the turn before its model request. The
-  // page has no setting that makes a failed hook block.
+  // https://learn.chatgpt.com/docs/hooks. SessionStart's continue: false ends the turn before its model request. Codex's
+  // published source, codex-rs in https://github.com/openai/codex, settles what the page leaves out: exit code 2 with a
+  // reason on stderr denies a permission request (hooks/src/events/permission_request.rs), and a failed hook blocks when
+  // it is set to onFailure: block (core/config.schema.json, hooks/src/events/common.rs).
   codex: [
-    ["PreToolUse", "exit code 2", "permissionDecision: deny", "decision: block"],
-    ["UserPromptSubmit", "exit code 2", "decision: block", "continue: false"],
-    ["Stop SubagentStop", "exit code 2", "decision: block", ENDS_TURN],
-    ["PermissionRequest", "exit code 2"],
-    ["PreCompact SessionStart", "continue: false"],
-    ["PreModelRequest PostModelRequest PostToolUse PostCompact SessionEnd SubagentStart Interrupt"],
+    ["PreToolUse", "exit code 2", "permissionDecision: deny", "decision: block", ...CODEX_FAILED],
+    ["UserPromptSubmit", "exit code 2", "decision: block", "continue: false", ...CODEX_FAILED],
+    ["Stop SubagentStop", "exit code 2", "decision: block", ENDS_TURN, ...CODEX_FAILED],
+    ["PermissionRequest", "exit code 2", ...CODEX_FAILED],
+    ["PreCompact SessionStart", "continue: false", ...CODEX_FAILED],
+    ["SubagentStart", ...CODEX_FAILED],
+    ["PostToolUse", AFTER_TOOL, "exit code 2", "decision: block", "continue: false", ...CODEX_FAILED],
+    ["PostCompact", AFTER_COMPACTING, "continue: false", ...CODEX_FAILED],
+    ["PreModelRequest PostModelRequest SessionEnd Interrupt"],
   ],
   // https://cursor.com/docs/hooks, which opens Grok Build's page for its desktop app.
   cursor: [
@@ -115,8 +129,16 @@ function jsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
+// Codex refuses a whole answer over one decision field or value that the event does not take, even when the rest of the
+// answer would block.
+function codexRefuses(event: string, rule: Documented[], json: Record<string, unknown>, nested: Record<string, unknown>): boolean {
+  const decisions: unknown[] = [null, undefined, ...(rule.includes("decision: block") ? ["block"] : []), ...(event === "PreToolUse" ? ["approve"] : [])];
+  return !decisions.includes(json.decision) || (event !== "PreToolUse" && nested.permissionDecision != null)
+    || json.permissionDecision != null || json.permission != null || json.terminationBehavior != null;
+}
+
 // Every answer in the JSON a hook printed, matched exactly as the agents spell them.
-function jsonAnswers({ dialect, event }: HookOutcome, json: Record<string, unknown>): BlockingAnswer[] {
+function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: Record<string, unknown>): BlockingAnswer[] {
   const answers: BlockingAnswer[] = [];
   const nested = isRecord(json.hookSpecificOutput) ? json.hookSpecificOutput : {};
   const permission = dialect === "copilot" ? json : nested;
@@ -129,28 +151,39 @@ function jsonAnswers({ dialect, event }: HookOutcome, json: Record<string, unkno
     answers.push(!explained(permission.permissionDecisionReason) ? "permissionDecision: deny without a reason"
       : named ? "permissionDecision: deny" : "permissionDecision: deny without a matching hookEventName");
   } else if (json.permissionDecision === "deny") answers.push("permissionDecision: deny outside hookSpecificOutput");
+  if (nested.permissionDecision === "block") answers.push("permissionDecision: block");
   if (json.permission === "deny") answers.push("permission: deny");
   // The nested permissionDecision wins over a top-level decision wherever an agent accepts both.
-  if (nested.permissionDecision === undefined) {
+  if (nested.permissionDecision === undefined || !rule.includes("permissionDecision: deny")) {
     if (json.decision === "block") answers.push(explained(json.reason) ? "decision: block" : "decision: block without a reason");
     if (json.decision === "deny") answers.push("decision: deny");
     if (json.decision === "continue") answers.push("decision: continue");
   }
   if (json.terminationBehavior === "terminate") answers.push("terminationBehavior: terminate");
-  // Codex rejects the whole answer to PreToolUse when it carries one of these, and the tool call goes ahead.
-  if (dialect === "codex" && event === "PreToolUse" && answers.length
-    && (json.continue === false || json.stopReason != null || json.suppressOutput === true || nested.updatedInput != null)) {
-    return ["a denial sent with continue: false, stopReason, suppressOutput or updatedInput"];
+  if (dialect === "codex" && answers.length) {
+    // Codex fails a hook that sends one of these, and goes on as if it had not answered.
+    if (event === "PreToolUse" && (json.continue === false || json.stopReason != null || json.suppressOutput === true || nested.updatedInput != null)) {
+      return ["a denial sent with continue: false, stopReason, suppressOutput or updatedInput"];
+    }
+    if (event === "PostToolUse" && json.continue !== false && (json.suppressOutput === true || nested.updatedMCPToolOutput != null)) {
+      return ["a denial sent with suppressOutput or updatedMCPToolOutput"];
+    }
   }
   if (json.continue === false) answers.push("continue: false");
+  // Grok Build takes this from a stop hook as feedback to act on, unless the same answer has a decision it cannot read.
+  if (dialect === "grok" && typeof nested.additionalContext === "string" && nested.additionalContext.trim()
+    && [undefined, null, "approve", "block"].includes(json.decision as string)) answers.push("additionalContext");
+  // A lone answer that the event does not take is named itself.
+  const sibling = answers.length > 1 || answers[0] === "continue: false" || rule.includes(answers[0]);
+  if (dialect === "codex" && sibling && codexRefuses(event, rule, json, nested)) return ["a denial sent with an unsupported decision"];
   return answers.length ? answers : ["this decision"];
 }
 
-function exitAnswers(outcome: HookOutcome): BlockingAnswer[] {
+function exitAnswers(outcome: HookOutcome, rule: Documented[]): BlockingAnswer[] {
   const { dialect, event, stdout, stderr } = outcome;
   // Codex reads only stderr here.
   if (dialect === "codex") return [stderr.trim() ? "exit code 2" : "exit code 2 without a reason on stderr"];
-  const stopping = BLOCKING[dialect].get(normalizeHookEvent(event))?.includes(ENDS_TURN);
+  const stopping = rule.includes(ENDS_TURN);
   const json = jsonObject(stdout);
   if (dialect === "claude") {
     // Claude Code takes this for a missing script and goes on. It does so for a plugin's UserPromptSubmit hook too, but a
@@ -160,32 +193,63 @@ function exitAnswers(outcome: HookOutcome): BlockingAnswer[] {
   }
   // For a Grok Build stop event, usable JSON decides and the exit code no longer counts.
   if (dialect === "grok" && stopping && json) {
-    const answers = jsonAnswers(outcome, json);
+    const answers = jsonAnswers(outcome, rule, json);
     return answers[0] === "this decision" ? ["exit code 2 with JSON on stdout"] : answers;
   }
   return ["exit code 2"];
 }
 
-function blockingAnswers(outcome: HookOutcome, { kind, parsedJson }: HookVerdict): BlockingAnswer[] {
-  if (kind === "deny") return outcome.exitCode === 2 ? exitAnswers(outcome) : jsonAnswers(outcome, parsedJson ?? {});
-  if (outcome.timedOut) return ["a hook timeout"];
-  if (outcome.exitCode === 0 && !outcome.outputLimitExceeded) return ["unusable output"];
-  return [outcome.httpStatus === undefined ? "a failed hook" : "a failed HTTP hook"];
+// Whether the agent takes this denial for a failed hook that blocks: always for an answer without a valid permission on a
+// Grok Build desktop permission event, and otherwise only from a hook set to fail closed.
+function failsOnDenial({ dialect, event, exitCode, failClosed }: HookOutcome, rule: Documented[], answers: BlockingAnswer[], json: Record<string, unknown>): boolean {
+  if (dialect === "cursor") return exitCode === 0 && rule.includes("permission: deny") && !["allow", "deny", "ask"].includes(json.permission as string);
+  if (!failClosed) return false;
+  // Codex refuses every denial that an event does not take, but a subagent's start accepts continue: false and ignores it.
+  if (dialect === "codex") return event !== "SubagentStart" || answers[0] !== "continue: false";
+  return dialect === "claude" && answers.includes("permissionDecision: deny without a matching hookEventName");
 }
 
-// Whether the agent documents that this hook's answer blocks the event, and the sentence to show when it does not. A
-// hook that did not try to block has a sentence only on an event nothing can block.
+function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parsedJson }: HookVerdict): BlockingAnswer[] {
+  const { dialect, exitCode, httpStatus } = outcome;
+  if (kind === "deny") {
+    const json = parsedJson ?? {};
+    const answers = exitCode === 2 ? exitAnswers(outcome, rule) : jsonAnswers(outcome, rule, json);
+    return failsOnDenial(outcome, rule, answers, json) ? [...answers, "unusable output"] : answers;
+  }
+  if (outcome.timedOut) return ["a hook timeout"];
+  if (exitCode === 0 && !outcome.outputLimitExceeded) {
+    // Claude Code and Codex do not take a command's plain text for a failure, except that a Codex stop event wants JSON.
+    const text = outcome.stdout.trim();
+    const plain = dialect === "codex" ? !rule.includes(ENDS_TURN) && !/^[{[]/.test(text)
+      : dialect === "claude" && httpStatus === undefined && !/^\{[^]*\}$/.test(text);
+    return [plain ? "plain text on stdout" : "unusable output"];
+  }
+  return [httpStatus === undefined ? "a failed hook" : "a failed HTTP hook"];
+}
+
+// Whether the agent documents that this hook's answer blocks the event, and the sentence to show when the badge alone
+// would mislead. A hook that did not try to block has a sentence only on an event nothing can block.
 export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string } {
   const { dialect, event } = outcome;
-  const rule = BLOCKING[dialect].get(normalizeHookEvent(event));
   const agent = agentName(dialect);
-  if (rule?.length === 0) return { blocks: false, note: `A hook cannot block ${event} in ${agent}.` };
-  if (!verdict.blocksAction) return { blocks: false };
+  const cannot = `A hook cannot block ${event} in ${agent}`;
+  const rule = BLOCKING[dialect].get(normalizeHookEvent(event));
+  if (rule?.length === 0) return { blocks: false, note: `${cannot}.` };
+  const answers = verdict.blocksAction ? blockingAnswers(outcome, rule ?? [], verdict) : [];
+  const accepted = answers.filter((answer) => rule?.includes(answer));
+  const afterwards = rule?.find((answer) => answer === AFTER_TOOL || answer === AFTER_COMPACTING);
+  if (afterwards) {
+    const does = !answers.length ? "" : accepted.length ? ", as this answer does" : `, but ${agent}'s documentation does not say that ${answers[0]} does`;
+    return { blocks: false, note: `${cannot}, ${afterwards}${does}.` };
+  }
+  if (!answers.length) return { blocks: false };
   if (!rule) return { blocks: false, note: `${agent}'s documentation does not say that a hook can block ${event}.` };
-  const answers = blockingAnswers(outcome, verdict);
   if (rule.includes(ENDS_TURN) && answers.includes("continue: false")) {
     return { blocks: false, note: `A hook that returns continue: false cannot block ${event} in ${agent}.` };
   }
-  if (answers.some((answer) => rule.includes(answer))) return { blocks: true };
-  return { blocks: false, note: `${agent}'s documentation does not say that ${answers[0]} blocks ${event}.` };
+  if (!accepted.length) return { blocks: false, note: `${agent}'s documentation does not say that ${answers[0]} blocks ${event}.` };
+  if (verdict.kind === "deny" && accepted.every((answer) => answer === "unusable output")) {
+    return { blocks: true, note: `${agent} blocks ${event} because it cannot use this answer.` };
+  }
+  return { blocks: true };
 }
