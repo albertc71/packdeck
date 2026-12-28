@@ -3973,3 +3973,166 @@ test('Skills mode button reads By agent / pack and Command Palette uses agent wo
   assert.ok(claudeOption.textContent?.includes('Agent'), `installed agent folder badged Agent: ${claudeOption.textContent}`);
   assert.ok(!/\bHarness\b/i.test(claudeOption.textContent ?? ''), claudeOption.textContent ?? '');
 });
+
+// Intent: reopening a panel window while an Antigravity Send runs in the engine restores the running Send,
+// streamed reply, and waiting permission question so the person can answer and see it finish; a pending profile preview
+// tray command keeps its preview on Home while still restoring the sidebar's Asks you indicator.
+test('a reopened panel window restores a running Antigravity Send and its waiting permission question, and keeps a pending tray preview on Home', async t => {
+  const { dir, requests, service, until } = await studioWith(t, undefined, (dir) => {
+    const scenario = path.join(dir, 'agy-scenario.json');
+    fs.writeFileSync(scenario, JSON.stringify({
+      log: path.join(dir, 'agy.log'),
+      earlyChunks: ['{"selection":["S1"],'],
+      asks: [{ title: 'Run command', kind: 'execute', rawInput: { command: 'ls ~/Documents' } }],
+      chunks: ['"name":"Testing mix"}'],
+    }));
+    return { agy: () => ({ command: process.execPath, args: [agyStandIn, scenario] }) };
+  });
+  requests['packdeck.profile.create']({ name: 'Source' });
+  requests['packdeck.profile.add']({ name: 'Source', pack: 'matt' });
+  const mix = requests['packdeck.draft.mix']({ name: 'Testing mix', profiles: ['Source'] });
+  const shown = requests['packdeck.draft.request']({ id: mix.id, text: 'Only testing skills' }) as { sha256: string };
+  const running = requests['packdeck.send']({ id: mix.id, agent: 'antigravity', request: shown.sha256, text: 'Only testing skills', send: 'reopen-send-1' });
+  t.after(async () => {
+    requests['packdeck.send.cancel']({ send: 'reopen-send-1' });
+    await running.catch(() => undefined);
+  });
+  await until('the Send waits for a permission answer', () => requests['packdeck.send.list']()[0]?.permission);
+
+  const previewWin = panelWindow(t);
+  previewWin.dom.window.packdeckTray = {
+    onCommand: () => () => undefined,
+    takePending: async () => [{ kind: 'toggle', name: 'Source', enabled: true, preview: true }],
+    keep: async () => ({ on: true, available: true }),
+    setKeep: async (on: boolean) => ({ on, available: true }),
+  };
+  previewWin.mount(async (name, input) => requests[name](input));
+  const previewDoc = previewWin.dom.window.document;
+  await until('the profile preview opens on Home with Asks you in the sidebar', () =>
+    previewDoc.querySelector('[data-focus-key="confirm-switch"]')
+    && /Asks you/.test(previewDoc.querySelector('#nav [data-focus-key="nav:studio"]')?.textContent ?? ''),
+  );
+  previewWin.dom.window.close();
+
+  const fresh = panelWindow(t);
+  fresh.mount(async (name, input) => requests[name](input));
+  const freshDoc = fresh.dom.window.document;
+  await until('reopened window shows the Antigravity permission question and live text', () =>
+    freshDoc.querySelector('[aria-label="Antigravity permission"]')
+    && freshDoc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],',
+  );
+  const question = freshDoc.querySelector('[aria-label="Antigravity permission"]')!;
+  assert.match(question.textContent ?? '', /Antigravity asks: Run command/);
+  assert.equal(question.querySelector('[aria-label="What it asks to do"]')?.textContent, 'command: ls ~/Documents');
+  assert.match(freshDoc.querySelector('[aria-label="Send progress"]')?.textContent ?? '', /Waiting for your answer/);
+  assert.ok(!question.querySelector('button:focus'), 'no permission button takes focus');
+
+  fresh.dom.window.close();
+
+  const retry = panelWindow(t);
+  let firstList = true;
+  retry.mount(async (name, input) => {
+    if (name === 'packdeck.send.list' && firstList) {
+      firstList = false;
+      throw new Error('The Packdeck engine stopped (exit code 1).');
+    }
+    return requests[name](input);
+  });
+  const retryDoc = retry.dom.window.document;
+  await until('the first load finishes without the Send list', () => retryDoc.querySelector('#app[aria-busy=false] #nav'));
+  retryDoc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
+  [...retryDoc.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Refresh')!.click();
+  await until('Refresh brings back the waiting Send', () => /Asks you/.test(retryDoc.querySelector('#nav [data-focus-key="nav:studio"]')?.textContent ?? ''), 3000);
+  retryDoc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:studio"]')!.click();
+  const reject = () => [...retryDoc.querySelectorAll<HTMLButtonElement>('[aria-label="Antigravity permission"] button')].find((b) => b.textContent?.trim() === 'Reject');
+  await until('the restored question can be answered after Refresh', reject);
+  reject()!.click();
+  await running;
+  await until('reopened window clears Sending and shows the checked result', () =>
+    !retryDoc.querySelector('[aria-label="Send progress"]')
+    && /Sent to Antigravity · reply checked/.test(retryDoc.querySelector('[aria-label="Send result"]')?.textContent ?? ''),
+  );
+  const logEntries = fs.readFileSync(path.join(dir, 'agy.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(logEntries.filter((e) => e.permissionAnswer).map((e) => e.permissionAnswer), [{ outcome: { outcome: 'selected', optionId: 'no' } }]);
+  assert.ok(service.threads.get(mix.id)!.messages.some((m) => m.role === 'event' && m.text === 'You chose “Reject” when Antigravity asked: Run command'));
+});
+
+// VISION.md: failures are named, never guessed, including a stop the engine could not confirm after Cancel.
+test('a reopened Ask, Ask Packdeck or Organizer Send reports an unconfirmed stop as an error', async t => {
+  const unconfirmed = 'Packdeck could not confirm that Claude Code and the programs it started have stopped';
+  for (const scope of ['ask', 'plan', 'organizer'] as const) await t.test(scope, async t => {
+    const { requests, until } = await studioWith(t, undefined, claudeIn('hang'));
+    const text = 'How do I tag a skill?';
+    const conversationInput = { text, library: false };
+    const input = { agent: 'claude', send: `reopen-${scope}` };
+    const start = async () => {
+      if (scope === 'organizer') {
+        const shown = await requests['packdeck.organize.request']();
+        return requests['packdeck.organize.send']({ ...input, request: shown.sha256, snapshot: shown.snapshot, page: shown.page });
+      }
+      const shown = await requests[`packdeck.${scope}.request`](conversationInput);
+      return requests[`packdeck.${scope}.send`]({ ...input, ...conversationInput, request: shown.sha256 });
+    };
+    const running = start().catch(() => undefined);
+    t.after(async () => { requests['packdeck.send.cancel'](input); await running; });
+    await until('Claude Code is waiting', () => requests['packdeck.send.list']()[0]?.stage === 'waiting');
+    const fresh = panelWindow(t);
+    // An actual unconfirmed stop needs a process Packdeck cannot end. Deliver that engine outcome instead of
+    // leaving such a process behind, after the real Send records the Cancel.
+    fresh.mount(async (name, args) => {
+      if (name !== 'packdeck.send.status') return requests[name](args);
+      const result = requests[name](args);
+      return result.outcome?.status === 'cancelled'
+        ? { ...result, outcome: { status: 'failed', message: unconfirmed } }
+        : result;
+    });
+    const doc = fresh.dom.window.document;
+    const cancel = () => [...doc.querySelectorAll<HTMLButtonElement>('[aria-label="Send progress"] button')].find((button) => button.textContent?.trim() === 'Cancel');
+    await until('the reopened Send offers Cancel', cancel);
+    cancel()!.click();
+    await until('the failed stop clears progress', () => !doc.querySelector('[aria-label="Send progress"]'));
+    assert.equal(doc.querySelector('#messages .error')?.textContent, unconfirmed);
+    assert.doesNotMatch(doc.querySelector('#messages')!.textContent!, /Nothing was (kept|applied)/);
+  });
+});
+
+// VISION.md: losing the engine is a failure, not a checked result or a confirmed cancellation.
+test('a reopened Send names the failure when the engine no longer knows the Send', async t => {
+  const { requests, service, until } = await studioWith(t, undefined, claudeIn('hang'));
+  const text = 'How do I tag a skill?';
+  const input = { text, library: false };
+  const shown = await requests['packdeck.ask.request'](input);
+  const send = 'reopen-lost-ask';
+  const running = requests['packdeck.ask.send']({ ...input, send, agent: 'claude', request: shown.sha256 }).catch(() => undefined);
+  t.after(async () => { requests['packdeck.send.cancel']({ send }); await running; });
+  const restarted = createPanelRequests(service);
+  const fresh = panelWindow(t);
+  fresh.mount(async (name, args) => (name === 'packdeck.send.status' ? restarted : requests)[name](args));
+  const doc = fresh.dom.window.document;
+  await until('the reopened Send initially shows progress', () => doc.querySelector('[aria-label="Send progress"]'));
+  await until('the missing outcome clears progress', () => !doc.querySelector('[aria-label="Send progress"]'));
+  assert.match(doc.querySelector('#messages .error')?.textContent ?? '', /Packdeck lost track of this Send/);
+});
+
+// Reopening shows the running Organizer Send and its checked tags when it finishes, with nothing applied for you.
+test('a reopened Organizer Send shows the saved reply without asking to show the request again', async t => {
+  const { requests, dir, until } = await studioWith(t, undefined, withReplyFile);
+  const shown = await requests['packdeck.organize.request']();
+  const [id, key] = Object.entries(shown.ids).find(([, key]) => key.includes('tdd'))!;
+  fs.writeFileSync(path.join(dir, 'reply.txt'), JSON.stringify({ tags: [{ id, add: ['testing'] }], duplicates: [], drift: [] }));
+  const fresh = panelWindow(t);
+  fresh.mount(async (name, args) => {
+    if (name !== 'packdeck.send.list') return requests[name](args);
+    const running = requests['packdeck.organize.send']({ agent: 'claude', request: shown.sha256, snapshot: shown.snapshot, page: shown.page, send: 'reopen-checked-organizer' });
+    const list = requests[name]();
+    await running;
+    return list;
+  });
+  const doc = fresh.dom.window.document;
+  await until('the reopened Organizer initially shows progress', () => doc.querySelector('[aria-label="Send progress"]'));
+  await until('the Organizer Send clears progress', () => !doc.querySelector('[aria-label="Send progress"]'));
+  const tags = doc.querySelector('[aria-label="Suggested tags"]');
+  assert.ok(tags, 'the checked reply is visible without Show request');
+  assert.ok([...tags.querySelectorAll('[aria-label]')].some((el) => el.getAttribute('aria-label') === `Add testing to ${key}`));
+  assert.deepEqual(requests['packdeck.snapshot']().tags ?? {}, {});
+});

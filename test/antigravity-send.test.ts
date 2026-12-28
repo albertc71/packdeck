@@ -27,6 +27,9 @@ const SESSION = "6d1f6f0e-0000-4000-8000-000000000001";
 
 interface Scenario {
   chunks?: string[];
+  earlyChunks?: string[];
+  askAfterFile?: string;
+  finishAfterFile?: string;
   stopReason?: string;
   usage?: Record<string, number>;
   files?: Record<string, string>;
@@ -319,6 +322,74 @@ test("the panel shows a Send's permission question and passes on the press that 
   await sending;
   assert.deepEqual(entries().find((entry) => entry.permissionAnswer)?.permissionAnswer, { outcome: { outcome: "selected", optionId: "yes" } });
   assert.ok(engine.threads.get(mix.id)!.messages.some((message) => message.role === "event" && message.text === "You chose “Allow” when Antigravity asked: Write file"));
+});
+
+// Intent: createPanelRequests pushes active Send and waiting permission transitions for the tray, lists
+// running Sends with accumulated live text and permission questions for a reopened window, and reports completion or
+// cancellation outcomes through packdeck.send.status.
+test("panel requests push active Send and permission transitions, list running Sends for reopen, and report outcomes on status", async (t) => {
+  const { engine, entries, write } = setUp(t, {
+    earlyChunks: ['{"selection":["S1"],'],
+    asks: [{ title: "Write file", kind: "edit", rawInput: { path: "a" } }],
+    chunks: ['"name":"Testing mix"}'],
+  });
+  const { mix, shown } = mixDraft(engine);
+  const snapshots: Array<Array<{ send: string; permission: { number: number; title: string } | null; cancelling: boolean }>> = [];
+  const requests = createPanelRequests(engine, {
+    sends: (active) => snapshots.push(active.map((item) => ({ send: item.send, permission: item.permission, cancelling: item.cancelling }))),
+  });
+  const sending = requests["packdeck.send"]({ id: mix.id, agent: "antigravity", request: shown.sha256!, text: "Only testing skills", send: "s-live" });
+  t.after(async () => {
+    requests["packdeck.send.cancel"]({ send: "s-live" });
+    await sending.catch(() => undefined);
+  });
+  await until(() => requests["packdeck.send.list"]()[0]?.permission !== null);
+
+  const listed = requests["packdeck.send.list"]();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].send, "s-live");
+  assert.equal(listed[0].target, mix.id);
+  assert.equal(listed[0].scope, "draft");
+  assert.equal(listed[0].label, "Antigravity");
+  assert.equal(listed[0].request, shown.sha256);
+  assert.equal(listed[0].reply, '{"selection":["S1"],');
+  assert.equal(listed[0].permission?.title, "Write file");
+  assert.equal(listed[0].permission?.detail, "path: a");
+
+  const statusWhileRunning = requests["packdeck.send.status"]({ send: "s-live", since: listed[0].end });
+  assert.equal(statusWhileRunning.running, true);
+  assert.equal(statusWhileRunning.cancelling, false);
+  assert.equal(statusWhileRunning.permission?.title, "Write file");
+
+  assert.deepEqual(requests["packdeck.send.permission"]({ send: "s-live", number: listed[0].permission!.number, option: "yes" }), { answered: true });
+  await sending;
+
+  assert.deepEqual(requests["packdeck.send.list"](), []);
+  const statusAfter = requests["packdeck.send.status"]({ send: "s-live", since: listed[0].end });
+  assert.equal(statusAfter.running, false);
+  assert.deepEqual(statusAfter.outcome, { status: "checked", label: "Antigravity" });
+  assert.deepEqual(snapshots, [
+    [{ send: "s-live", permission: null, cancelling: false }],
+    [{ send: "s-live", permission: { number: 1, title: "Write file" }, cancelling: false }],
+    [{ send: "s-live", permission: null, cancelling: false }],
+    [],
+  ]);
+  assert.deepEqual(entries().find((entry) => entry.permissionAnswer)?.permissionAnswer, { outcome: { outcome: "selected", optionId: "yes" } });
+
+  write({ asks: [{ title: "Run tool", kind: "execute", rawInput: { command: "pwd" } }] });
+  const mix2 = engine.stageMix("Testing mix 2", ["Source"]);
+  const shown2 = engine.draftRequest(mix2.id, "Only testing skills") as { sha256: string };
+  const cancelledSend = requests["packdeck.send"]({ id: mix2.id, agent: "antigravity", request: shown2.sha256, text: "Only testing skills", send: "s-cancel" });
+  t.after(async () => {
+    requests["packdeck.send.cancel"]({ send: "s-cancel" });
+    await cancelledSend.catch(() => undefined);
+  });
+  const settled = assert.rejects(cancelledSend, /Send cancelled/);
+  await until(() => requests["packdeck.send.list"]()[0]?.permission !== null);
+  assert.deepEqual(requests["packdeck.send.cancel"]({ send: "s-cancel" }), { cancelled: true });
+  await settled;
+  assert.deepEqual(requests["packdeck.send.list"](), []);
+  assert.deepEqual(requests["packdeck.send.status"]({ send: "s-cancel" }).outcome, { status: "cancelled" });
 });
 
 test("a signed-out program and an unfinished or oversized reply are refused after one start and at most one prompt", async (t) => {
