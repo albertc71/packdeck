@@ -7095,20 +7095,17 @@ export function piExtensionMatches(entry: string, targetPath: string, piHome: st
   return false;
 }
 
-// Native Antigravity hook group toggle: edits ~/.gemini/config/hooks.json "<groupName>.enabled" through
-// Packdeck's journaled settings transaction so packdeck restore puts back the exact original state.
-export function editAntigravityHookGroup(
-  home: string,
-  options: ApplyOptions,
-  groupName: string,
-  enabled: boolean,
-): { changed: boolean; effects: string[] } {
-  const file = path.join(options.homes.gemini, "hooks.json");
-  assertGrokSettingsProtected(options, [file]);
-  return settingsTransaction(home, options, (writeOptions) => {
-    const state = loadState(home);
-    let changed = false;
-    const place = editOwned(home, state, file, writeOptions, (text, resolved) => {
+// A hook its agent can switch off itself, by the name that agent gives it: a group of Antigravity's hooks.json, a line of
+// Grok's disabled-hooks or the path of a Pi extension.
+export interface NativeHook { agent: "antigravity" | "grok" | "pi"; name: string }
+
+type NativeHookEdit = (state: StateFile, text: string, place: string, name: string, enabled: boolean, homes: Homes) => string;
+
+// Each edit is journaled so packdeck restore puts back the exact original state.
+const NATIVE_HOOKS: Record<NativeHook["agent"], { file: (homes: Homes) => string; edit: NativeHookEdit }> = {
+  antigravity: {
+    file: (homes) => path.join(homes.gemini, "hooks.json"),
+    edit(state, text, place, groupName, enabled) {
       if (text.trim() === "") throw new PackdeckError(`Antigravity hooks.json does not contain hook group ${groupName}`);
       const parsed = JSON.parse(text) as unknown;
       if (!isRecord(parsed) || !isRecord(parsed[groupName])) {
@@ -7116,77 +7113,95 @@ export function editAntigravityHookGroup(
       }
       const pointer = `jsonu:${encodeURIComponent(groupName)}/enabled`;
       const current = jsonBefore(text, [groupName], "enabled");
-      const currentEnabled = current !== "false";
-      if (currentEnabled === enabled) return text;
-      changed = true;
-      const book = journal(state, resolved);
-      const existing = book.entries.find((entry) => entry.pointer === pointer);
+      if ((current !== "false") === enabled) return text;
       if (!enabled) {
-        remember(state, resolved, pointer, current, "false");
+        remember(state, place, pointer, current, "false");
         return setJsonKey(text, [groupName], "enabled", false);
       }
+      const book = journal(state, place);
+      const existing = book.entries.find((entry) => entry.pointer === pointer);
       if (existing && existing.before === "absent") {
         book.entries = book.entries.filter((entry) => entry !== existing);
         return setJsonKey(text, [groupName], "enabled", undefined);
       }
-      remember(state, resolved, pointer, current, "true");
+      remember(state, place, pointer, current, "true");
       return setJsonKey(text, [groupName], "enabled", true);
-    });
-    return { changed, effects: changed ? settingsReloads(options.homes, [place]) : [] };
-  });
+    },
+  },
+  grok: {
+    file: (homes) => path.join(homes.grok, "disabled-hooks"),
+    edit(state, text, place, grokHookName, enabled) {
+      if (!grokHookName || /[\r\n]/.test(grokHookName)) throw new PackdeckError(`invalid Grok hook name: ${grokHookName}`);
+      const present = text.split(/\r?\n/).some((line) => line.trim() === grokHookName);
+      if (present !== enabled) return text;
+      const pointer = `line:${encodeURIComponent(grokHookName)}`;
+      const [before, after] = present ? ["present", "absent"] : ["absent", "present"];
+      const book = journal(state, place);
+      const existing = book.entries.find((entry) => entry.pointer === pointer);
+      if (existing && existing.before === after) book.entries = book.entries.filter((entry) => entry !== existing);
+      else remember(state, place, pointer, before, after);
+      return editPlainLineList(text, enabled ? [] : [grokHookName], enabled ? [grokHookName] : []);
+    },
+  },
+  pi: {
+    file: (homes) => path.join(resolveHarnessHomes(homes).pi, "settings.json"),
+    edit(state, text, place, extensionPath, enabled, homes) {
+      if (text.trim() !== "") {
+        const parsed = JSON.parse(text) as unknown;
+        if (!isRecord(parsed)) throw new PackdeckError("Pi settings.json is not a JSON object");
+        if (parsed.extensions !== undefined && !Array.isArray(parsed.extensions)) {
+          throw new PackdeckError("Pi settings.json extensions field is not an array");
+        }
+      }
+      // An extension is switched off as Pi's skills are, by an entry of its path after a "-".
+      const piHome = resolveHarnessHomes(homes).pi;
+      const spelled = jsonArray(text, [], "extensions").filter((entry) => entry.startsWith("-") && piExtensionMatches(entry, extensionPath, piHome));
+      if ((spelled.length === 0) === enabled) return text;
+      const own = `-${extensionPath}`;
+      return rememberJsonArray(state, place, text, [], "extensions", enabled ? [] : [own], enabled ? [...new Set([own, ...spelled])] : [], true);
+    },
+  },
+};
+
+// Throws where switchNativeHooks would refuse this hook, and writes nothing.
+export function checkNativeHook(home: string, options: ApplyOptions, { agent, name }: NativeHook, enabled: boolean): void {
+  const { file, edit } = NATIVE_HOOKS[agent];
+  assertGrokSettingsProtected(options, [file(options.homes)]);
+  const place = draftSettings(options).edit(file(options.homes), (text, at) => edit(loadState(home), text, at, name, enabled, options.homes));
+  assertPlainWritableSettingsTarget(place, fs.lstatSync(place, { throwIfNoEntry: false }));
 }
 
-// Native Grok Build hook disable list toggle: edits ~/.grok/disabled-hooks line-by-line, preserving
-// user lines and comments, with full state.json journaling for packdeck restore.
-export function editGrokDisabledHook(
-  home: string,
-  options: ApplyOptions,
-  grokHookName: string,
-  disable: boolean,
-): { changed: boolean; effects: string[] } {
-  if (!grokHookName || /[\r\n]/.test(grokHookName)) {
-    throw new PackdeckError(`invalid Grok hook name: ${grokHookName}`);
-  }
-  const file = path.join(options.homes.grok, "disabled-hooks");
-  assertGrokSettingsProtected(options, [file]);
+// All of a file's hooks go in one write and all the files in one transaction, so a failure or a hand edit made meanwhile
+// refuses them together and cannot leave some switched.
+export function switchNativeHooks(home: string, options: ApplyOptions, hooks: NativeHook[], enabled: boolean): { changed: boolean; effects: string[] } {
+  const agents = [...new Set(hooks.map(({ agent }) => agent))];
+  assertGrokSettingsProtected(options, agents.map((agent) => NATIVE_HOOKS[agent].file(options.homes)));
   return settingsTransaction(home, options, (writeOptions) => {
     const state = loadState(home);
-    let changed = false;
-    let removed = false;
-    const place = editOwned(home, state, file, writeOptions, (text, resolved) => {
-      const present = text.split(/\r?\n/).some((line) => line.trim() === grokHookName);
-      if (present === disable) {
-        return text;
+    const effects = new Set<string>();
+    let any = false;
+    for (const agent of agents) {
+      const { file, edit } = NATIVE_HOOKS[agent];
+      let changed = false;
+      let removed = false;
+      const place = editOwned(home, state, file(options.homes), writeOptions, (text, at) => {
+        const next = hooks.filter((hook) => hook.agent === agent).reduce((so, { name }) => edit(state, so, at, name, enabled, options.homes), text);
+        changed = next !== text;
+        return next;
+      }, undefined, undefined, (next, at) => {
+        const book = state.files[bookKey(at)];
+        removed = agent === "grok" && changed && enabled && Boolean(book?.created) && book!.entries.length === 0 && !next.trim();
+        return removed;
+      });
+      if (removed) {
+        delete state.files[bookKey(place)];
+        saveState(home, state);
       }
-      changed = true;
-      const pointer = `line:${encodeURIComponent(grokHookName)}`;
-      const before = present ? "present" : "absent";
-      const book = journal(state, resolved);
-      const existing = book.entries.find((entry) => entry.pointer === pointer);
-      if (disable) {
-        if (existing && existing.before === "present") {
-          book.entries = book.entries.filter((entry) => entry !== existing);
-        } else {
-          remember(state, resolved, pointer, before, "present");
-        }
-        return editPlainLineList(text, [grokHookName], []);
-      }
-      if (existing && existing.before === "absent") {
-        book.entries = book.entries.filter((entry) => entry !== existing);
-      } else {
-        remember(state, resolved, pointer, before, "absent");
-      }
-      return editPlainLineList(text, [], [grokHookName]);
-    }, undefined, undefined, (next, resolved) => {
-      const book = state.files[bookKey(resolved)];
-      removed = changed && !disable && Boolean(book?.created) && book!.entries.length === 0 && !next.trim();
-      return removed;
-    });
-    if (removed) {
-      delete state.files[bookKey(place)];
-      saveState(home, state);
+      if (!changed) continue;
+      any = true;
+      for (const line of agent === "grok" ? [GROK_EFFECT] : settingsReloads(options.homes, [place])) effects.add(line);
     }
-    return { changed, effects: changed ? [GROK_EFFECT] : [] };
+    return { changed: any, effects: [...effects] };
   });
 }
 
@@ -7254,42 +7269,5 @@ export function editGrokSubagentToggles(
       return next;
     });
     return { changed, effects: changed ? [GROK_EFFECT] : [] };
-  });
-}
-
-// Native Pi extension toggle: adds or removes "-<path>" in ~/.pi/agent/settings.json "extensions",
-// mirroring Pi's skills exclusion format and journaling with jarrayu: for packdeck restore.
-export function editPiExtensionToggle(
-  home: string,
-  options: ApplyOptions,
-  extensionPath: string,
-  enabled: boolean,
-): { changed: boolean; effects: string[] } {
-  const piHome = resolveHarnessHomes(options.homes).pi;
-  const file = path.join(piHome, "settings.json");
-  assertGrokSettingsProtected(options, [file]);
-  return settingsTransaction(home, options, (writeOptions) => {
-    const state = loadState(home);
-    let changed = false;
-    const place = editOwned(home, state, file, writeOptions, (text, resolved) => {
-      if (text.trim() !== "") {
-        const parsed = JSON.parse(text) as unknown;
-        if (!isRecord(parsed)) throw new PackdeckError("Pi settings.json is not a JSON object");
-        if (parsed.extensions !== undefined && !Array.isArray(parsed.extensions)) {
-          throw new PackdeckError("Pi settings.json extensions field is not an array");
-        }
-      }
-      const entries = jsonArray(text, [], "extensions");
-      const spelled = entries.filter((entry) => entry.startsWith("-") && piExtensionMatches(entry, extensionPath, piHome));
-      const currentEnabled = spelled.length === 0;
-      if (currentEnabled === enabled) return text;
-      changed = true;
-      if (!enabled) {
-        return rememberJsonArray(state, resolved, text, [], "extensions", [`-${extensionPath}`], [], true);
-      }
-      const remove = [...new Set([`-${extensionPath}`, ...spelled])];
-      return rememberJsonArray(state, resolved, text, [], "extensions", [], remove, true);
-    });
-    return { changed, effects: changed ? settingsReloads(options.homes, [place]) : [] };
   });
 }

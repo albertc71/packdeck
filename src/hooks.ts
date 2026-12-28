@@ -1,19 +1,19 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { loadApprovals } from "./approvals.ts";
+import { loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import {
   activeCopies,
   applyAfterHookSwitch,
   PARTS_RECORD,
   placesOf,
-  editAntigravityHookGroup,
-  editGrokDisabledHook,
-  editPiExtensionToggle,
+  checkNativeHook,
   piExtensionMatches,
   settingsPlace,
   settingsReloads,
+  switchNativeHooks,
   type ApplyOptions,
+  type NativeHook,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
 import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
@@ -49,11 +49,12 @@ import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome }
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
+import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
   ApplyReport,
@@ -129,6 +130,40 @@ function safeRealPath(target: string): string | null {
   } catch {
     return null;
   }
+}
+
+// The places opening a file goes through: every folder on the way and the file, and the same for where each link leads. A
+// link that leads nowhere is followed too, since switching a hook on can put back what it leads to.
+function linkPlaces(file: string): string[] {
+  const places: string[] = [];
+  let folder = "";
+  let rest: string[] = [];
+  const goTo = (target: string) => {
+    folder = path.parse(target).root;
+    rest = [...target.slice(folder.length).split(path.sep), ...rest];
+  };
+  goTo(path.resolve(file));
+  for (let links = 0; rest.length > 0;) {
+    const place = path.join(folder, rest.shift()!);
+    let link: string | null = null;
+    try {
+      link = fs.readlinkSync(place);
+    } catch {
+      // Not a link, or not there.
+    }
+    if (link !== null && links++ < 40) {
+      places.push(place);
+      goTo(path.resolve(folder, link));
+    } else {
+      try {
+        folder = fs.realpathSync.native(place);
+      } catch {
+        folder = place;
+      }
+      places.push(folder);
+    }
+  }
+  return places;
 }
 
 function safeReadText(filePath: string, settings = false): string | null {
@@ -718,47 +753,32 @@ function reinsertInlineTomlHook(currentText: string, entry: StashedHookEntry): s
   return `${trimmed}${nl}${nl}${block}${nl}`;
 }
 
-export function stashInlineHook(
-  home: string,
-  hook: HookRecord,
-  allowRoots: string[],
-  beforeWrite?: (file: string) => void,
-): StashedHookEntry {
+// The text of a settings file without one hook, and the record that can put it back. place is the file's resolved path.
+function takeHookOut(hook: HookRecord, place: string, beforeText: string): { text: string; entry: StashedHookEntry } {
   if (hook.storage !== "inline-json" && hook.storage !== "inline-toml") {
     throw new PackdeckError(`hook ${hook.id} is not an inline JSON or TOML hook`);
   }
-  const place = settingsPlace(hook.sourceFile, allowRoots);
-  if (!fs.existsSync(place)) {
-    throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`);
-  }
-  const beforeText = fs.readFileSync(place, "utf8");
-  const beforeSha = sha256Text(beforeText);
-  const format = hook.storage === "inline-toml" ? "toml" : "json";
-
-  let afterText: string;
-  let stashEntry: StashedHookEntry;
-
-  if (format === "json") {
-    const edited = removeInlineJsonHook(beforeText, place, hook);
-    afterText = edited.afterText;
-    stashEntry = {
+  const json = hook.storage === "inline-json" ? removeInlineJsonHook(beforeText, place, hook) : null;
+  const toml = json ? null : removeInlineTomlHook(beforeText, hook);
+  const text = (json ?? toml!).afterText;
+  return {
+    text,
+    entry: {
       id: hook.id,
-      harness: hook.harnesses[0] ?? "claude",
+      harness: hook.harnesses[0] ?? (json ? "claude" : "kimi"),
       harnesses: [...hook.harnesses],
       rootId: hook.rootId,
       sourceFile: place,
-      format: "json",
+      format: json ? "json" : "toml",
       event: hook.rawEvent ?? hook.event,
       matcher: hook.matcher,
-      entryJson: edited.entryJson,
+      ...(json ? { entryJson: json.entryJson } : {}),
       groupIndex: hook.groupIndex,
       hookIndex: hook.hookIndex,
-      removedGroup: edited.removedGroup,
-      removedEvent: edited.removedEvent,
-      removedHooksContainer: edited.removedHooksContainer,
-      ...(hook.flatEntry ? { flatEntry: true } : {}),
-      beforeFileSha256: beforeSha,
-      afterFileSha256: sha256Text(afterText),
+      ...(json ? { removedGroup: json.removedGroup, removedEvent: json.removedEvent, removedHooksContainer: json.removedHooksContainer } : { tomlBlock: toml!.tomlBlock }),
+      ...(json && hook.flatEntry ? { flatEntry: true } : {}),
+      beforeFileSha256: sha256Text(beforeText),
+      afterFileSha256: sha256Text(text),
       beforeFileText: beforeText,
       stashedAt: new Date().toISOString(),
       hookSnapshot: {
@@ -772,67 +792,93 @@ export function stashInlineHook(
         ...(hook.failClosed !== undefined ? { failClosed: hook.failClosed } : {}),
         ...(hook.env !== undefined ? { env: hook.env } : {}),
         // Persist only group-level facts entryJson cannot recover; handler conditions are re-derived on scan.
-        ...(edited.groupConditions.length ? { groupConditions: edited.groupConditions } : {}),
+        ...(json?.groupConditions.length ? { groupConditions: json.groupConditions } : {}),
       },
-    };
-  } else {
-    const edited = removeInlineTomlHook(beforeText, hook);
-    afterText = edited.afterText;
-    stashEntry = {
-      id: hook.id,
-      harness: hook.harnesses[0] ?? "kimi",
-      harnesses: [...hook.harnesses],
-      rootId: hook.rootId,
-      sourceFile: place,
-      format: "toml",
-      event: hook.rawEvent ?? hook.event,
-      matcher: hook.matcher,
-      groupIndex: hook.groupIndex,
-      hookIndex: hook.hookIndex,
-      tomlBlock: edited.tomlBlock,
-      beforeFileSha256: beforeSha,
-      afterFileSha256: sha256Text(afterText),
-      beforeFileText: beforeText,
-      stashedAt: new Date().toISOString(),
-      hookSnapshot: {
-        name: hook.name,
-        kind: hook.kind,
-        ...(hook.command !== undefined ? { command: hook.command } : {}),
-        ...(hook.argv !== undefined ? { argv: hook.argv } : {}),
-        ...(hook.explicitArgv ? { explicitArgv: true } : {}),
-        ...(hook.url !== undefined ? { url: hook.url } : {}),
-        ...(hook.timeout !== undefined ? { timeout: hook.timeout } : {}),
-        ...(hook.failClosed !== undefined ? { failClosed: hook.failClosed } : {}),
-        ...(hook.env !== undefined ? { env: hook.env } : {}),
-      },
-    };
-  }
+    },
+  };
+}
 
-  // Persist the stash record BEFORE mutating the source config so a crash never loses the hook.
-  const previous = loadStashedHooks(home);
-  const updated = [...previous.filter((item) => item.id !== stashEntry.id), stashEntry];
-  saveStashedHooks(home, updated);
+// The text of a settings file with one stashed hook back in it.
+function putHookBack(entry: StashedHookEntry, currentText: string | null): string {
+  if (currentText !== null && sha256Text(currentText) === entry.afterFileSha256 && entry.beforeFileText !== undefined) return entry.beforeFileText;
+  return (entry.format === "json" ? reinsertInlineJsonHook : reinsertInlineTomlHook)(currentText ?? "", entry);
+}
 
-  try {
-    beforeWrite?.(place);
+// The hooks one settings file is switched by, in one write however many they are. place is where sourceFile leads, and
+// text what it held and will hold, null for no file.
+interface StashSwitch {
+  sourceFile: string;
+  place: string;
+  text: [before: string | null, after: string | null];
+  entries: StashedHookEntry[];
+  enabled: boolean;
+}
+
+// Writes the file and the records of its stashed hooks, and gives what puts both back. A record is saved before its hook
+// leaves the file and dropped only once the hook is back, so a crash never loses it.
+function writeStashSwitch(home: string, { sourceFile, place, text, entries, enabled }: StashSwitch, allowRoots: string[], beforeWrite?: (file: string) => void): () => void {
+  const write = ([before, after]: StashSwitch["text"]) => {
     const checkUnchanged = () => {
-      const checkedPlace = settingsPlace(hook.sourceFile, allowRoots);
-      if (checkedPlace !== place) {
+      if (settingsPlace(sourceFile, allowRoots) !== place) {
         throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
       }
       const now = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
-      if (now !== beforeText) {
+      if (now !== before) {
         throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`);
       }
     };
-    atomicWriteSettings(place, afterText, { confirm: checkUnchanged });
-  } catch (error) {
-    // Source file was never updated (or failed atomically), so roll back disabled-hooks.json.
-    saveStashedHooks(home, previous);
-    throw error;
-  }
+    if (after === null) {
+      checkUnchanged();
+      fs.rmSync(place);
+      return;
+    }
+    fs.mkdirSync(path.dirname(place), { recursive: true });
+    atomicWriteSettings(place, after, { confirm: checkUnchanged });
+  };
+  const file = path.join(home, STASH_FILE);
+  const recorded = fs.existsSync(file);
+  const save = (records: StashedHookEntry[]) => {
+    if (recorded || records.length) saveStashedHooks(home, records);
+    else fs.rmSync(file, { force: true });
+  };
+  const swap = (off: boolean, text: StashSwitch["text"], before: StashedHookEntry[], after: StashedHookEntry[]) => {
+    if (off) save(after);
+    try {
+      write(text);
+    } catch (error) {
+      if (off) save(before);
+      throw error;
+    }
+    if (off) return;
+    try {
+      save(after);
+    } catch (error) {
+      write([text[1], text[0]]);
+      throw error;
+    }
+  };
+  const before = loadStashedHooks(home);
+  const others = before.filter((item) => !entries.some(({ id }) => id === item.id));
+  const after = enabled ? others : [...others, ...entries];
+  beforeWrite?.(place);
+  swap(!enabled, text, before, after);
+  return () => swap(enabled, [text[1], text[0]], after, before);
+}
 
-  return stashEntry;
+export function stashInlineHook(
+  home: string,
+  hook: HookRecord,
+  allowRoots: string[],
+  beforeWrite?: (file: string) => void,
+): StashedHookEntry {
+  const place = settingsPlace(hook.sourceFile, allowRoots);
+  if (!fs.existsSync(place)) {
+    throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`);
+  }
+  const beforeText = fs.readFileSync(place, "utf8");
+  const { text, entry } = takeHookOut(hook, place, beforeText);
+  writeStashSwitch(home, { sourceFile: hook.sourceFile, place, text: [beforeText, text], entries: [entry], enabled: false }, allowRoots, beforeWrite);
+  return entry;
 }
 
 export function unstashInlineHook(
@@ -841,39 +887,13 @@ export function unstashInlineHook(
   allowRoots: string[],
   beforeWrite?: (file: string) => void,
 ): StashedHookEntry {
-  const all = loadStashedHooks(home);
-  const entry = all.find((item) => item.id === id);
+  const entry = loadStashedHooks(home).find((item) => item.id === id);
   if (!entry) throw new PackdeckError(`no stashed hook found for ${id}`);
 
   refuseLeftOut(entry.sourceFile);
   const place = settingsPlace(entry.sourceFile, allowRoots);
-  const existed = fs.existsSync(place);
-  const currentText = existed ? fs.readFileSync(place, "utf8") : "";
-
-  let nextText: string;
-  if (existed && sha256Text(currentText) === entry.afterFileSha256 && entry.beforeFileText !== undefined) {
-    nextText = entry.beforeFileText;
-  } else if (entry.format === "json") {
-    nextText = reinsertInlineJsonHook(currentText, entry);
-  } else {
-    nextText = reinsertInlineTomlHook(currentText, entry);
-  }
-
-  beforeWrite?.(place);
-  fs.mkdirSync(path.dirname(place), { recursive: true });
-  const checkUnchanged = () => {
-    const checkedPlace = settingsPlace(entry.sourceFile, allowRoots);
-    if (checkedPlace !== place) {
-      throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
-    }
-    const now = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : "";
-    if (now !== currentText) {
-      throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`);
-    }
-  };
-  // Write the restored source file FIRST, then remove the stash record so a crash never drops recovery data.
-  atomicWriteSettings(place, nextText, { confirm: checkUnchanged });
-  saveStashedHooks(home, all.filter((item) => item.id !== id));
+  const currentText = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
+  writeStashSwitch(home, { sourceFile: entry.sourceFile, place, text: [currentText, putHookBack(entry, currentText)], entries: [entry], enabled: true }, allowRoots, beforeWrite);
   return entry;
 }
 
@@ -936,6 +956,7 @@ function scanStandardJsonHookFile(
     records: HookRecord[] | FoundCommands;
   },
 ): void {
+  noteReaders(opts.records, filePath, opts.harnesses);
   const settings = opts.rootId === "claude" && opts.storage === "inline-json";
   const text = safeReadText(filePath, settings);
   if (!text) return;
@@ -1094,6 +1115,7 @@ function scanAntigravityHooksJson(
   reservedIds: ReadonlySet<string>,
   records: HookRecord[] | FoundCommands,
 ): void {
+  noteReaders(records, filePath, ["antigravity"]);
   const text = safeReadText(filePath);
   if (!text) return;
   const parsed = parseJsonOrJsonc(text);
@@ -1215,6 +1237,7 @@ function scanTomlHookFile(
     records: HookRecord[] | FoundCommands;
   },
 ): void {
+  noteReaders(opts.records, filePath, [opts.harness]);
   const text = safeReadText(filePath, true);
   if (!text) return;
   const parsed = settingsRead(filePath, () => parseTomlHooks(text), () => []);
@@ -1284,6 +1307,7 @@ function scanTomlHookFile(
       state = {
         harness: opts.harness,
         status: "on",
+        ...(item.canSpliceBlock ? {} : { detail: "One of several hooks in one inline TOML array; edit by hand to switch it alone" }),
         canToggle: item.canSpliceBlock,
         mode: item.canSpliceBlock ? "stash" : "read-only",
       };
@@ -1338,6 +1362,7 @@ function scanStandaloneHookDirectory(
     unopened: DiscoverOptions["unopened"];
   },
 ): void {
+  noteReaders(opts.records, dir, opts.harnesses, true);
   for (const entry of folderEntries(dir, opts.unopened)) {
     if (entry.name.startsWith(".")) continue;
     const full = path.join(dir, entry.name);
@@ -1415,13 +1440,15 @@ function scanStandaloneHookDirectory(
   }
 }
 
-function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[], unopened: DiscoverOptions["unopened"]): void {
+function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[] | FoundCommands, unopened: DiscoverOptions["unopened"]): void {
   const extDir = path.join(piHome, "extensions");
+  noteReaders(records, extDir, ["pi"], true);
   const entries = folderEntries(extDir, unopened);
   if (entries.length === 0) return;
   const exclusions = readPiExtensionExclusions(piHome);
   const piSettingsFile = path.join(piHome, "settings.json");
   const addExt = (targetPath: string, displayName: string): void => {
+    if (!Array.isArray(records)) return;
     let bytes: Buffer;
     try {
       const stat = fs.statSync(targetPath);
@@ -1472,6 +1499,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
     }
     if (stat.isDirectory()) {
       const pkgFile = path.join(full, "package.json");
+      noteReaders(records, pkgFile, ["pi"]);
       let handledByPkg = false;
       const pkgText = safeReadText(pkgFile);
       if (pkgText) {
@@ -1482,6 +1510,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
               if (typeof rel !== "string") continue;
               const resolved = path.resolve(full, rel);
               if (!insideRoot(resolved, [full])) continue;
+              noteReaders(records, resolved, ["pi"]);
               if (fs.existsSync(resolved)) {
                 addExt(resolved, pkg.name ? `${pkg.name} (${path.basename(resolved)})` : `${entry.name}/${path.basename(resolved)}`);
                 handledByPkg = true;
@@ -1498,6 +1527,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
       if (!handledByPkg) {
         for (const candidate of ["index.ts", "index.js"]) {
           const idx = path.join(full, candidate);
+          noteReaders(records, idx, ["pi"]);
           if (fs.existsSync(idx)) {
             addExt(idx, entry.name);
             break;
@@ -1508,8 +1538,9 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
   }
 }
 
-function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopened: DiscoverOptions["unopened"]): void {
+function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[] | FoundCommands, unopened: DiscoverOptions["unopened"]): void {
   const pluginDir = path.join(opencodeHome, "plugins");
+  noteReaders(records, pluginDir, ["opencode"], true);
   for (const entry of folderEntries(pluginDir, unopened)) {
     if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
     const full = path.join(pluginDir, entry.name);
@@ -1522,12 +1553,16 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
     }
     let sourceFile = full;
     if (stat.isDirectory()) {
-      const idx = ["index.ts", "index.js"].map((f) => path.join(full, f)).find((f) => fs.existsSync(f));
+      const idx = ["index.ts", "index.js"].map((f) => path.join(full, f)).find((f) => {
+        noteReaders(records, f, ["opencode"]);
+        return fs.existsSync(f);
+      });
       if (!idx) continue;
       sourceFile = idx;
     } else if (!EXTENSION_FILE.test(entry.name)) {
       continue;
     }
+    if (!Array.isArray(records)) continue;
     let bytes: Buffer;
     try {
       const fileStat = fs.statSync(sourceFile);
@@ -2130,6 +2165,66 @@ type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv
 class FoundCommands {
   readonly inSettings: FoundCommand[] = [];
   readonly scriptFiles: string[] = [];
+  readonly readBy?: HookReaders[];
+
+  constructor(readBy?: HookReaders[]) {
+    this.readBy = readBy;
+  }
+}
+
+// The agents that read one settings or extension file, or a folder whose entries are hooks, now, whether or not it is there.
+// places: what they go through to open the file, or the folder and each link in it. folder: where the folder really is,
+// since a hook that is switched off is no longer an entry in it.
+interface HookReaders {
+  agents: HarnessId[];
+  places: string[];
+  folder?: string;
+}
+
+function noteReaders(records: HookRecord[] | FoundCommands, at: string, agents: HarnessId[], folder = false): void {
+  if (Array.isArray(records) || !records.readBy) return;
+  const places = linkPlaces(at);
+  records.readBy.push(folder ? { agents, places: [...places, ...linksIn(at).flatMap(linkPlaces)], folder: places.at(-1) } : { agents, places });
+}
+
+function hookReaders(homes: Homes, home: string): HookReaders[] {
+  const readBy: HookReaders[] = [];
+  scanInstalledHooks(homes, home, new FoundCommands(readBy));
+  return readBy;
+}
+
+const hookAgentList = new Intl.ListFormat("en-GB");
+
+// Windows and macOS open one file under any letter case, and the file system cannot give the real name of a hook that is
+// switched off. On a volume there that does tell cases apart, the worst this does is refuse a switch.
+function sameSpelling(place: string): string {
+  return process.platform === "win32" || process.platform === "darwin" ? place.normalize("NFC").toLowerCase() : place;
+}
+
+// Why this switch cannot be for one agent alone, or null when it can or changes nothing. The readers are looked up now:
+// a hook's saved record names only those of when it was switched off, and a link can lead another agent to the same file.
+// An agent's own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent alone.
+// Grok Build's could name a hook in another agent's file, but only by its position, so a later edit of that file would
+// switch a different hook.
+function sharedHookHarness(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): string | null {
+  const { mode } = hook.states.find((state) => state.harness === harness)!;
+  if (mode !== "stash" && mode !== "quarantine") return null;
+  if (enabled !== Boolean(hook.stashed || hook.quarantined)) return null;
+  const hookFolder = sameSpelling(linkPlaces(path.dirname(hook.sourceFile)).at(-1)!);
+  const place = path.join(hookFolder, sameSpelling(path.basename(hook.sourceFile)));
+  const agents = new Set(readBy.filter(({ places, folder }) => {
+    return (folder !== undefined && sameSpelling(folder) === hookFolder) || places.some((at) => insideRoot(sameSpelling(at), [place]));
+  }).flatMap(({ agents }) => agents));
+  if ([...agents].every((agent) => agent === harness)) return null;
+  return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.size === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
+}
+
+function linksIn(folder: string): string[] {
+  try {
+    return fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink() && !entry.name.startsWith(".")).map(({ name }) => path.join(folder, name));
+  } catch {
+    return [];
+  }
 }
 
 // What a refresh looks up for the hooks in the agents' settings and those Packdeck took out of them, to tell equal hooks
@@ -2187,6 +2282,8 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), undefined, homeScope);
   const allowManagedOnly = readAllowManagedHooksOnly(homes);
   const grokExists = isOpenFolder(homes.grok);
+  // The live watcher needs neither the plugins nor who reads the shared folder.
+  const wantsReaders = Array.isArray(records) || records.readBy !== undefined;
 
   const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && allowManagedOnly === false
     ? ["claude", "grok"]
@@ -2234,6 +2331,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   }
 
   const userReqFile = path.join(homes.grok, "requirements.toml");
+  noteReaders(records, userReqFile, ["grok"]);
   const userReqText = safeReadText(userReqFile, true);
   if (userReqText) {
     const signed = isSignedUserRequirements(homes.grok, userReqFile, userReqText);
@@ -2333,7 +2431,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
-  if (Array.isArray(records)) scanPiExtensions(resolved.pi, state, records, unopened);
+  if (wantsReaders) scanPiExtensions(resolved.pi, state, records, unopened);
 
   scanStandardJsonHookFile(path.join(resolved.copilot, "hooks.json"), {
     rootId: "copilot",
@@ -2400,7 +2498,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       records,
     });
   }
-  if (Array.isArray(records)) scanOpenCodePlugins(resolved.opencode, records, unopened);
+  if (wantsReaders) scanOpenCodePlugins(resolved.opencode, records, unopened);
 
   const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && allowManagedOnly === false
     ? ["cursor", "grok"]
@@ -2429,7 +2527,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
-  const sharedHarnesses = Array.isArray(records) ? sharedFolderAgents(homes) : [];
+  const sharedHarnesses = wantsReaders ? sharedFolderAgents(homes) : [];
   scanStandardJsonHookFile(path.join(resolved.agents, "hooks.json"), {
     rootId: "agents",
     packId: "installed:agents",
@@ -2490,8 +2588,39 @@ function withProfiles(home: string, options: ApplyOptions, effects: string[]): P
   return { effects: [...new Set([...effects, ...after.effects])], commands: after.commands };
 }
 
-function libraryHookHarnessError(id: string, harness: HarnessId): PackdeckError {
-  return new PackdeckError(`library hook ${id} has one yes for every agent, so it cannot be switched for ${harness} alone; nothing was changed`);
+const libraryHookHarness = (id: string, harness: HarnessId) => `library hook ${id} has one yes for every agent, so it cannot be switched for ${harness} alone`;
+const libraryHookNeedsYes = ({ id, approvalHash }: HookRecord) =>
+  `library hook ${id} requires explicit hash-bound approval (hash ${approvalHash}); approve it in a terminal with packdeck parts allow ${id} or via packdeck.part.allow`;
+
+function nativeHook(hook: HookRecord, harness: HarnessId): NativeHook {
+  if (hook.groupName && harness === "antigravity") return { agent: harness, name: hook.groupName };
+  if (hook.grokHookName && harness === "grok") return { agent: harness, name: hook.grokHookName };
+  if (harness === "pi" && hook.storage === "extension") return { agent: harness, name: hook.sourceFile };
+  throw new PackdeckError(`unsupported native toggle for hook ${hook.id}`);
+}
+
+function hookMove(hook: HookRecord): QuarantineEntityInput {
+  return {
+    entityKind: "hook",
+    id: hook.id,
+    harness: hook.harnesses[0],
+    harnesses: [...hook.harnesses],
+    rootId: hook.rootId,
+    packId: hook.packId,
+    relativePath: hook.relativePath,
+    name: hook.name,
+    targetPath: hook.sourceFile,
+    metadata: {
+      hookKind: hook.kind,
+      event: hook.event,
+      matcher: hook.matcher,
+      command: hook.command,
+      argv: hook.argv,
+      url: hook.url,
+      timeout: hook.timeout,
+      failClosed: hook.failClosed,
+    },
+  };
 }
 
 function switchHook(
@@ -2505,6 +2634,9 @@ function switchHook(
     denyPart: (partId: string) => { effects: string[] };
     approvalHash?: string;
   },
+  // For a command, which must not switch a hook for an agent it did not name. The app's main switch for a hook names its
+  // first agent and means all of them.
+  mode?: "named",
 ): HookToggleResult {
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
@@ -2520,7 +2652,7 @@ function switchHook(
   if (hook.sourceKind === "library") {
     // A library hook has one hash-bound yes across all agents; passing over a named agent would change every agent.
     if (harness !== undefined) {
-      throw libraryHookHarnessError(hook.id, harness);
+      throw new PackdeckError(`${libraryHookHarness(hook.id, harness)}; nothing was changed`);
     }
     if (enabled) {
       if (hook.refused) {
@@ -2530,9 +2662,7 @@ function switchHook(
         return { hook, changed: false, effects: [], notices: [] };
       }
       if (!libraryOps?.approvalHash) {
-        throw new PackdeckError(
-          `library hook ${hook.id} requires explicit hash-bound approval (hash ${hook.approvalHash}); approve it in a terminal with packdeck parts allow ${hook.id} or via packdeck.part.allow`,
-        );
+        throw new PackdeckError(libraryHookNeedsYes(hook));
       }
       if (libraryOps.approvalHash !== hook.approvalHash) {
         throw new PackdeckError(
@@ -2566,6 +2696,10 @@ function switchHook(
       targetState.detail ?? `hook ${hook.name} cannot be toggled for ${targetState.harness}`,
     );
   }
+  if (harness && mode === "named") {
+    const shared = sharedHookHarness(hookReaders(options.homes, home), hook, enabled, harness);
+    if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
+  }
 
   const allowRoots = options.allowRoots;
   let changed = false;
@@ -2573,21 +2707,7 @@ function switchHook(
   const notices: string[] = [];
 
   if (targetState.mode === "config" || targetState.mode === "disabled-hooks") {
-    if (hook.groupName && targetState.harness === "antigravity") {
-      const res = editAntigravityHookGroup(home, options, hook.groupName, enabled);
-      changed = res.changed;
-      effects = res.effects;
-    } else if (hook.grokHookName && targetState.harness === "grok") {
-      const res = editGrokDisabledHook(home, options, hook.grokHookName, !enabled);
-      changed = res.changed;
-      effects = res.effects;
-    } else if (targetState.harness === "pi" && hook.storage === "extension") {
-      const res = editPiExtensionToggle(home, options, hook.sourceFile, enabled);
-      changed = res.changed;
-      effects = res.effects;
-    } else {
-      throw new PackdeckError(`unsupported native toggle for hook ${hook.id}`);
-    }
+    ({ changed, effects } = switchNativeHooks(home, options, [nativeHook(hook, targetState.harness)], enabled));
   } else if (targetState.mode === "quarantine") {
     if (enabled) {
       const qEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "hook" && item.id === hook.id);
@@ -2602,31 +2722,7 @@ function switchHook(
       if (hook.quarantined) {
         return { hook, changed: false, effects: [], notices: [] };
       }
-      quarantineEntity(
-        home,
-        {
-          entityKind: "hook",
-          id: hook.id,
-          harness: hook.harnesses[0],
-          harnesses: [...hook.harnesses],
-          rootId: hook.rootId,
-          packId: hook.packId,
-          relativePath: hook.relativePath,
-          name: hook.name,
-          targetPath: hook.sourceFile,
-          metadata: {
-            hookKind: hook.kind,
-            event: hook.event,
-            matcher: hook.matcher,
-            command: hook.command,
-            argv: hook.argv,
-            url: hook.url,
-            timeout: hook.timeout,
-            failClosed: hook.failClosed,
-          },
-        },
-        allowRoots,
-      );
+      quarantineEntity(home, hookMove(hook), allowRoots);
       changed = true;
       effects = [...new Set(hook.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
     }
@@ -2668,7 +2764,7 @@ export function toggleHooksMany(
       if (item.harness === undefined) continue;
       const hook = hooks.find((candidate) => candidate.id === item.id);
       if (hook?.sourceKind === "library") {
-        throw libraryHookHarnessError(hook.id, item.harness);
+        throw new PackdeckError(`${libraryHookHarness(hook.id, item.harness)}; nothing was changed`);
       }
     }
   }
@@ -2699,6 +2795,174 @@ export function toggleHooksMany(
   }
   const settled = settle();
   return { hooks: scanHooks(options.homes, home), changed: done.some((item) => item.changed), ...settled };
+}
+
+// Takes these hooks out of one settings file or puts them back, in an order that keeps the place each of the others is
+// recorded at: out from the last to the first, and back in from the one taken out last. refuse is told each that cannot be.
+function stashSwitchOf(home: string, place: string, text: string | null, hooks: HookRecord[], enabled: boolean, refuse: (id: string, error: unknown) => void): StashSwitch {
+  const entries: StashedHookEntry[] = [];
+  let next = text;
+  if (enabled) {
+    for (const entry of loadStashedHooks(home).filter(({ id }) => hooks.some((hook) => hook.id === id)).reverse()) {
+      try {
+        next = putHookBack(entry, next);
+        entries.push(entry);
+      } catch (error) {
+        refuse(entry.id, error);
+      }
+    }
+  } else {
+    // Two agents whose folders are linked list one entry under two ids, and taking it out twice would take its neighbor.
+    const taken = new Map<string, string>();
+    const at = ({ rawEvent, event, groupIndex = 0, hookIndex = 0 }: HookRecord) => JSON.stringify([rawEvent ?? event, groupIndex, hookIndex]);
+    const order = (a: HookRecord, b: HookRecord) => (b.groupIndex ?? 0) - (a.groupIndex ?? 0) || (b.hookIndex ?? 0) - (a.hookIndex ?? 0);
+    for (const hook of [...hooks].sort(order)) {
+      try {
+        const same = taken.get(at(hook));
+        if (same) throw new PackdeckError(`it is the same entry of ${place} as ${same}; name only one of them`);
+        taken.set(at(hook), hook.id);
+        const out = takeHookOut(hook, place, next ?? "");
+        next = out.text;
+        entries.push(out.entry);
+      } catch (error) {
+        refuse(hook.id, error);
+      }
+    }
+  }
+  return { sourceFile: hooks[0].sourceFile, place, text: [text, next], entries, enabled };
+}
+
+// Throws when the list shows a hook as on only because the file that would switch it off could not be read, or when an
+// entry for its whole file still switches it off.
+function checkNativeHookIsOn(hook: HookRecord, { agent }: NativeHook, homes: Homes): void {
+  if (agent === "grok") {
+    const file = path.join(homes.grok, "disabled-hooks");
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (info && !info.isFile()) throw new PackdeckError(`${file} is not a plain file, so Packdeck cannot tell which hooks are off`);
+    if (info) fs.readFileSync(file);
+    const [, stem] = /^global\/([^:]*):/.exec(hook.grokHookName!) ?? [];
+    if (stem && isGrokHookDisabled(readGrokDisabledHookNames(homes.grok, homes.userHome), `global/${stem}`, stem)) {
+      throw new PackdeckError(`${file} also switches off its whole file, global/${stem}`);
+    }
+  } else if (agent === "pi") {
+    const file = path.join(resolveHarnessHomes(homes).pi, "settings.json");
+    if (fs.statSync(file, { throwIfNoEntry: false })) JSON.parse(fs.readFileSync(file, "utf8"));
+  }
+}
+
+// Unlike a selection in the app, a command names every id it expects the exit status to cover. Check them all under the
+// write lock before switching even the first one. refreshCopies writes the plugins and the agents' copies again without
+// the pack hooks whose yes was taken back; it never throws.
+export function switchNamedHooks(
+  home: string,
+  options: ApplyOptions,
+  ids: string[],
+  enabled: boolean,
+  harness: HarnessId | undefined,
+  refreshCopies: (kept: Approval[], withdrawn: Approval[]) => { effects: string[] },
+): { hooks: HookRecord[]; changed: boolean; effects: string[]; notices: string[]; commands?: ApplyReport["commands"] } {
+  const hooks = scanHooks(options.homes, home);
+  const approvals = loadApprovals(home);
+  const { allowRoots } = options;
+  const reasons: string[] = [];
+  const moves: SwitchStep[] = [];
+  const native: Array<{ id: string; hook: NativeHook }> = [];
+  const inline = new Map<string, { text: string | null; hooks: HookRecord[] }>();
+  const withdrawn = new Set<string>();
+  const moved: HookRecord[] = [];
+  const readBy = harness ? hookReaders(options.homes, home) : [];
+  const refuse = (id: string, error: unknown) => {
+    reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
+  };
+  for (const id of new Set(ids)) {
+    const hook = hooks.find((item) => item.id === id);
+    if (!hook) {
+      reasons.push(`no hook found with id ${id}`);
+      continue;
+    }
+    if (hook.sourceKind === "library") {
+      // A pack's hook is switched by its yes, and a command here never gives one: that takes the hash the person was shown.
+      if (harness) reasons.push(libraryHookHarness(id, harness));
+      else if (enabled && hook.refused) refuse(id, hook.refused);
+      else if (enabled && hook.approvalStatus !== "allowed") reasons.push(libraryHookNeedsYes(hook));
+      else if (!enabled && approvals.some((approval) => approval.id === id)) withdrawn.add(id);
+      else if (!enabled && hook.approvalStatus === "still-active") refuse(id, `no yes recorded for ${id}`);
+      continue;
+    }
+    const state = harness ? hook.states.find((item) => item.harness === harness) : hook.states[0];
+    if (!state) {
+      reasons.push(harness ? `${id} is not loaded by ${harness}` : `no agent Packdeck found on this computer reads ${id}`);
+      continue;
+    }
+    try {
+      const on = state.status === "on";
+      if (!state.canToggle || state.mode === "read-only") {
+        if (enabled ? on : state.status === "off-external") continue;
+        throw new PackdeckError(state.detail ?? "Packdeck cannot switch it");
+      }
+      const shared = harness && sharedHookHarness(readBy, hook, enabled, harness);
+      if (shared) {
+        reasons.push(shared);
+        continue;
+      }
+      if (state.mode === "quarantine") {
+        const run = checkedMove(home, hookMove(hook), { enabled, quarantined: hook.quarantined }, allowRoots);
+        if (!run) continue;
+        moves.push({ id, run });
+        moved.push(hook);
+      } else if (state.mode === "stash") {
+        if (enabled !== Boolean(hook.stashed)) continue;
+        if (enabled) refuseLeftOut(hook.sourceFile);
+        const place = settingsPlace(hook.sourceFile, allowRoots);
+        const info = fs.lstatSync(place, { throwIfNoEntry: false });
+        if (!info && !enabled) throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`);
+        assertPlainWritableSettingsTarget(place, info);
+        const file = inline.get(place) ?? { text: info ? fs.readFileSync(place, "utf8") : null, hooks: [] };
+        file.hooks.push(hook);
+        inline.set(place, file);
+        moved.push(hook);
+      } else {
+        const own = nativeHook(hook, state.harness);
+        if (enabled) checkNativeHookIsOn(hook, own, options.homes);
+        if (enabled === on) continue;
+        checkNativeHook(home, options, own, enabled);
+        native.push({ id, hook: own });
+      }
+    } catch (error) {
+      refuse(id, error);
+    }
+  }
+  const stash = [...inline].map(([place, { text, hooks }]) => stashSwitchOf(home, place, text, hooks, enabled, refuse));
+  if (reasons.length) throw new PackdeckError(nothingSwitched(reasons));
+
+  const effects = new Set(moved.flatMap((hook) => hook.harnesses.map(harnessReloadLine)).filter((line) => line !== null));
+  const kept = approvals.filter((approval) => !withdrawn.has(approval.id));
+  // The agents' own settings go last, since their own write undoes itself.
+  runAllOrNone([
+    ...moves,
+    ...stash.map((file) => ({ id: file.entries.map(({ id }) => id).join(", "), run: () => writeStashSwitch(home, file, allowRoots, options.beforeWrite) })),
+    ...(withdrawn.size ? [{
+      id: [...withdrawn].join(", "),
+      run: () => {
+        saveApprovals(home, kept);
+        return () => saveApprovals(home, approvals);
+      },
+    }] : []),
+    ...(native.length ? [{
+      id: native.map(({ id }) => id).join(", "),
+      run: () => {
+        for (const line of switchNativeHooks(home, options, native.map(({ hook }) => hook), enabled).effects) effects.add(line);
+      },
+    }] : []),
+  ]);
+  if (withdrawn.size) for (const line of refreshCopies(kept, approvals.filter(({ id }) => withdrawn.has(id))).effects) effects.add(line);
+  const own = moved.length + native.length > 0;
+  return {
+    hooks: scanHooks(options.homes, home),
+    changed: own || withdrawn.size > 0,
+    notices: [],
+    ...(own ? withProfiles(home, options, [...effects]) : { effects: [...effects] }),
+  };
 }
 
 export interface HookSourceRead {

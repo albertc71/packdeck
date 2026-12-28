@@ -127,9 +127,12 @@ test("a pack hook switched on or off with --harness stops, says why and changes 
       ];
 
       for (const harness of AGENTS) {
-        const expected = `library hook ${hook.id} has one yes for every agent, so it cannot be switched for ${harness} alone; nothing was changed`;
+        const reason = `library hook ${hook.id} has one yes for every agent, so it cannot be switched for ${harness} alone`;
+        // A command with several ids names every one it refuses.
+        const several = [...(harness === "codex" ? [] : [`${codexHook.id} is not loaded by ${harness}`]), reason, "nothing was switched"].join("; ");
         for (const enabled of [false, true]) {
           for (const way of ways) {
+            const expected = way === ways[1] ? several : `${reason}; nothing was changed`;
             const message = await way(enabled, harness);
             assert.equal(message, expected, `${state} ${enabled ? "on" : "off"} ${harness}`);
             assert.deepEqual(files(), before, `${state} ${enabled ? "on" : "off"} ${harness}`);
@@ -145,7 +148,7 @@ test("a pack hook switched on or off with --harness stops, says why and changes 
 
 test("packdeck hooks on and off refuse --harness before or between ids for a pack hook, including skill front-matter hooks, while unflagged and installed switches keep working", async (t) => {
   const { home, write, packdeck, files, homes, engine, hook, codexHook, libraryHook } = setupLibraryState(t, "allowed");
-  const expectedCodex = `library hook ${hook.id} has one yes for every agent, so it cannot be switched for codex alone; nothing was changed`;
+  const reason = `library hook ${hook.id} has one yes for every agent, so it cannot be switched for codex alone`;
 
   const before = files();
   for (const args of [
@@ -154,7 +157,8 @@ test("packdeck hooks on and off refuse --harness before or between ids for a pac
     ["hooks", "off", codexHook.id, "--harness", "codex", hook.id],
     ["hooks", "off", "--harness", "codex", hook.id, codexHook.id],
   ]) {
-    assert.deepEqual(await packdeck(...args), { status: 1, stdout: "", stderr: expectedCodex }, args.join(" "));
+    const stderr = `${reason}; ${args.includes(codexHook.id) ? "nothing was switched" : "nothing was changed"}`;
+    assert.deepEqual(await packdeck(...args), { status: 1, stdout: "", stderr }, args.join(" "));
     assert.deepEqual(files(), before, args.join(" "));
   }
 

@@ -40,7 +40,7 @@ import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./ha
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
-import { LIBRARY_HOOK_HARNESSES, readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
+import { LIBRARY_HOOK_HARNESSES, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { LIBRARY_AGENT_HARNESSES, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
@@ -3226,6 +3226,7 @@ export function openEngine(options: EngineOptions) {
           ((member.kind === "hook" || member.kind === "mcp") && member.memberId !== undefined && removedIds.has(member.memberId)),
         ),
       );
+      saveApprovals(options.home, kept);
       const refreshed = besideLost(() => refreshWithdrawnApprovals(
         options,
         kept,
@@ -3337,18 +3338,23 @@ export function openEngine(options: EngineOptions) {
     verifyHookGuardrails(id: string, previewHash: string, signal?: AbortSignal) {
       return verifyHookGuardrails(options.homes, options.home, id, previewHash, signal, options.crewEnv);
     },
-    toggleHook(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string): HookToggleResult {
+    toggleHook(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string, mode?: "named"): HookToggleResult {
       return toggleHook(options.home, options, id, enabled, harness, {
         allowPart: (partId, hash) => engine.allowPart(partId, hash),
         denyPart: (partId) => engine.denyPart(partId),
         ...(approvalHash ? { approvalHash } : {}),
-      });
+      }, mode);
     },
     toggleHooksMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }>) {
       return toggleHooksMany(options.home, options, items, {
         allowPart: (partId, hash) => engine.allowPart(partId, hash),
         denyPart: (partId) => engine.denyPart(partId),
       });
+    },
+    // Several hooks a command names: all are switched, or none.
+    switchNamedHooks(ids: string[], enabled: boolean, harness?: HarnessId) {
+      return switchNamedHooks(options.home, options, ids, enabled, harness, (kept, withdrawn) =>
+        refreshWithdrawnApprovals(options, kept, holdsParts(options.home, withdrawn), "Packdeck took the yeses back, but could not refresh the agents' copies"));
     },
     agents(filters?: { harness?: HarnessId; sourceKind?: AgentRecord["sourceKind"]; agentKind?: AgentRecord["agentKind"] }, unopened?: DiscoverOptions["unopened"]): AgentRecord[] {
       const all = scanAgents(options.homes, options.home, { unopened });
@@ -3973,6 +3979,11 @@ export function openEngine(options: EngineOptions) {
       recordDirectReceipt(options.home, "hook", `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
+    switchNamedHooks: (...args: Parameters<typeof engine.switchNamedHooks>) => locked(() => {
+      const result = besideLost(() => engine.switchNamedHooks(...args));
+      recordDirectReceipt(options.home, "hook", `Switch ${args[0].length} hooks`, result.effects, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
+      return result;
+    }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
       const result = besideLost(() => engine.toggleAgent(...args));
       const [id, on, harness] = args;
@@ -4496,6 +4507,12 @@ function findPart(home: string, id: string): ExecPart {
   throw new PackdeckError(`no hook or tool server ${id}`);
 }
 
+// Whether a profile that is on may hold hooks or tool servers of these packs.
+function holdsParts(home: string, packs: Array<{ packId: string }>): boolean {
+  return loadProfiles(home).some((profile) => profile.on && profile.members.some((member) =>
+    packs.some(({ packId }) => member.packId === packId) && (isWholePackMember(member) || member.kind === "hook" || member.kind === "mcp")));
+}
+
 // A yes given is saved before any plugin holding it is written, so it is on record whenever an agent can run the part.
 // When writing fails part way, an installer may already have left a copy holding the part, so the plugins and the
 // agents' copies are first put back without it, and the yes is withdrawn only when no copy still holds the part;
@@ -4503,7 +4520,7 @@ function findPart(home: string, id: string): ExecPart {
 // failure on the way can never bring the part back with a later switch, and the copies still holding it are named.
 function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
   const previous = loadApprovals(options.home);
-  const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && (isWholePackMember(member) || member.kind === "hook" || member.kind === "mcp")));
+  const holds = holdsParts(options.home, [{ packId }]);
   const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
   const inventory: Inventory = new Map();
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -4552,9 +4569,12 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       throw error;
     }
   }
+  saveApprovals(options.home, approvals);
   return refreshWithdrawnApprovals(options, approvals, holds, "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
 }
 
+// Writes the plugins and the agents' copies again after yeses were taken back on record. It never throws: the yeses are
+// gone either way, so a failure is told among the effects.
 function refreshWithdrawnApprovals(
   options: EngineOptions,
   approvals: Approval[],
@@ -4563,7 +4583,6 @@ function refreshWithdrawnApprovals(
   inventory: Inventory = new Map(),
 ): ApplyReport | { effects: string[] } {
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-  saveApprovals(options.home, approvals);
   let effects: string[] = [];
   try {
     const orphans = removeOrphanPlugins(options.home);

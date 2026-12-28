@@ -917,7 +917,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         </Alert>
       ) : null}
 
-      <section className="grid grid-cols-3 gap-2 max-[560px]:grid-cols-1">
+      <section className="grid grid-cols-[auto_minmax(0,auto)_auto] justify-start gap-2 max-[560px]:grid-cols-1">
         <div className="flex flex-col gap-1">
           <label htmlFor="hook-dialect-select" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
             Dialect

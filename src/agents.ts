@@ -15,8 +15,7 @@ import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
-import { writeDigest } from "./plugin-writes.ts";
-import { checkEntityQuarantine, checkEntityRestore, quarantineEntity, restoreQuarantinedEntity, type QuarantineEntityInput } from "./quarantine.ts";
+import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary } from "./store.ts";
@@ -25,7 +24,6 @@ import type {
   AgentKind,
   AgentRecord,
   ApplyReport,
-  EntityQuarantineEntry,
   EntityStateStatus,
   HarnessEntityState,
   HarnessId,
@@ -771,40 +769,12 @@ function switchAgent(
 }
 
 type AgentSwitch = { id: string; enabled: boolean; harness?: HarnessId };
-type AgentMove = { agent: AgentRecord } & (
-  | { enabled: true; entry: EntityQuarantineEntry }
-  | { enabled: false; confirm: () => void; link?: string }
-);
-
-// Keep the exact record for the inverse move. A fresh scan could pick up a different subagent at the same path.
-function moveWithUndo(home: string, move: AgentMove, allowRoots: string[]) {
-  if (!move.enabled) {
-    move.confirm();
-    const entry = quarantineEntity(home, agentMove(move.agent), allowRoots);
-    // The saved record resolves a relative link for Restore. An undo must put back its original spelling.
-    const original = entry.isSymlink && move.link ? { ...entry, symlinkTarget: move.link } : entry;
-    return () => restoreQuarantinedEntity(home, original, allowRoots);
-  }
-  const { entry } = move;
-  const digest = entry.isSymlink ? undefined : writeDigest(entry.quarantinePath);
-  restoreQuarantinedEntity(home, entry, allowRoots);
-  return () => {
-    const file = entry.originalPath;
-    // Windows gives a folder link back with a separator added to its target, so compare where the links lead.
-    const leads = (target = "") => path.resolve(path.dirname(file), target);
-    if (entry.isSymlink ? leads(fs.readlinkSync(file)) !== leads(entry.symlinkTarget) : writeDigest(file) !== digest) {
-      throw new PackdeckError(`${file} changed after restore`);
-    }
-    quarantineEntity(home, { ...entry, targetPath: file }, allowRoots);
-  };
-}
 
 // Unlike a selection in the app, a command names every id it expects the exit status to cover. Check them
 // under the write lock, including the copies that would move, before switching even the first one.
 function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwitch[]) {
   const agents = scanAgents(options.homes, home);
-  const saved = loadEntityQuarantine(home).filter((entry) => entry.entityKind === "agent");
-  const moves: AgentMove[] = [];
+  const moves: Array<{ agent: AgentRecord; enabled: boolean; run: SwitchStep["run"] }> = [];
   const native: Array<{ agent: AgentRecord; enabled: boolean }> = [];
   const reasons: string[] = [];
   const { allowRoots } = options;
@@ -823,17 +793,8 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
     try {
       const targetState = agentTarget(agent, harness, { enabled });
       if (targetState.mode === "quarantine") {
-        const held = saved.find((entry) => entry.id === id);
-        if (enabled) {
-          if (!held && agent.quarantined) throw new PackdeckError("quarantined agent record missing");
-          if (!held) continue;
-          checkEntityRestore(held, allowRoots);
-          moves.push({ agent, entry: held, enabled });
-        } else if (!agent.quarantined) {
-          if (held) throw new PackdeckError("another copy is already switched off");
-          const { confirmTarget, rawLink } = checkEntityQuarantine(home, agentMove(agent), allowRoots);
-          moves.push({ agent, enabled, confirm: confirmTarget, link: rawLink });
-        }
+        const run = checkedMove(home, agentMove(agent), { enabled, quarantined: agent.quarantined }, allowRoots);
+        if (run) moves.push({ agent, enabled, run });
       } else if (targetState.mode === "config" && targetState.harness === "grok") {
         // The scan shows a subagent as on when it could not read these settings, so read them before an id
         // counts as already switched. Only an id that needs a write needs them to be writable.
@@ -853,38 +814,18 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
   }
   if (reasons.length) throw new PackdeckError(nothingSwitched(reasons));
 
-  // A write can still fail after the checks. Keep the file moves reversible until the native edits are
-  // written, and publish profiles only after both parts succeed.
-  const undo: Array<{ id: string; run: () => void }> = [];
-  const effects = new Set<string>();
-  let current = "";
-  try {
-    for (const move of moves) {
-      current = move.agent.id;
-      undo.push({ id: current, run: moveWithUndo(home, move, allowRoots) });
-      for (const harness of move.agent.harnesses) {
-        const line = harnessReloadLine(harness);
-        if (line) effects.add(line);
-      }
-    }
-    if (native.length) {
-      current = native.map(({ agent }) => agent.id).join(", ");
-      const result = editGrokSubagentToggles(home, options, native.map(({ agent, enabled }) => ({ name: agent.name, enabled })));
-      for (const line of result.effects) effects.add(line);
-    }
-  } catch (error) {
-    const reason = `${current} cannot be switched: ${error instanceof Error ? error.message : String(error)}`;
-    const left: string[] = [];
-    for (const { id, run } of undo.reverse()) {
-      try {
-        run();
-      } catch (failure) {
-        left.push(`${id} could not be put back: ${failure instanceof Error ? failure.message : String(failure)}`);
-      }
-    }
-    // A move can report that a copy or a switch record remains. Do not promise that nothing moved in that case.
-    throw new PackdeckError([reason, ...left].join("; "), { cause: error });
-  }
+  // The settings go last, since their own write undoes itself. Profiles are published only after both parts succeed.
+  const effects = new Set(moves.flatMap(({ agent }) => agent.harnesses.map(harnessReloadLine)).filter((line) => line !== null));
+  runAllOrNone([
+    ...moves.map(({ agent, run }) => ({ id: agent.id, run })),
+    ...(native.length ? [{
+      id: native.map(({ agent }) => agent.id).join(", "),
+      run: () => {
+        const result = editGrokSubagentToggles(home, options, native.map(({ agent, enabled }) => ({ name: agent.name, enabled })));
+        for (const line of result.effects) effects.add(line);
+      },
+    }] : []),
+  ]);
   const moved = moves.map(({ agent, enabled }) => ({ ...agent, quarantined: !enabled }));
   const result = withProfiles(home, options, [...effects], moved);
   return { agents: scanAgents(options.homes, home), changed: moves.length + native.length > 0, effects: result.effects, notices: [], commands: result.commands };

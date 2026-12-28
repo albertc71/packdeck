@@ -174,7 +174,7 @@ test("the flags README.md lists for the switch commands still pick what they nam
     [["agents", "off", agent, "--harness", "grok"], [".grok/config.toml"]],
     [["agents", "on", "--harness", "grok", agent], [".grok/config.toml"]],
     [["hooks", "off", hook, codexHook], [".claude/settings.json", ".codex/hooks.json"]],
-    [["hooks", "on", hook, "--harness", "claude"], [".claude/settings.json"]],
+    [["hooks", "on", codexHook, "--harness", "codex"], [".codex/hooks.json"]],
     [["mcp", "off", server, "--harness", "claude"], [".claude.json"]],
     [["commands", "off", shipped], [".claude/commands/ship.md"]],
   ];
