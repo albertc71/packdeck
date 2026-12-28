@@ -53,6 +53,7 @@ export type MatrixColumn = {
   display: string
   detected: boolean
   closed: boolean
+  emptied: boolean
   sharesAgents: boolean
 }
 
@@ -132,11 +133,11 @@ export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable"
   "read-only": { short: "Read", label: "Read-only" },
 }
 
-export function notApplicableCell(harnessName: string, closed = false): MatrixCell {
+export function notApplicableCell(harnessName: string, { closed, emptied }: Partial<Pick<MatrixColumn, "closed" | "emptied">> = {}): MatrixCell {
   return {
     state: "not-applicable",
     label: "—",
-    detail: closed ? `Unknown: Packdeck can't open ${harnessName}'s folder` : `Not loaded by ${harnessName}`,
+    detail: emptied ? `Unknown: ${harnessName}'s folder is empty` : closed ? `Unknown: Packdeck can't open ${harnessName}'s folder` : `Not loaded by ${harnessName}`,
     canToggle: false,
   }
 }
@@ -359,6 +360,7 @@ type AgentLike = {
   display: string
   folderFound?: boolean
   folderClosed?: true
+  folderEmptied?: true
   paused?: boolean
   roots?: Array<{ id: string }>
 }
@@ -393,11 +395,12 @@ export function matrixColumns(
       display: agent.display,
       detected: agent.folderFound === true,
       closed: agent.folderClosed === true,
+      emptied: agent.folderEmptied === true,
       sharesAgents: Boolean(agent.roots?.some((r) => r.id === "agents" || r.id === "config-agents")),
     })
   }
   if (presentInRows.has("custom") && !seen.has("custom")) {
-    cols.push({ id: "custom", label: "Custom", display: "Custom folders", detected: true, closed: false, sharesAgents: false })
+    cols.push({ id: "custom", label: "Custom", display: "Custom folders", detected: true, closed: false, emptied: false, sharesAgents: false })
   }
   cols.sort((a, b) => harnessRank(a.id) - harnessRank(b.id) || a.display.localeCompare(b.display))
   return cols

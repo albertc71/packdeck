@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { TestContext } from "node:test";
 import { openEngine, type EngineOptions } from "../src/engine.ts";
@@ -17,6 +18,28 @@ export function closed(folders: string[], check: () => void, deny = denyRead): v
     check();
   } finally {
     for (const open of reopen) open();
+  }
+}
+
+// Leaves each folder empty while check runs, as a drive that drops out does, in the same order. Putting the files back
+// fails if anything was written there meanwhile.
+export function emptied(folders: string[], check: () => void): void {
+  const drives = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-drives-"));
+  const putBack: Array<() => void> = [];
+  try {
+    for (const [index, folder] of [...folders].sort((a, b) => b.length - a.length).entries()) {
+      const drive = path.join(drives, String(index));
+      fs.renameSync(folder, drive);
+      fs.mkdirSync(folder);
+      putBack.unshift(() => {
+        fs.rmdirSync(folder);
+        fs.renameSync(drive, folder);
+      });
+    }
+    check();
+  } finally {
+    for (const back of putBack) back();
+    fs.rmdirSync(drives);
   }
 }
 

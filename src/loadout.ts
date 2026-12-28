@@ -10,7 +10,7 @@ import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "
 import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
-import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
+import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
@@ -220,9 +220,10 @@ export interface AgentLoadout {
   display: string;
   folderFound: boolean;
   folderClosed?: true;
+  folderEmptied?: true;
   paused: boolean;
   reload: string;
-  reloadStatus: "active" | "pending" | "paused" | "closed" | "not-detected";
+  reloadStatus: "active" | "pending" | "paused" | "closed" | "emptied" | "not-detected";
   reloadDetail: string;
   // Codex lists its skills without their descriptions unless its settings turn them on.
   descriptionsOmitted?: true;
@@ -1632,16 +1633,17 @@ function textPartToCommandEntry(
 
 // Strictly local, read-only calculation of every coding agent's effective session loadout and context cost.
 export function computeLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions = {}): LoadoutReport {
-  return whileShowing(() => readLoadout(homes, home, options));
+  const emptied = emptiedAgentFolders(home, homes, { showing: true });
+  return whileShowing(() => readLoadout(homes, home, options, emptied), emptied);
 }
 
 // The part of Node's message that holds the path is cut: blind-spots and the loadout print a warning's path first and
 // would show it twice, and the trigger test leaves its own path out when the message already holds it.
 const withoutPath = (error: Error): string => error.message.split(", ")[0];
 
-function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions): LoadoutReport {
-  const closed = closedAgentFolders(homes);
-  const warnings: LoadoutWarning[] = closed.map(({ path: folder, error }) => ({ path: folder, scope: "user", message: `Could not open an agent's folder: ${withoutPath(error)}` }));
+function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions, emptied: ClosedFolder[]): LoadoutReport {
+  const closed = [...closedAgentFolders(homes), ...emptied];
+  const warnings: LoadoutWarning[] = closed.map((folder) => ({ path: folder.path, scope: "user", message: folder.emptied ? "Found an agent's folder empty, though Packdeck changed something in it before" : `Could not open an agent's folder: ${withoutPath(folder.error)}` }));
   // Two agents can share a folder, which is named once.
   const unopened = (what: string) => (folder: string, error: NodeJS.ErrnoException) => {
     if (insideClosed(closed, folder) || warnings.some((warning) => warning.path === folder)) return;
@@ -1721,7 +1723,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
     const isPaused = paused.has(harness);
     const pendingReload = pendingSet.has(report.display) || pendingSet.has(reloadLine(HARNESSES.find((s) => s.id === harness)!));
     const reloadStatus: AgentLoadout["reloadStatus"] = report.folderClosed
-      ? "closed"
+      ? report.folderEmptied ? "emptied" : "closed"
       : isPaused
         ? "paused"
         : pendingReload
@@ -1730,7 +1732,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
             ? "active"
             : "not-detected";
     const reloadDetail = report.folderClosed
-      ? "Packdeck could not open this agent's folder, so what it loads is unknown"
+      ? `Packdeck ${report.folderEmptied ? "found this agent's folder empty" : "could not open this agent's folder"}, so what it loads is unknown`
       : isPaused
         ? "Paused in Plugins"
         : pendingReload
@@ -1912,6 +1914,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       display: report.display,
       folderFound: report.folderFound,
       ...(report.folderClosed ? { folderClosed: true as const } : {}),
+      ...(report.folderEmptied ? { folderEmptied: true as const } : {}),
       paused: isPaused,
       reload: report.reload,
       reloadStatus,

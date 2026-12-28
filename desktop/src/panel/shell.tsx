@@ -46,8 +46,13 @@ export function PanelSidebar() {
   const asking = running.find((id) => state.sending[id].permission)
   const sendMark = asking ? "Asks you" : state.data?.liveReply !== "tab" && running.length ? "Sending" : ""
   const here = agentReach(agents).reached
-  const closed = agents.filter((agent) => !agent.paused && harnessCapabilities(agent).closed)
-  const agentsLabel = [here.length ? `${count(here.length, "agent")} ready` : "", closed.length ? `${here.length ? closed.length : count(closed.length, "agent")} can't open: ${nameList(closed.map((agent) => agent.display))}` : ""].filter(Boolean).join(", ")
+  const unknown = agents.filter((agent) => !agent.paused && harnessCapabilities(agent).closed)
+  const [closed, emptied] = [false, true].map((empty) => unknown.filter((agent) => harnessCapabilities(agent).emptied === empty))
+  const leftOut = [
+    { those: closed, says: `${closed.length} can't open`, label: `${here.length ? closed.length : count(closed.length, "agent")} can't open` },
+    { those: emptied, says: `${count(emptied.length, "folder")} empty`, label: `${count(emptied.length, "folder")} empty` },
+  ].filter(({ those }) => those.length)
+  const agentsLabel = [...(here.length ? [`${count(here.length, "agent")} ready`] : []), ...leftOut.map(({ those, label }) => `${label}: ${nameList(those.map((agent) => agent.display))}`)].join(", ")
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
   const sections = ([
     ["profiles", HouseIcon],
@@ -119,17 +124,17 @@ export function PanelSidebar() {
               <SidebarMenuButton
                 aria-label={agentsLabel}
                 tooltip={agentsLabel}
-                className={`h-auto min-h-9 gap-1.5 rounded-[9px] px-2.5 text-[13px] group-data-[collapsible=icon]:h-auto! group-data-[collapsible=icon]:w-full! group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:py-2!${closed.length ? " flex-wrap" : ""}`}
+                className={`h-auto min-h-9 gap-1.5 rounded-[9px] px-2.5 text-[13px] group-data-[collapsible=icon]:h-auto! group-data-[collapsible=icon]:w-full! group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:py-2!${leftOut.length ? " flex-wrap" : ""}`}
                 onClick={() => set({ view: "settings", reader: null, confirmPack: "", confirmRestore: false, focusConnections: false, focusAgents: true })}
               >
                 {here.slice(0, 4).map((agent) => <HarnessIcon key={agent.id} harness={agent.id} className="size-[18px]!" />)}
-                {here.length ? <span className={`ml-0.5 ${words}`}>{here.length} ready{closed.length ? "," : ""}</span> : null}
-                {closed.length ? (
-                  <span className="flex basis-full items-center gap-1.5 group-data-[collapsible=icon]:basis-auto">
+                {here.length ? <span className={`ml-0.5 ${words}`}>{here.length} ready{leftOut.length ? "," : ""}</span> : null}
+                {leftOut.map(({ says }) => (
+                  <span key={says} className="flex basis-full items-center gap-1.5 group-data-[collapsible=icon]:basis-auto">
                     <span className="grid size-[18px] shrink-0 place-items-center"><i aria-hidden="true" className="size-2 rounded-full bg-warning" /></span>
-                    <span className={words}>{closed.length} can't open</span>
+                    <span className={words}>{says}</span>
                   </span>
-                ) : null}
+                ))}
               </SidebarMenuButton>
             </SidebarMenuItem>
           ) : null}

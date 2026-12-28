@@ -1,5 +1,5 @@
-// Names each folder Packdeck could not open, each installed SKILL.md it could not read, and each library pack file or
-// folder that keeps parts out of a tab, above what it could.
+// Names each folder Packdeck could not open or found emptied, each installed SKILL.md it could not read, and each library
+// pack file or folder that keeps parts out of a tab, above what it could.
 import { TriangleAlertIcon } from "@/components/icons"
 
 import { count, keptInPlace, skillFile, unreadPackFilesForTab, unreadPackTitle } from "./model"
@@ -7,7 +7,7 @@ import { usePanel, type HubTab } from "./panel-state"
 
 const reason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
 
-function UnreadNotice({ label, title, detail, items }: { label: string; title: string; detail: string; items: Array<{ key: string; prefix?: string; path: string; fullPath?: string; code: string; keeps?: string }> }) {
+function UnreadNotice({ label, title, detail, items }: { label: string; title: string; detail: string; items: Array<{ key: string; prefix?: string; path: string; fullPath?: string; code?: string; keeps?: string }> }) {
   return (
     <section
       aria-label={label}
@@ -24,7 +24,7 @@ function UnreadNotice({ label, title, detail, items }: { label: string; title: s
             <li key={item.key} className="[overflow-wrap:anywhere]">
               {item.prefix ? <><span className="font-semibold">{item.prefix}</span>{" "}</> : null}
               <span className="font-mono" title={item.fullPath}>{item.path}</span>
-              <span className="text-muted-foreground">{` (${reason(item.code)})${item.keeps ? `, so Packdeck does not move ${item.keeps}` : ""}`}</span>
+              {item.code ? <span className="text-muted-foreground">{` (${reason(item.code)})${item.keeps ? `, so Packdeck does not move ${item.keeps}` : ""}`}</span> : null}
             </li>
           ))}
         </ul>
@@ -36,11 +36,12 @@ function UnreadNotice({ label, title, detail, items }: { label: string; title: s
 export function ClosedAgentFolders() {
   const { state } = usePanel()
   const unopened = state.data?.unopenedFolders ?? []
-  const agents = unopened.filter((folder) => folder.agentFolder)
+  const agents = unopened.filter((folder) => folder.agentFolder && !folder.emptied)
+  const emptied = unopened.filter((folder) => folder.emptied)
   const subagents = unopened.filter((folder) => folder.subagentFolder)
   const hooks = unopened.filter((folder) => folder.hookFolder)
   const commands = unopened.filter((folder) => folder.commandFolder)
-  const goesOn = (it: string, what: string) => `Skill and profile switches, All off and Restore still work for ${what} and change nothing in ${it} until you can open ${it} again.`
+  const goesOn = (it: string, what: string, until = `you can open ${it} again`) => `Skill and profile switches, All off and Restore still work for ${what} and change nothing in ${it} until ${until}.`
   const them = (folders: unknown[]) => (folders.length === 1 ? "it" : "them")
   return (
     <>
@@ -50,6 +51,14 @@ export function ClosedAgentFolders() {
           title={`${count(agents.length, "agent folder")} could not be opened.`}
           detail={`Anything inside ${them(agents)} is missing here. ${goesOn(them(agents), "your other agents")}`}
           items={agents.map((folder) => ({ key: folder.path, ...folder }))}
+        />
+      ) : null}
+      {emptied.length ? (
+        <UnreadNotice
+          label="Agent folders Packdeck found empty"
+          title={`${count(emptied.length, "agent folder")} ${emptied.length === 1 ? "is" : "are"} empty.`}
+          detail={`Packdeck changed something in ${them(emptied)} before. ${goesOn(them(emptied), "your other agents", "the files are back")} If you emptied ${them(emptied)} yourself, put any file in ${emptied.length === 1 ? "it" : "each"} and Packdeck uses ${them(emptied)} again.`}
+          items={emptied.map((folder) => ({ key: folder.path, path: folder.path }))}
         />
       ) : null}
       {subagents.length ? (

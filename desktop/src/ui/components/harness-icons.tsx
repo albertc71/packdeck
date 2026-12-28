@@ -10,6 +10,7 @@ export type AgentIdentity = Pick<HarnessSpec, "id" | "display" | "short" | "form
   infinitary?: boolean
   folderFound?: boolean
   folderClosed?: true
+  folderEmptied?: true
   restore?: HarnessSpec["restore"]
   settingsFile?: string
   command?: string

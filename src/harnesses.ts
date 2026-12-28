@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { closedBy, closedWhileShowing, isLeftOut, isShowing } from "./closed-folders.ts";
+import { closedBy, closedWhileShowing, emptiedWhileShowing, isLeftOut, isShowing } from "./closed-folders.ts";
 import { blockedByPlainFile } from "./paths.ts";
 import { settingsRead } from "./store.ts";
 import type { HarnessId, Homes } from "./types.ts";
@@ -48,8 +48,10 @@ export interface HarnessReport {
   // True when the harness's own folder, or a skill folder only it reads, is a folder on this computer; for an agent added
   // from a manifest, any skill folder the manifest names. Packdeck does not look for the program itself.
   folderFound: boolean;
-  // The folder that decides folderFound is closed, so Packdeck cannot tell what this agent has.
+  // The folder that decides folderFound is closed, or while showing emptied, so Packdeck cannot tell what this agent has.
   folderClosed?: true;
+  // Beside folderClosed: that folder opens but was found empty.
+  folderEmptied?: true;
   settingsFile?: string;
   // switch says how Packdeck turns a skill in that root off for this harness: through the harness's settings, or by moving
   // the folder, which every harness that reads the root sees.
@@ -114,6 +116,8 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
     const deciding = spec.id === "gemini-cli" ? [geminiCliFolder(homes)] : ownHomeDirs(spec, homes);
     // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
     const folderFound = !blocked.has(spec.id) && !(home && (isLeftOut(home) || closedWhileShowing(home))) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isOpenFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))));
+    const closed = !folderFound && deciding.some(closedBy);
+    const emptied = !folderFound && !closed && deciding.some(emptiedWhileShowing);
     return {
       id: spec.id,
       label: spec.label,
@@ -123,7 +127,8 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
       infinitary: spec.infinitary,
       ...(spec.command ? { command: spec.command } : {}),
       folderFound,
-      ...(!folderFound && deciding.some(closedBy) ? { folderClosed: true as const } : {}),
+      ...(closed || emptied ? { folderClosed: true as const } : {}),
+      ...(emptied ? { folderEmptied: true as const } : {}),
       ...(home && spec.settings ? { settingsFile: path.join(home, spec.settings.file) } : {}),
       roots,
     };

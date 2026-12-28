@@ -391,7 +391,7 @@ export function CoverageMatrixView({
                       key={col.id}
                       scope="col"
                       data-matrix-harness={col.id}
-                      title={`${col.display}${col.detected ? " (detected)" : col.closed ? " (Packdeck cannot open its folder)" : " (not found)"}`}
+                      title={`${col.display}${col.detected ? " (detected)" : col.emptied ? " (its folder is empty)" : col.closed ? " (Packdeck cannot open its folder)" : " (not found)"}`}
                       className="min-w-[84px] border-b border-l px-2 py-2 text-center align-middle"
                     >
                       <div className="flex flex-col items-center gap-1">
@@ -403,7 +403,7 @@ export function CoverageMatrixView({
                           <HarnessIcon harness={col.id} className="size-3.5 shrink-0" />
                           <span className="text-[11px] font-semibold text-foreground">{col.label}</span>
                         </div>
-                        {!col.detected ? <span className="text-[9.5px] font-normal text-muted-foreground">{col.closed ? "Can't open" : "Not found"}</span> : null}
+                        {!col.detected ? <span className="text-[9.5px] font-normal text-muted-foreground">{col.emptied ? "Folder empty" : col.closed ? "Can't open" : "Not found"}</span> : null}
                       </div>
                     </th>
                   ))}
@@ -442,7 +442,7 @@ export function CoverageMatrixView({
                         </div>
                       </th>
                       {columns.map((col) => {
-                        const cell = row.cells[col.id] ?? notApplicableCell(col.display, col.closed)
+                        const cell = row.cells[col.id] ?? notApplicableCell(col.display, col)
                         return (
                           <MatrixCellView
                             key={col.id}
