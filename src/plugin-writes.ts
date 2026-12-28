@@ -1048,6 +1048,10 @@ function note(home: string, line: string): void {
   if (!waiting.includes(line)) recoveryNotes.set(home, [...waiting, line]);
 }
 
+export function noteKept(home: string, line: string): void {
+  note(fs.realpathSync.native(home), line);
+}
+
 // Given the record of what a settings file holds, for a file that keeps what a stopped set wrote in it.
 const bookKeepers = new Map<string, (book: FileJournal) => void>();
 export function onChangedWhileWaiting(home: string, keep: (book: FileJournal) => void): void {

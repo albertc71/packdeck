@@ -322,6 +322,8 @@ To see Infinitary crew badges, enable them in Plugins and choose a source in Set
 
 When Packdeck edits a settings file, it backs the file up before the first change, changes only its own entries and rereads the file just before writing. It keeps Windows line endings in Claude Code and Codex settings.
 
+If Packdeck stops or the agent's folder closes before a switch replaces the settings file, a hidden `.tmp` copy can remain beside it. The next switch or Restore removes that copy once the folder opens again. Packdeck keeps and names a recorded copy it cannot verify, and never removes a file by its name alone.
+
 ### Restoring your settings
 
 `packdeck restore` puts your agents' settings back. It starts by withdrawing every [local code plugin](docs/plugins.md#local-code-plugins) permission. If that fails, it still tries to repair your settings and reports the failure.
