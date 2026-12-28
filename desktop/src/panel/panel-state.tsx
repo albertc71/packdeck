@@ -1237,7 +1237,7 @@ function usePanelState() {
       void run(async () => {
         const res = await request("packdeck.dedupe", { fix: true })
         const counts = dedupeIssueCounts(res)
-        const effects = [...((res?.applied?.effects ?? []) as string[])]
+        const effects = (res?.applied?.effects ?? []) as string[]
         // What the check could not read may still hold a duplicate.
         const unread = ((res?.warnings ?? []) as DedupeReport["warnings"]).filter(({ code }) => code === "unreadable-path").map(({ message }) => message)
         const checked = unread.length ? " in what Packdeck could check" : ""
@@ -1246,8 +1246,9 @@ function usePanelState() {
             ? `Deduplication applied. Zero active duplicates remain${checked}; ${count(counts.shadowed, "manual on-disk shadow")} left untouched for your review.`
             : `Deduplication complete: no active duplicate loads remain${checked}.`
           : `Deduplication applied. ${count(counts.activeDuplicates, "duplicate load")} and ${count(counts.shadowed, "shadowed item")} remain. Open Home to see why.`
-        effects.push(...unread.filter((message) => !effects.some((line) => line.includes(message))), summary)
-        return { effects, commands: res?.applied?.commands ?? [] }
+        const unsaid = unread.filter((message) => !effects.some((line) => line.includes(message)))
+        // The notice scrolls in a small window, so what stays in view must be the result and what it could not check.
+        return { effects: [summary, ...unsaid, ...effects], commands: res?.applied?.commands ?? [] }
       }, "Running deduplication"),
     setSkillTags: (skillKey: string, nextTags: string[]) =>
       void run(() => request("packdeck.tags.set", { key: skillKey, tags: nextTags }), "Updating tags"),

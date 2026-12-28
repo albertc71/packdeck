@@ -361,7 +361,7 @@ test("Deduplicate names a closed skills folder in Grok Build's copy of a profile
     await waitForDom(doc, "what Deduplicate did", () => said().includes("Deduplication"));
     const named = `Packdeck could not open ${copy} (EACCES), so it cannot check which skills Grok Build terminal loads from there`;
     assert.equal(said().split(named).length - 1, 1, said());
-    assert.match(said(), /no active duplicate loads remain in what Packdeck could check\./);
+    assert.deepEqual(said().split("\n").slice(0, 2), ["Deduplication complete: no active duplicate loads remain in what Packdeck could check.", named], "the result and the closed folder come before every other line");
   } finally {
     reopen();
   }
