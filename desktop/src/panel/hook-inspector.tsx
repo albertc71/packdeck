@@ -152,13 +152,14 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const inTarget = Boolean(target && holders.some((p) => p.name === target.name))
   const approveAllowed = canApproveHook(hook, busy)
   const denyAllowed = canDenyHook(hook, busy)
-  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers, or has it stand by there. It leaves alone two
-  // starts of one script by different programs, which this list still counts as one hook, and any copy installed in
-  // Antigravity.
+  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers, drops unapproved still-active copies from
+  // them on rebuild, or has it stand by there. It leaves alone two starts of one script by different programs, which
+  // this list still counts as one hook, and any copy installed in Antigravity.
   const same = [hook.id, ...(hook.duplicateStatus.hookIds ?? [])]
   const packCopies = hooks.filter((item) => item.storage === "library-part" && same.includes(item.id) && item.duplicateStatus.status === "active-duplicate")
   const antigravityOnly = hook.duplicateStatus.status === "active-duplicate" && hook.duplicateStatus.harnesses?.every((id) => id === "antigravity")
-  const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && hook.duplicateStatus.status !== "standby-duplicate" && (packCopies.length === 0 ? !antigravityOnly : packCopies.some(({ id, duplicateStatus }) =>
+  const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && hook.duplicateStatus.status !== "standby-duplicate" && !antigravityOnly && (packCopies.length === 0 || packCopies.some(({ id, approvalStatus, duplicateStatus }) =>
+    (approvalStatus === "still-active" && duplicateStatus.harnesses?.some((harness) => harness !== "antigravity" && (!hook.duplicateStatus.harnesses || hook.duplicateStatus.harnesses.includes(harness)))) ||
     dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness)) ||
     dedupe?.activeDuplicates.some((pair) => pair.standbyPartId === id && duplicateStatus.harnesses?.includes(pair.harness))))
 
