@@ -444,6 +444,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     const snapshot = whileShowing(() => reads.during(() => collectingSettingsErrors(library, () => {
       const subagents = engine.agents(undefined, named({ subagentFolder: true }));
       let rejectedAntigravityHookFile: AntigravityHookFileRejection | undefined;
+      // Hook policy failures must be known before the tool server audit caches the shared scan. Only the
+      // Inspector action needs the later duplicate report, so finish the same hook scan once it is available.
+      const finishHooks = engine.readPanelHooks(named({ hookFolder: true }), (issue) => { rejectedAntigravityHookFile = issue; });
       const commands = engine.commands(undefined, named({ commandFolder: true }));
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
@@ -459,7 +462,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         unopened: named({ pluginFolder: true }),
         unopenedPlugin: (folder, error, above) => named(above ? { pluginFolder: true, switchesGoOn: true } : { profilePlugin: true })(folder, error),
       });
-      const hooks = engine.hooks(undefined, named({ hookFolder: true }), (issue) => { rejectedAntigravityHookFile = issue; }, undefined, harnesses);
+      const hooks = finishHooks(harnesses);
       const markedSubagents = markAgentPluginDuplicates(subagents, dedupe.activeDuplicates);
       // Grok Build's own settings go by a skill's name and Antigravity's by its folder's name, so they hold off a
       // profile's copy too, although the plugin written for the agent has it. That copy's folder has the skill's name.

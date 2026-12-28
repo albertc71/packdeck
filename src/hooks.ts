@@ -4816,17 +4816,16 @@ function assignSettingsTagKeys(records: HookRecord[]): void {
   }
 }
 
-// unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
-// unopenedPlugins hears of an agent's plugins folder, or a profile's plugin, that could not be checked for the hooks an
-// agent loads from it. The duplicate check asks about the same folders, so whoever shows that check too names them from
-// there.
 type HookScanOptions = Pick<DiscoverOptions, "unopened"> & {
   unopenedPlugins?: DiscoverOptions["unopened"];
   readSettings?: SettingsReader;
   rejectedAntigravityFile?: AntigravityRejectionReader;
-  plan?: HookDedupePlan;
 };
 
+// unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
+// unopenedPlugins hears of an agent's plugins folder, or a profile's plugin, that could not be checked for the hooks an
+// agent loads from it. The duplicate check asks about the same folders, so whoever shows that check too names them from
+// there.
 function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings, rejectedAntigravityFile }: HookScanOptions) {
   let rejected: AntigravityHookFileRejection | undefined;
   const records = scanInstalledHooks(homes, home, [], unopened, (issue) => { rejected = issue; });
@@ -4854,11 +4853,17 @@ function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugi
   return { records, library };
 }
 
-export function scanHooks(homes: Homes, home: string, options: HookScanOptions = {}): HookRecord[] {
+export function scanHooks(homes: Homes, home: string, options?: HookScanOptions): HookRecord[] {
+  return readHooks(homes, home, options)();
+}
+
+export function readHooks(homes: Homes, home: string, options: HookScanOptions = {}) {
   const { records, library } = scanHookInventory(homes, home, options);
   assignSettingsTagKeys(records);
-  annotateHookDuplicates(records, library, homes, options.plan);
-  return records;
+  return (plan?: HookDedupePlan): HookRecord[] => {
+    annotateHookDuplicates(records, library, homes, plan);
+    return records;
+  };
 }
 
 export function scanLoadoutHooks(homes: Homes, home: string, options: HookScanOptions) {
