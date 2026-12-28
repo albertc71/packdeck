@@ -13,7 +13,7 @@ import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, askedProgram, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
@@ -1663,7 +1663,15 @@ export function antigravityRuns(event: string): boolean {
   return ANTIGRAVITY_RUNS.has(event.toLowerCase());
 }
 
-function antigravityRunHooks(group: object, runs = antigravityRuns): Record<string, unknown> {
+// Codex 0.180.0 lists a hook in its hooks.json only on these events and only as spelled here, and ignores any other.
+// CODEX_EVENTS is only what Packdeck writes.
+const CODEX_RUNS = new Set([...CODEX_EVENTS, "PreModelRequest", "PostModelRequest", "Interrupt"]);
+
+export function codexRuns(event: string): boolean {
+  return CODEX_RUNS.has(event);
+}
+
+function runHooks(group: object, runs: (event: string) => boolean): Record<string, unknown> {
   return Object.fromEntries(Object.entries(group).filter(([event]) => runs(event)));
 }
 
@@ -1671,8 +1679,8 @@ function antigravityRunHooks(group: object, runs = antigravityRuns): Record<stri
 // the same version, and then only its "hooks" map, where "enabled" is an event it ignores and turns nothing off. It skips
 // the file with any other $schema, even Antigravity's own.
 function antigravityCopyHooks(declared: Record<string, unknown>, manifest: Record<string, unknown> | null): Record<string, unknown>[] {
-  if (declared.$schema === undefined) return Object.values(declared).filter(enabledAntigravityGroup).map((group) => antigravityRunHooks(group));
-  return declared.$schema === agentPluginHooksSchema(manifest ?? {}) ? [antigravityRunHooks(Object(declared.hooks), (event) => AGENT_PLUGIN_RUNS.has(event))] : [];
+  if (declared.$schema === undefined) return Object.values(declared).filter(enabledAntigravityGroup).map((group) => runHooks(group, antigravityRuns));
+  return declared.$schema === agentPluginHooksSchema(manifest ?? {}) ? [runHooks(Object(declared.hooks), (event) => AGENT_PLUGIN_RUNS.has(event))] : [];
 }
 
 // Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
@@ -2100,13 +2108,13 @@ function extractAntigravityHooksFromObject(
     Object.keys(obj).length === 1 &&
     !("enabled" in (obj.hooks as Record<string, unknown>))
   ) {
-    extractHooksFromObject({ hooks: antigravityRunHooks(obj.hooks) }, rootId, filePath, items, baseDir, hookHome);
+    extractHooksFromObject({ hooks: runHooks(obj.hooks, antigravityRuns) }, rootId, filePath, items, baseDir, hookHome);
     return;
   }
   for (const [groupName, group] of Object.entries(obj)) {
     if (!enabledAntigravityGroup(group)) continue;
     const before = items.length;
-    extractHooksFromObject({ hooks: antigravityRunHooks(group) }, rootId, filePath, items, baseDir, hookHome);
+    extractHooksFromObject({ hooks: runHooks(group, antigravityRuns) }, rootId, filePath, items, baseDir, hookHome);
     for (let i = before; i < items.length; i++) {
       items[i].id = `root:${rootId}:hook:${groupName}:${i - before}:${items[i].identity.sha256.slice(0, 12)}`;
     }
@@ -2364,7 +2372,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
 
   const codexHooks = path.join(homes.codex, "hooks.json");
   const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope);
-  if (codexParsed) extractHooksFromObject(codexParsed, "codex", codexHooks, items, homes.codex, hookHome);
+  if (codexParsed) extractHooksFromObject({ hooks: runHooks(Object(codexParsed.hooks), codexRuns) }, "codex", codexHooks, items, homes.codex, hookHome);
 
   const geminiHooks = path.join(homes.gemini, "hooks.json");
   const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity", homeScope);

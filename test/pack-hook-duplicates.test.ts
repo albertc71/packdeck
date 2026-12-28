@@ -1860,6 +1860,63 @@ test("bounded check: a pack's hook is active twice in Antigravity, and is left o
   }
 });
 
+// Intent: two hooks in Codex's own hooks.json are no active duplicate when Codex does not have their event. Packdeck said
+// that a Notification hook written there twice runs twice, though Codex runs neither.
+// Rule: Codex counts as running a hook in its settings exactly when the name it stands under is, letter for letter, one of
+// Codex's events. The installed codex 0.180.0 listed the hooks of a hooks.json for each of these names: two for each event
+// it has, and none for any other name.
+const codexHas = new Set([...codexSupported, "PreModelRequest", "PostModelRequest", "Interrupt"]);
+const codexSpellings = [...codexHas, "PostToolUseFailure", "Notification", "PreInvocation", "PostInvocation", "TeammateIdle", "TaskCompleted", "BeforeTool", "AfterTool"].flatMap((event) => {
+  const snake = event.replace(/(?<!^)([A-Z])/g, "_$1").toLowerCase();
+  const names = [event, event.toLowerCase(), event.toUpperCase(), event[0].toLowerCase() + event.slice(1), snake, snake.replaceAll("_", "-"), ` ${event} `];
+  return [...new Set(names)].map((spelling) => ({ event, spelling }));
+}).map((item, index) => ({ ...item, word: `case-${index}.`, command: `echo case-${index}.` }));
+
+test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.json as running twice exactly on the names Codex takes, and other agents keep their marks (145 names, 3 files)", (t) => {
+  assert.equal(codexSpellings.length, 145);
+  const { homes, panel, list } = open(t);
+  const spelled = codexSpellings.map(({ spelling, command }) => ({ event: spelling, command })), exact = codexSpellings.map(({ event, command }) => ({ event, command }));
+  const codex = path.join(homes.codex, "hooks.json"), shared = path.join(homes.agents, "hooks.json");
+  const taken = codexSpellings.filter(({ spelling }) => codexHas.has(spelling)).map(({ command }) => command).sort();
+  const files = { "the name twice": [...spelled, ...spelled], "the name and the event's own": [...spelled, ...exact] };
+  for (const [what, hooks] of Object.entries(files)) {
+    write(codex, declared(hooks));
+    const found = panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, kind, name }) => `${harness} ${kind} ${name.slice(name.indexOf("echo "))}`);
+    assert.deepEqual(found.sort(), taken.map((command) => `codex hook ${command}`), `dedupe: ${what}`);
+    const marked = list("installed").filter(({ duplicateStatus }) => duplicateStatus.status !== "unique").map(({ command, duplicateStatus: { status, harnesses } }) => `${command} ${status} ${harnesses}`);
+    assert.deepEqual(marked.sort(), taken.flatMap((command) => Array(2).fill(`${command} active-duplicate codex`)), `the Hooks list: ${what}`);
+  }
+  fs.rmSync(codex);
+
+  write(shared, declared([...spelled, ...spelled]));
+  const rows = list("installed");
+  for (const { spelling, command } of codexSpellings) {
+    const marks = rows.filter((hook) => hook.command === command).map(({ duplicateStatus: { harnesses = [] } }) => [harnesses.includes("claude"), harnesses.includes("codex")]);
+    assert.deepEqual(marks, Array(2).fill([true, codexHas.has(spelling)]), `~/.agents/hooks.json, Claude Code then Codex: ${JSON.stringify(spelling)}`);
+  }
+});
+
+// Intent: README.md, Agents and folders: a profile's plugin leaves out a hook the agent already loads, since a hook that
+// runs twice is better than one that never runs. A pack's PreToolUse hook was left out beside a pre_tool_use hook, which
+// Codex ignores, so neither ran.
+// Rule: the Codex plugin leaves out an approved pack hook, and the Hooks list marks it, exactly when Codex takes the name
+// its settings give the same hook.
+test("bounded check: the Codex plugin leaves out a pack's hook exactly when Codex takes the name its settings give the hook (74 names)", (t) => {
+  const items = codexSpellings.filter(({ event }) => codexSupported.has(event));
+  assert.equal(items.length, 74);
+  const { homes, plugin, add, allowAll, profileOn, list } = open(t);
+  write(path.join(homes.codex, "hooks.json"), declared(items.map(({ spelling, command }) => ({ event: spelling, command }))));
+  add("guard", items.map(({ event, command }) => ({ event, command })));
+  allowAll();
+  profileOn();
+  const inPlugin = fs.readFileSync(path.join(plugin, "hooks", "codex-hooks.json"), "utf8"), packs = list("library");
+  // A pack's hook is listed and written with the full path of its program.
+  for (const { event, spelling, word } of items) {
+    const { status, harnesses } = packs.find(({ command }) => command!.endsWith(` ${word}`))!.duplicateStatus;
+    assert.deepEqual([inPlugin.includes(` ${word}`), status, harnesses], spelling === event ? [false, "inactive-duplicate", ["codex"]] : [true, "unique", undefined], JSON.stringify(spelling));
+  }
+});
+
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
   for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder", "~", "$HOME"])]) {
     const { root, home, bin, homes, panel, add, allowAll, profileOn, held, list, reported } = open(t);
