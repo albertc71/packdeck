@@ -10,7 +10,7 @@ import path from "node:path";
 import { agentName } from "./harness-registry.ts";
 import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
-import { documentedBlocking, type BlockingAnswer } from "./hook-blocking.ts";
+import { documentedBlocking } from "./hook-blocking.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
@@ -450,7 +450,9 @@ function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undef
     if (norm === "userpromptsubmit" || norm === "userpromptsubmitted") return "userPromptSubmitted";
     if (norm === "sessionstart") return "sessionStart";
     if (norm === "sessionend") return "sessionEnd";
-    if (norm === "stop" || norm === "agentstop") return "agentStop";
+    // Copilot sends its VS Code input to a hook configured as Stop and its own input to one configured as agentStop.
+    if (norm === "stop") return "Stop";
+    if (norm === "agentstop") return "agentStop";
     if (norm === "posttoolusefailure" || norm === "erroroccurred") return "errorOccurred";
     return rawEvent?.trim() || "preToolUse";
   }
@@ -701,7 +703,31 @@ export function buildHookStdinPreset(
         event: canonicalEvent,
         label: "Copilot agentStop",
         description: "When Copilot CLI finishes a turn",
-        payload: { ...common, sessionId: "packdeck-test-session", transcriptPath: path.join(cwd, ".copilot-transcript.jsonl"), stopReason: "end_turn", stop_hook_active: false },
+        payload: {
+          sessionId: "packdeck-test-session",
+          timestamp: common.timestamp,
+          cwd,
+          transcriptPath: path.join(cwd, ".copilot-transcript.jsonl"),
+          stopReason: "end_turn",
+          stop_hook_active: false,
+        },
+      };
+    }
+    if (canonicalEvent === "Stop") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Copilot Stop",
+        description: "When Copilot CLI finishes a turn, with VS Code field names",
+        payload: {
+          hook_event_name: "Stop",
+          session_id: "packdeck-test-session",
+          timestamp: new Date(common.timestamp).toISOString(),
+          cwd,
+          transcript_path: path.join(cwd, ".copilot-transcript.jsonl"),
+          stop_reason: "end_turn",
+          stop_hook_active: false,
+        },
       };
     }
     if (canonicalEvent === "errorOccurred") {
@@ -961,6 +987,7 @@ const DIALECT_PRESET_EVENTS: Record<HookDialect, string[]> = {
     "sessionStart",
     "sessionEnd",
     "agentStop",
+    "Stop",
     "errorOccurred",
   ],
 };
@@ -2212,7 +2239,7 @@ const ANTIGRAVITY_ALLOWED_KEYS: Record<string, Set<string>> = {
   Stop: new Set(["decision", "reason"]),
 };
 
-interface HookOutcome {
+export interface HookOutcome {
   dialect: HookDialect;
   event: string;
   exitCode: number | null;
@@ -2231,15 +2258,8 @@ interface HookOutcome {
 export function parseHookVerdict(params: HookOutcome): HookVerdict {
   const answered = readHookAnswer(params);
   if (answered.kind === "cancelled") return answered;
-  const { blocks, note } = documentedBlocking(params.dialect, params.event, answered.blocksAction ? blockingAnswer(params, answered) : null);
+  const { blocks, note } = documentedBlocking(params, answered);
   return { ...answered, blocksAction: blocks, ...(note ? { blockNote: note } : {}) };
-}
-
-function blockingAnswer(params: HookOutcome, { kind, continue: goesOn }: HookVerdict): BlockingAnswer {
-  if (kind === "deny") return goesOn === false ? "stop" : params.exitCode === 2 ? "exit" : "decision";
-  if (params.timedOut) return "timeout";
-  if (params.exitCode === 0 && !params.outputLimitExceeded) return "output";
-  return params.httpStatus === undefined ? "crash" : "http";
 }
 
 // What the hook's exit and output say. Here blocksAction means only that the hook answered in a way that blocks where

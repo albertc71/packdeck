@@ -754,8 +754,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           const results = await engine.verifyHookGuardrails(parsed.id, previewHash, controller.signal);
           if (asJson) emit(results);
           else {
-            for (const result of results) console.log(`${result.passed ? "PASS" : "FAIL"}  ${visible(result.name)}: expected ${result.expect}, observed ${result.actual}`);
-            for (const note of new Set(results.flatMap((result) => result.blockNote ?? []))) console.log(visible(note));
+            for (const result of results) {
+              console.log(`${result.passed ? "PASS" : "FAIL"}  ${visible(result.name)}: expected ${result.expect}, observed ${result.actual}`);
+              if (result.blockNote) console.log(`      ${visible(result.blockNote)}`);
+            }
           }
           if (results.some((result) => !result.passed)) process.exitCode = 1;
           return;

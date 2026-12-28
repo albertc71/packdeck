@@ -408,7 +408,8 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
     const event = dialect === "cursor" ? "beforeShellExecution" : dialect === "copilot" ? "preToolUse" : "PreToolUse";
     for (const failClosed of [false, true]) {
       const expectedFail = failClosed ? "fail-closed" : "fail-open";
-      // Codex documents no way to make a failed hook block, and Copilot documents that a timeout never does.
+      // For the failure policy each case supplies, not an agent's own default: Codex documents no way to make a failed
+      // hook block, and Copilot documents that a timeout never does.
       const failureBlocks = failClosed && dialect !== "codex";
       const timeoutBlocks = failureBlocks && dialect !== "copilot";
 
