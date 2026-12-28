@@ -49,8 +49,11 @@ export interface UnopenedFolder {
   hookFolder?: true;
   // A folder of commands, such as ~/.claude/commands, or one inside it.
   commandFolder?: true;
-  // An agent's plugins folder that Packdeck looks in for the profiles' plugins: ~/.grok/plugins.
+  // An agent's plugins folder that Packdeck looks in for the profiles' plugins, such as ~/.grok/plugins, or a folder in it
+  // above them, such as ~/.codex/plugins/cache.
   pluginFolder?: true;
+  // No switch has to look in that plugins folder, so none refuses beside it. One may refuse beside ~/.grok/plugins.
+  switchesGoOn?: true;
   // The folder of one profile's plugin that an agent loads, such as ~/.grok/plugins/pd-daily, or one inside it.
   profilePlugin?: true;
 }

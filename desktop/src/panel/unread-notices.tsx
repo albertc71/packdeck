@@ -41,7 +41,7 @@ export function ClosedAgentFolders() {
   const subagents = unopened.filter((folder) => folder.subagentFolder)
   const hooks = unopened.filter((folder) => folder.hookFolder)
   const commands = unopened.filter((folder) => folder.commandFolder)
-  // The Third-party plugins tab lists what is in this folder and names it itself.
+  // The Third-party plugins tab lists what is in these folders and names them itself.
   const plugins = state.hubTab === "native-plugins" ? [] : unopened.filter((folder) => folder.pluginFolder)
   const goesOn = (it: string, what: string, until = `you can open ${it} again`) => `Skill and profile switches, All off and Restore still work for ${what} and change nothing in ${it} until ${until}.`
   const profilePlugins = unopened.filter((folder) => folder.profilePlugin)
@@ -92,7 +92,7 @@ export function ClosedAgentFolders() {
         <UnreadNotice
           label="Plugins folders Packdeck could not open"
           title={`${count(plugins.length, "plugins folder")} could not be opened.`}
-          detail={`Any profile's plugin inside ${them(plugins)} could not be checked, and Packdeck may refuse to switch skills, hooks and profiles until you can open ${them(plugins)} again.`}
+          detail={`Any profile's plugin inside ${them(plugins)} could not be checked, ${plugins.every((folder) => folder.switchesGoOn) ? "so Packdeck may miss a duplicate" : "and Packdeck may refuse to switch skills, hooks and profiles"} until you can open ${them(plugins)} again.`}
           items={plugins.map((folder) => ({ key: folder.path, ...folder }))}
         />
       ) : null}

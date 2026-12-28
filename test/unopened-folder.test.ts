@@ -592,13 +592,16 @@ function pluginFolders(t: TestContext) {
   return { home, homes, engine, at, write, skill, snapshot, lists };
 }
 const PLUGIN_FOLDERS = [".claude/plugins", ".codex/plugins", ".grok/plugins", ".gemini/config/plugins"];
+const byPath = <T extends { path: string }>(items: T[]): T[] => items.sort((a, b) => a.path.localeCompare(b.path));
 const GROK_PLUGINS = { path: ".grok/plugins", code: "EACCES", pluginFolder: true };
+const ANTIGRAVITY_PLUGINS = { path: ".gemini/config/plugins", code: "EACCES", pluginFolder: true, switchesGoOn: true };
+const CODEX_PLUGINS = { path: ".codex/plugins", code: "EACCES", pluginFolder: true, switchesGoOn: true };
 
 // Bounded check of one rule on the real scans: whichever agents' plugins folders cannot be opened and wherever a profile's
 // plugin is listed, the app shows every skill, hook, subagent, tool server and command that it shows with all of them open,
-// names Grok Build's plugins folder exactly when it is closed and may hold such a plugin, and claims nothing about a plugin
+// names each folder exactly when it is closed and its agent may load such a plugin from it, and claims nothing about a plugin
 // there that it could not look up. Every set of the four folders is tried with each of six lists.
-test("whichever agents' plugins folders cannot be opened and wherever a profile's plugin is listed, the app shows everything else and names Grok Build's folder when it could not look for that plugin", { skip: readsEverything || passesThrough }, (t) => {
+test("whichever agents' plugins folders cannot be opened and wherever a profile's plugin is listed, the app shows everything else and names each folder where it could not look for that plugin", { skip: readsEverything || passesThrough }, (t) => {
   const listed: Array<Array<keyof ReturnType<typeof pluginFolders>["lists"]>> = [[], ["catalog"], ["settings"], ["profile off"], ["profile on"], ["catalog", "settings", "profile off"]];
   let tried = 0;
   for (const ways of listed) {
@@ -619,17 +622,25 @@ test("whichever agents' plugins folders cannot be opened and wherever a profile'
       // Claude Code's catalog lies in its own plugins folder, so with that one closed nothing says a plugin is listed there.
       const known = ways.filter((way) => way !== "catalog" || !shut.includes(".claude/plugins"));
       const grokShut = shut.includes(".grok/plugins");
+      // Claude Code loads a profile's plugin from Packdeck's own folder, Codex only that of a profile that is on, and
+      // Antigravity whatever an earlier version left there.
+      const on = ways.includes("profile on");
+      const named = [
+        ...(grokShut && known.length ? [GROK_PLUGINS] : []),
+        ...(shut.includes(ANTIGRAVITY_PLUGINS.path) && (on || ways.includes("profile off")) ? [ANTIGRAVITY_PLUGINS] : []),
+        ...(shut.includes(CODEX_PLUGINS.path) && on ? [CODEX_PLUGINS] : []),
+      ];
       closed(shut.map(at), () => {
         const app = snapshot();
         assert.deepEqual(shows(app), everything, `everything else, ${label}`);
-        assert.deepEqual(app.unopenedFolders.map((folder) => ({ ...folder, path: path.relative(home, folder.path) })), grokShut && known.length ? [GROK_PLUGINS] : [], `named, ${label}`);
+        assert.deepEqual(byPath(app.unopenedFolders.map((folder) => ({ ...folder, path: path.relative(home, folder.path) }))), byPath(named), `named, ${label}`);
         const claims = app.dedupe.warnings.filter(({ code }) => code === "grok-foreign-plugin" || code === "claude-fallback-plugin").map(({ code }) => code);
         // Grok Build also loads what Claude Code has installed, so one of a profile that is off shows as a leak.
         const leaks = !grokShut && known.some((way) => way === "catalog" || way === "settings");
         assert.deepEqual(claims, leaks ? ["claude-fallback-plugin"] : [], `claimed of Grok Build, ${label}`);
         // The loadout looks for profile plugins even with no profile saved, so a renamed or deleted profile's Antigravity copy is checked.
-        const warned = computeBlindSpots(homes, homes.packdeck).warnings.filter(({ path: folder, message }) => folder === at(".grok/plugins") || /scan hooks/.test(message));
-        assert.deepEqual(warned.map(({ message }) => message), grokShut && known.length ? ["Could not open a plugins folder: EACCES: permission denied"] : [], `blind-spots, ${label}`);
+        const warned = computeBlindSpots(homes, homes.packdeck).warnings.filter(({ path: folder, message }) => PLUGIN_FOLDERS.some((name) => folder === at(name)) || /scan hooks/.test(message));
+        assert.deepEqual(byPath(warned.map(({ path: folder, message }) => ({ path: path.relative(home, folder ?? ""), message }))), byPath(named).map((folder) => ({ path: folder.path, message: "Could not open a plugins folder: EACCES: permission denied" })), `blind-spots, ${label}`);
       });
       tried += 1;
     }

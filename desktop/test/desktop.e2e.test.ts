@@ -1800,6 +1800,79 @@ journey("beside the closed folder of a profile's plugin in Grok Build, a switch 
   }
 });
 
+// Intent: a report that Antigravity's plugins folder, closed as a whole, was passed over as if Antigravity held no copy of a
+// profile's plugin, and that Codex's was named only on Home. The Library must name each and keep every readable skill, and
+// what goes through beside them must still go through.
+journey("Antigravity's and Codex's plugins folders closed as a whole are named in the Library once, every skill stays through Refresh, and a profile switch and Deduplicate go through", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+  write(path.join(env.PACKDECK_CODEX_SKILLS!, "deploy-checks", "SKILL.md"), "---\nname: deploy-checks\ndescription: Runs the checks a deploy needs\n---\n\nRead the project's instructions first.\n");
+  const engine = engineFromEnv(env);
+  engine.installed();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:codex", "deploy-checks");
+  engine.on("Daily");
+  engine.createProfile("Release");
+  engine.addToProfile("Release", "installed:claude", "ub-mode");
+  // Grok Build then loads the skill beside the profile's copy, so Deduplicate has something to take out.
+  fs.cpSync(path.join(env.PACKDECK_CODEX_SKILLS!, "deploy-checks"), path.join(env.PACKDECK_GROK_SKILLS!, "deploy-checks"), { recursive: true });
+  const folders = [path.join(env.PACKDECK_CODEX_HOME!, "plugins"), path.join(env.PACKDECK_GEMINI_HOME!, "plugins")];
+  for (const folder of folders) fs.mkdirSync(folder, { recursive: true });
+
+  let reopen: Array<() => void> = [];
+  const close = () => { reopen = folders.map((folder) => denyRead(folder)); };
+  const open = () => { for (const step of reopen.splice(0)) step(); };
+  close();
+  try {
+    const { page } = await launch(root, env);
+    const messages = page.locator("#messages");
+    const notice = closedNotice(page, "Plugins");
+    const looks = async (where: string) => {
+      await page.locator('[data-skill-key="installed:codex:deploy-checks"]').first().waitFor();
+      const shown = await page.locator("[data-skill-key]").evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).filter((key) => key?.startsWith("installed:")).sort());
+      assert.deepEqual(shown, ["installed:claude:ub-mode", "installed:codex:deploy-checks", "installed:grok:deploy-checks"], where);
+      assert.equal(await messages.locator(".error").count(), 0, `${where} shows no error: ${await messages.innerText()}`);
+      assert.match(await notice.innerText(), /^2 plugins folders could not be opened\. Any profile's plugin inside them could not be checked, so Packdeck may miss a duplicate until you can open them again\./, where);
+      assert.deepEqual((await notice.getByRole("listitem").allInnerTexts()).sort(), folders.map((folder) => `${folder} (permission denied, EACCES)`).sort(), where);
+    };
+    await tab(page, "Installed");
+    await looks("opening the Library");
+    await shot(page, "closed-plugins-folders-skills");
+    await hubTab(page, "native-plugins").click();
+    for (const folder of folders) await page.locator("#content").getByText(folder).waitFor();
+    assert.equal(await notice.count(), 0, "the Third-party plugins tab names the folders in its own warnings only");
+    await hubTab(page, "skills").click();
+
+    await tab(page, "Home");
+    await click(page, "Show duplicates");
+    assert.equal(await page.locator("#content").getByText("could not be read").count(), 0, "Home does not name the folders a second time");
+    await page.locator('[data-focus-key="dedupe-fix"]').click();
+    await messages.getByText("Deduplication applied.").waitFor();
+    await shot(page, "closed-plugins-folders-deduplicate");
+    await profileSwitch(page, "Release").click();
+    await page.waitForFunction(() => document.querySelector('[role="dialog"] [data-focus-key="confirm-switch"]') || document.querySelector('[data-focus-key="profile-switch:Release"]')?.getAttribute("aria-checked") === "true");
+    await confirmImpactIfOpen(page);
+    assert.equal(await profileSwitch(page, "Release").getAttribute("aria-checked"), "true", await messages.innerText());
+
+    open();
+    await tab(page, "Installed");
+    await click(page, "Refresh");
+    await notice.waitFor({ state: "detached" });
+    close();
+    await click(page, "Refresh");
+    await notice.waitFor();
+    await looks("Refresh with the folders closed again");
+  } finally {
+    open();
+  }
+});
+
 // An unreadable agent plugins folder used to leave the tab claiming the inventory was empty.
 journey("Third-party plugins names a closed agent plugins folder instead of showing the empty state and recovers on Refresh", {
   skip: readsEverything, timeout: 90_000,
