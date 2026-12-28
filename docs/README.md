@@ -30,7 +30,7 @@ New here? Start with the [main README](../README.md). These pages hold the detai
 | Page | What it holds |
 | --- | --- |
 | [Hooks and subagents](hooks.md) | Where they are read from, switching them, Claude Code mods, and testing a hook |
-| [Translate one MCP server for several agents](mcp-servers.md) | Writing one server into the settings of several agents |
+| [Translate one MCP server for several agents](mcp-servers.md) | Copying a tool server to another agent in the app, or writing one into the settings of several agents |
 | [Plugin parts](plugin-parts.md) | What each agent gets of a plugin's commands, subagents, hooks and tool servers, each part's yes, and how Restore removes them |
 | [Plugins](plugins.md) | The list of what Packdeck is made of, adding an agent, change sets and local code plugins |
 | [Isolated code worker](plugin-worker.md) | How approved local code is run |
