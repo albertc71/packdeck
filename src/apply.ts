@@ -687,7 +687,17 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   // settings and copies.
   const approved = run ? approvalsToName(home) : null;
   if (!listing) saveApprovals(home, [], "all");
-  if (run) noteApprovedParts(home, run, approved);
+  // The parts are named last: naming them reads the pack records, and a read before the cleanup's own would take the
+  // failure the cleanup stops on and reports.
+  try {
+    return cleanAfterWithdrawal(home, homePlace, optionsFor, run);
+  } finally {
+    if (run) noteApprovedParts(home, run, approved);
+  }
+}
+
+function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions, run?: RestoreRun): { notices: string[]; profiles: Profile[]; version: string | null } {
+  const listing = run?.dry === true;
   // Every file the cleanup depends on is read now, under the write lock, so a file that became unreadable after
   // Packdeck opened is found before anything else is changed.
   const read = <T>(what: string, load: () => T): T => {
