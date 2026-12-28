@@ -30,6 +30,7 @@ export interface OwnedFileHandle {
   parentStat: fs.BigIntStats;
   parentReal: string;
   cleanup: (checkFolder?: () => void) => void;
+  forget?: () => void;
 }
 
 export interface DarwinAclInfo {
@@ -448,6 +449,7 @@ export function createPrivateOwnedFile(
   contents: string | Buffer,
   writeVia: "path" | "fd",
   checkFolder?: () => void,
+  remember?: (owned: OwnedFileHandle) => () => void,
 ): OwnedFileHandle {
   const parent = path.dirname(targetPath);
   const parentStat = fs.statSync(parent, { bigint: true });
@@ -463,9 +465,15 @@ export function createPrivateOwnedFile(
     throw error;
   }
   fs.closeSync(fd);
-  const cleanup = (overrideCheckFolder?: () => void) =>
-    cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder);
+  const owned: OwnedFileHandle = {
+    identity, parentStat, parentReal,
+    cleanup(overrideCheckFolder) {
+      cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder);
+      owned.forget?.();
+    },
+  };
   try {
+    owned.forget = remember?.(owned);
     settingsAclOps.ensurePrivateStaging(sourceFile, targetPath, identity);
     assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true });
     if (writeVia === "path") {
@@ -483,9 +491,9 @@ export function createPrivateOwnedFile(
       } finally { fs.closeSync(writeFd); }
     }
     assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`);
-    return { identity, parentStat, parentReal, cleanup };
+    return owned;
   } catch (error) {
-    try { cleanup(); } catch (cleanupError) {
+    try { owned.cleanup(); } catch (cleanupError) {
       if (error instanceof Error) {
         error.message += `; ${path.basename(targetPath)} was left beside ${path.basename(sourceFile)}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
       }
