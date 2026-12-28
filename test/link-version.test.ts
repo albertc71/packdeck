@@ -1,0 +1,196 @@
+// Intent: adding owner/repo#v1.2 or a GitHub link ending in #v1.2 fetches that version, or says that the part after #
+// was ignored. A copied link can end in #readme, and a pack saved before this rule holds the default branch's files
+// under a source that still ends in its part.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import tls from "node:tls";
+import { openEngine } from "../src/engine.ts";
+import { ignoredLinkPartNotice } from "../src/ignored-link-part.ts";
+import type { NetworkOptions } from "../src/net-guard.ts";
+import { defaultHomes, packDir } from "../src/paths.ts";
+import { sanitizeRemoteSource } from "../src/profile-sync.ts";
+import type { PackRecord } from "../src/types.ts";
+import { answer, fixtureGitEnv, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
+import { localGitTransport } from "./local-git-transport.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+const packId = "example/skills";
+const repoLink = `https://github.com/${packId}`;
+
+// A stand-in for github.com/example/skills whose default branch moved on after v1.2, for both ways of adding a pack.
+async function repository(t: TestContext) {
+  const root = fs.realpathSync(scratchFolder(t, "packdeck-link-version-"));
+  const repo = plainRepository(root);
+  runGit(repo, ["branch", "-M", "main"]);
+  // GitHub serves any commit a branch or tag reaches; Git's own server does so only when told to.
+  runGit(repo, ["config", "uploadpack.allowReachableSHA1InWant", "true"]);
+  const advance = (line: string) => {
+    fs.appendFileSync(path.join(repo, "skills/tdd/SKILL.md"), `\n${line}\n`);
+    runGit(repo, ["commit", "-qam", line]);
+    return runGit(repo, ["rev-parse", "HEAD"]);
+  };
+  const tagged = runGit(repo, ["rev-parse", "HEAD"]);
+  for (const tag of ["v1.2", "v1.2.zip", "v1.2.git", "both"]) runGit(repo, ["tag", "-a", tag, "-m", tag]);
+  const branched = advance("Write the failing test first.");
+  for (const branch of ["feature/fix-#12", "both"]) runGit(repo, ["branch", branch]);
+  const head = advance("Keep each step small.");
+  runGit(repo, ["tag", "main", tagged]);
+  const transport = localGitTransport(repo);
+  const env = { GIT_ALLOW_PROTOCOL: transport.protocol, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`, GIT_CONFIG_VALUE_0: `${repoLink}.git`, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+  const server = await serveRepository(repo, { sent: 0 });
+  t.after(() => server.close());
+  const network: NetworkOptions = {
+    lookup: async () => [githubAddress],
+    connect: (_address, _port, servername) => tls.connect({ host: "127.0.0.1", port: server.port, servername, ca: githubCertificate().cert }),
+    transport: async (url) => answer(url.href === refList ? 200 : 404),
+  };
+  let homes = 0;
+  const library = () => {
+    const paths = defaultHomes(path.join(root, `home-${homes++}`));
+    const engine = openEngine({ home: paths.packdeck, homes: paths, allowRoots: [root], network });
+    const record = path.join(packDir(paths.packdeck, packId), "pack.json");
+    const saved = (): PackRecord => JSON.parse(fs.readFileSync(record, "utf8"));
+    const routes = {
+      add: async (source: string) => engine.add(source).ignoredLinkPart,
+      "Add link": async (source: string) => {
+        const draft = await engine.stageImport(source);
+        assert.ok(draft.kind === "import");
+        engine.validateDraft(draft.id, { selection: draft.choices.map(({ code }) => code) });
+        await engine.confirmDraft(draft.id);
+        return draft.ignoredLinkPart;
+      },
+    };
+    return { engine, routes, saved, record, home: paths.packdeck, files: path.join(path.dirname(record), "files") };
+  };
+  return { root, repo, advance, commits: { tagged, branched, head }, env, library };
+}
+
+const routeNames = ["add", "Add link"] as const;
+
+test("a # part on a GitHub link fetches the version it names, and anything else is named as ignored", async (t) => {
+  const { commits: { tagged, branched, head }, library } = await repository(t);
+  const cases: { link: string; commit: string; source: string; ignored?: string }[] = [
+    { link: `${packId}#v1.2`, commit: tagged, source: `${repoLink}/tree/v1.2` },
+    { link: `${repoLink}#v1.2`, commit: tagged, source: `${repoLink}/tree/v1.2` },
+    { link: `${repoLink}.git#refs/tags/both`, commit: tagged, source: `${repoLink}/tree/refs/tags/both` },
+    { link: `${packId}#both`, commit: branched, source: `${repoLink}/tree/both` },
+    { link: `${packId}#feature/fix-#12`, commit: branched, source: `${repoLink}/tree/feature/fix-%2312` },
+    { link: `${repoLink}#feature%2Ffix-%2312`, commit: branched, source: `${repoLink}/tree/feature/fix-%2312` },
+    { link: `${packId}#${branched}`, commit: branched, source: `${repoLink}/tree/${branched}` },
+    // Read back as typed, the first would be an archive link and the second would lose its ending.
+    { link: `${packId}#v1.2.zip`, commit: tagged, source: `${repoLink}/tree/v1.2%2Ezip` },
+    { link: `${packId}#v1.2.git`, commit: tagged, source: `${repoLink}/tree/v1.2%2Egit` },
+    { link: `${repoLink}#readme`, commit: head, source: repoLink, ignored: "readme" },
+    { link: `${packId}#v9`, commit: head, source: packId, ignored: "v9" },
+    { link: `${packId}#${tagged.slice(0, 7)}`, commit: head, source: packId, ignored: tagged.slice(0, 7) },
+    { link: `${repoLink}#v1.2/skills`, commit: head, source: repoLink, ignored: "v1.2/skills" },
+    { link: `${repoLink}/tree/v1.2#usage`, commit: tagged, source: `${repoLink}/tree/v1.2`, ignored: "usage" },
+    { link: `${repoLink}/tree/v1.2#main`, commit: tagged, source: `${repoLink}/tree/v1.2`, ignored: "main" },
+  ];
+  for (const { link, commit, source, ignored } of cases) for (const route of routeNames) {
+    const { routes, saved, engine } = library();
+    assert.equal(await routes[route](link), ignored, `${route} ${link}`);
+    assert.equal(saved().commit, commit, `${route} ${link}`);
+    assert.equal(saved().source, source, `${route} ${link}`);
+    assert.equal("ignoredLinkPart" in saved(), false, "the notice belongs to the add, not to the pack");
+    // Another computer and a later update read the saved source, so it must give the same version on its own.
+    assert.equal(sanitizeRemoteSource(saved().source)?.source, source);
+    engine.setPackUpdates(true);
+    assert.equal((await engine.update(packId)).after, commit, `${route} ${link} after an update`);
+  }
+});
+
+test("a pack saved with its # part keeps the branch it was fetched from through update, a second add and lost files", async (t) => {
+  const { advance, commits, library } = await repository(t);
+  const links = { add: `${packId}#v1.2`, "Add link": `${repoLink}#v1.2` };
+  for (const route of routeNames) {
+    const { engine, routes, saved, record, files } = library();
+    await routes[route](links[route].split("#")[0]);
+    fs.writeFileSync(record, JSON.stringify({ ...saved(), source: links[route] }));
+    const latest = advance(`Follow up on ${route}.`);
+    assert.notEqual(latest, commits.tagged);
+    engine.setPackUpdates(true);
+    assert.equal((await engine.update(packId)).after, latest);
+    assert.equal(saved().source, links[route]);
+    if (route === "add") assert.equal(engine.add(links[route]).ignoredLinkPart, "v1.2");
+    fs.rmSync(files, { recursive: true });
+    assert.equal(await routes[route](links[route]), "v1.2");
+    assert.equal(saved().commit, latest);
+    assert.equal(saved().source, links[route]);
+    assert.ok(fs.existsSync(path.join(files, "skills/tdd/SKILL.md")));
+  }
+});
+
+test("asking for a version of a pack already saved from another one is refused, never answered with the saved copy", async (t) => {
+  const { library } = await repository(t);
+  // A branch and a tag of one name are two versions: "both" is a branch and a tag, and so is the default branch's name.
+  const asks: [saved: string, asked: string, same: boolean][] = [
+    [packId, `${packId}#v1.2`, false],
+    [packId, `${packId}#refs/tags/main`, false],
+    [`${packId}#refs/tags/main`, packId, false],
+    [`${packId}#both`, `${packId}#refs/tags/both`, false],
+    [`${packId}#both`, `${repoLink}/tree/refs/tags/both`, false],
+    [`${packId}#refs/tags/both`, `${packId}#both`, false],
+    [`${packId}#refs/tags/both`, `${packId}#refs/heads/both`, false],
+    [packId, `${packId}#main`, true],
+    [`${packId}#refs/tags/v1.2`, `${packId}#v1.2`, true],
+    [`${packId}#both`, `${packId}#refs/heads/both`, true],
+  ];
+  for (const route of routeNames) for (const [first, second, same] of asks) {
+    const { engine, routes, saved } = library();
+    await routes[route](first);
+    const before = saved();
+    // Add link refuses any pack already saved, so a link to the same version is given to packdeck add.
+    if (same) assert.equal(engine.add(second).commit, before.commit, `${second} after ${route} ${first}`);
+    else await assert.rejects(routes[route](second), /already (added|exists)/, `${route} ${second} after ${first}`);
+    assert.deepEqual(saved(), before);
+  }
+});
+
+test("a pack pinned by its commit alone is not given back for another version", async (t) => {
+  const { commits: { tagged, head }, library } = await repository(t);
+  // As a marketplace entry with a sha is saved: the commit, with no branch name, under the marketplace's own link. Older
+  // records do not say that it is a commit.
+  for (const refKind of ["commit", undefined]) {
+    const { engine, saved, record } = library();
+    engine.add(packId);
+    fs.writeFileSync(record, JSON.stringify({ ...saved(), source: "https://example.com/marketplace.json#skills", branch: null, refKind }));
+    for (const link of [packId, repoLink, `${packId}#readme`, `${packId}#v1.2`, `${packId}#${tagged}`]) assert.throws(() => engine.add(link), /already added/, `${link} with ${refKind}`);
+    assert.equal(engine.add(`${packId}#${head}`).commit, head);
+  }
+});
+
+test("packdeck add names an ignored # part on standard error and keeps its JSON as it was", async (t) => {
+  const { root, env, library } = await repository(t);
+  const run = (link: string) => {
+    const { home } = library();
+    const result = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../src/bin.js"), "add", link], { encoding: "utf8", env: { ...fixtureGitEnv, ...env, HOME: root, USERPROFILE: root, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0" } });
+    assert.equal(result.status, 0, result.stderr);
+    return { shown: JSON.parse(result.stdout), told: result.stderr.trim() };
+  };
+  const plain = run(packId);
+  assert.equal(plain.told, "");
+  assert.equal(run(`${packId}#v1.2`).told, "");
+  const ignored = run(`${repoLink}#readme`);
+  assert.equal(ignored.told, "Packdeck ignored #readme at the end of the link. This copy is from the main branch.");
+  assert.deepEqual(ignored.shown, plain.shown);
+});
+
+test("the notice names the version used when there is one", () => {
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  for (const [copy, used] of [
+    [{ branch: "main", refKind: "branch", commit }, " This copy is from the main branch."],
+    [{ branch: "v1.2", refKind: "tag", commit }, " This copy is from tag v1.2."],
+    [{ branch: commit, refKind: "commit", commit }, " This copy is from commit 0123456789ab."],
+    [{ branch: "main", commit }, " This copy is from main."],
+    [{ branch: null, commit: null }, ""],
+  ] as const) assert.equal(ignoredLinkPartNotice("usage", copy), `Packdeck ignored #usage at the end of the link.${used}`);
+});

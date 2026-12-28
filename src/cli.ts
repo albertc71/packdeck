@@ -5,6 +5,7 @@ import { agentName, isAgentNamed } from "./harness-registry.ts";
 import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
 import { unreadableDetail } from "./skills.ts";
+import { ignoredLinkPartNotice } from "./ignored-link-part.ts";
 import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings, readSwitches } from "./store.ts";
 import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
@@ -189,7 +190,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const running = (id: string) => console.error(`draft ${id} is running`);
     const given = options(rest, "stage import");
     if (!given.has("--source")) {
-      emit(await engine.stageImport(link, running, given.get("--entry")));
+      const draft = await engine.stageImport(link, running, given.get("--entry"));
+      emit(draft);
+      if (draft.kind === "import" && draft.ignoredLinkPart !== undefined) console.error(visible(ignoredLinkPartNotice(draft.ignoredLinkPart, draft)));
       return;
     }
     const parser = required(given.get("--source"), "--source needs a code:name");
@@ -385,6 +388,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "add") {
     const pack = engine.add(required(rest[0], "add needs a GitHub link or a folder"), flags(rest, "--skills"));
     emit({ id: pack.id, author: pack.author, skills: pack.skills.map(brief) });
+    if (pack.ignoredLinkPart !== undefined) console.error(visible(ignoredLinkPartNotice(pack.ignoredLinkPart, pack)));
     return;
   }
   if (command === "remove") {

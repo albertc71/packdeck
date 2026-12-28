@@ -8,6 +8,7 @@
 
 - a GitHub repository, folder or `SKILL.md` link, or `owner/repo` shorthand;
 - `owner/repo@name` or `<git-link>@name`, where `name` is a branch, tag or full commit when the repository has one, and otherwise the one skill to offer;
+- `owner/repo#version` or a GitHub repository link ending in `#version`, where `version` is a branch, tag or full commit of the repository (see [A version at the end of a link](#a-version-at-the-end-of-a-link)). Any other part, such as `#readme`, is ignored, and the review says so;
 - any public https Git repository link, including GitLab `/-/tree/<ref>/<folder>` links;
 - a `.zip`, `.tar.gz` or `.tgz` link, optionally ending in `#sha256=<64 hex characters>`; a different download, or a second pin, is refused;
 - a direct link to a `SKILL.md` file;
@@ -18,6 +19,18 @@
 Use `stage folder` for a local folder instead; Packdeck fingerprints it and rejects a changed source before saving.
 
 Choosing one skill from a source, as with `owner/repo@skill`, saves none of its other skills, even one inside the chosen folder.
+
+### A version at the end of a link
+
+These rules also hold for `packdeck add`.
+
+- The part after `#` is a version only on `owner/repo` or a link to a whole GitHub repository. It is a branch or tag the repository has, as `v1.2` or `refs/tags/v1.2`, or a commit's full 40 characters.
+- Packdeck saves the version as GitHub's own link to it, such as `https://github.com/owner/repo/tree/v1.2`, so updates and exported profiles keep it.
+- Any other part is ignored, left out of the saved source and named with the branch, tag or commit used instead. The desktop app names it in the review, and the command line on standard error.
+- A link that already names a version, as a folder link or `owner/repo@name` does, keeps that version, and its `#` part is ignored in the same way.
+- A pack an older Packdeck saved with its `#` part holds the default branch's files. It stays on that branch when you update it or add the same link again.
+
+The `#` part of an archive or a site link is not a version: it holds the pin or the skill described above.
 
 ### Plugin marketplaces
 
@@ -38,6 +51,7 @@ Which commit is used:
 Entries that are refused:
 
 - an entry with a malformed `sha` or `ref`;
+- an entry whose Git `url` ends in a `#` part, since its version belongs in `ref` or `sha`;
 - a `git-subdir` entry without a `path`;
 - an archive entry with a `ref`, `sha` or `path`.
 
