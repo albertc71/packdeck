@@ -6,7 +6,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { activeCopies } from "../src/apply.ts";
+import { activeCopies, grokCustodyOf } from "../src/apply.ts";
 import { loadApprovals } from "../src/approvals.ts";
 import { comparableHookIdentity, needsShellExecution, verifyGrokInspect } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
@@ -14,6 +14,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import { antigravityMatcher } from "../src/plugin-parts.ts";
+import { loadState, saveState } from "../src/store.ts";
 import { closed } from "./agent-folders.ts";
 import { readsEverything } from "./deny-read.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
@@ -401,6 +402,97 @@ test("a copy of the plugin installed in Antigravity earlier runs the hook twice 
     assert.ok(!dedupe.activeDuplicates.some((entry) => entry.harness === "antigravity"));
   });
 });
+
+// The Hooks list missed a personal hook beside an old Antigravity copy after its pack changed or went away.
+// Antigravity's plugin setting and the group's own enabled flag decide whether the installed hook runs, not the profile switch.
+test("Antigravity reports the old hook twice exactly while both its installed copy and the matching personal hook run", (t) => {
+  const { home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
+  const script = "process.exit(0);\n";
+  const file = path.join(home, "guard.mjs");
+  write(file, script);
+  add("guard", [{ matcher: "Bash", command: `node "${ROOT}/guard.mjs"` }], { "guard.mjs": script });
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const [part] = list("library");
+  const hooksFile = path.join(copy, "hooks.json");
+  const installed = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
+  const command = process.platform === "win32" ? `node "${file}"` : "node ~/guard.mjs";
+  for (const pack of ["approved", "withdrawn", "changed", "deleted"]) {
+    if (pack === "withdrawn") panel["packdeck.part.deny"]({ id: part.id });
+    if (pack === "changed") {
+      panel["packdeck.part.allow"]({ id: part.id, hash: part.approvalHash! });
+      write(path.join(part.pluginRoot!, "guard.mjs"), "process.exit(1);\n");
+    }
+    if (pack === "deleted") {
+      panel["packdeck.profile.remove"]({ name: "Work", pack: part.packId! });
+      panel["packdeck.pack.remove"]({ pack: part.packId! });
+    }
+    for (const profile of [true, false]) {
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: profile });
+      for (const disabled of [false, true]) for (const groupOff of [false, true]) {
+        write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: disabled ? { "pd-work": false } : {} }));
+        write(hooksFile, JSON.stringify(groupOff ? { [part.id]: { ...installed[part.id], enabled: false } } : installed));
+        for (const enabled of [true, false]) for (const matcher of ["run_command", "Bash"]) {
+          write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled, PreToolUse: [{ matcher, hooks: [{ type: "command", command }] }] } }));
+          const [own] = list("installed");
+          const twice = !disabled && !groupOff && enabled && matcher === "run_command";
+          const where = JSON.stringify({ pack, profile, disabled, groupOff, enabled, matcher });
+          assert.deepEqual(reported(), twice ? ["antigravity"] : [], where);
+          assert.deepEqual([own.duplicateStatus.status, own.duplicateStatus.harnesses], twice ? ["active-duplicate", ["antigravity"]] : ["unique", undefined], where);
+          if (twice && (pack === "changed" || pack === "deleted")) assert.match(own.duplicateStatus.detail!, /Antigravity.*pd-work/, where);
+        }
+      }
+    }
+  }
+});
+
+// Requiring a current profile and hash hid hooks the parts audit still finds in Antigravity's older copies.
+for (const change of ["a profile rename after withdrawal", "a change beside the script"]) {
+  test(`Antigravity keeps both duplicate marks after ${change} unless the copy or its hook is off`, (t) => {
+    const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+    const script = "process.exit(0);\n";
+    add("guard", [{ command: `node "${ROOT}/scripts/guard.mjs"` }], { "scripts/guard.mjs": script });
+    allowAll();
+    profileOn();
+    const [part] = list("library");
+    const copy = path.join(homes.gemini, "plugins", "pd-work");
+    fs.cpSync(plugin, copy, { recursive: true });
+    if (change === "a profile rename after withdrawal") {
+      // A replacement at the old name keeps its own switch, but the record lets the audit find that name.
+      const { key, custody } = grokCustodyOf(homes.packdeck, copy);
+      assert.ok(custody);
+      saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+      fs.renameSync(copy, path.join(home, "original"));
+      fs.cpSync(plugin, copy, { recursive: true });
+      panel["packdeck.part.deny"]({ id: part.id });
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+      panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+    } else {
+      write(path.join(part.pluginRoot!, "scripts", "options.json"), "{}\n");
+      assert.notEqual(list("library")[0].approvalHash, part.approvalHash);
+    }
+    const own = path.join(home, "guard.mjs");
+    write(own, script);
+    write(path.join(homes.gemini, "hooks.json"), declared([{ command: `node "${own}"` }]));
+    const file = path.join(copy, "hooks.json");
+    const hooks = JSON.parse(fs.readFileSync(file, "utf8"));
+    for (const off of ["neither", "plugin", "hook"]) {
+      write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: off !== "plugin" } } }));
+      hooks[part.id].enabled = off !== "hook";
+      write(file, JSON.stringify(hooks));
+      const marks = panel["packdeck.hooks.list"]({}).filter((hook) => hook.duplicateStatus.status === "active-duplicate");
+      assert.deepEqual(marks.map((hook) => hook.sourceKind).sort(), off === "neither" ? ["installed", "library"] : [], off);
+      // Packdeck cannot tell whether a copy runs while Antigravity's settings are unreadable.
+      if (!readsEverything) closed([path.join(homes.gemini, "config.json")], () => {
+        const { hooks: listed, settingsError } = panel["packdeck.snapshot"]();
+        assert.ok(settingsError?.includes(path.join(homes.gemini, "config.json")), off);
+        assert.deepEqual(listed.filter((hook) => hook.duplicateStatus.status === "active-duplicate").map((hook) => hook.sourceKind), [], off);
+      });
+    }
+  });
+}
 
 test("a plugin that holds the hook is not counted once its profile or its agent is switched off, nor for Grok Build once its config disables it", (t) => {
   const script = "process.exit(0);\n";
