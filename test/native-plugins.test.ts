@@ -183,7 +183,7 @@ function seedAllAgents(root: string) {
   writeJson(path.join(homes.gemini, "config.json"), {
     plugins: {
       "agy-companion": { enabled: true },
-      "agy-disabled": false,
+      "agy-disabled": { enabled: false },
     },
   });
 

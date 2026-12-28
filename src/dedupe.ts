@@ -10,7 +10,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { antigravityRefusedEntries, buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
@@ -3255,8 +3255,8 @@ function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]):
 }
 
 export function antigravityPluginEnabled(plugins: unknown, slug: string): boolean {
-  const setting = (plugins as Record<string, unknown> | undefined)?.[slug];
-  return setting !== false && (setting as { enabled?: unknown } | undefined)?.enabled !== false;
+  if (antigravityRefusedEntries(plugins).length > 0) return true;
+  return (plugins as Record<string, { enabled?: unknown }> | null | undefined)?.[slug]?.enabled !== false;
 }
 
 // The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it

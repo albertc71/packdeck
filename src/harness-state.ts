@@ -530,6 +530,17 @@ export function antigravityExcludes(homes: Homes, read: SettingsReader = readIf)
   return Array.isArray(exclude) ? exclude.filter((item): item is string => typeof item === "string") : [];
 }
 
+// The plugin entries of Antigravity's config.json whose value it refuses. agy 1.6.4 takes only an object whose enabled is
+// true, false, null or absent. A single other value, even for a plugin with no folder, makes it ignore every entry in the
+// file, so each plugin then loads or not by its own manifest.
+export function antigravityRefusedEntries(plugins: unknown): string[] {
+  const isObject = (value: unknown): value is { enabled?: unknown } => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!isObject(plugins)) return [];
+  return Object.entries(plugins)
+    .filter(([, entry]) => !isObject(entry) || (entry.enabled != null && typeof entry.enabled !== "boolean"))
+    .map(([id]) => id);
+}
+
 // Grok Build's own list goes by a skill's name and Antigravity's by its folder's name, whoever brings the skill, so they
 // also hold off the copy a profile's plugin gives the agent. That copy's folder has the skill's name.
 export function profileCopiesHeldOff(homes: Homes): (harness: HarnessId, name: string) => boolean {

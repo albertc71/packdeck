@@ -492,7 +492,7 @@ test("Third-party plugins tab shows installed plugins as Unknown with could-not-
       write(path.join(agyRoot, "plugin.json"), JSON.stringify({ name: "agy-companion", version: "1.0.0" }));
       write(path.join(agyRoot, "skills", "agy-skill", "SKILL.md"), "---\nname: agy-skill\n---\n");
       const agySettings = path.join(homes.gemini, "config.json");
-      write(agySettings, JSON.stringify({ plugins: { "agy-companion": false } }));
+      write(agySettings, JSON.stringify({ plugins: { "agy-companion": { enabled: false } } }));
 
       reopens.set("claude", denyRead(claudeSettings));
       reopens.set("codex", denyRead(codexSettings));

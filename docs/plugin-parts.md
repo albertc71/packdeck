@@ -56,7 +56,7 @@ Yes records live in `approvals.json` in the Packdeck home. A yes is saved before
 
 ## Antigravity copies
 
-A switch, approval or withdrawal does not run `agy`. Existing Antigravity plugin copies are left in place and can still run hooks or tool servers; Packdeck reports copies it finds and preserves its ownership records. `packdeck hooks` and `packdeck dedupe` count a profile's copy there as loaded unless Antigravity's `config.json` disables it, and `packdeck dedupe --fix` does not change it.
+A switch, approval or withdrawal does not run `agy`. Existing Antigravity plugin copies are left in place and can still run hooks or tool servers; Packdeck reports copies it finds and preserves its ownership records. `packdeck hooks` and `packdeck dedupe` count a profile's copy there as loaded unless Antigravity's `config.json` disables it, and `packdeck dedupe --fix` does not change it. When one plugin entry in that file has an invalid value, Antigravity ignores all of them, so the copy counts as loaded even if its own entry disables it. [Third-party plugins](../README.md#the-library) names the entry.
 
 ## Settings files
 
