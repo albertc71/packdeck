@@ -19,7 +19,7 @@ import { promptVersions } from "./prompts.ts";
 import { shareFiles } from "./draft-requests.ts";
 import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS, resolvePublic, stopReason, type NetworkOptions } from "./net-guard.ts";
 import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
-import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, marketplaceSource, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
+import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, marketplaceSource, parseLink, rawGithubFile, skillsShRepository, splitLinkPart, versionLink, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
 import { MANIFESTS, PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
 
@@ -35,6 +35,8 @@ export interface ImportDraft {
   branch: string | null;
   refKind?: GitRefKind;
   refAmbiguous?: boolean;
+  // What followed "#" on the link given, when it did not choose the version fetched.
+  ignoredLinkPart?: string;
   gitRemote?: string;
   defaultBranch: string | null;
   subpath: string;
@@ -394,6 +396,8 @@ export function describeTree(home: string, id: string, source: string, publicSou
 export interface StageOptions {
   network?: NetworkOptions;
   entry?: string;
+  // The link is a saved pack's own source, read again as it was read when the pack was added.
+  recorded?: boolean;
   // Set when a source parser chose the source: parsed is what it named (with its pin), origin the one site every
   // download must stay on, signal its approval being taken back, and commit saves only while that approval stands.
   chosen?: { parsed: LinkSource; origin: string; signal: AbortSignal; commit: (save: () => void) => void };
@@ -419,6 +423,7 @@ interface StageContext {
   origin?: string;
   parser?: boolean;
   entry?: string;
+  ignoredLinkPart?: string;
   // Bytes this source has downloaded so far, over every hop; all of them share one allowance.
   received: number;
   // With onLine, Git's output is handed over a line at a time as it arrives, and not kept.
@@ -584,7 +589,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   const commitId = /^[0-9a-f]{40}$/i;
   const parts = target.refpath === undefined ? [] : target.refpath.replace(/\/+$/, "").split("/");
   if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\\") || part.includes("\0"))) throw new PackdeckError("invalid link path");
-  const named = target.ref ?? target.at;
+  const named = target.ref ?? target.at ?? target.version;
   // The branches and tags the link could mean: a leading part of a folder link, or the name it
   // gives; a full commit needs none. A leading part is a candidate's name, qualified or short as
   // candidatesFor gives it, that the link's path equals or continues past a slash. Only HEAD, the
@@ -683,7 +688,15 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   if (target.subpath && !target.catalog) pathParts.push(...target.subpath.split("/"));
   let subpath = pathParts.join("/");
   const packIdFor = (folder: string) => folder ? `${target.packBase}/${folder}` : target.packBase;
-  if (named !== undefined) {
+  if (target.version !== undefined) {
+    const found = commitId.test(target.version) ? target.version.toLowerCase() : fullRefFor(target.version);
+    const link = found ? versionLink(target.packBase, target.version) : null;
+    if (found && link) {
+      ref = found;
+      context.source = link;
+      delete context.ignoredLinkPart;
+    }
+  } else if (named !== undefined) {
     if (commitId.test(named)) ref = named.toLowerCase();
     else {
       const fullRef = fullRefFor(named);
@@ -1088,9 +1101,18 @@ export async function stageImport(home: string, source: string, started?: (id: s
       };
       controller.signal.addEventListener("abort", stop, { once: true });
     });
-    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : marketplaceSource(source, options.entry), network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile }, ...(chosen ? { origin: chosen.origin, parser: true } : {}), ...(options.entry === undefined ? {} : { entry: options.entry }), received: 0, git, cleanups };
+    const { link, part } = splitLinkPart(source);
+    // An archive's or a skills site's part is its pin or skill, and a saved marketplace link ends in its entry's name.
+    const partIsUsed = parsed.kind === "archive" || parsed.kind === "well-known" || part === options.entry;
+    // A saved source that still ends in a part was fetched without it. The same text gives the same copy again, whatever
+    // the repository has named since; a newly given part is saved only as the version it chose.
+    const recorded = options.recorded || (part !== undefined && loadPacks(home).some((pack) => pack.source === source));
+    if (recorded && parsed.kind === "git") delete parsed.version;
+    const given = partIsUsed || recorded ? source : link;
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? given : marketplaceSource(given, options.entry), ...(partIsUsed || part === undefined ? {} : { ignoredLinkPart: part }), network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile }, ...(chosen ? { origin: chosen.origin, parser: true } : {}), ...(options.entry === undefined ? {} : { entry: options.entry }), received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
     if (chosen) draft.parserSource = true;
+    if (context.ignoredLinkPart !== undefined) draft.ignoredLinkPart = context.ignoredLinkPart;
     if (options.entry !== undefined) draft.catalogEntry = options.entry;
     const existing = assertCanImportDraft(home, draft);
     if (existing) assertRestoredSkills(home, existing, draft.choices, files);
