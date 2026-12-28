@@ -4827,7 +4827,7 @@ function dropGrokAside(state: StateFile, folder: string, aside: string, custody:
   recordGrok(state, aside, null);
   return ours ? null : `Packdeck left ${aside}: it is no longer the earlier copy it set aside`;
 }
-const sameCustody = (a: Custody | null, b: Custody | null): boolean => a !== null && b !== null && a.identity === b.identity && a.hash === b.hash;
+export const sameCustody = (a: Custody | null, b: Custody | null): boolean => a !== null && b !== null && a.identity === b.identity && a.hash === b.hash;
 
 function pathExists(target: string): boolean {
   try {

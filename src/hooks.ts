@@ -8,7 +8,9 @@ import {
   PARTS_RECORD,
   placesOf,
   checkNativeHook,
+  grokCustodyOf,
   piExtensionMatches,
+  sameCustody,
   settingsPlace,
   settingsReloads,
   switchNativeHooks,
@@ -1760,7 +1762,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[] | Found
 }
 
 interface LoadedPackHooks {
-  loaded: Map<string, { harness: HarnessId; slug: string; standsBy?: string }[]>;
+  loaded: Map<string, { harness: HarnessId; slug: string; canReplace: () => boolean; standsBy?: string }[]>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
   held: Map<HarnessId, { slug: string; identity: CanonicalIdentity; stale?: boolean }[]>;
 }
@@ -1827,6 +1829,16 @@ function loadedPackHooks(
   // Antigravity can load an installed copy even when every profile is off.
   if (profiles.length === 0) return { loaded, held };
   for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
+    // Checking ownership reads the whole plugin. Do it once per folder, only for a planned change to a loaded hook.
+    let owned: boolean | undefined;
+    const canReplace = () => {
+      if (harness !== "grok") return harness !== "antigravity";
+      if (owned === undefined) {
+        const { custody, recorded } = grokCustodyOf(home, folder);
+        owned = sameCustody(custody, recorded);
+      }
+      return owned;
+    };
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const installed = installedInCodex ? codexHooks(folder, slug) : undefined;
@@ -1895,7 +1907,7 @@ function loadedPackHooks(
       const program = askedProgram(hook.part);
       const plain = holds();
       if (plain || (program && holds(true))) {
-        loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, ...(plain ? {} : { standsBy: program! }) }]);
+        loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, canReplace, ...(plain ? {} : { standsBy: program! }) }]);
         if (plain && form !== "antigravity") {
           const entry = declared.get(hook.part.id);
           const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
@@ -1912,14 +1924,14 @@ function loadedPackHooks(
       if (!expected) continue;
       if (form === "antigravity") {
         if (enabledAntigravityGroup(configJson[id]) && pluginHooks({ [id]: configJson[id] }, null, hooksFile, folder, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
-          loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug }]);
+          loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug, canReplace }]);
         }
         continue;
       }
       const at = remaining.findIndex(({ identity }) => sameContent(identity, expected));
       if (at >= 0) {
         remaining.splice(at, 1);
-        loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug }]);
+        loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug, canReplace }]);
       }
     }
   }
@@ -2044,7 +2056,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     const entry = declaredEntries.get(id)!;
     const expected = libraryHookIdentity(entry.record, entry.part, "antigravity");
     if (expected && pluginHooks({ [id]: groups[id] }, null, hooksFile, where, "antigravity", path.basename(where), true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
-      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug: path.basename(where) }]);
+      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug: path.basename(where), canReplace: () => false }]);
     }
   }
   return { parts: declared, loaded, held };
@@ -2158,10 +2170,11 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   // A profile may already omit a hook that another profile still loads.
   const removable = new Set<string>();
   for (const { harness, omissions, standbys } of plan) {
-    if (harness === "antigravity") continue;
     for (const { kind, slug, partId } of [...omissions, ...standbys]) {
       if (kind !== "hook" || !partId) continue;
-      if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy)) removable.add(`${harness}:${partId}`);
+      if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy && copy.canReplace())) {
+        removable.add(`${harness}:${partId}`);
+      }
     }
   }
   const isActiveStatus = (status: EntityStateStatus) =>

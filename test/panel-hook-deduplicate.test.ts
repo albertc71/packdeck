@@ -91,4 +91,13 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
   const packBash = list.find((hook) => hook.matcher === "Bash" && hook.sourceKind === "library")!;
   await until("the pack no longer duplicates Bash in Codex", () => doc.querySelector(`.hook-card[data-hook-id="${packBash.id}"]`)?.textContent?.includes("Duplicate, not loaded"));
   await check("regenerated");
+
+  // The README promises to leave a Grok Build folder edited by hand, even if its hooks file still matches.
+  write(path.join(dir, "grok/hooks/own.json"), { hooks: bash });
+  const grok = requests["packdeck.snapshot"]().hooks.find((hook) => hook.rootId === "grok")!;
+  assert.equal(grok.canDeduplicate, true, "Grok Build still has the plugin Packdeck published");
+  fs.writeFileSync(path.join(dir, "grok/plugins/pd-work/notes.txt"), "Reviewed locally");
+  button("Refresh").click();
+  await inspect(grok.id, false, "Grok Build keeps the edited plugin folder");
+  await inspect(packBash.id, false, "the only remaining duplicate is in the edited Grok Build folder");
 });
