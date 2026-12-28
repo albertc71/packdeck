@@ -2605,7 +2605,7 @@ test("bounded check: packdeck dedupe names --fix for a hook a pack's skill decla
     const { homes, home, panel, add, allowAll, profileOn, list } = open(t);
     const skill = (name: string, hooks: Declared) => `---\nname: ${name}\ndescription: Ships a release.\n${hooks.length ? `hooks: ${JSON.stringify(JSON.parse(declared(hooks)).hooks)}\n` : ""}---\nShip it.\n`;
     const twice = [{ event: "Stop", command }, { command }], inFolder = file.startsWith("skills/ship/");
-    const pack = { [file]: text, "tools/check.mjs": text, "hooks/hooks.json": declared(own ? [] : twice), "skills/ship/SKILL.md": skill("ship", [{ command }]), "skills/land/SKILL.md": skill("land", []) };
+    const pack = { [file]: text, "tools/check.mjs": text, "hooks/hooks.json": declared(own ? [] : twice), "skills/ship/SKILL.md": skill("ship", [{ command }]), "skills/tag/SKILL.md": skill("tag", []) };
     add("release", own ? [] : twice, pack);
     allowAll();
     profileOn();
@@ -2632,7 +2632,8 @@ test("bounded check: packdeck dedupe names --fix for a hook a pack's skill decla
       "another tool": { change: () => ship([{ matcher: "Read", command }]), said: [ends] },
       "no hook": { change: () => ship([]), said: [ends] },
       "one hook left of three": { change: () => { ship([...twice, { command }]); allow(); put(pack); }, said: inFolder ? [ends, ends, "ship stop ends"] : [ends, stays, "ship stop ends"] },
-      "the hook in another skill": { change: () => { put({ "skills/land/SKILL.md": skill("land", [{ command }]) }); allow(); ship([]); }, said: [inFolder ? "land pretooluse ends" : "land pretooluse stays", ends] },
+      // The skill that loses the hook is reported first, so it must not take the place of the one that keeps it.
+      "the hook in another skill": { change: () => { put({ "skills/tag/SKILL.md": skill("tag", [{ command }]) }); allow(); ship([]); }, said: [ends, inFolder ? "tag pretooluse ends" : "tag pretooluse stays"] },
       "another name in the skill's text": { change: () => put({ "skills/ship/SKILL.md": skill("send", [{ command }]) }), said: [inFolder ? ends : stays] },
       "front matter that cannot be read": { change: () => put({ "skills/ship/SKILL.md": pack["skills/ship/SKILL.md"].replace("name: ship", "name: &a ship\n<<: *a") }), said: [ends] },
       "no such skill": { change: () => fs.rmSync(path.join(files, "skills", "ship", "SKILL.md")), said: [ends] },
