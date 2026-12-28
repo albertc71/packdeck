@@ -144,24 +144,33 @@ export function closedAgentFolders(homes: Homes): ClosedFolder[] {
   return [...closed].map(([at, error]) => ({ path: at, error }));
 }
 
-// Where Packdeck wrote in the agents' folders, or moved something out of them, by each record it keeps of that. One that
-// cannot be read names nothing here: the work that needs it reports it. harness-switches.json is left out, as it names
-// settings only of agents a person added, which no profile switch writes and Restore keeps on record while they are missing.
-function recordedPlaces(home: string): string[] {
-  const read = <T>(file: string, places: (record: T) => string[]): string[] => {
-    try {
-      return places(JSON.parse(fs.readFileSync(path.join(home, file), "utf8")) as T);
-    } catch {
-      return [];
-    }
-  };
+// One that cannot be read names nothing here: the work that needs it reports it.
+function placesIn<T>(home: string, file: string, places: (record: T) => string[]): string[] {
+  try {
+    return places(JSON.parse(fs.readFileSync(path.join(home, file), "utf8")) as T).filter((place) => typeof place === "string");
+  } catch {
+    return [];
+  }
+}
+
+// The files and folders named by each record Packdeck keeps beside the settings journals in state.json.
+export function placesBesideJournals(home: string): string[] {
   return [
-    ...read<StateFile>("state.json", (state) => [...Object.values(state.files).map((book) => book.path), ...Object.keys(state.grokPlugins ?? {}), ...Object.keys(state.antigravityCopies ?? {})]),
-    ...["disabled/manifest.json", "disabled/entities.json"].flatMap((file) => read<{ originalPath: string }[]>(file, (items) => items.map((item) => item.originalPath))),
-    ...read<{ sourceFile: string }[]>("disabled-hooks.json", (items) => items.map((item) => item.sourceFile)),
-    ...read<{ entries: { sourceFile: string }[] }>("disabled-mcp.json", ({ entries }) => entries.map((entry) => entry.sourceFile)),
-    ...read<{ entries: { file: string }[] }>("translated-mcp.json", ({ entries }) => entries.map((entry) => entry.file)),
-  ].filter((place) => typeof place === "string");
+    ...["disabled/manifest.json", "disabled/entities.json"].flatMap((file) => placesIn<{ originalPath: string }[]>(home, file, (items) => items.map((item) => item.originalPath))),
+    ...placesIn<{ sourceFile: string }[]>(home, "disabled-hooks.json", (items) => items.map((item) => item.sourceFile)),
+    ...placesIn<{ entries: { sourceFile: string }[] }>(home, "disabled-mcp.json", ({ entries }) => entries.map((entry) => entry.sourceFile)),
+    ...placesIn<{ entries: { file: string }[] }>(home, "translated-mcp.json", ({ entries }) => entries.map((entry) => entry.file)),
+  ];
+}
+
+// Where Packdeck wrote in the agents' folders, or moved something out of them, by each record it keeps of that.
+// harness-switches.json is left out, as it names settings only of agents a person added, which no profile switch writes
+// and Restore keeps on record while they are missing.
+function recordedPlaces(home: string): string[] {
+  return [
+    ...placesIn<StateFile>(home, "state.json", (state) => [...Object.values(state.files).map((book) => book.path), ...Object.keys(state.grokPlugins ?? {}), ...Object.keys(state.antigravityCopies ?? {})]),
+    ...placesBesideJournals(home),
+  ];
 }
 
 // The empty folder that stands where folder should be: itself, or the nearest one above it that is there, such as the one a

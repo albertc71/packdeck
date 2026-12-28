@@ -11,7 +11,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
@@ -24,7 +24,7 @@ import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { skillsKeptByPlugins } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settings-access.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
-import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import { assignmentValue, CodexSkillConfigError, editTomlStringArray, findTables, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
 
@@ -935,6 +935,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     // Restore may switch one of an agent's own copies on or off, and only the next switch reads them all again.
     rememberCopies(state, copiesOutOfSight(home, options.homes, state.installedCopies));
     saveState(home, state);
+    const places = placesBesideJournals(home);
     const moved: StateFile["files"] = {};
     for (const [key, journal] of Object.entries(state.files)) {
       // The caller names the folder once for everything in it.
@@ -1060,15 +1061,12 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           if (made !== undefined ? tomlKeyExists(next, "plugins", made) : entry.pointer === "toml-present:[plugins]" && tableExists(next, "[plugins]")) left.unshift(entry);
         }
       }
-      // TOML edits can add a missing final line ending. JSON edits leave it alone, and the first backup may
-      // have a different ending from the file at the start of this cycle.
-      if (journal.path.endsWith(".toml") && journal.backup && fs.existsSync(journal.backup)) {
-        const original = fs.readFileSync(journal.backup, "utf8");
-        if (next.replace(/(?:\r?\n)+$/, "") === original.replace(/(?:\r?\n)+$/, "")) next = original;
-      }
-      // A blank JSON file becomes an object on first write. Restore its bytes only if no settings remain.
-      if (journal.emptyOriginal !== undefined && jsonFileEmpty(next)) next = journal.emptyOriginal;
-      if (grokJournal && next !== read) grokTouched = true;
+      // Another record's entry is still in the file, or goes back into it below, so the file stays, and what it was before
+      // Packdeck stays known for finishRestore.
+      const shared = places.some((file) => sameFile(file, journal.path));
+      const earlier = withoutPackdeck(journal, next, options);
+      const original = shared ? earlier ?? next : earlier;
+      if (grokJournal && original !== read) grokTouched = true;
       const grokSlugs = grokJournal
         ? journal.entries.flatMap((entry) => {
             const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
@@ -1079,10 +1077,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         confirmAntigravity(path.dirname(journal.path), state, undone);
         confirmGrokRestore(options, state, grokSlugs);
       };
-      const removeCreated = journal.created && (jsonFileEmpty(next) || ([path.join(options.homes.codex, "config.toml"), grokConfigFile(options), path.join(options.homes.grok, "disabled-hooks")].some((file) => sameFile(journal.path, file)) && !next.trim()));
-      if (removeCreated) commitRemove(journal.path, journal.path, writeOptions, read, confirmRestore);
-      else commitWrite(journal.path, journal.path, next, writeOptions, read, confirmRestore);
-      if (retry || left.length > 0) moved[key] = { ...journal, entries: left };
+      if (original === null) commitRemove(journal.path, journal.path, writeOptions, read, confirmRestore);
+      else commitWrite(journal.path, journal.path, original, writeOptions, read, confirmRestore);
+      if (retry || left.length > 0 || shared) moved[key] = { ...journal, entries: left };
     }
     changedFiles.push(...writeOptions[writes]!.map(({ file }) => file));
     state.files = moved;
@@ -1112,6 +1109,59 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   saveState(home, state);
   // A copy named above also appears among the still active ones; each line is said once.
   return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished)])];
+}
+
+const LAST_ENDINGS = /(?:\r?\n)*$/;
+
+// The last table of a TOML file, or all of a file without one, whatever line endings follow it. The whole table counts,
+// since two entries can have the same header, as Codex's skills do, or the same last line, such as args = []. Lines that
+// switch a tool server on or off are left out, as Restore can switch one back after the journals are undone.
+const lastTableDigest = (text: string) => {
+  const header = [...tomlTableHeaders(text)].at(-1);
+  const table = text.slice(header === undefined ? 0 : findTables(text, header).at(-1)!.start);
+  return digest(table.replace(LAST_ENDINGS, "").replace(/^[ \t]*enabled[ \t]*=[ \t]*(?:true|false)\b.*$/gm, "").replace(/(?:\r?\n)+/g, "\n").trimEnd());
+};
+
+// What a settings file is without Packdeck, given next, its text with Packdeck's entries undone: null for a file Packdeck
+// created that holds nothing of anyone else's, and otherwise the bytes from before Packdeck wherever they are still known.
+function withoutPackdeck(book: FileJournal, next: string, options: ApplyOptions): string | null {
+  // TOML edits can add a missing final line ending. JSON edits leave it alone.
+  if (!book.created && book.path.endsWith(".toml")) {
+    if (book.original) {
+      if (lastTableDigest(next) === book.original.lastTable) next = next.replace(LAST_ENDINGS, "") + book.original.ending;
+    } else if (book.backup && fs.existsSync(book.backup)) {
+      // A journal from an earlier version has only the first backup, which may have a different ending from the file at
+      // the start of this cycle.
+      const first = fs.readFileSync(book.backup, "utf8");
+      if (next.replace(LAST_ENDINGS, "") === first.replace(LAST_ENDINGS, "")) next = first;
+    }
+  }
+  // A blank JSON file becomes an object on first write. Restore its bytes only if no settings remain.
+  if (book.emptyOriginal !== undefined && jsonFileEmpty(next)) next = book.emptyOriginal;
+  const blank = jsonFileEmpty(next) || (!next.trim() && [path.join(options.homes.codex, "config.toml"), grokConfigFile(options), path.join(options.homes.grok, "disabled-hooks")].some((file) => sameFile(book.path, file)));
+  return book.created && blank ? null : next;
+}
+
+// Restore undoes each of Packdeck's records on its own, and one settings file can hold entries of several, such as a
+// profile's tables and a translated tool server. The journals are undone first, so a file that still held another
+// record's entry then gets its earlier bytes back here, or is removed, once no record names it.
+export function finishRestore(home: string, options: ApplyOptions): void {
+  const state = loadState(home);
+  const places = placesBesideJournals(home);
+  const finished = Object.entries(state.files).filter(([, book]) => book.entries.length === 0 && !book.codexInstalls?.length && !isLeftOut(book.path)
+    && restoreTrouble(book.path, options.allowRoots) === null && !places.some((file) => sameFile(file, book.path)));
+  if (finished.length === 0) return;
+  settingsTransaction(home, options, (writeOptions) => {
+    for (const [key, book] of finished) {
+      delete state.files[key];
+      if (!fs.existsSync(book.path)) continue;
+      const read = fs.readFileSync(book.path, "utf8");
+      const original = withoutPackdeck(book, read, options);
+      if (original === null) commitRemove(book.path, book.path, writeOptions, read);
+      else commitWrite(book.path, book.path, original, writeOptions, read);
+    }
+    saveState(home, state);
+  });
 }
 
 // The profile plugins the settings journals hold, by the Claude Code home whose settings switched them.
@@ -5787,6 +5837,7 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
     }
     journal.backup = backup;
     if (!journal.created && (!original.trim() || jsonFileEmpty(original))) journal.emptyOriginal = original;
+    if (!journal.created && file.endsWith(".toml")) journal.original = { lastTable: lastTableDigest(original), ending: LAST_ENDINGS.exec(original)![0] };
   }
   state.files[file] = journal;
 }
