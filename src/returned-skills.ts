@@ -88,12 +88,11 @@ export function withSkillsBack(back: readonly QuarantineEntry[], root: string): 
         const link = skill.link !== undefined && !inside.length;
         return { name, isDirectory: () => !link, isFile: () => false, isSymbolicLink: () => link };
       });
-      if (made.length) lists.push(made);
       const listed = new Map<string, Item>();
-      for (const item of lists.flat()) if (!listed.has(item.name)) listed.set(item.name, item);
+      for (const item of [...lists.flat(), ...made]) if (!listed.has(item.name)) listed.set(item.name, item);
       const items = [...listed.values()];
       // A scan lists a folder under the first name it meets, and the disk gives names in order once the parts are one folder.
-      return lists.length < 2 ? items : items.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+      return lists.length < 2 && !made.length ? items : items.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
     },
     stat(place) {
       const { now } = at(real(path.resolve(place)));

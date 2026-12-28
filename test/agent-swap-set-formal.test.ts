@@ -421,10 +421,15 @@ test("a swap reads a link into a folder that is only partly there as the new age
     const tools = path.join(deploy, "tools");
     write(deploy, "deploy-checks");
     if (!named) fs.writeFileSync(path.join(deploy, "SKILL.md"), "Check the deploy.\n");
-    for (const inner of ["checklist", "rollback"]) {
-      write(path.join(tools, inner), inner);
-      switchOff(`deploy-checks/tools/${inner}`, "kimi");
-    }
+    const rollback = path.join(tools, "rollback");
+    const checklist = path.join(tools, "checklist");
+    write(rollback, "rollback");
+    switchOff("deploy-checks/tools/rollback", "kimi");
+    // Made once rollback is away, or the link would keep it from being switched off.
+    write(checklist, "checklist");
+    if (relative) fs.symlinkSync(path.relative(checklist, rollback), path.join(checklist, "before"), "dir");
+    else linkTo(rollback, path.join(checklist, "before"));
+    switchOff("deploy-checks/tools/checklist", "kimi", true);
     const staysOff = state === "the folder itself stays off";
     switchOff("deploy-checks", staysOff ? "comet" : "kimi");
     if (state === "one skill inside switched on again") {
@@ -444,7 +449,7 @@ test("a swap reads a link into a folder that is only partly there as the new age
       { name: "checklist", folder: path.join(readsTools, "checklist") },
       staysOff ? { name: "deploy-checks", folder: path.join(apart, fs.readdirSync(apart)[0]) }
         : { name: named ? "deploy-checks" : path.basename(readsDeploy), folder: readsDeploy },
-      { name: "rollback", folder: path.join(readsTools, "rollback") },
+      { name: "rollback", folder: path.join(readsTools, "checklist", "before") },
     ].sort((left, right) => left.name.localeCompare(right.name)), `${relative ? "relative" : "absolute"} ${linkName} to ${target}, ${named ? "named" : "unnamed"}, ${state}`);
   }
 });
