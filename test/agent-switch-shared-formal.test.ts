@@ -58,6 +58,8 @@ interface Layout {
   links?: Record<string, string>;
   grokAbsent?: true;
   cursorCompatOff?: true;
+  // ~/.grok is emptied after Packdeck has written to it on record, so besideLost leaves it out during switches.
+  grokEmptied?: true;
   // What comes only once every subagent is off, so no saved record knows of it: Grok Build and the links, or its settings.
   later?: "Grok Build" | "its settings";
   // Runs under macOS's rules for file names, which Windows shares.
@@ -88,6 +90,11 @@ const LAYOUTS: Record<string, Layout> = {
     grokAbsent: true,
     readers: {},
     cases: { refused: 0, switched: 48, notListed: 24 },
+  },
+  "Grok Build's folder is empty while Packdeck has it on record": {
+    grokEmptied: true,
+    readers: { ...GROK_SHARED },
+    cases: { refused: 8, switched: 40, notListed: 28 },
   },
   "Grok Build turns Cursor subagent compatibility off": {
     files: { ".grok/config.toml": "[compat.claude]\nagents = false\n\n[compat.cursor]\nagents = false\n" },
@@ -241,6 +248,9 @@ function setup(t: TestContext, { files = {}, links = {}, grokAbsent, cursorCompa
     grokPresent = !grokAbsent;
     cursorReadByGrok = grokPresent && !cursorCompatOff;
   };
+  const emptyGrok = () => {
+    for (const entry of fs.readdirSync(at(".grok"))) fs.rmSync(path.join(at(".grok"), entry), { recursive: true, force: true });
+  };
   // Independent view of what each agent reads from disk: only files matching that agent's accepted extensions/structure.
   const lookFolder = ({ path: rel, acceptToml, allowNestedAgentMd }: WatchFolder): unknown => {
     const dir = at(rel);
@@ -298,7 +308,7 @@ function setup(t: TestContext, { files = {}, links = {}, grokAbsent, cursorCompa
     }
     return true;
   };
-  return { packdeck, agents, ok, arrive, seen, plainParent };
+  return { packdeck, agents, ok, arrive, emptyGrok, at, seen, plainParent };
 }
 
 // Bounded check of the rule: every subagent of each layout, for each agent it is listed for and one it is not, off and on,
@@ -307,8 +317,12 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
   const linksFiles = Object.entries(layout.links ?? {}).some(([from, to]) => Boolean(path.extname(from) || path.extname(to)));
   test(`--harness never switches a subagent for an agent it does not name: ${title}`, async (t) => {
     if (linksFiles && !canLinkFiles(t, scratchFolder(t, "packdeck-agent-link-probe-"))) return;
-    const { packdeck, agents, ok, arrive, seen, plainParent } = setup(t, layout);
+    const { packdeck, agents, ok, arrive, emptyGrok, at, seen, plainParent } = setup(t, layout);
     const counts = { refused: 0, switched: 0, notListed: 0 };
+    if (layout.grokEmptied) {
+      await ok("off", "grok:agent:agents/helper.md", "--harness", "grok");
+      emptyGrok();
+    }
     if (layout.later) {
       // Switch every subagent off without --harness before the new agent or settings arrive.
       for (;;) {
@@ -346,6 +360,12 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
             if (!harnesses.includes(harness)) {
               assert.equal(stderr, `agent ${item.id} does not apply to harness ${harness}`, context);
               counts.notListed += 1;
+            } else if (layout.grokEmptied && harness === "grok") {
+              const expected = ids.length > 1
+                ? `${[...new Set(ids)].map((id) => `${id} is not loaded by grok`).join("; ")}; nothing was switched`
+                : `agent ${item.id} does not apply to harness grok`;
+              assert.equal(stderr, expected, context);
+              counts.notListed += 1;
             } else if (state!.mode === "quarantine" && readers !== undefined && readers !== harness) {
               assert.equal(stderr, `agent ${item.id} comes from ${target}, which ${readers} ${readers.includes(" ") ? "read" : "reads"}, so it cannot be switched for ${harness} alone; ${nothing}`, context);
               counts.refused += 1;
@@ -377,6 +397,7 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
         await ok("off", on.id);
       }
     }
+    if (layout.grokEmptied) assert.deepEqual(fs.readdirSync(at(".grok")), []);
     assert.deepEqual(counts, layout.cases);
   });
 }

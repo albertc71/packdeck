@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, settingsPlace, type ApplyOptions } from "./apply.ts";
-import { folderEntries, reportClosedEntry } from "./closed-folders.ts";
+import { folderEntries, isLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
@@ -67,15 +67,19 @@ interface AgentReaders {
   allowNestedAgentMd?: boolean;
 }
 
-function installedAgentDirs(homes: Homes): { dirs: AgentDirSpec[]; grokConfigFile: string; homeScope: string } {
+function installedAgentDirs(homes: Homes, { includeLeftOut = false } = {}): { dirs: AgentDirSpec[]; grokConfigFile: string; homeScope: string } {
   const resolved = resolveHarnessHomes(homes);
   const grokConfigFile = path.join(homes.grok, "config.toml");
   const homeScope = homes.userHome ?? "";
-  const grokCompat = readGrokCompatState(grokConfigFile, undefined, homeScope);
-  const grokExists = isOpenFolder(homes.grok);
+  // A left-out ~/.grok (emptied, lost or closed) stays off the scan so switches never write there,
+  // but still counts as a reader of Claude Code and Cursor subagents because its files may return.
+  const grokLeftOut = includeLeftOut && isLeftOut(homes.grok);
+  const grokExists = grokLeftOut || isOpenFolder(homes.grok);
   // Grok 2.0.15 still discovers ~/.claude/agents even when compat.claude.agents is false.
   const claudeHarnesses: HarnessId[] = grokExists ? ["claude", "grok"] : ["claude"];
-  const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.agents ? ["cursor", "grok"] : ["cursor"];
+  const cursorHarnesses: HarnessId[] = grokExists && (grokLeftOut || readGrokCompatState(grokConfigFile, undefined, homeScope).cursor.agents)
+    ? ["cursor", "grok"]
+    : ["cursor"];
   const sharedHarnesses = sharedFolderAgents(homes);
   const dirs: AgentDirSpec[] = [
     { dir: path.join(homes.claude, "agents"), rootId: "claude", packId: "installed:claude", agentKind: "agent", relativeBase: homes.claude, harnesses: claudeHarnesses },
@@ -125,7 +129,7 @@ function noteDirReaders(
 
 function agentReaders(homes: Homes): AgentReaders[] {
   const readBy: AgentReaders[] = [];
-  for (const spec of installedAgentDirs(homes).dirs) {
+  for (const spec of installedAgentDirs(homes, { includeLeftOut: true }).dirs) {
     noteDirReaders(readBy, spec.dir, spec.harnesses, spec);
   }
   return readBy;
