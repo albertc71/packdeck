@@ -635,7 +635,6 @@ function usePanelState() {
     // beside it no longer open.
     const failed = (message: string, list: Partial<State> = {}) => set({
       ...list,
-      error: message,
       readerError: message,
       text: "",
       ...(shouldRefresh && refreshSeq.current === rSeq ? { readerRefreshing: false } : {}),

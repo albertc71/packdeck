@@ -97,7 +97,7 @@ function SkillReader({ r }: { r: SkillReaderTarget }) {
       {renaming ? <NameTheCopy busy={busy} onName={(name) => copy(renaming.mode, name)} /> : null}
       {item ? <SkillAgents r={r} item={item} /> : null}
       <SkillProfiles r={r} />
-      <Part id="says" title="What it says">
+      <Part id="says" title="What it says" note={state.readerError ? "Can't be read" : undefined}>
         <ReadText text={state.text} error={state.readerError}>{(text) => isMarkdown(state.file) ? <Markdown text={text} /> : <Code>{text}</Code>}</ReadText>
       </Part>
       <Part id="check" title="Safety check" note={details ? reachNote(details.reach) : undefined}>

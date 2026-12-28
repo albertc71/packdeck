@@ -40,7 +40,7 @@ test("whatever keeps a skill's SKILL.md from being read, its panel names it, giv
   let root = "", links = false;
   const put = (file: string, content: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, content); };
   const cases: Array<{ name: string; way: string; place: "installed" | "library" | "agent"; beside: string[]; outside: string }> = [];
-  const { doc, nav, service, requests, refresh, until } = await setup(t, undefined, (dir) => {
+  const { doc, button, nav, service, requests, refresh, holdSnapshot, tick, until } = await setup(t, undefined, (dir) => {
     root = dir;
     links = canLinkFiles(t, dir);
     for (const [way, { linked }] of Object.entries(WAYS)) for (const place of ["installed", "library", "agent"] as const) for (const beside of Object.values(BESIDE)) {
@@ -61,6 +61,9 @@ test("whatever keeps a skill's SKILL.md from being read, its panel names it, giv
   });
   service.plugins.apply({ operations: [{ op: "add", id: "agent:acme", manifest: { id: "acme", name: "Acme", reload: "open a fresh session", skills: [{ path: "~/acme-skills", switch: "quarantine" }] } }] });
   requests["packdeck.add"]({ source: path.join(root, "team-pack"), folders: [] });
+  let reads = 0;
+  const read = requests["packdeck.read"];
+  requests["packdeck.read"] = (input) => { if (input.file === "SKILL.md") reads++; return read(input); };
   await nav("installed");
   await refresh();
   const stored = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" }).map((file) => path.join(root, "packdeck", "library", file));
@@ -73,51 +76,73 @@ test("whatever keeps a skill's SKILL.md from being read, its panel names it, giv
   const named = () => [...part("files").querySelectorAll("code")].filter((node) => !node.closest("dl")).map((node) => node.textContent);
   const press = (file: string) => [...part("files").querySelectorAll<HTMLButtonElement>('ul[aria-label="Files"] button')].find((node) => node.textContent === file)!.click();
 
+  // A second read that leaves the panel as it is draws nothing to wait for. The library is held back until that read has
+  // answered, so what the end of the refresh draws holds the answer too.
+  const refreshed = async (label: string) => {
+    const before = reads, release = holdSnapshot();
+    await refresh();
+    await until(`${label}: Refresh reads SKILL.md again`, () => reads > before);
+    await tick();
+    assert.ok(doc.querySelector("#app[aria-busy=true]"), label);
+    release();
+    await until(`${label}: the refresh ends`, () => doc.querySelector("#app[aria-busy=false]"));
+  };
+  const heading = (id: string) => part(id).querySelector("h3")!.textContent!;
+
   for (const { name, way, place, beside, outside } of cases) {
     const label = `${way}, ${place}, beside ${beside.join(" and ") || "nothing"}`;
     const files = ["SKILL.md", ...beside].sort();
     const file = place === "installed" ? path.join(root, "claude-skills", name, "SKILL.md")
       : place === "agent" ? path.join(root, "acme-skills", name, "SKILL.md")
       : stored.find((one) => one.endsWith(path.join(name, "SKILL.md")))!;
+    // The reason stands in the panel alone, never above the list as well.
+    const quiet = () => assert.equal(doc.querySelector("#messages .error")?.textContent ?? "", "", label);
     const refused = () => {
       assert.match(reason("files"), WAYS[way]!.reason, label);
       assert.match(reason("says"), WAYS[way]!.reason, label);
       assert.deepEqual(named(), ["SKILL.md"], label);
       assert.deepEqual(listed(), files.length > 1 ? files : [], label);
-      assert.match(part("files").querySelector("h3")!.textContent!, new RegExp(`${files.length} file`), label);
+      assert.match(heading("files"), new RegExp(`${files.length} file`), label);
+      assert.equal(heading("says"), "What it saysCan't be read", label);
+      quiet();
     };
     let repair = WAYS[way]!.break(file, outside);
     try {
       await openItem(doc, [...doc.querySelectorAll("[data-skill-key]")].find((row) => row.getAttribute("data-skill-key")!.endsWith(name))!);
-      for (const id of ["says", "files"]) await openPart(doc, id);
-      await until(`${label}: the reason shows`, () => reason("files"));
-      refused();
+      // Every part is folded here. The row of a skill that is not text, or whose link is dead, does not say so either.
+      await until(`${label}: the folded panel says so`, () => heading("says") === "What it saysCan't be read");
+      quiet();
+      await openPart(doc, "files");
       for (const other of beside) {
         press(other);
         await until(`${label}: ${other} opens`, () => shown() === OTHER[other]);
         assert.deepEqual(named(), [other], label);
+        quiet();
       }
       if (beside.length) press("SKILL.md");
-      await until(`${label}: the reason shows again`, () => reason("files"));
+      await openPart(doc, "says");
+      await until(`${label}: the reason shows`, () => reason("files"));
       refused();
       // A refresh leaves a skill whose link is dead out of the library, so that one is not refreshed while it is broken.
       if (beside.length === 1 && way !== "link to a deleted file") {
         put(path.join(path.dirname(file), "template.md"), "# Release\n");
         files.push("template.md");
-        await refresh();
-        await until(`${label}: a new file joins the list`, () => listed().includes("template.md"));
+        await refreshed(label);
         refused();
       }
     } finally { repair(); }
-    await refresh();
-    await until(`${label}: the text shows once it can be read`, () => shown() === text(name));
+    await refreshed(label);
+    assert.equal(shown(), text(name), label);
     assert.equal(reason("files") + reason("says"), "", label);
+    assert.equal(heading("says"), "What it says", label);
+    quiet();
     repair = WAYS[way]!.break(file, outside);
     try {
-      await refresh();
+      await refreshed(label);
       assert.equal(shown(), text(name), label);
       assert.deepEqual(listed(), files.length > 1 ? files : [], label);
     } finally { repair(); }
+    button("Close panel").click();
   }
   t.diagnostic(`${cases.length} skills opened`);
 });
@@ -134,9 +159,13 @@ test("the files of a skill under review are all listed and open when its SKILL.m
   await stage(path.join(dir, "shared-pack"));
   button("Open files").click();
   const sheet = () => doc.querySelector('[data-testid="draft-files"]');
+  // How often the window says it, the Add window behind the files included.
+  const said = () => doc.body.textContent!.split("skills/release-notes/SKILL.md is not text").length - 1;
   await until("the reason shows", () => sheet()?.querySelector('[role="alert"]')?.textContent === "skills/release-notes/SKILL.md is not text");
+  assert.equal(said(), 1);
   const files = [...sheet()!.querySelectorAll<HTMLButtonElement>('[aria-label="Draft files"] button')];
   assert.deepEqual(files.map((node) => [node.textContent, node.getAttribute("aria-pressed")]), [["skills/release-notes/scripts/list.sh", "false"], ["skills/release-notes/SKILL.md", "true"]]);
   files[0]!.click();
   await until("the script opens", () => sheet()!.querySelector("pre")?.textContent === OTHER["scripts/list.sh"]);
+  assert.equal(said(), 0);
 });
