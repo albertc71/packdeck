@@ -373,9 +373,9 @@ test("different-content profile skill sharing a name with an installed skill sta
 // so run_command matches the pack's Bash and Bash does not.
 // Rule: for Antigravity in Loadout, while its folder can be opened, an approved pack hook from an active profile is included
 // only when Packdeck would write it for Antigravity, carries the matcher Packdeck writes for Antigravity (translated tool
-// names on PreToolUse and PostToolUse, and no matcher on SessionStart and Stop), and is marked Duplicate exactly when an
-// active hook in Antigravity's settings or an earlier approved active-profile hook shares its normalized event, command text,
-// and Antigravity matcher (treating * and no matcher alike).
+// names on PreToolUse and PostToolUse, and no matcher on Antigravity's other events), and is marked Duplicate exactly when
+// an active hook in Antigravity's settings or an earlier approved active-profile hook shares its normalized event, command
+// text, and Antigravity matcher (treating * and no matcher alike).
 type FixtureHook = { event?: string; matcher?: string; command: string };
 
 let restoreLoadoutPath = () => {};

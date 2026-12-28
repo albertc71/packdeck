@@ -1432,8 +1432,8 @@ test("Antigravity hook deduplication respects enabled: false groups and preserve
 });
 
 // Intent: the Hooks list, the Inspector and packdeck hooks never say a pack's hook is already active in Antigravity
-// when its event is one Packdeck knows Antigravity does not have (docs/plugin-parts.md), and do say so on PreInvocation
-// and PostInvocation, which Packdeck once took for events Antigravity lacks.
+// when its event is one Packdeck knows Antigravity does not have (docs/plugin-parts.md), and do say so on the events it
+// has, PreInvocation and PostInvocation among them.
 // Rule: beside an active hook in Antigravity's settings with the same event, command and Antigravity matcher, an
 // approved pack hook is marked as a duplicate in Antigravity exactly when its event is one of Antigravity's six events,
 // and never for any event Antigravity lacks; other agents keep matching the pack's event as before. A settings hook under a snake-case name is not active, since Antigravity ignores
