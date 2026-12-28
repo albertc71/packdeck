@@ -267,7 +267,7 @@ In this section Grok means the Grok Build terminal. There are two ways to stop i
 
 With Grok's files, Packdeck follows these rules:
 
-- It takes part in Grok only when Grok's home folder exists.
+- It takes part in Grok only when Grok's home folder exists. If that folder loses its files during a switch, the switch stops and does not set the folder up again.
 - It does not touch a plugin folder that it did not publish or that is a link, or a `plugins` folder that links outside Packdeck's folders. It names the folder and does not enable it.
 - It replaces or removes a folder it published only while that folder still matches Packdeck's record. A folder you edited by hand is left.
 - In `config.toml` it changes only the items named, in place. Layout, comments, line endings and single-quoted entries stay as they were. If the file writes `[plugins]` or `[skills]` as a dotted key or an inline table, Packdeck does not edit it and the switch stops. Restore puts a list back byte for byte if it is still as Packdeck left it. If the list was edited later, Restore undoes only Packdeck's own items.
