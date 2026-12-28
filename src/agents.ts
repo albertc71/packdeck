@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { applyAfterMove, editGrokSubagentToggle, type ApplyOptions } from "./apply.ts";
+import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { folderEntries, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
@@ -15,14 +15,17 @@ import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
-import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import { writeDigest } from "./plugin-writes.ts";
+import { checkEntityQuarantine, checkEntityRestore, quarantineEntity, restoreQuarantinedEntity, type QuarantineEntityInput } from "./quarantine.ts";
+import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import type { DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
   AgentRecord,
   ApplyReport,
+  EntityQuarantineEntry,
   EntityStateStatus,
   HarnessEntityState,
   HarnessId,
@@ -679,17 +682,7 @@ function withProfiles(home: string, options: ApplyOptions, effects: string[], mo
   return { effects: [...new Set([...effects, ...(report?.effects ?? []), ...(unwritten ? [unwritten] : [])])], commands: report?.commands ?? [], unwritten };
 }
 
-function switchAgent(
-  home: string,
-  options: ApplyOptions,
-  id: string,
-  enabled: boolean,
-  harness?: HarnessId,
-): Omit<AgentToggleResult, "commands"> & { moved: boolean } {
-  const agents = scanAgents(options.homes, home);
-  const agent = agents.find((item) => item.id === id);
-  if (!agent) throw new PackdeckError(`no agent found with id ${id}`);
-
+function agentTarget(agent: AgentRecord, harness?: HarnessId, named?: { enabled: boolean }) {
   if (agent.sourceKind === "library") {
     throw new PackdeckError(
       `library agent ${agent.name} (${agent.packId}) is controlled through profiles; use packdeck profile add/remove --agent`,
@@ -702,12 +695,45 @@ function switchAgent(
   if (!targetState) {
     throw new PackdeckError(`agent ${agent.id} does not apply to harness ${harness}`);
   }
-  if (!targetState.canToggle || targetState.mode === "read-only") {
+  if ((!targetState.canToggle || targetState.mode === "read-only") && !(named?.enabled && targetState.status === "on")) {
     throw new PackdeckError(
       targetState.detail ?? `agent ${agent.name} cannot be toggled for ${targetState.harness}`,
     );
   }
 
+  return targetState;
+}
+
+function agentMove(agent: AgentRecord): QuarantineEntityInput {
+  return {
+    entityKind: "agent",
+    id: agent.id,
+    harness: agent.harnesses[0],
+    harnesses: [...agent.harnesses],
+    rootId: agent.rootId,
+    packId: agent.packId,
+    relativePath: agent.relativePath,
+    name: agent.name,
+    targetPath: agent.quarantineTarget ?? agent.sourceFile,
+    metadata: {
+      agentKind: agent.agentKind,
+      ...(agent.description ? { description: agent.description } : {}),
+      ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.tools ? { tools: agent.tools } : {}),
+    },
+  };
+}
+
+function switchAgent(
+  home: string,
+  options: ApplyOptions,
+  id: string,
+  enabled: boolean,
+  harness?: HarnessId,
+): Omit<AgentToggleResult, "commands"> & { moved: boolean } {
+  const agent = scanAgents(options.homes, home).find((item) => item.id === id);
+  if (!agent) throw new PackdeckError(`no agent found with id ${id}`);
+  const targetState = agentTarget(agent, harness);
   const allowRoots = options.allowRoots;
   let changed = false;
   let moved = false;
@@ -715,7 +741,7 @@ function switchAgent(
   const notices: string[] = [];
 
   if (targetState.mode === "config" && targetState.harness === "grok") {
-    const res = editGrokSubagentToggle(home, options, agent.name, enabled);
+    const res = editGrokSubagentToggles(home, options, [{ name: agent.name, enabled }]);
     changed = res.changed;
     effects = res.effects;
   } else if (targetState.mode === "quarantine") {
@@ -732,28 +758,7 @@ function switchAgent(
       if (agent.quarantined) {
         return { agent, changed: false, effects: [], notices: [], moved };
       }
-      const targetPath = agent.quarantineTarget ?? agent.sourceFile;
-      quarantineEntity(
-        home,
-        {
-          entityKind: "agent",
-          id: agent.id,
-          harness: agent.harnesses[0],
-          harnesses: [...agent.harnesses],
-          rootId: agent.rootId,
-          packId: agent.packId,
-          relativePath: agent.relativePath,
-          name: agent.name,
-          targetPath,
-          metadata: {
-            agentKind: agent.agentKind,
-            ...(agent.description ? { description: agent.description } : {}),
-            ...(agent.model ? { model: agent.model } : {}),
-            ...(agent.tools ? { tools: agent.tools } : {}),
-          },
-        },
-        allowRoots,
-      );
+      quarantineEntity(home, agentMove(agent), allowRoots);
       changed = moved = true;
       effects = [...new Set(agent.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
     }
@@ -765,11 +770,133 @@ function switchAgent(
   return { agent: refreshed, changed, effects, notices, moved };
 }
 
+type AgentSwitch = { id: string; enabled: boolean; harness?: HarnessId };
+type AgentMove = { agent: AgentRecord } & (
+  | { enabled: true; entry: EntityQuarantineEntry }
+  | { enabled: false; confirm: () => void; link?: string }
+);
+
+// Keep the exact record for the inverse move. A fresh scan could pick up a different subagent at the same path.
+function moveWithUndo(home: string, move: AgentMove, allowRoots: string[]) {
+  if (!move.enabled) {
+    move.confirm();
+    const entry = quarantineEntity(home, agentMove(move.agent), allowRoots);
+    // The saved record resolves a relative link for Restore. An undo must put back its original spelling.
+    const original = entry.isSymlink && move.link ? { ...entry, symlinkTarget: move.link } : entry;
+    return () => restoreQuarantinedEntity(home, original, allowRoots);
+  }
+  const { entry } = move;
+  const digest = entry.isSymlink ? undefined : writeDigest(entry.quarantinePath);
+  restoreQuarantinedEntity(home, entry, allowRoots);
+  return () => {
+    const file = entry.originalPath;
+    // Windows gives a folder link back with a separator added to its target, so compare where the links lead.
+    const leads = (target = "") => path.resolve(path.dirname(file), target);
+    if (entry.isSymlink ? leads(fs.readlinkSync(file)) !== leads(entry.symlinkTarget) : writeDigest(file) !== digest) {
+      throw new PackdeckError(`${file} changed after restore`);
+    }
+    quarantineEntity(home, { ...entry, targetPath: file }, allowRoots);
+  };
+}
+
+// Unlike a selection in the app, a command names every id it expects the exit status to cover. Check them
+// under the write lock, including the copies that would move, before switching even the first one.
+function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwitch[]) {
+  const agents = scanAgents(options.homes, home);
+  const saved = loadEntityQuarantine(home).filter((entry) => entry.entityKind === "agent");
+  const moves: AgentMove[] = [];
+  const native: Array<{ agent: AgentRecord; enabled: boolean }> = [];
+  const reasons: string[] = [];
+  const { allowRoots } = options;
+  const grokConfig = grokConfigFile(options);
+  let grokText: string | undefined;
+  for (const { id, enabled, harness } of new Map(items.map((item) => [item.id, item])).values()) {
+    const agent = agents.find((item) => item.id === id);
+    if (!agent) {
+      reasons.push(`no agent found with id ${id}`);
+      continue;
+    }
+    if (agent.sourceKind !== "library" && !agent.states.some((state) => !harness || state.harness === harness)) {
+      reasons.push(harness ? `${id} is not loaded by ${harness}` : `no agent Packdeck found on this computer reads ${id}`);
+      continue;
+    }
+    try {
+      const targetState = agentTarget(agent, harness, { enabled });
+      if (targetState.mode === "quarantine") {
+        const held = saved.find((entry) => entry.id === id);
+        if (enabled) {
+          if (!held && agent.quarantined) throw new PackdeckError("quarantined agent record missing");
+          if (!held) continue;
+          checkEntityRestore(held, allowRoots);
+          moves.push({ agent, entry: held, enabled });
+        } else if (!agent.quarantined) {
+          if (held) throw new PackdeckError("another copy is already switched off");
+          const { confirmTarget, rawLink } = checkEntityQuarantine(home, agentMove(agent), allowRoots);
+          moves.push({ agent, enabled, confirm: confirmTarget, link: rawLink });
+        }
+      } else if (targetState.mode === "config" && targetState.harness === "grok") {
+        // The scan shows a subagent as on when it could not read these settings, so read them before an id
+        // counts as already switched. Only an id that needs a write needs them to be writable.
+        grokText ??= fs.statSync(grokConfig, { throwIfNoEntry: false }) ? fs.readFileSync(grokConfig, "utf8") : "";
+        if (enabled === (targetState.status === "on")) continue;
+        const place = settingsPlace(grokConfig, allowRoots);
+        checkGrokSubagentToggle(agent.name, grokText);
+        assertPlainWritableSettingsTarget(place, fs.lstatSync(place, { throwIfNoEntry: false }));
+        native.push({ agent, enabled });
+      } else if (!(enabled && targetState.status === "on")) {
+        throw new PackdeckError(`unsupported toggle mode ${targetState.mode}`);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${reason}`);
+    }
+  }
+  if (reasons.length) throw new PackdeckError(nothingSwitched(reasons));
+
+  // A write can still fail after the checks. Keep the file moves reversible until the native edits are
+  // written, and publish profiles only after both parts succeed.
+  const undo: Array<{ id: string; run: () => void }> = [];
+  const effects = new Set<string>();
+  let current = "";
+  try {
+    for (const move of moves) {
+      current = move.agent.id;
+      undo.push({ id: current, run: moveWithUndo(home, move, allowRoots) });
+      for (const harness of move.agent.harnesses) {
+        const line = harnessReloadLine(harness);
+        if (line) effects.add(line);
+      }
+    }
+    if (native.length) {
+      current = native.map(({ agent }) => agent.id).join(", ");
+      const result = editGrokSubagentToggles(home, options, native.map(({ agent, enabled }) => ({ name: agent.name, enabled })));
+      for (const line of result.effects) effects.add(line);
+    }
+  } catch (error) {
+    const reason = `${current} cannot be switched: ${error instanceof Error ? error.message : String(error)}`;
+    const left: string[] = [];
+    for (const { id, run } of undo.reverse()) {
+      try {
+        run();
+      } catch (failure) {
+        left.push(`${id} could not be put back: ${failure instanceof Error ? failure.message : String(failure)}`);
+      }
+    }
+    // A move can report that a copy or a switch record remains. Do not promise that nothing moved in that case.
+    throw new PackdeckError([reason, ...left].join("; "), { cause: error });
+  }
+  const moved = moves.map(({ agent, enabled }) => ({ ...agent, quarantined: !enabled }));
+  const result = withProfiles(home, options, [...effects], moved);
+  return { agents: scanAgents(options.homes, home), changed: moves.length + native.length > 0, effects: result.effects, notices: [], commands: result.commands };
+}
+
 export function toggleAgentsMany(
   home: string,
   options: ApplyOptions,
-  items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>,
+  items: AgentSwitch[],
+  mode?: "named",
 ): { agents: AgentRecord[]; changed: boolean; effects: string[]; notices: string[]; commands: ApplyReport["commands"] } {
+  if (mode === "named") return switchNamedAgents(home, options, items);
   const done: ReturnType<typeof switchAgent>[] = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];

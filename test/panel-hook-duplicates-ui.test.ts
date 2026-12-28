@@ -76,6 +76,14 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   button("Refresh").click();
   const after = (matcher: string) => matcher === "Read" || !offers[matcher] ? "Duplicate load" : ["Edit", "Glob"].includes(matcher) ? "Duplicate, not loaded" : "Duplicate, on standby";
   for (const { id, matcher } of packHooks) await shows(id, after(matcher || "*"), false);
+
+  // Even after deleting the pack, its old Antigravity copy still runs the hook and Deduplicate cannot remove it.
+  requests["packdeck.profile.remove"]({ name: "Work", pack: "guard" });
+  requests["packdeck.pack.remove"]({ pack: "guard" });
+  button("Refresh").click();
+  const personal = twice.find((hook) => hook.matcher === agyRead)!;
+  await until("the pack is gone from Hooks", () => !doc.querySelector(`[data-hook-id="${packHooks[0].id}"]`) && doc.querySelector(`[data-hook-id="${personal.id}"]`));
+  await shows(personal.id, "Duplicate load", false);
 });
 
 // Intent source: the report that Codex runs a hook twice after it could not install a profile again. Deduplicate must then

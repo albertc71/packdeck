@@ -11,9 +11,12 @@ import test, { type TestContext } from "node:test";
 import { canonicalSkillIdentity, createSwitchReads } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, packFilesRoot } from "../src/paths.ts";
+import { installStandIns } from "./agent-env.ts";
 import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+
+installStandIns("echo");
 
 const modesCount = process.platform !== "win32";
 const skill = (name: string, body: string) => `---\nname: ${name}\ndescription: ${name} helper\n---\n\n${body}\n`;
@@ -221,7 +224,8 @@ test("a switch publishes what changed in a pack's own files, and only that profi
 test("a yes given or taken back while its profile is on is in the published plugin at once, and only there", (t) => {
   const { homes, engine, writing, review, flip } = library(t);
   const hook = () => engine.parts().find((part) => part.kind === "hook")!;
-  const runs = () => Object.values(holds(writing)).some((entry) => Buffer.from(entry.split(" ").at(-1)!, "base64").includes("echo formatted"));
+  // Packdeck writes the path it found echo at, which ends in echo.exe on Windows, so this looks for the hook's argument alone.
+  const runs = () => Object.values(holds(writing)).some((entry) => Buffer.from(entry.split(" ").at(-1)!, "base64").includes(" formatted"));
   const give = () => { const { id, hash } = hook(); engine.allowPart(id!, hash!); };
   const [without, other] = [holds(writing), holds(review)];
   assert.equal(runs(), false);
