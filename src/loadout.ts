@@ -1527,8 +1527,8 @@ function execPartToMcpEntry(
   };
 }
 
-// Packdeck writes Antigravity's grouped tool events under Antigravity's own tool names and its lifecycle events
-// (SessionStart, Stop) as bare entries without a matcher, matching src/apply.ts and src/dedupe.ts.
+// Packdeck writes Antigravity's grouped tool events under Antigravity's own tool names and its other events as bare
+// entries without a matcher, matching src/apply.ts and src/dedupe.ts.
 function hookMatcherForHarness(hookPart: ExecPart, harness: HarnessId): string | undefined {
   if (harness !== "antigravity") return hookPart.matcher;
   if (!antigravityHookGrouped(hookPart.event)) return undefined;

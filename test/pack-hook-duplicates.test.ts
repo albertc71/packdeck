@@ -30,6 +30,8 @@ const codexSupported = new Set([
   "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact",
   "SessionStart", "SessionEnd", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt",
 ]);
+// The events Antigravity has in its own form, from agy plugin validate 1.6.4 and Google's hooks page of December 2026.
+const antigravitySupported = ["SessionStart", "PreInvocation", "PostInvocation", "Stop", "PreToolUse", "PostToolUse"];
 
 function write(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1145,14 +1147,14 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
 
 // Intent: beside Antigravity's settings the list, packdeck dedupe omissions and generated Antigravity hooks.json
 // compare a pack's hook by Antigravity's own tool names, as packdeck dedupe does with a copy installed there, and on
-// SessionStart and Stop without a matcher, since Packdeck writes Antigravity none there. Rule: on each of
-// Antigravity's four events, a settings hook there that runs the same plain words as a hook in a pack's hooks.json is
+// events other than PreToolUse and PostToolUse without a matcher, since Packdeck writes Antigravity none there. Rule: on
+// each of Antigravity's six events, a settings hook there that runs the same plain words as a hook in a pack's hooks.json is
 // that hook (leaving it out of generated hooks.json and listing it as an Antigravity omission in packdeck dedupe)
 // exactly when it has the matcher Packdeck writes for Antigravity, and never when Packdeck has no Antigravity name for
 // the pack's matcher. Hooks left out for Antigravity for words that need quoting, or declared in front matter, are not
 // covered here: the list marks those beside the same settings hook, while packdeck dedupe has nothing to omit. The
 // settings are given the matchers in that copy, not ones a table here repeats.
-for (const event of ["PreToolUse", "PostToolUse", "SessionStart", "Stop"]) test(`bounded check: a hook in Antigravity's settings matches a pack's ${event} hook in the list, lists it as an Antigravity omission in packdeck dedupe and leaves it out of generated hooks.json exactly when it has the matcher Packdeck writes for Antigravity (every one or two of 10 tools, both ways to name every tool, a session source, 3 ways to write the settings, with and without a copy in Antigravity)`, (t) => {
+for (const event of antigravitySupported) test(`bounded check: a hook in Antigravity's settings matches a pack's ${event} hook in the list, lists it as an Antigravity omission in packdeck dedupe and leaves it out of generated hooks.json exactly when it has the matcher Packdeck writes for Antigravity (every one or two of 10 tools, both ways to name every tool, a session source, 3 ways to write the settings, with and without a copy in Antigravity)`, (t) => {
   const { homes, plugin, panel, add, allowAll, profileOn } = open(t);
   // Packdeck knows no Antigravity name for the last one, so it writes Antigravity no hook that names it.
   const tools = ["Bash", "Edit", "MultiEdit", "Write", "Read", "Grep", "Glob", "WebFetch", "Task", "NotebookEdit"];
@@ -1430,14 +1432,14 @@ test("Antigravity hook deduplication respects enabled: false groups and preserve
 });
 
 // Intent: the Hooks list, the Inspector and packdeck hooks never say a pack's hook is already active in Antigravity
-// when its event is one Packdeck knows Antigravity does not have (docs/plugin-parts.md).
+// when its event is one Packdeck knows Antigravity does not have (docs/plugin-parts.md), and do say so on PreInvocation
+// and PostInvocation, which Packdeck once took for events Antigravity lacks.
 // Rule: beside an active hook in Antigravity's settings with the same event, command and Antigravity matcher, an
-// approved pack hook is marked as a duplicate in Antigravity exactly when its event is one of Antigravity's four
-// events (PreToolUse, PostToolUse, SessionStart, Stop), and never for any event Antigravity lacks; other agents keep
-// matching the pack's event as before. A settings hook under a snake-case name is not active, since Antigravity ignores
+// approved pack hook is marked as a duplicate in Antigravity exactly when its event is one of Antigravity's six events,
+// and never for any event Antigravity lacks; other agents keep matching the pack's event as before. A settings hook under a snake-case name is not active, since Antigravity ignores
 // a name with an underscore: of the 19 names it runs only stop.
-test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity exactly for Antigravity's four events and never for events Antigravity lacks or snake-case names it ignores (19 events, 3 Antigravity settings layouts, with and without a plugin copy and sibling agents)", (t) => {
-  const supported = new Set(["PreToolUse", "PostToolUse", "SessionStart", "Stop"]);
+test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity exactly for Antigravity's six events and never for events Antigravity lacks or snake-case names it ignores (19 events, 3 Antigravity settings layouts, with and without a plugin copy and sibling agents)", (t) => {
+  const supported = new Set(antigravitySupported);
   const events: { event: string; snake: string; agyEvent?: string; matcher?: string; agyMatcher?: string }[] = [
     { event: "PreToolUse", snake: "pre_tool_use", matcher: "Bash", agyMatcher: "run_command" },
     { event: "PostToolUse", snake: "post_tool_use", matcher: "Read", agyMatcher: "view_file|read_file" },
@@ -1474,7 +1476,7 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
   }
   assert.equal(packByEvent.size, events.length);
 
-  // Independently confirm generated Antigravity hooks.json carries exactly the four supported events.
+  // Independently confirm generated Antigravity hooks.json carries exactly the six supported events.
   const writtenAgy = Object.keys(JSON.parse(fs.readFileSync(path.join(plugin, "hooks.json"), "utf8"))).map((id) => eventById.get(id)!).sort();
   assert.deepEqual(writtenAgy, [...supported].sort());
 
@@ -1565,7 +1567,7 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
   }
 
   // With matching hooks also in Claude Code and Codex settings, Claude Code still matches every event and Codex each one
-  // it has, while Antigravity is included only for its four supported events. Check with profile Work already on (plugins
+  // it has, while Antigravity is included only for its six supported events. Check with profile Work already on (plugins
   // hold the hooks), then after switching Work off (hooks unloaded).
   fs.rmSync(agyCopy, { recursive: true, force: true });
   writeAgyLayout("standard");
@@ -1662,10 +1664,10 @@ test("bounded check: a pack's hook is written and marked as a duplicate in Codex
 // Intent: packdeck dedupe counts a hook as loaded twice only where the agent loads both copies (README.md, Agents and
 // folders). It counted a UserPromptSubmit hook added by hand to an Antigravity plugin copy, which Antigravity never runs.
 // Rule: a hook that two places hold for Antigravity is an active duplicate there exactly when Antigravity runs its event
-// from both. The Hooks list reads the same copies, so it marks the settings hook in the same cases. The events are typed
-// from agy plugin validate 1.6.4 and Google's hooks and plugin pages of December 2026.
+// from both. The Hooks list reads the same copies, so it marks the settings hook in the same cases. The portable events are
+// typed from agy plugin validate 1.6.4 and Google's plugin pages of December 2026.
 test("bounded check: dedupe and the Hooks list count a hook in two of Antigravity's places exactly when Antigravity runs its event from both (17 events, 14 pairs of places)", (t) => {
-  const own = ["SessionStart", "PreInvocation", "PostInvocation", "Stop", "PreToolUse", "PostToolUse"];
+  const own = antigravitySupported;
   const portable = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"];
   const events = [...new Set([...own, ...portable, "SessionEnd", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop", "PermissionRequest", "Notification", "PostToolUseFailure", "BeforeTool", "CustomEvent"])];
   const { home, homes, panel, list } = open(t);
@@ -1713,12 +1715,11 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
     const found = panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, kind }) => `${harness} ${kind}`);
     assert.deepEqual(found, runs.includes(event) ? ["antigravity hook"] : [], `${event} in ${name}`);
     checked++;
-    // The Hooks list compares only the four events Packdeck writes for Antigravity, and these two are not among them.
-    if (!besideSettings || event === "PreInvocation" || event === "PostInvocation") continue;
+    if (!besideSettings) continue;
     assert.deepEqual(list("installed").map(({ duplicateStatus }) => duplicateStatus.status), [runs.includes(event) ? "active-duplicate" : "unique"], `the Hooks list: ${event} in ${name}`);
     listed++;
   }
-  assert.deepEqual([checked, listed], [14 * 17, 3 * 15]);
+  assert.deepEqual([checked, listed], [14 * 17, 3 * 17]);
 
   // A script reads the exit status, so a hook Antigravity never runs must not fail --check.
   const check = () => spawnSync(process.execPath, [path.resolve("src/bin.js"), "dedupe", "--check"], { cwd: home, env: { ...fileOnlyEnv(home), PATH: process.env.PATH }, encoding: "utf8" });
