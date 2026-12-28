@@ -1622,11 +1622,17 @@ export function enabledAntigravityGroup(group: unknown): group is Record<string,
 
 // The events agy plugin validate 1.6.4 names for hooks.json, in Antigravity's own form and in the Agent Plugins 1.1.0 form.
 // Antigravity ignores a hook on any other, so it runs from no place. ANTIGRAVITY_EVENTS is only what Packdeck writes.
-const ANTIGRAVITY_RUNS = new Set([...ANTIGRAVITY_EVENTS, "PreInvocation", "PostInvocation"].map(normalizeHookEvent));
-const AGENT_PLUGIN_RUNS = new Set(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"].map(normalizeHookEvent));
+// A session of agy 1.6.4 took a name in its own form in any letter case and one in an Agent Plugins file only as spelled
+// here. Neither took one with "_", "-" or a space, so normalizeHookEvent, which drops the first two, cannot decide this.
+const ANTIGRAVITY_RUNS = new Set([...ANTIGRAVITY_EVENTS, "PreInvocation", "PostInvocation"].map((event) => event.toLowerCase()));
+const AGENT_PLUGIN_RUNS = new Set(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]);
 
-function antigravityRunHooks(group: object, runs: ReadonlySet<string> = ANTIGRAVITY_RUNS): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(group).filter(([event]) => runs.has(normalizeHookEvent(event))));
+export function antigravityRuns(event: string): boolean {
+  return ANTIGRAVITY_RUNS.has(event.toLowerCase());
+}
+
+function antigravityRunHooks(group: object, runs = antigravityRuns): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(group).filter(([event]) => runs(event)));
 }
 
 // agy plugin validate 1.6.4 reads a hooks.json with a $schema only as an Agent Plugins file whose plugin.json declares
@@ -1634,7 +1640,7 @@ function antigravityRunHooks(group: object, runs: ReadonlySet<string> = ANTIGRAV
 // the file with any other $schema, even Antigravity's own.
 function antigravityCopyHooks(declared: Record<string, unknown>, manifest: Record<string, unknown> | null): Record<string, unknown>[] {
   if (declared.$schema === undefined) return Object.values(declared).filter(enabledAntigravityGroup).map((group) => antigravityRunHooks(group));
-  return declared.$schema === agentPluginHooksSchema(manifest ?? {}) ? [antigravityRunHooks(Object(declared.hooks), AGENT_PLUGIN_RUNS)] : [];
+  return declared.$schema === agentPluginHooksSchema(manifest ?? {}) ? [antigravityRunHooks(Object(declared.hooks), (event) => AGENT_PLUGIN_RUNS.has(event))] : [];
 }
 
 // Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
