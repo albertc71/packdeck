@@ -4,8 +4,8 @@ import path from "node:path";
 import { parse, type TomlTable } from "smol-toml";
 import { codexVersion } from "./dedupe.ts";
 import { grokCustodyOf, type ProfileFilePreview, publishedCommandName, publishedPluginReader, sameCustody } from "./apply.ts";
-import { grokSelectors } from "./native-plugins.ts";
-import { installedCommandRoots, missingPlainly, pluginSlug, readPlain, realPath, resolveHarnessHomes, routeLeaf } from "./paths.ts";
+import { grokPlugins, grokSelectors } from "./native-plugins.ts";
+import { installedCommandRoots, missingPlainly, pluginSlug, readPlain, realPath, routeLeaf } from "./paths.ts";
 import { COMMANDS_RECORD, commandSkillName, SOURCE_LIMITS } from "./plugin-parts.ts";
 import { isWholePackMember } from "./store.ts";
 import type { Homes, PackRecord, Profile } from "./types.ts";
@@ -31,12 +31,6 @@ function table(value: unknown): TomlTable {
   return value as TomlTable;
 }
 
-// A selector naming a variable can match any plugin, because Grok's terminal environment is not ours to read.
-function unlessDynamic({ dynamic }: { dynamic: boolean }, on: boolean): boolean {
-  if (dynamic) throw new Error("Unresolved plugin selectors");
-  return on;
-}
-
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 function grokId(folder: string, slug: string): string {
@@ -51,6 +45,18 @@ const ownFolder = (homes: Homes, agent: Recipient) => realPath(homes[agent]);
 function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string) => boolean {
   if (homes.inactiveAgents?.includes(agent)) return () => false;
   const base = ownFolder(homes, agent);
+  if (agent === "grok") {
+    const plugins = grokPlugins(homes);
+    return (slug) => {
+      const folder = path.join(base, "plugins", slug);
+      if (missingPlainly(folder, base)) return false;
+      if (!routeLeaf(folder, base)?.isDirectory()) throw new Error("Unverified Grok plugin folder");
+      // Grok loads a folder through the first path that reaches it, so a link beside it can be the one in use.
+      const state = plugins.find((plugin) => plugin.installPath && realPath(plugin.installPath) === realPath(folder))?.state;
+      if (state !== "on" && state !== "off") throw new Error("Unverified Grok plugin");
+      return state === "on";
+    };
+  }
   const settings = path.join(base, agent === "claude" ? "settings.json" : "config.toml");
   const text = decoder.decode(readUnder(base, settings, 8 << 20));
   const marketplace = path.join(home, "generated", "marketplace");
@@ -61,32 +67,9 @@ function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string
   }
   const config = parse(text);
   const plugins = table(config.plugins);
-  if (agent === "codex") {
-    const source = table(table(config.marketplaces).packdeck);
-    const ours = source.source_type === "local" && source.source === path.resolve(marketplace).replaceAll("\\", "/");
-    return (slug) => ours && table(plugins[`${slug}@packdeck`]).enabled === true;
-  }
-  const enabled = grokSelectors(plugins.enabled), disabled = grokSelectors(plugins.disabled);
-  const imported = table(config.claude_compat).imported;
-  if (imported !== undefined && typeof imported !== "boolean") throw new Error("Unresolved Claude import");
-  let fallback: TomlTable | undefined;
-  return (slug) => {
-    const folder = path.join(base, "plugins", slug);
-    if (missingPlainly(folder, base)) return false;
-    if (!routeLeaf(folder, base)?.isDirectory()) throw new Error("Unverified Grok plugin folder");
-    const id = grokId(folder, slug);
-    if (disabled.entries.has(slug) || disabled.entries.has(id)) return false;
-    if (enabled.entries.has(slug)) return unlessDynamic(disabled, true);
-    // Only an explicit name suppresses Claude inheritance. A full ID still loses to an inherited disable.
-    if (!imported) {
-      const claude = realPath(path.join(resolveHarnessHomes(homes).userHome, ".claude"));
-      fallback ??= table(JSON.parse(decoder.decode(readUnder(claude, path.join(claude, "settings.json"), 8 << 20)) || "{}").enabledPlugins);
-      const matches = Object.entries(fallback).filter(([key]) => key.split("@")[0] === slug).map(([, value]) => value);
-      if (matches.includes(false)) return unlessDynamic(enabled, false);
-      if (matches.includes(true)) return unlessDynamic(disabled, true);
-    }
-    return enabled.entries.has(id) ? unlessDynamic(disabled, true) : unlessDynamic(enabled, false);
-  };
+  const source = table(table(config.marketplaces).packdeck);
+  const ours = source.source_type === "local" && source.source === path.resolve(marketplace).replaceAll("\\", "/");
+  return (slug) => ours && table(plugins[`${slug}@packdeck`]).enabled === true;
 }
 
 // Codex may still be running an older install. An unreadable cache is not evidence of an absent install.
@@ -231,18 +214,25 @@ export function commandPublications(homes: Homes, home: string, packs: PackRecor
   };
 }
 
-export function projectedCommands(homes: Homes, profile: Profile, preview: ProfileFilePreview, receive: Receive): void {
-  for (const agent of recipients) {
-    if (!preview.enabled(agent)) continue;
-    if (agent === "grok") {
-      // The switch enables the name and removes its name disable, but never edits a full user ID.
-      const slug = pluginSlug(profile.name);
-      const base = ownFolder(homes, "grok");
-      const text = readUnder(base, path.join(base, "config.toml"), 8 << 20);
-      const disabled = grokSelectors(table(parse(decoder.decode(text)).plugins).disabled);
-      if (disabled.entries.has(grokId(path.join(base, "plugins", slug), slug))) continue;
-      unlessDynamic(disabled, true);
+export function projectedCommands(homes: Homes) {
+  let plugins: ReturnType<typeof grokPlugins> | undefined;
+  return (profile: Profile, preview: ProfileFilePreview, receive: Receive): void => {
+    for (const agent of recipients) {
+      if (!preview.enabled(agent)) continue;
+      if (agent === "grok") {
+        // The switch enables the name and removes its name disable, but never edits a full user ID.
+        const slug = pluginSlug(profile.name);
+        const base = ownFolder(homes, "grok");
+        const text = readUnder(base, path.join(base, "config.toml"), 8 << 20);
+        const disabled = grokSelectors(table(parse(decoder.decode(text)).plugins).disabled);
+        if (disabled.entries.has(grokId(path.join(base, "plugins", slug), slug))) continue;
+        // Grok's terminal environment is not ours to read, so a variable there can name any plugin.
+        if (disabled.dynamic) throw new Error("Unresolved plugin selectors");
+        plugins ??= grokPlugins(homes);
+        // Grok keeps the first folder that gives a plugin its name.
+        if (plugins.some((plugin) => plugin.name === slug && plugin.pluginId < slug)) throw new Error("Another folder has this plugin's name");
+      }
+      copies(profile, agent, (file) => preview.files.get(file), receive, () => { throw new Error("Incomplete command preview"); });
     }
-    copies(profile, agent, (file) => preview.files.get(file), receive, () => { throw new Error("Incomplete command preview"); });
-  }
+  };
 }
