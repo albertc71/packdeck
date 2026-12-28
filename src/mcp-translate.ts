@@ -78,6 +78,8 @@ function serverSpec(bytes: Buffer): Server {
   }
 }
 
+export const TRANSLATION_HARNESSES = ["claude", "codex", "grok", "antigravity", "opencode", "gemini-cli"] as const;
+
 type Target = { key: string; harness: string; file: string; folder: string; format: "toml" | "json" | "jsonc"; container: "mcpServers" | "mcp"; alternate?: string };
 
 function targets(homes: ApplyOptions["homes"]): Target[] {
@@ -262,7 +264,7 @@ function programDigest(program: string): string {
   } finally { fs.closeSync(fd); }
 }
 
-function plan(bytes: Buffer, options: Options) {
+function plan(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[]) {
   const spec = serverSpec(bytes);
   const journal = loadJournal(options.home);
   const stashed = loadStashedMcp(options.home);
@@ -278,6 +280,7 @@ function plan(bytes: Buffer, options: Options) {
   const paths = new Set<string>();
   for (const target of found) {
     const { harness } = target;
+    if (onlyHarnesses && !onlyHarnesses.includes(harness)) continue;
     if (target.key === "opencode-jsonc" && !exists(target.file)) continue;
     if (target.key === "opencode-json" && exists(found.find((item) => item.key === "opencode-jsonc")!.file)) continue;
     let reason = !detected(target, options.homes) ? "not detected" : options.homes.inactiveAgents?.includes(harness) ? "paused in Packdeck" : null;
@@ -319,8 +322,8 @@ function plan(bytes: Buffer, options: Options) {
   return { journal, changes, preview: { ...shown, sha256: digest(JSON.stringify(shown)) } };
 }
 
-export function previewMcpTranslation(bytes: Buffer, options: Options) {
-  return plan(bytes, options).preview;
+export function previewMcpTranslation(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[]) {
+  return plan(bytes, options, onlyHarnesses).preview;
 }
 
 function publish(before: Snapshot, next: string | null, options: Options): void {
@@ -331,9 +334,9 @@ function publish(before: Snapshot, next: string | null, options: Options): void 
   else atomicWriteSettings(before.file, next, { confirm: check, checkFolder: () => checkWriteRoute(before.file), createMode: process.platform === "win32" ? undefined : 0o600 });
 }
 
-export function applyMcpTranslation(bytes: Buffer, approved: string, options: Options) {
+export function applyMcpTranslation(bytes: Buffer, approved: string, options: Options, onlyHarnesses?: readonly string[]) {
   if (!SHA256.test(approved)) throw new PackdeckError("MCP translation needs approval for the preview SHA-256");
-  const { journal, changes, preview } = plan(bytes, options);
+  const { journal, changes, preview } = plan(bytes, options, onlyHarnesses);
   if (preview.sha256 !== approved) throw new PackdeckError("the MCP translation changed; preview it again before applying");
   if (changes.length === 0) throw new PackdeckError("there are no writable destinations in this MCP preview");
   return withPluginWrites(options.home, () => {

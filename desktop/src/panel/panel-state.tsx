@@ -145,6 +145,8 @@ export type State = {
   // Quick-launch "Test in terminal" dialog target (keeps Inspector open when opened from inside it).
   terminalTarget: TerminalTestTarget | null
   lastTerminalCwd: string
+  // "Copy to another agent" dialog target for an installed tool server (keeps Inspector open behind it).
+  copyMcpTarget: { id: string; name: string } | null
   // Each agent's route as the engine last reported it; null until the first check answers.
   routes: Route[] | null
   routesError: string
@@ -221,7 +223,7 @@ const initial: State = {
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false, focusAgents: false,
   profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
-  terminalTarget: null, lastTerminalCwd: "",
+  terminalTarget: null, lastTerminalCwd: "", copyMcpTarget: null,
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
   plan: { current: null, list: [], text: "", shown: null, pasted: "", refused: "" }, askDock: false,
@@ -1336,6 +1338,12 @@ function usePanelState() {
     },
     closeTerminalTest: () => {
       set({ terminalTarget: null })
+    },
+    openCopyMcp: (target: { id: string; name: string }) => {
+      set({ copyMcpTarget: target })
+    },
+    closeCopyMcp: () => {
+      set({ copyMcpTarget: null })
     },
     // Create opens on its composer, or on a thread.
     studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", confirmRestore: false })),

@@ -46,6 +46,7 @@ import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from 
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
 import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations } from "./mcp-translate.ts";
+import { applyMcpCopy, previewMcpCopy, type McpCopyApplyResult, type McpCopyPreview } from "./mcp-copy.ts";
 import { LIBRARY_COMMAND_HARNESSES, libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
 import {
   buildTerminalLaunchPreview,
@@ -3363,6 +3364,12 @@ export function openEngine(options: EngineOptions) {
     applyMcpTranslation(bytes: Buffer, approved: string) {
       return applyMcpTranslation(bytes, approved, options);
     },
+    previewMcpCopy(id: string, targetHarness?: HarnessId): McpCopyPreview {
+      return previewMcpCopy(id, targetHarness, options);
+    },
+    applyMcpCopy(id: string, targetHarness: HarnessId, previewHash: string): McpCopyApplyResult {
+      return applyMcpCopy(id, targetHarness, previewHash, options);
+    },
     mcpSnapshot() {
       const ctx = createMcpAuditContext(options.homes, options.home);
       return scanMcpAndPartSummaries(options.homes, options.home, ctx);
@@ -3960,6 +3967,7 @@ export function openEngine(options: EngineOptions) {
       return result;
     }),
     applyMcpTranslation: (...args: Parameters<typeof engine.applyMcpTranslation>) => locked(() => engine.applyMcpTranslation(...args)),
+    applyMcpCopy: (...args: Parameters<typeof engine.applyMcpCopy>) => locked(() => engine.applyMcpCopy(...args)),
     toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => {
       const result = besideLost(() => engine.toggleMcpServer(...args));
       const [id, on, harness] = args;

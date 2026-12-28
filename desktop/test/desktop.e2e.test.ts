@@ -6948,6 +6948,180 @@ journey("turning on a clashing profile opens the preview and names the clash bef
   await idle(page);
 });
 
+// Source: PACK-1361 — Copy an installed tool server to another agent in the app, reusing src/mcp-translate.ts,
+// naming unsupported fields and omitted secrets without leaking values, refusing stale previews, and restoring byte for byte.
+journey("copying an installed tool server previews exact text, guards secrets, refuses stale confirms, and restores byte for byte", { timeout: 180_000 + 4 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = fs.realpathSync.native(scratchRoot(t));
+  const env = scratch(root);
+  const grokSystem = path.join(root, "grok-system");
+  const geminiHome = path.join(root, ".gemini", "antigravity");
+  const geminiCliHome = path.join(root, ".gemini");
+  const opencodeHome = path.join(root, ".config", "opencode");
+  for (const dir of [grokSystem, geminiHome, geminiCliHome, opencodeHome]) fs.mkdirSync(dir, { recursive: true });
+  env.PACKDECK_GROK_SYSTEM_DIR = grokSystem;
+  env.PACKDECK_GEMINI_HOME = geminiHome;
+  env.PACKDECK_GEMINI_CLI_HOME = geminiCliHome;
+  env.PACKDECK_OPENCODE_HOME = opencodeHome;
+
+  const secretHeader = "SENTINEL_E2E_HDR_9182";
+  const secretKey = "SENTINEL_E2E_XAPI_7364";
+  const secretEnv = "SENTINEL_E2E_ENV_5521";
+  const secretSse = "SENTINEL_E2E_SSE_3319";
+  const claudeJson = path.join(root, ".claude.json");
+  const codexToml = path.join(env.PACKDECK_CODEX_HOME!, "config.toml");
+  const grokToml = path.join(env.PACKDECK_GROK_HOME!, "config.toml");
+  const antigravityJson = path.join(geminiHome, "mcp_config.json");
+  const geminiCliSettings = path.join(geminiCliHome, "settings.json");
+  const opencodeJsonc = path.join(opencodeHome, "opencode.jsonc");
+
+  const initialCodex = '# Work profile\r\nmodel = "gpt-5.4"\r\n[mcp_servers.sentry]\r\nurl = "https://mcp.sentry.dev/mcp"';
+  const initialGrok = '# Work profile\n[mcp_servers.sentry]\nurl = "https://mcp.sentry.dev/mcp"\n';
+  const initialAntigravity = '{"mcpServers":{"sentry":{"serverUrl":"https://mcp.sentry.dev/mcp"}}}\n';
+  const initialOpencode = '{\n  // Work profile\n  "mcp": {"sentry":{"type":"remote","url":"https://mcp.sentry.dev/mcp"},},\n}\n';
+  fs.writeFileSync(codexToml, initialCodex);
+  fs.writeFileSync(grokToml, initialGrok);
+  fs.writeFileSync(antigravityJson, initialAntigravity);
+  fs.writeFileSync(path.join(geminiCliHome, "GEMINI.md"), "# Workflow\n");
+  fs.writeFileSync(opencodeJsonc, initialOpencode);
+
+  const linearEntry = {
+    type: "http",
+    url: "https://mcp.linear.app/mcp",
+    headers: { Authorization: "Bearer ${LINEAR_MCP_TOKEN}" },
+  };
+  fs.writeFileSync(claudeJson, JSON.stringify({
+    hasCompletedOnboarding: true,
+    mcpServers: {
+      linear: linearEntry,
+      mixed: {
+        type: "http",
+        url: "https://mcp.mixed.example/mcp",
+        cwd: "/workspace/mixed",
+        timeout: 30,
+        disabled: false,
+        headers: { Authorization: `Bearer ${secretHeader}`, "X-Api-Key": secretKey },
+        env: { API_TOKEN: secretEnv },
+      },
+      legacy_sse: {
+        type: "sse",
+        url: `https://events.example.test/sse?token=${secretSse}`,
+      },
+    },
+  }, null, 2) + "\n");
+
+  const digest = (file: string) => (fs.existsSync(file) ? createHash("sha256").update(fs.readFileSync(file)).digest("hex") : null);
+  const preCodexHash = digest(codexToml);
+  const preGrokHash = digest(grokToml);
+  const preAntigravityHash = digest(antigravityJson);
+  const preOpencodeHash = digest(opencodeJsonc);
+
+  const app = await launch(root, env);
+  const { page } = app;
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+
+  // 1. Pick linear, preview Codex, cancel writes nothing, check Antigravity refusal, confirm Codex copy.
+  await openItem(page, page.locator('[data-mcp-id="claude-json:mcp:linear"]'));
+  await page.getByTestId("mcp-copy-open").click();
+  const dialog = page.getByTestId("mcp-copy-dialog");
+  await dialog.waitFor();
+  await page.getByTestId("mcp-copy-target:codex").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  assert.equal(await page.getByTestId("mcp-copy-file").innerText(), codexToml);
+  assert.match(await page.getByTestId("mcp-copy-env-refs").innerText(), /LINEAR_MCP_TOKEN/);
+  const previewAdded = (await page.getByTestId("mcp-copy-added").textContent()) ?? "";
+  assert.match(previewAdded, /\[mcp_servers\.linear\]/);
+  assert.match(previewAdded, /bearer_token_env_var = "LINEAR_MCP_TOKEN"/);
+
+  // Cancel writes nothing.
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(digest(codexToml), preCodexHash);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME!, "translated-mcp.json")), false);
+
+  // Reopen, inspect Antigravity (unable to hold env refs), then stale-source refusal, then refresh + confirm.
+  await page.getByTestId("mcp-copy-open").click();
+  await dialog.waitFor();
+  await page.getByTestId("mcp-copy-target:antigravity").click();
+  await page.getByTestId("mcp-copy-skipped").waitFor();
+  assert.match(await page.getByTestId("mcp-copy-skipped").innerText(), /environment reference/i);
+  assert.equal(await page.getByTestId("mcp-copy-confirm").isDisabled(), true);
+
+  await page.getByTestId("mcp-copy-target:codex").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  // Mutate target between preview and confirm -> must refuse stale confirm without writing.
+  const staleCodex = initialCodex + "\r\n# concurrent";
+  fs.writeFileSync(codexToml, staleCodex);
+  await page.getByTestId("mcp-copy-confirm").click();
+  await page.getByTestId("mcp-copy-error").waitFor();
+  assert.match(await page.getByTestId("mcp-copy-error").innerText(), /changed since you previewed/i);
+  assert.equal(fs.readFileSync(codexToml, "utf8"), staleCodex);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME!, "translated-mcp.json")), false);
+
+  // Restore exact CRLF no-trailing-newline content, refresh preview, confirm Codex copy.
+  fs.writeFileSync(codexToml, initialCodex);
+  await page.getByTestId("mcp-copy-refresh").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  await page.getByTestId("mcp-copy-confirm").click();
+  await dialog.waitFor({ state: "detached" });
+  await idle(page);
+
+  assert.ok(fs.readFileSync(codexToml, "utf8").includes(previewAdded));
+  assert.equal(digest(grokToml), preGrokHash);
+  assert.equal(digest(antigravityJson), preAntigravityHash);
+  assert.equal(digest(opencodeJsonc), preOpencodeHash);
+  assert.equal(fs.existsSync(geminiCliSettings), false);
+
+  // 2. Copy linear to Gemini CLI where settings.json did not exist yet (GEMINI.md present).
+  await page.getByTestId("mcp-copy-open").click();
+  await dialog.waitFor();
+  await page.getByTestId("mcp-copy-target:gemini-cli").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  assert.equal(await page.getByTestId("mcp-copy-file").innerText(), geminiCliSettings);
+  await page.getByTestId("mcp-copy-confirm").click();
+  await dialog.waitFor({ state: "detached" });
+  await idle(page);
+  assert.equal(fs.existsSync(geminiCliSettings), true);
+
+  // 3. Mixed server: names omitted secrets and unsupported fields without leaking any sentinel.
+  await closeInspector(page);
+  await openItem(page, page.locator('[data-mcp-id="claude-json:mcp:mixed"]'));
+  await page.getByTestId("mcp-copy-open").click();
+  await dialog.waitFor();
+  await page.getByTestId("mcp-copy-target:grok").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  const mixedText = await dialog.innerText();
+  for (const secret of [secretHeader, secretKey, secretEnv]) assert.equal(mixedText.includes(secret), false);
+  for (const key of ["headers.Authorization", "headers.X-Api-Key", "env.API_TOKEN", "cwd", "timeout", "disabled"]) {
+    assert.ok(mixedText.includes(key), `expected ${key} named in dialog`);
+  }
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
+
+  // 4. SSE server: refused without leaking URL secret sentinel.
+  await closeInspector(page);
+  await openItem(page, page.locator('[data-mcp-id="claude-json:mcp:legacy_sse"]'));
+  await page.getByTestId("mcp-copy-open").click();
+  await dialog.waitFor();
+  await page.getByTestId("mcp-copy-refusal").waitFor();
+  const sseText = await dialog.innerText();
+  assert.match(sseText, /SSE/i);
+  assert.equal(sseText.includes(secretSse), false);
+  assert.equal(await page.getByTestId("mcp-copy-confirm").isDisabled(), true);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
+
+  // 5. Restore from Settings: Codex returns to exact CRLF bytes without trailing newline, Gemini CLI file removed.
+  await page.locator('[data-focus-key="nav:settings"]').click();
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  await idle(page);
+  assert.equal(digest(codexToml), preCodexHash);
+  assert.equal(fs.existsSync(geminiCliSettings), false);
+  const journal = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME!, "translated-mcp.json"), "utf8"));
+  assert.equal(journal.entries.length, 0);
+});
+
 // Stays last: journey() refuses any journey declared after this reads its list.
 independentRead = true;
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
