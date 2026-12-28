@@ -11,7 +11,7 @@ import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDiges
 import { returnPlace, withSkillsBack } from "./returned-skills.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
-import { resolveLinks } from "./resolve-links.ts";
+import { resolveLinks, stepsBack } from "./resolve-links.ts";
 export { removeTree } from "./remove-tree.ts";
 import type { EntityQuarantineEntry, GitRefKind, GrokDedupeMode, Homes, PackRecord, Profile, ProfileMember, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
@@ -1568,7 +1568,12 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
   const quarantinedForRoot: SkillRecord[] = quarantine
     .filter((entry) => entry.rootId === root.id && !seenRel.has(entry.relativePath))
     .map((entry) => {
-      const directory = entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath;
+      // The record keeps a full path as the person wrote it. No name can be joined to one that steps back, so the folder it
+      // leads to is used, and nothing where it leads nowhere.
+      const written = entry.isSymlink ? entry.symlinkTarget : undefined;
+      const led = written && stepsBack(written) ? ledTo(written) : written;
+      const target = led && !stepsBack(led) ? led : undefined;
+      const directory = target ?? entry.quarantinePath;
       const file = path.join(directory, "SKILL.md");
       const textFile = ledTo(file);
       return {
@@ -1580,7 +1585,7 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
         relativePath: entry.relativePath,
         folderName: path.basename(entry.relativePath),
         isSymlink: entry.isSymlink,
-        ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
+        ...(target ? { symlinkTarget: target } : {}),
         ...(textFile === file ? {} : { textFile }),
         harnesses,
       };

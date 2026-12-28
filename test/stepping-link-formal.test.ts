@@ -4,12 +4,22 @@
 // to itself. VISION.md: "Failures are named, never guessed", and Packdeck puts every change back exactly.
 // Rule: a scan ends and lists the skill in every folder the system opens from the skills folder, each once.
 // Bounded check: every link text of one to three steps over nine names, relative and as a full path.
+// Rule, from the review of that repair: while a skill is off, it is listed and each file in it reads as before the switch,
+// and a link that led nowhere still leads nowhere.
+// Bounded check: every link text of one to four steps over eight names that ends in a file, for the links inside a skill,
+// and of one to three steps over six names, for a linked skill, with each other skill they step through on and off.
+// The same review asked that no other place read a link's text its own way: the last three tests hold a subagent's folder, an
+// agent's folder and a plugin's.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { isLeftOut, leavingOut } from "../src/closed-folders.ts";
+import { scanNativePlugins } from "../src/native-plugins.ts";
+import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const skip = process.platform === "win32" && "Windows drops a name and the .. after it before it opens a path, so such a link leads to itself there";
@@ -34,7 +44,8 @@ function homeIn(t: TestContext): string {
 // A lookup that never returns also stops every timer in its process, so Packdeck runs in a child that the limit ends.
 function inChild<T>(home: string, body: string, ...args: string[]): T {
   const imports = [
-    ["src/engine.ts", "engineFromEnv"], ["src/panel-requests.ts", "createPanelRequests"], ["src/skills.ts", "discoverSkills"],
+    ["src/engine.ts", "engineFromEnv"], ["src/panel-requests.ts", "createPanelRequests"], ["src/paths.ts", "homesFromEnv"],
+    ["src/skills.ts", "discoverSkills, linksBefore, readSkillFile"], ["src/store.ts", "loadQuarantine, rootSkills"],
     ["desktop/src/file-watcher.ts", "createLiveWatcher, readsForWatchEnv"],
   ].map(([file, names]) => `import { ${names} } from ${JSON.stringify(new URL(`../${file}`, import.meta.url).href)};`);
   const script = `import fs from "node:fs";\nimport path from "node:path";\n${imports.join("\n")}\nconst [home, ...args] = process.argv.slice(1);\n${body}`;
@@ -191,3 +202,166 @@ process.stdout.write(JSON.stringify({ off, listedOff, on, listedOn }));`, `skill
     });
   });
 }
+
+// Cursor has no setting that leaves one skill out, so its switch moves the skill's folder away.
+const switchCursor = `
+const engine = engineFromEnv(process.env);
+const root = homesFromEnv(process.env).skillRoots.find(({ id }) => id === "cursor");
+const turn = (names, enabled) => engine.skillSwitchMany(names.map((name) => ({ name, enabled, packId: "installed:cursor", harness: "cursor", anyway: true })));
+`;
+
+test("each file of a skill that is off reads as before, whatever link text of up to four steps leads there", { skip }, (t) => {
+  const home = homeIn(t);
+  const skills = path.join(home, ".cursor", "skills");
+  for (const folder of [".cursor/skills/review", ".cursor/skills/style", "other/kit", "other/base"]) write(path.join(home, folder, "SKILL.md"), path.basename(folder));
+  // kit steps back through base, a skill that is switched with it.
+  link(path.join(skills, "base"), path.join(home, "other", "base"));
+  link(path.join(skills, "kit"), `${skills}/base/../kit`);
+  link(path.join(skills, "review", "team"), path.join(home, "other", "team"));
+  link(path.join(skills, "review", "docs", "notes.md"), "../../style/notes.md");
+  for (const folder of [".cursor", ".cursor/skills", ".cursor/skills/review", ".cursor/skills/style", "other", "other/kit", "other/team"]) {
+    fs.mkdirSync(path.join(home, folder), { recursive: true });
+    fs.writeFileSync(path.join(home, folder, "notes.md"), `Notes in ${folder}\n`);
+  }
+  const names = ["team", "docs", "kit", "style", "notes.md", "gone", "..", "."];
+  const result = inChild<{ links: number; opened: number; wrong: unknown[]; lists: unknown[] }>(home, `${switchCursor}
+const review = path.join(root.path, "review");
+const files = [];
+const grow = (steps) => {
+  const text = [...steps, "notes.md"].join("/");
+  for (const target of [text, review + "/" + text]) {
+    const file = "link-" + files.length + ".md";
+    fs.symlinkSync(target, path.join(review, file));
+    files.push({ file, target });
+  }
+  if (steps.length < 3) for (const name of JSON.parse(args[0])) grow([...steps, name]);
+};
+grow([]);
+const attempt = (read) => { try { return read(); } catch { return null; } };
+for (const each of files) each.before = attempt(() => fs.readFileSync(path.join(review, each.file), "utf8"));
+const list = (skills) => skills.map(({ name, directory, symlinkTarget }) => ({ name, directory, symlinkTarget }));
+const live = JSON.stringify(list(rootSkills(root, [])));
+const result = { links: files.length, opened: files.filter(({ before }) => before !== null).length, wrong: [], lists: [] };
+for (const others of [[], ["style"], ["kit", "base"], ["style", "kit", "base"]]) {
+  turn(["review", ...others], false);
+  const off = loadQuarantine(path.join(home, ".packdeck"));
+  const { directory } = rootSkills(root, off).find(({ name }) => name === "review");
+  const ledTo = linksBefore(off);
+  for (const { file, target, before } of files) {
+    const now = attempt(() => readSkillFile(directory, file, ledTo));
+    if (now !== before) result.wrong.push({ others, target, before, now });
+  }
+  if (JSON.stringify(list(rootSkills(root, [], undefined, off))) !== live) result.lists.push(others);
+  turn(["review", ...others], true);
+}
+process.stdout.write(JSON.stringify(result));`, JSON.stringify(names));
+  assert.deepEqual({ wrong: result.wrong.length, first: result.wrong.slice(0, 5) }, { wrong: 0, first: [] });
+  assert.deepEqual(result.lists, [], "Apply's review lists the skills as they were");
+  assert.equal(result.links, 2 * (1 + 8 + 64 + 512));
+  assert.ok(result.opened > 0, "some link texts lead to a file");
+});
+
+for (const place of ["lint", "a-lint"]) {
+  test(`a linked skill that is off is listed and read as before, whatever link text of up to three steps ${place} holds`, { skip }, (t) => {
+    const home = homeIn(t);
+    const skills = path.join(home, ".cursor", "skills");
+    write(path.join(home, "other", "kit", "SKILL.md"), "kit");
+    write(path.join(home, "other", "lint", "SKILL.md"), "lint");
+    fs.writeFileSync(path.join(home, "other", "lint", "rules.md"), "One rule per line\n");
+    link(path.join(skills, "kit"), path.join(home, "other", "kit"));
+    fs.mkdirSync(path.join(home, "other", "team"));
+    link(path.join(skills, "team"), path.join(home, "other", "team"));
+    // Dropping the step back from a-lint's text names this one.
+    if (place !== "lint") write(path.join(skills, "lint", "SKILL.md"), "lint-here");
+    const result = inChild<{ tried: number; wrong: unknown[] }>(home, `${switchCursor}
+const [place, names, rules] = args;
+const at = path.join(root.path, place);
+const result = { tried: 0, wrong: [] };
+const look = () => {
+  const { directory, symlinkTarget, quarantined } = engine.installed().find(({ name }) => name === "lint") ?? {};
+  let read;
+  try { read = engine.read("installed:cursor", "lint", "rules.md").text; } catch (error) { read = error.message; }
+  return { directory, symlinkTarget, quarantined, read };
+};
+const texts = [];
+const grow = (steps) => {
+  if (steps.length) texts.push(steps.join("/"), root.path + "/" + steps.join("/"));
+  if (steps.length < 3) for (const name of JSON.parse(names)) grow([...steps, name]);
+};
+grow([]);
+const lint = path.join(home, "other", "lint");
+const list = (back) => JSON.stringify(rootSkills(root, [], undefined, back).map(({ name, directory, symlinkTarget }) => ({ name, directory, symlinkTarget })));
+for (const text of texts) {
+  fs.rmSync(at, { force: true });
+  fs.symlinkSync(text, at);
+  try { if (fs.realpathSync.native(at) !== lint) continue; } catch { continue; }
+  result.tried++;
+  for (const order of [["lint"], ["lint", "kit"], ["kit", "lint"]]) {
+    engine.scan();
+    const live = list();
+    turn(order, false);
+    const off = look();
+    const reviewed = list(loadQuarantine(path.join(home, ".packdeck")));
+    turn(order, true);
+    const on = look();
+    const back = fs.readlinkSync(at);
+    const expected = (quarantined) => JSON.stringify({ directory: quarantined ? lint : at, symlinkTarget: lint, quarantined, read: rules });
+    if (JSON.stringify(off) !== expected(true) || JSON.stringify(on) !== expected(false) || reviewed !== live || (path.isAbsolute(text) && back !== text)) {
+      result.wrong.push({ text, order, off, on, back, reviewed });
+    }
+  }
+}
+process.stdout.write(JSON.stringify(result));`, place, JSON.stringify(["kit", "team", "lint", "gone", "..", "."]), "One rule per line\n");
+    assert.deepEqual({ wrong: result.wrong.length, first: result.wrong.slice(0, 4) }, { wrong: 0, first: [] });
+    assert.ok(result.tried > 0, "some link texts lead to the skill lint");
+  });
+}
+
+test("a subagent folder that is off opens the same file, and its link comes back as it was written", { skip }, (t) => {
+  const home = homeIn(t);
+  // Packdeck shows a subagent's text only from the agents' own folders.
+  const shared = path.join(home, ".agents", "shared");
+  write(path.join(shared, "lint", "agent.md"), "lint");
+  fs.mkdirSync(path.join(shared, "team"));
+  const agents = path.join(home, ".gemini", "config", "agents");
+  link(path.join(agents, "team"), path.join(shared, "team"));
+  link(path.join(agents, "lint"), `${agents}/team/../lint`);
+  const read = inChild<{ off: string; opened: string; back: string }>(home, `
+const requests = createPanelRequests(engineFromEnv(process.env));
+const [place] = args;
+const [{ id }] = requests["packdeck.agents.list"]({ sourceKind: "installed" });
+const turn = (enabled) => requests["packdeck.agents.toggle"]({ id, enabled, harness: "antigravity" });
+turn(false);
+const off = (() => { try { return String(fs.lstatSync(place).isSymbolicLink()); } catch (error) { return error.code; } })();
+const opened = requests["packdeck.agents.read"]({ id }).body.trim();
+turn(true);
+process.stdout.write(JSON.stringify({ off, opened, back: fs.readlinkSync(place) }));`, path.join(agents, "lint"));
+  assert.deepEqual(read, { off: "ENOENT", opened: "Read the project's instructions first.", back: `${agents}/team/../lint` });
+});
+
+test("an agent's folder that is such a link and leads nowhere is left out of a switch by the place it leads to as well", { skip }, (t) => {
+  const home = homeIn(t);
+  fs.mkdirSync(path.join(home, "other", "dots"), { recursive: true });
+  link(path.join(home, "dots"), path.join(home, "other", "dots"));
+  link(path.join(home, ".cursor"), "dots/../cursor");
+  const closed = { path: path.join(home, ".cursor"), error: Object.assign(new Error("ENOENT"), { code: "ENOENT" }) };
+  assert.equal(leavingOut([closed], () => isLeftOut(path.join(home, "other", "cursor", "skills", "lint"))), true);
+});
+
+test("a plugin folder that steps back out of the plugin into a closed folder is named as leading outside", { skip: skip || readsEverything }, (t) => {
+  const home = homeIn(t);
+  const homes = defaultHomes(home);
+  const plugin = path.join(homes.claude, "plugins", "cache", "acme", "tidy", "1.0.0");
+  const vault = path.join(home, "other", "vault");
+  fs.mkdirSync(path.join(vault, "manifest"), { recursive: true });
+  fs.mkdirSync(path.join(home, "other", "kit"));
+  link(path.join(plugin, "kit"), path.join(home, "other", "kit"));
+  link(path.join(plugin, ".claude-plugin"), "kit/../vault/manifest");
+  fs.writeFileSync(path.join(homes.claude, "plugins", "installed_plugins.json"), JSON.stringify({
+    version: 2, plugins: { "tidy@acme": [{ scope: "user", installPath: plugin, version: "1.0.0" }] },
+  }));
+  const allowAgain = denyRead(vault);
+  let found;
+  try { found = scanNativePlugins(homes).plugins.find(({ id }) => id.includes("tidy")); } finally { allowAgain(); }
+  assert.deepEqual(found?.warnings, ["Skipped .claude-plugin/ symlink outside plugin root"]);
+});

@@ -6,7 +6,7 @@ import { activeLinkTargets, liesInside, normalizePath } from "./harness-state.ts
 import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, NESTED_QUARANTINE_DIR, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeLink, removeTree } from "./remove-tree.ts";
-import { resolveLinks } from "./resolve-links.ts";
+import { spellOut } from "./resolve-links.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
@@ -71,20 +71,8 @@ export class SkillStaysOnError extends PackdeckError {
   }
 }
 
-// The full path a link is put back with: the one its text spells. Where the text steps back (..) through another link,
-// that path is not where the link leads, or is the link itself, so the place it leads to is used.
-function fullTarget(link: string, text: string): string {
-  if (path.isAbsolute(text)) return text;
-  const spelled = path.resolve(path.dirname(link), text);
-  let at = path.dirname(link);
-  for (const step of text.split(path.sep)) {
-    if (step === ".." && isLink(at)) {
-      try { return resolveLinks(link); } catch { return spelled; }
-    }
-    at = path.join(at, step);
-  }
-  return spelled;
-}
+// The full path a link is put back with. A full path stays as the person wrote it.
+const fullTarget = (link: string, text: string): string => path.isAbsolute(text) ? text : spellOut(path.dirname(link), text);
 
 const block = Buffer.allocUnsafe(1 << 20);
 

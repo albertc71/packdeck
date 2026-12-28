@@ -31,3 +31,31 @@ export function resolveLinks(place: string): string {
   }
   return real;
 }
+
+export const stepsBack = (place: string): boolean => place.split(path.sep).includes("..");
+
+// The folder a .. steps back from: place, or where the link there leads. Nothing when there is no such folder.
+function folderBehind(place: string): string | undefined {
+  try {
+    if (!fs.statSync(place).isDirectory()) return undefined;
+    return fs.lstatSync(place).isSymbolicLink() ? resolveLinks(place) : place;
+  } catch {
+    return undefined;
+  }
+}
+
+// The full path a link's text names from the folder that holds the link, for a caller that joins names to it or compares
+// it. Use this, not path.resolve or path.join: they drop a name and the .. after it unread, as resolveLinks says. Where
+// the system cannot step back, the rest stays as written, and that path does not open either.
+export function spellOut(folder: string, text: string, behind = folderBehind): string {
+  // Windows drops them too before it opens a path.
+  if (process.platform === "win32") return path.resolve(folder, text);
+  const steps = text.split("/");
+  let at = path.isAbsolute(text) ? "/" : folder;
+  for (const [index, step] of steps.entries()) {
+    const from = step === ".." ? behind(at) : at;
+    if (from === undefined) return [at, ...steps.slice(index)].join("/");
+    at = path.join(from, step);
+  }
+  return at;
+}

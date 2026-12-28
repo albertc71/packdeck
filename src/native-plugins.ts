@@ -16,7 +16,7 @@ import { antigravityRefusedEntries } from "./harness-state.ts";
 import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
 import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
-import { resolveLinks } from "./resolve-links.ts";
+import { resolveLinks, spellOut } from "./resolve-links.ts";
 import { isGone } from "./skills.ts";
 import { loadPacks, loadProfiles, loadState } from "./store.ts";
 import { assignmentValue, tomlTableHeaders } from "./toml-edit.ts";
@@ -245,7 +245,7 @@ function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathRe
         const err = error as NodeJS.ErrnoException;
         return isGone(err) || err.code === "ELOOP" ? { status: "gone" } : { status: "closed", folder: cur, error: err };
       }
-      const matched = matchRoot(path.resolve(cur, linkRaw));
+      const matched = matchRoot(spellOut(cur, linkRaw));
       if (!matched) return { status: "outside" };
       queue = [...(matched.rel ? matched.rel.split(path.sep).filter(Boolean) : []), ...queue];
       cur = matched.root.real;

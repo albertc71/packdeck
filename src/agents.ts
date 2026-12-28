@@ -16,7 +16,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, linkSteps, packFilesRoot, readBoundedFile, resolveHarnessHomes, sameSpelling } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
-import { resolveLinks } from "./resolve-links.ts";
+import { resolveLinks, spellOut } from "./resolve-links.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary } from "./store.ts";
@@ -880,10 +880,7 @@ export function readAgentSource(homes: Homes, home: string, id: string): AgentSo
     if (!q) throw new PackdeckError(`quarantined agent record missing for ${id}`);
     if (q.isSymlink) {
       if (!q.symlinkTarget) throw new PackdeckError(`quarantined symlink agent ${id} is missing its target`);
-      const targetBase = path.isAbsolute(q.symlinkTarget)
-        ? q.symlinkTarget
-        : path.resolve(path.dirname(q.originalPath), q.symlinkTarget);
-      targetFile = q.isDirectory ? path.join(targetBase, "agent.md") : targetBase;
+      targetFile = spellOut(path.dirname(q.originalPath), q.isDirectory ? `${q.symlinkTarget}${path.sep}agent.md` : q.symlinkTarget);
     } else {
       targetFile = q.isDirectory ? path.join(q.quarantinePath, "agent.md") : q.quarantinePath;
     }
