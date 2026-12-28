@@ -3348,8 +3348,9 @@ export function openEngine(options: EngineOptions) {
       unopened?: DiscoverOptions["unopened"],
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
       unopenedPlugins?: DiscoverOptions["unopened"],
+      plan?: DedupeReport["harnesses"],
     ): HookRecord[] {
-      const all = scanHooks(options.homes, options.home, { unopened, unopenedPlugins, rejectedAntigravityFile });
+      const all = scanHooks(options.homes, options.home, { unopened, unopenedPlugins, rejectedAntigravityFile, plan });
       if (!filters) return all.map(publicHookRecord);
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;

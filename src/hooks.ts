@@ -46,6 +46,7 @@ import {
   writtenHookIdentity,
   type CanonicalIdentity,
   type DedupeWarning,
+  type HarnessDedupeSelection,
 } from "./dedupe.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath, readAntigravitySettings, type SettingsReader } from "./harness-state.ts";
@@ -4583,7 +4584,17 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan: readonly HarnessDedupeSelection[]): void {
+  // The report's top-level standbys describe copies already standing by, not what the next switch will write.
+  // A profile may already omit a hook that another profile still loads.
+  const removable = new Set<string>();
+  for (const { harness, omissions, standbys } of plan) {
+    if (harness === "antigravity") continue;
+    for (const { kind, slug, partId } of [...omissions, ...standbys]) {
+      if (kind !== "hook" || !partId) continue;
+      if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy)) removable.add(`${harness}:${partId}`);
+    }
+  }
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -4697,6 +4708,12 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     };
     const running = runsIn(hook);
     const twice = alsoIn(running);
+    // hookIds combines matches across agents. Only a copy that contributes to this agent's warning can clear a load.
+    if (removable.size && twice.harnesses.some((harness) =>
+      [hook, ...same.get(readingOf(harness))!].some(({ id }) => removable.has(`${harness}:${id}`)),
+    )) {
+      hook.canDeduplicate = true;
+    }
     const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);
     const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
     const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));
@@ -4765,6 +4782,7 @@ type HookScanOptions = Pick<DiscoverOptions, "unopened"> & {
   unopenedPlugins?: DiscoverOptions["unopened"];
   readSettings?: SettingsReader;
   rejectedAntigravityFile?: AntigravityRejectionReader;
+  plan?: readonly HarnessDedupeSelection[];
 };
 
 function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings, rejectedAntigravityFile }: HookScanOptions) {
@@ -4797,7 +4815,7 @@ function scanHookInventory(homes: Homes, home: string, { unopened, unopenedPlugi
 export function scanHooks(homes: Homes, home: string, options: HookScanOptions = {}): HookRecord[] {
   const { records, library } = scanHookInventory(homes, home, options);
   assignSettingsTagKeys(records);
-  annotateHookDuplicates(records, library, homes);
+  annotateHookDuplicates(records, library, homes, options.plan ?? []);
   return records;
 }
 
