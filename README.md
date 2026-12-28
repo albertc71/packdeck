@@ -738,7 +738,7 @@ When you add or update a pack, Packdeck skips a `plugin.json` that is a link or 
 
 - You cannot add the same pack from a different branch.
 - Adding the same pack again with `--skills` reads those folders from the copy already on this computer. It is refused if a profile still holds a skill those folders drop. It is also refused if they bring a second, different copy of a skill a profile holds by name, no longer have that skill at the path the profile recorded, or leave out the held skill's folder and bring a different skill of the same name from another folder.
-- You cannot give a profile two skills with the same name, or with names that differ only in letter case. If one appears later in a folder the profile holds whole, each agent loads the first of the two (see [Profiles](#profiles)). If two profiles that are on hold the same name, `status` names both profiles.
+- You cannot give a profile two skills with the same name, or with names that differ only in letter case. If one appears later in a folder the profile holds whole, each agent loads the first of the two (see [Home and your profiles](#home-and-your-profiles)). If two profiles that are on hold the same name, `status` names both profiles.
 
 ### Updating a pack
 
