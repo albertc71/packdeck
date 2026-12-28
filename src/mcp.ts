@@ -205,7 +205,7 @@ function isSensitiveArgFlag(flag: string): boolean {
 }
 
 function redactArg(arg: string, prevArg?: string): { text: string; hidden: boolean } {
-  if (prevArg && !arg.startsWith("-") && !prevArg.includes("=") && isSensitiveArgFlag(prevArg)) return { text: HIDDEN_VALUE, hidden: true };
+  if (prevArg && !/^--[A-Za-z]/.test(arg) && !prevArg.includes("=") && isSensitiveArgFlag(prevArg)) return { text: HIDDEN_VALUE, hidden: true };
   const eqAt = arg.indexOf("=");
   if (eqAt > 0) {
     const left = arg.slice(0, eqAt);
