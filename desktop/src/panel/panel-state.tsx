@@ -16,6 +16,7 @@ import { NO_FILTERS, type LibraryFilters } from "./library-model"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { covers, type Health } from "./health-needs"
 import { indexSkillSwitches } from "./skill-switches"
+import type { StagedSet } from "./staged-sets"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
 import { finishOrganizerSend, organizerBatch, type OrganizerReply, type OrganizerRequest, type OrganizerSelections, type TagPick } from "./organizer-review"
@@ -131,6 +132,11 @@ export type State = {
   profileImpact: ProfileImpactRequest | null
   focusConnections: boolean
   focusAgents: boolean
+  // Home's Review waits here until the Plugins view has drawn the change card.
+  focusStaged: boolean
+  // The sets a coding agent staged, for Home's row and the change card: null until first read.
+  staged: StagedSet[] | null
+  stagedError: string
   // The profile whose own page is open on Home, or none for the profiles themselves.
   profileOpen: string
   // What the last switch did, shown at the bottom for a few seconds with the switches that take it back.
@@ -242,7 +248,7 @@ const initial: State = {
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false,
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false, focusStaged: false, staged: null, stagedError: "",
   profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
@@ -777,6 +783,24 @@ function usePanelState() {
     return () => { current = false; clearTimeout(timer) }
   }, [state.busy, state.data, keep])
 
+  // A coding agent stages sets from outside the app, so they are read again whenever a request ends and whenever the
+  // window comes back into focus. A failed read keeps what was last read, and the change card says why.
+  const [focused, setFocused] = React.useState(0)
+  React.useEffect(() => {
+    const again = () => setFocused((n) => n + 1)
+    window.addEventListener("focus", again)
+    return () => window.removeEventListener("focus", again)
+  }, [])
+  React.useEffect(() => {
+    if (state.busy) return
+    let live = true
+    request("packdeck.plugins.staged").then(
+      (staged: StagedSet[]) => { if (live) keep({ staged, stagedError: "" }) },
+      (error: unknown) => { if (live) keep({ stagedError: (error as Error)?.message || String(error) }) },
+    )
+    return () => { live = false }
+  }, [state.busy, state.data, focused, keep])
+
   // The routes check runs Claude Code, so Create reuses the last answer; Settings, a sign-in and Disconnect ask
   // again. A second ask while one is in flight waits on that one, and a failed check is forgotten so the next ask
   // tries again.
@@ -1090,11 +1114,12 @@ function usePanelState() {
   const firstDoneShown = Boolean(state.firstDone && profileFor(state.firstDone.name)?.on)
   // The first minute's last screen lists the reload steps itself, so they are not counted a second time.
   const needs = React.useMemo(() => homeNeeds({
+    staged: state.staged ?? [],
     clashes: state.data?.clashes ?? [], parts, dedupe, reload: state.reload, health: state.health, mcpServers, noProfile: !profiles.length,
     named: namedFolders(unopened),
     packTitle: (id) => { const pack = packMap.get(id); return pack && packTitle(pack) }, reloadShown: firstDoneShown,
     versions: (clash) => clashVersions(clash, profiles, { memberSkills, hooks, subagents, mcpServers, commands, parts }),
-  }), [state.data, parts, dedupe, state.reload, state.health, firstDoneShown, packMap])
+  }), [state.data, parts, dedupe, state.reload, state.staged, state.health, firstDoneShown, packMap])
   const undoOf = (text: string, switches: ProfileSwitch[]): Undo | undefined => {
     const back = undoSwitches(switches, profiles)
     return back.length ? { text, back: { profiles: back } } : undefined
@@ -1169,8 +1194,14 @@ function usePanelState() {
         sharedSwitch: null,
         focusConnections: false,
         focusAgents: false,
+        focusStaged: false,
         ...(view === "profiles" ? { profileOpen: "" } : {}),
       }))
+    },
+    // The review is the change card in the Plugins view; Home only takes the person there.
+    reviewStaged: () => {
+      actions.go("plugins")
+      set({ focusStaged: true })
     },
     // The panel holds one item of the type on screen, so it closes with it.
     setHubTab: (hubTab: HubTab) => set((s) => ({ ...openType(s, hubTab), confirmPack: "", sharedSwitch: null, ...(hubTab === s.hubTab ? {} : { reader: null }) })),

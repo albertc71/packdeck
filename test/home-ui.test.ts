@@ -1323,3 +1323,59 @@ test("after a failed check the Library says it could not read the library, whate
     await waitForDom(doc, `${type} read again`, item);
   }
 });
+
+// The ask for agents' proposals on Home: one Needs you row names what the person's coding agent staged, or counts
+// several, opens the existing review, applies nothing itself and goes once every set is decided.
+test("sets a coding agent staged share one Needs you row that opens their review and leaves once each is decided", async (t) => {
+  const asked: string[] = [];
+  const { doc, dom, service, requests, refresh, nav, until } = await setup(t, (name, result) => { asked.push(name); return result; });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  await refresh();
+  const rows = () => [...doc.querySelectorAll('[data-need="staged"]')].map((node) => node.querySelector("p")!.firstChild!.textContent);
+  const count = () => doc.querySelector('[data-testid="needs-count"]')?.textContent;
+  const members = () => requests["packdeck.snapshot"]().profiles.find((profile: { name: string }) => profile.name === "Daily").members.map((member: { skillName: string }) => member.skillName);
+  // The agent stages from outside the app, which reads the sets again when its window is focused.
+  const focus = () => dom.window.dispatchEvent(new dom.window.Event("focus"));
+  const stage = (name: string, set: unknown) => service.stagedSets.stage({ name, text: JSON.stringify(set) });
+  const review = async () => {
+    doc.querySelector<HTMLButtonElement>('[data-need="staged"] button')!.click();
+    await until("the review has the keyboard", () => doc.activeElement?.hasAttribute("data-staged"));
+    return doc.activeElement!.getAttribute("data-staged");
+  };
+  const press = async (id: string, text: string) => {
+    const found = () => [...doc.querySelectorAll<HTMLButtonElement>(`[data-staged="${id}"] button`)].find((node) => node.textContent?.trim() === text && !node.disabled);
+    await until(`${text} is ready`, found);
+    found()!.click();
+  };
+  assert.deepEqual(rows(), []);
+
+  const first = await stage("daily.json", { title: "Daily with tdd", operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:matt", skill: "tdd" }] });
+  focus();
+  await until("the row shows", () => rows().length);
+  assert.deepEqual(rows(), ["Your coding agent staged “Daily with tdd”"]);
+  assert.equal(count(), "1");
+
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const second = await stage("hide-create.json", { operations: [{ op: "switch", id: "view:studio", enabled: false }] });
+  focus();
+  await until("the row counts both", () => rows()[0]?.includes("2"));
+  assert.deepEqual(rows(), ["Your coding agent staged 2 change sets"]);
+  assert.equal(count(), "1");
+
+  assert.equal(await review(), second.id, "the newest set that waits has the keyboard");
+  assert.deepEqual(asked.filter((name) => /\.(decide|apply|undo|close)$/.test(name)), [], "Home's Review decides nothing");
+  assert.deepEqual(members(), []);
+  await press(second.id, "Discard");
+  await until("the discarded set is gone", () => !doc.querySelector(`[data-staged="${second.id}"]`));
+  nav("profiles");
+  await until("the row names the set left", () => rows()[0]?.includes("Daily with tdd"));
+
+  assert.equal(await review(), first.id);
+  await press(first.id, "Apply");
+  await until("the set is applied", () => doc.querySelector(`[data-staged="${first.id}"]`)?.textContent?.includes("Applied"));
+  nav("profiles");
+  await until("Home is back", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
+  assert.deepEqual(rows(), [], "an applied set keeps its card but no longer waits");
+  assert.equal(count(), undefined);
+  assert.deepEqual(members(), ["tdd"]);
+});

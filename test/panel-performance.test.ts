@@ -809,7 +809,7 @@ test("the inspector shows the file during refresh and reverses an outside switch
   } finally { release(); }
   await idle();
   // Home's look for problems comes a second after the library settles, at any point of a slow run.
-  assert.deepEqual(calls.slice(start).map(({ name }) => name).filter((name) => !["packdeck.read", "packdeck.doctor", "packdeck.nativePlugins.list", "packdeck.instructions.list"].includes(name)),
+  assert.deepEqual(calls.slice(start).map(({ name }) => name).filter((name) => !["packdeck.read", "packdeck.doctor", "packdeck.nativePlugins.list", "packdeck.instructions.list", "packdeck.plugins.staged"].includes(name)),
     ["packdeck.snapshot", "packdeck.draft.list"]);
   assert.equal(toggle().getAttribute("aria-checked"), "false");
   toggle().click();
