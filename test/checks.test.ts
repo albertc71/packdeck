@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { engineFromEnv } from "../src/engine.ts";
 import { parseFilesReply, parseReplyText, REVIEW_REPLY_LIMITS } from "../src/replies.ts";
-import { renderPrompt } from "../src/prompts.ts";
+import { getPrompt, renderPrompt } from "../src/prompts.ts";
 import { packDir, packFilesRoot, reachedThroughLink } from "../src/paths.ts";
 import { readFrontMatter } from "../src/front-matter.ts";
 import { LIMITS, scanTree } from "../src/checks.ts";
@@ -203,7 +203,7 @@ test("an AI review only adds advisory findings and cannot clear a built-in block
   assert.deepEqual(reviewed.findings, before.findings);
   assert.equal(reviewed.blocked, true);
   assert.equal(reviewed.blockers, before.blockers);
-  assert.deepEqual(reviewed.aiFindings.map((finding) => [finding.source, finding.review, finding.rule, finding.promptVersion]), [["ai", "security", "looks-safe", 1]]);
+  assert.deepEqual(reviewed.aiFindings.map((finding) => [finding.source, finding.review, finding.rule, finding.promptVersion]), [["ai", "security", "looks-safe", getPrompt("security-review").version]]);
 
   for (const reply of [{ findings: [], clear: ["hidden-character"] }, { findings: [{ severity: "info", rule: "x", message: "y" }] }]) {
     assert.throws(() => engine.check(draft.id, { kind: "security", reply }), /invalid reply/);
@@ -228,7 +228,7 @@ test("built-in prompts are versioned, readable and recorded on each draft", asyn
   const engine = engineFromEnv(env);
   const listed = engine.prompts() as { id: string; version: number }[];
   assert.deepEqual(listed.map((prompt) => prompt.id), ["build-skill", "build-plugin", "fix-findings", "revise", "security-review", "compatibility-review", "mix", "organize", "converse", "change-plan", "send", "send-agent"]);
-  assert.deepEqual(Object.fromEntries(listed.map((prompt) => [prompt.id, prompt.version])), { "build-skill": 2, "build-plugin": 3, "fix-findings": 4, revise: 1, "security-review": 1, "compatibility-review": 1, mix: 1, organize: 1, converse: 1, "change-plan": 1, send: 1, "send-agent": 1 });
+  assert.deepEqual(Object.fromEntries(listed.map((prompt) => [prompt.id, prompt.version])), { "build-skill": 3, "build-plugin": 4, "fix-findings": 5, revise: 2, "security-review": 2, "compatibility-review": 1, mix: 1, organize: 1, converse: 1, "change-plan": 1, send: 1, "send-agent": 1 });
   assert.throws(() => engine.prompts("install-anything"), /no built-in prompt/);
   const printed = spawnSync(process.execPath, ["--experimental-strip-types", cli, "prompts", "security-review"], { encoding: "utf8", env });
   assert.equal(printed.status, 0, printed.stderr);
@@ -238,8 +238,9 @@ test("built-in prompts are versioned, readable and recorded on each draft", asyn
   assert.equal(rendered.text.split("\n").filter((line) => line === "END DATA").length, 1);
 
   const imported = engine.stageFolder(path.join(root, "fixtures", "matt"));
-  assert.deepEqual(imported.prompts, { "security-review": 1, "compatibility-review": 1 });
-  assert.deepEqual(engine.check(imported.id).prompts, { "security-review": 1, "compatibility-review": 1 });
+  const reviews = { "security-review": getPrompt("security-review").version, "compatibility-review": getPrompt("compatibility-review").version };
+  assert.deepEqual(imported.prompts, reviews);
+  assert.deepEqual(engine.check(imported.id).prompts, reviews);
   engine.validateDraft(imported.id, { selection: imported.choices.map((choice) => choice.code) });
   engine.confirmDraft(imported.id);
   engine.createProfile("Source");

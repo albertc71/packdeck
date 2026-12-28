@@ -253,7 +253,10 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   await waitForDom(doc, "safe-echo palette result", () => result("safe-echo"));
   assert.match(result("safe-echo"), /Needs your yes/);
   assert.doesNotMatch(result("safe-echo"), /needs approval/i);
-  // "Wording only: no behavior" change: the words the kind had before still find it.
+  // Wording only: a search in the words the kind had before still finds the way in and the server.
+  setter.call(paletteInput, "tool servers");
+  paletteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  await waitForDom(doc, "the MCP view by its former name", () => result("Go to MCP servers"));
   setter.call(paletteInput, "tool server needs approval");
   paletteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
   await waitForDom(doc, "safe-echo by its kind's former words", () => result("safe-echo"));
@@ -650,7 +653,7 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
 });
 
 // VISION.md: a file Packdeck cannot read is left alone "and says so". A type the person has none of has no button, so
-// The MCP button has to stay while it holds the only notice about the record of the servers Packdeck switched off.
+// the MCP button has to stay while it holds the only notice about the record of the servers Packdeck switched off.
 test("the MCP button stays with no servers while its record cannot be read, and its notice names the failure", async (t) => {
   let record = "";
   const { doc, nav, button, refresh } = await setup(t, undefined, (dir) => {
