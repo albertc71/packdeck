@@ -2374,3 +2374,119 @@ test("old Codex copy attribution respects manifest hook routes and lists every s
   assert.match(multi.own.detail!, /pd-work, pd-other/);
   assert.doesNotMatch(multi.own.detail!, /\btwice\b|\bOne run\b/i);
 });
+
+// Intent: packdeck dedupe --check and Home said nothing runs twice while packdeck hooks marked the hook, because the report
+// looked for a script the settings start directly only beside the copy installed in Codex. Rule: for each agent, the report
+// counts one active duplicate exactly when the agent's settings start directly the script its plugin copy starts through
+// the program the first line gives, with the same arguments, on the same event and matcher. It names --fix exactly where
+// --fix ends the pair, which it cannot for a pack that names the program itself, nor in Antigravity.
+test("bounded check: packdeck dedupe counts one duplicate for each agent whose settings start directly the script its plugin copy starts through a program (4 agents, 6 ways a pack starts its script, 4 states of the pack, 14 settings)", DIRECT, (t) => {
+  type Case = { event?: string; matcher?: string; command?: string; fields?: object; twice?: true; uncertain?: true; inGrok?: true };
+  const same: Case = { twice: true };
+  const cases: Record<string, Case> = {
+    "the same hook": same,
+    "the same hook, in Grok Build's own config instead of Claude Code's settings": { twice: true, inGrok: true },
+    "the same hook on SessionStart": { event: "SessionStart", twice: true },
+    "the same hook on every start of the session": { event: "SessionStart", matcher: "*", twice: true },
+    "a time limit and a status message": { fields: { timeout: 5, statusMessage: "Checking" }, twice: true },
+    // The pack's copy does not stand by for a hook that may stay silent, so --fix writes it again as it is.
+    "a condition": { fields: { if: "Bash(git *)" }, twice: true, uncertain: true },
+    "a start in the background": { fields: { async: true }, twice: true, uncertain: true },
+    "another argument": { command: "~/check --loose" },
+    "no arguments": { command: "~/check" },
+    "one argument more": { command: "~/check --strict --force" },
+    "another script": { command: "~/other --strict" },
+    "another event": { event: "PostToolUse" },
+    "another matcher": { matcher: "Read" },
+    "another program named before the script": { command: "zsh ~/check --strict" },
+  };
+  // Whether the copy starts the script as a direct start does, and whether the pack leaves the program to the first line.
+  const forms = (bin: string): Record<string, { starts: string; line: string; same?: true; asks?: true }> => ({
+    "a program env finds": { starts: "", line: "#!/usr/bin/env checker", same: true, asks: true },
+    "that program, named by the pack": { starts: "checker ", line: "#!/usr/bin/env checker", same: true },
+    "an interpreter, named by the pack": { starts: "node ", line: "#!/usr/bin/env node", same: true },
+    "an interpreter the first line gives by full path": { starts: "node ", line: `#!${path.join(bin, "node")}`, same: true },
+    "another interpreter than the first line's": { starts: "sh ", line: "#!/usr/bin/env node" },
+    "an interpreter the first line gives an option": { starts: "node ", line: "#!/usr/bin/env -S node --no-warnings" },
+  });
+  let checked = 0;
+  for (const name of Object.keys(forms(""))) {
+    const opened = open(t, SPACED), { root, homes, bin, plugin, panel, add, allowAll, profileOn, list } = opened;
+    writeExecutableStandIn(bin, "checker");
+    const form = forms(bin)[name], text = `${form.line}\nexit\n`, command = `${form.starts}"${ROOT}/check" --strict`;
+    write(path.join(homes.userHome!, "check"), text);
+    write(path.join(homes.userHome!, "other"), `${text}# mine\n`);
+    add("guard", [{ matcher: "Bash", command }, { event: "SessionStart", command }], { check: text });
+    allowAll();
+    profileOn();
+    const [part] = list("library"), old = path.join(root, "old"), inCodex = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", "local"), inAntigravity = path.join(homes.gemini, "plugins", "pd-work");
+    const install = (from: string, copy: string) => {
+      fs.rmSync(copy, { recursive: true, force: true });
+      fs.cpSync(from, copy, { recursive: true });
+    };
+    for (const copy of [old, inAntigravity]) install(plugin, copy);
+    const files = { claude: path.join(homes.claude, "settings.json"), codex: path.join(homes.codex, "hooks.json"), antigravity: path.join(homes.gemini, "hooks.json") };
+    const config = path.join(homes.grok, "config.toml");
+    const settings = (hook: Case | null) => {
+      for (const [owner, file] of Object.entries(files)) {
+        const { hooks: _, ...kept } = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+        const event = hook?.event ?? "PreToolUse", matcher = hook?.matcher ?? (event === "SessionStart" ? undefined : "Bash");
+        const entry = { type: "command", command: hook?.command ?? "~/check --strict", ...hook?.fields };
+        // Antigravity names its own tools, and lists a session's hooks outside a group.
+        const group = { ...(matcher ? { matcher: owner === "antigravity" ? antigravityMatcher(matcher) ?? matcher : matcher } : {}), hooks: [entry] };
+        write(file, JSON.stringify({ ...kept, ...(!hook || (hook.inGrok && owner === "claude") ? {} : { hooks: { [event]: [owner === "antigravity" && event === "SessionStart" ? entry : group] } }) }));
+      }
+      const own = "\n[[hooks.PreToolUse]]\n", kept = fs.readFileSync(config, "utf8").split(own)[0];
+      write(config, `${kept}${hook?.inGrok ? `${own}matcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "~/check --strict"\n` : ""}`);
+    };
+    // Each agent the report names, with whether it sends the person to --fix.
+    const said = () => panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, detail }) => [harness, detail.includes("--fix")]).sort();
+    for (const state of ["approved", "changed", "approved again", "removed"] as const) {
+      install(old, inCodex);
+      if (state === "changed") write(path.join(part.pluginRoot!, "check"), `${text}# later\n`);
+      if (state === "approved again") allowAll();
+      if (state === "removed") {
+        panel["packdeck.profile.remove"]({ name: "Work", pack: "guard" });
+        panel["packdeck.pack.remove"]({ pack: "guard" });
+      }
+      for (const [which, hook] of Object.entries(cases)) {
+        settings(hook);
+        // A yes to the changed script and a removed pack each write the plugins again, while Codex and Antigravity keep
+        // the copy that starts the old script.
+        const holding = ["antigravity", ...(hook.inGrok ? [] : ["claude"]), "codex", "grok"].filter((agent) => state === "approved" || state === "changed" || agent === "antigravity" || agent === "codex");
+        const ends = state !== "approved" || (form.asks === true && !hook.uncertain);
+        assert.deepEqual(said(), hook.twice && form.same ? holding.map((agent) => [agent, agent !== "antigravity" && ends]) : [], `${name}, ${state}, ${which}`);
+        checked++;
+      }
+      if (!form.same) continue;
+      settings(same);
+      panel["packdeck.dedupe"]({ fix: true });
+      if (state !== "removed") install(plugin, inCodex);
+      else fs.rmSync(inCodex, { recursive: true });
+      assert.deepEqual(said(), state === "approved" && !form.asks ? [["antigravity", false], ["claude", false], ["codex", false], ["grok", false]] : [["antigravity", false]], `${name}, ${state}, after --fix`);
+      settings(null);
+      panel["packdeck.dedupe"]({ fix: true });
+    }
+  }
+  assert.equal(checked, 6 * 4 * 14);
+});
+
+// Intent: the report names a hook a pack's skill declares beside the same start in Claude Code's settings, as the Hooks
+// list does, also when the settings start directly the script the skill's copy starts through its program.
+test("a script a pack's skill starts through a program is listed for Claude Code alone beside settings that start it directly, and stays after --fix", DIRECT, (t) => {
+  const { homes, bin, panel, add, allowAll, profileOn, list } = open(t, SPACED);
+  writeExecutableStandIn(bin, "checker");
+  const text = "#!/usr/bin/env checker\nexit\n";
+  write(path.join(homes.userHome!, "check"), text);
+  add("release", [], { "skills/ship/check": text, "skills/ship/SKILL.md": `---\nname: ship\ndescription: Ships a release.\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: '"${ROOT}/skills/ship/check" --strict'\n---\nShip it.\n` });
+  allowAll();
+  profileOn();
+  const listed = () => panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, detail }) => [harness, /^Skill ship .* runs twice while the skill is in use; Packdeck leaves both in place$/.test(detail)]);
+  const settings = settingsOf({ homes }, "claude");
+  settings([{ matcher: "Bash", command: "~/check --loose" }]);
+  assert.deepEqual(listed(), []);
+  settings([{ matcher: "Bash", command: "~/check --strict" }]);
+  assert.deepEqual([listed(), list("library")[0].duplicateStatus.harnesses], [[["claude", true]], ["claude"]]);
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.deepEqual(listed(), [["claude", true]]);
+});
