@@ -491,7 +491,7 @@ test("Antigravity reports the old hook twice exactly while both its installed co
     for (const profile of [true, false]) {
       panel["packdeck.profile.switch"]({ name: "Work", enabled: profile });
       for (const disabled of [false, true]) for (const groupOff of [false, true]) {
-        write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: disabled ? { "pd-work": false } : {} }));
+        write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: disabled ? { "pd-work": { enabled: false } } : {} }));
         write(hooksFile, JSON.stringify(groupOff ? { [part.id]: { ...installed[part.id], enabled: false } } : installed));
         for (const enabled of [true, false]) for (const matcher of ["run_command", "Bash"]) {
           write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled, PreToolUse: [{ matcher, hooks: [{ type: "command", command }] }] } }));
@@ -563,18 +563,20 @@ for (const change of ["a profile rename after withdrawal", "a change beside the 
     };
     for (const mode of modes) {
       const linked = mode === "linked";
-      for (const off of ["neither", "plugin", "plugin-false", "hook"] as const) {
-        const pluginSetting = off === "plugin-false" ? false : { enabled: off !== "plugin" };
+      // Antigravity ignores every plugin entry while one has a value it refuses, so the copy runs although its own entry is off.
+      for (const off of ["neither", "refused-entry", "plugin", "hook"] as const) {
+        const runs = off === "neither" || off === "refused-entry";
+        const plugins = { "pd-work": { enabled: off === "neither" || off === "hook" }, ...(off === "refused-entry" ? { "team-lint": false } : {}) };
         hooks[part.id].enabled = off !== "hook";
-        const checkConfig = place(settings, "config.json", JSON.stringify({ plugins: { "pd-work": pluginSetting } }), linked);
+        const checkConfig = place(settings, "config.json", JSON.stringify({ plugins }), linked);
         const checkHooks = place(file, "copy-hooks.json", JSON.stringify(hooks), linked);
         const label = `${mode}:${off}`;
         const all = panel["packdeck.hooks.list"]({});
         const marks = all.filter((hook) => hook.duplicateStatus.status === "active-duplicate");
-        assert.deepEqual(marks.map((hook) => hook.sourceKind).sort(), off === "neither" ? ["installed", "library"] : [], label);
+        assert.deepEqual(marks.map((hook) => hook.sourceKind).sort(), runs ? ["installed", "library"] : [], label);
         assert.equal(all.find((hook) => hook.sourceKind === "library")!.states.find((s) => s.harness === "antigravity")?.status, "still-active", label);
         if (change !== "a profile rename after withdrawal") {
-          assert.deepEqual(reported(), off === "neither" ? ["antigravity"] : [], label);
+          assert.deepEqual(reported(), runs ? ["antigravity"] : [], label);
         }
         // Packdeck cannot tell whether a copy runs while Antigravity's settings are unreadable.
         if (!readsEverything) closed([settings], () => {
@@ -819,7 +821,7 @@ for (const change of ["renamed", "deleted"]) {
       }
       const both = pack === "approved" ? ["installed antigravity", "library antigravity"] : ["installed antigravity"];
       for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
-        write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": false } }));
+        write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": { enabled: false } } }));
         write(hooksFile, JSON.stringify({ [part.id]: { ...installed[part.id], enabled: hookOn } }));
         write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled: personalOn, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: `node "${own}"` }] }] } }));
         const marks = panel["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate")
