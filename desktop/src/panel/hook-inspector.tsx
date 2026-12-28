@@ -115,7 +115,7 @@ const HookCode = React.memo(function HookCode({ source, path }: { source: string
 })
 
 export function HookInspector({ hookId }: { hookId: string }) {
-  const { state, set, hooks, tags, profiles, target, labels, actions, dedupe } = usePanel()
+  const { state, set, hooks, tags, profiles, target, labels, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const { copiedKey, copyText } = useInspectorCopy()
 
@@ -153,16 +153,6 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const inTarget = Boolean(target && holders.some((p) => p.name === target.name))
   const approveAllowed = canApproveHook(hook, busy)
   const denyAllowed = canDenyHook(hook, busy)
-  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers, drops unapproved still-active copies from
-  // them on rebuild, or has it stand by there. It leaves alone two starts of one script by different programs, which
-  // this list still counts as one hook, and any copy installed in Antigravity.
-  const same = [hook.id, ...(hook.duplicateStatus.hookIds ?? [])]
-  const packCopies = hooks.filter((item) => item.storage === "library-part" && same.includes(item.id) && item.duplicateStatus.status === "active-duplicate")
-  const antigravityOnly = hook.duplicateStatus.status === "active-duplicate" && hook.duplicateStatus.harnesses?.every((id) => id === "antigravity")
-  const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && hook.duplicateStatus.status !== "standby-duplicate" && !antigravityOnly && (packCopies.length === 0 || packCopies.some(({ id, approvalStatus, duplicateStatus }) =>
-    (approvalStatus === "still-active" && duplicateStatus.harnesses?.some((harness) => harness !== "antigravity" && (!hook.duplicateStatus.harnesses || hook.duplicateStatus.harnesses.includes(harness)))) ||
-    dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness)) ||
-    dedupe?.activeDuplicates.some((pair) => pair.standbyPartId === id && duplicateStatus.harnesses?.includes(pair.harness))))
 
   return (
     <>
@@ -328,7 +318,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                     <b className="font-semibold">{hook.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : hook.duplicateStatus.status === "standby-duplicate" ? "Duplicate, on standby" : hook.duplicateStatus.status === "inactive-duplicate" ? "Duplicate, not loaded" : hook.duplicateStatus.status === "shadowed" ? "Shadowed hook" : "Symlink alias"}</b>
                     {hook.duplicateStatus.detail ? <div className="mt-0.5 text-foreground">{hook.duplicateStatus.detail}</div> : null}
                   </div>
-                  {offersDeduplicate ? (
+                  {hook.canDeduplicate ? (
                     <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
                       <GitCompareIcon data-icon="inline-start" />Deduplicate
                     </Button>

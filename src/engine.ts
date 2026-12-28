@@ -3302,8 +3302,8 @@ export function openEngine(options: EngineOptions) {
     fingerprint() {
       return fingerprint(registry().homes.skillRoots);
     },
-    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }, unopened?: DiscoverOptions["unopened"]): HookRecord[] {
-      const all = scanHooks(options.homes, options.home, { unopened });
+    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }, unopened?: DiscoverOptions["unopened"], plan?: DedupeReport["harnesses"]): HookRecord[] {
+      const all = scanHooks(options.homes, options.home, { unopened, plan });
       if (!filters) return all;
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;

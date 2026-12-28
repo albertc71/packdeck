@@ -43,6 +43,7 @@ import {
   unquoteShellWord,
   writtenHookIdentity,
   type CanonicalIdentity,
+  type HarnessDedupeSelection,
 } from "./dedupe.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-state.ts";
@@ -1759,7 +1760,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[] | Found
 }
 
 interface LoadedPackHooks {
-  loaded: Map<string, { harness: HarnessId; standsBy?: string }[]>;
+  loaded: Map<string, { harness: HarnessId; slug: string; standsBy?: string }[]>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
   held: Map<HarnessId, { slug: string; identity: CanonicalIdentity; stale?: boolean }[]>;
 }
@@ -1894,7 +1895,7 @@ function loadedPackHooks(
       const program = askedProgram(hook.part);
       const plain = holds();
       if (plain || (program && holds(true))) {
-        loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, ...(plain ? {} : { standsBy: program! }) }]);
+        loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, ...(plain ? {} : { standsBy: program! }) }]);
         if (plain && form !== "antigravity") {
           const entry = declared.get(hook.part.id);
           const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
@@ -1911,14 +1912,14 @@ function loadedPackHooks(
       if (!expected) continue;
       if (form === "antigravity") {
         if (enabledAntigravityGroup(configJson[id]) && pluginHooks({ [id]: configJson[id] }, null, hooksFile, folder, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
-          loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity" }]);
+          loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug }]);
         }
         continue;
       }
       const at = remaining.findIndex(({ identity }) => sameContent(identity, expected));
       if (at >= 0) {
         remaining.splice(at, 1);
-        loaded.set(id, [...(loaded.get(id) ?? []), { harness }]);
+        loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug }]);
       }
     }
   }
@@ -2043,7 +2044,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     const entry = declaredEntries.get(id)!;
     const expected = libraryHookIdentity(entry.record, entry.part, "antigravity");
     if (expected && pluginHooks({ [id]: groups[id] }, null, hooksFile, where, "antigravity", path.basename(where), true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
-      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity" }]);
+      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug: path.basename(where) }]);
     }
   }
   return { parts: declared, loaded, held };
@@ -2152,7 +2153,17 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan: readonly HarnessDedupeSelection[]): void {
+  // The report's top-level standbys describe copies already standing by, not what the next switch will write.
+  // A profile may already omit a hook that another profile still loads.
+  const removable = new Set<string>();
+  for (const { harness, omissions, standbys } of plan) {
+    if (harness === "antigravity") continue;
+    for (const { kind, slug, partId } of [...omissions, ...standbys]) {
+      if (kind !== "hook" || !partId) continue;
+      if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy)) removable.add(`${harness}:${partId}`);
+    }
+  }
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -2256,6 +2267,12 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     };
     const running = runsIn(hook);
     const twice = alsoIn(running);
+    // hookIds combines matches across agents. Only a copy that contributes to this agent's warning can clear a load.
+    if (removable.size && twice.harnesses.some((harness) =>
+      [hook, ...same.get(readingOf(harness))!].some(({ id }) => removable.has(`${harness}:${id}`)),
+    )) {
+      hook.canDeduplicate = true;
+    }
     const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);
     const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
     const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));
@@ -2317,12 +2334,12 @@ function assignSettingsTagKeys(records: HookRecord[]): void {
 }
 
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
-export function scanHooks(homes: Homes, home: string, { unopened, readSettings }: Pick<DiscoverOptions, "unopened"> & { readSettings?: SettingsReader } = {}): HookRecord[] {
+export function scanHooks(homes: Homes, home: string, { unopened, readSettings, plan = [] }: Pick<DiscoverOptions, "unopened"> & { readSettings?: SettingsReader; plan?: readonly HarnessDedupeSelection[] } = {}): HookRecord[] {
   const records = scanInstalledHooks(homes, home, [], unopened);
   const library = scanLibraryHooks(homes, home, records, readSettings);
   appendQuarantinedAndStashedHooks(home, records);
   assignSettingsTagKeys(records);
-  annotateHookDuplicates(records, library, homes);
+  annotateHookDuplicates(records, library, homes, plan);
   return records;
 }
 
