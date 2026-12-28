@@ -28,6 +28,7 @@ import {
   loadedPlugins,
   normalizeHookEvent,
   pluginHooks,
+  pluginSkillHooks,
   readGrokCompatState,
   readGrokDisabledHookNames,
   homeWrittenOut,
@@ -1564,7 +1565,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
 
 interface LoadedPackHooks {
   loaded: Map<string, { harness: HarnessId; standsBy?: string }[]>;
-  // Hooks that run unconditionally in an installed copy, even if their pack has since changed or gone.
+  // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
   held: Map<HarnessId, { slug: string; identity: CanonicalIdentity }[]>;
 }
 
@@ -1573,49 +1574,71 @@ function pluginJson(file: string): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
-// The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
-// for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
-// same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
-function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): LoadedPackHooks {
+function libraryHookIdentity(record: HookRecord, part: ExecPart, harness: HarnessId): CanonicalIdentity | null {
+  if (harness === "antigravity" && (!part.event || !ANTIGRAVITY_EVENTS.has(part.event))) return null;
+  const matcher = harness === "antigravity" ? antigravityMatcher(record.matcher) : record.matcher;
+  if (typeof matcher !== "string") return null;
+  return comparedBy(record, part, null, harness === "antigravity" && !antigravityHookGrouped(part.event) ? "" : matcher);
+}
+
+// The agents that load a plugin holding each approved pack hook, plus every hook each loaded plugin currently holds.
+// A yes alone loads nothing: a profile leaves out a hook for an agent that already has it from its settings, and a
+// skill's hook together with the skill. Two hooks with the same words give the same text, so each text found is counted
+// once, in the order the profile wrote its parts.
+function loadedPackHooks(
+  home: string,
+  homes: Homes,
+  hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>,
+  declared: ReadonlyMap<string, { part: ExecPart; record: HookRecord }>,
+): LoadedPackHooks {
   const loaded: LoadedPackHooks["loaded"] = new Map();
   const held: LoadedPackHooks["held"] = new Map();
   const profiles = loadProfiles(home);
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   // Antigravity can load an installed copy even when every profile is off.
   if (profiles.length === 0) return { loaded, held };
-  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
+  for (const { harness, folder, slug } of loadedPlugins(home, homes, profiles).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const hooksFile = path.join(folder, config);
-    const installed = installedInCodex || harness === "antigravity" ? pluginJson(hooksFile) : undefined;
-    if (installed) {
+    const configJson = pluginJson(hooksFile);
+    const written = pluginJson(path.join(folder, PARTS_RECORD)).parts;
+    const pluginItems = pluginHooks(configJson, hooksFile, folder, harness, slug, true);
+    // Claude Code alone reads hooks from a published skill's front matter; skip walking skills when the plugin recorded no parts.
+    if (harness === "claude" && Array.isArray(written) && written.length > 0) pluginItems.push(...pluginSkillHooks(folder, slug, true));
+    if (pluginItems.length) {
       const copies = held.get(harness) ?? [];
-      for (const { identity, asksFirst, hookMeta } of pluginHooks(installed, hooksFile, folder, harness, slug, true)) {
+      for (const { identity, asksFirst, hookMeta } of pluginItems) {
         // A fallback cannot run beside the matching direct start. Counting it would mark the settings hook as running
-        // twice even after Codex installed the replacement.
+        // twice even after the plugin installed the replacement.
         if (!asksFirst && (harness !== "antigravity" || antigravityEvents.has(hookMeta!.event))) copies.push({ slug, identity });
       }
       if (copies.length) held.set(harness, copies);
     }
-    if (!hooks.size) continue;
+    if (!Array.isArray(written) || (!hooks.size && !declared.size)) continue;
     const uncounted = new Map<string, Map<string, string[]>>();
     const eventsIn = (file: string) => {
       const known = uncounted.get(file);
       if (known) return known;
       const full = path.join(folder, file);
-      const value = file === config ? installed ?? pluginJson(full) : { hooks: gateFrontMatter(Buffer.from(safeReadText(full) ?? ""))?.values.get("hooks") };
+      const value = file === config ? configJson : { hooks: gateFrontMatter(Buffer.from(safeReadText(full) ?? ""))?.values.get("hooks") };
       const events = isRecord(value.hooks) ? value.hooks : {};
       const read = new Map(Object.entries(events).map(([key, groups]): [string, string[]] => [key, Array.isArray(groups) ? groups.map((group) => JSON.stringify(group)) : []]));
       uncounted.set(file, read);
       return read;
     };
-    const written = pluginJson(path.join(folder, PARTS_RECORD)).parts;
-    for (const row of Array.isArray(written) ? written : []) {
-      const hook = isRecord(row) && typeof row.id === "string" ? hooks.get(row.id) : undefined;
-      if (!hook || row.hash !== hook.part.hash) continue;
+    const remaining = pluginItems.filter((item) => !item.asksFirst);
+    const stillActive: string[] = [];
+    for (const row of written) {
+      if (!isRecord(row) || typeof row.id !== "string") continue;
+      const hook = hooks.get(row.id);
+      if (!hook || row.hash !== hook.part.hash) {
+        if (declared.has(row.id)) stillActive.push(row.id);
+        continue;
+      }
       const holds = (asks = false) => {
         // Antigravity's file names each hook by its id.
-        if (form === "antigravity") return enabledAntigravityGroup(installed?.[hook.part.id]);
+        if (form === "antigravity") return enabledAntigravityGroup(configJson[hook.part.id]);
         const entry = targetEntry(hook.part, form, asks);
         if ("reason" in entry) return false;
         const text = JSON.stringify({ ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}), hooks: [entry.entry] });
@@ -1631,7 +1654,33 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
       };
       const program = askedProgram(hook.part);
       const plain = holds();
-      if (plain || (program && holds(true))) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, ...(plain ? {} : { standsBy: program! }) }]);
+      if (plain || (program && holds(true))) {
+        loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, ...(plain ? {} : { standsBy: program! }) }]);
+        if (plain && form !== "antigravity") {
+          const entry = declared.get(hook.part.id);
+          const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
+          const at = expected ? remaining.findIndex(({ identity }) => sameContent(identity, expected)) : -1;
+          if (at >= 0) remaining.splice(at, 1);
+        }
+      }
+    }
+    // Count a still-active row as running the pack's current hook only when an unconsumed entry in the copy still matches it.
+    for (const id of stillActive) {
+      if (loaded.get(id)?.some((copy) => copy.harness === harness && !copy.standsBy)) continue;
+      const entry = declared.get(id)!;
+      const expected = libraryHookIdentity(entry.record, entry.part, harness);
+      if (!expected) continue;
+      if (form === "antigravity") {
+        if (enabledAntigravityGroup(configJson[id]) && pluginHooks({ [id]: configJson[id] }, hooksFile, folder, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
+          loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity" }]);
+        }
+        continue;
+      }
+      const at = remaining.findIndex(({ identity }) => sameContent(identity, expected));
+      if (at >= 0) {
+        remaining.splice(at, 1);
+        loaded.set(id, [...(loaded.get(id) ?? []), { harness }]);
+      }
     }
   }
   return { loaded, held };
@@ -1642,6 +1691,7 @@ export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", 
 // Returns each hook as its pack declares it and what the agents load of them.
 function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
+  const declaredEntries = new Map<string, { part: ExecPart; record: HookRecord }>();
   const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
@@ -1690,8 +1740,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
           ...collectHandlerHookConditions(hook.entry, true, true),
         ];
 
-        declared.set(hook.id, hook);
-        records.push({
+        const record: HookRecord = {
           id: hook.id,
           name: hook.label,
           kind,
@@ -1729,25 +1778,34 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
           ...(unsupportedConditions.length > 0 ? { unsupportedConditions: [...new Set(unsupportedConditions)] } : {}),
           sha256: packHookFingerprint(hook, matcher, kind, parts.root),
           duplicateStatus: { status: "unique" },
-        });
+        };
+        declared.set(hook.id, hook);
+        declaredEntries.set(hook.id, { part: hook, record });
+        records.push(record);
       }
     }
   }
-  const { loaded, held } = loadedPackHooks(home, homes, approved);
-  // The audit can find an older hash or a profile's former name. Check the switches at that copy, not at the current name.
+  const { loaded, held } = loadedPackHooks(home, homes, approved, declaredEntries);
+  // The audit can find an older hash or a profile's former name. Check the switches and script at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
   const auditedJson = (file: string, read = pluginJson) => {
     if (!files.has(file)) files.set(file, read(file));
     return files.get(file)!;
   };
   for (const { id, where, reader } of audited) {
-    if (reader !== "antigravity" || !declared.has(id) || approved.has(id) || loaded.has(id)) continue;
+    if (reader !== "antigravity" || !declaredEntries.has(id) || approved.has(id) || loaded.get(id)?.some((copy) => copy.harness === "antigravity")) continue;
     const agentHome = path.dirname(path.dirname(where));
     const config = path.join(agentHome, "config.json");
     const settings = auditedJson(config, readingLibrary() ? readJsonSettings : pluginJson);
     if (unreadInLibrary(config) || !antigravityPluginEnabled(settings.plugins, path.basename(where))) continue;
-    const groups = auditedJson(path.join(where, "hooks.json"));
-    if (enabledAntigravityGroup(groups[id])) loaded.set(id, [{ harness: "antigravity" }]);
+    const hooksFile = path.join(where, "hooks.json");
+    const groups = auditedJson(hooksFile);
+    if (!enabledAntigravityGroup(groups[id])) continue;
+    const entry = declaredEntries.get(id)!;
+    const expected = libraryHookIdentity(entry.record, entry.part, "antigravity");
+    if (expected && pluginHooks({ [id]: groups[id] }, hooksFile, where, "antigravity", path.basename(where), true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
+      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity" }]);
+    }
   }
   return { parts: declared, loaded, held };
 }
@@ -1858,12 +1916,12 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
-  // A yes alone runs nothing. After withdrawal the audit also names copies Antigravity keeps but has switched off.
+  // A yes alone runs nothing, and a still-active copy runs the pack's current hook only while that loaded copy still holds it.
   // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
   const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
   const runsIn = (hook: HookRecord) =>
     hook.states.filter((s) => {
-      if (s.status === "allowed" || (s.status === "still-active" && s.harness === "antigravity")) return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
+      if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
       return isActiveStatus(s.status);
     }).map((s) => s.harness);
   const active = records.filter(isActive);
@@ -1941,9 +1999,9 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       // A pack hook's own row counts the copies that hold it, so only a hook of the person's own is compared with them.
       const copies = held.get(harness);
       if (!copies || from.length > 0 || hook.sourceKind === "library") return from;
-      const own = comparedBy(hook, undefined, hookHome.everywhere, hook.matcher);
-      const copy = copies.find(({ identity }) => sameContent(own, identity));
-      return copy ? [`${agentName(harness)}'s copy of ${copy.slug}`] : [];
+      const home = harness === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
+      const own = comparedBy(hook, undefined, home, hook.matcher);
+      return copies.filter(({ identity }) => sameContent(own, identity)).map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
     };
     const alsoIn = (mine: HarnessId[]) => {
       const found = mine.map((harness) => ({ harness, from: loadedFrom(harness) })).filter(({ from }) => from.length > 0);

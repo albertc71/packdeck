@@ -1629,8 +1629,52 @@ export function pluginHooks(
   return items;
 }
 
-type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; file: string; fileName?: string };
+function publishedSkillDirs(pluginDir: string, manifest: Record<string, unknown> | null, slug: string) {
+  const rawSkillRoots = manifest?.skills;
+  const skillRoots = typeof rawSkillRoots === "string"
+    ? [rawSkillRoots]
+    : Array.isArray(rawSkillRoots)
+      ? rawSkillRoots.filter((entry): entry is string => typeof entry === "string")
+      : ["./skills/"];
+  const seen = new Set<string>();
+  const found: Array<{ absRoot: string; skill: ReturnType<typeof discoverSkills>[number] }> = [];
+  for (const relRoot of skillRoots) {
+    const absRoot = path.resolve(pluginDir, relRoot);
+    if (!insideRoot(absRoot, [pluginDir]) || !fs.existsSync(absRoot)) continue;
+    for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, { keepUnreadable: true })) {
+      const resolved = normalizePath(skill.directory);
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+      found.push({ absRoot, skill });
+    }
+  }
+  return found;
+}
 
+// Claude Code alone reads the hooks a published skill's front matter declares.
+export function pluginSkillHooks(
+  pluginDir: string, slug: string, anyLauncher = false, manifest?: Record<string, unknown> | null,
+): DedupeItem[] {
+  const resolvedManifest = manifest !== undefined ? manifest : readJsonSafe(path.join(pluginDir, ".claude-plugin/plugin.json"), [], "claude");
+  const items: DedupeItem[] = [];
+  for (const { skill } of publishedSkillDirs(pluginDir, resolvedManifest, slug)) {
+    if (skill.unreadable) continue;
+    const file = path.join(skill.directory, "SKILL.md");
+    let bytes: Buffer;
+    try {
+      bytes = fs.readFileSync(file);
+    } catch {
+      continue;
+    }
+    const declared = gateFrontMatter(bytes)?.values.get("hooks");
+    const before = items.length;
+    extractHooksFromObject({ hooks: declared }, `published:${slug}`, file, items, skill.directory, undefined, pluginDir, true, anyLauncher);
+    for (let i = before; i < items.length; i++) items[i].declaredBySkill = skill.name;
+  }
+  return items;
+}
+
+type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; file: string; fileName?: string };
 // Where a hook's words would start a local script, whether or not a file is there.
 // baseDir is null for words that start only an installed program or a full path, where a bare name is never a file.
 // within is the folder of the plugin that holds the hook, whose hooks start its own scripts or installed programs.
@@ -2972,47 +3016,25 @@ function scanPublishedPluginForHarness(
   const manifest = readJsonSafe(path.join(pluginDir, manifestRel), warnings, harness);
 
   // 1. Published skills from the harness's manifest roots.
-  const rawSkillRoots = manifest?.skills;
-  const skillRoots = typeof rawSkillRoots === "string"
-    ? [rawSkillRoots]
-    : Array.isArray(rawSkillRoots)
-      ? rawSkillRoots.filter((entry): entry is string => typeof entry === "string")
-      : ["./skills/"];
-  const seenSkillDirs = new Set<string>();
-  for (const relRoot of skillRoots) {
-    const absRoot = path.resolve(pluginDir, relRoot);
-    if (!fs.existsSync(absRoot)) continue;
-    for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, { keepUnreadable: true })) {
-      const resolved = normalizePath(skill.directory);
-      if (seenSkillDirs.has(resolved)) continue;
-      seenSkillDirs.add(resolved);
-      const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot);
-      if (!identity) continue;
-      items.push({
-        id: `published:${slug}:skill:${skill.name}`,
-        kind: "skill",
-        name: skill.name,
-        root: `published:${slug}`,
-        sourceKind: "profile",
-        profileName: profile.name,
-        slug,
-        path: skill.directory,
-        identity,
-        targetHarnesses: [harness],
-      });
-      // Claude Code alone reads the hooks a skill's front matter declares.
-      if (harness !== "claude" || skill.unreadable) continue;
-      const before = items.length;
-      const file = path.join(skill.directory, "SKILL.md");
-      const declared = gateFrontMatter(fs.readFileSync(file))?.values.get("hooks");
-      extractHooksFromObject({ hooks: declared }, `published:${slug}`, file, items, skill.directory, undefined, pluginDir);
-      for (let i = before; i < items.length; i++) {
-        items[i].sourceKind = "profile";
-        items[i].profileName = profile.name;
-        items[i].slug = slug;
-        items[i].targetHarnesses = [harness];
-        items[i].declaredBySkill = skill.name;
-      }
+  for (const { absRoot, skill } of publishedSkillDirs(pluginDir, manifest, slug)) {
+    const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot);
+    if (!identity) continue;
+    items.push({
+      id: `published:${slug}:skill:${skill.name}`,
+      kind: "skill",
+      name: skill.name,
+      root: `published:${slug}`,
+      sourceKind: "profile",
+      profileName: profile.name,
+      slug,
+      path: skill.directory,
+      identity,
+      targetHarnesses: [harness],
+    });
+  }
+  if (harness === "claude") {
+    for (const hook of pluginSkillHooks(pluginDir, slug, false, manifest)) {
+      items.push({ ...hook, sourceKind: "profile", profileName: profile.name, slug, targetHarnesses: [harness] });
     }
   }
 
