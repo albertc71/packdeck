@@ -2337,7 +2337,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
           ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
           : { status: "unique" };
     if (oldCodexCopies.length && twice.harnesses.includes("codex")) {
-      const identity = comparedBy(hook, parts.get(hook.id), hookHome.everywhere, hook.matcher);
+      const identity = comparedBy(hook, parts.get(hook.id), hookHome(hook).everywhere, hook.matcher);
       const oldSlugs = [...new Set(oldCodexCopies.filter((copy) => sameContent(copy.identity, identity)).map((copy) => copy.slug))];
       if (!oldSlugs.length) continue;
       hook.duplicateStatus.codexCopies = oldSlugs;
