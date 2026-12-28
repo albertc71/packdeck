@@ -89,8 +89,8 @@ export function hookCanDirectToggle(hook: HookRecord): boolean {
   return hook.states.some((s) => s.canToggle)
 }
 
-export function activeHookDuplicateLabel(status: DuplicateStatus): string {
-  if (!status.codexCopies?.length) return "Duplicate load"
+export function duplicateLabel(status: DuplicateStatus): string {
+  if (status.status !== "active-duplicate" || !status.codexCopies?.length) return entityStateLabel(status.status)
   return status.codexCopies.length > 1 ? "Old Codex copies run too" : "Old Codex copy runs too"
 }
 
@@ -99,7 +99,7 @@ const ENTITY_STATES = {
   on: "On", "off-packdeck": "Off", "off-external": "Off in the agent's settings", quarantined: "Moved aside", stashed: "Moved aside", enforced: "Always on",
   "needs-yes": "Needs your yes", allowed: "Allowed", changed: "Changed since your yes", refused: "Refused", "still-active": "On without your yes",
   "in-profile": "On in a profile", "not-in-use": "Not in use",
-  "active-duplicate": "Loads twice", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "symlink-alias": "Same folder as another", collision: "Same name as a skill",
+  "active-duplicate": "Loads twice", "standby-duplicate": "Duplicate, on standby", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "symlink-alias": "Same folder as another", collision: "Same name as a skill",
 }
 export const entityStateLabel = (status: string): string => (ENTITY_STATES as Record<string, string>)[status] ?? "Read-only"
 

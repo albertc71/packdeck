@@ -122,11 +122,12 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
     />
   )
   const note = tile ? tileNote(entry) : ""
+  const preview = tile && entry.kind === "hooks" ? (entry.record.kind === "http" ? entry.record.url : entry.record.command) : null
   const name = (
     <span className={`block min-w-0 flex-1 ${tile ? "w-full" : ""}`}>
       <button
         type="button"
-        title={entry.kind === "hooks" ? entry.record.name : entry.name}
+        title={preview || (entry.kind === "hooks" ? entry.record.name : entry.name)}
         aria-describedby={`${id}-line`}
         aria-expanded={open}
         data-focus-key={`${PREFIX[entry.kind]}-inspect:${entry.key}`}
@@ -137,6 +138,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       </button>
       {entry.kind === "skills" ? <SkillLine entry={entry} id={`${id}-line`} tile={tile} /> : <Line entry={entry} id={`${id}-line`} tile={tile} />}
       {note ? <span title={entry.trouble?.why} className="block truncate text-[13px] leading-[18px] font-medium text-warning-foreground">{note}</span> : null}
+      {preview ? <code className="mt-1 line-clamp-2 font-mono text-xs leading-[18px] text-muted-foreground [overflow-wrap:anywhere]">{preview}</code> : null}
       {details ? <EntryFacts entry={entry} labels={labels} /> : null}
     </span>
   )
@@ -158,7 +160,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const control = <EntryControl entry={entry} tile={tile} latestActions={latestActions} />
   const place = { [ITEM_ATTRIBUTE[entry.kind]]: entry.key, "data-item": entry.key, "aria-setsize": size, "aria-posinset": position }
   return tile ? (
-    <div role="listitem" {...place} style={{ height: tileHeight(details) }}
+    <div role="listitem" {...place} style={{ height: tileHeight(details, entry.kind) }}
       className={`group/item relative flex min-w-0 flex-col rounded-xl border p-3.5 ${open || selected ? "border-brand-border bg-brand-soft" : "bg-card hover:bg-surface"}`}>
       {tick}
       {name}

@@ -3,10 +3,13 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
+import { ShieldAlertIcon } from "@/components/icons"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 
+import { secretAdvice } from "./health-details"
 import { SMALL } from "./home-parts"
-import { canAddMcpToProfile, canApproveMcp, canDenyMcp, entityStateLabel, mcpCanDirectToggle, mcpIsOn, mcpTagKey } from "./hub-shared"
+import { canAddMcpToProfile, canApproveMcp, canDenyMcp, entityStateLabel, mcpCanDirectToggle, mcpIsOn, mcpTagKey, nameList } from "./hub-shared"
 import { serverLine } from "./library-model"
 import { buildMcpConnectionGuidance, CONNECTION_NOT_CHECKED_LABEL } from "./mcp-guidance"
 import type { HarnessId, McpServerRecord } from "./model"
@@ -19,7 +22,11 @@ import { CapabilityReach, reachNote } from "./reach-card"
 const shown = (word: string) => /^[^\s"'\\\p{C}]+$/u.test(word) ? word : JSON.stringify(word)
 
 export function McpInspector({ mcpId }: { mcpId: string }) {
-  const { state, mcpServers, profiles, labels, actions } = usePanel()
+  const { state, mcpServers, needs, profiles, labels, actions } = usePanel()
+  const revealSettings = React.useCallback((node: HTMLDivElement | null) => {
+    if (state.reader?.kind === "mcp" && state.reader.section === "config") node?.closest("section")?.scrollIntoView?.({ block: "start" })
+  }, [state.reader])
+  const secret = needs.flatMap((need) => need.kind === "secret" ? need.servers : []).find((server) => server.id === mcpId)
   const mcp = state.data ? (mcpServers.find((item) => item.id === mcpId) ?? null) : (state.mcpRead?.mcp ?? null)
   if (!mcp) return <Missing name="Tool server not found" what="tool server" />
 
@@ -55,12 +62,20 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
           ? { profile, holds: false, add: () => actions.addEntityToProfile(profile.name, mcp.packId, "mcp", mcp.id, mcp.name), focusKey: `mcp-add-profile:${mcp.id}:${profile.name}` }
           : { profile, holds: false })} />
       <Part id="says" title="Read its settings">
-        <ReadText text={state.mcpRead?.content} error={state.readerError}>{(content) => (
-          <>
-            <div className="flex items-center justify-between gap-2"><span>Hidden values stay hidden here.</span><CopyButton key={content} text={content} /></div>
-            <Code testId="mcp-config">{content}</Code>
-          </>
-        )}</ReadText>
+        <div ref={revealSettings} data-testid={state.mcpRead ? "mcp-config" : undefined} className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2.5">
+          {secret ? (
+            <Alert variant="warning">
+              <ShieldAlertIcon />
+              <AlertDescription className="[overflow-wrap:anywhere]">{nameList(secret.fields)} {secret.fields.length === 1 ? "is" : "are"} written out in {secret.file}. {secretAdvice(secret.fields.length)}</AlertDescription>
+            </Alert>
+          ) : null}
+          <ReadText text={state.mcpRead?.content} error={state.readerError}>{(content) => (
+            <>
+              <div className="flex items-center justify-between gap-2"><span>Hidden values stay hidden here.</span><CopyButton key={content} text={content} /></div>
+              <Code>{content}</Code>
+            </>
+          )}</ReadText>
+        </div>
         <Facts rows={[
           ["Environment values it gets", mcp.envKeys?.length ? <Hidden key="env" names={mcp.envKeys} values={mcp.env} /> : null],
           ["Headers it sends", mcp.headerKeys?.length ? <Hidden key="headers" names={mcp.headerKeys} values={mcp.headers} /> : null],

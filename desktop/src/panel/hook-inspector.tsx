@@ -106,12 +106,16 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const isOn = hookIsOn(hook)
   const library = hook.sourceKind === "library"
   const holds = (profile: Profile) => holdsMember(profile, hook.packId, (m) => m.kind === "hook" && (m.memberId === hook.id || (m.packId === hook.packId && m.memberName === hook.name)))
-  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers. It leaves alone two starts of one script by
-  // different programs, which this list still counts as one hook, and any copy installed in Antigravity.
+  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers, drops unapproved still-active copies from
+  // them on rebuild, or has it stand by there. It leaves alone two starts of one script by different programs, which
+  // this list still counts as one hook, and any copy installed in Antigravity.
   const same = [hook.id, ...(hook.duplicateStatus.hookIds ?? [])]
   const packCopies = hooks.filter((item) => item.storage === "library-part" && same.includes(item.id) && item.duplicateStatus.status === "active-duplicate")
-  const fixable = packCopies.length === 0 || packCopies.some(({ id, duplicateStatus }) =>
-    dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness)))
+  const antigravityOnly = hook.duplicateStatus.status === "active-duplicate" && hook.duplicateStatus.harnesses?.every((id) => id === "antigravity")
+  const fixable = !antigravityOnly && (packCopies.length === 0 || packCopies.some(({ id, approvalStatus, duplicateStatus }) =>
+    (approvalStatus === "still-active" && duplicateStatus.harnesses?.some((harness) => harness !== "antigravity" && (!hook.duplicateStatus.harnesses || hook.duplicateStatus.harnesses.includes(harness)))) ||
+    dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness)) ||
+    dedupe?.activeDuplicates.some((pair) => pair.standbyPartId === id && duplicateStatus.harnesses?.includes(pair.harness))))
   const runs = hook.url ? <RunsExactly what="It sends to exactly this address" text={hook.url} />
     : hook.command ? <RunsExactly what="It runs exactly this" text={hook.command} />
     : <Said>Packdeck found no command in this hook. Read the file below to see all of it.</Said>
@@ -590,6 +594,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           </label>
           <NativeSelect
             id="hook-preset-select"
+            className="max-w-full"
             size="sm"
             aria-label="Event preset"
             value={activeEvent}

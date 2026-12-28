@@ -2,7 +2,7 @@
 // measured and no row moves once it is on screen.
 import * as React from "react"
 
-import type { LibraryLine } from "./library-model"
+import type { LibraryKind, LibraryLine } from "./library-model"
 
 const ROW = 57
 const TILE = 126
@@ -11,9 +11,10 @@ const MIN_TILE = 224
 const HEADING = 60
 const DETAILS = 24
 
+// Hook tiles reserve two 18px lines and a 4px gap for the command, even when it fits on one line.
+export const tileHeight = (details: boolean, kind: LibraryKind) => TILE + (kind === "hooks" ? 40 : 0) + (details ? DETAILS : 0)
 export const lineHeight = (line: LibraryLine, details: boolean) =>
-  line.type === "group" ? HEADING : line.type === "row" ? ROW + (details ? DETAILS : 0) : TILE + GAP + (details ? DETAILS : 0)
-export const tileHeight = (details: boolean) => TILE + (details ? DETAILS : 0)
+  line.type === "group" ? HEADING : line.type === "row" ? ROW + (details ? DETAILS : 0) : tileHeight(details, line.entries[0].kind) + GAP
 
 // The first index whose end is past `at`.
 function lineAt(ends: number[], at: number) {

@@ -1084,7 +1084,8 @@ journey("a library hook command preview shows two complete lines and no part of 
   const { page } = await launch(root, env);
   await tab(page, "Installed");
   await hubTab(page, "hooks").click();
-  const preview = page.locator(".hook-card code").filter({ hasText: "format.js" });
+  await view(page, "Tiles");
+  const preview = page.locator("[data-hook-id] code").filter({ hasText: "format.js" });
   await preview.waitFor();
   const readings = [];
   for (const width of [760, 1440]) {

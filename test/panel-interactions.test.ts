@@ -4096,7 +4096,7 @@ test('a reopened panel window restores a running Antigravity Send and its waitin
   const retryDoc = retry.dom.window.document;
   await until('the first load finishes without the Send list', () => retryDoc.querySelector('#app[aria-busy=false] #nav'));
   retryDoc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
-  [...retryDoc.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Refresh')!.click();
+  await chooseMenu(retryDoc, 'View', 'Refresh');
   await until('Refresh brings back the waiting Send', () => /Asks you/.test(retryDoc.querySelector('#nav [data-focus-key="nav:studio"]')?.textContent ?? ''), 3000);
   retryDoc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:studio"]')!.click();
   const reject = () => [...retryDoc.querySelectorAll<HTMLButtonElement>('[aria-label="Antigravity permission"] button')].find((b) => b.textContent?.trim() === 'Reject');

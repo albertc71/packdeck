@@ -57,7 +57,7 @@ export type ReaderTarget =
   | { kind?: "skill"; pack: string; skill: string; studioKey?: string; relativePath?: string; from: View; key?: string; draft?: string }
   | { kind: "hook"; hookId: string; from: View; key?: string }
   | { kind: "agent"; agentId: string; from: View; key?: string }
-  | { kind: "mcp"; mcpId: string; from: View; key?: string }
+  | { kind: "mcp"; mcpId: string; section?: "config"; from: View; key?: string }
   | { kind: "command"; commandId: string; from: View; key?: string }
 export type LinkedSkillOff = { pack: string; path: string; name: string; harness?: HarnessId | "all"; reason: string; warning: string }
 // How long Undo stays, and the longest a held one stays once let go.
@@ -1456,7 +1456,7 @@ function usePanelState() {
         },
       )
     },
-    openMcpInspector: (mcpId: string) => {
+    openMcpInspector: (mcpId: string, section?: "config") => {
       if (!viewOn(state.data, "inspector")) {
         set({ notice: "The panel beside the list is switched off in Plugins. Switch view:inspector on to open a tool server." })
         return
@@ -1467,7 +1467,7 @@ function usePanelState() {
       if (cached) {
         const mcpRead = mcpPreviewFromRecord(cached)
         set({
-          reader: { kind: "mcp", mcpId, key: `mcp:${mcpId}`, from: state.view },
+          reader: { kind: "mcp", mcpId, section, key: `mcp:${mcpId}`, from: state.view },
           files: [],
           file: cached.relativePath || cached.sourceFile,
           text: mcpRead.content,
@@ -1480,7 +1480,7 @@ function usePanelState() {
         return
       }
       set({
-        reader: { kind: "mcp", mcpId, key: `mcp:${mcpId}`, from: state.view },
+        reader: { kind: "mcp", mcpId, section, key: `mcp:${mcpId}`, from: state.view },
         files: [],
         file: "",
         text: null,
