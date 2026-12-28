@@ -103,8 +103,8 @@ function activeLabel(count: number): string {
 }
 
 // The files the menu is drawn from. A report with as many paths as one can hold may have left some out.
-export function changesTrayMenu(paths: string[]): boolean {
-  return paths.length >= MAX_PENDING_PATHS || paths.some((file) => ["profiles.json", "bindings.json"].includes(path.basename(file)));
+export function changesTrayMenu(paths: string[], incomplete = false): boolean {
+  return incomplete || paths.length >= MAX_PENDING_PATHS || paths.some((file) => ["profiles.json", "bindings.json"].includes(path.basename(file)));
 }
 
 export function trayTooltip(snapshot: TraySnapshot | null, sends: readonly TraySend[] = []): string {

@@ -134,8 +134,11 @@ test("a profile made in the panel is not reported once the panel has read it, an
 // A report holds only so many paths, so a full one may have left out a file that did change.
 test("a report too full to name every change is passed on, though each file it names is as it was read", async (t) => {
   const dir = scratchFolder(t, "packdeck-full-report-");
-  const files = Array.from({ length: MAX_PENDING_PATHS }, (_, i) => path.join(dir, `settings-${i}.json`));
-  for (const file of files) fs.writeFileSync(file, "{}");
+  const files = Array.from({ length: MAX_PENDING_PATHS }, (_, i) => path.join(dir, `agent-${Math.floor(i / 4)}`, `settings-${i}.json`));
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "{}");
+  }
   const events: FsChangeEvent[] = [];
   const worker = createWorker({}, true, () => ({ "packdeck.snapshot": () => ({}) }), {
     onFsChange: (event) => events.push(event),

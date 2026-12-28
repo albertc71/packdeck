@@ -13,7 +13,7 @@ export type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: fals
 export const MAX_PENDING_PATHS = 64;
 // What the engine process sends: an answer to a request, whether a program its AI work started may still run,
 // running Sends and their waiting permission questions, or a debounced filesystem change notification from the live watcher.
-export type FsChangeEvent = { paths: string[]; at: number; limited?: boolean; warning?: string };
+export type FsChangeEvent = { paths: string[]; at: number; incomplete?: boolean; limited?: boolean; warning?: string };
 export type EngineMessage = (Answer & { id: number }) | { programs: boolean } | { sends: ActiveSendSummary[] } | { fsChanged: FsChangeEvent };
 export type EngineRequest = { id: number; name: string; input: unknown } | { path: string | undefined } | { watch: boolean };
 

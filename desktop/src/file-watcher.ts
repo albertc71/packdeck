@@ -325,6 +325,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   // The identity of each folder whose watch failed after it had opened, by real path.
   const failed = new Map<string, string | null>();
   const pending = new Set<string>();
+  let incomplete = false;
   let unwatchClaudeJson: (() => void) | null = null;
   let watchedClaudeJson: string | null = null;
   let claudeServers: string | null = null;
@@ -361,9 +362,12 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     if (disposed || pending.size === 0) return;
     const paths = [...pending].sort();
     pending.clear();
+    const wasIncomplete = incomplete;
+    incomplete = false;
     options.onChange({
       paths,
       at: now(),
+      ...(wasIncomplete ? { incomplete: true } : {}),
       ...(limited ? { limited: true } : {}),
     });
   };
@@ -440,7 +444,11 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
       // On macOS, under heavy activity, that one event can stand for changes anywhere below the folder, so other
       // watched folders are compared too.
       if (waitForStream) reportDifferences();
-      else reportName(folder, "");
+      else {
+        // Windows can discard a full change buffer and report only the folder.
+        incomplete = true;
+        reportName(folder, "");
+      }
       return;
     }
     const name = listedName(folder, filename);

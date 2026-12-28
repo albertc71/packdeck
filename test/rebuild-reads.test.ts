@@ -310,8 +310,8 @@ function watching(t: TestContext, reads: () => RebuildReads, { refreshes = false
 }
 
 // Rule: every way a listed file can change is reported under the path on the list, wherever the file is kept.
-// Fewer paths at a time than one report holds, so none is left out for that reason.
-const AT_ONCE = 40;
+// Small batches also leave room for Windows' per-folder change buffer when replacements produce several notifications.
+const AT_ONCE = 8;
 
 for (const [layout, options] of Object.entries(LAYOUTS)) {
   test(`bounded check: each listed file and hook script made, edited, replaced and removed is reported, plain or linked: ${layout}`, async (t) => {
