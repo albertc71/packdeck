@@ -397,7 +397,8 @@ function walk(
     observeDirectory?.(directory);
     let entries: ReturnType<FolderView["list"]>;
     try {
-      entries = view.list(directory);
+      // A folder that several names lead to is listed under the first one met, and each system gives names in its own order.
+      entries = view.list(directory).sort((left, right) => (left.name < right.name ? -1 : 1));
     } catch (error) {
       // Only ENOENT, a folder removed since it was listed, is passed over: ENOTDIR here is a file in a skills folder's place.
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") unopened?.(directory, error as NodeJS.ErrnoException);

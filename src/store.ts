@@ -1522,15 +1522,20 @@ function returningNames(root: string, back: QuarantineEntry[]): Map<string, stri
 export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "knownName" | "unopened">, back: QuarantineEntry[] = []): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const harnesses = root.harnesses ?? harnessesForRoot(root.id);
-  const returning = back.length ? returningNames(root.path, back) : undefined;
+  const returning = back.length ? { names: returningNames(root.path, back), view: withSkillsBack(back, root.path) } : undefined;
   const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
     rootId: root.id,
     systemRoot: root.system,
     harnesses,
     keepUnreadable: true,
     ...scan,
-    ...(returning ? { view: withSkillsBack(back, root.path), knownName: (relativePath) => returning.get(relativePath) ?? scan?.knownName?.(relativePath) } : {}),
+    ...(returning ? { view: returning.view, knownName: (relativePath) => returning.names.get(relativePath) ?? scan?.knownName?.(relativePath) } : {}),
   });
+  // Apply compares real folders, and a link realpathSync cannot follow has none here. The disk tells it only once the skills are back.
+  if (returning) for (const skill of onDisk) {
+    if (!skill.isSymlink || skill.symlinkTarget) continue;
+    try { skill.symlinkTarget = returning.view.opened(skill.directory); } catch { /* Gone since the scan. */ }
+  }
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
   const ledTo = linksBefore(quarantine);
   const quarantinedForRoot: SkillRecord[] = quarantine
