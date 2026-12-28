@@ -4,6 +4,7 @@ import * as React from "react"
 
 import { Button } from "@/components/ui/button"
 
+import { CodeView } from "./code/view"
 import { EDGE } from "./home-parts"
 import { liveFiles } from "./live-files"
 import { usePanel, type Sending } from "./panel-state"
@@ -18,16 +19,13 @@ const NEAR_END = 24
 const bytes = (n: number) => (n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`)
 
 // Text that follows its newest line until the person scrolls up, then holds where they are and offers a way back.
-function Follow({ label, text, held, onScrolled, onJump }: { label: string; text: string; held: boolean; onScrolled: (atEnd: boolean) => void; onJump: () => void }) {
+function Follow({ label, text, file, held, onScrolled, onJump }: { label: string; text: string; file?: string; held: boolean; onScrolled: (atEnd: boolean) => void; onJump: () => void }) {
   const box = React.useRef<HTMLPreElement>(null)
   React.useEffect(() => {
     const el = box.current
     if (el && !held) el.scrollTop = el.scrollHeight
   }, [label, text, held])
-  const onScroll = () => {
-    const el = box.current
-    if (el) onScrolled(el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_END)
-  }
+  const onScroll = (el: HTMLPreElement, lastPage: boolean) => onScrolled(lastPage && el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_END)
   const jump = () => {
     onJump()
     const el = box.current
@@ -35,7 +33,7 @@ function Follow({ label, text, held, onScrolled, onJump }: { label: string; text
   }
   return (
     <div className="relative">
-      <pre ref={box} aria-label={label} tabIndex={0} onScroll={onScroll} className="max-h-[320px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{text}</pre>
+      <CodeView boxRef={box} label={label} text={text} file={file} lang={file ? undefined : "mixed"} checkAs={null} height="max-h-[320px]" onScroll={onScroll} followEnd={!held} onTurnPage={() => onScrolled(false)} />
       {held ? <Button variant="outline" size="sm" className="absolute right-3 bottom-2" onClick={jump}>Jump to latest</Button> : null}
     </div>
   )
@@ -57,7 +55,7 @@ function LiveText({ sending }: { sending: Sending }) {
       {sending.thinking ? (
         <details>
           <summary className="cursor-pointer text-xs text-muted-foreground">Thinking</summary>
-          <pre aria-label="Live thinking" className="mt-1.5 max-h-40 overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-[11px] whitespace-pre-wrap">{sending.thinking}</pre>
+          <div className="mt-1.5"><CodeView label="Live thinking" text={sending.thinking} lang="mixed" checkAs={null} height="max-h-40" followEnd={false} /></div>
         </details>
       ) : null}
       {files !== null && files.length > 0 ? (
@@ -80,6 +78,7 @@ function LiveText({ sending }: { sending: Sending }) {
         <Follow
           label={file ? `Live text of ${file.path}` : "Live reply"}
           text={file ? file.text : sending.reply}
+          file={file?.path}
           held={held !== null}
           // Back at the end of the newest piece it follows again; scrolled up it holds the piece on screen.
           onScrolled={(atEnd) => setHeld((now) => {
@@ -101,7 +100,7 @@ function Permission({ asked, onAnswer }: { asked: NonNullable<Sending["permissio
   return (
     <div role="group" aria-label="Antigravity permission" className="flex flex-col gap-2 rounded-md border bg-card px-3 py-2.5 text-xs">
       <b role="status" className="font-semibold [overflow-wrap:anywhere]">{`Antigravity asks: ${asked.title}`}</b>
-      {asked.detail ? <pre aria-label="What it asks to do" tabIndex={0} className="max-h-[240px] overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">{asked.detail}</pre> : null}
+      {asked.detail ? <CodeView label="What it asks to do" text={asked.detail} lang={asked.kind === "execute" ? "bash" : "mixed"} checkAs={null} height="max-h-[240px]" /> : null}
       <div className="flex flex-wrap gap-2">
         {asked.options.map((option) => (
           <Button key={option.id} variant="outline" size="sm" disabled={answered === asked.number} onClick={() => { setAnswered(asked.number); onAnswer(option.id) }}>{option.name}</Button>

@@ -11,6 +11,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 
+import { CodeView, Message } from "./code/view"
 import { request } from "./model"
 import { usePanel } from "./panel-state"
 import { Cap, Note } from "./parts"
@@ -76,7 +77,7 @@ export function Ask() {
           {current.messages.map((m, i) => (
             <div key={i} className={`text-xs${i < (current.leftOut ?? 0) ? " opacity-60" : ""}`}>
               <span className="font-semibold">{m.role === "you" ? "You" : "AI"}</span>{m.route ? <span className="text-muted-foreground">{` · ${m.route}`}</span> : null}
-              <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.text}</div>
+              <Message text={m.text} />
               {m.suggestions?.map((suggestion) => (
                 <div key={suggestion.id} className="mt-1 flex flex-wrap items-center gap-2">
                   {suggestion.decision ? <span className="text-muted-foreground">{`${suggestion.name} · ${suggestion.decision === "keep" ? "left as is" : suggestion.decision === "switch-off" ? "switched off" : "outcome not recorded; check Skills"}`}</span> : <>
@@ -126,8 +127,8 @@ export function Ask() {
             {asked.shared.length ? <ul className="mt-1 ml-4 list-disc font-mono text-[11px]">{asked.shared.map((file, i) => <li key={i}>{`${file.path} · ${file.bytes} bytes`}</li>)}</ul> : null}
             {asked.omitted.length ? <details><summary className="cursor-pointer">Files left out</summary><ul className="ml-4 list-disc">{asked.omitted.map((file, i) => <li key={i}>{`${file.path}: ${file.reason}`}</li>)}</ul></details> : null}
           </div>
-          {asked.sendSystem ? <details open><summary>{`Send also includes your system prompt v${asked.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{asked.sendSystem.text}</pre></details> : null}
-          <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{asked.prompt.text}</pre>
+          {asked.sendSystem ? <details open><summary>{`Send also includes your system prompt v${asked.sendSystem.version}`}</summary><CodeView text={asked.sendSystem.text} lang="mixed" checkAs={null} height="max-h-60" /></details> : null}
+          <CodeView label="Request text" text={asked.prompt.text} lang="mixed" checkAs={null} height="max-h-[260px]" />
           <label className="flex flex-col gap-1.5 text-xs font-medium">
             Paste the reply
             <Textarea rows={4} value={pasted} disabled={state.busy || Boolean(sending)} onChange={(e) => updateAsk({ pasted: e.target.value })} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />

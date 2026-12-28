@@ -9,6 +9,7 @@ import { Card } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
 
+import { CodeView } from "./code/view"
 import { count, request } from "./model"
 import { organizerBatch, receivedOrganizerReply, type TagPick, type OrganizerReply, type OrganizerRequest } from "./organizer-review"
 import { usePanel } from "./panel-state"
@@ -112,8 +113,8 @@ export function Organizer() {
           <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${shown.sha256}`}</div>
           {sendable ? (
             <>
-              {shown.sendSystem ? <details open><summary>{`Send also includes your system prompt v${shown.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{shown.sendSystem.text}</pre></details> : null}
-              <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{shown.prompt.text}</pre>
+              {shown.sendSystem ? <details open><summary>{`Send also includes your system prompt v${shown.sendSystem.version}`}</summary><CodeView text={shown.sendSystem.text} lang="mixed" checkAs={null} height="max-h-60" /></details> : null}
+              <CodeView label="Request text" text={shown.prompt.text} lang="mixed" checkAs={null} height="max-h-[260px]" />
               <label className="flex flex-col gap-1.5 text-xs font-medium">
                 Paste the reply
                 <Textarea rows={4} value={pasted} disabled={state.busy || Boolean(sending)} onChange={(e) => setPasted(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />

@@ -443,6 +443,9 @@ test("A hook's panel supports a hash-bound yes, taking it back and an interactiv
   assert.match(doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent!, /Deny/);
   assert.match(doc.querySelector('[data-testid="hook-stdout"]')!.textContent!, /Blocked destructive command/);
   assert.match(doc.querySelector('[data-testid="hook-stderr"]')!.textContent!, /guard stderr line/);
+  // The JSON a hook prints is colored; a plain line it prints is not.
+  assert.ok([...doc.querySelectorAll('[data-testid="hook-stdout"] .code-function')].some((piece) => piece.textContent === '"permissionDecision"'));
+  assert.equal(doc.querySelector('[data-testid="hook-stderr"] :is(.code-function, .code-keyword, .code-string)'), null);
   assert.match(doc.querySelector('[data-testid="hook-scratch-diff"]')!.textContent!, /hook-audit\.txt/);
   assert.match(doc.querySelector('[data-testid="hook-scratch-diff"]')!.textContent!, /Scratch cleaned up/);
   assert.equal(loadApprovals(packdeckHome).length, 0, "Test Run never mutates approvals.json");

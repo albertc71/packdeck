@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 
 import type { LineFlag } from "../../../../src/checks.ts"
 import { request } from "../model"
-import { codeLines, colorable, hiddenPieces, languageOf, pagesOf, PAGE_LINES, type Lang, type Piece } from "./text"
+import { blocksOf, codeLines, colorable, hiddenPieces, languageOf, pagesOf, PAGE_LINES, type Lang, type Piece } from "./text"
 
 export function Pieces({ pieces }: { pieces: Piece[] }) {
   return <>{pieces.map((piece, at) => piece.hidden !== undefined
@@ -113,6 +113,14 @@ export function FlagNotes({ flags, failed }: { flags: LineFlag[]; failed?: boole
   )
 }
 
+// A message in a conversation reads as prose, and in the viewer once it holds code or JSON.
+export function Message({ text }: { text: string }) {
+  const code = React.useMemo(() => blocksOf(text).length > 0, [text])
+  return code
+    ? <CodeView text={text} lang="mixed" checkAs={null} />
+    : <div className="whitespace-pre-wrap [overflow-wrap:anywhere]" onCopy={(event) => copySource(event)}>{withMarks(text)}</div>
+}
+
 export function selectAllWithin(event: React.KeyboardEvent<HTMLElement>): void {
   if (event.target !== event.currentTarget || !(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== "a") return
   event.preventDefault()
@@ -132,19 +140,29 @@ export type CodeViewProps = {
   testId?: string
   label?: string
   tall?: boolean
+  // How high the box grows before it scrolls.
+  height?: string
+  boxRef?: React.Ref<HTMLPreElement>
+  onScroll?: (box: HTMLPreElement, lastPage: boolean) => void
+  // Given for a reply still being written, which keeps the page in view while more arrives: true follows the last one.
+  followEnd?: boolean
+  onTurnPage?: () => void
   // The marks of a text the caller has already asked about, drawn without their sentences.
   flags?: LineFlag[]
   // Name a carriage return before a line feed too, rather than reading the two as one line ending.
   showReturns?: boolean
 }
 
-export function CodeView({ text, file, lang, checkAs = file ?? null, checked = text, startLine = 1, testId, label, tall, showReturns, flags: given }: CodeViewProps) {
+export function CodeView({ text, file, lang, checkAs = file ?? null, checked = text, startLine = 1, testId, label, tall, height = "max-h-80", boxRef, onScroll, followEnd, onTurnPage, showReturns, flags: given }: CodeViewProps) {
   const language = React.useMemo(() => lang === undefined ? languageOf(file, checked) : lang, [lang, file, checked])
-  const colors = React.useMemo(() => colorable(text), [text])
+  const colors = React.useMemo(() => colorable(text, language), [text, language])
   const pages = React.useMemo(() => pagesOf(text), [text])
   const all = React.useMemo(() => colors ? codeLines(text, language, showReturns) : null, [text, language, colors, showReturns])
   const [turned, setTurned] = React.useState({ text, page: 0 })
-  const at = turned.text === text ? Math.min(turned.page, Math.max(0, pages.length - 1)) : 0
+  const last = Math.max(0, pages.length - 1)
+  if (followEnd && turned.page !== last) setTurned({ text, page: last })
+  const at = followEnd !== undefined || turned.text === text ? Math.min(turned.page, last) : 0
+  const turn = (to: number) => { onTurnPage?.(); setTurned({ text, page: to }) }
   const page = pages[at]
   // A colored text is read whole, so a string or comment that runs over a page break keeps its color.
   const rows = React.useMemo(() => {
@@ -162,13 +180,14 @@ export function CodeView({ text, file, lang, checkAs = file ?? null, checked = t
     <div className="grid grid-cols-[minmax(0,1fr)] gap-1.5">
       {pages.length > 1 ? (
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <Button type="button" size="sm" variant="outline" aria-label="Previous lines" disabled={at === 0} onClick={() => setTurned({ text, page: at - 1 })}>Previous lines</Button>
-          <Button type="button" size="sm" variant="outline" aria-label="Next lines" disabled={at === pages.length - 1} onClick={() => setTurned({ text, page: at + 1 })}>Next lines</Button>
+          <Button type="button" size="sm" variant="outline" aria-label="Previous lines" disabled={at === 0} onClick={() => turn(at - 1)}>Previous lines</Button>
+          <Button type="button" size="sm" variant="outline" aria-label="Next lines" disabled={at === pages.length - 1} onClick={() => turn(at + 1)}>Next lines</Button>
           <span aria-live="polite">{`Page ${at + 1} of ${pages.length}`}</span>
         </div>
       ) : null}
       {!colors && language ? <p className="text-xs text-muted-foreground">Too long to color, so it is shown as plain text.</p> : null}
-      <pre key={at} data-testid={testId} aria-label={label} tabIndex={0} className={`code-box ${tall ? "" : "max-h-80 overflow-auto"}`}
+      <pre key={at} ref={boxRef} data-testid={testId} aria-label={label} tabIndex={0} className={`code-box ${tall ? "" : `${height} overflow-auto`}`}
+        onScroll={onScroll ? (event) => onScroll(event.currentTarget, at === last) : undefined}
         style={{ "--code-gutter": `${digits}ch` } as React.CSSProperties} onCopy={(event) => copySource(event)} onKeyDown={selectAllWithin}>
         {rows.map((pieces, row) => {
           const number = first + row

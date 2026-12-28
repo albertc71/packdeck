@@ -15,6 +15,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
+import { CodeView } from "./code/view"
 import { RouteChoicePanel, SourceChoicePanel, useCodePlugins, type RouteChoice, type SourceChoice } from "./code-choices"
 import { count, isWholePackMember, OPEN_DRAFT, request, timeLeft, type DraftSummary } from "./model"
 import { modLabel, modLine } from "./mods-model"
@@ -387,11 +388,11 @@ function ThreadView({ id, addOnly = false }: { id: string; addOnly?: boolean }) 
             {messages.map((m, i) => (
               <li key={i} className="rounded-md bg-muted px-2.5 py-1.5">
                 {m.role === "request" ? (
-                  <details><summary className="cursor-pointer">{`Request ${m.prompt.id} v${m.prompt.version} · ${bytes(m.bytes)} · sha256 ${m.sha256.slice(0, 12)}…`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
+                  <details><summary className="cursor-pointer">{`Request ${m.prompt.id} v${m.prompt.version} · ${bytes(m.bytes)} · sha256 ${m.sha256.slice(0, 12)}…`}</summary><div className="mt-1.5"><CodeView text={m.text} lang="mixed" checkAs={null} height="max-h-60" /></div></details>
                 ) : m.role === "reply" ? (
                   <details><summary className="cursor-pointer">{m.accepted ? `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} checked` : m.partial ? `Partial ${m.kind === "reply" ? "reply" : `AI ${m.kind} review`}, never checked: ${m.error ?? ""}` : `${m.kind === "reply" ? "Reply" : `AI ${m.kind} review`} refused: ${m.error ?? ""}`}</summary>
-                    {m.thinking ? <details className="mt-1.5"><summary className="cursor-pointer text-muted-foreground">Thinking</summary><pre className="mt-1.5 max-h-40 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.thinking}</pre></details> : null}
-                    <pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{m.text}</pre></details>
+                    {m.thinking ? <details className="mt-1.5"><summary className="cursor-pointer text-muted-foreground">Thinking</summary><div className="mt-1.5"><CodeView text={m.thinking} lang="mixed" checkAs={null} height="max-h-40" /></div></details> : null}
+                    <div className="mt-1.5"><CodeView text={m.text} lang="mixed" checkAs={null} height="max-h-60" /></div></details>
                 ) : <span className="text-muted-foreground">{m.text}</span>}
               </li>
             ))}
@@ -468,9 +469,9 @@ function RequestCard({ id, message, onChecked }: { id: string; message: RequestM
           </details>
         ) : null}
       </div>
-      <pre aria-label="Request text" tabIndex={0} className="max-h-[320px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap">{message.text}</pre>
-      {message.sendSystem ? <details className="text-xs" open><summary className="cursor-pointer">{`Send also includes your system prompt v${message.sendSystem.version}`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{message.sendSystem.text}</pre></details> : null}
-      {message.sendAgent ? <details className="text-xs" open><summary className="cursor-pointer">{`A Send to Antigravity also adds your text v${message.sendAgent.version}`}</summary><pre className="mt-1.5 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{message.sendAgent.text}</pre></details> : null}
+      <CodeView label="Request text" text={message.text} lang="mixed" checkAs={null} height="max-h-[320px]" />
+      {message.sendSystem ? <details className="text-xs" open><summary className="cursor-pointer">{`Send also includes your system prompt v${message.sendSystem.version}`}</summary><div className="mt-1.5"><CodeView text={message.sendSystem.text} lang="mixed" checkAs={null} height="max-h-60" /></div></details> : null}
+      {message.sendAgent ? <details className="text-xs" open><summary className="cursor-pointer">{`A Send to Antigravity also adds your text v${message.sendAgent.version}`}</summary><div className="mt-1.5"><CodeView text={message.sendAgent.text} lang="mixed" checkAs={null} height="max-h-60" /></div></details> : null}
       <label className="flex flex-col gap-1.5 text-xs font-medium">
         Paste the reply
         <Textarea rows={5} value={reply} disabled={state.busy || Boolean(sending)} onChange={(e) => setReply(e.target.value)} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />

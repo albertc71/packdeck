@@ -11,6 +11,7 @@ import { Card } from "@/components/ui/card"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 
+import { CodeView, Message } from "./code/view"
 import { count, request } from "./model"
 import { usePanel, type PlanMessage, type PlanRecord } from "./panel-state"
 import { Cap, Note } from "./parts"
@@ -50,7 +51,7 @@ function ChangeCard({ conversation, index, message, plan }: { conversation: stri
       {message.reply !== undefined ? (
         <details className="text-xs">
           <summary className="cursor-pointer">Raw reply</summary>
-          <pre aria-label="Raw reply" tabIndex={0} className="mt-1 max-h-60 overflow-auto rounded-md bg-muted px-2.5 py-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">{message.reply}</pre>
+          <div className="mt-1"><CodeView label="Raw reply" text={message.reply} lang="mixed" checkAs={null} height="max-h-60" /></div>
         </details>
       ) : null}
       {open ? (
@@ -123,7 +124,7 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
           {current.messages.map((m, i) => (
             <div key={i} className={`text-xs${i < (current.leftOut ?? 0) ? " opacity-60" : ""}`}>
               <span className="font-semibold">{m.role === "you" ? "You" : "AI"}</span>{m.route ? <span className="text-muted-foreground">{` · ${m.route}`}</span> : null}
-              <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{m.text}</div>
+              <Message text={m.text} />
               {m.plan ? <ChangeCard conversation={current.id} index={i} message={m} plan={m.plan} /> : null}
             </div>
           ))}
@@ -149,8 +150,8 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
           {sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend("plan")} /> : null}
           <div className="font-mono text-[11px] break-all text-muted-foreground">{`sha256 ${asked.sha256}`}</div>
           <div className="text-xs"><b>What leaves: </b>This text only: your message, the conversation so far, each plugin's id, kind, state and description, and the change-set format. No skill files.</div>
-          {asked.sendSystem ? <details open><summary>{`Send also includes your system prompt v${asked.sendSystem.version}`}</summary><pre className="max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap">{asked.sendSystem.text}</pre></details> : null}
-          <pre aria-label="Request text" tabIndex={0} className="max-h-[260px] overflow-auto rounded-md bg-muted px-3 py-2.5 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">{asked.prompt.text}</pre>
+          {asked.sendSystem ? <details open><summary>{`Send also includes your system prompt v${asked.sendSystem.version}`}</summary><CodeView text={asked.sendSystem.text} lang="mixed" checkAs={null} height="max-h-60" /></details> : null}
+          <CodeView label="Request text" text={asked.prompt.text} lang="mixed" checkAs={null} height="max-h-[260px]" />
           <label className="flex flex-col gap-1.5 text-xs font-medium">
             Paste the reply
             <Textarea rows={4} value={pasted} disabled={locked} onChange={(e) => updatePlan({ pasted: e.target.value })} placeholder="The AI's whole reply, unchanged" className="font-mono text-[11px]" />

@@ -3409,10 +3409,14 @@ test('Ask names the Codex command that failed after its Switch off changed a pro
   button('Show request').click();
   await wait('the reviewed request is ready', () => doc.querySelector('[aria-label="Request text"]') && !button('Keep reply').disabled);
   const [, skill] = /\[can switch off: (s-[0-9a-f]{24})\]/.exec(doc.querySelector('[aria-label="Request text"]')!.textContent!)!;
-  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ answer: 'Yes.', suggestions: [{ action: 'switch-off', skill }] }));
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ answer: 'Yes. Check first:\n```sh\nls -l\n```', suggestions: [{ action: 'switch-off', skill }] }));
   button('Keep reply').click();
   const press = 'Switch off tdd in Codex (codex: tdd)';
   await wait('the switch button is ready', () => [...doc.querySelectorAll('button')].some((node) => node.textContent === press && !node.disabled));
+  // An answer that holds code is shown in the viewer; the question, which holds none, reads as prose.
+  const boxes = [...doc.querySelectorAll('[aria-label=Conversation] .code-box')];
+  assert.equal(boxes.length, 1);
+  assert.ok([...boxes[0].querySelectorAll('.code-function')].some(piece => piece.textContent === 'ls'));
   button(press).click();
   await wait('the press ends with the skill switched off', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd · switched off'));
   assert.match(doc.querySelector('#messages')?.textContent ?? '', /codex plugin add pd-testing@packdeck.*disk quota exceeded/);
@@ -3465,6 +3469,8 @@ test('Ctrl+J docks Ask Packdeck beside every view; a sent answer shows its chang
   const shown = inDock('[aria-label="Request text"]')!.textContent!;
   assert.match(shown, /^route:grok \| route \| on \| Grok Build: Send a request through this AI$/m);
   assert.match(shown, /Newest message: Stop sending through Grok Build/);
+  const key = (box: Element, name: string) => [...box.querySelectorAll('.code-function')].some(piece => piece.textContent === name);
+  assert.ok(key(inDock('[aria-label="Request text"]')!, '"answer"'), 'the JSON shape the request asks for is colored');
   await wait('Send is offered', () => [...dock()!.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Send to Claude Code'));
   const reply = JSON.stringify({ answer: 'Switching off the Grok Build route stops Send through it.', changeSet: { title: 'Stop sending through Grok Build', operations: [{ op: 'switch', id: 'route:grok', enabled: false }] } });
   fs.writeFileSync(path.join(dir, 'reply.txt'), reply);
@@ -3475,6 +3481,7 @@ test('Ctrl+J docks Ask Packdeck beside every view; a sent answer shows its chang
   const raw = card()!.querySelector('details')!;
   assert.equal(raw.open, false, 'the raw reply starts folded');
   assert.equal(raw.querySelector('[aria-label="Raw reply"]')!.textContent, reply);
+  assert.ok(key(raw, '"changeSet"'), 'the reply as received is colored');
   assert.match(inDock('[aria-label=Conversation]')!.textContent!, /AI · claude-code/);
   assert.equal(grokOff(requests), false, 'an answer changes nothing');
 

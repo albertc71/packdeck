@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { codeLines, fenceLanguage, languageOf, pagesOf, type Lang, type Piece } from '../desktop/src/panel/code/text.ts';
 import { hookTitle } from '../desktop/src/panel/hub-shared.ts';
 
-const LANGS: (Lang | null)[] = [null, 'bash', 'javascript', 'typescript', 'json', 'yaml', 'toml', 'python', 'powershell', 'ruby', 'markdown', 'markup', 'diff'];
+const LANGS: (Lang | null)[] = [null, 'bash', 'javascript', 'typescript', 'json', 'yaml', 'toml', 'python', 'powershell', 'ruby', 'markdown', 'markup', 'diff', 'mixed'];
 const HIDDEN = ['\r', '\u202e', '\u200b', '\ufeff', '\u00ad', '\u0000', '\u2028', '\u{e0041}', '\u3164', '\ufe00'];
 // What opens, closes or breaks a token in the languages above, and each kind of hidden character.
 const FRAGMENTS = ['a', ' ', '\n', '\r\n', '\t', '"', "'", '#', '$x', '`', '```', '{', '}', ':', '<<E\n', '/*', '\\', '<!--', 'https://a.test', '\ufe0f', ...HIDDEN];
@@ -94,6 +94,38 @@ test('a script the highlighter cannot color in time reads plain from there on', 
   const lines = codeLines(text, 'bash');
   assert.equal(readBack(lines), text);
   assert.deepEqual(lines.at(-1), [{ text: '# after it\n' }]);
+});
+
+// The person's choice: "also color a test's output, request previews and replies where they hold code or JSON".
+const colored = (text: string) => codeLines(text, 'mixed').flat().filter((piece) => piece.kind && piece.kind !== 'url').map((piece) => [piece.text, piece.kind]);
+const kindOfWord = (text: string, word: string) => colored(text).find(([piece]) => piece.trim() === word)?.[1];
+
+test('a request or reply colors its JSON and fenced blocks, and leaves its prose plain', () => {
+  const request = [
+    'Return one object for the "skill" if true:',
+    '{"selection": ["S1"], "done": true}',
+    'files:', '[', '  {', '    "path": "a.md"', '  }', ']',
+    '```sh', 'ls -l', '```',
+    'rawInput: {', '  "count": 2', '}',
+    'Then "stop" if it fails.', '',
+  ].join('\n');
+  assert.equal(kindOfWord(request, '"selection"'), 'function');
+  assert.equal(kindOfWord(request, '"path"'), 'function');
+  assert.equal(kindOfWord(request, 'ls'), 'function');
+  assert.equal(kindOfWord(request, '"count"'), 'function');
+  const prose = codeLines(request, 'mixed').filter((line) => /Return one|^files|Then "stop"/.test(line.map((piece) => piece.text).join('')));
+  assert.deepEqual(prose.map((line) => line.some((piece) => piece.kind)), [false, false, false]);
+});
+
+test('a reply that is one long line of JSON, and a block still being written, are colored', () => {
+  const reply = JSON.stringify({ name: 'x', files: [{ path: 'SKILL.md', text: 'word '.repeat(1000) }] });
+  assert.equal(kindOfWord(reply, '"files"'), 'function');
+  assert.equal(kindOfWord('{"selection":["S1"],', '"selection"'), 'function');
+  assert.equal(kindOfWord('Run this:\n```sh\nls -l', 'ls'), 'function');
+});
+
+test('output that holds no code or JSON has no colors', () => {
+  assert.deepEqual(colored('[1] see the notes, if "a" is true then run it\ncurl: (6) Could not resolve host\n'), []);
 });
 
 test('a very large or long-lined text stays plain', () => {

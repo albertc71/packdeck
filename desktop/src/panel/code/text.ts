@@ -6,7 +6,8 @@ import type { PrismToken } from "prismjs/components/prism-core.js"
 
 const HIDDEN_OR_RETURN = new RegExp(`\\r|${HIDDEN.source}`, HIDDEN.flags)
 
-export type Lang = "bash" | "javascript" | "typescript" | "json" | "yaml" | "toml" | "python" | "powershell" | "ruby" | "markdown" | "markup" | "diff"
+// mixed is prose that holds fenced blocks and JSON, as a request, a reply or a program's output does.
+export type Lang = "bash" | "javascript" | "typescript" | "json" | "yaml" | "toml" | "python" | "powershell" | "ruby" | "markdown" | "markup" | "diff" | "mixed"
 export type Kind = "comment" | "string" | "variable" | "keyword" | "function" | "flag" | "number" | "url" | "inserted" | "deleted"
 // hidden is the code point of a character that is drawn as a named mark; text then holds that name.
 export type Piece = { text: string; kind?: Kind; hidden?: number }
@@ -52,8 +53,11 @@ export function languageOf(file: string | undefined, text: string): Lang | null 
 export const COLOR_CHARS = 100_000
 export const COLOR_LINE_CHARS = 2_000
 
-export function colorable(text: string): boolean {
+// Only the size bounds JSON, whose patterns stay quick on a long line, as a reply that is one line needs, and prose,
+// whose fenced blocks are each bounded by their own language.
+export function colorable(text: string, lang: Lang | null): boolean {
   if (text.length > COLOR_CHARS) return false
+  if (lang === "json" || lang === "mixed") return true
   for (let at = 0; at < text.length; ) {
     const end = text.indexOf("\n", at)
     const next = end < 0 ? text.length : end
@@ -107,8 +111,62 @@ function partEnd(text: string, from: number, lang: Lang): number {
   return from + end
 }
 
-function colored(text: string, lang: Lang | null): Piece[] {
-  const grammar = lang && colorable(text) ? Prism.languages[lang] : undefined
+// The blocks of a mixed text that have a language; what lies between them is prose.
+type Block = { from: number; to: number; lang: Lang | null }
+
+const JSON_TEXT = /^\s*(?:\{\s*(?:["}]|$)|\[\s*(?:[[{"\]]|$))/
+const FENCE = /^[ \t]*(`{3,}|~{3,})[ \t]*([\w+-]*)[^`]*$/
+const JSON_LINE = /^(?:\{"|\[[[{"]).*[\]}],?$/
+// A bare bracket, or one after a label as in "rawInput: {".
+const JSON_OPEN = /^(?:[\w.-]+: )?[[{]$/
+const JSON_CLOSE = /^[\]}],?$/
+
+export function blocksOf(text: string): Block[] {
+  if (JSON_TEXT.test(text)) return [{ from: 0, to: text.length, lang: "json" }]
+  const blocks: Block[] = []
+  let fence: { marks: string; word: string; from: number } | null = null
+  let json: number | null = null
+  const close = (to: number) => {
+    if (fence) blocks.push({ from: fence.from, to, lang: fenceLanguage(fence.word, text.slice(fence.from, to)) })
+    if (json !== null) blocks.push({ from: json, to, lang: "json" })
+    fence = null
+    json = null
+  }
+  for (let from = 0; from < text.length; ) {
+    const end = text.indexOf("\n", from)
+    const next = end < 0 ? text.length : end + 1
+    const line = text.slice(from, next).trimEnd()
+    if (fence) {
+      const closing = line.trimStart()
+      if (closing.startsWith(fence.marks) && closing === closing[0].repeat(closing.length)) close(from)
+    } else if (json !== null) {
+      if (JSON_CLOSE.test(line)) close(next)
+    } else {
+      const opening = FENCE.exec(line)
+      if (opening) fence = { marks: opening[1], word: opening[2].toLowerCase(), from: next }
+      else if (JSON_LINE.test(line)) blocks.push({ from, to: next, lang: "json" })
+      else if (JSON_OPEN.test(line)) json = from
+    }
+    from = next
+  }
+  // A reply still being written can end inside a block.
+  close(text.length)
+  return blocks
+}
+
+function colored(text: string, lang: Lang | null, until = performance.now() + COLOR_MS): Piece[] {
+  if (lang === "mixed" && colorable(text, lang)) {
+    const out: Piece[] = []
+    let at = 0
+    for (const block of blocksOf(text)) {
+      if (block.from > at) out.push({ text: text.slice(at, block.from) })
+      for (const piece of colored(text.slice(block.from, block.to), block.lang, until)) out.push(piece)
+      at = block.to
+    }
+    if (at < text.length) out.push({ text: text.slice(at) })
+    return out
+  }
+  const grammar = lang && colorable(text, lang) ? Prism.languages[lang] : undefined
   if (!grammar) return text ? [{ text }] : []
   const out: Piece[] = []
   const walk = (node: string | PrismToken | Array<string | PrismToken>, kind: Kind | undefined) => {
@@ -116,9 +174,8 @@ function colored(text: string, lang: Lang | null): Piece[] {
     else if (Array.isArray(node)) for (const child of node) walk(child, kind)
     else walk(node.content, kindOf(node) ?? kind)
   }
-  const started = performance.now()
   for (let from = 0; from < text.length; ) {
-    if (performance.now() - started > COLOR_MS) {
+    if (performance.now() > until) {
       out.push({ text: text.slice(from) })
       break
     }

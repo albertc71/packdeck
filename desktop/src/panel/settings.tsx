@@ -11,6 +11,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { PACKDECK_TOOLS_ID, type BuiltinPackStatus } from "../../../src/builtin-pack-contract"
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
+import { CodeView } from "./code/view"
 import { EDGE } from "./home-parts"
 import { harnessCapabilities, isUpdatablePack } from "./hub-shared"
 import { agentName } from "../../../src/harness-registry"
@@ -643,7 +644,7 @@ export function Settings() {
               </Button>
             </Setting>
             {state.fingerprints ? (
-              <pre className="fingerprints mx-3.5 mt-0 mb-3 max-h-80 overflow-auto rounded-[7px] bg-muted p-2.5 font-mono text-[11.5px] leading-normal whitespace-pre-wrap text-sidebar-foreground [overflow-wrap:anywhere]">{JSON.stringify(state.fingerprints, null, 2)}</pre>
+              <div className="fingerprints mx-3.5 mb-3"><CodeView text={JSON.stringify(state.fingerprints, null, 2)} lang="json" checkAs={null} /></div>
             ) : null}
           </Card>
         </section>

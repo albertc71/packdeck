@@ -957,12 +957,9 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                   <CopyButton key={result.stdout} text={result.stdout} label="Copy stdout" />
                 ) : null}
               </div>
-              <pre
-                data-testid="hook-stdout"
-                className="max-h-44 overflow-auto rounded bg-muted p-2.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]"
-              >
-                {result.stdout || "(empty)"}
-              </pre>
+              {result.stdout
+                ? <CodeView testId="hook-stdout" text={result.stdout} lang="mixed" checkAs={null} height="max-h-44" />
+                : <p data-testid="hook-stdout" className="font-mono text-xs text-muted-foreground">(empty)</p>}
             </div>
 
             <div className="flex flex-col gap-1">
@@ -972,12 +969,9 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                   <CopyButton key={result.stderr} text={result.stderr} label="Copy stderr" />
                 ) : null}
               </div>
-              <pre
-                data-testid="hook-stderr"
-                className="max-h-36 overflow-auto rounded bg-muted p-2.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]"
-              >
-                {result.stderr || "(empty)"}
-              </pre>
+              {result.stderr
+                ? <CodeView testId="hook-stderr" text={result.stderr} lang="mixed" checkAs={null} height="max-h-36" />
+                : <p data-testid="hook-stderr" className="font-mono text-xs text-muted-foreground">(empty)</p>}
             </div>
           </div>
 
