@@ -1,4 +1,5 @@
 import { startsProgram } from "../../src/ai-programs.ts";
+import type { ActiveSendSummary } from "../../src/panel-requests.ts";
 
 export function shellLimit(env: NodeJS.ProcessEnv): number {
   const text = env.PACKDECK_SHELL_TIMEOUT_MS ?? "";
@@ -11,14 +12,14 @@ export type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: fals
 // How many paths one report names at most; a report that full may have left some out.
 export const MAX_PENDING_PATHS = 64;
 // What the engine process sends: an answer to a request, whether a program its AI work started may still run,
-// or a debounced filesystem change notification from the live watcher.
+// running Sends and their waiting permission questions, or a debounced filesystem change notification from the live watcher.
 export type FsChangeEvent = { paths: string[]; at: number; limited?: boolean; warning?: string };
-export type EngineMessage = (Answer & { id: number }) | { programs: boolean } | { fsChanged: FsChangeEvent };
+export type EngineMessage = (Answer & { id: number }) | { programs: boolean } | { sends: ActiveSendSummary[] } | { fsChanged: FsChangeEvent };
 export type EngineRequest = { id: number; name: string; input: unknown } | { path: string | undefined } | { watch: boolean };
 
 // Both sides of the port must agree on what can run before the login shell answers.
 export function canSkipPath(name: string): boolean {
-  return name === "packdeck.snapshot" || name === "packdeck.draft.list";
+  return name === "packdeck.snapshot" || name === "packdeck.draft.list" || name === "packdeck.send.list";
 }
 
 // The engine process as the main process uses it; Electron's utility process is one.
@@ -32,7 +33,7 @@ export interface EngineProcess {
 // Requests that start work a quit must stop: a Send, a sign-in, the routes check, a link import, and a hook script test.
 const AI_STARTS = new Set(["packdeck.send", "packdeck.ask.send", "packdeck.plan.send", "packdeck.organize.send", "packdeck.account.connect", "packdeck.routes", "packdeck.draft.import", "packdeck.hook.test", "packdeck.hook.guardrail.verify"]);
 
-type Engine = { process: EngineProcess; pathReady: boolean; used: boolean; sent: Set<number>; programs: boolean; starts: Set<number> };
+type Engine = { process: EngineProcess; pathReady: boolean; used: boolean; sent: Set<number>; programs: boolean; starts: Set<number>; hasSends: boolean };
 
 // Whether a program the engine started for AI work may still run: the engine said one may, or a request that starts
 // one, as startsProgram says, is still unanswered, so the engine may have started a program it has not yet said runs.
@@ -51,6 +52,7 @@ export function createRequests(options: {
   quit: () => void;
   stopFailed: (message: string) => void;
   onFsChange?: (event: FsChangeEvent) => void;
+  onSends?: (sends: ActiveSendSummary[]) => void;
 }) {
   let worker: Engine | null = null;
   let env: NodeJS.ProcessEnv | undefined;
@@ -87,10 +89,15 @@ export function createRequests(options: {
 
   function start(): Engine {
     const child = options.fork(env ?? process.env, !!env);
-    const engine: Engine = { process: child, pathReady: !!env, used: false, sent: new Set(), programs: false, starts: new Set() };
+    const engine: Engine = { process: child, pathReady: !!env, used: false, sent: new Set(), programs: false, starts: new Set(), hasSends: false };
     child.on("message", (message) => {
       if ("programs" in message) {
         engine.programs = message.programs;
+        return;
+      }
+      if ("sends" in message) {
+        engine.hasSends = message.sends.length > 0;
+        options.onSends?.(message.sends);
         return;
       }
       if ("fsChanged" in message) {
@@ -102,7 +109,12 @@ export function createRequests(options: {
       settle(message.id, message);
     });
     child.on("exit", (code) => {
-      if (worker === engine) worker = null;
+      const current = worker === engine;
+      if (current) worker = null;
+      if (current && engine.hasSends) {
+        engine.hasSends = false;
+        options.onSends?.([]);
+      }
       const message = `The Packdeck engine stopped (exit code ${code}).`;
       if (mayRun(engine)) lost ??= message;
       // Requests still waiting for PATH belong to the next worker.
@@ -180,7 +192,7 @@ export function createRequests(options: {
       if (!quitting) {
         watch(false);
         const engine = worker;
-        // Before PATH, the engine can only have handled the two initial reads and has no AI work to stop.
+        // Before PATH, the engine can only have handled the initial path-free reads and has no AI work to stop.
         if (engine?.used && env) {
           const id = nextId++;
           // An answer that is not ok shows only while a program may still run: an engine that stopped with none

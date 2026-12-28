@@ -41,10 +41,13 @@ const suites = [
   { target: 'package', suite: 'e2e', exe: 'linux-unpacked/packdeck', pass: 'ok 6 - the packaged app carries every configured fuse' },
 ];
 
-// PACK-586: the offline boundary has no session bus, so the tray test alone may skip there for want of its tools.
-test('Linux accepts only the matching OS and source-only skips, and missing tools only for the tray test', () => {
+// The offline boundary has no session bus, so only the Linux tray tests may skip there for want of their tools.
+test('Linux accepts only the matching OS and source-only skips, and missing tools only for the tray tests', () => {
   const records = {
-    any: ['ok 41 - PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine # SKIP needs dbus-daemon and python3 with PyGObject'],
+    any: [
+      'ok 41 - PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine # SKIP needs dbus-daemon and python3 with PyGObject',
+      'ok 42 - staying in the tray tells of a waiting Antigravity permission question, lets the person answer, and reopening shows the running Send # SKIP needs dbus-daemon and python3 with PyGObject',
+    ],
     root: [
       'ok 587 - Ask can open the same private store during another Windows first-use setup # SKIP',
       'ok 588 - Ask history and capacity scans survive Windows first-use candidate cleanup # SKIP',
@@ -65,7 +68,8 @@ test('Linux accepts only the matching OS and source-only skips, and missing tool
       "ok 11 - a failed check takes the last library away, and a damaged copy or another home's is never shown # SKIP holds a built file of the unpacked app",
     ],
     never: [
-      'ok 42 - another desktop journey # SKIP needs dbus-daemon and python3 with PyGObject',
+      'ok 43 - another desktop journey # SKIP needs dbus-daemon and python3 with PyGObject',
+      'ok 44 - PACK-586 kept in the tray, another journey # SKIP needs dbus-daemon and python3 with PyGObject',
       "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
       'ok 847 - the CLI shows the destination without fetching and refuses any other one # SKIP the isolated worker is not built',
       'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP this computer refuses unprivileged user namespaces',
@@ -104,6 +108,7 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
     ],
     any: [
       'ok 41 - PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine # SKIP the tray test runs only on Linux',
+      'ok 42 - staying in the tray tells of a waiting Antigravity permission question, lets the person answer, and reopening shows the running Send # SKIP the tray test runs only on Linux',
       'ok 502 - a command record holding a file Packdeck did not write outlasts its command # SKIP the watcher runs only on macOS and Linux',
       "ok 274 - packdeck send exits with the unconfirmed-stop error when claude's process group cannot be ended # SKIP needs macOS or Linux",
       'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',
@@ -162,6 +167,8 @@ test('macOS accepts only its Windows-only, Linux-only, volume-case and source-on
       'ok 720 - the Windows job launcher skips on macOS # SKIP',
     ],
     any: [
+      'ok 41 - PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine # SKIP the tray test runs only on Linux',
+      'ok 42 - staying in the tray tells of a waiting Antigravity permission question, lets the person answer, and reopening shows the running Send # SKIP the tray test runs only on Linux',
       'ok 301 - accept exactly one bounded local contract and no built-in alias or script # SKIP runs only on Linux x64',
       'ok 605 - Linux account reads tolerate competing lock claims but not shared permissions # SKIP',
       'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP the Xvfb launcher runs only on Linux',

@@ -43,8 +43,8 @@ export function PanelSidebar() {
   const view = state.reader ? state.reader.from : shownView(state)
   const running = draftSending(state)
   // A Send stops at a permission question until it is answered, so the sidebar says so from every view.
-  const asks = running.some((id) => state.sending[id].permission)
-  const sendMark = asks ? "Asks you" : state.data?.liveReply !== "tab" && running.length ? "Sending" : ""
+  const asking = running.find((id) => state.sending[id].permission)
+  const sendMark = asking ? "Asks you" : state.data?.liveReply !== "tab" && running.length ? "Sending" : ""
   const here = agentReach(agents).reached
   const closed = agents.filter((agent) => !agent.paused && harnessCapabilities(agent).closed)
   const agentsLabel = [here.length ? `${count(here.length, "agent")} ready` : "", closed.length ? `${here.length ? closed.length : count(closed.length, "agent")} can't open: ${nameList(closed.map((agent) => agent.display))}` : ""].filter(Boolean).join(", ")
@@ -97,7 +97,7 @@ export function PanelSidebar() {
                     aria-current={view === id ? "page" : undefined}
                     tooltip={name}
                     data-focus-key={`nav:${id}`}
-                    onClick={() => (id === "studio" && state.data?.liveReply !== "tab" && running.length === 1 ? actions.openThread(running[0]) : actions.go(id))}
+                    onClick={() => (id === "studio" && asking ? actions.openThread(asking) : id === "studio" && state.data?.liveReply !== "tab" && running.length === 1 ? actions.openThread(running[0]) : actions.go(id))}
                   >
                     <Icon />
                     <span className={words}>{name}</span>

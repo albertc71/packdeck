@@ -24,6 +24,8 @@ NOTIFICATIONS = """<node><interface name="org.freedesktop.Notifications">
 <method name="CloseNotification"><arg type="u" direction="in"/></method>
 <method name="GetCapabilities"><arg type="as" direction="out"/></method>
 <method name="GetServerInformation"><arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/></method>
+<signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal>
+<signal name="NotificationClosed"><arg type="u"/><arg type="u"/></signal>
 </interface></node>"""
 ITEM = "org.kde.StatusNotifierItem"
 MENU = "com.canonical.dbusmenu"
@@ -52,8 +54,12 @@ def notified(_bus, _sender, _path, _interface, method, args, invocation):
         _app, _replaces, _icon, title, body, *_rest = args.unpack()
         notices.append({"title": title, "body": body})
         invocation.return_value(GLib.Variant("(u)", (len(notices),)))
+    elif method == "CloseNotification":
+        notice_id = args.unpack()[0]
+        bus.emit_signal(None, "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "NotificationClosed", GLib.Variant("(uu)", (notice_id, 3)))
+        invocation.return_value(None)
     elif method == "GetCapabilities":
-        invocation.return_value(GLib.Variant("(as)", (["body"],)))
+        invocation.return_value(GLib.Variant("(as)", (["body", "actions"],)))
     elif method == "GetServerInformation":
         invocation.return_value(GLib.Variant("(ssss)", ("stand-in", "packdeck", "1", "1.2")))
     else:
@@ -88,6 +94,15 @@ def answer(command):
         return len(items)
     if command["do"] == "notices":
         return notices
+    if command["do"] == "clickNotice":
+        notice_id = int(command.get("id", len(notices)))
+        bus.emit_signal(None, "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActionInvoked", GLib.Variant("(us)", (notice_id, "default")))
+        bus.flush_sync(None)
+        return True
+    if command["do"] == "tooltip":
+        owner, item = next(iter(items.items()))
+        tip = call(owner, item, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (ITEM, "ToolTip")))[0]
+        return tip[2] if isinstance(tip, (list, tuple)) and len(tip) >= 3 else str(tip)
     if command["do"] == "activate":
         owner, item = next(iter(items.items()))
         call(owner, item, ITEM, "Activate", GLib.Variant("(ii)", (0, 0)))

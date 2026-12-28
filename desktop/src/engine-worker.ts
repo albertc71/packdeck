@@ -110,7 +110,11 @@ if (port) {
     process.env,
     process.argv.includes("--path-ready"),
     () =>
-      createPanelRequests(engineFromEnv(process.env, undefined, packagedWorker(process.argv[2])), { memory, programs: (running) => port.postMessage({ programs: running }) }) as unknown as Handlers,
+      createPanelRequests(engineFromEnv(process.env, undefined, packagedWorker(process.argv[2])), {
+        memory,
+        programs: (running) => port.postMessage({ programs: running }),
+        sends: (active) => port.postMessage({ sends: active }),
+      }) as unknown as Handlers,
     {
       onFsChange: (event) => port.postMessage({ fsChanged: event }),
     },

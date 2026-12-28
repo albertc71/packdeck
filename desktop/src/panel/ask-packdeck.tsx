@@ -72,7 +72,7 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
   const { list, current, text, shown: asked, pasted, refused } = state.plan
   const sending = state.sending.plan
   const { updatePlan, refreshPlan } = actions
-  React.useEffect(() => { if (!sending) void refreshPlan() }, [refreshPlan])
+  React.useEffect(() => { void refreshPlan() }, [refreshPlan])
   React.useEffect(() => { if (asked) void actions.loadRoutes() }, [asked !== null])
   const locked = state.busy || Boolean(sending)
 
@@ -134,6 +134,7 @@ export function AskPackdeck({ docked = false }: { docked?: boolean }) {
         <Textarea aria-label="Your message" rows={3} placeholder="For example: switch off the Grok Build route" value={text} disabled={locked} onChange={(e) => updatePlan({ text: e.target.value, shown: null, pasted: "" })} />
       </label>
       <div><Button data-focus-key="show-plan" disabled={locked || !text.trim()} onClick={show}>Show request</Button></div>
+      {!asked && sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend("plan")} /> : null}
       {asked ? (
         <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-2">

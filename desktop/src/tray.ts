@@ -1,6 +1,9 @@
+import type { ActiveSendSummary } from "../../src/panel-requests.ts";
 import { createSnapshotHolder } from "../../src/snapshot-parts.ts";
 import path from "node:path";
 import { MAX_PENDING_PATHS, type Answer } from "./requests.ts";
+
+export type TraySend = ActiveSendSummary;
 
 export interface TrayProfile {
   name: string;
@@ -31,11 +34,13 @@ export type TraySwitch =
   | { kind: "use"; name: string; exclusive: true };
 
 // preview asks the window to show the switch's preview even where its own memory would skip it: the engine has found
-// that the profile is unconfirmed or changed. failed carries why the switch from the tray failed.
+// that the profile is unconfirmed or changed. failed carries why the switch from the tray failed. openSend brings the
+// window straight to a running Send or its waiting permission question.
 export type TrayCommand =
   | (TraySwitch & { preview?: true; notes?: string[] })
   | { kind: "confirmOff" }
-  | { kind: "failed"; message: string; notes?: string[] };
+  | { kind: "failed"; message: string; notes?: string[] }
+  | { kind: "openSend"; send: string; target: string; scope: TraySend["scope"] };
 
 // notes are what the engine said beside its answer, such as a file it left alone after an interrupted write; the window
 // shows them when it opens.
@@ -49,6 +54,22 @@ export function switchNotice(command: TraySwitch, report: { clashes: TrayClash[]
   return {
     title: `${command.name} is ${on ? "on" : "off"}`,
     body: [...clashes.map((clash) => `Clash: ${clash.name} is also in ${clash.profiles.filter((name) => name !== command.name).join(", ")}.`), ...report.effects, ...notes].join("\n"),
+  };
+}
+
+function compactText(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+// Shown outside the window when a Send pauses for a permission question: never carries the raw call detail, which the
+// person reads whole inside Packdeck before choosing.
+export function permissionNotice(send: TraySend): { title: string; body: string } {
+  const question = compactText(send.permission?.title ?? "Permission requested", 160);
+  const context = send.title && compactText(send.title, 80) !== question ? `${compactText(send.title, 80)}: ${question}` : question;
+  return {
+    title: `${send.label} asks for permission`,
+    body: `${context}\nOpen Packdeck to review and answer.`,
   };
 }
 
@@ -67,6 +88,7 @@ export interface TrayActions {
   toggleProfile: (name: string, nextEnabled: boolean) => void;
   useBinding: (profile: string, directory: string) => void;
   allProfilesOff: () => void;
+  openSend?: (send: TraySend) => void;
   showWindow: () => void;
   quit: () => void;
 }
@@ -85,7 +107,12 @@ export function changesTrayMenu(paths: string[]): boolean {
   return paths.length >= MAX_PENDING_PATHS || paths.some((file) => ["profiles.json", "bindings.json"].includes(path.basename(file)));
 }
 
-export function trayTooltip(snapshot: TraySnapshot | null): string {
+export function trayTooltip(snapshot: TraySnapshot | null, sends: readonly TraySend[] = []): string {
+  const waiting = sends.filter((item) => item.permission !== null);
+  if (waiting.length === 1) return `Packdeck — ${waiting[0].label} asks: ${compactText(waiting[0].permission!.title, 60)}`;
+  if (waiting.length > 1) return `Packdeck — ${waiting.length} Sends waiting for your answer`;
+  if (sends.length === 1) return `Packdeck — Sending to ${sends[0].label}`;
+  if (sends.length > 1) return `Packdeck — ${sends.length} Sends running`;
   if (!snapshot) return "Packdeck";
   const count = snapshot.profiles.filter((profile) => profile.on).length;
   return `Packdeck — ${activeLabel(count)}`;
@@ -94,15 +121,42 @@ export function trayTooltip(snapshot: TraySnapshot | null): string {
 export function buildTrayMenuTemplate(
   snapshot: TraySnapshot | null,
   actions: TrayActions,
+  sends: readonly TraySend[] = [],
 ): TrayMenuItem[] {
   const profiles = snapshot?.profiles ?? [];
   const bindings = snapshot?.bindings ?? [];
   const clashes = snapshot?.clashes ?? [];
   const activeCount = profiles.filter((profile) => profile.on).length;
-  const items: TrayMenuItem[] = [
+  const items: TrayMenuItem[] = [];
+
+  if (sends.length > 0) {
+    const waiting = sends.filter((item) => item.permission !== null);
+    const running = sends.filter((item) => item.permission === null);
+    for (const item of waiting) {
+      const question = compactText(item.permission!.title, 56);
+      const title = compactText(item.title, 80);
+      items.push({
+        label: escapeMenuLabel(`Answer ${item.label}: ${question}`),
+        ...(title ? { sublabel: title } : {}),
+        toolTip: title ? `${title} — ${compactText(item.permission!.title, 120)}` : compactText(item.permission!.title, 120),
+        click: () => actions.openSend?.(item),
+      });
+    }
+    for (const item of running) {
+      const title = compactText(item.title, 48);
+      items.push({
+        label: escapeMenuLabel(title ? `Sending to ${item.label}: ${title}` : `Sending to ${item.label}…`),
+        toolTip: "Open Packdeck to see this Send",
+        click: () => actions.openSend?.(item),
+      });
+    }
+    items.push({ type: "separator" });
+  }
+
+  items.push(
     { label: snapshot ? activeLabel(activeCount) : "Loading Packdeck…", enabled: false },
     { type: "separator" },
-  ];
+  );
 
   if (!profiles.length) {
     items.push({ label: snapshot ? "No profiles yet" : "Loading profiles…", enabled: false });
@@ -170,6 +224,13 @@ export interface TrayControllerHost {
   // Whether Packdeck rests in the tray with no window, so a switch asks the engine before it opens one.
   resting: () => boolean;
   switchQuietly: (command: TraySwitch) => Promise<QuietAnswer>;
+  // Whether the main window is currently visible to the person. Defaults to !resting().
+  windowVisible?: () => boolean;
+  // Whether Packdeck will keep running without a visible window (tray rest, macOS Dock, or minimized window) and should
+  // raise an OS notification for an unanswered permission question. Defaults to resting().
+  canNotify?: () => boolean;
+  // Shows an OS notification for a waiting permission question and may return a function that dismisses it.
+  notifyPermission?: (send: TraySend, notice: { title: string; body: string }, onClick: () => void) => (() => void) | void;
 }
 
 // While a window is open every tray switch goes through its own profile-switching handlers, so preview rules,
@@ -178,8 +239,28 @@ export interface TrayControllerHost {
 // else opens the window.
 export function createTrayController(host: TrayControllerHost) {
   let snapshot: TraySnapshot | null = null;
+  let sends: TraySend[] = [];
+  let quitting = false;
   const held = createSnapshotHolder<Partial<TraySnapshot>>();
   const pending: TrayCommand[] = [];
+  // Permission questions already announced while no window was visible, keyed by `${send}:${number}`, so closing a
+  // window after an unanswered question announces it once without repeating on later closes or updates.
+  const notified = new Set<string>();
+  const activeNotices = new Map<string, () => void>();
+
+  const dismissNotice = (key: string) => {
+    const dismiss = activeNotices.get(key);
+    if (!dismiss) return;
+    activeNotices.delete(key);
+    try { dismiss(); } catch { /* The desktop notification may already be closed. */ }
+  };
+
+  const dismissAllNotices = () => {
+    for (const key of [...activeNotices.keys()]) dismissNotice(key);
+  };
+
+  const isVisible = () => (host.windowVisible ? host.windowVisible() : !host.resting());
+  const mayNotify = () => !quitting && (host.canNotify ? host.canNotify() : host.resting());
 
   // False when the answer builds on a version the tray does not hold, so its own small state must be asked for.
   const updateSnapshot = (value: unknown): boolean => {
@@ -202,8 +283,59 @@ export function createTrayController(host: TrayControllerHost) {
   const open = (command: TrayCommand) => {
     host.showWindow();
     if (!host.sendIfReady(command)) {
+      if (command.kind === "openSend") {
+        // Keep only the latest navigation target if the user clicks a tray Send item or notification repeatedly before load.
+        for (let i = pending.length - 1; i >= 0; i--) {
+          if (pending[i].kind === "openSend") pending.splice(i, 1);
+        }
+      }
       pending.push(command);
     }
+  };
+
+  const openSend = (send: TraySend) => {
+    open({ kind: "openSend", send: send.send, target: send.target, scope: send.scope });
+  };
+
+  const syncNotifications = () => {
+    const currentKeys = new Set<string>();
+    for (const item of sends) {
+      if (item.permission) currentKeys.add(`${item.send}:${item.permission.number}`);
+    }
+    for (const key of [...activeNotices.keys()]) {
+      if (!currentKeys.has(key)) dismissNotice(key);
+    }
+    for (const key of [...notified]) {
+      if (!currentKeys.has(key)) notified.delete(key);
+    }
+    if (quitting || isVisible()) {
+      dismissAllNotices();
+      return;
+    }
+    if (!mayNotify()) return;
+    for (const item of sends) {
+      if (!item.permission) continue;
+      const key = `${item.send}:${item.permission.number}`;
+      if (notified.has(key)) continue;
+      notified.add(key);
+      const dismiss = host.notifyPermission?.(item, permissionNotice(item), () => openSend(item));
+      if (typeof dismiss === "function") activeNotices.set(key, dismiss);
+    }
+  };
+
+  const updateSends = (next: readonly TraySend[]): void => {
+    sends = [...next];
+    host.onMenuChange();
+    syncNotifications();
+  };
+
+  const windowVisibilityChanged = (): void => {
+    syncNotifications();
+  };
+
+  const beginQuit = (): void => {
+    quitting = true;
+    dismissAllNotices();
   };
 
   // One quiet switch at a time, in the order they were pressed.
@@ -231,18 +363,24 @@ export function createTrayController(host: TrayControllerHost) {
     allProfilesOff: () => {
       open({ kind: "confirmOff" });
     },
+    openSend,
     showWindow: () => host.showWindow(),
     quit: () => host.quit(),
   };
 
   return {
     actions,
+    openSend,
     updateSnapshot,
     updateState,
-    menuTemplate: () => buildTrayMenuTemplate(snapshot, actions),
-    tooltip: () => trayTooltip(snapshot),
+    updateSends,
+    windowVisibilityChanged,
+    beginQuit,
+    menuTemplate: () => buildTrayMenuTemplate(snapshot, actions, sends),
+    tooltip: () => trayTooltip(snapshot, sends),
     takePending: (): TrayCommand[] => pending.splice(0),
     get snapshot() { return snapshot; },
+    get sends(): readonly TraySend[] { return sends; },
   };
 }
 
