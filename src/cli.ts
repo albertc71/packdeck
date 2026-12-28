@@ -31,6 +31,9 @@ import { literal, unreadPackFileReason } from "./plugin-parts.ts";
 import { MOD_WARNING } from "./mod-words.ts";
 import { listedModWords, modWords } from "./mods.ts";
 import { packChoiceOption, previewPartNames, unchangedButPicked } from "./preview-part-names.ts";
+import type { DiffRow } from "./line-diff.ts";
+import type { UpdateReview } from "./update-review.ts";
+import { accessLine, CUT_WARNINGS, filesLine, partGroups, versionLine, warningPlace, warningsLine } from "./update-words.ts";
 import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
 import { couldNotOpen, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
@@ -347,6 +350,45 @@ function nameUnread(...reads: Array<(home: string) => { error?: string }>): void
   }
 }
 
+// Everything here comes from files someone else wrote, so no character of it may act on the terminal.
+function printUpdateReview(id: string, review: UpdateReview): void {
+  const line = (text: string) => console.log(visible(text));
+  line(`Update ${id}? Nothing was replaced.`);
+  const version = versionLine(review);
+  if (version) line(version);
+  for (const group of partGroups(review.parts)) {
+    line(`\n${group.title}. ${group.note}`);
+    for (const part of group.parts) {
+      line(`  ${part.label}`);
+      if (part.was !== undefined) line(`    was: ${part.was}`);
+      line(`    ${part.was !== undefined ? "now" : "runs"}: ${part.command}`);
+      if (part.refused) line(`    will not be switched on: ${part.refused}`);
+    }
+  }
+  for (const access of review.access) {
+    const { title, note } = accessLine(access);
+    line(`\n${title}. ${note}`);
+  }
+  if (review.warnings.length > 0) line(`\n${warningsLine(review.warnings)}`);
+  for (const warning of review.warnings) line(`  [${warning.severity}] ${warningPlace(warning) ? `${warningPlace(warning)}: ` : ""}${warning.message}`);
+  if (review.warningsCut) line(CUT_WARNINGS);
+  line(`\n${filesLine(review)}`);
+  for (const file of review.files) {
+    line(`  ${file.change} ${file.path}${file.note ? ` (${file.note})` : ""}`);
+    let last: DiffRow | undefined;
+    for (const row of file.rows ?? []) {
+      // Rows left out between two changes show as a jump in the line numbers.
+      if (last && ((row.left && last.left && row.left.n > last.left.n + 1) || (row.right && last.right && row.right.n > last.right.n + 1))) line("      ...");
+      if (row.kind === "same") line(`      ${row.right!.text}${row.left!.end !== row.right!.end ? `  [line ending was ${row.left!.end ?? "LF"}, now ${row.right!.end ?? "LF"}]` : ""}`);
+      else if (row.kind === "removed") line(`    - ${row.left!.text}`);
+      else line(`    + ${row.right!.text}`);
+      last = { kind: row.kind, left: row.left ?? last?.left, right: row.right ?? last?.right };
+    }
+    if (file.hidden) line(`      ${file.hidden} more changed lines are not shown`);
+  }
+  line(`\nTo replace these files, run: packdeck update ${id} --apply ${review.stamp}`);
+}
+
 function printUnreadPackFiles(items: readonly UnreadPackFile[], kind: "hook" | "server" | "command" | "agent"): void {
   for (const item of items) console.error(visible(`warning: ${item.packId}: ${unreadPackFileReason(item, [kind])}`));
 }
@@ -618,9 +660,20 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "update") {
-    if (rest.length !== 1) throw new PackdeckError("update needs one pack id", "INVALID_USAGE");
-    emit(await engine.update(rest[0]));
-    printModWarnings(engine.mods({ packId: rest[0] }).mods.map(listedModWords));
+    const id = required(rest[0], "update needs one pack id");
+    const [, option, approved] = rest;
+    if (rest.length > 1 && (option !== "--apply" || rest.length !== 3 || !SHA256_RE.test(approved))) {
+      throw new PackdeckError("usage: packdeck update <pack> [--apply <review-sha256>]", "INVALID_USAGE");
+    }
+    const result = await engine.update(id, approved);
+    // An error leaves stdout empty under --json, so a stale review is printed only for a person to read.
+    if (!asJson && result.review) printUpdateReview(id, result.review);
+    else if (!result.stale) emit(result);
+    if (!result.review) printModWarnings(engine.mods({ packId: id }).mods.map(listedModWords));
+    if (result.stale) {
+      const next = asJson ? `Run packdeck update ${id} for the new review` : "Read the changes above, then apply the new review";
+      throw new PackdeckError(`the pack or its source changed since that review; nothing was replaced. ${next}`, "CONFLICT");
+    }
     return;
   }
   if (command === "add") {

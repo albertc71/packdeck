@@ -25,6 +25,7 @@ import {
 import { ensureHome, loadPack, loadProfiles, loadTags, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
 import { stripAgentEnv } from "./agent-env.ts";
+import { updateAndApply } from "./apply-update.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { answer, fixture, githubAddress, githubCertificate, gitArchive, plainRepository, refList, runGit, serveRepository, stubNetwork } from "./local-git.ts";
@@ -673,7 +674,7 @@ test("a 0.3.0 marketplace pack updates, exports and recovers from the same entry
   runGit(repo, ["commit", "-qam", "Clarify the first step"]);
   pages[archive].body = gitArchive(repo, "zip");
   engine.setPackUpdates(true);
-  assert.equal((await engine.update(pack.id)).changed, true);
+  assert.equal((await updateAndApply(engine, pack.id)).changed, true);
   assert.equal(legacyExport, `${catalog}#tools-a`);
   assert.equal(engine.exportProfiles().bundle.packs[0].source, legacyExport);
 
@@ -2975,7 +2976,7 @@ test("updating an existing pack skips unresolvable members of off imported profi
     fs.writeFileSync(path.join(updateDir, "shared", "SKILL.md"), "---\nname: shared\ndescription: v2\n---\n# shared\n");
     fs.mkdirSync(path.join(updateDir, "brought-by-update"), { recursive: true });
     fs.writeFileSync(path.join(updateDir, "brought-by-update", "SKILL.md"), "---\nname: brought-by-update\ndescription: new\n---\n# new\n");
-    const updated = await env.engine.update("update-pack");
+    const updated = await updateAndApply(env.engine, "update-pack");
     assert.equal(updated.changed, true);
 
     // Pre-create a pack whose id matches the imported profile's missing pack reference and verify addPack refuses the clash.
