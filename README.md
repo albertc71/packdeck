@@ -13,19 +13,29 @@ There are screenshots of the main features under [What it does](#what-it-does).
 ## Requirements
 
 - Windows, macOS or Linux
-- [Node.js](https://nodejs.org/) 22.18 or newer, which runs Packdeck's TypeScript files directly, and the npm that comes with it. On a Windows PC that limits PowerShell, use Node.js 26.1 or newer; [Windows PCs that limit PowerShell](docs/agent-commands.md#windows-pcs-that-limit-powershell) says why
+- Only to [run from source](#run-from-source): [Node.js](https://nodejs.org/) 22.18 or newer, which runs Packdeck's TypeScript files directly, and the npm that comes with it. On a Windows PC that limits PowerShell, use Node.js 26.1 or newer; [Windows PCs that limit PowerShell](docs/agent-commands.md#windows-pcs-that-limit-powershell) says why
 - [Git](https://git-scm.com/)
 
 ## Quick start
 
-Get the source:
+Download the desktop app from the [latest release](https://github.com/albertc71/packdeck/releases/latest) on GitHub:
+
+- **Windows x64:** `Packdeck-Setup-<version>.exe` installs it, and `Packdeck-<version>-win.zip` runs without installing. See [Windows x64 downloads](#windows-x64-downloads).
+- **Mac with Apple silicon:** `Packdeck-<version>-arm64.dmg`. See [Install the app on a Mac](#install-the-app-on-a-mac).
+- **Linux x64:** `packdeck-desktop_<version>_amd64.deb` for Debian and Ubuntu, or `Packdeck-<version>.AppImage`. The release notes say what each needs.
+
+To get the `packdeck` command without Node.js or a clone of this repository, open **Settings → Advanced → Command line** in the app and press **Install command**. It installs or removes a small `packdeck` launcher for your user account, which runs the desktop app in its headless `--cli` mode. On Windows it also adds the launcher's folder to your user PATH; new terminals are sure to find it once you sign in to Windows again. On macOS and Linux the app shows the line to add if that folder is not on your PATH. Electron's `runAsNode` fuse stays off. [The packdeck command](#the-packdeck-command) lists what to run next; skip its two `npm` lines, which are for a clone.
+
+### Run from source
+
+Use this on a system with no download, such as a Mac with an Intel chip, or to work on Packdeck. Get the source:
 
 ```text
 git clone https://github.com/albertc71/packdeck.git
 cd packdeck
 ```
 
-### The packdeck command
+#### The packdeck command
 
 ```text
 npm ci --omit=dev                           # installs the SVG and TOML readers for the command
@@ -40,7 +50,7 @@ packdeck restore                            # restores agent settings; reports e
 
 If you ran `npm link` in an earlier copy, run it again so the command starts faster.
 
-### The desktop app
+#### The desktop app
 
 ```text
 cd desktop
@@ -48,11 +58,11 @@ npm install
 npm start
 ```
 
-The app and the command share one library, so a profile you make in one shows up in the other. If you want the `packdeck` command without Node.js or a clone of this repository, open **Settings → Advanced → Command line** in the app. It installs or removes a small `packdeck` launcher for your user account, which runs the desktop app in its headless `--cli` mode. On Windows it also adds the launcher's folder to your user PATH; new terminals are sure to find it once you sign in to Windows again. Electron's `runAsNode` fuse stays off. [desktop/README.md](desktop/README.md) explains how to build the installers and the Windows ZIP.
+The app and the command share one library, so a profile you make in one shows up in the other. [desktop/README.md](desktop/README.md) explains how to build the installers and the Windows ZIP.
 
 ### Windows x64 downloads
 
-Use the NSIS installer, or extract the whole of `Packdeck-<version>-win.zip` to a folder and open `Packdeck.exe` there without installing. Keep the other files beside the executable. Both carry Node.js's own signed `node.exe`, which runs agent commands, so you need not install Node.js. The ZIP uses the same user-profile data, `~/.packdeck` library and agent settings as the installed app, so your data does not travel with it. Unsigned builds can trigger SmartScreen warnings, and Smart App Control can block them.
+Use the NSIS installer, or extract the whole of `Packdeck-<version>-win.zip` to a folder and open `Packdeck.exe` there without installing. Keep the other files beside the executable. You need not install Node.js for either; releases after 0.3.0 carry Node.js's own signed `node.exe`, which runs agent commands. The ZIP uses the same user-profile data, `~/.packdeck` library and agent settings as the installed app, so your data does not travel with it. Unsigned builds can trigger SmartScreen warnings, and Smart App Control can block them.
 
 ### Install the app on a Mac
 
@@ -744,7 +754,7 @@ When you add or update a pack, Packdeck skips a `plugin.json` that is a link or 
 
 - You cannot add the same pack from a different branch.
 - Adding the same pack again with `--skills` reads those folders from the copy already on this computer. It is refused if a profile still holds a skill those folders drop. It is also refused if they bring a second, different copy of a skill a profile holds by name, no longer have that skill at the path the profile recorded, or leave out the held skill's folder and bring a different skill of the same name from another folder.
-- You cannot give a profile two skills with the same name, or with names that differ only in letter case. If one appears later in a folder the profile holds whole, each agent loads the first of the two (see [Profiles](#profiles)). If two profiles that are on hold the same name, `status` names both profiles.
+- You cannot give a profile two skills with the same name, or with names that differ only in letter case. If one appears later in a folder the profile holds whole, each agent loads the first of the two (see [Home and your profiles](#home-and-your-profiles)). If two profiles that are on hold the same name, `status` names both profiles.
 
 ### Updating a pack
 
