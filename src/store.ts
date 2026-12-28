@@ -8,6 +8,7 @@ import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bind
 import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
+import { returnPlace, withSkillsBack } from "./returned-skills.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
@@ -1512,75 +1513,24 @@ export function skillRealFolder(skill: SkillRecord): string {
   try { return realPath(named); } catch { return named; }
 }
 
-// A switch moves a whole folder but not what its links lead to. Scan it as Apply will find it, including any skills
-// reached through those links, without putting it back during review.
-function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[], onDisk: SkillRecord[], readAt: NonNullable<DiscoverOptions["readAt"]>): SkillRecord[] {
-  const folder = path.resolve(root.path);
-  // Where a folder inside a moved one is once that is back.
-  const returnedTo = (real: string): string | undefined => {
-    const moved = back.find((entry) => !entry.isSymlink && insideSource(real, entry.quarantinePath));
-    return moved && path.join(moved.originalPath, path.relative(moved.quarantinePath, real));
-  };
-  // A skill switched on again can already stand there, and Apply's scan reads that folder and the moved one as one.
-  const standing = (real: string): string | undefined => {
-    const at = returnedTo(real);
-    try { return at && fs.realpathSync(at); } catch { return undefined; }
-  };
-  const returning = back.flatMap((entry): SkillRecord[] => {
-    // The folder can be spelled in other capitals than when the skill was moved, and its scan uses the folder's own.
-    const start = entry.originalPath.slice(0, folder.length);
-    const rest = entry.originalPath.slice(folder.length);
-    if (!rest.startsWith(path.sep) || (start !== folder && !sameFolderSpelledPlainly(start, folder))) return [];
-    const place = folder + rest;
-    const source = entry.isSymlink ? readAt(entry.symlinkTarget!) : entry.quarantinePath;
-    // The scan Apply makes reaches this folder from the skills folder, so a link back to a folder on the way leads nowhere new.
-    const entered: string[] = [];
-    // A relative link in the moved folder starts from the capitals it was moved under, which realpathSync keeps.
-    for (const from of new Set([place, entry.originalPath])) {
-      for (let above = path.dirname(from); above.length >= folder.length; above = path.dirname(above)) {
-        try { entered.push(fs.realpathSync(readAt(above))); } catch { /* A folder that is not there cannot be linked to. */ }
-      }
-    }
-    return discoverSkills(source, entry.packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
-      keepUnreadable: true,
-      place,
-      readAt,
-      entered,
-      sameAs: standing,
-      knownName: (relativePath) => (relativePath === "." ? entry.name : undefined),
-    }).map((skill) => ({
-      ...skill,
-      relativePath: path.relative(folder, skill.directory).split(path.sep).join("/"),
-      ...(entry.isSymlink && !skill.symlinkTarget ? { symlinkTarget: path.join(source, path.relative(place, skill.directory)) } : {}),
-    }));
-  });
-  // A scan lists a folder it reaches by two names once, by the name it meets first: names in order, and a folder's own
-  // skill before those inside it, which the lowest character in place of "/" gives.
-  const met = ({ relativePath }: SkillRecord) => relativePath!.replaceAll("/", "\0");
-  const listed = new Map<string, SkillRecord>();
-  for (const skill of [...onDisk, ...returning].sort((left, right) => (met(left) < met(right) ? -1 : met(left) > met(right) ? 1 : 0))) {
-    // The same folder can be reached through a link into quarantine and directly at its restored path. Both must
-    // compare as the restored folder, here and when Apply checks the review against the installed skills.
-    if (skill.symlinkTarget) skill.symlinkTarget = returnedTo(skill.symlinkTarget) ?? skill.symlinkTarget;
-    const real = skillRealFolder(skill);
-    if (!listed.has(real)) listed.set(real, skill);
-  }
-  return [...listed.values()];
+// The names of moved skills by the relativePath each returns to in that folder.
+function returningNames(root: string, back: QuarantineEntry[]): Map<string, string> {
+  return new Map(back.map((entry) => [path.relative(root, returnPlace(entry, root)).split(path.sep).join("/"), entry.name]));
 }
 
+// back lists moved skills to read as if they were in place again, for a review of a change that puts them there.
 export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "knownName" | "unopened">, back: QuarantineEntry[] = []): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const harnesses = root.harnesses ?? harnessesForRoot(root.id);
-  const readAt = back.length ? linksBefore(back) : undefined;
-  const found = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
+  const returning = back.length ? returningNames(root.path, back) : undefined;
+  const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
     rootId: root.id,
     systemRoot: root.system,
     harnesses,
     keepUnreadable: true,
-    readAt,
     ...scan,
+    ...(returning ? { view: withSkillsBack(back, root.path), knownName: (relativePath) => returning.get(relativePath) ?? scan?.knownName?.(relativePath) } : {}),
   });
-  const onDisk = readAt ? withReturned(root, back, found, readAt) : found;
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
   const ledTo = linksBefore(quarantine);
   const quarantinedForRoot: SkillRecord[] = quarantine
