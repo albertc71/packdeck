@@ -476,8 +476,10 @@ export function dropHidden(place: string): void {
   fs.rmSync(folder, { recursive: true });
 }
 
-// Takes away all that is beside a place, also what cannot be looked into.
 export function clearBeside(place: string): void {
-  openAll(path.dirname(place));
-  for (const name of fs.readdirSync(path.dirname(place))) fs.rmSync(path.join(path.dirname(place), name), { recursive: true });
+  const folder = path.dirname(place);
+  // Restore prunes empty parents on Windows, where there is no closed folder to keep for the next move.
+  if (!fs.lstatSync(folder, { throwIfNoEntry: false })) return;
+  openAll(folder);
+  for (const name of fs.readdirSync(folder)) fs.rmSync(path.join(folder, name), { recursive: true });
 }
