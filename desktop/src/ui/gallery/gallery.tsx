@@ -249,7 +249,9 @@ function Showcase() {
           <Switch aria-label="On" defaultChecked />
           <Switch aria-label="Off" />
           <Switch aria-label="Allowed, not active" idle defaultChecked />
-          <Switch aria-label="Disabled" disabled />
+          <Switch aria-label="On, disabled" defaultChecked disabled />
+          <Switch aria-label="Off, disabled" disabled />
+          <Switch aria-label="Allowed, not active, disabled" idle defaultChecked disabled />
         </Row>
       </Section>
 

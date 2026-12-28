@@ -1,9 +1,10 @@
-// Checks the design system's Packdeck changes in the built gallery (npm run test:ui), from the approved plan
-// for adopting shadcn/ui and the one for the calm look: the slim sidebar stays in the window at the 760 px minimum with
-// a name under each icon and collapses to an icon rail, Input and Textarea keep 14 px text there, a switch shows its
-// three states apart, quiet controls show on every fill, the control under the keyboard has the look's ring, scroll bars
-// are thin, the bundled Geist font loads, and nothing the design system needs is packed into the installer. It needs no
-// engine, so it is also the check of these on Windows and macOS.
+// Checks the design system's Packdeck changes in the built gallery (npm run test:ui), from the approved plan for
+// adopting shadcn/ui and the one for the calm look: the slim sidebar stays in the window at the 760 px minimum
+// with a name under each icon and collapses to an icon rail, Input and Textarea keep 14 px text there, a switch
+// shows its three states apart, also disabled and with a high contrast theme, quiet controls show on every fill,
+// the control under the keyboard has the look's ring, scroll bars are thin, the bundled Geist font loads, and
+// nothing the design system needs is packed into the installer. It needs no engine, so it is also the check of
+// these on Windows and macOS.
 import { offlineArgs } from "../platform/offline.ts";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -111,7 +112,8 @@ test("Input and Textarea keep 14 px text at the 760 px minimum", async () => {
   assert.deepEqual(sizes, ["14px", "14px"]);
 });
 
-// Reads one switch as it is drawn in one theme, once its fades have ended. `edge` is the ring drawn inside the track.
+// Reads one switch as it is drawn in one theme, once its fades have ended. `edge` is the ring drawn inside the track, or
+// the border that takes its place with a high contrast theme, and `gaps` the room above, below and beside the knob.
 function drawnSwitch(theme: string, label: string) {
   return page.evaluate(async ([theme, label]) => {
     const column = document.querySelector(`[data-theme=${theme}]`)!;
@@ -120,13 +122,13 @@ function drawnSwitch(theme: string, label: string) {
     await Promise.all([track, thumb].flatMap((element) => element.getAnimations({ subtree: true })).map((animation) => animation.finished.catch(() => undefined)));
     const [box, knob, press] = [track.getBoundingClientRect(), thumb.getBoundingClientRect(), getComputedStyle(track, "::before")];
     const style = getComputedStyle(track);
-    const clear = "rgba(0, 0, 0, 0)";
     return {
       size: [box.width, box.height],
       press: [parseFloat(press.width), parseFloat(press.height)],
       knob: knob.left + knob.width / 2 < box.left + box.width / 2 ? "left" : "right",
-      fill: style.backgroundColor === clear ? "none" : style.backgroundColor,
-      edge: style.boxShadow.match(/(rgb\([^)]*\)) 0px 0px 0px 1\.5px inset/)?.[1] ?? "none",
+      gaps: [knob.top - box.top, box.bottom - knob.bottom, Math.min(knob.left - box.left, box.right - knob.right)],
+      fill: /^rgba.*, 0\)$/.test(style.backgroundColor) ? "none" : style.backgroundColor,
+      edge: style.boxShadow.match(/(rgb\([^)]*\)) 0px 0px 0px 1\.5px inset/)?.[1] ?? (style.borderTopWidth === "0px" ? "none" : style.borderTopColor),
       thumb: getComputedStyle(thumb).backgroundColor,
       rim: getComputedStyle(thumb).boxShadow.match(/(rgb\([^)]*\)) 0px 0px 0px 1px/)?.[1],
       behind: getComputedStyle(column).backgroundColor,
@@ -148,7 +150,7 @@ function contrast(a: string, b: string) {
 test("a switch shows on, allowed but not active, and off apart in both themes, large enough to press and to see, and flips on a click", async () => {
   const colours = { light: { on: "rgb(61, 154, 104)", outline: "rgb(139, 139, 150)" }, dark: { on: "rgb(74, 168, 119)", outline: "rgb(125, 125, 136)" } };
   for (const [theme, { on, outline }] of Object.entries(colours)) {
-    const states = { "On": { knob: "right", fill: on, edge: "none", thumb: "rgb(255, 255, 255)" }, "Allowed, not active": { knob: "right", fill: "none", edge: outline, thumb: outline }, "Off": { knob: "left", fill: "none", edge: outline, thumb: outline } };
+    const states = { "On": { knob: "right", gaps: [3, 3, 3], fill: on, edge: "none", thumb: "rgb(255, 255, 255)" }, "Allowed, not active": { knob: "right", gaps: [5, 5, 5], fill: "none", edge: outline, thumb: outline }, "Off": { knob: "left", gaps: [5, 5, 5], fill: "none", edge: outline, thumb: outline } };
     for (const [label, look] of Object.entries(states)) {
       const { size, press, behind, rim, ...drawn } = await drawnSwitch(theme, label);
       assert.deepEqual(drawn, look, `${label} in ${theme}`);
@@ -158,6 +160,8 @@ test("a switch shows on, allowed but not active, and off apart in both themes, l
       assert.ok(against >= 3, `${label} in ${theme} is ${against.toFixed(2)}:1`);
       const knob = contrast(drawn.thumb, rim ?? (look.fill === "none" ? behind : look.fill));
       assert.ok(knob >= 3, `the knob of ${label} in ${theme} is ${knob.toFixed(2)}:1`);
+      const { knob: at, gaps, fill, edge, thumb } = await drawnSwitch(theme, `${label}, disabled`);
+      assert.deepEqual({ knob: at, gaps, fill, edge, thumb }, look, `${label}, disabled in ${theme}`);
     }
   }
   const off = page.locator("[data-theme=light] [data-slot=switch][aria-label=Off]");
@@ -166,6 +170,37 @@ test("a switch shows on, allowed but not active, and off apart in both themes, l
   await off.click();
   assert.equal(await off.getAttribute("aria-checked"), "true");
   await off.click();
+});
+
+// The calm look plan keeps the three switch states apart, and its review found them one empty outline with a high contrast
+// theme, which draws every colour but the system's own as the page's.
+test("a switch shows on, allowed but not active, and off apart with a high contrast theme, also disabled", async () => {
+  try {
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme, forcedColors: "active" });
+      const [on, onKnob, line, gray, behind] = await page.evaluate(() => ["Highlight", "HighlightText", "ButtonText", "GrayText", "Canvas"].map((name) => {
+        const swatch = document.body.appendChild(document.createElement("i"));
+        swatch.style.color = name;
+        const { color } = getComputedStyle(swatch);
+        swatch.remove();
+        return color;
+      }));
+      const looks = {
+        "On": { knob: "right", gaps: [3, 3, 3], fill: on, edge: line, thumb: onKnob },
+        "Allowed, not active": { knob: "right", gaps: [5, 5, 5], fill: "none", edge: line, thumb: line },
+        "Off": { knob: "left", gaps: [5, 5, 5], fill: "none", edge: line, thumb: line },
+        "On, disabled": { knob: "right", gaps: [3, 3, 3], fill: gray, edge: gray, thumb: behind },
+        "Allowed, not active, disabled": { knob: "right", gaps: [5, 5, 5], fill: "none", edge: gray, thumb: gray },
+        "Off, disabled": { knob: "left", gaps: [5, 5, 5], fill: "none", edge: gray, thumb: gray },
+      };
+      for (const [label, look] of Object.entries(looks)) {
+        const { knob, gaps, fill, edge, thumb } = await drawnSwitch("light", label);
+        assert.deepEqual({ knob, gaps, fill, edge, thumb }, look, `${label} with a ${colorScheme} high contrast theme`);
+      }
+    }
+  } finally {
+    await page.emulateMedia({ colorScheme: null, forcedColors: null });
+  }
 });
 
 // The calm look sets buttons and fields apart by a tint, not a line, and its review found them gone on tinted panels and
