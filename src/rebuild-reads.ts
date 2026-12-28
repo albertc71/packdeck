@@ -32,9 +32,9 @@ const PACKDECK_FILES = [
 ];
 
 // crew says whether the crew reader is on: it reads the person's own .claude and .agents folders wherever the
-// environment points Packdeck. checked holds the hook and agent folders of agents the person added. scripts, markers,
-// programLookups and shells come from the hooks in the agents' settings, and searchPath holds the folders of PATH. slugs
-// names the plugins of the profiles that are on.
+// environment points Packdeck. checked holds the hook and agent folders of agents the person added. scripts, markers
+// and shells come from settings hooks. programLookups includes the programs pinned in published copies, even outside
+// the current searchPath. slugs names the plugins of the profiles that are on.
 export function rebuildReads(
   homes: Homes,
   { crew = false, checked = [], scripts = [], markers = [], programLookups = [], shells = [], searchPath = [], slugs = [] }:

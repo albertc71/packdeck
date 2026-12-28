@@ -278,7 +278,7 @@ const defaultFileWatch: FileWatchApi = {
 };
 
 // The list for the homes the engine reads: the environment's, the person's own skill folders and those of added agents.
-export function readsForWatchEnv(env: NodeJS.ProcessEnv): RebuildReads {
+export function readsForWatchEnv(env: NodeJS.ProcessEnv, comparedPrograms?: ReadonlySet<string>): RebuildReads {
   let homes = homesFromEnv(env);
   try {
     homes = withCustomSkillRoots(homes, loadSettings(homes.packdeck).customSkillRoots ?? []);
@@ -295,6 +295,7 @@ export function readsForWatchEnv(env: NodeJS.ProcessEnv): RebuildReads {
   try {
     hooks = whileShowing(() => hookReads(homes, homes.packdeck));
   } catch { /* The engine answers with the reason, and the file that would fix it is on the list by its own name. */ }
+  if (comparedPrograms?.size) hooks.programLookups = [...new Set([...(hooks.programLookups ?? []), ...comparedPrograms])];
   let slugs: string[] = [];
   try {
     slugs = loadProfiles(homes.packdeck).filter(({ on }) => on).map(({ name }) => pluginSlug(name));

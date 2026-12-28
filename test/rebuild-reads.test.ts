@@ -11,10 +11,10 @@ import { createLiveWatcher, readsForWatchEnv, type LiveWatcherOptions } from "..
 import { createLastRead } from "../desktop/src/last-read.ts";
 import { comparableHookIdentity } from "../src/dedupe.ts";
 import { engineFromEnv } from "../src/engine.ts";
-import { createPanelRequests } from "../src/panel-requests.ts";
+import { createPanelRequests, createSnapshotMemory } from "../src/panel-requests.ts";
 import { MANIFESTS } from "../src/plugin-parts.ts";
 import { claudeServersDigest, type RebuildReads } from "../src/rebuild-reads.ts";
-import { writeExecutableStandIn } from "./executable-stand-in.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -293,6 +293,44 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
     assert.deepEqual([home, path.dirname(kimi)].filter((folder) => listed.has(folder) || glanced.has(folder)), [], `folders that hold more than an agent's own: ${layout}`);
   }
   assert.deepEqual([...all].filter((entry) => !read.has(entry)), [], "on the list, and read in no layout");
+});
+
+// A published plugin pins the program it found at switch time, even after the folder leaves PATH (docs/plugin-parts.md).
+test("a refresh accounts for the program pinned before PATH changed without following it", (t) => {
+  const home = scratchFolder(t, "packdeck-pinned-");
+  liveIn(t, home);
+  const old = writeExecutableStandIn(path.join(home, "old bin"), "guard");
+  const current = writeExecutableStandIn(path.join(home, "new bin"), "guard");
+  const source = path.join(home, "checks");
+  put(path.join(home, ".claude", "settings.json"), "{}");
+  put(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "checks", version: "1.0.0" }));
+  put(path.join(source, "hooks", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "guard --strict" }] }] } }));
+  const env = () => ({ PATH: process.env.PATH, HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0" });
+  const search = (program: string) => scopeExecutableSearch([path.dirname(program), process.env.PATH].join(path.delimiter));
+  const restore = search(old);
+  try {
+    const requests = createPanelRequests(engineFromEnv(env()));
+    const { id } = requests["packdeck.add"]({ source, folders: [] });
+    const [hook] = requests["packdeck.hooks.list"]({ sourceKind: "library" });
+    requests["packdeck.part.allow"]({ id: hook.id, hash: hook.approvalHash! });
+    requests["packdeck.profile.create"]({ name: "Daily" });
+    requests["packdeck.profile.add"]({ name: "Daily", pack: id });
+    requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  } finally { restore(); }
+
+  t.after(search(current));
+  const memory = createSnapshotMemory();
+  const reopened = createPanelRequests(engineFromEnv(env()), { memory });
+  const { seen, opened, listed, glanced } = traced(() => {
+    for (const name of REFRESH) reopened[name]({} as never);
+    reopened["packdeck.doctor"]({ folders: false });
+  });
+  const lookup = process.platform === "win32" ? old : path.dirname(old);
+  assert.ok(seen.has(lookup), lookup);
+  assert.ok(!opened.has(old) && !listed.has(path.dirname(old)) && !glanced.has(path.dirname(old)));
+  const list = readsForWatchEnv(env(), memory.reads.programLookups);
+  assert.deepEqual(list.unfollowed.filter((entry) => inside(entry.path, path.dirname(old))).map(({ path, itself }) => ({ path, itself })), [{ path: lookup, itself: true }]);
+  assert.deepEqual([...list.files, ...list.scripts, ...list.markers, ...list.folders].filter((file) => inside(file, path.dirname(old))), []);
 });
 
 // A zero timeout rules out the hook before launch inspection. The program is outside the refresh inventory even

@@ -283,7 +283,7 @@ function sameRealPath(left: string | null, right: string | null): boolean {
 
 type RootScan = { items: DedupeItem[]; warnings: DedupeWarning[]; grokCompat: GrokCompatState };
 type FolderHash = { files: string; sha256: string };
-type SharedReads = { scans: Map<string, RootScan>; last: Map<string, FolderHash>; next: Map<string, FolderHash> };
+type SharedReads = { scans: Map<string, RootScan>; last: Map<string, FolderHash>; next: Map<string, FolderHash>; programLookups: Set<string> };
 let sharedReads: SharedReads | null = null;
 
 // For showing the library only. One rebuild asks for the same scan for hooks, tool servers and the duplicate check, so
@@ -292,12 +292,15 @@ let sharedReads: SharedReads | null = null;
 // write has createSwitchReads.
 export function createSharedReads() {
   let hashes = new Map<string, FolderHash>();
+  const programLookups = new Set<string>();
   return {
+    programLookups,
     // work is synchronous, so nothing else in this process runs while the reads are shared.
     // partial is for work that does not meet every folder: what it did not meet stays for the next whole rebuild.
     during<T>(work: () => T, { partial = false }: { partial?: boolean } = {}): T {
       const outer = sharedReads;
-      const reads: SharedReads = { scans: new Map(), last: hashes, next: new Map() };
+      if (!partial) programLookups.clear();
+      const reads: SharedReads = { scans: new Map(), last: hashes, next: new Map(), programLookups };
       sharedReads = reads;
       try {
         const result = whileShowing(work);
@@ -309,6 +312,7 @@ export function createSharedReads() {
       }
     },
     forget(): void {
+      programLookups.clear();
       hashes = new Map();
     },
   };
@@ -650,6 +654,9 @@ function normalizeProgramPath(token: string): string {
   const resolved = !token.includes("/") && !token.includes("\\") ? installedAt(token) : null;
   const program = resolved ?? token;
   const lookup = programLookup(program);
+  // A published hook can pin a program no longer on PATH. Record the lookup while comparing the copy, so the
+  // watcher need not open every plugin and skill again just to account for metadata it never follows.
+  if (lookup) sharedReads?.programLookups.add(lookup);
   if (process.platform === "win32") {
     const spelled = program.replaceAll("\\", "/");
     if (!lookup) return spelled;
