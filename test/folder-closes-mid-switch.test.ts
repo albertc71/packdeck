@@ -437,8 +437,10 @@ test("a yes for a hook that is refused because an agent's folder closed or empti
     const { refused, said } = watching(t, { home, beforeWrites: (hook) => { onWrite = hook; } }, () => allow().effects, ({ place }) => {
       if (place === moment) reopen ??= ways[how](at);
     });
+    const put = how === "cannot be opened" ? [] : [...filesOf(home).keys()].filter((file) => inside(file, [folder]));
     reopen?.();
     assert.ok(refused && said.includes(at), `${label}: ${said}`);
+    assert.deepEqual(put, [], `${label}, nothing is written there: ${said}`);
     const files = filesOf(home);
     // Each copy of a plugin the refused yes left in Grok's folder. Under the name it was staged by, Grok Build does not load it.
     const left = new Set([...files].flatMap(([file, text]) => before.get(file) === text ? [] : /^\.grok\/plugins\/[^/]+/.exec(file)?.[0] ?? []));
