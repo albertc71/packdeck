@@ -531,6 +531,210 @@ for (const change of ["a profile rename after withdrawal", "a change beside the 
   });
 }
 
+// Intent: when a pack's hook changed since its yes and an active profile's plugin for Claude Code or Grok Build still
+// holds the old hook, packdeck hooks marks a matching personal hook as running twice for the exact agents loading both,
+// agreeing with packdeck dedupe --check (and avoiding a false positive when the personal hook matches the edited library
+// script instead of the old plugin copy).
+test("bounded check: after a pack's hook changes, Claude Code and Grok Build mark a personal hook as running twice iff that agent loads both the old plugin hook and the matching personal hook (96 combinations)", (t) => {
+  const old = "process.exit(0);\n", edited = "process.exit(1);\n", other = "process.exit(2);\n";
+  const scripts = { old, edited, other } as const;
+  let checked = 0;
+  for (const packChange of ["edited-script", "changed-sibling"] as const) {
+    const { home, homes, panel, add, allowAll, profileOn, list, reported } = open(t);
+    add("guard", [{ matcher: "Bash", command: `node "${ROOT}/scripts/guard.mjs"` }], { "scripts/guard.mjs": old });
+    allowAll();
+    profileOn();
+    const [part] = list("library");
+    if (packChange === "edited-script") write(path.join(part.pluginRoot!, "scripts", "guard.mjs"), edited);
+    else write(path.join(part.pluginRoot!, "scripts", "options.json"), "{}\n");
+    assert.notEqual(list("library")[0].approvalHash, part.approvalHash);
+    const claudeSettings = path.join(homes.claude, "settings.json");
+    const grokConfig = path.join(homes.grok, "config.toml");
+    const baseClaude = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as Record<string, unknown>;
+    const own = path.join(home, "guard.mjs");
+    const command = process.platform === "win32" ? `node "${own}"` : "node ~/guard.mjs";
+    for (const grokPlugin of ["enabled", "disabled"] as const) for (const grokCompat of [true, false]) {
+      for (const owner of ["claude", "grok"] as const) for (const personalScript of ["old", "edited", "other"] as const) for (const matcher of ["Bash", "Read"] as const) {
+        write(own, scripts[personalScript]);
+        write(claudeSettings, JSON.stringify(owner === "claude" ? { ...baseClaude, ...JSON.parse(declared([{ matcher, command }])) } : baseClaude, null, 2));
+        const grokLines = [
+          "[plugins]",
+          grokPlugin === "enabled" ? 'enabled = ["pd-work"]' : 'disabled = ["pd-work"]',
+          ...(grokCompat ? [] : ["", "[compat.claude]", "hooks = false"]),
+          ...(owner === "grok" ? ["", "[[hooks.pre_tool_use]]", `matcher = ${JSON.stringify(matcher)}`, `command = ${JSON.stringify(command)}`] : []),
+        ];
+        write(grokConfig, `${grokLines.join("\n")}\n`);
+        const sameAsCopy = personalScript === "old" && matcher === "Bash";
+        const expectedAgents: Agent[] = !sameAsCopy
+          ? []
+          : owner === "claude"
+            ? (grokPlugin === "enabled" && grokCompat ? ["claude", "grok"] : ["claude"])
+            : (grokPlugin === "enabled" ? ["grok"] : []);
+        const where = JSON.stringify({ packChange, grokPlugin, grokCompat, owner, personalScript, matcher });
+        assert.deepEqual(reported().sort(), [...expectedAgents].sort(), `dedupe: ${where}`);
+        const [mine] = list("installed"), [lib] = list("library");
+        assert.deepEqual(
+          [mine.duplicateStatus.status, mine.duplicateStatus.harnesses],
+          expectedAgents.length ? ["active-duplicate", expectedAgents] : ["unique", undefined],
+          `personal hook: ${where}`,
+        );
+        if (packChange === "edited-script") {
+          assert.deepEqual([lib.duplicateStatus.status, lib.duplicateStatus.harnesses], ["unique", undefined], `library hook: ${where}`);
+          if (expectedAgents.includes("claude")) assert.match(mine.duplicateStatus.detail!, /Claude Code's copy of pd-work/, where);
+          if (expectedAgents.includes("grok")) assert.match(mine.duplicateStatus.detail!, /Grok Build terminal's copy of pd-work/, where);
+        } else {
+          assert.deepEqual(
+            [lib.duplicateStatus.status, lib.duplicateStatus.harnesses],
+            expectedAgents.length ? ["active-duplicate", expectedAgents] : ["unique", undefined],
+            `library hook: ${where}`,
+          );
+        }
+        checked++;
+      }
+    }
+    write(own, old);
+    write(claudeSettings, JSON.stringify({ ...baseClaude, ...JSON.parse(declared([{ matcher: "Bash", command }])) }, null, 2));
+    write(grokConfig, '[plugins]\nenabled = ["pd-work"]\n');
+    assert.deepEqual(reported().sort(), ["claude", "grok"], `${packChange} before --fix`);
+    panel["packdeck.dedupe"]({ fix: true });
+    assert.deepEqual(reported(), [], `${packChange} after --fix`);
+    assert.deepEqual([list("installed")[0].duplicateStatus.status, list("library")[0].duplicateStatus.status], ["unique", "unique"], `${packChange} after --fix`);
+  }
+  assert.equal(checked, 96);
+});
+
+// Intent: when comparing a personal hook in Claude Code's settings against an old plugin copy, Claude Code must use its
+// own Windows home-path reading (Git Bash or PowerShell) rather than hookHome.everywhere, agreeing with packdeck dedupe --check.
+test("bounded check: on Windows, a changed pack's old plugin copy matches Claude Code settings hooks through Claude Code's own home-path reading only (64 combinations)", (t) => {
+  const old = "process.exit(0);\n", edited = "process.exit(1);\n";
+  const root = scratchFolder(t, "packdeck-changed-win-home-");
+  const full = path.join(root, "Git", "cmd");
+  for (const file of ["cmd/git.exe", "mingw64/bin/git.exe", "bin/bash.exe"]) write(path.join(root, "Git", file), "");
+  const ownEnv = (home: string, gitBash: boolean) => {
+    const drive = path.parse(home).root.replace(/[\\/]$/, "");
+    return {
+      HOMEDRIVE: drive || "/",
+      HOMEPATH: home.slice(drive.length || 1),
+      UserProfile: home,
+      ...(gitBash ? { Path: [path.join(root, "bin"), full].join(path.delimiter) } : {}),
+    };
+  };
+  const commands = [
+    ["node ~/guard.mjs", true, false],
+    ['node "$HOME/guard.mjs"', true, true],
+    ['node "$HOME\\guard.mjs"', false, true],
+    ["node '~/guard.mjs'", false, false],
+  ] as const;
+  let checked = 0;
+  for (const gitBash of [true, false]) {
+    const { home, homes, add, allowAll, profileOn, list, reported } = open(t, "First Last", (h) => ownEnv(h, gitBash));
+    add("guard", [{ matcher: "Bash", command: `node "${ROOT}/guard.mjs"` }], { "guard.mjs": old });
+    allowAll();
+    profileOn();
+    const [part] = list("library");
+    write(path.join(part.pluginRoot!, "guard.mjs"), edited);
+    const claudeSettings = path.join(homes.claude, "settings.json");
+    const baseClaude = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as Record<string, unknown>;
+    for (const script of ["old", "edited"] as const) {
+      const content = script === "old" ? old : edited;
+      for (const file of [`${home}/guard.mjs`, `${home}\\guard.mjs`]) write(file, content);
+      for (const shell of [undefined, "bash", "powershell", "zsh"] as const) {
+        for (const [command, inBash, inPowerShell] of commands) {
+          write(claudeSettings, JSON.stringify({
+            ...baseClaude,
+            hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, ...(shell ? { shell } : {}) }] }] },
+          }, null, 2));
+          const expected = script === "old" && (shell === "powershell" ? inPowerShell : shell !== "zsh" && gitBash && inBash) ? ["claude"] : [];
+          const where = JSON.stringify({ gitBash, script, shell, command });
+          assert.deepEqual(reported(), expected, `dedupe: ${where}`);
+          const [mine] = list("installed"), [lib] = list("library");
+          assert.deepEqual(
+            [mine.duplicateStatus.status, mine.duplicateStatus.harnesses],
+            expected.length ? ["active-duplicate", expected] : ["unique", undefined],
+            `personal hook: ${where}`,
+          );
+          assert.deepEqual([lib.duplicateStatus.status, lib.duplicateStatus.harnesses], ["unique", undefined], `library hook: ${where}`);
+          checked++;
+        }
+      }
+    }
+  }
+  assert.equal(checked, 64);
+});
+
+// Intent: when a skill front-matter hook in a library pack changes after approval, Claude Code's published plugin still
+// holds the old front-matter hook until rebuild, so packdeck hooks and packdeck dedupe --check both flag a matching personal hook.
+test("a changed skill front-matter hook still held in Claude Code's published plugin flags a matching personal hook until dedupe --fix", (t) => {
+  const old = "process.exit(0);\n", edited = "process.exit(1);\n";
+  const { home, homes, panel, add, allowAll, profileOn, list, reported } = open(t);
+  add("release", [], {
+    "guard.mjs": old,
+    "skills/ship/SKILL.md": `---\nname: ship\ndescription: Ships a release.\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: node "${ROOT}/guard.mjs"\n---\nShip it.\n`,
+  });
+  allowAll();
+  profileOn();
+  const [part] = list("library");
+  write(path.join(part.pluginRoot!, "guard.mjs"), edited);
+  const own = path.join(home, "guard.mjs");
+  const claudeSettings = path.join(homes.claude, "settings.json");
+  const baseClaude = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as Record<string, unknown>;
+  const command = process.platform === "win32" ? `node "${own}"` : "node ~/guard.mjs";
+  write(claudeSettings, JSON.stringify({ ...baseClaude, ...JSON.parse(declared([{ matcher: "Bash", command }])) }, null, 2));
+
+  write(own, old);
+  assert.deepEqual(reported(), ["claude"]);
+  const [mineOld] = list("installed");
+  assert.deepEqual([mineOld.duplicateStatus.status, mineOld.duplicateStatus.harnesses], ["active-duplicate", ["claude"]]);
+  assert.match(mineOld.duplicateStatus.detail!, /Claude Code's copy of pd-work/);
+  assert.equal(list("library")[0].duplicateStatus.status, "unique");
+
+  write(own, edited);
+  assert.deepEqual(reported(), []);
+  assert.deepEqual([list("installed")[0].duplicateStatus.status, list("library")[0].duplicateStatus.status], ["unique", "unique"]);
+
+  write(own, old);
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.deepEqual(reported(), []);
+  assert.equal(list("installed")[0].duplicateStatus.status, "unique");
+});
+
+// Intent: when two packs in one profile declare the same hook and the plugin holds it once with no settings copy,
+// changing a sibling file in one pack or in both must still count that single held hook for one pack only so neither
+// pack row is falsely marked active-duplicate.
+test("one held hook shared by two packs in a profile counts for one pack only after sibling-file edits in one or both packs", (t) => {
+  const script = "process.exit(0);\n";
+  const { add, allowAll, profileOn, held, list, reported } = open(t);
+  add("first", [{ matcher: "Bash", command: `node "${ROOT}/scripts/guard.mjs"` }], { "scripts/guard.mjs": script });
+  add("second", [{ matcher: "Bash", command: `node "${ROOT}/scripts/guard.mjs"` }], { "scripts/guard.mjs": script });
+  allowAll();
+  profileOn();
+  assert.equal(held("claude", "guard.mjs"), 1);
+  assert.equal(held("grok", "guard.mjs"), 1);
+  assert.deepEqual(reported(), []);
+
+  const packs = () => list("library");
+  const first = packs().find((hook) => hook.packId === "first")!;
+  const second = packs().find((hook) => hook.packId === "second")!;
+
+  write(path.join(second.pluginRoot!, "scripts", "options.json"), "{}\n");
+  assert.notEqual(packs().find((hook) => hook.packId === "second")!.approvalHash, second.approvalHash);
+  assert.deepEqual(reported(), []);
+  assert.deepEqual(
+    packs().filter((hook) => hook.duplicateStatus.status === "active-duplicate"),
+    [],
+    "changing one pack's sibling file must not count the approved pack's single plugin hook a second time",
+  );
+
+  write(path.join(first.pluginRoot!, "scripts", "options.json"), "{}\n");
+  assert.notEqual(packs().find((hook) => hook.packId === "first")!.approvalHash, first.approvalHash);
+  assert.deepEqual(reported(), []);
+  assert.deepEqual(
+    packs().filter((hook) => hook.duplicateStatus.status === "active-duplicate"),
+    [],
+    "changing both packs' sibling files must not count the single still-active plugin hook for both packs",
+  );
+});
+
 test("a plugin that holds the hook is not counted once its profile or its agent is switched off, nor for Grok Build once its config disables it", (t) => {
   const script = "process.exit(0);\n";
   const both = ["claude", "grok"];
