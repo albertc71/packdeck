@@ -237,6 +237,328 @@ test("a Grok Build plugin is listed by the first manifest Grok Build finds, for 
   }
 });
 
+// Bounded check for Codex's manifest order (find_plugin_manifest_path in openai/codex and codex-cli 0.180.0):
+// root plugin.json wins only when it declares an Agent Plugins $schema (stopping on an unsupported schema version
+// or non-regular root entry), otherwise unrelated/non-JSON root plugin.json falls through to .codex-plugin,
+// .claude-plugin and .cursor-plugin in order, stopping on broken JSON or non-regular entries and ignoring foreign folders.
+test("a Codex plugin is listed by the first manifest Codex reads, for every mix of manifests", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const supportedSchema = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
+  const unsupportedSchema = "https://agent-plugins.org/schemas/9.9.9/plugin.schema.json";
+  const rootStates = ["absent", "agent-supported", "agent-unsupported", "plain", "broken", "folder"] as const;
+  const hiddenStates = ["absent", "sound", "broken", "folder"] as const;
+  const foreignStates = ["absent", "sound"] as const;
+  const hiddenPlaces = [".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"] as const;
+
+  const mixes = rootStates.flatMap((rootState) =>
+    hiddenStates.flatMap((codexState) =>
+      hiddenStates.flatMap((claudeState) =>
+        hiddenStates.flatMap((cursorState) =>
+          foreignStates.map((foreignState) => ({
+            rootState,
+            codexState,
+            claudeState,
+            cursorState,
+            foreignState,
+          })),
+        ),
+      ),
+    ),
+  );
+  assert.equal(mixes.length, 768);
+
+  const expected = mixes.map((mix, index) => {
+    // Split across six marketplaces so each stays well below MAX_DIR_ENTRIES (500).
+    const market = `mkt-${Math.floor(index / 128)}`;
+    const folder = `mix-${index}`;
+    const pluginId = `${folder}@${market}`;
+    const plugin = path.join(homes.codex, "plugins", "cache", market, folder);
+    fs.mkdirSync(plugin, { recursive: true });
+
+    const rootFile = path.join(plugin, "plugin.json");
+    if (mix.rootState === "agent-supported") {
+      writeJson(rootFile, {
+        $schema: supportedSchema,
+        name: "named-root",
+        version: "9.0.0",
+        description: "agent root",
+        skills: "./ignored-root-skills/",
+        hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo no" }] }] },
+        mcpServers: { "server-root": { command: "node" } },
+      });
+      writeText(path.join(plugin, "ignored-root-skills", "root-only-skill", "SKILL.md"), "---\nname: root-only-skill\n---\n");
+    } else if (mix.rootState === "agent-unsupported") {
+      writeJson(rootFile, { $schema: unsupportedSchema, name: "named-unsup", version: "9.9.9" });
+    } else if (mix.rootState === "plain") {
+      writeJson(rootFile, { name: "named-plain", version: "0.5.0", mcpServers: { "server-plain": { command: "node" } } });
+    } else if (mix.rootState === "broken") {
+      writeText(rootFile, '{ "name": "named-broken",');
+    } else if (mix.rootState === "folder") {
+      fs.mkdirSync(rootFile, { recursive: true });
+    }
+
+    const hiddenList = [mix.codexState, mix.claudeState, mix.cursorState] as const;
+    for (const [at, state] of hiddenList.entries()) {
+      const file = path.join(plugin, ...hiddenPlaces[at].split("/"));
+      if (state === "sound") {
+        writeJson(file, {
+          name: `named-${at}`,
+          version: `${at + 1}.0.0`,
+          description: `desc-${at}`,
+          mcpServers: { [`server-${at}`]: { command: "node" } },
+        });
+      } else if (state === "broken") {
+        writeText(file, `{ "name": "named-${at}",`);
+      } else if (state === "folder") {
+        fs.mkdirSync(file, { recursive: true });
+      }
+    }
+
+    if (mix.foreignState === "sound") {
+      for (const foreign of [".grok-plugin", ".antigravity-plugin", ".gemini-plugin"]) {
+        writeJson(path.join(plugin, foreign, "plugin.json"), {
+          name: `named-${foreign}`,
+          version: "8.0.0",
+          mcpServers: { [`server-${foreign}`]: { command: "node" } },
+        });
+      }
+    }
+
+    const noHooks = { count: 0, events: [] as string[] };
+    if (mix.rootState === "folder") return [pluginId, folder, undefined, undefined, [], noHooks, [], []];
+    if (mix.rootState === "agent-supported") return [pluginId, "named-root", "9.0.0", "agent root", [], noHooks, [], []];
+    if (mix.rootState === "agent-unsupported") {
+      return [pluginId, folder, undefined, undefined, [], noHooks, [], [`Unsupported Agent Plugins schema in plugin.json: ${unsupportedSchema}`]];
+    }
+    const first = hiddenList.findIndex((state) => state !== "absent");
+    if (first === -1) return [pluginId, folder, undefined, undefined, [], noHooks, [], []];
+    if (hiddenList[first] === "folder") return [pluginId, folder, undefined, undefined, [], noHooks, [], []];
+    if (hiddenList[first] === "broken") {
+      return [pluginId, folder, undefined, undefined, [], noHooks, [], [`Invalid JSON in ${hiddenPlaces[first]}`]];
+    }
+    return [pluginId, `named-${first}`, `${first + 1}.0.0`, `desc-${first}`, [], noHooks, [`server-${first}`], []];
+  });
+
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.deepEqual(report.warnings, []);
+  const listed = new Map(report.plugins.map((plugin) => [plugin.pluginId, plugin]));
+  assert.equal(listed.size, 768);
+  for (const [index, row] of expected.entries()) {
+    const pluginId = row[0] as string;
+    const plugin = listed.get(pluginId)!;
+    assert.deepEqual(
+      [plugin.pluginId, plugin.name, plugin.version, plugin.description, plugin.parts.skills, plugin.parts.hooks, plugin.parts.mcpServers, plugin.warnings],
+      row,
+      JSON.stringify(mixes[index]),
+    );
+  }
+});
+
+test("Codex manifest lookup handles symlinks, non-dir manifest parents, empty manifest dirs, closed dirs, and direct cursor layout", (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const outside = path.join(root, "outside-codex");
+  writeJson(path.join(outside, "plugin.json"), { name: "stolen-file", version: "9.9.9" });
+  writeJson(path.join(outside, "outside-dir", "plugin.json"), { name: "stolen-dir", version: "9.9.9" });
+
+  const directCursor = path.join(homes.codex, "plugins", "cache", "mkt", "cx-direct-cursor");
+  writeJson(path.join(directCursor, ".cursor-plugin", "plugin.json"), { name: "cursor-direct", version: "2.3.0" });
+  writeText(path.join(directCursor, "skills", "cur-skill", "SKILL.md"), "---\nname: cur-skill\n---\n");
+
+  const emptyCodexDir = path.join(homes.codex, "plugins", "cache", "mkt", "cx-empty-dir", "1.0.0");
+  fs.mkdirSync(path.join(emptyCodexDir, ".codex-plugin"), { recursive: true });
+  writeJson(path.join(emptyCodexDir, ".claude-plugin", "plugin.json"), { name: "fallback-claude", version: "1.0.0" });
+
+  const fileNamedDir = path.join(homes.codex, "plugins", "cache", "mkt", "cx-file-parent", "1.0.0");
+  writeText(path.join(fileNamedDir, ".codex-plugin"), "not a folder\n");
+  writeJson(path.join(fileNamedDir, ".claude-plugin", "plugin.json"), { name: "blocked-claude", version: "1.0.0" });
+
+  const linksReady = canLinkFiles(t, root);
+  if (linksReady) {
+    const internalSym = path.join(homes.codex, "plugins", "cache", "mkt", "cx-internal-sym", "1.0.0");
+    writeJson(path.join(internalSym, "shared.json"), { name: "from-internal-link", version: "1.0.0" });
+    fs.mkdirSync(path.join(internalSym, ".codex-plugin"), { recursive: true });
+    fs.symlinkSync(path.join("..", "shared.json"), path.join(internalSym, ".codex-plugin", "plugin.json"));
+    writeJson(path.join(internalSym, ".claude-plugin", "plugin.json"), { name: "blocked-by-internal-link", version: "2.0.0" });
+
+    const outsideRootSym = path.join(homes.codex, "plugins", "cache", "mkt", "cx-outside-root", "1.0.0");
+    fs.mkdirSync(outsideRootSym, { recursive: true });
+    fs.symlinkSync(path.join(outside, "plugin.json"), path.join(outsideRootSym, "plugin.json"));
+    writeJson(path.join(outsideRootSym, ".codex-plugin", "plugin.json"), { name: "blocked-by-root-link", version: "2.0.0" });
+
+    const outsideDirSym = path.join(homes.codex, "plugins", "cache", "mkt", "cx-outside-dir", "1.0.0");
+    fs.mkdirSync(outsideDirSym, { recursive: true });
+    fs.symlinkSync(path.join(outside, "outside-dir"), path.join(outsideDirSym, ".codex-plugin"), process.platform === "win32" ? "junction" : "dir");
+    writeJson(path.join(outsideDirSym, ".claude-plugin", "plugin.json"), { name: "blocked-by-dir-link", version: "2.0.0" });
+  }
+
+  const closedCodexDir = path.join(homes.codex, "plugins", "cache", "mkt", "cx-closed-dir", "1.0.0");
+  writeJson(path.join(closedCodexDir, ".codex-plugin", "plugin.json"), { name: "hidden-codex", version: "1.0.0" });
+  writeJson(path.join(closedCodexDir, ".claude-plugin", "plugin.json"), { name: "must-not-win", version: "2.0.0" });
+
+  const closedDirectCursor = path.join(homes.codex, "plugins", "cache", "mkt", "cx-closed-cursor");
+  writeJson(path.join(closedDirectCursor, ".cursor-plugin", "plugin.json"), { name: "hidden-cursor", version: "1.0.0" });
+  writeText(path.join(closedDirectCursor, "skills", "kept-skill", "SKILL.md"), "---\nname: kept-skill\n---\n");
+
+  const runCheck = () => {
+    const report = scanNativePlugins(homes, homes.packdeck);
+    const byId = new Map(report.plugins.map((p) => [p.pluginId, p]));
+
+    const dc = byId.get("cx-direct-cursor@mkt")!;
+    assert.equal(dc.name, "cursor-direct");
+    assert.equal(dc.version, "2.3.0");
+    assert.deepEqual(dc.parts.skills, ["cur-skill"]);
+
+    assert.equal(byId.get("cx-empty-dir@mkt")!.name, "fallback-claude");
+    assert.equal(byId.get("cx-file-parent@mkt")!.name, "cx-file-parent");
+
+    if (linksReady) {
+      assert.equal(byId.get("cx-internal-sym@mkt")!.name, "cx-internal-sym");
+      const outRoot = byId.get("cx-outside-root@mkt")!;
+      assert.equal(outRoot.name, "cx-outside-root");
+      assert.ok(outRoot.warnings.includes("Skipped symlink outside boundary: plugin.json"));
+      const outDir = byId.get("cx-outside-dir@mkt")!;
+      assert.equal(outDir.name, "cx-outside-dir");
+      assert.ok(outDir.warnings.includes("Skipped .codex-plugin/ symlink outside plugin root"));
+    }
+
+    if (!readsEverything && !passesThrough) {
+      const closedCodex = byId.get("cx-closed-dir@mkt")!;
+      assert.equal(closedCodex.name, "cx-closed-dir");
+      assert.deepEqual(closedCodex.unopenedFolders?.map((u) => u.folder), [".codex-plugin"]);
+      const closedCur = byId.get("cx-closed-cursor@mkt")!;
+      assert.equal(closedCur.name, "cx-closed-cursor");
+      assert.deepEqual(closedCur.parts.skills, ["kept-skill"]);
+      assert.deepEqual(closedCur.unopenedFolders?.map((u) => u.folder), [".cursor-plugin"]);
+    }
+  };
+
+  if (!readsEverything && !passesThrough) {
+    closed([path.join(closedCodexDir, ".codex-plugin"), path.join(closedDirectCursor, ".cursor-plugin")], runCheck);
+  } else {
+    runCheck();
+  }
+});
+
+// Bounded check for Antigravity's manifest order (checked with agy 1.6.4 plugin validate and plugin list):
+// uses the first file among .antigravity-plugin/plugin.json, .gemini-plugin/plugin.json and root plugin.json,
+// stopping at broken JSON and ignoring .claude-plugin, .codex-plugin, .grok-plugin and .cursor-plugin.
+test("an Antigravity plugin is listed by the first manifest Antigravity finds, for every mix of manifests", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const places = [".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"] as const;
+  const states = ["absent", "sound", "broken", "folder"] as const;
+  const foreignStates = ["absent", "claude-sound", "claude-broken", "other-foreign-sound"] as const;
+  const mixes = states.flatMap((a) =>
+    states.flatMap((b) =>
+      states.flatMap((c) =>
+        foreignStates.map((foreign) => ({ own: [a, b, c] as const, foreign })),
+      ),
+    ),
+  );
+  assert.equal(mixes.length, 256);
+
+  const expected = mixes.map((mix, index) => {
+    const folder = `mix-${index}`;
+    const plugin = path.join(homes.gemini, "plugins", folder);
+    fs.mkdirSync(plugin, { recursive: true });
+    for (const [at, state] of mix.own.entries()) {
+      const file = path.join(plugin, ...places[at].split("/"));
+      if (state === "sound") {
+        writeJson(file, {
+          name: `named-${at}`,
+          version: `${at + 1}.0.0`,
+          description: `desc-${at}`,
+          mcpServers: { [`server-${at}`]: { command: "node" } },
+        });
+      } else if (state === "broken") {
+        writeText(file, `{ "name": "named-${at}",`);
+      } else if (state === "folder") {
+        fs.mkdirSync(file, { recursive: true });
+      }
+    }
+    if (mix.foreign === "claude-sound") {
+      writeJson(path.join(plugin, ".claude-plugin", "plugin.json"), { name: "named-claude", version: "9.0.0", mcpServers: { "server-claude": { command: "node" } } });
+    } else if (mix.foreign === "claude-broken") {
+      writeText(path.join(plugin, ".claude-plugin", "plugin.json"), '{ "name": "broken-claude",');
+    } else if (mix.foreign === "other-foreign-sound") {
+      for (const dir of [".codex-plugin", ".grok-plugin", ".cursor-plugin"]) {
+        writeJson(path.join(plugin, dir, "plugin.json"), { name: `named-${dir}`, version: "8.0.0", mcpServers: { [`server-${dir}`]: { command: "node" } } });
+      }
+    }
+
+    const first = [0, 1, 2].find((at) => mix.own[at] === "sound" || mix.own[at] === "broken");
+    if (first === undefined) return [folder, folder, undefined, undefined, [], []];
+    if (mix.own[first] === "broken") return [folder, folder, undefined, undefined, [], [`Invalid JSON in ${places[first]}`]];
+    return [folder, `named-${first}`, `${first + 1}.0.0`, `desc-${first}`, [`server-${first}`], []];
+  });
+
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.deepEqual(report.warnings, []);
+  const listed = new Map(report.plugins.map((plugin) => [plugin.pluginId, plugin]));
+  assert.equal(listed.size, 256);
+  for (const [index, row] of expected.entries()) {
+    const plugin = listed.get(`mix-${index}`)!;
+    assert.deepEqual(
+      [plugin.pluginId, plugin.name, plugin.version, plugin.description, plugin.parts.mcpServers, plugin.warnings],
+      row,
+      JSON.stringify(mixes[index]),
+    );
+  }
+});
+
+test("Antigravity manifest lookup follows internal links, warns on outside links, and Claude ignores Grok and Codex manifests", (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const outside = path.join(root, "outside-agy");
+  writeJson(path.join(outside, "outside-agy-dir", "plugin.json"), { name: "stolen-agy", version: "9.9.9" });
+
+  const agyEscape = path.join(homes.gemini, "plugins", "agy-escape");
+  writeJson(path.join(agyEscape, ".gemini-plugin", "plugin.json"), { name: "safe-gemini", version: "2.0.0" });
+  fs.symlinkSync(path.join(outside, "outside-agy-dir"), path.join(agyEscape, ".antigravity-plugin"), process.platform === "win32" ? "junction" : "dir");
+
+  const linksReady = canLinkFiles(t, root);
+  if (linksReady) {
+    const agyInternal = path.join(homes.gemini, "plugins", "agy-internal");
+    writeJson(path.join(agyInternal, "shared.json"), { name: "linked-agy", version: "3.0.0" });
+    fs.mkdirSync(path.join(agyInternal, ".antigravity-plugin"), { recursive: true });
+    fs.symlinkSync(path.join("..", "shared.json"), path.join(agyInternal, ".antigravity-plugin", "plugin.json"));
+  }
+
+  const claudeGrokOnly = path.join(homes.claude, "plugins", "cache", "acme", "cl-grok", "1.0.0");
+  writeJson(path.join(claudeGrokOnly, ".grok-plugin", "plugin.json"), { name: "from-grok", version: "9.0.0" });
+  const claudeCodexOnly = path.join(homes.claude, "plugins", "cache", "acme", "cl-codex", "1.0.0");
+  writeJson(path.join(claudeCodexOnly, ".codex-plugin", "plugin.json"), { name: "from-codex", version: "8.0.0" });
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), {
+    version: 2,
+    plugins: {
+      "cl-grok@acme": [{ scope: "user", installPath: claudeGrokOnly }],
+      "cl-codex@acme": [{ scope: "user", installPath: claudeCodexOnly }],
+    },
+  });
+
+  const report = scanNativePlugins(homes, homes.packdeck);
+  const byId = new Map(report.plugins.map((p) => [p.id, p]));
+
+  const esc = byId.get("antigravity:agy-escape")!;
+  assert.equal(esc.name, "safe-gemini");
+  assert.equal(esc.version, "2.0.0");
+  assert.ok(esc.warnings.includes("Skipped .antigravity-plugin/ symlink outside plugin root"));
+
+  if (linksReady) {
+    const internal = byId.get("antigravity:agy-internal")!;
+    assert.equal(internal.name, "linked-agy");
+    assert.equal(internal.version, "3.0.0");
+    assert.deepEqual(internal.warnings, []);
+  }
+
+  const cg = byId.get("claude:cl-grok@acme")!;
+  assert.equal(cg.name, "cl-grok");
+  assert.equal(cg.version, undefined);
+  const cc = byId.get("claude:cl-codex@acme")!;
+  assert.equal(cc.name, "cl-codex");
+  assert.equal(cc.version, undefined);
+});
+
 test("scanNativePlugins lists Claude, Codex, Grok Build, and Antigravity plugins with parts and overlaps without leaking secrets", (t) => {
   const root = makeTemp(t);
   const { homes } = seedAllAgents(root);
