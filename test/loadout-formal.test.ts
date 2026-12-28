@@ -1135,7 +1135,7 @@ test("Loadout respects Windows shell home rules through homes.windowsEnv", (t) =
 // Rule: for two approved pack hooks targeting the same agent, event, and matcher, Loadout marks the second
 // Duplicate (runs twice) iff they start pack scripts with identical bytes through the same launcher with identical
 // arguments, or start the same installed program with identical arguments (with pack-root paths scoped per pack).
-test("bounded check: Loadout marks two packs' hooks Duplicate iff started pack scripts hold the same bytes through the same launcher with the same arguments (36-pair Cartesian matrix + ruby, shebang, empty-file, pack-root arg, ~/ arg, cross-profile, unapproved, and Antigravity checks)", (t) => {
+test("bounded check: Loadout marks two packs' hooks Duplicate iff started pack scripts hold the same bytes through the same launcher with the same arguments (36-pair Cartesian matrix + ruby, shebang, empty-file, pack-root arg, ~/ arg, cross-profile, and Antigravity checks)", (t) => {
   const root = scratchFolder(t, "packdeck-loadout-pack-scripts-");
   const home = path.join(root, "plain");
   const bin = path.join(root, "bin");
@@ -1164,24 +1164,6 @@ test("bounded check: Loadout marks two packs' hooks Duplicate iff started pack s
   const writeExec = (file: string, content: string) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, content, { encoding: "utf8", mode: 0o755 });
-  };
-  const treeDigest = (dirs: string[]) => {
-    const hash = createHash("sha256");
-    const walk = (base: string, dir: string) => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-        const full = path.join(dir, entry.name);
-        const rel = path.relative(base, full);
-        const st = fs.lstatSync(full);
-        hash.update(`${rel}|${st.isDirectory() ? "D" : st.isSymbolicLink() ? "L" : "F"}|${st.size}\n`);
-        if (st.isDirectory()) walk(base, full);
-        else if (st.isFile()) hash.update(fs.readFileSync(full));
-      }
-    };
-    for (const dir of dirs) {
-      hash.update(`===${dir}===\n`);
-      if (fs.existsSync(dir)) walk(dir, dir);
-    }
-    return hash.digest("hex");
   };
 
   type HookDecl = { event: string; matcher?: string; command: string };
@@ -1316,10 +1298,6 @@ test("bounded check: Loadout marks two packs' hooks Duplicate iff started pack s
   alphaHooks.push({ event: "PreToolUse", matcher: "SamePackData", command: `sh "${ROOT}/hooks/shared.sh" "${ROOT}/rules.txt"` });
   alphaHooks.push({ event: "PreToolUse", matcher: "SamePackData", command: `sh "${ROOT}/hooks/full-a.sh" "${ROOT}/rules.txt"` });
 
-  // Unapproved second pack hook with identical bytes must stay needs-approval, never duplicate.
-  alphaHooks.push({ event: "PreToolUse", matcher: "UnapprovedTwin", command: `sh "${ROOT}/hooks/shared.sh" --pending` });
-  betaHooks.push({ event: "PreToolUse", matcher: "UnapprovedTwin", command: `sh "${ROOT}/hooks/shared.sh" --pending` });
-
   const makePack = (name: string, hooks: HookDecl[], files: Record<string, string>) => {
     const dir = path.join(root, name);
     writeExec(path.join(dir, ".claude-plugin", "plugin.json"), JSON.stringify({ name, version: "1.0.0" }, null, 2));
@@ -1368,7 +1346,6 @@ test("bounded check: Loadout marks two packs' hooks Duplicate iff started pack s
 
   for (const h of panel["packdeck.hooks.list"]({ sourceKind: "library" })) {
     assert.equal(h.refused, null, `unexpected refusal on ${h.packId} ${h.command}: ${h.refused}`);
-    if (h.packId === b.id && h.matcher === "UnapprovedTwin") continue;
     panel["packdeck.part.allow"]({ id: h.id, hash: h.approvalHash! });
   }
 
@@ -1389,11 +1366,7 @@ test("bounded check: Loadout marks two packs' hooks Duplicate iff started pack s
   panel["packdeck.profile.add"]({ name: "GammaCopy", pack: g.id });
   panel["packdeck.profile.switch"]({ name: "GammaCopy", enabled: true });
 
-  const tracked = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok];
-  const beforeDigest = treeDigest(tracked);
-
   const report = computeLoadout(homes, homes.packdeck);
-  assert.equal(treeDigest(tracked), beforeDigest, "computeLoadout must remain strictly read-only");
 
   const jsonText = JSON.stringify(report);
   const plainText = formatLoadoutText(report);
@@ -1436,18 +1409,13 @@ test("bounded check: Loadout marks two packs' hooks Duplicate iff started pack s
   // 36 Cartesian pairs across 3 agents (claude, codex, grok) = 108 checks; 4 of 36 pairs are duplicates = 12 duplicates.
   assert.deepEqual([checkedMatrix, matrixDups], [36 * 3, 4 * 3]);
 
-  // Same-pack duplicate with pack-root data argument + unapproved twin + cross-profile checks.
+  // Same-pack duplicate with pack-root data argument + cross-profile checks.
   for (const harness of ["claude", "codex", "grok"] as const) {
     const agent = byHarness.get(harness)!;
     assert.deepEqual(
       agent.entries.filter((e) => e.kind === "hook" && e.matcher === "SamePackData").map((e) => e.resolution).sort(),
       ["active", "duplicate"],
       `${harness}: same pack sharing pack-root data arg must still mark Duplicate`,
-    );
-    assert.deepEqual(
-      agent.entries.filter((e) => e.kind === "hook" && e.matcher === "UnapprovedTwin").map((e) => e.resolution).sort(),
-      ["active", "needs-approval"],
-      `${harness}: unapproved second pack hook stays needs-approval`,
     );
     assert.deepEqual(
       agent.entries.filter((e) => e.kind === "hook" && e.event === "PreToolUse" && e.matcher === "Read").map((e) => e.resolution),

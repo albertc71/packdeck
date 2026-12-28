@@ -857,7 +857,7 @@ function hookIdentityKey(
   target: string,
   command: HookCommandIdentity = {},
 ): string {
-  const expanded = !command.argv && !command.scriptBytes && command.home && (kind || "command").trim().toLowerCase() === "command"
+  const expanded = !command.argv && command.home && (kind || "command").trim().toLowerCase() === "command"
     ? homeWrittenOut(target, command.home, { posixBlanks: process.platform !== "win32" })
     : target;
   const { sha256 } = comparableHookIdentity(
@@ -867,7 +867,7 @@ function hookIdentityKey(
     expanded,
     null,
     command.scriptBytes,
-    command.scriptArgv ? command.scriptArgv.join(" ") : "",
+    "",
     command.scriptArgv,
     command.argv,
     command.scriptLauncher,
@@ -880,34 +880,17 @@ function packHookCommand(hookPart: ExecPart): HookCommandIdentity {
   if (!launch || launch.length === 0) return {};
   // Pack-root arguments resolve under parts/<alias> per pack/plugin root when emitted, so two packs naming the same
   // relative data file pass distinct paths at runtime while two hooks in the same pack share one alias.
-  const qualifyPackRoot = (word: string) =>
-    word.includes(ROOT_WORD) ? word.replaceAll(ROOT_WORD, `${ROOT_WORD}/parts/${hookPart.alias}`) : word;
-
-  if (hookPart.entryPoints.length === 1) {
-    const scriptBytes = hookPart.support.get(hookPart.entryPoints[0]) ?? null;
-    if (scriptBytes !== null) {
-      return {
-        scriptBytes,
-        scriptArgv: launch.slice(1).map(qualifyPackRoot),
-        scriptLauncher: normalizeLauncher(hookPart.runWith),
-      };
-    }
+  const qualify = (word: string) => word.replaceAll(ROOT_WORD, `${ROOT_WORD}/parts/${hookPart.alias}`);
+  const scriptAt = hookPart.entryPoints.length === 1 ? 0 : launch.length >= 2 && isPackInterpreter(launch[0]) ? 1 : -1;
+  const scriptBytes = scriptAt >= 0 && hookPart.named[0] ? hookPart.support.get(hookPart.named[0]) ?? null : null;
+  if (scriptBytes !== null) {
+    return {
+      scriptBytes,
+      scriptArgv: launch.slice(scriptAt + 1).map(qualify),
+      scriptLauncher: normalizeLauncher(scriptAt === 0 ? hookPart.runWith : [launch[0]]),
+    };
   }
-
-  if (launch.length >= 2 && isPackInterpreter(launch[0]) && launch[1].startsWith(`${ROOT_WORD}/`)) {
-    const scriptBytes = hookPart.support.get(launch[1].slice(ROOT_WORD.length + 1)) ?? null;
-    if (scriptBytes !== null) {
-      return {
-        scriptBytes,
-        scriptArgv: launch.slice(2).map(qualifyPackRoot),
-        scriptLauncher: normalizeLauncher([hookPart.program ?? launch[0]]),
-      };
-    }
-  }
-
-  return {
-    argv: launch.map((word, index) => (index === 0 && hookPart.program ? hookPart.program : qualifyPackRoot(word))),
-  };
+  return { argv: launch.map(qualify) };
 }
 
 function walkFilesWithWarnings(
