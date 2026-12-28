@@ -44,9 +44,10 @@ function byFile(changes: RestoreChange[]): Array<{ file?: string; items: Restore
 function RestoreList({ plan }: { plan: RestorePlan }) {
   if (plan.changes.length === 0) return <p className="mt-3.5 text-sm text-muted-foreground">Restore has nothing to put back.</p>
   return (
-    // The second bound leaves room for the sheet's title, note and buttons, so the smallest window scrolls only the list.
+    // The second bound leaves room for the sheet's title, note and buttons, so the smallest window at 100% zoom scrolls
+    // only the list; its floor keeps several items in view when zoomed in.
     <div role="region" aria-label="What Restore will do" tabIndex={0} data-testid="restore-list"
-      className="mt-3.5 grid max-h-[min(46vh,calc(88vh_-_17rem))] gap-3 overflow-y-auto rounded-[9px] border p-3 text-[13px] [overflow-wrap:anywhere]">
+      className="mt-3.5 grid max-h-[min(46vh,max(10rem,calc(88vh_-_17rem)))] gap-3 overflow-y-auto rounded-[9px] border p-3 text-[13px] [overflow-wrap:anywhere]">
       {(Object.keys(RESTORE_GROUPS) as RestoreGroup[]).map((group) => {
         const changes = plan.changes.filter((change) => change.group === group)
         return changes.length === 0 ? null : (
