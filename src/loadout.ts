@@ -9,7 +9,7 @@ import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravit
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
-import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
+import { readHookHome, type HomeReading, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
@@ -864,14 +864,14 @@ function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; 
   return { name, summary };
 }
 
-function installedHookFields(hook: Parameters<typeof safeHookDisplay>[0], sourcePath: string, homeReader: HomeReader | null) {
+function installedHookFields(hook: Parameters<typeof safeHookDisplay>[0], sourcePath: string, homeReading: HomeReading | undefined) {
   const display = safeHookDisplay(hook);
   const safeBytes = Buffer.byteLength(display.summary, "utf8");
   const target = hook.command ?? (hook.url ? redactUrlOrigin(hook.url) : sourcePath);
   return {
     identityKey: hookIdentityKey(hook.event, hook.matcher, hook.kind, target, {
       argv: hook.explicitArgv ? hook.argv : undefined,
-      home: hook.kind === "command" && hook.command !== undefined ? homeReader : null,
+      home: hook.kind === "command" && hook.command !== undefined ? homeReading : undefined,
     }),
     kind: "hook" as const,
     name: display.name,
@@ -905,7 +905,7 @@ function antigravityJson(file: string, warnings: LoadoutWarning[]): Record<strin
 
 // The installed copy can outlive a switch or contain different hooks. Read it once outside profile projections,
 // even for a profile that is off, and never substitute the generated file or its list of part ids.
-function antigravityCopies(home: string, gemini: string, packs: PackRecord[], profiles: Profile[], reloadStatus: string, warnings: LoadoutWarning[], homeReader: HomeReader | null) {
+function antigravityCopies(home: string, gemini: string, packs: PackRecord[], profiles: Profile[], reloadStatus: string, warnings: LoadoutWarning[], hookHome: HookHome) {
   const hooks: { slug: string; enabled: boolean; entry: RawLoadoutEntry }[] = [];
   const configFile = path.join(gemini, "config.json");
   let plugins: Record<string, unknown> | undefined;
@@ -934,7 +934,7 @@ function antigravityCopies(home: string, gemini: string, packs: PackRecord[], pr
       const reason = group.enabled ? undefined : "Hook group disabled in hooks.json";
       for (const { normEvent, matcher, details } of antigravityGroupHooks(group.events)) {
         const entry: RawLoadoutEntry = {
-          ...installedHookFields({ ...details, event: normEvent, matcher }, file, homeReader),
+          ...installedHookFields({ ...details, event: normEvent, matcher }, file, hookHome({ ...details, sourceFile: file }).everywhere),
           id: `hook:antigravity:plugin:${slug}:${index++}`,
           scope: "installed",
           sourceLabel: `gemini/${relative}`,
@@ -960,7 +960,7 @@ function antigravityCopies(home: string, gemini: string, packs: PackRecord[], pr
 }
 
 interface HookCommandIdentity {
-  home?: HomeReader | null;
+  home?: HomeReading;
   argv?: readonly string[] | null;
   scriptBytes?: Buffer | null;
   scriptArgv?: readonly string[] | null;
@@ -976,7 +976,8 @@ function hookIdentityKey(
   target: string,
   command: HookCommandIdentity = {},
 ): string {
-  const expanded = !command.argv && command.home && (kind || "command").trim().toLowerCase() === "command"
+  // Even without a home reference, a shell command needs its backslashes interpreted. A standalone file does not.
+  const expanded = !command.argv && command.home !== undefined && (kind || "command").trim().toLowerCase() === "command"
     ? homeWrittenOut(target, command.home, { posixBlanks: process.platform !== "win32" })
     : target;
   const { sha256 } = comparableHookIdentity(
@@ -1377,11 +1378,12 @@ function addWorkspaceHooksFromObject(
         const target = command ?? (url ? redactUrlOrigin(url) : "");
         const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((command ?? "").split(/\s+/)[0] ?? "") });
         const safeBytes = Buffer.byteLength(safeJson, "utf8");
+        const { claude, everywhere } = hookHome({ command, sourceFile: filePath, shell: h.shell, env: h.env, explicitArgv: !!argv });
         for (const harness of readers) {
-          const homeReader = harness === "claude" && relDir === ".claude" ? hookHome.claude(h.shell) : hookHome.everywhere;
+          const reading = harness === "claude" && relDir === ".claude" ? claude : everywhere;
           pushToMap(entriesByHarness, harness, {
             id: `ws:${harness}:hook:${relDir}:${fileName}:${event}:${gIdx}:${hIdx}`,
-            identityKey: hookIdentityKey(event, matcher, kind, target, { argv, home: command !== undefined ? homeReader : null }),
+            identityKey: hookIdentityKey(event, matcher, kind, target, { argv, home: command !== undefined ? reading : undefined }),
             kind: "hook",
             name: display.name,
             scope: "workspace",
@@ -1953,12 +1955,13 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
-      const homeReader = harness === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
+      const { claude, everywhere } = hookHome(hook);
+      const reading = harness === "claude" && hook.rootId === "claude" ? claude : everywhere;
       baseRaw.push({
         ...installedHookFields(
           ignored ? { ...hook, event: writtenEvent } : hook,
           hook.sourceFile,
-          hook.storage === "standalone-file" ? null : homeReader,
+          hook.storage === "standalone-file" ? undefined : reading,
         ),
         id: `hook:${harness}:${hook.id}`,
         scope: hook.enforced ? "policy" : "installed",
@@ -1973,7 +1976,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       });
     }
     const copyHooks = harness === "antigravity" && !report.folderClosed && !isPaused
-      ? antigravityCopies(home, homes.gemini, packs, profiles, reloadDetail, warnings, hookHome.everywhere)
+      ? antigravityCopies(home, homes.gemini, packs, profiles, reloadDetail, warnings, hookHome)
       : () => [];
 
     // Installed subagents / personas
