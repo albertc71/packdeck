@@ -4,3 +4,12 @@ export function skillLinkName(name: string): string {
   const safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/[. ]+$/g, "");
   return safe || "skill";
 }
+
+// A saved copy knows its skills by folder, and the rest of Packdeck by name, since a folder cannot hold every character
+// a name can. A folder no known name gives stands for itself.
+export function skillNamesIn(folders: string[], names: string[]): string[] {
+  return folders.flatMap((folder) => {
+    const known = names.filter((name) => skillLinkName(name) === folder);
+    return known.length ? [...new Set(known)] : [folder];
+  });
+}

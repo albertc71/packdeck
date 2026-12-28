@@ -61,10 +61,10 @@ test("the desktop app's notice and a saved copy's skill in the Library", async (
   await waitForDom(doc, "the profile's skill", () => skillRow(doc, key));
   await openItem(doc, skillRow(doc, key));
   const agents = await openPart(doc, "agents");
-  const refresh = agents.querySelector('[data-testid="saved-refresh"]');
-  assert.ok(refresh, agents.textContent!);
-  assert.match(refresh.textContent!, /saved copy of Daily still holds tdd\./);
-  assert.match(refresh.textContent!, /claude plugin uninstall pd-daily@packdeck --scope user --keep-data\nclaude plugin install pd-daily@packdeck --scope user/);
+  const renew = agents.querySelector('[data-testid="saved-refresh"]');
+  assert.ok(renew, agents.textContent!);
+  assert.match(renew.textContent!, /saved copy of Daily still holds tdd\./);
+  assert.match(renew.textContent!, /claude plugin uninstall pd-daily@packdeck --scope user --keep-data\nclaude plugin install pd-daily@packdeck --scope user/);
   assert.match(agents.textContent!, /On through the Daily profile/);
   assert.match(agents.querySelector('[data-testid="switch-reason"]')!.textContent!, /^Packdeck switched it off, but Grok Build desktop still has tdd$/);
   await closePanel(doc);

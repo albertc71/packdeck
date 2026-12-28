@@ -42,6 +42,7 @@ import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { absentAgents, harnessReports, unreadableGeminiCliFiles, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { savedProfileCopies } from "./saved-copies.ts";
+import { skillNamesIn } from "./skill-folder.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
@@ -146,7 +147,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, EntityQuarantineEntry, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
+import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, EntityQuarantineEntry, QuarantineEntry, SavedCopy, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -1056,11 +1057,16 @@ export function openEngine(options: EngineOptions) {
       }
     }
     if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
-    const behindBefore = new Set(desktopCopies(profiles).flatMap((copy) => copy.behind));
+    const previousProfiles = structuredClone(profiles);
+    // By copy: a skill one saved copy already lags on can be new to another.
+    const behindBefore = new Map(desktopCopies(profiles).map((copy) => [copy.profile, new Set(copy.behind)]));
     profile.members.splice(index, 1);
     const report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     saveProfiles(base, profiles);
-    report.effects.push(...desktopCopyEffects(desktopCopies(profiles).flatMap((copy) => copy.behind.filter((name) => !behindBefore.has(name)))));
+    const packs = loadPacks(options.home);
+    const held = previousProfiles.flatMap((item) => profileSkills(item, packs)).map((skill) => skill.name);
+    report.effects.push(...desktopCopies(profiles).flatMap((copy) =>
+      renewEffects(copy, skillNamesIn(copy.behind.filter((folder) => !behindBefore.get(copy.profile)?.has(folder)), held))));
     return { profile, report };
   };
   // Undo asks only after it has put the plugin list back, so its plugins suit the agents that list names and, as in a switch,
@@ -1168,10 +1174,9 @@ export function openEngine(options: EngineOptions) {
   const desktopCopies = (profiles: Profile[]) => absentAgents(options.homes).has("cursor") || options.homes.inactiveAgents?.includes("cursor")
     ? [] : savedProfileCopies(resolveHarnessHomes(options.homes).userHome, options.home, profiles);
   // Claude Code's own switch and Packdeck's plugin leave the saved copy as it was, so a switch off says how to renew it.
-  const desktopCopyEffects = (off: string[]) => desktopCopies(loadProfiles(options.home)).flatMap((copy) => {
-    const names = [...new Set(off)].filter((name) => copy.behind.includes(skillLinkName(name)));
-    return names.length ? [`${agentName("cursor")} still loads ${names.join(", ")} from Claude Code's saved copy of ${copy.profile}. To take ${names.length === 1 ? "it" : "them"} out, run ${copy.refresh.map((command) => `\`${command}\``).join(" and then ")}.`] : [];
-  });
+  const renewEffects = (copy: SavedCopy, names: string[]) => names.length ? [`${agentName("cursor")} still loads ${names.join(", ")} from Claude Code's saved copy of ${copy.profile}. To take ${names.length === 1 ? "it" : "them"} out, run ${copy.refresh.map((command) => `\`${command}\``).join(" and then ")}.`] : [];
+  const desktopCopyEffects = (off: string[]) => desktopCopies(loadProfiles(options.home))
+    .flatMap((copy) => renewEffects(copy, [...new Set(off)].filter((name) => copy.behind.includes(skillLinkName(name)))));
   const libraryReaders = () => {
     const readers = configHarnessesForRoot("library");
     const active = readers.filter((id) => !options.homes.inactiveAgents?.includes(id));

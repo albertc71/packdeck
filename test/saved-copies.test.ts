@@ -22,18 +22,20 @@ function library(t: test.TestContext) {
   const homes = defaultHomes(root);
   for (const folder of [".claude", ".codex", ".cursor"]) fs.mkdirSync(path.join(root, folder), { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
-  const cache = path.join(root, ".claude", "plugins", "cache", "packdeck", "pd-daily", "0.0.0");
+  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins");
   return {
     root, homes, engine,
     snapshot: () => createPanelRequests(engine)["packdeck.snapshot"](),
-    // What `claude plugin install` leaves behind (Claude Code 2.1.358): a copy of the plugin folder and its record.
+    // What `claude plugin install` leaves behind for each profile (Claude Code 2.1.358): a copy of the plugin folder and
+    // its record.
     install() {
-      fs.rmSync(cache, { recursive: true, force: true });
-      fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily"), cache, { recursive: true });
-      fs.writeFileSync(path.join(root, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({
-        version: 2,
-        plugins: { "pd-daily@packdeck": [{ scope: "user", installPath: cache, version: "0.0.0", installedAt: "2026-12-28T14:58:37.046Z", lastUpdated: "2026-12-28T14:58:37.046Z" }] },
-      }));
+      const records = fs.readdirSync(generated).map((slug) => {
+        const cache = path.join(root, ".claude", "plugins", "cache", "packdeck", slug, "0.0.0");
+        fs.rmSync(cache, { recursive: true, force: true });
+        fs.cpSync(path.join(generated, slug), cache, { recursive: true });
+        return [`${slug}@packdeck`, [{ scope: "user", installPath: cache, version: "0.0.0", installedAt: "2026-12-28T14:58:37.046Z", lastUpdated: "2026-12-28T14:58:37.046Z" }]];
+      });
+      fs.writeFileSync(path.join(root, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: Object.fromEntries(records) }));
     },
   };
 }
@@ -138,18 +140,24 @@ test("taking a skill out of a profile, and switching off one whose folder is not
     fs.writeFileSync(path.join(source, "skills", folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} notes.\n---\nNotes.\n`);
   }
   const pack = engine.add(source);
-  engine.createProfile("Daily");
-  engine.addToProfile("Daily", pack.id, "team:notes");
-  engine.addToProfile("Daily", pack.id, "plain");
-  engine.on("Daily");
+  for (const profile of ["Daily", "Review"]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, pack.id, "team:notes");
+    engine.addToProfile(profile, pack.id, "plain");
+    engine.on(profile);
+  }
   install();
   assert.deepEqual(snapshot().skillsLoaded.cursor, ["plain", "team:notes"]);
 
+  const names = (effects: string[], skill: string, profile: string) =>
+    assert.ok(effects.some((effect) => effect.startsWith(`Grok Build desktop still loads ${skill} from Claude Code's saved copy of ${profile}.`)), `${skill} in ${profile}: ${effects.join("\n")}`);
   const removed = engine.removeFromProfile("Daily", pack.id, "plain").report!.effects;
-  const gone = removed.find((effect) => effect.startsWith("Grok Build desktop still loads plain from"));
-  assert.ok(gone?.includes(`\`${RENEW[0]}\``), removed.join("\n"));
+  names(removed, "plain", "Daily");
+  assert.ok(removed.some((effect) => effect.includes(`\`${RENEW[0]}\``)), removed.join("\n"));
   assert.ok(snapshot().skillsLoaded.cursor?.includes("plain"), "the app still loads the saved copy");
+  // Daily's copy already lags on the same skill.
+  names(engine.removeFromProfile("Review", pack.id, "plain").report!.effects, "plain", "Review");
+  names(engine.removeFromProfile("Review", pack.id, "team:notes").report!.effects, "team:notes", "Review");
 
-  const off = engine.skillSwitch("team:notes", false, pack.id).effects;
-  assert.ok(off.some((effect) => effect.startsWith("Grok Build desktop still loads team:notes from")), off.join("\n"));
+  names(engine.skillSwitch("team:notes", false, pack.id).effects, "team:notes", "Daily");
 });
