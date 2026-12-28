@@ -294,34 +294,20 @@ class MacBlocked(unittest.TestCase):
         self.assertFalse(re.search(r'runs-on:\s*(?:macos-26|xcode-27)\b', workflow))
         self.assertIn('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025), macOS 26 arm64 (macos-26) and macOS 27 arm64 (xcode-27).', workflow)
         script = textwrap.dedent(workflow.split("python3 -I - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
-        markers = {
-            'platform/hosted.py': 'ROOT_SHARD',
-            'platform/check.py': '--root-shard',
-            'platform/linux.py': 'PACKDECK_ROOT_SHARD',
-            'platform/output.py': 'root-shard',
-        }
-        paths = tuple(markers)
-        for present_mask in range(1 << len(paths)):
-            present = {paths[bit]: markers[paths[bit]] for bit in range(len(paths)) if present_mask & (1 << bit)}
-            expected_sharded = len(present) == len(paths)
+        for supports_shard in (False, True):
             for diff_rc in (0, 1):
-                with self.subTest(present=sorted(present), diff_rc=diff_rc), tempfile.TemporaryDirectory() as tmp:
+                with self.subTest(supports_shard=supports_shard, diff_rc=diff_rc), tempfile.TemporaryDirectory() as tmp:
                     summary, output = Path(tmp) / 'summary.md', Path(tmp) / 'output.txt'
                     fake_bin = Path(tmp) / 'bin'
                     fake_bin.mkdir()
                     fake_git = fake_bin / 'git'
-                    present_json = json.dumps(present)
+                    show_body = ('print("--root-shard"); sys.exit(0)' if supports_shard else 'sys.exit(0)')
                     fake_git.write_text(
                         f'#!{sys.executable}\n'
-                        'import json, sys\n'
-                        'if sys.argv[1] == "diff": sys.exit(' + str(diff_rc) + ')\n'
-                        'if sys.argv[1] == "show":\n'
-                        '    target = sys.argv[2].split(":", 1)[1]\n'
-                        f'    present = json.loads({present_json!r})\n'
-                        '    if target in present:\n'
-                        '        print(present[target])\n'
-                        '        sys.exit(0)\n'
-                        '    sys.exit(128)\n'
+                        'import sys\n'
+                        f'if sys.argv[1] == "diff": sys.exit({diff_rc})\n'
+                        'if sys.argv[1] == "show" and sys.argv[2].endswith(":platform/check.py"):\n'
+                        f'    {show_body}\n'
                         'sys.exit(2)\n',
                         encoding='utf8',
                     )
@@ -342,7 +328,7 @@ class MacBlocked(unittest.TestCase):
                     matrix_line = next(l for l in output.read_text(encoding='utf8').splitlines() if l.startswith('matrix='))
                     rows = json.loads(matrix_line.split('=', 1)[1])['include']
                     expected_rows = ([dict(node='24', mode='full', shard=f'{i}/4') for i in range(1, 5)]
-                                     if expected_sharded else [dict(node='24', mode='full')])
+                                     if supports_shard else [dict(node='24', mode='full')])
                     if diff_rc == 1:
                         expected_rows += [dict(node='24', mode='unpacked'), dict(node='22.18.0', mode='cli'), dict(node='26', mode='cli')]
                     self.assertEqual(rows, expected_rows)

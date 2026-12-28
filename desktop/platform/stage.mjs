@@ -38,16 +38,6 @@ export function runStage(cap, file, args, options, deadline) {
   return { ...result, timedOut, failed: timedOut || result.status !== 0 };
 }
 
-export function parseRootShard(value) {
-  if (value === undefined) return null;
-  const match = typeof value === 'string' && /^([1-9][0-9]{0,2})\/([1-9][0-9]{0,2})$/.exec(value);
-  if (!match) throw Error('Root shard must be index/total with whole numbers from 1 to 999');
-  const index = Number(match[1]);
-  const total = Number(match[2]);
-  if (index > total) throw Error('Root shard index must not exceed total');
-  return { index, total, raw: value };
-}
-
 // The controller moves these lines to a private file. It also ends a line at a bare carriage return, so mark what follows
 // one too, or a kept line could read as one of the ROOT records that name failed tests.
 export function failedOutput(label, { stdout, stderr }) {

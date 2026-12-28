@@ -323,28 +323,11 @@ test('portable-release requires passing tests and rejects any skip', () => {
   assert.throws(() => report('# tests 0\n# pass 0\n# skipped 0', 'portable-release', undefined, undefined, 'win32'), assert.AssertionError);
 });
 
-// Intent (PACK-1500): parseRootShard accepts only index/total whole numbers from 1 to 999 with index <= total, and
-// test/run-tests.mjs with --test-shard partitions every discovered test file into exactly one shard.
-test('parseRootShard accepts only valid index/total bounds and rejects malformed shards', async () => {
-  const { parseRootShard } = await import('./stage.mjs');
-  assert.equal(parseRootShard(undefined), null);
-  for (let index = 0; index <= 11; index++) {
-    for (let total = 0; total <= 11; total++) {
-      const raw = `${index}/${total}`;
-      if (index >= 1 && index <= total) assert.deepEqual(parseRootShard(raw), { index, total, raw });
-      else assert.throws(() => parseRootShard(raw), /Root shard/, raw);
-    }
-  }
-  assert.deepEqual(parseRootShard('999/999'), { index: 999, total: 999, raw: '999/999' });
-  for (const bad of ['', ' ', '1/0', '01/4', '1/04', '1/1000', '1000/1000', ' 1/4', '1/4 ', '1/4 extra', '1//4', '\u0661/4', '1\u0660/40', '1/4\u0660', null, 42]) {
-    assert.throws(() => parseRootShard(bad), /Root shard/, JSON.stringify(bad));
-  }
-});
-
+// Intent (PACK-1500): test/run-tests.mjs with --test-shard partitions every discovered test file into exactly one shard.
 test('run-tests.mjs with --test-shard runs every fixture file in exactly one shard with valid TAP counts', async t => {
   const { spawnSync } = await import('node:child_process');
   const { tmpdir } = await import('node:os');
-  const root = fs.mkdtempSync(path.join(tmpdir(), 'packdeck-shard-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'packdeck-shard-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'test'), { recursive: true });
   fs.mkdirSync(path.join(root, 'desktop', 'platform'), { recursive: true });

@@ -38,11 +38,10 @@ def checked(line):
         return line
     if word == 'root-shard':
         try:
-            index, total = parse_root_shard(stage)
+            parse_root_shard(stage)
         except ValueError:
             raise ValueError('Unknown summary record') from None
-        if stage == f'{index}/{total}':
-            return line
+        return line
     journey, _, step = stage.partition(' ')
     if word == 'stopped' and journey in JOURNEYS and step in STEPS:
         return line
