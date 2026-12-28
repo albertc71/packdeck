@@ -24,7 +24,7 @@ import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { skillsKeptByPlugins } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, type SettingsAccess } from "./settings-access.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
-import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
+import { assignmentValue, CodexSkillConfigError, editTomlStringArray, findTables, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
 
@@ -1061,7 +1061,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           if (made !== undefined ? tomlKeyExists(next, "plugins", made) : entry.pointer === "toml-present:[plugins]" && tableExists(next, "[plugins]")) left.unshift(entry);
         }
       }
-      const original = withoutPackdeck(journal, next, options);
+      // Another record's entry is still in the file, or goes back into it below, so the file stays, and what it was before
+      // Packdeck stays known for finishRestore.
+      const shared = places.some((file) => sameFile(file, journal.path));
+      const earlier = withoutPackdeck(journal, next, options);
+      const original = shared ? earlier ?? next : earlier;
       if (grokJournal && original !== read) grokTouched = true;
       const grokSlugs = grokJournal
         ? journal.entries.flatMap((entry) => {
@@ -1075,8 +1079,6 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       };
       if (original === null) commitRemove(journal.path, journal.path, writeOptions, read, confirmRestore);
       else commitWrite(journal.path, journal.path, original, writeOptions, read, confirmRestore);
-      // Another record's entry is still in the file, so what the file was before Packdeck stays known for finishRestore.
-      const shared = original !== null && places.some((file) => sameFile(file, journal.path));
       if (retry || left.length > 0 || shared) moved[key] = { ...journal, entries: left };
     }
     changedFiles.push(...writeOptions[writes]!.map(({ file }) => file));
@@ -1111,17 +1113,22 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
 
 const LAST_ENDINGS = /(?:\r?\n)*$/;
 
-// Restore can switch a tool server back on or off after the journals are undone, so enabled = true and enabled = false
-// count as the same last line.
-const lastLineDigest = (text: string) => digest(text.replace(LAST_ENDINGS, "").split("\n").at(-1)!.replace(/^\s*enabled\s*=\s*(?:true|false)\b/, "enabled"));
+// The last table of a TOML file, or all of a file without one, whatever line endings follow it. The whole table counts,
+// since two entries can have the same header, as Codex's skills do, or the same last line, such as args = []. Lines that
+// switch a tool server on or off are left out, as Restore can switch one back after the journals are undone.
+const lastTableDigest = (text: string) => {
+  const header = [...tomlTableHeaders(text)].at(-1);
+  const table = text.slice(header === undefined ? 0 : findTables(text, header).at(-1)!.start);
+  return digest(table.replace(LAST_ENDINGS, "").replace(/^[ \t]*enabled[ \t]*=[ \t]*(?:true|false)\b.*$/gm, "").replace(/(?:\r?\n)+/g, "\n").trimEnd());
+};
 
 // What a settings file is without Packdeck, given next, its text with Packdeck's entries undone: null for a file Packdeck
 // created that holds nothing of anyone else's, and otherwise the bytes from before Packdeck wherever they are still known.
 function withoutPackdeck(book: FileJournal, next: string, options: ApplyOptions): string | null {
   // TOML edits can add a missing final line ending. JSON edits leave it alone.
-  if (book.path.endsWith(".toml")) {
+  if (!book.created && book.path.endsWith(".toml")) {
     if (book.original) {
-      if (lastLineDigest(next) === book.original.lastLine) next = next.replace(LAST_ENDINGS, "") + book.original.ending;
+      if (lastTableDigest(next) === book.original.lastTable) next = next.replace(LAST_ENDINGS, "") + book.original.ending;
     } else if (book.backup && fs.existsSync(book.backup)) {
       // A journal from an earlier version has only the first backup, which may have a different ending from the file at
       // the start of this cycle.
@@ -5830,7 +5837,7 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
     }
     journal.backup = backup;
     if (!journal.created && (!original.trim() || jsonFileEmpty(original))) journal.emptyOriginal = original;
-    if (!journal.created && file.endsWith(".toml")) journal.original = { lastLine: lastLineDigest(original), ending: LAST_ENDINGS.exec(original)![0] };
+    if (!journal.created && file.endsWith(".toml")) journal.original = { lastTable: lastTableDigest(original), ending: LAST_ENDINGS.exec(original)![0] };
   }
   state.files[file] = journal;
 }

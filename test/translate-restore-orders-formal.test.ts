@@ -13,7 +13,7 @@ import { scratchFolder } from "./scratch-folder.ts";
 // Translate one MCP server for several agents: "Restore puts back the original settings bytes if nothing else changed,
 // keeps your other edits, and names any translated entry it cannot match to its journal."
 
-const sentrySpec = Buffer.from(JSON.stringify({ name: "sentry-eu", transport: "http", url: "https://mcp.sentry.dev/mcp" }) + "\n");
+const trackerSpec = Buffer.from(JSON.stringify({ name: "tracker", transport: "http", url: "https://mcp.example.com/tracker", bearerTokenEnvVar: "TEAM_MCP_TOKEN" }) + "\n");
 
 function library(root: string, homes: Homes) {
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
@@ -27,8 +27,8 @@ function library(root: string, homes: Homes) {
   const translate = (spec: Buffer) => engine.applyMcpTranslation(spec, engine.previewMcpTranslation(spec).sha256);
   const set = (file: string, text: string | null) => (text === null ? fs.rmSync(file, { force: true }) : fs.writeFileSync(file, text));
   const text = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null);
-  // Restore's lines about an entry it left; the others name the agents to start again.
-  const restore = () => engine.restore().filter((line) => line.includes("MCP server"));
+  // Every line but the ones that name an agent to start again.
+  const restore = () => engine.restore().filter((line) => !line.endsWith(": start a new session"));
   return { root, homes, files, engine, translate, set, text, restore };
 }
 type Library = ReturnType<typeof library>;
@@ -44,7 +44,8 @@ function codexAndGrok(t: TestContext): Library {
   return library(root, homes);
 }
 
-const docs = '[mcp_servers.docs]\ncommand = "docs-server"';
+// The last line is also the last line of the translated tracker entry.
+const docs = '[mcp_servers.docs]\nurl = "https://mcp.example.com/docs"\nbearer_token_env_var = "TEAM_MCP_TOKEN"';
 const starts: Array<[string, string | null]> = [
   ["no file", null], ["a last line ending", `${docs}\n`], ["an empty file", ""], ["no last line ending", docs],
   ["only a line ending", "\n"], ["Windows line endings", '# Work profile\r\nmodel = "gpt-5.4"\r\n'],
@@ -73,9 +74,9 @@ for (let at = 0; at < starts.length; at += 2) {
       const before = agentFiles(shelf.root);
       const where = `${order.join(", ")}, then Restore`;
       const profiles = ["Daily", "Release"];
-      const specs = [linearSpec, sentrySpec];
+      const specs = [trackerSpec, linearSpec];
       for (const step of order) step === "switch" ? shelf.engine.on(profiles.shift()!) : shelf.translate(specs.shift()!);
-      for (const file of Object.values(shelf.files)) assert.ok(shelf.text(file)!.includes(linearUrl), `${where}: the server was in ${file}`);
+      for (const file of Object.values(shelf.files)) assert.ok(shelf.text(file)!.includes("[mcp_servers.tracker]"), `${where}: the server was in ${file}`);
       assert.deepEqual(shelf.restore(), [], where);
       assert.deepEqual(agentFiles(shelf.root), before, where);
     }
@@ -139,6 +140,63 @@ test("Restore keeps a person's own setting and names a translated entry they cha
   assert.deepEqual(shelf.restore(), []);
   assert.equal(shelf.text(shelf.files.grok), null);
   assert.equal(shelf.text(shelf.files.codex), `${own}${docs}`);
+});
+
+test("Restore leaves the last line ending of a skill entry a person added while a profile was on", (t) => {
+  const shelf = codexAndGrok(t);
+  const { codex } = shelf.files;
+  const skillOff = (name: string) => `[[skills.config]]\npath = "/skills/${name}/SKILL.md"\nenabled = false`;
+  shelf.set(codex, skillOff("triage"));
+  shelf.engine.on("Daily");
+  shelf.set(codex, `${shelf.text(codex)}\n${skillOff("deploy")}\n`);
+  assert.deepEqual(shelf.restore(), []);
+  assert.equal(shelf.text(codex), `${skillOff("triage")}\n${skillOff("deploy")}\n`);
+});
+
+test("Restore does not give a person's line in a file Packdeck created the ending from an earlier round's backup", (t) => {
+  const shelf = codexAndGrok(t);
+  const { codex } = shelf.files;
+  const own = 'model = "gpt-5.4"\n';
+  shelf.set(codex, `${own}\n\n`);
+  shelf.engine.on("Daily");
+  assert.deepEqual(shelf.restore(), []);
+  assert.equal(shelf.text(codex), `${own}\n\n`);
+  shelf.set(codex, null);
+  shelf.engine.on("Daily");
+  shelf.set(codex, own + shelf.text(codex));
+  shelf.engine.on("Release");
+  assert.deepEqual(shelf.restore(), []);
+  assert.equal(shelf.text(codex), own);
+});
+
+test("Restore keeps a settings file that a person's switched-off hook or tool server goes back into", (t) => {
+  const root = scratch(t);
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.claude, { recursive: true });
+  const shelf = library(root, homes);
+  const settings = path.join(homes.claude, "settings.json");
+  const oneLine = '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}';
+  shelf.set(settings, oneLine);
+  shelf.engine.toggleHook(shelf.engine.hooks().find((hook) => hook.command === "say done")!.id, false);
+  shelf.engine.on("Daily");
+  assert.deepEqual(shelf.restore(), []);
+  assert.equal(shelf.text(settings), oneLine);
+
+  shelf.set(settings, null);
+  shelf.engine.on("Daily");
+  const docsServer = { mcpServers: { docs: { command: "docs-server" } } };
+  shelf.set(settings, JSON.stringify({ ...JSON.parse(shelf.text(settings)!), ...docsServer }));
+  shelf.engine.toggleMcpServer("claude-settings:mcp:docs", false);
+  const { mcpServers, ...rest } = JSON.parse(shelf.text(settings)!);
+  assert.deepEqual(mcpServers, {});
+  shelf.set(settings, JSON.stringify(rest));
+  const [named, ...others] = shelf.restore();
+  assert.ok(named.includes("docs") && named.includes(settings), named);
+  assert.deepEqual(others, []);
+  assert.deepEqual(JSON.parse(shelf.text(settings)!), {});
+  shelf.set(settings, JSON.stringify({ mcpServers }));
+  assert.deepEqual(shelf.restore(), []);
+  assert.deepEqual(JSON.parse(shelf.text(settings)!), docsServer);
 });
 
 // Versions up to 0.4.0 kept only the first backup of a file, with no digest or line endings of its own for each round.
