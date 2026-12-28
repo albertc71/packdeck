@@ -167,3 +167,44 @@ test("Deduplicate on an installed Codex hook needs agent commands and the copy P
   engine.dedupe({ fix: true });
   assert.equal(engine.hooks()[0].duplicateStatus.status, "unique");
 });
+
+// The README's Codex retry still helps when the replacement pack stands by beside a direct start.
+test("Deduplicate retries a stale Codex install when the replacement hook will stand by", {
+  skip: process.platform === "win32" && "direct starts use a POSIX script's first line",
+}, (t) => {
+  const root = scratchFolder(t, "packdeck-hook-retry-");
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.codex, { recursive: true });
+  const refused: { agent?: string } = {};
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: agents(homes, refused, []) });
+  const declared = (command: string) => ({ hooks: { Stop: [{ hooks: [{ type: "command", command }] }] } });
+  const script = "#!/usr/bin/env node\nconsole.log('checked')\n";
+  const add = (name: string) => {
+    const pack = path.join(root, name);
+    writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name, version: "1.0.0" });
+    writeJson(path.join(pack, "hooks/hooks.json"), declared('"${CLAUDE_PLUGIN_ROOT}/check"'));
+    fs.writeFileSync(path.join(pack, "check"), script, { mode: 0o755 });
+    const { id } = engine.add(pack);
+    const part = engine.hooks({ sourceKind: "library" }).find((row) => row.packId === id)!;
+    engine.allowPart(part.id, part.approvalHash!);
+    engine.addToProfile("Work", id);
+    return id;
+  };
+  engine.createProfile("Work");
+  const old = add("guard");
+  engine.on("Work");
+  refused.agent = "codex";
+  engine.removeFromProfile("Work", old);
+  engine.removePack(old);
+  fs.writeFileSync(path.join(root, "check"), script, { mode: 0o755 });
+  writeJson(path.join(homes.codex, "hooks.json"), declared("~/check"));
+  add("replacement");
+  delete refused.agent;
+  const own = () => createPanelRequests(engine)["packdeck.snapshot"]().hooks.find((row) => row.rootId === "codex")!;
+  const before = own();
+  assert.equal(before.duplicateStatus.status, "active-duplicate");
+  assert.equal(before.canDeduplicate, true, "the replacement stands by instead of repeating the direct start");
+  engine.dedupe({ fix: true });
+  assert.equal(own().duplicateStatus.status, "unique");
+  assert.equal(engine.hooks({ sourceKind: "library" })[0].duplicateStatus.status, "standby-duplicate");
+});

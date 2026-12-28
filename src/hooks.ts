@@ -2288,10 +2288,11 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       const own = comparedBy(hook, undefined, home, hook.matcher);
       const matches = copies.filter(({ identity }) => sameContent(own, identity));
       // A plugin can still run a changed or removed pack's old hook. Rebuilding clears it unless the same
-      // profile sends the agent another equivalent hook.
+      // profile sends another equivalent start. Standbys are emitted too, but don't repeat a direct start.
       const selection = plan?.harnesses.find((entry) => entry.harness === harness);
       if (plan && selection && matches.some((copy) => copy.canReplace(plan) && !selection.emittedProfileItems.some((item) =>
-        item.kind === "hook" && item.slug === copy.slug && same.get(readingOf(harness))!.some((other) => other.id === item.partId),
+        item.kind === "hook" && item.slug === copy.slug && same.get(readingOf(harness))!.some((other) => other.id === item.partId) &&
+        !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId),
       ))) hook.canDeduplicate = true;
       return matches.map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
     };
