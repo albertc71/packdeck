@@ -357,6 +357,8 @@ test("packdeck restore --dry-run prints what Restore would do and changes nothin
   const words = run(made.root, "restore", "--dry-run");
   assert.match(words.stdout, /^Profiles turned off:\n  Daily$/m);
   assert.ok(words.stdout.includes(`packdeck restore --hash ${plan.sha256}`), words.stdout);
+  // An agent can keep its copy of a part the list says is removed, so the command warns of it as the window does.
+  assert.match(words.stdout, /^Agent copies that still hold a hook or tool server are named after Restore runs\.$/m);
   assert.deepEqual(differences(start, tree(made.root)), [], "listing changed files");
 
   const stale = run(made.root, "restore", "--hash", "0".repeat(64));

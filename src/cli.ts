@@ -2358,6 +2358,7 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
 function showRestorePlan(plan: RestorePlan): void {
   if (asJson) return emit(plan);
   console.log(visible(restorePlanLines(plan).join("\n")));
+  console.log("Agent copies that still hold a hook or tool server are named after Restore runs.");
   console.log(plan.changes.length ? `Nothing was changed. To restore only if this list still holds: packdeck restore --hash ${plan.sha256}` : "Nothing was changed.");
 }
 
