@@ -2375,14 +2375,22 @@ function assignSettingsTagKeys(records: HookRecord[]): void {
   }
 }
 
+type HookScanOptions = Pick<DiscoverOptions, "unopened"> & { readSettings?: SettingsReader };
+
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
-export function scanHooks(homes: Homes, home: string, { unopened, readSettings, plan }: Pick<DiscoverOptions, "unopened"> & { readSettings?: SettingsReader; plan?: HookDedupePlan } = {}): HookRecord[] {
+export function scanHooks(homes: Homes, home: string, options?: HookScanOptions): HookRecord[] {
+  return readHooks(homes, home, options)();
+}
+
+export function readHooks(homes: Homes, home: string, { unopened, readSettings }: HookScanOptions = {}) {
   const records = scanInstalledHooks(homes, home, [], unopened);
   const library = scanLibraryHooks(homes, home, records, readSettings);
   appendQuarantinedAndStashedHooks(home, records);
   assignSettingsTagKeys(records);
-  annotateHookDuplicates(records, library, homes, plan);
-  return records;
+  return (plan?: HookDedupePlan): HookRecord[] => {
+    annotateHookDuplicates(records, library, homes, plan);
+    return records;
+  };
 }
 
 // The commands found in the agents' settings, taken where a scan would otherwise read and hash each script to build its

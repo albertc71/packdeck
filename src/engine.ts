@@ -40,7 +40,7 @@ import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./ha
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
-import { LIBRARY_HOOK_HARNESSES, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
+import { LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { LIBRARY_AGENT_HARNESSES, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
@@ -3302,15 +3302,18 @@ export function openEngine(options: EngineOptions) {
     fingerprint() {
       return fingerprint(registry().homes.skillRoots);
     },
-    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }, unopened?: DiscoverOptions["unopened"], harnesses?: DedupeReport["harnesses"]): HookRecord[] {
-      let codex: ReturnType<typeof codexPluginUpdates> | undefined;
-      const all = scanHooks(options.homes, options.home, {
-        unopened,
-        plan: harnesses && {
+    readPanelHooks(unopened: DiscoverOptions["unopened"]) {
+      const finish = readHooks(options.homes, options.home, { unopened });
+      return (harnesses: DedupeReport["harnesses"]) => {
+        let codex: ReturnType<typeof codexPluginUpdates> | undefined;
+        return finish({
           harnesses,
           codex: () => codex ??= harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off",
-        },
-      });
+        });
+      };
+    },
+    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }, unopened?: DiscoverOptions["unopened"]): HookRecord[] {
+      const all = scanHooks(options.homes, options.home, { unopened });
       if (!filters) return all;
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;

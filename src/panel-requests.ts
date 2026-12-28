@@ -441,6 +441,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     const installed = engine.installed(undefined, named({}), library);
     const snapshot = whileShowing(() => reads.during(() => collectingSettingsErrors(library, () => {
       const subagents = engine.agents(undefined, named({ subagentFolder: true }));
+      // Hook policy failures must be known before the tool server audit caches the shared scan. Only the
+      // Inspector action needs the later duplicate report, so finish the same hook scan once it is available.
+      const finishHooks = engine.readPanelHooks(named({ hookFolder: true }));
       const commands = engine.commands(undefined, named({ commandFolder: true }));
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
@@ -453,7 +456,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       // Each agent's own choice of copies is more than half of a large library's answer, and the screens show only the
       // names of the skills it leaves an agent with.
       const { harnesses, ...dedupe } = engine.dedupe();
-      const hooks = engine.hooks(undefined, named({ hookFolder: true }), harnesses);
+      const hooks = finishHooks(harnesses);
       // Grok Build's own settings go by a skill's name and Antigravity's by its folder's name, so they hold off a
       // profile's copy too, although the plugin written for the agent has it. That copy's folder has the skill's name.
       const grokSkillsOff = engine.grokSkillsOff();
