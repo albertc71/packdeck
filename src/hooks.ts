@@ -4719,23 +4719,19 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       return [reading, beside.filter((other) => other.id !== hook.id && sameContent(read(hook, reading), read(other, reading)))];
     }));
     const hookIds = [...new Set([...same.values()].flat().map((other) => other.id))];
-    const loadedFrom = (harness: HarnessId): string[] => {
-      const from = same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)).map((other) => other.rootId);
-      // A pack hook's own row counts the copies that hold it, so only a hook of the person's own is compared with them.
+    const matchingCopies = (harness: HarnessId) => {
       const copies = held.get(harness);
-      if (!copies || from.length > 0 || hook.sourceKind === "library") return from;
+      if (!copies) return [];
       const { everywhere, claude } = hookHome(hook);
       const home = harness === "claude" && hook.rootId === "claude" ? claude : everywhere;
-      const own = comparedBy(hook, undefined, home, hook.matcher);
-      const matches = copies.filter(({ identity }) => sameContent(own, identity));
-      // A plugin can still run a changed or removed pack's old hook. Rebuilding clears it unless the same
-      // profile sends another equivalent start. Standbys are emitted too, but don't repeat a direct start.
-      const selection = plan?.harnesses.find((entry) => entry.harness === harness);
-      if (plan && selection && matches.some((copy) => copy.canReplace(plan) && !selection.emittedProfileItems.some((item) =>
-        item.kind === "hook" && item.slug === copy.slug && same.get(readingOf(harness))!.some((other) => other.id === item.partId) &&
-        !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId),
-      ))) hook.canDeduplicate = true;
-      return matches.map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
+      const own = comparedBy(hook, parts.get(hook.id), home, hook.matcher);
+      return copies.filter(({ identity }) => sameContent(own, identity));
+    };
+    const loadedFrom = (harness: HarnessId): string[] => {
+      const from = same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)).map((other) => other.rootId);
+      // Only name plugin copies as a fallback for personal hooks. A pack row already represents its own copies.
+      if (from.length > 0 || hook.sourceKind === "library") return from;
+      return matchingCopies(harness).map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
     };
     const alsoIn = (mine: HarnessId[]) => {
       const found = mine.map((harness) => ({ harness, from: loadedFrom(harness) })).filter(({ from }) => from.length > 0);
@@ -4744,11 +4740,22 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     const running = runsIn(hook);
     const twice = alsoIn(running);
     // hookIds combines matches across agents. Only a copy that contributes to this agent's warning can clear a load.
-    if (removable.size && twice.harnesses.some((harness) =>
-      [hook, ...same.get(readingOf(harness))!].some(({ id }) => removable.has(`${harness}:${id}`)),
-    )) {
-      hook.canDeduplicate = true;
-    }
+    if (plan && twice.harnesses.some((harness) => {
+      const peers = [hook, ...same.get(readingOf(harness))!];
+      if (peers.some(({ id }) => removable.has(`${harness}:${id}`))) return true;
+      // A rebuild can clear an old plugin start even when two other rows will still match. A planned
+      // standby won't repeat the start, but a skill's own hook survives without a separate plan entry.
+      const selection = plan.harnesses.find((entry) => entry.harness === harness);
+      if (!selection || harness === "antigravity") return false;
+      return matchingCopies(harness).some((copy) => {
+        if (peers.some((row) => row.approvalStatus === "allowed" && parts.get(row.id)?.inText &&
+          copiesIn(row, harness).some(({ slug }) => slug === copy.slug))) return false;
+        return !selection.emittedProfileItems.some((item) =>
+          item.kind === "hook" && item.slug === copy.slug && peers.some(({ id }) => id === item.partId) &&
+          !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId),
+        ) && copy.canReplace(plan);
+      });
+    })) hook.canDeduplicate = true;
     const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);
     const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
     const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));

@@ -168,6 +168,65 @@ test("Deduplicate on an installed Codex hook needs agent commands and the copy P
   assert.equal(engine.hooks()[0].duplicateStatus.status, "unique");
 });
 
+// The Inspector can remove the stale install even when two settings entries or two other profiles will still match.
+test("Deduplicate retries the old Codex copy beside both settings and profile duplicates, leaving those pairs intact", (t) => {
+  const root = scratchFolder(t, "packdeck-hook-pairs-");
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.codex, { recursive: true });
+  const refused: { agent?: string } = {};
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: agents(homes, refused, []) });
+  const group = (command: string) => ({ hooks: [{ type: "command", command }] });
+  const stop = group("echo audit");
+  for (const name of ["work", "release", "review"]) {
+    const pack = path.join(root, name);
+    writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name, version: "1.0.0" });
+    writeJson(path.join(pack, "hooks/hooks.json"), { hooks: { SessionEnd: [group("echo finish")], ...(name === "work" && { Stop: [stop] }) } });
+    const { id } = engine.add(pack);
+    for (const part of engine.hooks({ sourceKind: "library" }).filter((row) => row.packId === id)) engine.allowPart(part.id, part.approvalHash!);
+    engine.createProfile(name);
+    engine.addToProfile(name, id);
+    engine.on(name);
+  }
+  refused.agent = "codex";
+  engine.removeFromProfile("work", "work");
+  engine.removePack("work");
+  delete refused.agent;
+  for (const file of ["hooks.json", "hooks/extra.json"]) writeJson(path.join(homes.codex, file), { hooks: { Stop: [stop] } });
+  const panel = createPanelRequests(engine);
+  const pairs = () => panel["packdeck.snapshot"]().hooks.map(({ rootId, duplicateStatus, canDeduplicate }) =>
+    [rootId, duplicateStatus.status, duplicateStatus.codexCopies, Boolean(canDeduplicate)]).sort();
+  const roots = ["codex", "codex", "library:release", "library:review"];
+  const before = pairs();
+  engine.dedupe({ fix: true });
+  assert.deepEqual(pairs(), roots.map((id) => [id, "active-duplicate", undefined, false]));
+  assert.deepEqual(before, roots.map((id) => [id, "active-duplicate", ["pd-work"], true]));
+});
+
+// A skill's approved front-matter hook stays in the plugin, even though the plan lists no separate start for it.
+test("Deduplicate cannot remove an approved skill hook beside a Claude Code setting", (t) => {
+  const root = scratchFolder(t, "packdeck-hook-skill-");
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.claude, { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = path.join(root, "release");
+  writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "release", version: "1.0.0" });
+  const skill = path.join(pack, "skills/ship");
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: ship\ndescription: Ships a release.\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: echo audit\n---\nShip it.\n");
+  const { id } = engine.add(pack);
+  const hook = engine.hooks({ sourceKind: "library" })[0]!;
+  engine.allowPart(hook.id, hook.approvalHash!);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", id);
+  engine.on("Work");
+  edit(path.join(homes.claude, "settings.json"), (settings) => { settings.hooks = { Stop: [{ hooks: [{ type: "command", command: "echo audit" }] }] }; });
+  const rows = () => createPanelRequests(engine)["packdeck.snapshot"]().hooks.map((row) => [row.duplicateStatus.status, Boolean(row.canDeduplicate)]);
+  const retained = [["active-duplicate", false], ["active-duplicate", false]];
+  assert.deepEqual(rows(), retained);
+  engine.dedupe({ fix: true });
+  assert.deepEqual(rows(), retained);
+});
+
 // The README's Codex retry still helps when the replacement pack stands by beside a direct start.
 test("Deduplicate retries a stale Codex install when the replacement hook will stand by", {
   skip: process.platform === "win32" && "direct starts use a POSIX script's first line",
