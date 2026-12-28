@@ -132,22 +132,38 @@ function safeRealPath(target: string): string | null {
   }
 }
 
-// The places opening a file goes through, each in its folder as the file system resolves it: the file's own, then where
-// each link leads. A link that leads nowhere is followed too, since switching a hook on can put back what it leads to.
-function linkPlaces(file: string, hops = 40): string[] {
-  const dir = path.dirname(file);
-  let folder = dir;
-  try {
-    folder = fs.realpathSync.native(dir);
-  } catch {
-    if (dir !== file) folder = linkPlaces(dir, hops).at(-1)!;
+// The places opening a file goes through: every folder on the way and the file, and the same for where each link leads. A
+// link that leads nowhere is followed too, since switching a hook on can put back what it leads to.
+function linkPlaces(file: string): string[] {
+  const places: string[] = [];
+  let folder = "";
+  let rest: string[] = [];
+  const goTo = (target: string) => {
+    folder = path.parse(target).root;
+    rest = [...target.slice(folder.length).split(path.sep), ...rest];
+  };
+  goTo(path.resolve(file));
+  for (let links = 0; rest.length > 0;) {
+    const place = path.join(folder, rest.shift()!);
+    let link: string | null = null;
+    try {
+      link = fs.readlinkSync(place);
+    } catch {
+      // Not a link, or not there.
+    }
+    if (link !== null && links++ < 40) {
+      places.push(place);
+      goTo(path.resolve(folder, link));
+    } else {
+      try {
+        folder = fs.realpathSync.native(place);
+      } catch {
+        folder = place;
+      }
+      places.push(folder);
+    }
   }
-  const place = path.join(folder, path.basename(file));
-  try {
-    return hops > 0 ? [place, ...linkPlaces(path.resolve(folder, fs.readlinkSync(place)), hops - 1)] : [place];
-  } catch {
-    return [place];
-  }
+  return places;
 }
 
 function safeReadText(filePath: string, settings = false): string | null {
@@ -1424,13 +1440,15 @@ function scanStandaloneHookDirectory(
   }
 }
 
-function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[], unopened: DiscoverOptions["unopened"]): void {
+function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[] | FoundCommands, unopened: DiscoverOptions["unopened"]): void {
   const extDir = path.join(piHome, "extensions");
+  noteReaders(records, extDir, ["pi"], true);
   const entries = folderEntries(extDir, unopened);
   if (entries.length === 0) return;
   const exclusions = readPiExtensionExclusions(piHome);
   const piSettingsFile = path.join(piHome, "settings.json");
   const addExt = (targetPath: string, displayName: string): void => {
+    if (!Array.isArray(records)) return;
     let bytes: Buffer;
     try {
       const stat = fs.statSync(targetPath);
@@ -1481,6 +1499,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
     }
     if (stat.isDirectory()) {
       const pkgFile = path.join(full, "package.json");
+      noteReaders(records, pkgFile, ["pi"]);
       let handledByPkg = false;
       const pkgText = safeReadText(pkgFile);
       if (pkgText) {
@@ -1491,6 +1510,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
               if (typeof rel !== "string") continue;
               const resolved = path.resolve(full, rel);
               if (!insideRoot(resolved, [full])) continue;
+              noteReaders(records, resolved, ["pi"]);
               if (fs.existsSync(resolved)) {
                 addExt(resolved, pkg.name ? `${pkg.name} (${path.basename(resolved)})` : `${entry.name}/${path.basename(resolved)}`);
                 handledByPkg = true;
@@ -1507,6 +1527,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
       if (!handledByPkg) {
         for (const candidate of ["index.ts", "index.js"]) {
           const idx = path.join(full, candidate);
+          noteReaders(records, idx, ["pi"]);
           if (fs.existsSync(idx)) {
             addExt(idx, entry.name);
             break;
@@ -1517,8 +1538,9 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
   }
 }
 
-function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopened: DiscoverOptions["unopened"]): void {
+function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[] | FoundCommands, unopened: DiscoverOptions["unopened"]): void {
   const pluginDir = path.join(opencodeHome, "plugins");
+  noteReaders(records, pluginDir, ["opencode"], true);
   for (const entry of folderEntries(pluginDir, unopened)) {
     if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
     const full = path.join(pluginDir, entry.name);
@@ -1531,12 +1553,16 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
     }
     let sourceFile = full;
     if (stat.isDirectory()) {
-      const idx = ["index.ts", "index.js"].map((f) => path.join(full, f)).find((f) => fs.existsSync(f));
+      const idx = ["index.ts", "index.js"].map((f) => path.join(full, f)).find((f) => {
+        noteReaders(records, f, ["opencode"]);
+        return fs.existsSync(f);
+      });
       if (!idx) continue;
       sourceFile = idx;
     } else if (!EXTENSION_FILE.test(entry.name)) {
       continue;
     }
+    if (!Array.isArray(records)) continue;
     let bytes: Buffer;
     try {
       const fileStat = fs.statSync(sourceFile);
@@ -2146,15 +2172,19 @@ class FoundCommands {
   }
 }
 
-// A settings file, or a folder whose entries are hooks, and the agents that read it now, whether or not it is there.
+// The agents that read one settings or extension file, or a folder whose entries are hooks, now, whether or not it is there.
+// places: what they go through to open the file, or the folder and each link in it. folder: where the folder really is,
+// since a hook that is switched off is no longer an entry in it.
 interface HookReaders {
-  at: string;
   agents: HarnessId[];
-  folder: boolean;
+  places: string[];
+  folder?: string;
 }
 
 function noteReaders(records: HookRecord[] | FoundCommands, at: string, agents: HarnessId[], folder = false): void {
-  if (!Array.isArray(records)) records.readBy?.push({ at, agents, folder });
+  if (Array.isArray(records) || !records.readBy) return;
+  const places = linkPlaces(at);
+  records.readBy.push(folder ? { agents, places: [...places, ...linksIn(at).flatMap(linkPlaces)], folder: places.at(-1) } : { agents, places });
 }
 
 function hookReaders(homes: Homes, home: string): HookReaders[] {
@@ -2165,6 +2195,12 @@ function hookReaders(homes: Homes, home: string): HookReaders[] {
 
 const hookAgentList = new Intl.ListFormat("en-GB");
 
+// Windows and macOS open one file under any letter case, and the file system cannot give the real name of a hook that is
+// switched off. On a volume there that does tell cases apart, the worst this does is refuse a switch.
+function sameSpelling(place: string): string {
+  return process.platform === "win32" || process.platform === "darwin" ? place.normalize("NFC").toLowerCase() : place;
+}
+
 // Why this switch cannot be for one agent alone, or null when it can or changes nothing. The readers are looked up now:
 // a hook's saved record names only those of when it was switched off, and a link can lead another agent to the same file.
 // An agent's own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent alone.
@@ -2174,11 +2210,10 @@ function sharedHookHarness(readBy: HookReaders[], hook: HookRecord, enabled: boo
   const { mode } = hook.states.find((state) => state.harness === harness)!;
   if (mode !== "stash" && mode !== "quarantine") return null;
   if (enabled !== Boolean(hook.stashed || hook.quarantined)) return null;
-  const [place] = linkPlaces(hook.sourceFile);
-  const opens = (file: string) => linkPlaces(file).some((at) => insideRoot(at, [place]));
-  const agents = new Set(readBy.filter(({ at, folder }) => {
-    if (!folder) return opens(at);
-    return [path.basename(place), ...linksIn(at)].some((name) => opens(path.join(at, name)));
+  const hookFolder = sameSpelling(linkPlaces(path.dirname(hook.sourceFile)).at(-1)!);
+  const place = path.join(hookFolder, sameSpelling(path.basename(hook.sourceFile)));
+  const agents = new Set(readBy.filter(({ places, folder }) => {
+    return (folder !== undefined && sameSpelling(folder) === hookFolder) || places.some((at) => insideRoot(sameSpelling(at), [place]));
   }).flatMap(({ agents }) => agents));
   if ([...agents].every((agent) => agent === harness)) return null;
   return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.size === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
@@ -2186,7 +2221,7 @@ function sharedHookHarness(readBy: HookReaders[], hook: HookRecord, enabled: boo
 
 function linksIn(folder: string): string[] {
   try {
-    return fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink() && !entry.name.startsWith(".")).map(({ name }) => name);
+    return fs.readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink() && !entry.name.startsWith(".")).map(({ name }) => path.join(folder, name));
   } catch {
     return [];
   }
@@ -2247,6 +2282,8 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), undefined, homeScope);
   const allowManagedOnly = readAllowManagedHooksOnly(homes);
   const grokExists = isOpenFolder(homes.grok);
+  // The live watcher needs neither the plugins nor who reads the shared folder.
+  const wantsReaders = Array.isArray(records) || records.readBy !== undefined;
 
   const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && allowManagedOnly === false
     ? ["claude", "grok"]
@@ -2294,6 +2331,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   }
 
   const userReqFile = path.join(homes.grok, "requirements.toml");
+  noteReaders(records, userReqFile, ["grok"]);
   const userReqText = safeReadText(userReqFile, true);
   if (userReqText) {
     const signed = isSignedUserRequirements(homes.grok, userReqFile, userReqText);
@@ -2393,8 +2431,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
-  noteReaders(records, path.join(resolved.pi, "extensions"), ["pi"], true);
-  if (Array.isArray(records)) scanPiExtensions(resolved.pi, state, records, unopened);
+  if (wantsReaders) scanPiExtensions(resolved.pi, state, records, unopened);
 
   scanStandardJsonHookFile(path.join(resolved.copilot, "hooks.json"), {
     rootId: "copilot",
@@ -2461,8 +2498,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       records,
     });
   }
-  noteReaders(records, path.join(resolved.opencode, "plugins"), ["opencode"], true);
-  if (Array.isArray(records)) scanOpenCodePlugins(resolved.opencode, records, unopened);
+  if (wantsReaders) scanOpenCodePlugins(resolved.opencode, records, unopened);
 
   const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && allowManagedOnly === false
     ? ["cursor", "grok"]
@@ -2491,7 +2527,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
-  const sharedHarnesses = Array.isArray(records) || records.readBy ? sharedFolderAgents(homes) : [];
+  const sharedHarnesses = wantsReaders ? sharedFolderAgents(homes) : [];
   scanStandardJsonHookFile(path.join(resolved.agents, "hooks.json"), {
     rootId: "agents",
     packId: "installed:agents",

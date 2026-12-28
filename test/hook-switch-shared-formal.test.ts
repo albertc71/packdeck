@@ -13,6 +13,8 @@ const command = (name: string) => ({ type: "command", command: `echo ${name}` })
 const json = (hooks: Record<string, unknown>) => `${JSON.stringify({ hooks }, null, 2)}\n`;
 const bash = (...names: string[]) => json({ PreToolUse: [{ matcher: "Bash", hooks: names.map(command) }] });
 const script = (name: string) => `#!/bin/sh\necho ${name}\n`;
+const plugin = "export default function () {}\n";
+const piPackage = (file: string) => `${JSON.stringify({ pi: { extensions: [file] } }, null, 2)}\n`;
 
 // A hook in every settings file and folder Packdeck can switch one in, one neighbor included.
 const FILES = {
@@ -28,8 +30,8 @@ const FILES = {
   ".copilot/hooks/scan.sh": script("scan"),
   ".kimi/config.toml": '[[hooks]]\nevent = "PreToolUse"\ncommand = "echo kimi"\n',
   ".config/opencode/opencode.json": bash("opencode"),
-  ".config/opencode/plugins/notify.ts": "export default function () {}\n",
-  ".pi/agent/extensions/status.ts": "export default function () {}\n",
+  ".config/opencode/plugins/notify.ts": plugin,
+  ".pi/agent/extensions/status.ts": plugin,
   ".pi/agent/settings.json": '{\n  "extensions": []\n}\n',
   ".cursor/hooks.json": bash("desktop"),
   ".cursor/hooks/audit.sh": script("audit"),
@@ -39,7 +41,7 @@ const FILES = {
 const OPENS: Record<string, string[]> = {
   claude: [".claude/settings.json", ".claude/settings.local.json"],
   codex: [".codex/hooks.json", ".codex/hooks"],
-  grok: [".grok/hooks", ".grok/disabled-hooks"],
+  grok: [".grok/requirements.toml", ".grok/hooks", ".grok/disabled-hooks"],
   antigravity: [".gemini/config/hooks.json", ".gemini/config/hooks"],
   copilot: [".copilot/hooks.json", ".copilot/hooks"],
   kimi: [".kimi/config.toml", ".kimi/hooks"],
@@ -57,6 +59,8 @@ interface Layout {
   grokReadsOnlyItsOwn?: true;
   // What comes only once every hook is off, so no saved record knows of it: Grok Build and the links, or its settings.
   later?: "Grok Build" | "its settings";
+  // Runs under macOS's rules for file names, which Windows shares.
+  ignoresCase?: true;
   // Who reads each hook that several agents read or did. A pattern is why Packdeck never writes that file.
   readers: Record<string, string | RegExp>;
   cases: { refused: number; switched: number; notListed: number };
@@ -84,10 +88,39 @@ const LAYOUTS: Record<string, Layout> = {
     cases: { refused: 56, switched: 26, notListed: 31 },
   },
   "one file is a link to another agent's": {
-    files: { ".config/opencode/plugins/bundle/index.ts": "export default function () {}\n" },
+    files: { ".config/opencode/plugins/bundle/index.ts": plugin },
     links: { ".copilot/hooks.json": ".codex/hooks.json", ".copilot/hooks/borrowed.sh": ".codex/hooks/check.sh", ".grok/hooks/extra.sh": ".gemini/config/hooks/fmt.sh", ".codex/hooks/bundle.js": ".config/opencode/plugins/bundle/index.ts" },
     readers: { ...GROK_TOO, ...CODEX_FOLDER, "copilot codex": / is a link, and Packdeck writes no agent settings through a link/, "gemini fmt.sh": "grok and antigravity", "opencode bundle": "codex and opencode" },
     cases: { refused: 58, switched: 38, notListed: 38 },
+  },
+  "a link further in leads to another agent's hook": {
+    files: {
+      ".codex/hooks/gate.js": plugin,
+      ".config/opencode/plugins/kit/index.ts": plugin,
+      ".config/opencode/plugins/pack/index.ts": plugin,
+      ".config/opencode/plugins/pack/package.json": piPackage("./main.ts"),
+      "src/far/index.ts": plugin,
+      ".pi/agent/extensions/named/package.json": piPackage("./lib/index.ts"),
+      ".pi/agent/extensions/listed/main.ts": plugin,
+    },
+    links: {
+      ".grok/requirements.toml": ".kimi/config.toml",
+      ".pi/agent/extensions/bundle/index.ts": ".config/opencode/plugins/notify.ts",
+      ".pi/agent/extensions/named/lib": ".config/opencode/plugins/kit",
+      ".pi/agent/extensions/listed/package.json": ".config/opencode/plugins/pack/package.json",
+      ".config/opencode/plugins/far": "src/far",
+      ".pi/agent/extensions/far.ts": ".config/opencode/plugins/far/index.ts",
+      ".config/opencode/plugins/alias/index.js": ".codex/hooks/gate.js",
+    },
+    readers: { ...GROK_TOO, "kimi kimi": "grok and kimi", "opencode notify.ts": "pi and opencode", "opencode kit": "pi and opencode", "opencode pack": "pi and opencode", "opencode far": "pi and opencode", "codex gate.js": "codex and opencode" },
+    cases: { refused: 62, switched: 52, notListed: 47 },
+  },
+  "a link spells a switched-off hook's name in other letters": {
+    links: { ".copilot/hooks/borrowed.sh": ".codex/hooks/CHECK.sh" },
+    later: "Grok Build",
+    ignoresCase: true,
+    readers: { ...GROK_TOO, "codex check.sh": "codex and copilot" },
+    cases: { refused: 12, switched: 18, notListed: 15 },
   },
   "Grok Build and the links came once every hook was off": {
     links: FOLDER_LINKS,
@@ -109,7 +142,12 @@ interface Listed { id: string; command?: string; sourceFile: string; states: Arr
 // "claude guard" for Claude Code's hook that echoes guard, "codex check.sh" for a script in Codex's folder.
 const nameOf = ({ id, command: line, sourceFile }: Listed) => `${id.split(":")[0]} ${/^echo (\w+)$/.exec(line ?? "")?.[1] ?? path.basename(sourceFile)}`;
 
-function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, later }: Layout) {
+function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, later, ignoresCase }: Layout) {
+  if (ignoresCase && process.platform === "linux") {
+    const real = Object.getOwnPropertyDescriptor(process, "platform")!;
+    t.after(() => { Object.defineProperty(process, "platform", real); });
+    Object.defineProperty(process, "platform", { ...real, value: "darwin" });
+  }
   const { home, write, packdeck } = commandHome(t, "packdeck-hook-shared-");
   const at = (file: string) => path.join(home, file);
   const all = Object.entries({ ...FILES, ...files });
@@ -117,7 +155,8 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
   const link = () => {
     for (const [from, to] of Object.entries(links)) {
       fs.rmSync(at(from), { recursive: true, force: true });
-      fs.symlinkSync(at(to), at(from), fs.statSync(at(to)).isDirectory() ? "junction" : "file");
+      fs.mkdirSync(path.dirname(at(from)), { recursive: true });
+      fs.symlinkSync(at(to), at(from), path.extname(to) ? "file" : "junction");
     }
   };
   for (const [file, text] of all.filter((entry) => !later || !isGrok(entry))) write(file, text);
