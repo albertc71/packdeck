@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchGrokFolder, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexPluginUpdates, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchGrokFolder, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -3302,8 +3302,15 @@ export function openEngine(options: EngineOptions) {
     fingerprint() {
       return fingerprint(registry().homes.skillRoots);
     },
-    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }, unopened?: DiscoverOptions["unopened"], plan?: DedupeReport["harnesses"]): HookRecord[] {
-      const all = scanHooks(options.homes, options.home, { unopened, plan });
+    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }, unopened?: DiscoverOptions["unopened"], harnesses?: DedupeReport["harnesses"]): HookRecord[] {
+      let codex: ReturnType<typeof codexPluginUpdates> | undefined;
+      const all = scanHooks(options.homes, options.home, {
+        unopened,
+        plan: harnesses && {
+          harnesses,
+          codex: () => codex ??= harnesses.some(({ harness }) => harness === "codex") ? codexPluginUpdates(options.home, options) : "off",
+        },
+      });
       if (!filters) return all;
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
