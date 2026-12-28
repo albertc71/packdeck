@@ -46,13 +46,12 @@ function enabledFor(homes: Homes, home: string, agent: Recipient): (slug: string
   if (homes.inactiveAgents?.includes(agent)) return () => false;
   const base = ownFolder(homes, agent);
   if (agent === "grok") {
-    const plugins = grokPlugins(homes);
+    const { stateOf } = grokPlugins(homes);
     return (slug) => {
       const folder = path.join(base, "plugins", slug);
       if (missingPlainly(folder, base)) return false;
       if (!routeLeaf(folder, base)?.isDirectory()) throw new Error("Unverified Grok plugin folder");
-      // Grok loads a folder through the first path that reaches it, so a link beside it can be the one in use.
-      const state = plugins.find((plugin) => plugin.installPath && realPath(plugin.installPath) === realPath(folder))?.state;
+      const state = stateOf(folder);
       if (state !== "on" && state !== "off") throw new Error("Unverified Grok plugin");
       return state === "on";
     };
@@ -229,8 +228,7 @@ export function projectedCommands(homes: Homes) {
         // Grok's terminal environment is not ours to read, so a variable there can name any plugin.
         if (disabled.dynamic) throw new Error("Unresolved plugin selectors");
         plugins ??= grokPlugins(homes);
-        // Grok keeps the first folder that gives a plugin its name.
-        if (plugins.some((plugin) => plugin.name === slug && plugin.pluginId < slug)) throw new Error("Another folder has this plugin's name");
+        if (!plugins.canSupply(slug)) throw new Error("Another folder may supply this plugin");
       }
       copies(profile, agent, (file) => preview.files.get(file), receive, () => { throw new Error("Incomplete command preview"); });
     }

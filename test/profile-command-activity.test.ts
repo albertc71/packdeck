@@ -220,6 +220,56 @@ test("a profile's commands do not count on Grok while an earlier folder supplies
   assert.deepEqual(gains(), ["claude", "codex", "grok"]);
 });
 
+// The Commands guide: a profile's copy counts only where it is loaded. A switch preview must name Grok exactly when the
+// switch then delivers there, whatever earlier folders and settings Packdeck can check.
+test("a switch preview names Grok only when the switch then delivers a copy Packdeck can check", (t) => {
+  const { homes, engine, current } = notes(t);
+  const plugins = path.join(homes.grok, "plugins");
+  const config = path.join(homes.grok, "config.toml");
+  const earlier = path.join(plugins, "backup-notes");
+  const manifest = (text: string) => { fs.mkdirSync(earlier); fs.writeFileSync(path.join(earlier, "plugin.json"), text); };
+  const entries = (count: number) => { for (let i = 0; i < count; i++) fs.writeFileSync(path.join(plugins, `a${i}`), ""); };
+  const cases: [string, boolean, () => void][] = [
+    ["no earlier folder", true, () => {}],
+    ["a manifest Grok rejects", true, () => manifest('{"name":"pd-notes","commands":5}')],
+    ["a manifest too large to check", false, () => manifest(`{"name":"pd-notes","description":"${"x".repeat(256 * 1024)}"}`)],
+    ["a link out of the plugins folder", false, () => fs.symlinkSync(path.join(homes.userHome!, "notes"), earlier, "junction")],
+    // Packdeck reads the first 500 entries.
+    ["499 earlier entries", true, () => entries(499)],
+    ["500 earlier entries", false, () => entries(500)],
+    ["settings too large to check", false, () => fs.appendFileSync(config, `\n# ${"x".repeat(512 * 1024)}\n`)],
+  ];
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    cases.push(["a closed folder", false, () => { manifest('{"name":"minutes"}'); fs.chmodSync(earlier, 0); }]);
+  }
+  const settings = fs.readFileSync(config, "utf8");
+  for (const [kind, delivers, arrange] of cases) {
+    engine.off("Notes");
+    fs.rmSync(plugins, { recursive: true, force: true });
+    fs.mkdirSync(plugins);
+    arrange();
+    const { agents, warnings } = engine.loadout();
+    const gains = agents.filter((a) => a.profileImpacts.some((p) => p.deltaLoadedCount > 0)).map((a) => a.harness);
+    assert.equal(gains.includes("grok"), delivers, kind);
+    assert.equal(warnings.some((w) => w.message === "Could not preview the commands in Notes"), !delivers, kind);
+    engine.on("Notes");
+    assert.equal(current().includes("grok:Notes:draft-notes"), delivers, kind);
+    if (kind === "a closed folder") fs.chmodSync(earlier, 0o755);
+    if (kind.startsWith("settings")) fs.writeFileSync(config, settings);
+  }
+});
+
+test("a switch preview leaves out a Grok plugins folder Packdeck cannot list", { skip: process.platform === "win32" || process.getuid?.() === 0 }, (t) => {
+  const { homes, engine } = notes(t);
+  const plugins = path.join(homes.grok, "plugins");
+  engine.off("Notes");
+  fs.mkdirSync(plugins, { recursive: true });
+  fs.chmodSync(plugins, 0o111);
+  const { agents, warnings } = engine.loadout();
+  assert.deepEqual(agents.filter((a) => a.profileImpacts.some((p) => p.deltaLoadedCount > 0)).map((a) => a.harness).sort(), ["claude", "codex"]);
+  assert.ok(warnings.some((w) => w.message === "Could not preview the commands in Notes"));
+});
+
 test("Codex command activity uses its installed version before the marketplace and checks the selected skill", (t) => {
   const { homes, engine, slug, market, current } = notes(t);
   const cache = path.join(homes.codex, "plugins/cache/packdeck", slug);
