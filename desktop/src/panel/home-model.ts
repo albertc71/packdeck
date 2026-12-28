@@ -96,12 +96,14 @@ const startsEach = (desktop: DesktopServer) => desktop === "program" ? ` ${agent
 
 export type DesktopServer = "program" | "address" | null
 // How the desktop app gets a tool server that profiles clash over: null when it gets none of their copies.
-export function desktopServer(clash: Clash, agents: AgentIdentity[], servers: Pick<McpServerRecord, "name" | "command" | "url">[]): DesktopServer {
+export function desktopServer(clash: Clash, agents: AgentIdentity[], profiles: Profile[], contents: (profile: Profile) => { servers: Pick<McpServerRecord, "name" | "command" | "url">[] }): DesktopServer {
   if (clash.kind !== "mcp") return null
   const { reached, unreached } = agentReach(agents)
   if (!reached.some((agent) => agent.id === "claude") || !unreached.some((agent) => agent.id === "cursor")) return null
-  const named = servers.filter((server) => server.name === clash.name)
-  return named.some((server) => server.url) && !named.some((server) => server.command) ? "address" : "program"
+  const held = profiles.filter((profile) => clash.profiles.includes(profile.name)).flatMap((profile) => contents(profile).servers)
+    .filter((server) => server.name.toLowerCase() === clash.name.toLowerCase())
+  if (!held.length) return null
+  return held.some((server) => server.url) && !held.some((server) => server.command) ? "address" : "program"
 }
 
 // What a set the coding agent staged is called, on its change card and on Home.

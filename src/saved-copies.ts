@@ -45,8 +45,9 @@ export function savedProfileCopies(userHome: string, library: string, profiles: 
   const enabled = record(json(path.join(claude, "settings.json")).enabledPlugins);
   const installed = record(json(path.join(claude, "plugins", "installed_plugins.json")).plugins);
   return Object.keys(enabled).sort().flatMap((id) => {
-    const [slug, marketplace] = id.split("@");
-    if (enabled[id] !== true || marketplace !== "packdeck" || !isPluginSlug(slug)) return [];
+    // The id goes into commands a person pastes into a shell, so all of it has to be a plugin name Packdeck writes.
+    const slug = id.slice(0, id.indexOf("@"));
+    if (enabled[id] !== true || id !== `${slug}@packdeck` || !isPluginSlug(slug)) return [];
     const entries = Array.isArray(installed[id]) ? installed[id] as unknown[] : [];
     const root = entries.map(record).find((entry) => entry.scope === "user")?.installPath;
     if (typeof root !== "string" || !path.isAbsolute(root)) return [];

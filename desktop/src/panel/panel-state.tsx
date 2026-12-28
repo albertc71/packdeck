@@ -14,7 +14,7 @@ import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByL
 import { buildSkillDuplicateMap, dedupeIssueCounts, hookTitle, type SkillDuplicateStatus } from "./hub-shared"
 import { NO_FILTERS, type LibraryFilters } from "./library-model"
 import { modRecords, type ModRecord } from "./mods-model"
-import { clashVersions, desktopServer, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
+import { clashVersions, contentsOf, desktopServer, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { agentUndoItem, commandUndoItem, hookUndoItem, mcpUndoItem, batchEntityUndo, resolveEntityUndo, switchesOneAgent, type EntityUndoItem, type SkillBatchUndoTarget } from "./undo-model"
 import { covers, type Health } from "./health-needs"
 import { indexSkillSwitches } from "./skill-switches"
@@ -1134,7 +1134,7 @@ function usePanelState() {
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
     return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profilesError ? null : profiles, state.data?.savedCopies)
-  }, [packs, installed, enabled, tags, labels, crew, profiles, profilesError])
+  }, [packs, installed, enabled, tags, labels, crew, profiles, profilesError, state.data?.savedCopies])
   const getSkillDuplicates = React.useMemo(() => {
     let map: Map<string, SkillDuplicateStatus> | undefined
     return () => {
@@ -1163,7 +1163,7 @@ function usePanelState() {
     named: namedFolders(unopened),
     packTitle: (id) => { const pack = packMap.get(id); return pack && packTitle(pack) }, reloadShown: firstDoneShown,
     versions: (clash) => clashVersions(clash, profiles, { memberSkills, hooks, subagents, mcpServers, commands, parts }),
-    desktop: (clash) => desktopServer(clash, agents, mcpServers),
+    desktop: (clash) => desktopServer(clash, agents, profiles, (profile) => contentsOf(profile, { memberSkills, hooks, subagents, mcpServers, commands, parts })),
   }), [state.data, parts, dedupe, state.reload, state.staged, state.stagedError, state.health, firstDoneShown, packMap])
   const undoOf = (text: string, switches: ProfileSwitch[]): Undo | undefined => {
     const back = undoSwitches(switches, profiles)

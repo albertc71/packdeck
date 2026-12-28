@@ -35,7 +35,7 @@ import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, closedWhileShowing, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
-import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, linkPlaces, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, linkPlaces, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
@@ -1056,9 +1056,11 @@ export function openEngine(options: EngineOptions) {
       }
     }
     if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
+    const behindBefore = new Set(desktopCopies(profiles).flatMap((copy) => copy.behind));
     profile.members.splice(index, 1);
     const report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     saveProfiles(base, profiles);
+    report.effects.push(...desktopCopyEffects(desktopCopies(profiles).flatMap((copy) => copy.behind.filter((name) => !behindBefore.has(name)))));
     return { profile, report };
   };
   // Undo asks only after it has put the plugin list back, so its plugins suit the agents that list names and, as in a switch,
@@ -1164,10 +1166,10 @@ export function openEngine(options: EngineOptions) {
     return lines.length ? [...lines, CREW_RELOAD] : [];
   };
   const desktopCopies = (profiles: Profile[]) => absentAgents(options.homes).has("cursor") || options.homes.inactiveAgents?.includes("cursor")
-    ? [] : savedProfileCopies(crewHome, options.home, profiles);
+    ? [] : savedProfileCopies(resolveHarnessHomes(options.homes).userHome, options.home, profiles);
   // Claude Code's own switch and Packdeck's plugin leave the saved copy as it was, so a switch off says how to renew it.
   const desktopCopyEffects = (off: string[]) => desktopCopies(loadProfiles(options.home)).flatMap((copy) => {
-    const names = [...new Set(off)].filter((name) => copy.behind.includes(name));
+    const names = [...new Set(off)].filter((name) => copy.behind.includes(skillLinkName(name)));
     return names.length ? [`${agentName("cursor")} still loads ${names.join(", ")} from Claude Code's saved copy of ${copy.profile}. To take ${names.length === 1 ? "it" : "them"} out, run ${copy.refresh.map((command) => `\`${command}\``).join(" and then ")}.`] : [];
   });
   const libraryReaders = () => {
@@ -1206,7 +1208,7 @@ export function openEngine(options: EngineOptions) {
     const crew = crewReading();
     const result = applySwitches(packs, remaining, targeted);
     if (crew.state === "on") result.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), changes.map((change) => skillLinkName(change.name))));
-    result.effects.push(...desktopCopyEffects(changes.filter((change) => !change.enabled).map((change) => skillLinkName(change.name))));
+    result.effects.push(...desktopCopyEffects(changes.filter((change) => !change.enabled).map((change) => change.name)));
     return result;
   };
   const assertSendRoute = (agent: string) => {
@@ -3248,8 +3250,8 @@ export function openEngine(options: EngineOptions) {
           ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath))];
         report.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), touched));
       }
-      report.effects.push(...desktopCopyEffects([...configOps.filter((op) => !op.enabled).map((op) => skillLinkName(op.name)),
-        ...appliedQuarantine.filter((op) => op.action === "quarantine").map((op) => path.basename(op.entry.originalPath))]));
+      report.effects.push(...desktopCopyEffects([...configOps.filter((op) => !op.enabled).map((op) => op.name),
+        ...appliedQuarantine.filter((op) => op.action === "quarantine").map((op) => op.entry.name)]));
       return report;
     },
     crewHarness() {

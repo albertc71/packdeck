@@ -497,7 +497,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ])].sort()]));
       const savedCopies = engine.savedCopies(status.profiles);
       // The desktop app has its profiles' skills from Claude Code's saved copies, which no folder or plugin it is written shows.
-      if (savedCopies.length && !unknown.has("cursor")) skillsLoaded.cursor = [...new Set([...skillsLoaded.cursor ?? [], ...savedCopies.flatMap((copy) => copy.skills)])].sort();
+      if (savedCopies.length && !unknown.has("cursor")) {
+        // A copy knows its skills by folder, and skillsLoaded by name: a folder cannot hold every character a name can.
+        const names = [...packs.flatMap((pack) => pack.skills), ...installed].map((skill) => skill.name);
+        const loaded = savedCopies.flatMap((copy) => copy.skills).flatMap((folder) => {
+          const known = names.filter((name) => skillLinkName(name) === folder);
+          return known.length ? known : [folder];
+        });
+        skillsLoaded.cursor = [...new Set([...skillsLoaded.cursor ?? [], ...loaded])].sort();
+      }
       const allClashes = status.profiles.every((profile) => profile.on)
         ? status.clashes
         : engine.allClashes(status.profiles, status.switches);

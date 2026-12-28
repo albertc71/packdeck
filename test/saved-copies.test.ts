@@ -111,14 +111,45 @@ test("a shared tool server's words say how the desktop app uses it", (t) => {
   const { snapshot } = library(t);
   const agents = snapshot().agents;
   const clash = { kind: "mcp" as const, name: "notes", profiles: ["Daily", "Review"] };
-  const program = clashEffect(clash, desktopServer(clash, agents, [{ name: "notes", command: "npx" }]));
+  const profiles = ["Daily", "Review", "Spare"].map((name) => ({ name, on: true, members: [] }));
+  // Spare is not in the clash, so the server of the same name it holds changes nothing.
+  const words = (held: { name: string; command?: string; url?: string }, with_ = agents) =>
+    clashEffect(clash, desktopServer(clash, with_, profiles, (profile) => ({ servers: [profile.name === "Spare" ? { name: "notes", command: "uvx" } : held] })));
+  const program = words({ name: "notes", command: "npx" });
   assert.match(program, /Grok Build desktop starts it once for each profile that has it\./);
   assert.match(program, /^Claude Code uses each different one\./);
-  const address = clashEffect(clash, desktopServer(clash, agents, [{ name: "notes", url: "https://mcp.invalid/sse" }]));
+  const address = words({ name: "Notes", url: "https://mcp.invalid/sse" });
   assert.match(address, /^Claude Code and Grok Build desktop use each different one\./);
   assert.doesNotMatch(address, /once for each/);
   for (const gone of ["cursor", "claude"]) {
     const without = agents.filter((agent) => agent.id !== gone);
-    assert.doesNotMatch(clashEffect(clash, desktopServer(clash, without, [{ name: "notes", command: "npx" }])), /Grok Build desktop/, `without ${gone}`);
+    assert.doesNotMatch(words({ name: "notes", command: "npx" }, without), /Grok Build desktop/, `without ${gone}`);
   }
+});
+
+// Intent (PACK-749, "show the app as On through the named profile while the copy holds the skill" and "name the step that
+// refreshes the copy"): a skill taken out of a profile stays in the saved copy as a switched off one does, and a skill is
+// named as the person knows it even when no folder can hold that name.
+test("taking a skill out of a profile, and switching off one whose folder is not its name, name the commands too", (t) => {
+  const { root, engine, snapshot, install } = library(t);
+  const source = path.join(root, "kit");
+  for (const [folder, name] of [["notes", "team:notes"], ["plain", "plain"]]) {
+    fs.mkdirSync(path.join(source, "skills", folder), { recursive: true });
+    fs.writeFileSync(path.join(source, "skills", folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} notes.\n---\nNotes.\n`);
+  }
+  const pack = engine.add(source);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id, "team:notes");
+  engine.addToProfile("Daily", pack.id, "plain");
+  engine.on("Daily");
+  install();
+  assert.deepEqual(snapshot().skillsLoaded.cursor, ["plain", "team:notes"]);
+
+  const removed = engine.removeFromProfile("Daily", pack.id, "plain").report!.effects;
+  const gone = removed.find((effect) => effect.startsWith("Grok Build desktop still loads plain from"));
+  assert.ok(gone?.includes(`\`${RENEW[0]}\``), removed.join("\n"));
+  assert.ok(snapshot().skillsLoaded.cursor?.includes("plain"), "the app still loads the saved copy");
+
+  const off = engine.skillSwitch("team:notes", false, pack.id).effects;
+  assert.ok(off.some((effect) => effect.startsWith("Grok Build desktop still loads team:notes from")), off.join("\n"));
 });

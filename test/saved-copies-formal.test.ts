@@ -17,11 +17,12 @@ import type { HarnessId, SavedCopy } from "../src/types.ts";
 const product = <T extends Record<string, readonly unknown[]>>(axes: T) =>
   Object.entries(axes).reduce<Record<string, unknown>[]>((all, [key, values]) => all.flatMap((one) => values.map((value) => ({ ...one, [key]: value }))), [{}]) as { [K in keyof T]: T[K][number] }[];
 
-test("bounded check: a saved copy is read exactly when Claude Code has its plugin on and installed for the user (54 cases)", (t) => {
+test("bounded check: a saved copy is read exactly when Claude Code has its plugin on and installed for the user (108 cases)", (t) => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-saved-rule-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const cases = product({ enabled: [true, false, "absent"], scope: ["user", "project", "none"], copy: [true, false], generated: ["holds", "lacks", "gone"] } as const);
-  assert.equal(cases.length, 54);
+  // The last id would put a second command after the plugin's name in the commands a person pastes.
+  const cases = product({ id: ["pd-work@packdeck", "pd-work@packdeck@;x"], enabled: [true, false, "absent"], scope: ["user", "project", "none"], copy: [true, false], generated: ["holds", "lacks", "gone"] } as const);
+  assert.equal(cases.length, 108);
   const plugin = (folder: string, holds: boolean) => {
     fs.mkdirSync(path.join(folder, ".claude-plugin"), { recursive: true });
     fs.writeFileSync(path.join(folder, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pd-work", version: "0.0.0", skills: "./skills/" }));
@@ -35,12 +36,12 @@ test("bounded check: a saved copy is read exactly when Claude Code has its plugi
     const saved = path.join(home, ".claude", "plugins", "cache", "packdeck", "pd-work", "0.0.0");
     plugin(saved, one.copy);
     if (one.generated !== "gone") plugin(path.join(library, "generated", "marketplace", "plugins", "pd-work"), one.generated === "holds");
-    fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify(one.enabled === "absent" ? {} : { enabledPlugins: { "pd-work@packdeck": one.enabled } }));
-    fs.writeFileSync(path.join(home, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: one.scope === "none" ? {} : { "pd-work@packdeck": [{ scope: one.scope, installPath: saved, version: "0.0.0" }] } }));
+    fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify(one.enabled === "absent" ? {} : { enabledPlugins: { [one.id]: one.enabled } }));
+    fs.writeFileSync(path.join(home, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: one.scope === "none" ? {} : { [one.id]: [{ scope: one.scope, installPath: saved, version: "0.0.0" }] } }));
 
     const copies = savedProfileCopies(home, library, [{ name: "Work" }]);
     const which = JSON.stringify(one);
-    const read = one.enabled === true && one.scope === "user";
+    const read = one.id === "pd-work@packdeck" && one.enabled === true && one.scope === "user";
     assert.equal(copies.length, read ? 1 : 0, which);
     if (!read) continue;
     assert.equal(copies[0].profile, "Work", which);
@@ -103,8 +104,9 @@ test("bounded check: the desktop app is never shown off for a skill a folder or 
     assert.equal(lines.length, 1, which);
     assert.ok(lines[0].status === "on" || lines[0].status === "on-elsewhere", `${which}: ${lines[0].status}`);
     for (const off of ["off", "quarantined", "external-off"]) assert.equal(hasStatus(entry, DESKTOP, off), false, `${off} ${which}`);
-    // A row whose switch reads off names the app as still having the skill.
-    if (!shown.isOn) assert.match(keptOn(shown)?.text ?? "", /Grok Build desktop/, which);
+    assert.equal(hasStatus(entry, DESKTOP, "on"), true, which);
+    // A row that reads as off, switched off or in no profile that is on, names the app as still having the skill.
+    if (!entry.on) assert.match(keptOn(shown)?.text ?? "", /Grok Build desktop/, which);
     assert.equal(shown.saved?.only, !folder, which);
     assert.equal(shown.saved?.refresh.length, [one.first, one.second].filter((copy) => copy === "stale").length, which);
   }

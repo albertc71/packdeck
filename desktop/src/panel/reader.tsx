@@ -145,7 +145,7 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const profilesUnread = entry.control.type === "switch" && entry.control.profilesUnread
   const where = installed ? `Found in ${item.compactPath}` : from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : `From ${pack ? packTitle(pack) : r.pack}`
   const elsewhere = item.states.filter((s) => s.status === "on-elsewhere").map((s) => labels[s.harness] ?? s.harness)
-  const held = item.isOn ? null : keptOn(item)
+  const held = entry.on ? null : keptOn(item)
   const omitted = !installed && item.isOn && item.omissions?.length ? item.omissions : null
   const omittedSummary = omitted ? omitted.map(omissionLabel).join(" · ") : ""
   const omittedDetail = omitted ? [...new Set(omitted.map(omissionReason))].join(" ") : ""
@@ -257,17 +257,18 @@ function SwitchReason({ r, item }: { r: SkillReaderTarget; item: CatalogSkill })
   const off = enabled.agents.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
   const saved = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill && (!item.relativePath || item.relativePath === r.relativePath))
   // The desktop app is no switch's agent, but a saved copy can leave it with the skill.
-  const kept = [...enabled.kept(r.pack, r.skill), ...(item.saved && item.kept.includes("cursor") ? ["cursor" as const] : [])]
+  const switched = enabled.kept(r.pack, r.skill)
+  const kept = [...switched, ...(item.saved && item.kept.includes("cursor") ? ["cursor" as const] : [])]
   const stillHas = kept.length ? `, but ${agentList(kept)} still ${kept.length === 1 ? "has" : "have"} ${r.skill}` : ""
   return (
     <p data-testid="switch-reason">
       {grokOnly(packFor(r.pack)) ? `${agentName("grok")}: switched in ~/.grok/config.toml`
-        : (enabled.agents.length ? off.length === enabled.agents.length : !enabled(r.pack, r.skill, undefined, r.relativePath)) ? "Packdeck switched it off"
+        : (enabled.agents.length ? off.length === enabled.agents.length : !enabled(r.pack, r.skill, undefined, r.relativePath)) ? `Packdeck switched it off${stillHas}`
         : off.length && enabled.agents.every((id) => off.includes(id) || kept.includes(id)) ? `Packdeck switched it off${stillHas}`
         : off.length ? `Off for ${off.map((id) => labels[id]).join(", ")}${stillHas}. Profiles decide for other agents.`
         : saved?.enabled ? "Packdeck switched it on"
-        : kept.length ? `Packdeck switched it off${stillHas}`
-        : "No Packdeck switch: profiles decide"}
+        : switched.length ? `Packdeck switched it off${stillHas}`
+        : `No Packdeck switch: profiles decide${stillHas}`}
     </p>
   )
 }

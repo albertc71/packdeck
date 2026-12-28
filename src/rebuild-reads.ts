@@ -60,9 +60,9 @@ export function rebuildReads(
     ...inHome(at.opencode, "AGENTS.md", "opencode.json", "opencode.jsonc"),
     ...inHome(at.cursor, "hooks.json", "mcp.json"),
     ...inHome(at.agents, "AGENTS.md"),
-    // Grok Build also checks the original user settings before Claude import, even with a relocated Claude home.
-    path.join(at.userHome, ".claude", "settings.json"),
-    ...(crew ? inHome(path.join(at.userHome, ".claude"), path.join("plugins", "installed_plugins.json")) : []),
+    // Grok Build checks the original user settings before Claude import, and the crew reader and the desktop app's saved
+    // copies are read here too, wherever Claude Code's home has moved.
+    ...inHome(path.join(at.userHome, ".claude"), "settings.json", path.join("plugins", "installed_plugins.json")),
   ];
   const folders = [
     libraryRoot(homes.packdeck),
@@ -88,7 +88,7 @@ export function rebuildReads(
     { path: path.join(homes.packdeck, "generated"), why: "Packdeck writes these copies of its profiles together with files that are followed" },
     { path: path.join(homes.packdeck, "commands"), why: "an unfinished agent command hides Deduplicate, and once it ends the button is back at the next refresh" },
     { path: path.join(homes.packdeck, "agent-installs.json"), why: "Home checks the last successful install with the settings and Codex cache that are followed" },
-    ...[at.claude, at.codex].map((home) => ({ path: path.join(home, "plugins"), why: "Refresh checks whether the folder opens; the settings, Claude Code catalog and Codex's copies of the profiles are followed separately" })),
+    ...[...new Set([at.claude, path.join(at.userHome, ".claude"), at.codex])].map((home) => ({ path: path.join(home, "plugins"), why: "Refresh checks whether the folder opens; the settings, Claude Code catalog and Codex's copies of the profiles are followed separately" })),
     { path: path.join(homes.packdeck, "threads"), why: "only Packdeck writes a conversation, and its screen reads it when it opens" },
     { path: path.join(homes.packdeck, "agents"), why: "plugins.json names each agent logo by its digest" },
     { path: path.join(homes.packdeck, "disabled"), why: "entities.json and manifest.json, both followed, name everything moved here" },
