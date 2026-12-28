@@ -7,8 +7,8 @@
 // what was in it, so once the files were back Restore left Packdeck's entries there and reported success. A fourth:
 // because Grok Build also reads ~/.cursor/hooks.json as a compatibility hook file, Restore leaves a stashed Cursor hook
 // off and names ~/.grok/disabled-hooks (EACCES) while ~/.grok cannot be opened, then puts it back once ~/.grok opens.
-// Another: Undo, a change to a profile that is on, a switch of a hook, tool server or subagent and a mixed change set still
-// refused in the same way, and a subagent's or slash command's switch went on but left the saved profiles unwritten.
+// A closed folder also blocked Undo, edits to an active profile, hook and tool server switches and mixed change sets.
+// Subagent and slash command switches went through but left the saved profiles unwritten.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -158,15 +158,15 @@ const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, s
   } },
 ];
 
-// Bounded check of one rule on the real engine: whichever of the folders a test below tries cannot be opened, each switch,
+// Bounded check on the real engine: whichever folders below are closed or emptied after a recorded write, each switch,
 // change to a profile, change set, Undo, All off, the duplicate fix and Restore changes every file outside them exactly as
-// with every folder open, except for a stashed Cursor hook while Grok Build’s disabled hooks cannot be read. Each step
-// names the folders and any such refusal to shift a disabled hook, and changes nothing
-// inside those; once they open, a later switch leaves every file as if they had never been closed, and Restore puts each
+// with every folder open, except for a stashed Cursor hook while Grok Build's disabled hooks cannot be read. Each step
+// names the folders and any such refusal, and changes nothing in the folders left out. Once they open, a later switch
+// leaves every file as if they had never been closed, and Restore puts each
 // back as it was before Packdeck. Two switches have to be asked for again. A library skill switched on stays recorded as
 // off for the agents whose own folders were closed, since their settings still hold that, and selected skills kept in a
-// closed folder stay as they were. No profile here holds a skill or subagent that an agent already has. Separate tests
-// cover omissions based on recorded copies and the fallback when only one subagent's directory is closed.
+// closed folder stay as they were. The profile's copy of reviewer starts with Claude Code's own copy switched off.
+// Separate tests cover omissions based on recorded copies and the fallback when only one subagent's directory is closed.
 type Closed = { shut: string[]; linked?: string[]; hidden?: string[]; deny?: typeof denyRead };
 
 // Leaves the empty folder a drive was mounted on. Putting the files back fails if anything was written there meanwhile.

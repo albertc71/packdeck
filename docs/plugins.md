@@ -193,7 +193,7 @@ Undo puts every file and folder the set changed back to the bytes it had before:
 - A withdrawn yes is never given again. Undo restores the pack and profile together. It rebuilds any saved generated plugin that would otherwise contain withdrawn hooks or tool servers, or leaves it out if its profile no longer exists. If a cached native copy still holds those parts, Undo does not turn that copy back on. Undo makes a Grok Build terminal plugin folder again from the generated plugin it has just checked, in the form Packdeck publishes for the Grok Build terminal. The folder leaves out any part whose yes was taken back since, and Packdeck records that it owns the folder it installed. Undo refuses to restore the copy in two cases: a Grok Build terminal folder that is no longer the exact one Packdeck published, and a generated plugin that changed or disappeared after Undo verified it. The first case covers, for example, a folder someone replaced with the same bytes: its recorded identity and bytes are checked.
 - When Undo puts back a profile plugin, it checks the hooks you now run yourself. If you added the same hook in Claude Code, Codex or the Grok Build terminal, Undo keeps your edit and leaves the matching pack hook out or puts it on standby. This also applies to a Grok Build plugin folder the set left unchanged, while Packdeck still owns it.
 - Packdeck runs native registration after it commits the set in History. Undo does not rerun agent commands in reverse or overwrite settings those commands changed. It leaves settings for unverified Antigravity copies alone. Packdeck keeps verified install records, deferred settings entries and their backups for `packdeck restore`, even through older Undos that did not touch those settings. It keeps checking earlier agent homes where native copies may remain, and tells you what to reload.
-- While Packdeck cannot open an agent's own folder, such as `~/.claude`, or a folder of its subagents, Undo puts back everything outside it and names that folder. It changes nothing in the folder and keeps its record of what it wrote there. Your next profile switch once the folder opens brings it up to date.
+- While Packdeck cannot open an agent's own folder, such as `~/.claude`, or a folder of its subagents, Undo puts back everything outside it and names that folder. It does the same when an agent's own folder is empty although Packdeck has something there on record. It changes nothing in the folder and keeps its record of what it wrote there. Your next profile switch once the folder opens or its files are back brings it up to date.
 
 Undo is all or nothing. Packdeck leaves the set in History and saves none of the proposed reversals when:
 
@@ -203,7 +203,7 @@ Undo is all or nothing. Packdeck leaves the set in History and saves none of the
 - a later scan created an inventory for an initially empty folder that Undo would unregister;
 - a later import or custom folder now needs a library folder that Undo would give back to another source;
 - a pack it would take away is now in a profile, has switches or a quarantined skill, or was given a yes;
-- the set moved a skill into or out of an agent's folder Packdeck cannot open now, or changed a skill's own setting there. Nothing later would bring those up to date.
+- the set moved a skill into or out of a folder Undo would leave out, or changed a skill's own setting there. Nothing later would bring those up to date.
 
 ## Commands
 
