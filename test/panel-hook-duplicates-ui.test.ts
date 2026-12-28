@@ -240,7 +240,7 @@ test("the Library and hook panel mark a personal hook beside a changed pack's ol
   id = personalId();
   await until("different script shows no duplicate warning", () => noWarning(id));
   await openItem(doc, row(id));
-  assert.equal(duplicate(), null);
+  assert.ok(duplicate() === null);
   await closePanel(doc);
 
   write(libraryScript, old);
