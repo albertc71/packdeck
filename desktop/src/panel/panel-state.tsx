@@ -1083,7 +1083,8 @@ function usePanelState() {
       const profile = profileFor(name)
       const projected = switchClashes(profiles, [{ name, enabled: nextEnabled }], allClashes, clashes, false)
       if (preview || needsProfilePreview(name, profile, false, projected)) set({ profileImpact: { name, enabled: nextEnabled, notes } })
-      else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }), profileSwitchLabel(name, nextEnabled, state.data), undoOf(`${name} is ${nextEnabled ? "on" : "off"}`, [{ name, enabled: nextEnabled }]))
+      else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }).catch(actions.refreshAfterSwitchRefusal),
+        profileSwitchLabel(name, nextEnabled, state.data), undoOf(`${name} is ${nextEnabled ? "on" : "off"}`, [{ name, enabled: nextEnabled }]))
     },
     useProfile: (name: string, exclusive = true, preview = false, notes?: string[]) => {
       const profile = profileFor(name)
@@ -1092,7 +1093,8 @@ function usePanelState() {
       const affectedNeedsPreview = preview || needsProfilePreview(name, profile, exclusive, projected) ||
         (exclusive && profiles.some((other) => other.name !== name && other.on && needsProfilePreview(other.name, other, true, projected)))
       if (affectedNeedsPreview) set({ profileImpact: { name, enabled: true, exclusive, notes } })
-      else void run(() => request("packdeck.profile.use", { name, exclusive }), exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data),
+      else void run(() => request("packdeck.profile.use", { name, exclusive }).catch(actions.refreshAfterSwitchRefusal),
+        exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data),
         undoOf(exclusive ? `Only ${name} is on` : `${name} is on`, switches))
     },
     undoLast: () => {
@@ -1113,7 +1115,7 @@ function usePanelState() {
       const projected = switchClashes(profiles, switches, allClashes, clashes, false)
       if (back.profiles.some((item) => needsProfilePreview(item.name, profileFor(item.name), false, projected))) { set({ undo: null, profileImpact: impact }); return }
       const change: ChangeSet = { operations: switches.map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
-      void run(() => applyChecked(change), "Undoing the switch", undoOf("Undone", back.profiles))
+      void run(() => applyChecked(change).catch(actions.refreshAfterSwitchRefusal), "Undoing the switch", undoOf("Undone", back.profiles))
     },
     openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", confirmRestore: false }),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
@@ -1517,16 +1519,17 @@ function usePanelState() {
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
-    // For a dialog whose request was refused: run reads the library again only after one that succeeds. Answers whether what
-    // is shown is current, so a failed read does not replace the refusal.
+    refreshAfterSwitchRefusal: async (error: unknown): Promise<never> => {
+      await actions.readAfterRefusal()
+      throw error
+    },
+    // A folder can close during a switch. Commit the new reading before run draws the refusal, even without a file
+    // notification. If the read also fails, keep the switch's error and don't claim the preview is current.
     readAfterRefusal: async (): Promise<boolean> => {
-      try {
-        const data = await requestSnapshot()
-        setState((s) => applySnapshotPatch(s, { data, ...(data.partSummaries ? { parts: data.partSummaries, partsError: "" } : {}) }))
-        return true
-      } catch {
-        return false
-      }
+      const data = await requestSnapshot().catch(() => null)
+      if (!data) return false
+      set((s) => applySnapshotPatch(s, { data, ...(data.partSummaries ? { parts: data.partSummaries, partsError: "" } : {}) }))
+      return true
     },
     loadRoutes,
     updateAsk,

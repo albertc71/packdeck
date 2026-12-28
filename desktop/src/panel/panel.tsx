@@ -207,13 +207,13 @@ function ZoomHud() {
 
 // All entry points, including command palette actions, confirm the same library-wide scope.
 function ConfirmOff({ what }: { what: "skills" | "profiles" }) {
-  const { state, set, run } = usePanel()
+  const { state, set, run, actions } = usePanel()
   const skills = what === "skills"
   const cancel = () => set({ confirmOff: null })
   const confirm = () => {
     cancel()
     void run(
-      () => request(skills ? "packdeck.pack.allOff" : "packdeck.profile.allOff"),
+      () => skills ? request("packdeck.pack.allOff") : request("packdeck.profile.allOff").catch(actions.refreshAfterSwitchRefusal),
       skills ? "Turning off all skills" : "Turning off all profiles",
     )
   }
