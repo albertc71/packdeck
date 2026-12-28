@@ -27,11 +27,12 @@ function Shown({ text }: { text: string }) {
 const jumps = (row: DiffRow, last: { left: number; right: number }) =>
   (row.left !== undefined && row.left.n > last.left + 1) || (row.right !== undefined && row.right.n > last.right + 1)
 
-function Lines({ file }: { file: ReviewFile }) {
+// bare leaves out the box and the path, for a list row that already names the file.
+function Lines({ file, bare = false }: { file: ReviewFile; bare?: boolean }) {
   const last = { left: 0, right: 0 }
   return (
-    <div className="overflow-hidden rounded-xl border" data-review-file={file.path}>
-      <div className="border-b bg-muted/60 px-3 py-1.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]"><Shown text={file.path} /></div>
+    <div className={bare ? undefined : "overflow-hidden rounded-xl border"} data-review-file={file.path}>
+      {bare ? null : <div className="border-b bg-muted/60 px-3 py-1.5 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]"><Shown text={file.path} /></div>}
       {file.note ? <p className="px-3 py-2 text-[13px] text-muted-foreground">{file.note}</p> : null}
       {file.rows?.length ? (
         <div role="group" aria-label={`Changed lines of ${file.path}`} className="max-h-72 overflow-auto py-1 font-mono text-xs leading-5">
@@ -54,7 +55,7 @@ function Lines({ file }: { file: ReviewFile }) {
           })}
         </div>
       ) : null}
-      {file.hidden ? <p className="border-t px-3 py-2 text-[13px] text-muted-foreground">{`${file.hidden} more changed lines are not shown.`}</p> : null}
+      {file.hidden ? <p className={`${bare ? "" : "border-t "}px-3 py-2 text-[13px] text-muted-foreground`}>{`${file.hidden} more changed lines are not shown.`}</p> : null}
     </div>
   )
 }
@@ -127,7 +128,7 @@ function FileRow({ file }: { file: ReviewFile }) {
         <span className="w-16 shrink-0 text-[13px] text-muted-foreground">{file.change[0].toUpperCase() + file.change.slice(1)}</span>
         <span className="min-w-0 flex-1 py-1 font-mono text-xs [overflow-wrap:anywhere]"><Shown text={file.path} /></span>
       </Disclosure>
-      <div id={id} hidden={!open} className="py-1">{open ? <Lines file={file} /> : null}</div>
+      <div id={id} hidden={!open} className="py-1">{open ? <Lines file={file} bare /> : null}</div>
     </li>
   )
 }

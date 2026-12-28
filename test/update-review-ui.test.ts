@@ -51,8 +51,28 @@ test("Update pack opens the review; Escape and Not now replace nothing, and Upda
   review()!.querySelector<HTMLButtonElement>('[data-focus-key="update-files"]')!.click();
   review()!.querySelector<HTMLButtonElement>('[data-focus-key="update-file:skills/tdd/SKILL.md"]')!.click();
   await waitForDom(doc, "the changed lines show", () => review()!.querySelector('[data-line="added"]'));
-  assert.match(review()!.querySelector('[data-review-file="skills/tdd/SKILL.md"]')!.textContent!, /Run the failing test first\.U\+202E/);
+  const lines = review()!.querySelector('[data-review-file="skills/tdd/SKILL.md"]')!;
+  assert.match(lines.textContent!, /Run the failing test first\.U\+202E/);
+  // The clean-ui rule of one fact in one place: the opened row has already named the file.
+  assert.equal(lines.closest("li")!.textContent!.split("skills/tdd/SKILL.md").length - 1, 1);
   button("Update").click();
   await waitForDom(doc, "the review closes after updating", () => !review());
   assert.equal(fs.readFileSync(saved, "utf8"), fs.readFileSync(source, "utf8"));
+  // The panel that stayed under the review reads the updated file.
+  await waitForDom(doc, "the open skill shows its new text", () => itemPanel(doc)!.textContent!.includes("Run the failing test first."));
+
+  // Settings draws its Update button anew, with no pack chosen, so keyboard focus goes to the page's heading.
+  fs.appendFileSync(source, "Then run the whole suite.\n");
+  await nav("settings");
+  const pick = () => doc.querySelector<HTMLSelectElement>('select[aria-label="Pack to update"]')!;
+  await waitForDom(doc, "the pack can be chosen", () => pick() && !pick().disabled);
+  pick().value = "matt";
+  pick().dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  const update = () => [...pick().parentElement!.parentElement!.querySelectorAll("button")].find((item) => item.textContent === "Update")!;
+  await waitForDom(doc, "Update is offered", () => !update().disabled);
+  update().focus();
+  update().click();
+  await waitForDom(doc, "the review opens from Settings", () => review() && doc.querySelector("#app[aria-busy=false]"));
+  button("Not now").click();
+  await waitForDom(doc, "focus lands on the Settings heading", () => !review() && doc.activeElement === doc.querySelector("#top h1"));
 });

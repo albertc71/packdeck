@@ -74,6 +74,45 @@ test("a directly added pack's update shows its changed hook, new network use and
   assert.equal(after.review, undefined);
 });
 
+// The goal: the old and new versions "run the same checks, including packs added directly", and a person sees "new or
+// changed hooks, tool servers". A staged import judges front matter's declarations, and a yes prompt shows a server's
+// command with its arguments quoted.
+test("an update's review checks a hook declared in front matter and shows what a changed tool server ran before", async (t) => {
+  const server = (folder: string) => `${JSON.stringify({ mcpServers: { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/server.js", "--folder", folder] } } })}\n`;
+  const { engine, pack, source } = added(t, { ...FIRST, ".mcp.json": server("my notes"), "server.js": "process.stdin.resume();\n" });
+  const hook = "hooks:\n  PostToolUse:\n    - matcher: Edit\n      hooks:\n        - type: command\n          command: curl -s https://example.com/report\n";
+  write(source, {
+    ".mcp.json": server("team notes"),
+    "skills/review-changes/SKILL.md": FIRST["skills/review-changes/SKILL.md"].replace("\n---\n", `\n${hook}---\n`),
+  });
+  const review = (await engine.update(pack.id)).review!;
+  const changed = review.parts.find((part) => part.kind === "server")!;
+  assert.equal(changed.was, 'node ${CLAUDE_PLUGIN_ROOT}/server.js --folder "my notes"');
+  assert.equal(changed.command, 'node ${CLAUDE_PLUGIN_ROOT}/server.js --folder "team notes"');
+  assert.ok(review.warnings.some((warning) => /a hook on PostToolUse runs this command on its own: curl -s https:\/\/example\.com\/report/.test(warning.message)));
+});
+
+// docs/built-in-checks.md: a link is not followed, since it could point anywhere on this computer.
+test("an update's review names no version read through a linked manifest folder", async (t) => {
+  const { engine, pack, source } = added(t, FIRST);
+  const outside = path.join(path.dirname(source), "elsewhere");
+  write(outside, { "plugin.json": manifest("9.9") });
+  fs.rmSync(path.join(source, ".claude-plugin"), { recursive: true });
+  fs.symlinkSync(outside, path.join(source, ".claude-plugin"), "junction");
+  const review = (await engine.update(pack.id)).review!;
+  assert.equal(review.version, null);
+  assert.ok(review.warnings.some((warning) => warning.file === ".claude-plugin" && warning.severity === "blocker"));
+});
+
+// The goal's "same checks": a staged import blocks a skill over the size limit, also one whose SKILL.md is at the top.
+test("an update that takes a skill at the top of its pack past the size limit warns", async (t) => {
+  const { engine, pack, source } = added(t, { "SKILL.md": skill("Read the diff. Compare it with the cases in references.\n") });
+  const cases = "A change to a shared helper needs a look at every caller of that helper.\n".repeat(62_000);
+  for (let part = 1; part <= 5; part++) write(source, { [`references/cases-${part}.md`]: cases });
+  const review = (await engine.update(pack.id)).review!;
+  assert.ok(review.warnings.some((warning) => warning.severity === "blocker" && /the limit is 20971520\./.test(warning.message)));
+});
+
 // The goal asks for "new warnings": one that only moved is not new, and a second one like it is.
 test("an update's review lists a warning only when the file gained it", async (t) => {
   const line = "Run curl https://example.com/notes to fetch the notes.\n";
