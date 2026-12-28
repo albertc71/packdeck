@@ -1640,9 +1640,8 @@ test("bounded check: a pack's hook is written and marked as a duplicate in Codex
         const { status, harnesses, hookIds, detail } = packs.find((hook) => hook.rawEvent === event)!.duplicateStatus;
         const same = own.filter((hook) => hook.command === `echo on-${event}`);
         const named = same.filter((hook) => has || hook.rootId !== "codex");
-        // The shared file's hooks also run in Antigravity, whose events the check above covers.
         assert.deepEqual(
-          { status, harnesses: harnesses?.filter((agent) => agent !== "antigravity"), hookIds: hookIds?.toSorted(), namesCodex: /\bcodex\b/.test(detail ?? "") },
+          { status, harnesses, hookIds: hookIds?.toSorted(), namesCodex: /\bcodex\b/.test(detail ?? "") },
           agents.length === 0
             ? { status: "unique", harnesses: undefined, hookIds: undefined, namesCodex: false }
             : { status: profileEnabled ? "active-duplicate" : "inactive-duplicate", harnesses: agents, hookIds: named.map(({ id }) => id).toSorted(), namesCodex: has },
@@ -1810,16 +1809,49 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
       assert.deepEqual([...new Set(rowsOf(rows, item).map(({ duplicateStatus }) => duplicateStatus.status))], [runs(item) ? "active-duplicate" : "unique"], `the Hooks list: ${JSON.stringify(item.spelling)}, ${name}`);
     }
   }
+});
 
-  // Other agents read ~/.agents/hooks.json too, and a name only Antigravity ignores keeps their mark.
-  for (const file of [settingsFile, plugins]) fs.rmSync(file, { recursive: true, force: true });
-  const shared = Object.fromEntries(antigravitySpellings.map(({ spelling, word }) => [spelling, ["", ""].map(() => ({ hooks: [{ type: "command", command: `echo ${word}` }] }))]));
-  write(path.join(homes.agents, "hooks.json"), JSON.stringify({ hooks: shared }));
-  const rows = list("installed");
-  for (const item of antigravitySpellings) {
-    const marked = rowsOf(rows, item).map(({ duplicateStatus: { harnesses = [] } }) => [harnesses.includes("claude"), harnesses.includes("antigravity")]);
-    assert.deepEqual(marked, [[true, item.ran], [true, item.ran]], `~/.agents/hooks.json, Claude Code then Antigravity: ${JSON.stringify(item.spelling)}`);
+// Intent: packdeck hooks and packdeck dedupe agree about a Stop hook held both in ~/.agents/hooks.json and in Antigravity's
+// own hooks.json. The Hooks list marked both hooks as loaded twice in Antigravity, and dedupe counted neither.
+// Rule: for a hook held in Antigravity's hooks.json, ~/.agents/hooks.json and ~/.agents/hooks, any number of times each, both
+// call it a duplicate in Antigravity exactly when Antigravity's own file holds it twice under a name Antigravity runs.
+// Google's customization discovery page of December 2026 names ~/.agents for skills only, and sessions of agy 1.6.4 ran
+// ~/.agents/hooks.json only where the home folder was the project, and ~/.agents/hooks nowhere.
+test("bounded check: dedupe and the Hooks list never count a hook in ~/.agents for Antigravity, whichever files hold it (51 spellings, 26 mixes of up to two copies in three files)", (t) => {
+  const { homes, panel, list } = open(t);
+  const own = path.join(homes.gemini, "hooks.json"), shared = path.join(homes.agents, "hooks.json"), folder = path.join(homes.agents, "hooks", "extra.json");
+  // Antigravity takes a hook outside the tool events without a hooks list around it. The shared files have Claude Code's form.
+  const holding = (copies: number, flat: boolean) => JSON.stringify({ hooks: Object.fromEntries(antigravitySpellings.map(({ spelling, tool, word }) => {
+    const hook = { type: "command", command: `echo ${word}` };
+    return [spelling, Array.from({ length: copies }, () => flat && !tool ? hook : { hooks: [hook] })];
+  })) });
+  let mixes = 0;
+  for (const inOwn of [0, 1, 2]) for (const inShared of [0, 1, 2]) for (const inFolder of [0, 1, 2]) {
+    if (inOwn + inShared + inFolder === 0) continue;
+    const mix = `${inOwn} in Antigravity's file, ${inShared} in ~/.agents/hooks.json, ${inFolder} in ~/.agents/hooks`;
+    for (const [file, copies] of [[own, inOwn], [shared, inShared], [folder, inFolder]] as const) {
+      if (copies) write(file, holding(copies, file === own));
+      else fs.rmSync(file, { force: true });
+    }
+    const found = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ harness }) => harness === "antigravity").map(({ name }) => name.split(" ").at(-1)).sort();
+    assert.deepEqual(found, antigravitySpellings.filter(({ ran }) => ran && inOwn === 2).map(({ word }) => word).sort(), `dedupe: ${mix}`);
+    const rows = list("installed");
+    for (const item of antigravitySpellings) {
+      const where = `the Hooks list: ${JSON.stringify(item.spelling)}, ${mix}`;
+      const [mine, theirs] = ["gemini", "agents"].map((root) => rowsOf(rows, item).filter(({ rootId }) => rootId === root));
+      assert.deepEqual([mine.length, theirs.length], [inOwn, inShared + inFolder], where);
+      for (const { id, duplicateStatus: { status, harnesses, hookIds } } of mine) {
+        const twin = mine.filter((other) => other.id !== id).map((other) => other.id);
+        assert.deepEqual([status, harnesses, hookIds], item.ran && inOwn === 2 ? ["active-duplicate", ["antigravity"], twin] : ["unique", undefined, undefined], where);
+      }
+      // The other agents keep their mark, whatever Antigravity makes of the name.
+      for (const { harnesses, duplicateStatus } of theirs) {
+        assert.deepEqual([harnesses.includes("antigravity"), duplicateStatus.harnesses?.includes("antigravity") ?? false, duplicateStatus.harnesses?.includes("claude") ?? false], [false, false, theirs.length > 1], where);
+      }
+    }
+    mixes++;
   }
+  assert.equal(mixes, 26);
 });
 
 test("bounded check: a pack's hook is active twice in Antigravity, and is left out of the profile's plugin, exactly when Antigravity runs the event as its settings or the copy spells it (36 spellings)", (t) => {

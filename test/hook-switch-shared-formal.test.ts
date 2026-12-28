@@ -66,7 +66,7 @@ interface Layout {
   cases: { refused: number; switched: number; notListed: number };
 }
 
-const EVERY = "claude, codex, antigravity, grok, cursor, copilot, kimi and opencode";
+const EVERY = "claude, codex, grok, cursor, copilot, kimi and opencode";
 const GROK_TOO = { "claude guard": "claude and grok", "claude log": "claude and grok", "claude local": "claude and grok", "cursor desktop": "cursor and grok", "cursor audit.sh": "cursor and grok" };
 const CODEX_FOLDER = { "codex codex": "codex and copilot", "codex check.sh": "codex and copilot" };
 const FOLDER_LINKS = { ".copilot": ".codex", ".pi/agent/extensions": ".config/opencode/plugins" };
@@ -74,7 +74,7 @@ const LAYOUTS: Record<string, Layout> = {
   "Grok Build reads other agents' settings, and most agents the shared folder": {
     files: { ".agents/hooks.json": bash("shared"), ".agents/hooks/every.sh": script("every") },
     readers: { "agents shared": EVERY, "agents every.sh": EVERY, ...GROK_TOO },
-    cases: { refused: 104, switched: 48, notListed: 38 },
+    cases: { refused: 96, switched: 48, notListed: 38 },
   },
   "Grok Build is set to read only its own": {
     files: { ".grok/config.toml": "[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n" },
@@ -173,7 +173,7 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
     return info ? fs.readFileSync(file, "utf8").trim() || null : null;
   };
   const seen = () => Object.fromEntries(Object.entries(OPENS).map(([agent, own]) => {
-    const places = [...own, ...(agent === "pi" ? [] : SHARED_FOLDER), ...(agent === "grok" && !grokReadsOnlyItsOwn ? GROK_ALSO : [])];
+    const places = [...own, ...(["pi", "antigravity"].includes(agent) ? [] : SHARED_FOLDER), ...(agent === "grok" && !grokReadsOnlyItsOwn ? GROK_ALSO : [])];
     return [agent, places.map((file) => look(at(file)))];
   }));
   const hooks = async (): Promise<Listed[]> => JSON.parse((await packdeck("hooks", "--json")).stdout);
