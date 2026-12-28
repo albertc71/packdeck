@@ -1603,7 +1603,9 @@ function loadedPackHooks(
     const hooksFile = path.join(folder, config);
     const configJson = pluginJson(hooksFile);
     const written = pluginJson(path.join(folder, PARTS_RECORD)).parts;
-    const pluginItems = pluginHooks(configJson, hooksFile, folder, harness, slug, true);
+    // Only Antigravity's form of hooks.json depends on plugin.json.
+    const manifest = harness === "antigravity" ? pluginJson(path.join(folder, "plugin.json")) : null;
+    const pluginItems = pluginHooks(configJson, manifest, hooksFile, folder, harness, slug, true);
     // Claude Code alone reads hooks from a published skill's front matter; skip walking skills when the plugin recorded no parts.
     if (harness === "claude" && Array.isArray(written) && written.length > 0) pluginItems.push(...pluginSkillHooks(folder, slug, true));
     if (pluginItems.length) {
@@ -1671,7 +1673,7 @@ function loadedPackHooks(
       const expected = libraryHookIdentity(entry.record, entry.part, harness);
       if (!expected) continue;
       if (form === "antigravity") {
-        if (enabledAntigravityGroup(configJson[id]) && pluginHooks({ [id]: configJson[id] }, hooksFile, folder, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
+        if (enabledAntigravityGroup(configJson[id]) && pluginHooks({ [id]: configJson[id] }, null, hooksFile, folder, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
           loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity" }]);
         }
         continue;
@@ -1803,7 +1805,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     if (!enabledAntigravityGroup(groups[id])) continue;
     const entry = declaredEntries.get(id)!;
     const expected = libraryHookIdentity(entry.record, entry.part, "antigravity");
-    if (expected && pluginHooks({ [id]: groups[id] }, hooksFile, where, "antigravity", path.basename(where), true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
+    if (expected && pluginHooks({ [id]: groups[id] }, null, hooksFile, where, "antigravity", path.basename(where), true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
       loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity" }]);
     }
   }
