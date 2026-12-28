@@ -69,7 +69,8 @@ function placesOf({ path: folder, recordedAt = [] }: ClosedFolder): string[] {
 const insidePlaces = (places: string[], target: string): boolean => places.some((place) => insideSource(target, place));
 
 // Where target leads, by every link on the way, as far as that way can be followed when its end is not there. there is the
-// deepest folder on it that is, unless the way is closed or leads in a circle.
+// deepest folder on it that is, or the root of a drive that is out, unless the way is closed, ends at a file or leads in a
+// circle.
 function follow(target: string): { place: string; there?: string } {
   let place = path.resolve(target);
   try {
@@ -82,7 +83,7 @@ function follow(target: string): { place: string; there?: string } {
       const rest = path.relative(there, place);
       if (!entry?.isSymbolicLink()) {
         const real = entry ? fs.realpathSync.native(there) : there;
-        return { place: path.join(real, rest), there: real };
+        return { place: path.join(real, rest), ...(entry && !entry.isDirectory() ? {} : { there: real }) };
       }
       // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
       place = path.resolve(fs.realpathSync.native(path.dirname(there)), fs.readlinkSync(there), rest);
@@ -263,6 +264,8 @@ function gapsAt(folder: string): { path: string; within: string; empty?: string;
   const { place, there } = follow(missing);
   if (!there) return [];
   const link = entryAt(missing) !== undefined;
+  // On Windows a drive that is out takes its root with it, so nothing on it is there, whichever folder a link leads to.
+  if (!entryAt(there)) return [{ path: missing, within: there, link }];
   const above = path.dirname(missing);
   return [
     link ? { path: missing, within: there, empty: there, link } : { path: above, within: there, empty: above },

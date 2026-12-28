@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { agentFiles, agentFolders, inside } from "./agent-folders.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const inHome = (home: string, folder: string) => path.join(home, ...folder.split("/"));
@@ -77,31 +78,35 @@ for (const folder of folders) test(`Restore names ${folder} while it is missing,
 // on the drive led is on record only for an agent a profile is written for.
 const profiled = [".claude", ".codex", ".grok", ".gemini"], written = [...profiled, ".cursor", ".pi"];
 const slug = (folder: string) => folder.slice(1);
+// A junction needs no administrator on Windows, but it leads to a full path only.
+const junction = (target: string, place: string) => fs.symlinkSync(target, place, process.platform === "win32" ? "junction" : "dir");
 // Each way leads every linked folder onto the drive at ~/media/disk.
 const ways: Record<string, { linked: string[]; link: (home: string, folder: string) => void }> = {
   "one link": { linked: written, link: (home, folder) => {
     fs.renameSync(inHome(home, folder), path.join(home, "media/disk", slug(folder)));
-    fs.symlinkSync(path.join(home, "media/disk", slug(folder)), inHome(home, folder));
+    junction(path.join(home, "media/disk", slug(folder)), inHome(home, folder));
   } },
-  // The second link is relative, and is reached through a folder that is itself linked elsewhere.
+  // The second link is relative, and is reached through a folder that is itself linked elsewhere. That one is no junction,
+  // since Windows would follow the second link from where the junction is and not from where it leads.
   "two links in a row": { linked: written, link: (home, folder) => {
     if (!fs.existsSync(path.join(home, "dotfiles"))) {
       fs.mkdirSync(path.join(home, "work/settings"), { recursive: true });
-      fs.symlinkSync(path.join(home, "work/settings"), path.join(home, "dotfiles"));
+      fs.symlinkSync(path.join("work", "settings"), path.join(home, "dotfiles"), "dir");
     }
     fs.renameSync(inHome(home, folder), path.join(home, "media/disk", slug(folder)));
-    fs.symlinkSync(path.join("../../media/disk", slug(folder)), path.join(home, "work/settings", slug(folder)));
-    fs.symlinkSync(path.join("dotfiles", slug(folder)), inHome(home, folder));
+    fs.symlinkSync(path.join("../../media/disk", slug(folder)), path.join(home, "work/settings", slug(folder)), "dir");
+    fs.symlinkSync(path.join("dotfiles", slug(folder)), inHome(home, folder), "dir");
   } },
   "two links in a row, the second on the drive,": { linked: profiled, link: (home, folder) => {
     fs.mkdirSync(path.join(home, "media/disk/2026"), { recursive: true });
     fs.renameSync(inHome(home, folder), path.join(home, "media/disk/2026", slug(folder)));
-    fs.symlinkSync(path.join("2026", slug(folder)), path.join(home, "media/disk", slug(folder)));
-    fs.symlinkSync(path.join(home, "media/disk", slug(folder)), inHome(home, folder));
+    junction(path.join(home, "media/disk/2026", slug(folder)), path.join(home, "media/disk", slug(folder)));
+    junction(path.join(home, "media/disk", slug(folder)), inHome(home, folder));
   } },
 };
 for (const [way, { linked, link }] of Object.entries(ways)) for (const found of ["missing", "empty"] as const) {
   test(`Restore names the folders that lead by ${way} onto a drive that is out, its mount point ${found}, and leaves nothing behind once it is back`, (t) => {
+    if (way === "two links in a row" && !canLinkFiles(t, scratchFolder(t, "packdeck-links-"))) return t.skip("this account cannot make relative links");
     const { home, engine, original } = prepared(t, (at) => {
       fs.mkdirSync(path.join(at, "media/disk"), { recursive: true });
       fs.writeFileSync(path.join(at, "media/readme.txt"), "Where drives go\n");
@@ -121,6 +126,35 @@ for (const [way, { linked, link }] of Object.entries(ways)) for (const found of 
     assert.deepEqual(agentFiles(home), original);
   });
 }
+
+// A Windows drive that is out has no root either. Packdeck's record is a real one with its folder named as if it had been
+// on such a drive, whose missing root is what the system's own root answers here.
+test("Restore names a folder whose second link was on a drive that took its root with it, and keeps its record", (t) => {
+  const { home, engine } = prepared(t, undefined, false);
+  const { root } = path.parse(home);
+  const claude = inHome(home, ".claude"), onDrive = path.join(root, "2026", "claude");
+  const book = path.join(home, ".packdeck/state.json");
+  const record = () => JSON.parse(fs.readFileSync(book, "utf8"));
+  const placed = (value: unknown): unknown => typeof value === "string" ? value.replace(claude, onDrive)
+    : Array.isArray(value) ? value.map(placed)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [key.replace(claude, onDrive), placed(inner)])) : value;
+  fs.writeFileSync(book, JSON.stringify(placed(record())));
+  const { files } = record();
+  takeAway(t, claude);
+  junction(path.join(root, "packdeck-drive", "claude"), claude);
+  const lstat = fs.lstatSync;
+  const mock = t.mock.method(fs, "lstatSync", ((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+    if (target !== root) return lstat(target, options);
+    if (options?.throwIfNoEntry === false) return undefined;
+    throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${root}'`), { code: "ENOENT" });
+  }) as typeof fs.lstatSync);
+  const lines = named(engine.restore());
+  mock.mock.restore();
+  assert.deepEqual(lines, [restored(claude, "missing")]);
+  const kept = Object.entries(files).filter(([, journal]) => (journal as { path: string }).path.startsWith(onDrive));
+  assert.ok(kept.length > 0);
+  assert.deepEqual(record().files, Object.fromEntries(kept));
+});
 
 type Engine = ReturnType<typeof prepared>["engine"];
 const switches: Record<string, (engine: Engine) => unknown> = {
