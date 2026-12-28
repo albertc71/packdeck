@@ -10,6 +10,7 @@ import {
   computeLoadout,
   computeProfileImpact,
   estimateTokens,
+  formatLoadoutText,
   resolveLoadoutEntries,
   summarizeLoadoutEntries,
   type LoadoutItemKind,
@@ -1126,4 +1127,358 @@ test("Loadout respects Windows shell home rules through homes.windowsEnv", (t) =
       `grok on Windows never expands ~/ (gitBash=${hasGitBash})`,
     );
   }
+});
+
+// Intent: Loadout calls hooks from two packs one hook that runs twice only when the pack files they start hold
+// the same bytes through the same launcher and take the same arguments (keeping per-pack plugin-root file
+// arguments distinct across packs).
+// Rule: for two approved pack hooks targeting the same agent, event, and matcher, Loadout marks the second
+// Duplicate (runs twice) iff they start pack scripts with identical bytes through the same launcher with identical
+// arguments, or start the same installed program with identical arguments (with pack-root paths scoped per pack).
+test("bounded check: Loadout marks two packs' hooks Duplicate iff started pack scripts hold the same bytes through the same launcher with the same arguments (36-pair Cartesian matrix + ruby, shebang, empty-file, pack-root arg, ~/ arg, cross-profile, unapproved, and Antigravity checks)", (t) => {
+  const root = scratchFolder(t, "packdeck-loadout-pack-scripts-");
+  const home = path.join(root, "plain");
+  const bin = path.join(root, "bin");
+  const shBin = writeExecutableStandIn(bin, "sh");
+  for (const name of ["bash", "node", "ruby", "echo"]) writeExecutableStandIn(bin, name);
+  restoreLoadoutPath();
+  const restorePath = scopeExecutableSearch(bin);
+  const restoreHome = scopeHomeFolder(home);
+  restoreLoadoutPath = () => {
+    restoreHome();
+    restorePath();
+    restoreLoadoutPath = () => {};
+  };
+  t.after(() => restoreLoadoutPath());
+
+  const homes = defaultHomes(home);
+  for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+
+  const ROOT = "${CLAUDE_PLUGIN_ROOT}";
+  const SENTINELS = [
+    "SECRET_PACK_SCRIPT_ALPHA",
+    "SECRET_PACK_SCRIPT_BETA",
+    "SECRET_PACK_ARG_TOKEN_A",
+    "SECRET_PACK_ARG_TOKEN_B",
+  ];
+  const writeExec = (file: string, content: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, { encoding: "utf8", mode: 0o755 });
+  };
+  const treeDigest = (dirs: string[]) => {
+    const hash = createHash("sha256");
+    const walk = (base: string, dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+        const full = path.join(dir, entry.name);
+        const rel = path.relative(base, full);
+        const st = fs.lstatSync(full);
+        hash.update(`${rel}|${st.isDirectory() ? "D" : st.isSymbolicLink() ? "L" : "F"}|${st.size}\n`);
+        if (st.isDirectory()) walk(base, full);
+        else if (st.isFile()) hash.update(fs.readFileSync(full));
+      }
+    };
+    for (const dir of dirs) {
+      hash.update(`===${dir}===\n`);
+      if (fs.existsSync(dir)) walk(dir, dir);
+    }
+    return hash.digest("hex");
+  };
+
+  type HookDecl = { event: string; matcher?: string; command: string };
+  const alphaHooks: HookDecl[] = [];
+  const betaHooks: HookDecl[] = [];
+  const alphaFiles: Record<string, string> = {};
+  const betaFiles: Record<string, string> = {};
+  const expectations: Array<{ label: string; event: string; matcher?: string; expectedDup: boolean; agents?: readonly ("claude" | "codex" | "grok" | "antigravity")[] }> = [];
+
+  // 1. Exhaustive 3 x 2 x 2 x 3 = 36-pair Cartesian matrix over launchers, paths, bytes, and arguments.
+  const launchers = [
+    { name: "direct-sh", ext: "sh", a: "", b: "", sameLauncher: true },
+    { name: "interp-node", ext: "mjs", a: "node ", b: "node ", sameLauncher: true },
+    { name: "diff-sh-bash", ext: "sh", a: "sh ", b: "bash ", sameLauncher: false },
+  ] as const;
+  const argPairs = [
+    { name: "same-args", a: " --token SECRET_PACK_ARG_TOKEN_A", b: " --token SECRET_PACK_ARG_TOKEN_A", sameArgs: true },
+    { name: "diff-args", a: " --token SECRET_PACK_ARG_TOKEN_A", b: " --token SECRET_PACK_ARG_TOKEN_B", sameArgs: false },
+    { name: "word-boundary", a: ' "a b"', b: " a b", sameArgs: false },
+  ] as const;
+
+  let caseIdx = 0;
+  for (const launcher of launchers) {
+    for (const samePath of [true, false]) {
+      for (const sameBytes of [true, false]) {
+        for (const args of argPairs) {
+          const matcher = `Matrix${caseIdx}`;
+          const pathA = `hooks/m${caseIdx}.${launcher.ext}`;
+          const pathB = samePath ? pathA : `scripts/m${caseIdx}-copy.${launcher.ext}`;
+          const bodyA = launcher.ext === "mjs"
+            ? `// SECRET_PACK_SCRIPT_ALPHA ${caseIdx}\nprocess.exit(0);\n`
+            : `#!/bin/sh\n# SECRET_PACK_SCRIPT_ALPHA ${caseIdx}\nexit 0\n`;
+          const bodyB = sameBytes
+            ? bodyA
+            : launcher.ext === "mjs"
+              ? `// SECRET_PACK_SCRIPT_BETA ${caseIdx}\nprocess.exit(0);\n`
+              : `#!/bin/sh\n# SECRET_PACK_SCRIPT_BETA ${caseIdx}\nexit 0\n`;
+          alphaFiles[pathA] = bodyA;
+          betaFiles[pathB] = bodyB;
+          alphaHooks.push({ event: "PreToolUse", matcher, command: `${launcher.a}"${ROOT}/${pathA}"${args.a}` });
+          betaHooks.push({ event: "PreToolUse", matcher, command: `${launcher.b}"${ROOT}/${pathB}"${args.b}` });
+          expectations.push({
+            label: `${launcher.name}/${samePath ? "same-path" : "diff-path"}/${sameBytes ? "same-bytes" : "diff-bytes"}/${args.name}`,
+            event: "PreToolUse",
+            matcher,
+            expectedDup: launcher.sameLauncher && sameBytes && args.sameArgs,
+          });
+          caseIdx++;
+        }
+      }
+    }
+  }
+  assert.equal(caseIdx, 36);
+
+  // 2. Pack-only interpreter (ruby — in plugin-parts INTERPRETERS but outside dedupe's narrower HOOK_INTERPRETERS),
+  //    shebang/launcher pinning, full-path vs bare interpreter, 0-byte scripts, pack-root file args, and ~/ args.
+  const rubySame = "# identical ruby hook\nexit 0\n";
+  const envShScript = "#!/usr/bin/env sh\n# env sh\nexit 0\n";
+  const plainShScript = "#!/bin/sh\n# plain sh\nexit 0\n";
+  const sharedShScript = "#!/bin/sh\n# shared sh\nexit 0\n";
+  Object.assign(alphaFiles, {
+    "hooks/session-start.sh": "#!/bin/sh\n# SECRET_PACK_SCRIPT_ALPHA session\nexit 0\n",
+    "hooks/ruby-diff.rb": "# SECRET_PACK_SCRIPT_ALPHA ruby\nexit 0\n",
+    "hooks/ruby-same-a.rb": rubySame,
+    "hooks/env-sh.sh": envShScript,
+    "hooks/plain-sh.sh": plainShScript,
+    "hooks/full-a.sh": sharedShScript,
+    "hooks/empty-a.sh": "",
+    "hooks/empty-diff.sh": "",
+    "hooks/shared.sh": sharedShScript,
+    "hooks/diff-home.sh": "#!/bin/sh\n# SECRET_PACK_SCRIPT_ALPHA home\nexit 0\n",
+    "rules.txt": "SAME_RULES_CONTENT\n",
+    "other.txt": "ALPHA_ONLY_RULES\n",
+  });
+  Object.assign(betaFiles, {
+    "hooks/session-start.sh": "#!/bin/sh\n# SECRET_PACK_SCRIPT_BETA session\nexit 0\n",
+    "hooks/ruby-diff.rb": "# SECRET_PACK_SCRIPT_BETA ruby\nexit 0\n",
+    "scripts/ruby-same-b.rb": rubySame,
+    "hooks/env-sh-copy.sh": envShScript,
+    "hooks/plain-sh-copy.sh": plainShScript,
+    "scripts/full-b.sh": sharedShScript,
+    "scripts/empty-b.sh": "",
+    "hooks/empty-diff.sh": "# non-empty\n",
+    "hooks/shared.sh": sharedShScript,
+    "hooks/diff-home.sh": "#!/bin/sh\n# SECRET_PACK_SCRIPT_BETA home\nexit 0\n",
+    "rules.txt": "SAME_RULES_CONTENT\n",
+    "other.txt": "BETA_ONLY_RULES\n",
+  });
+
+  const addPair = (
+    label: string,
+    event: string,
+    matcher: string | undefined,
+    cmdA: string,
+    cmdB: string,
+    expectedDup: boolean,
+    agents?: readonly ("claude" | "codex" | "grok" | "antigravity")[],
+  ) => {
+    alphaHooks.push({ event, ...(matcher !== undefined ? { matcher } : {}), command: cmdA });
+    betaHooks.push({ event, ...(matcher !== undefined ? { matcher } : {}), command: cmdB });
+    expectations.push({ label, event, matcher, expectedDup, agents });
+  };
+
+  addPair("session-start-diff-bytes", "SessionStart", undefined, `"${ROOT}/hooks/session-start.sh"`, `"${ROOT}/hooks/session-start.sh"`, false, ["claude", "codex", "grok", "antigravity"]);
+  addPair("ruby-same-path-diff-bytes", "PreToolUse", "Grep", `ruby "${ROOT}/hooks/ruby-diff.rb" --strict`, `ruby "${ROOT}/hooks/ruby-diff.rb" --strict`, false, ["claude", "codex", "grok", "antigravity"]);
+  addPair("ruby-diff-path-same-bytes", "PreToolUse", "Glob", `ruby "${ROOT}/hooks/ruby-same-a.rb" --strict`, `ruby "${ROOT}/scripts/ruby-same-b.rb" --strict`, true, ["claude", "codex", "grok", "antigravity"]);
+  addPair("ruby-same-bytes-diff-args", "PreToolUse", "Task", `ruby "${ROOT}/hooks/ruby-same-a.rb" --strict`, `ruby "${ROOT}/scripts/ruby-same-b.rb" --loose`, false, ["claude", "codex", "grok", "antigravity"]);
+  addPair("env-shebang-vs-sh", "PostToolUse", "Bash", `"${ROOT}/hooks/env-sh.sh" --strict`, `sh "${ROOT}/hooks/env-sh-copy.sh" --strict`, true, ["claude", "codex", "grok", "antigravity"]);
+  addPair("env-shebang-vs-bash", "PostToolUse", "Task", `"${ROOT}/hooks/env-sh.sh" --strict`, `bash "${ROOT}/hooks/env-sh-copy.sh" --strict`, false, ["claude", "codex", "grok", "antigravity"]);
+  addPair("bare-vs-full-sh", "PostToolUse", "WebFetch", `sh "${ROOT}/hooks/full-a.sh" --strict`, `"${shBin}" "${ROOT}/scripts/full-b.sh" --strict`, true, ["claude", "codex", "grok", "antigravity"]);
+  if (process.platform !== "win32") {
+    // On POSIX, a direct #!/bin/sh script is not launcher-pinned (runWith is null), while explicit sh pins [sh].
+    addPair("plain-shebang-vs-sh", "PreToolUse", "PlainShebangVsSh", `"${ROOT}/hooks/plain-sh.sh" --strict`, `sh "${ROOT}/hooks/plain-sh-copy.sh" --strict`, false);
+    addPair("home-tilde-same-bytes", "PostToolUse", "Glob", `sh "${ROOT}/hooks/shared.sh" ~/notes.txt`, `sh "${ROOT}/hooks/shared.sh" '${home}/notes.txt'`, true, ["claude", "codex", "grok", "antigravity"]);
+    addPair("home-tilde-diff-bytes", "PostToolUse", "Grep", `sh "${ROOT}/hooks/diff-home.sh" ~/notes.txt`, `sh "${ROOT}/hooks/diff-home.sh" '${home}/notes.txt'`, false, ["claude", "codex", "grok", "antigravity"]);
+  }
+  addPair("empty-same-bytes", "PreToolUse", "EmptySame", `sh "${ROOT}/hooks/empty-a.sh"`, `sh "${ROOT}/scripts/empty-b.sh"`, true);
+  addPair("empty-vs-nonempty", "PreToolUse", "EmptyDiff", `sh "${ROOT}/hooks/empty-diff.sh"`, `sh "${ROOT}/hooks/empty-diff.sh"`, false);
+  // Pack-root data arguments expand to per-pack parts/<alias>/... paths at runtime, so two different packs never pass the same argument.
+  addPair("pack-root-arg-same-data-diff-packs", "PostToolUse", "Write", `sh "${ROOT}/hooks/shared.sh" "${ROOT}/rules.txt"`, `sh "${ROOT}/hooks/shared.sh" "${ROOT}/rules.txt"`, false, ["claude", "codex", "grok", "antigravity"]);
+  addPair("pack-root-opt-arg-diff-packs", "PreToolUse", "PackOptArg", `sh "${ROOT}/hooks/shared.sh" "--config=${ROOT}/other.txt"`, `sh "${ROOT}/hooks/shared.sh" "--config=${ROOT}/other.txt"`, false);
+  addPair("non-interp-pack-root-arg", "PostToolUse", "Read", `echo -f "${ROOT}/other.txt"`, `echo -f "${ROOT}/other.txt"`, false, ["claude", "codex", "grok", "antigravity"]);
+  addPair("non-interp-same-args", "PreToolUse", "EchoSame", "echo --strict", "echo --strict", true);
+
+  // Antigravity tool-name collapse: Read and Read|Read both map to view_file|read_file in Antigravity,
+  // while staying separate matchers on Claude Code, Codex, and Grok Build.
+  alphaHooks.push({ event: "PreToolUse", matcher: "Read", command: `"${ROOT}/hooks/shared.sh" --agy-read` });
+  betaHooks.push({ event: "PreToolUse", matcher: "Read|Read", command: `"${ROOT}/hooks/full-a.sh" --agy-read` });
+  betaFiles["hooks/full-a.sh"] = sharedShScript;
+
+  // Same-pack duplicate with pack-root data argument: same pack shares one alias, so both hooks DO match.
+  alphaHooks.push({ event: "PreToolUse", matcher: "SamePackData", command: `sh "${ROOT}/hooks/shared.sh" "${ROOT}/rules.txt"` });
+  alphaHooks.push({ event: "PreToolUse", matcher: "SamePackData", command: `sh "${ROOT}/hooks/full-a.sh" "${ROOT}/rules.txt"` });
+
+  // Unapproved second pack hook with identical bytes must stay needs-approval, never duplicate.
+  alphaHooks.push({ event: "PreToolUse", matcher: "UnapprovedTwin", command: `sh "${ROOT}/hooks/shared.sh" --pending` });
+  betaHooks.push({ event: "PreToolUse", matcher: "UnapprovedTwin", command: `sh "${ROOT}/hooks/shared.sh" --pending` });
+
+  const makePack = (name: string, hooks: HookDecl[], files: Record<string, string>) => {
+    const dir = path.join(root, name);
+    writeExec(path.join(dir, ".claude-plugin", "plugin.json"), JSON.stringify({ name, version: "1.0.0" }, null, 2));
+    const grouped: Record<string, unknown[]> = {};
+    for (const h of hooks) {
+      (grouped[h.event] ??= []).push({ ...(h.matcher !== undefined ? { matcher: h.matcher } : {}), hooks: [{ type: "command", command: h.command }] });
+    }
+    writeExec(path.join(dir, "hooks", "hooks.json"), JSON.stringify({ hooks: grouped }, null, 2));
+    for (const [rel, content] of Object.entries(files)) writeExec(path.join(dir, rel), content);
+    return dir;
+  };
+
+  const alphaDir = makePack("pack-alpha", alphaHooks, alphaFiles);
+  const betaDir = makePack("pack-beta", betaHooks, betaFiles);
+  // Two packs in separate enabled profiles (GammaProfile and DeltaProfile) plus same pack in two profiles (GammaCopy).
+  const gammaDir = makePack(
+    "pack-gamma",
+    [
+      { event: "Stop", command: `"${ROOT}/hooks/stop.sh"` },
+      { event: "PreToolUse", matcher: "Write", command: `"${ROOT}/hooks/write-a.sh" --cross` },
+      { event: "PreToolUse", matcher: "CrossSamePack", command: `sh "${ROOT}/hooks/write-a.sh" "${ROOT}/data.txt"` },
+    ],
+    {
+      "hooks/stop.sh": "#!/bin/sh\n# SECRET_PACK_SCRIPT_ALPHA stop\nexit 0\n",
+      "hooks/write-a.sh": sharedShScript,
+      "data.txt": "GAMMA_DATA\n",
+    },
+  );
+  const deltaDir = makePack(
+    "pack-delta",
+    [
+      { event: "Stop", command: `"${ROOT}/hooks/stop.sh"` },
+      { event: "PreToolUse", matcher: "Write", command: `"${ROOT}/scripts/write-b.sh" --cross` },
+    ],
+    {
+      "hooks/stop.sh": "#!/bin/sh\n# SECRET_PACK_SCRIPT_BETA stop\nexit 0\n",
+      "scripts/write-b.sh": sharedShScript,
+    },
+  );
+
+  const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
+  const a = panel["packdeck.add"]({ source: alphaDir, folders: [] }) as { id: string };
+  const b = panel["packdeck.add"]({ source: betaDir, folders: [] }) as { id: string };
+  const g = panel["packdeck.add"]({ source: gammaDir, folders: [] }) as { id: string };
+  const d = panel["packdeck.add"]({ source: deltaDir, folders: [] }) as { id: string };
+
+  for (const h of panel["packdeck.hooks.list"]({ sourceKind: "library" })) {
+    assert.equal(h.refused, null, `unexpected refusal on ${h.packId} ${h.command}: ${h.refused}`);
+    if (h.packId === b.id && h.matcher === "UnapprovedTwin") continue;
+    panel["packdeck.part.allow"]({ id: h.id, hash: h.approvalHash! });
+  }
+
+  panel["packdeck.profile.create"]({ name: "Work" });
+  panel["packdeck.profile.add"]({ name: "Work", pack: a.id });
+  panel["packdeck.profile.add"]({ name: "Work", pack: b.id });
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+  panel["packdeck.profile.create"]({ name: "GammaProfile" });
+  panel["packdeck.profile.add"]({ name: "GammaProfile", pack: g.id });
+  panel["packdeck.profile.switch"]({ name: "GammaProfile", enabled: true });
+
+  panel["packdeck.profile.create"]({ name: "DeltaProfile" });
+  panel["packdeck.profile.add"]({ name: "DeltaProfile", pack: d.id });
+  panel["packdeck.profile.switch"]({ name: "DeltaProfile", enabled: true });
+
+  panel["packdeck.profile.create"]({ name: "GammaCopy" });
+  panel["packdeck.profile.add"]({ name: "GammaCopy", pack: g.id });
+  panel["packdeck.profile.switch"]({ name: "GammaCopy", enabled: true });
+
+  const tracked = [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok];
+  const beforeDigest = treeDigest(tracked);
+
+  const report = computeLoadout(homes, homes.packdeck);
+  assert.equal(treeDigest(tracked), beforeDigest, "computeLoadout must remain strictly read-only");
+
+  const jsonText = JSON.stringify(report);
+  const plainText = formatLoadoutText(report);
+  for (const sentinel of SENTINELS) {
+    assert.ok(!jsonText.includes(sentinel), `JSON leaked ${sentinel}`);
+    assert.ok(!plainText.includes(sentinel), `text leaked ${sentinel}`);
+  }
+
+  const byHarness = new Map(report.agents.map((agent) => [agent.harness, agent]));
+  let checkedMatrix = 0;
+  let matrixDups = 0;
+
+  for (const exp of expectations) {
+    const targets = exp.agents ?? (["claude", "codex", "grok"] as const);
+    for (const harness of targets) {
+      const agent = byHarness.get(harness)!;
+      const expectedMatcher = harness === "antigravity"
+        ? (exp.event === "PreToolUse" || exp.event === "PostToolUse" ? antigravityMatcher(exp.matcher) ?? exp.matcher : undefined)
+        : exp.matcher;
+      const rows = agent.entries.filter(
+        (e) => e.kind === "hook" && e.profileName === "Work" && e.event === exp.event && (e.matcher ?? undefined) === expectedMatcher,
+      );
+      assert.equal(rows.length, 2, `${harness} ${exp.label}: expected 2 rows`);
+      const resolutions = rows.map((r) => r.resolution).sort();
+      assert.deepEqual(
+        resolutions,
+        exp.expectedDup ? ["active", "duplicate"] : ["active", "active"],
+        `${harness} ${exp.label}`,
+      );
+      if (exp.expectedDup) {
+        const dup = rows.find((r) => r.resolution === "duplicate")!;
+        assert.match(dup.winnerReason ?? "", /runs twice/);
+      }
+      if (exp.matcher?.startsWith("Matrix")) {
+        checkedMatrix++;
+        if (exp.expectedDup) matrixDups++;
+      }
+    }
+  }
+  // 36 Cartesian pairs across 3 agents (claude, codex, grok) = 108 checks; 4 of 36 pairs are duplicates = 12 duplicates.
+  assert.deepEqual([checkedMatrix, matrixDups], [36 * 3, 4 * 3]);
+
+  // Same-pack duplicate with pack-root data argument + unapproved twin + cross-profile checks.
+  for (const harness of ["claude", "codex", "grok"] as const) {
+    const agent = byHarness.get(harness)!;
+    assert.deepEqual(
+      agent.entries.filter((e) => e.kind === "hook" && e.matcher === "SamePackData").map((e) => e.resolution).sort(),
+      ["active", "duplicate"],
+      `${harness}: same pack sharing pack-root data arg must still mark Duplicate`,
+    );
+    assert.deepEqual(
+      agent.entries.filter((e) => e.kind === "hook" && e.matcher === "UnapprovedTwin").map((e) => e.resolution).sort(),
+      ["active", "needs-approval"],
+      `${harness}: unapproved second pack hook stays needs-approval`,
+    );
+    assert.deepEqual(
+      agent.entries.filter((e) => e.kind === "hook" && e.event === "PreToolUse" && e.matcher === "Read").map((e) => e.resolution),
+      ["active"],
+      `${harness}: Read stays separate from Read|Read`,
+    );
+    assert.deepEqual(
+      agent.entries.filter((e) => e.kind === "hook" && e.event === "PreToolUse" && e.matcher === "Read|Read").map((e) => e.resolution),
+      ["active"],
+      `${harness}: Read|Read stays separate from Read`,
+    );
+    // Stop: GammaProfile (pack-gamma) and GammaCopy (pack-gamma) share bytes -> 1 duplicate; DeltaProfile (pack-delta) has different bytes -> active.
+    const stopRows = agent.entries.filter((e) => e.kind === "hook" && e.event === "Stop");
+    assert.equal(stopRows.length, 3, `${harness}: 3 Stop rows across Gamma, GammaCopy, Delta`);
+    assert.deepEqual(stopRows.map((e) => e.resolution).sort(), ["active", "active", "duplicate"], `${harness}: Stop cross-profile`);
+    assert.equal(stopRows.find((e) => e.packId === d.id)?.resolution, "active", `${harness}: pack-delta Stop different bytes must stay active`);
+    // Write across GammaProfile, GammaCopy, DeltaProfile: all 3 start identical bytes -> 1 active, 2 duplicates.
+    const writeRows = agent.entries.filter((e) => e.kind === "hook" && e.event === "PreToolUse" && e.matcher === "Write");
+    assert.deepEqual(writeRows.map((e) => e.resolution).sort(), ["active", "duplicate", "duplicate"], `${harness}: Write cross-profile same bytes`);
+    // Same pack (pack-gamma) in two enabled profiles with pack-root data arg shares alias -> Duplicate.
+    const crossSamePack = agent.entries.filter((e) => e.kind === "hook" && e.matcher === "CrossSamePack");
+    assert.deepEqual(crossSamePack.map((e) => e.resolution).sort(), ["active", "duplicate"], `${harness}: same pack across two profiles with pack-root arg`);
+  }
+
+  // Antigravity: Read + Read|Read collapse to view_file|read_file and share bytes -> Active + Duplicate.
+  const agy = byHarness.get("antigravity")!;
+  const agyReadRows = agy.entries.filter((e) => e.kind === "hook" && e.event === "PreToolUse" && e.matcher === "view_file|read_file");
+  assert.deepEqual(agyReadRows.map((e) => e.resolution).sort(), ["active", "duplicate"], "antigravity: Read and Read|Read with same bytes collapse to Duplicate");
+  const agyStopRows = agy.entries.filter((e) => e.kind === "hook" && e.event === "Stop");
+  assert.deepEqual(agyStopRows.map((e) => e.resolution).sort(), ["active", "active", "duplicate"], "antigravity: Stop cross-profile");
+  assert.equal(agyStopRows.find((e) => e.packId === d.id)?.resolution, "active", "antigravity: pack-delta Stop different bytes stays active");
+  const agyWriteRows = agy.entries.filter((e) => e.kind === "hook" && e.event === "PreToolUse" && e.matcher === "write_to_file|write_file");
+  assert.deepEqual(agyWriteRows.map((e) => e.resolution).sort(), ["active", "duplicate", "duplicate"], "antigravity: Write cross-profile same bytes");
 });
