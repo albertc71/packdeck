@@ -63,6 +63,11 @@ export class RestoreRun {
     return this.waiting.has(path.resolve(file));
   }
 
+  // Whether a listing left a removal out here, for a step that looks at more of the disk than a file's text.
+  removes(file: string): boolean {
+    return this.files.get(path.resolve(file)) === null;
+  }
+
   plan(): RestorePlan {
     return { changes: [...this.changes], sha256: createHash("sha256").update(JSON.stringify(this.changes)).digest("hex") };
   }

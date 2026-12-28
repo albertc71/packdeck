@@ -10,6 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import type { RestoreChange, RestorePlan } from "../src/restore-plan.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { codexStandIn } from "./codex-stand-in.ts";
 import { id as viewId, localPackage } from "./local-view-fixture.ts";
 import { linearSpec, translationSettings } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -22,7 +23,7 @@ const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtur
 const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "cli.ts");
 
 // Each is one thing a person's library may hold when they restore.
-const FEATURES = ["profile", "handEdit", "skillOff", "skillPlaceTaken", "hooksOff", "serverOff"] as const;
+const FEATURES = ["profile", "codexPlugin", "handEdit", "skillOff", "skillPlaceTaken", "hooksOff", "serverOff"] as const;
 type Feature = (typeof FEATURES)[number];
 
 const OWN_HOOKS = {
@@ -48,7 +49,11 @@ function library(t: TestContext, features: ReadonlySet<Feature>) {
   if (features.has("serverOff")) fs.writeFileSync(config, OWN_SERVER);
   fs.mkdirSync(skill, { recursive: true });
   fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: mine\ndescription: My own skill.\n---\nDo it my way.\n");
-  const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+  // With codexPlugin, Codex installs each profile's plugin; no other agent's command does anything.
+  const installs = features.has("codexPlugin")
+    ? { registerWithCli: true, runner: { run: (command: string, args: string[]) => command === "codex" ? codexStandIn(homes, args) : { code: 0, stdout: "", stderr: "" } } }
+    : { registerWithCli: false };
+  const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), ...installs });
   const engine = open();
   if (features.has("profile")) {
     engine.add(path.join(fixtures, "toolkit"));
@@ -107,14 +112,19 @@ const differences = (before: Map<string, string>, after: Map<string, string>) =>
 const covers = (change: RestoreChange, file: string) => change.file !== undefined && (file === change.file || file.startsWith(change.file + path.sep));
 
 // What the agents hold, apart from Packdeck's own folder: every change is one the list names, and every change the
-// list names happened.
+// list names happened. Codex's own command removes a listed plugin's cached copy, so that folder counts as the plugin.
 function assertListTrue(made: ReturnType<typeof library>, before: Map<string, string>, after: Map<string, string>, changes: RestoreChange[], label: string): void {
   const outside = differences(before, after).filter((file) => file !== made.homes.packdeck && !file.startsWith(made.homes.packdeck + path.sep));
   const acted = changes.filter((change) => change.group !== "kept" && change.file !== undefined);
+  const uninstalled = changes.flatMap((change) => {
+    const slug = change.group === "removed" ? /^Codex plugin (.+)@packdeck$/.exec(change.name)?.[1] : undefined;
+    return slug === undefined ? [] : [path.join(made.homes.codex, "plugins", "cache", "packdeck", slug)];
+  });
   for (const file of outside) {
     // A folder on the way to a named file, such as the skills folder a moved skill goes back into.
     const onTheWay = after.get(file) === "folder" && acted.some((change) => change.file!.startsWith(file + path.sep));
-    assert.ok(onTheWay || acted.some((change) => covers(change, file)), `${label}: Restore changed ${file}, which the list did not name`);
+    const copy = uninstalled.some((folder) => file === folder || file.startsWith(folder + path.sep));
+    assert.ok(onTheWay || copy || acted.some((change) => covers(change, file)), `${label}: Restore changed ${file}, which the list did not name`);
   }
   for (const change of acted) assert.ok(outside.some((file) => covers(change, file)), `${label}: the list named ${change.name} in ${change.file}, which Restore did not change`);
   for (const change of changes) {
@@ -154,6 +164,18 @@ test("Restore does what its list named: profiles, folders, settings entries, hoo
   assert.deepEqual(named(plan, "kept"), []);
   assert.deepEqual(JSON.parse(fs.readFileSync(made.settings, "utf8")), OWN_HOOKS);
   assert.equal(fs.readFileSync(made.config, "utf8"), OWN_SERVER);
+});
+
+// Restore keeps Codex's marketplace entry while Codex has a copy of a plugin, and its own removal of that copy comes
+// first, so a listing has to count the copy as gone. serverOff is what gives Codex a config.toml of the person's own.
+test("with a profile's plugin installed in Codex, the list names the marketplace entry Restore takes out", (t) => {
+  for (const own of [true, false]) {
+    const { made, plan } = listThenRestore(t, new Set<Feature>(["profile", "codexPlugin", ...(own ? ["serverOff" as const] : [])]), own ? "own config.toml" : "no config.toml");
+    const listed = plan.changes.filter((change) => change.file === made.config).map((change) => change.name);
+    for (const name of ["Codex plugin pd-daily@packdeck", "[marketplaces.packdeck] source", "[marketplaces.packdeck] source_type"]) assert.ok(listed.includes(name), JSON.stringify(plan.changes));
+    assert.equal(listed.includes("the whole file, which Packdeck created"), !own, JSON.stringify(plan.changes));
+    assert.equal(fs.existsSync(made.config) ? fs.readFileSync(made.config, "utf8") : null, own ? OWN_SERVER : null);
+  }
 });
 
 test("a settings entry edited by hand and a folder whose place was taken are listed as left, with the reason", (t) => {
@@ -318,6 +340,8 @@ const LATER_EDITS: ReadonlyArray<{ name: string; applies: (features: ReadonlySet
 test("for every combination of library state and later edit, the list and Restore agree or Restore writes nothing", (t) => {
   for (let bits = 0; bits < 1 << FEATURES.length; bits++) {
     const features = new Set<Feature>(FEATURES.filter((_, index) => bits & (1 << index)));
+    // Without a profile there is no plugin for Codex to install.
+    if (features.has("codexPlugin") && !features.has("profile")) continue;
     for (const edit of LATER_EDITS.filter((candidate) => candidate.applies(features))) {
       const label = `${[...features].join("+") || "empty library"}, then ${edit.name}`;
       const made = library(t, features);

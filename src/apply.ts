@@ -1085,7 +1085,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         return folder !== undefined && sameFile(journal.path, path.join(folder, spec.settings.file));
       });
       const codexJournal = journal.codexInstalls !== undefined || ownsCopies("codex-marketplace");
-      const kept = codexJournal ? keptCodexTables(path.dirname(journal.path), journal, deferred) : [];
+      const kept = codexJournal ? keptCodexTables(path.dirname(journal.path), journal, deferred, run) : [];
       const antigravityHome = path.basename(journal.path) === "config.json" ? path.dirname(journal.path) : null;
       const read = run?.held(journal.path) ?? fs.readFileSync(journal.path, "utf8");
       let next = read;
@@ -6307,10 +6307,10 @@ function hasCodexVersion(home: string, slug: string): boolean {
 // installed only with its own settings table and the marketplace it came from, so restore keeps both as they are now.
 // deferred names the installs restore left on record because their copy could not be checked: their settings are kept
 // by that one decision, never by looking at the copy again.
-function keptCodexTables(codex: string, book: FileJournal, deferred: string[]): string[] {
+function keptCodexTables(codex: string, book: FileJournal, deferred: string[], run?: RestoreRun): string[] {
   const plugins = book.entries
     .map((entry) => /^toml-present:(\[plugins\."([^"@]+)@packdeck"\])$/.exec(entry.pointer))
-    .filter((match): match is RegExpExecArray => Boolean(match) && (deferred.includes(`${match![2]}@packdeck`) || hasCodexVersion(codex, match![2])))
+    .filter((match): match is RegExpExecArray => Boolean(match) && (deferred.includes(`${match![2]}@packdeck`) || (!run?.removes(codexCache(codex, match![2])) && hasCodexVersion(codex, match![2]))))
     .map((match) => match[1]);
   return plugins.length ? [...plugins, "[marketplaces.packdeck]"] : [];
 }
@@ -6325,8 +6325,9 @@ function keptCodexTables(codex: string, book: FileJournal, deferred: string[]): 
 // a profile folder missing on a plain route is absent too. One that is there but cannot be listed, such as a file in
 // its place, and a version entry that is not a plain folder when looked at itself, are unchecked.
 const UNCHECKED = Symbol("unchecked");
+const codexCache = (home: string, slug: string) => path.join(home, "plugins", "cache", "packdeck", slug);
 function codexVersions(home: string, slug: string): string | null | typeof UNCHECKED {
-  const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  const cache = codexCache(home, slug);
   if (resolvedPlace(home) !== home) return UNCHECKED;
   if (missingPlainly(cache, home)) return "";
   if (reachedThroughLink(cache, home)) return UNCHECKED;
@@ -6981,6 +6982,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       if (run?.dry) {
         run.note("removed", `Codex plugin ${id}`, book.path);
         run.leftOut(book.path, upsertTable(current, header, null));
+        run.leftOut(codexCache(codex, slug), null);
         forgetCodexInstall(book, id);
         continue;
       }
