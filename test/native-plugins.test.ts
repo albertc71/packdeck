@@ -559,6 +559,183 @@ test("Antigravity manifest lookup follows internal links, warns on outside links
   assert.equal(cc.version, undefined);
 });
 
+// The next four tests hold "Third-party plugins does not show an Antigravity plugin folder as On when agy cannot load it".
+// Their expected states are what agy 1.6.4 did offline: the skills a new session offered from the same folders.
+function antigravityStates(homes: ReturnType<typeof defaultHomes>): Map<string, [string, string]> {
+  return new Map(scanNativePlugins(homes, homes.packdeck).plugins.map((plugin) => [plugin.pluginId, [plugin.state, plugin.stateDetail]]));
+}
+
+const NO_MANIFEST = "No Antigravity plugin manifest in this folder";
+const REJECTED = "Antigravity rejects this plugin manifest";
+const EARLIER_COPY = "Antigravity uses an earlier copy of this plugin";
+const STARTS_OFF = "Disabled in the plugin's own manifest";
+const UNVERIFIED = "Could not verify the plugin manifest or folder";
+const SWITCHED_ON = "Enabled in config.json plugins";
+const SWITCHED_OFF = "Disabled in config.json plugins";
+const DEFAULT_ON = "Present in plugins folder (no explicit disable in config.json)";
+
+test("an Antigravity plugin is On only when the first manifest in its folder loads and its setting allows it, for every mix", (t) => {
+  const places = [".antigravity-plugin", ".gemini-plugin", "."];
+  const manifests = {
+    absent: undefined,
+    sound: '{ "version": "1.0.0" }',
+    startsOff: '{ "version": "1.0.0", "disabled": true }',
+    broken: '{ "version": "1.0.0",',
+    wrongType: '{ "version": 5 }',
+    folder: undefined,
+  };
+  type Kind = keyof typeof manifests;
+  const kinds = Object.keys(manifests) as Kind[];
+  const mixes = kinds.flatMap((a) => kinds.flatMap((b) => kinds.map((c) => [a, b, c])));
+  assert.equal(mixes.length, 216);
+
+  for (const setting of [undefined, {}, { enabled: true }, { enabled: false }]) {
+    const homes = defaultHomes(makeTemp(t));
+    const plugins = path.join(homes.gemini, "plugins");
+    for (const [index, mix] of mixes.entries()) {
+      fs.mkdirSync(path.join(plugins, `mix-${index}`), { recursive: true });
+      for (const [at, kind] of mix.entries()) {
+        const file = path.join(plugins, `mix-${index}`, places[at], "plugin.json");
+        const text = manifests[kind];
+        if (text) writeText(file, text);
+        else if (kind === "folder") fs.mkdirSync(file, { recursive: true });
+      }
+    }
+    if (setting) writeJson(path.join(homes.gemini, "config.json"), { plugins: Object.fromEntries(mixes.map((_, index) => [`mix-${index}`, setting])) });
+
+    const allowed: [string, string] = setting?.enabled === false ? ["off", SWITCHED_OFF] : ["on", setting?.enabled ? SWITCHED_ON : DEFAULT_ON];
+    const expected: Record<Kind, [string, string]> = {
+      absent: ["off", NO_MANIFEST],
+      sound: allowed,
+      startsOff: setting?.enabled === undefined ? ["off", STARTS_OFF] : allowed,
+      broken: ["off", REJECTED],
+      wrongType: ["off", `${REJECTED} (wrong type of value in "version")`],
+      folder: ["off", REJECTED],
+    };
+    const states = antigravityStates(homes);
+    for (const [index, mix] of mixes.entries()) {
+      const first = mix.find((kind) => kind !== "absent") ?? "absent";
+      assert.deepEqual(states.get(`mix-${index}`), expected[first], `${mix.join(", ")} with setting ${JSON.stringify(setting)}`);
+    }
+  }
+});
+
+test("an Antigravity plugin is On for each manifest agy accepts and Off for each one it refuses", (t) => {
+  const unsupported = `${REJECTED} (unsupported Agent Plugins version)`;
+  const schema = (url: string) => JSON.stringify({ $schema: url });
+  const texts: Array<[text: string, state: "on" | "off", detail?: string]> = [
+    ["{}", "on"],
+    ["null", "on"],
+    ['\uFEFF{ "version": "1.0.0" }', "on"],
+    ['// kept by hand\n{ "version": "1.0.0", /* pinned */ }\n// end\n', "on"],
+    ['/* a /* b */ { "keywords": ["x", /* more */ ], }', "on"],
+    ['{ "description": "see // here, /* there */ and \\"[1,]\\" ,}" }', "on"],
+    ['{ "version": 5, "version": "1.0.0" }', "on"],
+    ['{ "author": 5, "homepage": [], "keywords": "x", "mcpServers": 3, "hooks": 7, "agents": 1, "Name": 5, "custom": null }', "on"],
+    ['{ "name": null, "version": null, "description": null, "displayName": null, "logo": null, "disabled": null, "skills": null, "suggestedPrompts": null }', "on"],
+    ['{ "skills": "./skills", "suggested_prompts": ["Review this", null] }', "on"],
+    ['{ "skills": ["./skills", null], "suggestedPrompts": [] }', "on"],
+    [schema("https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"), "on"],
+    [schema("https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"), "on"],
+    [schema("https://agent-plugins.org/schemas/2.0.0/mcp.schema.json"), "on"],
+    [schema("https://example.com/2.0.0/plugin.schema.json"), "on"],
+    ['{ "$schema": 5 }', "on"],
+    [schema("https://agent-plugins.org/schemas/2.0.0/plugin.schema.json"), "off", unsupported],
+    [schema("https://agent-plugins.org/schemas/plugin.schema.json"), "off", unsupported],
+    ...['', '[]', '"text"', '5', '{} {}', '{ "version": "1.0.0"', "{ 'version': '1.0.0' }", '{ version: "1.0.0" }', "{,}", '{ "keywords": [,] }',
+      '{ "keywords": ["x",,] }', '{ "version":, }', "# note\n{}", "{} // no newline", "{} /* open", "{} /*/", "\uFEFF\uFEFF{}", "\u00A0{}"]
+      .map((text): [string, "off", string] => [text, "off", REJECTED]),
+    ...["name", "version", "description", "displayName", "display_name", "logo"].flatMap((field) => [5, true, ["x"], {}].map((value): [string, unknown] => [field, value]))
+      .concat([["disabled", "true"], ["disabled", 1], ["skills", 5], ["skills", {}], ["skills", ["./skills", 5]],
+        ["suggestedPrompts", "x"], ["suggestedPrompts", [5]], ["suggested_prompts", {}]])
+      .map(([field, value]): [string, "off", string] => [JSON.stringify({ [field]: value }), "off", `${REJECTED} (wrong type of value in "${field}")`]),
+  ];
+  const homes = defaultHomes(makeTemp(t));
+  const plugins = path.join(homes.gemini, "plugins");
+  for (const [index, [text]] of texts.entries()) writeText(path.join(plugins, `text-${index}`, "plugin.json"), text);
+  writeJson(path.join(plugins, "upper-case", "Plugin.json"), {});
+  for (const dir of [".claude-plugin", ".codex-plugin", ".grok-plugin", ".cursor-plugin"]) {
+    writeJson(path.join(plugins, "other-agents", dir, "plugin.json"), { name: "other-agents" });
+  }
+
+  const states = antigravityStates(homes);
+  for (const [index, [text, state, detail = DEFAULT_ON]] of texts.entries()) assert.deepEqual(states.get(`text-${index}`), [state, detail], text);
+  assert.deepEqual(states.get("upper-case"), ["on", DEFAULT_ON]);
+  assert.deepEqual(states.get("other-agents"), ["off", NO_MANIFEST]);
+});
+
+test("only the first Antigravity folder that loads under a name is On, for every mix of three folders", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const kinds = ["loads", "switchedOff", "startsOff", "broken", "unsupported"] as const;
+  const own = {
+    switchedOff: SWITCHED_OFF,
+    startsOff: STARTS_OFF,
+    broken: REJECTED,
+    unsupported: `${REJECTED} (unsupported Agent Plugins version)`,
+  };
+  const mixes = kinds.flatMap((a) => kinds.flatMap((b) => kinds.map((c) => [a, b, c] as const)));
+  assert.equal(mixes.length, 125);
+  // agy's order, which is neither alphabetical nor the order on disk.
+  const folders = (name: string) => [`${name} copy`, `${name}-1.0`, name];
+  const settings: Record<string, { enabled: boolean }> = {};
+  for (const [index, mix] of mixes.entries()) {
+    const name = `review${index}`;
+    for (const [at, folder] of folders(name).entries()) {
+      const kind = mix[at];
+      const file = path.join(homes.gemini, "plugins", folder, "plugin.json");
+      if (kind === "broken") writeText(file, "{");
+      else writeJson(file, {
+        // A manifest without a name goes by its folder's.
+        ...(folder === name ? {} : { name }),
+        ...(kind === "startsOff" ? { disabled: true } : {}),
+        ...(kind === "unsupported" ? { $schema: "https://agent-plugins.org/schemas/2.0.0/plugin.schema.json" } : {}),
+      });
+      if (kind === "switchedOff") settings[folder] = { enabled: false };
+    }
+  }
+  writeJson(path.join(homes.gemini, "config.json"), { plugins: settings });
+
+  const states = antigravityStates(homes);
+  for (const [index, mix] of mixes.entries()) {
+    const first = mix.indexOf("loads");
+    const expected = mix.map((kind, at) => kind !== "loads" ? ["off", own[kind]] : at === first ? ["on", DEFAULT_ON] : ["off", EARLIER_COPY]);
+    assert.deepEqual(folders(`review${index}`).map((folder) => states.get(folder)), expected, mix.join(", "));
+  }
+});
+
+test("an Antigravity plugin is Unknown while Packdeck cannot read the manifest that decides, and Off once switched off", (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const plugins = path.join(homes.gemini, "plugins");
+  const outside = path.join(root, "outside");
+  writeJson(path.join(outside, "plugin.json"), {});
+  const linksReady = canLinkFiles(t, root);
+  const build: Record<string, (plugin: string) => void> = {
+    "linked-folder": (plugin) => fs.symlinkSync(outside, path.join(plugin, ".antigravity-plugin"), process.platform === "win32" ? "junction" : "dir"),
+    oversized: (plugin) => writeText(path.join(plugin, ".antigravity-plugin", "plugin.json"), `{}${" ".repeat(256 * 1024)}`),
+    ...(linksReady ? { "linked-file": (plugin: string) => fs.symlinkSync(path.join(outside, "plugin.json"), path.join(plugin, "Plugin.json")) } : {}),
+    ...(readsEverything || passesThrough ? {} : { "closed-folder": (plugin: string) => fs.mkdirSync(path.join(plugin, ".antigravity-plugin")) }),
+  };
+  const names = Object.keys(build);
+  for (const name of names) {
+    for (const suffix of ["", "-off"]) {
+      const plugin = path.join(plugins, name + suffix);
+      if (name !== "linked-file") writeJson(path.join(plugin, "plugin.json"), {});
+      else fs.mkdirSync(plugin, { recursive: true });
+      build[name](plugin);
+    }
+  }
+  writeJson(path.join(homes.gemini, "config.json"), { plugins: Object.fromEntries(names.map((name) => [`${name}-off`, { enabled: false }])) });
+
+  const closedFolders = names.includes("closed-folder") ? ["closed-folder", "closed-folder-off"].map((name) => path.join(plugins, name, ".antigravity-plugin")) : [];
+  closed(closedFolders, () => {
+    const states = antigravityStates(homes);
+    for (const name of names) {
+      assert.deepEqual([states.get(name), states.get(`${name}-off`)], [["unknown", UNVERIFIED], ["off", SWITCHED_OFF]], name);
+    }
+  });
+});
+
 test("scanNativePlugins lists Claude, Codex, Grok Build, and Antigravity plugins with parts and overlaps without leaking secrets", (t) => {
   const root = makeTemp(t);
   const { homes } = seedAllAgents(root);
