@@ -28,6 +28,10 @@ export interface DiscoverOptions {
   place?: string;
   // In a moved folder a relative link may still work but lead somewhere else. Read through it as it will resolve at place.
   readAt?: (path: string) => string;
+  // Real folders a wider scan is already inside when only part of it is walked here. A link back to one is not followed.
+  entered?: string[];
+  // Another real folder that wider scan reads as the same one as this. Once one is walked, a link to the other is not followed.
+  sameAs?: (real: string) => string | undefined;
   // Told of each folder the scan met but could not look inside, the root included. A skill in one is not listed, so
   // whoever shows the list names the folder.
   unopened?: (directory: string, error: NodeJS.ErrnoException) => void;
@@ -285,15 +289,18 @@ export function linksBefore(switchedOff: readonly QuarantineEntry[]): (file: str
       const from = within && link ? within.before + link.slice(within.now.length) : undefined;
       if (!link) {
         if (lookAt(target, fs.statSync) !== "missing") break;
+        // The deepest part that is there: a link that leads nowhere, or else the folder that lacks the file.
+        let there = target;
+        while (lookAt(there, fs.lstatSync) === "missing" && there !== path.dirname(there)) there = path.dirname(there);
+        // A skill switched on again can stand inside a folder that is still away. A link there is followed from where it
+        // is, since only what is missing there went with the folder.
         const into = folders.find((folder) => target === folder.before || inside(target, folder.before));
-        if (into) {
+        if (into && !(inside(there, into.before) && isLink(there))) {
           target = into.now + target.slice(into.before.length);
           continue;
         }
-        // The deepest part that is there: a link that leads nowhere, or else the folder that lacks the file.
-        link = target;
-        while (lookAt(link, fs.lstatSync) === "missing" && link !== path.dirname(link)) link = path.dirname(link);
-        if (!isLink(link)) break;
+        if (!isLink(there)) break;
+        link = there;
       }
       // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
       const start = from ? path.dirname(from) : fs.realpathSync(path.dirname(link));
@@ -367,7 +374,7 @@ function walk(
   root: string,
   followLinks = false,
   check?: () => void,
-  { observeDirectory, keepUnreadable, unopened, readAt, passedOver, folders, excluded }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "readAt"> & {
+  { observeDirectory, keepUnreadable, unopened, readAt, entered, sameAs, passedOver, folders, excluded }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "readAt" | "entered" | "sameAs"> & {
     excluded?: ReadonlySet<string>;
     passedOver?: (link: string) => void;
     // Filled with every folder walked, by path.dirname of the files listed in it: the root may be given another way.
@@ -375,7 +382,7 @@ function walk(
   } = {},
 ): string[] {
   const files: string[] = [];
-  const visited = new Map<string, MetFolder>();
+  const visited = new Map<string, MetFolder>((entered ?? []).map((real) => [real, { path: real, outer: [], holds: [], reaches: [] }]));
   const parked = parkedNames();
   const visit = (directory: string, outer?: MetFolder["outer"][number], knownReal?: string) => {
     let source: string;
@@ -395,6 +402,8 @@ function walk(
     }
     const met: MetFolder = { path: directory, outer: outer ? [outer] : [], holds: [], reaches: [] };
     visited.set(real, met);
+    const same = sameAs?.(real);
+    if (same) visited.set(same, met);
     observeDirectory?.(directory);
     let entries: fs.Dirent[];
     try {
