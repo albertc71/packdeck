@@ -7079,25 +7079,30 @@ export function editGrokDisabledHook(
   });
 }
 
-// Native Grok Build subagent toggle: edits [subagents.toggle] in ~/.grok/config.toml, refusing dotted
-// or inline-table conflicts and journaling every edit for packdeck restore.
-export function editGrokSubagentToggle(
-  home: string,
-  options: ApplyOptions,
-  agentName: string,
-  enabled: boolean,
-): { changed: boolean; effects: string[] } {
+export function checkGrokSubagentToggle(agentName: string, text?: string): void {
   if (!agentName || /[\r\n]/.test(agentName)) {
     throw new PackdeckError(`invalid Grok subagent name: ${agentName}`);
   }
+  if (text && hasDottedTableConflict(text, ["subagents", "toggle"])) {
+    throw new PackdeckError(`${GROK_NAME} config.toml defines [subagents.toggle] in a form Packdeck cannot safely edit; edit config.toml manually`);
+  }
+}
+
+// Native Grok Build subagent toggles: edits [subagents.toggle] in ~/.grok/config.toml, refusing dotted
+// or inline-table conflicts and journaling every edit for packdeck restore. All of them go in one write, so a
+// hand edit made meanwhile refuses them together and cannot leave some switched.
+export function editGrokSubagentToggles(
+  home: string,
+  options: ApplyOptions,
+  toggles: Array<{ name: string; enabled: boolean }>,
+): { changed: boolean; effects: string[] } {
+  for (const { name } of toggles) checkGrokSubagentToggle(name);
   const file = grokConfigFile(options);
   return settingsTransaction(home, options, (writeOptions) => {
     const state = loadState(home);
     let changed = false;
-    editOwned(home, state, file, writeOptions, (text, resolved) => {
-      if (hasDottedTableConflict(text, ["subagents", "toggle"])) {
-        throw new PackdeckError(`${GROK_NAME} config.toml defines [subagents.toggle] in a form Packdeck cannot safely edit; edit config.toml manually`);
-      }
+    const toggled = (text: string, resolved: string, agentName: string, enabled: boolean): string => {
+      checkGrokSubagentToggle(agentName, text);
       const header = "[subagents.toggle]";
       const section = "subagents.toggle";
       const pointer = `toml-keyu:${header}/${encodeURIComponent(agentName)}`;
@@ -7105,7 +7110,6 @@ export function editGrokSubagentToggle(
       const parsed = current === "absent" ? null : tomlScalarParts(current);
       const currentEnabled = parsed?.value !== "false";
       if (currentEnabled === enabled) return text;
-      changed = true;
       const book = journal(state, resolved);
       const existing = book.entries.find((entry) => entry.pointer === pointer);
       if (!enabled) {
@@ -7132,6 +7136,11 @@ export function editGrokSubagentToggle(
       return current === "absent"
         ? upsertTable(text, header, { [agentName]: "true" })
         : replaceAssignmentValue(text, section, agentName, writtenValue);
+    };
+    editOwned(home, state, file, writeOptions, (text, resolved) => {
+      const next = toggles.reduce((so, { name, enabled }) => toggled(so, resolved, name, enabled), text);
+      changed = next !== text;
+      return next;
     });
     return { changed, effects: changed ? [GROK_EFFECT] : [] };
   });

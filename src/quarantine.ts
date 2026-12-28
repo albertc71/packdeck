@@ -791,16 +791,8 @@ export function profileOwnFile(kind: "agent" | "command", home: string, homes: H
   return { file, root, movedSha256: entry.sha256 ?? "" };
 }
 
-export function quarantineEntity(
-  home: string,
-  input: QuarantineEntityInput,
-  allowRoots: string[],
-): EntityQuarantineEntry {
+export function checkEntityQuarantine(home: string, input: QuarantineEntityInput, allowRoots: string[]) {
   const target = path.resolve(input.targetPath);
-  const manifest = loadEntityQuarantine(home);
-  const existing = manifest.find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
-  if (existing) return existing;
-
   if (!insideRoot(target, allowRoots)) {
     throw new PackdeckError(`refusing to quarantine outside allowed roots: ${target}`);
   }
@@ -860,6 +852,20 @@ export function quarantineEntity(
     ...(input.metadata ? { metadata: input.metadata } : {}),
   };
 
+  return { entry, confirmTarget, rawLink };
+}
+
+export function quarantineEntity(
+  home: string,
+  input: QuarantineEntityInput,
+  allowRoots: string[],
+): EntityQuarantineEntry {
+  const manifest = loadEntityQuarantine(home);
+  const existing = manifest.find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
+  if (existing) return existing;
+
+  const { entry, confirmTarget } = checkEntityQuarantine(home, input, allowRoots);
+  const { originalPath: target, quarantinePath, isSymlink, isDirectory, sha256 } = entry;
   if (isSymlink) {
     saveEntityQuarantine(home, [...manifest, entry]);
     try {
@@ -937,7 +943,7 @@ export function assertEntityRestoreRoute(entry: EntityQuarantineEntry, allowRoot
   checkWriteRoute(entry.quarantinePath);
 }
 
-export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
+export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: string[]): void {
   refuseLeftOut(entry.originalPath);
   assertEntityRestoreRoute(entry, allowRoots);
   if (fs.existsSync(entry.originalPath) || isLink(entry.originalPath)) {
@@ -945,12 +951,6 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
   }
   if (entry.isSymlink) {
     if (!entry.symlinkTarget) throw new PackdeckError(`Cannot restore linked ${entry.entityKind} ${entry.name}: missing symlink target`);
-    fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
-    fs.symlinkSync(
-      entry.symlinkTarget,
-      entry.originalPath,
-      entry.isDirectory ? (process.platform === "win32" ? "junction" : "dir") : "file",
-    );
   } else {
     const qStat = fs.lstatSync(entry.quarantinePath, { throwIfNoEntry: false });
     if (!qStat) throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is missing`);
@@ -968,6 +968,19 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
         throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy no longer matches the recorded SHA-256 digest`);
       }
     }
+  }
+}
+
+export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
+  checkEntityRestore(entry, allowRoots);
+  if (entry.isSymlink) {
+    fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
+    fs.symlinkSync(
+      entry.symlinkTarget!,
+      entry.originalPath,
+      entry.isDirectory ? (process.platform === "win32" ? "junction" : "dir") : "file",
+    );
+  } else {
     fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
     try {
       fs.renameSync(entry.quarantinePath, entry.originalPath);

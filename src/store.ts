@@ -19,6 +19,10 @@ export class PackdeckError extends Error {
   }
 }
 
+export function nothingSwitched(reasons: string[], detail = ""): string {
+  return `${reasons.join("; ")}${detail}; nothing was switched`;
+}
+
 // Refused only because the skill's folder links to another skill: the person may ask for the same switch anyway.
 export class LinkedSkillKept extends PackdeckError {}
 
