@@ -21,7 +21,7 @@ import { checkLink, fetchPublic, openTunnel, FETCH_LIMIT_BYTES, FETCH_TIMEOUT_MS
 import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_MESSAGE, extractArchive, safeSegments, type SourceTotals } from "./archive-reader.ts";
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, marketplaceSource, parseLink, rawGithubFile, skillsShRepository, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
-import { MANIFESTS, PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
+import { MANIFESTS, PackReader, pluginRootOf, readPluginParts, type ExecPart } from "./plugin-parts.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -92,6 +92,12 @@ interface Retained {
   declaring: string[];
 }
 
+// The declaration the checks judge for a part read from front matter; file is the part's config, from the files' top.
+export function embeddedDeclaration(part: ExecPart, file: string): EmbeddedDeclaration {
+  const ignored = part.ignored ? { ignored: true as const } : {};
+  return part.kind === "server" ? { file, kind: "server", name: part.key, entry: part.entry, ...ignored } : { file, kind: "hook", event: part.event!, ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), entry: part.entry, ...ignored };
+}
+
 function retainedParts(files: string, draft: ImportDraft, selection: string[], step: () => void = () => {}, allowPackageRunners = false): Retained {
   const reader = new PackReader(files, step);
   const within = (child: string, parent: string) => child === parent || child.startsWith(parent + path.sep);
@@ -156,11 +162,7 @@ function retainedParts(files: string, draft: ImportDraft, selection: string[], s
       if (!declares(part.config)) continue;
       // A declaration no agent reads is no kind any agent loads, but the checks still name it.
       if (!part.ignored) (part.inText ? inText : standalone).add(part.kind === "hook" ? "hooks" : "mcpServers");
-      if (part.inText) {
-        const file = relative(part.config);
-        const ignored = part.ignored ? { ignored: true as const } : {};
-        embedded.push(part.kind === "server" ? { file, kind: "server", name: part.key, entry: part.entry, ...ignored } : { file, kind: "hook", event: part.event!, ...(part.matcher !== undefined ? { matcher: part.matcher } : {}), entry: part.entry, ...ignored });
-      }
+      if (part.inText) embedded.push(embeddedDeclaration(part, relative(part.config)));
       if (visited.has(part.support)) continue;
       visited.add(part.support);
       for (const item of part.support.keys()) keep.add(relative(item));

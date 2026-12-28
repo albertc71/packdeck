@@ -2,10 +2,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { REACH_KINDS, scanTree, type Finding, type ReachKind, type ScanResult } from "./checks.ts";
-import { findManifests } from "./import-draft.ts";
+import { REACH_KINDS, scanTree, type EmbeddedDeclaration, type Finding, type ReachKind, type ScanResult } from "./checks.ts";
+import { embeddedDeclaration, findManifests } from "./import-draft.ts";
 import { lineDiff, type DiffRow } from "./line-diff.ts";
-import { MANIFESTS, packParts, type ExecPart } from "./plugin-parts.ts";
+import { MANIFESTS, PackReader, packParts, type ExecPart } from "./plugin-parts.ts";
 import type { PackRecord } from "./types.ts";
 
 export interface ReviewFile {
@@ -166,12 +166,14 @@ export interface Examined {
 
 const posix = (value: string) => value.split(path.sep).join("/");
 
+// Read as plugin manifests are elsewhere: never through a link, and never past the file size limit.
 function manifestVersion(root: string, under: string): string | null {
+  const reader = new PackReader(root);
   for (const manifest of MANIFESTS) {
-    const file = path.join(root, under, manifest);
-    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+    const bytes = reader.read(path.join(root, under, manifest));
+    if (!bytes) continue;
     try {
-      const version: unknown = JSON.parse(fs.readFileSync(file, "utf8"))?.version;
+      const version: unknown = JSON.parse(bytes.toString("utf8"))?.version;
       if (typeof version === "string" && /^[\w.+-]{1,40}$/.test(version)) return version;
     } catch {
       // A manifest that is not JSON names no version; the checks report it.
@@ -185,28 +187,29 @@ function manifestVersion(root: string, under: string): string | null {
 export function examine(root: string, pack: PackRecord, allowPackageRunners: boolean): Examined {
   const skills = pack.skills.map((skill) => {
     const folder = posix(path.relative(root, skill.directory));
-    return { key: folder, folder, folderName: folder ? path.posix.basename(folder) : null, name: skill.name };
+    // scanTree counts a skill's size only under a key that is not empty.
+    return { key: folder || ".", folder, folderName: folder ? path.posix.basename(folder) : null, name: skill.name };
   });
   const under = pack.sourceSubpath ?? "";
   const selected = path.join(root, under);
   const also = fs.lstatSync(selected, { throwIfNoEntry: false })?.isDirectory() ? findManifests(root, selected).map(posix) : [];
-  const scan = scanTree(root, skills, { parts: { under, also }, allowPackageRunners });
+  const embedded: EmbeddedDeclaration[] = [];
   const parts = packParts(root, pack, undefined, { allowPackageRunners }).flatMap((group) =>
-    [...group.hooks, ...group.servers].map((part) => ({
-      part,
-      files: [part.config, ...part.support.keys()].map((file) => posix(path.relative(root, path.join(group.root, file)))),
-    })));
+    [...group.hooks, ...group.servers].map((part) => {
+      const relative = (file: string) => posix(path.relative(root, path.join(group.root, file)));
+      if (part.inText) embedded.push(embeddedDeclaration(part, relative(part.config)));
+      return { part, files: [part.config, ...part.support.keys()].map(relative) };
+    }));
+  const scan = scanTree(root, skills, { parts: { under, also, embedded }, allowPackageRunners });
   return { files: treeFiles(root), scan, parts, skills: new Map(skills.map((skill) => [skill.key, skill.name])), version: manifestVersion(root, under) ?? pack.version ?? null };
 }
-
-const shown = (part: ExecPart) => (part.kind === "server" && part.launch ? part.launch.join(" ") : part.command);
 
 export function diffParts(before: Examined["parts"], after: Examined["parts"], changed: Set<string>): ReviewPart[] {
   const describe = ({ part, files }: Examined["parts"][number], change: ReviewPart["change"]): ReviewPart => ({
     kind: part.kind,
     change,
     label: part.label,
-    command: shown(part),
+    command: part.command,
     refused: part.refused,
     files: files.filter((file) => changed.has(file)),
   });
@@ -217,18 +220,17 @@ export function diffParts(before: Examined["parts"], after: Examined["parts"], c
   const gone = before.filter((item) => !present.has(item.part.id));
   const place = ({ part }: Examined["parts"][number]) => JSON.stringify([part.kind, part.root, part.config, part.label]);
   const out: ReviewPart[] = [];
+  const replaced = (was: Examined["parts"][number], item: Examined["parts"][number]) =>
+    ({ ...describe(item, "changed"), ...(was.part.command !== item.part.command ? { was: was.part.command } : {}) });
   for (const item of after) {
     const same = old.get(item.part.id);
     if (same) {
-      if (same.part.hash !== item.part.hash) out.push(describe(item, "changed"));
+      if (same.part.hash !== item.part.hash) out.push(replaced(same, item));
       continue;
     }
     const at = gone.findIndex((candidate) => place(candidate) === place(item));
     if (at < 0) out.push(describe(item, "added"));
-    else {
-      const [was] = gone.splice(at, 1);
-      out.push({ ...describe(item, "changed"), ...(shown(was.part) !== shown(item.part) ? { was: shown(was.part) } : {}) });
-    }
+    else out.push(replaced(gone.splice(at, 1)[0], item));
   }
   out.push(...gone.map((item) => describe(item, "removed")));
   return out;

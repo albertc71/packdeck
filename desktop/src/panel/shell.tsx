@@ -155,7 +155,7 @@ export function ViewHead() {
   if (view === "profiles" || view === "skills" || state.updateReview) return null
   return (
     <header id="top" className="flex shrink-0 flex-wrap items-center gap-2 px-5 pt-5 pb-3 max-[700px]:px-4">
-      <h1 className="mr-auto text-2xl leading-tight font-[650] tracking-tight">{VIEW_NAMES[view]}</h1>
+      <h1 tabIndex={-1} className="mr-auto text-2xl leading-tight font-[650] tracking-tight outline-none">{VIEW_NAMES[view]}</h1>
       {view === "studio" && viewOn(state.data, "ask-packdeck") ? (
         <Button variant="outline" className="h-9 px-3.5" title="Ask Packdeck (Ctrl+J)" data-focus-key="ask-packdeck"
           aria-pressed={state.data?.askPanel !== "studio" ? state.askDock : undefined} onClick={actions.toggleAskPackdeck}>

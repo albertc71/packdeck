@@ -621,7 +621,7 @@ function usePanelState() {
     focus.current = null
     if (document.activeElement && document.activeElement !== document.body) return
     const target = node?.isConnected ? node : (key && [...document.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === key))
-      || (orHeading ? document.querySelector("#content h1[tabindex]") : null)
+      || (orHeading ? document.querySelector("#content h1[tabindex]") ?? document.querySelector("#top h1[tabindex]") : null)
     if (target instanceof HTMLElement && !target.matches(":disabled")) target.focus({ preventScroll: true })
   })
   const scheduleWatchRefreshRef = React.useRef<() => void>(() => undefined)
@@ -920,6 +920,8 @@ function usePanelState() {
           return null
         }
         focus.current = { ...pending.from, orHeading: true }
+        // What the screens under the review read before the update is read again.
+        forgetDescriptions()
         set({ updateReview: null })
         return result
       }, `Updating ${pending.title}`)
