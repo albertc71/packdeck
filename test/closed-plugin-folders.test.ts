@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { computeLoadout } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { tomlStringArrayItems } from "../src/toml-edit.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
 import { tree } from "./build-draft-fixture.ts";
 import { denyEntry, denyList, denyRead, readsEverything } from "./deny-read.ts";
@@ -284,4 +285,148 @@ test("packdeck dedupe and packdeck hooks name a closed plugins folder in plain w
     const list = packdeck("hooks", "--json");
     assert.deepEqual({ status: list.status, stderr: list.stderr, ids: ids(list.stdout) }, { status: 0, stderr: `Packdeck could not open ${at(folder)} (EACCES), so this list may not show which agents load a pack's hook from there.\n`, ids: ids(everyHook.stdout) }, `hooks --json beside ${folder}`);
   });
+});
+
+// A profile switch as the app's Home applies it after its preview: as a checked set, which Undo can take back.
+const switchSet = ({ engine }: Pick<ReturnType<typeof daily>, "engine">, name: string, enabled: boolean) => {
+  const set = { operations: [{ op: "switch" as const, id: `profile:${name}`, enabled }] };
+  const checked = engine.plugins.check(set);
+  assert.deepEqual(checked.refusals, []);
+  return engine.plugins.apply(set, checked.digest);
+};
+const enabledInGrok = (home: string) => tomlStringArrayItems(fs.readFileSync(path.join(home, ".grok/config.toml"), "utf8"), "plugins", "enabled").map((item) => item.value);
+const custody = (home: string) => (JSON.parse(fs.readFileSync(path.join(home, ".packdeck/state.json"), "utf8")) as { grokPlugins?: Record<string, unknown> }).grokPlugins?.[path.join(home, GROK)];
+const NOT_PACKDECKS = /did not publish|no longer exactly|is not one Packdeck published/;
+const leftClosed = (place: string, retry: "switch" | "run Restore") => `Packdeck could not open ${place} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, ${retry} again.`;
+
+// Intent: a report that beside a closed ~/.grok/plugins/pd-daily, which Packdeck had published itself, a switch, All off and
+// Restore said that Packdeck did not publish it or that it had changed. Bounded check of one rule on the real engine:
+// whichever one folder or file of that plugin is closed, a switch and Restore name it as the one Packdeck could not open,
+// once, say that Packdeck left the plugin, and leave its files, Packdeck's record of it and Grok's setting for it as they
+// were. With the plugin's own folder closed, every kind of switch is tried; elsewhere in it, one that would take the
+// plugin away and one that would write it.
+test("a switch, All off and Restore name the closed part of a profile's plugin in Grok Build and leave the plugin, and finish once it opens", { skip }, (t) => {
+  const world = daily(t, true, release);
+  const { home, engine, at, snapshot } = world;
+  const skill = (enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "deploy-checks", enabled });
+  const hook = (enabled: boolean) => engine.toggleHook(snapshot().hooks.find((item) => item.command === "npm run lint")!.id, enabled);
+  // In this order no step needs the closed plugin to have moved, so one home serves every place.
+  const steps: Record<string, () => { effects: string[] }> = {
+    "the profile off": () => engine.off("Daily"),
+    "another profile on": () => engine.on("Release"),
+    "the profile on": () => engine.on("Daily"),
+    "another profile off, previewed": () => switchSet(world, "Release", false),
+    "the profile off, previewed": () => switchSet(world, "Daily", false),
+    "the profile on, previewed": () => switchSet(world, "Daily", true),
+    "a skill off": () => skill(false),
+    "a skill on": () => skill(true),
+    "a hook off": () => hook(false),
+    "a hook on": () => hook(true),
+    "All off": () => engine.allProfilesOff(),
+  };
+  const two = { "the profile on": steps["the profile on"], "the profile off, previewed": steps["the profile off, previewed"] };
+  // Restore takes back the yes for the pack's hook, and a hook switch then has no profile to write, so it comes last.
+  const restore = { Restore: () => ({ effects: engine.restore() }) };
+  const plugin = () => tree(at(GROK));
+  const files = [...plugin()].filter(([, text]) => text !== "<folder>").map(([file]) => `${GROK}/${file}`);
+  const places = [
+    ...folderAndThoseIn(home, GROK).flatMap((folder) => [denyRead, denyList, denyEntry].map((deny) => ({ place: folder, deny }))),
+    ...files.map((file) => ({ place: file, deny: denyRead })),
+  ];
+  assert.ok(places.length > 20 && files.some((file) => file.endsWith("SKILL.md")), "every folder and file of the plugin is tried");
+  const published = { plugin: plugin(), custody: custody(home) };
+  assert.ok(published.custody);
+  const tries = [
+    ...places.map((item) => ({ ...item, asked: item.place === GROK ? steps : two })),
+    ...places.map((item) => ({ ...item, asked: restore })),
+  ];
+  for (const { place, deny, asked } of tries) {
+    closed([at(place)], () => {
+      for (const [name, step] of Object.entries(asked)) {
+        const label = `${name} beside ${place}, ${deny.name}`;
+        const { effects } = step();
+        assert.deepEqual(effects.filter((line) => line.includes("could not open") || NOT_PACKDECKS.test(line) || /permission denied/.test(line)), [leftClosed(at(place), name === "Restore" ? "run Restore" : "switch")], label);
+        assert.deepEqual(custody(home), published.custody, label);
+        assert.ok(enabledInGrok(home).includes("pd-daily"), label);
+      }
+    }, deny);
+    assert.deepEqual(plugin(), published.plugin, `the plugin's files after ${place}, ${deny.name}`);
+  }
+  engine.restore();
+  assert.ok(!fs.existsSync(at(GROK)), "Restore takes the plugin away once it opens");
+  assert.equal(custody(home), undefined);
+});
+
+test("a previewed switch made beside a closed plugin of Grok Build can be undone, and the next switch takes that plugin away", { skip }, (t) => {
+  for (const [name, enabled] of [["Daily", false], ["Release", true]] as const) {
+    const world = daily(t, true, release);
+    const { home, engine, at } = world;
+    const before = tree(at(GROK));
+    closed([at(GROK)], () => { switchSet(world, name, enabled); });
+    engine.plugins.undo();
+    assert.deepEqual(tree(at(GROK)), before);
+    assert.deepEqual(enabledInGrok(home), ["pd-daily"]);
+    engine.off("Daily");
+    assert.ok(!fs.existsSync(at(GROK)));
+  }
+});
+
+// Undo keeps no copy of a folder that was closed when the switch began, so the switch must not touch one that opens meanwhile.
+test("a closed plugin of Grok Build that opens while a previewed switch runs stops it, and nothing changes", { skip }, (t) => {
+  let onWrite = () => {};
+  const world = daily(t, true, release, { beforeWrite: () => onWrite() });
+  const { home, at, files } = world;
+  const agents = () => tree(home, ".packdeck");
+  const before = { agents: agents(), custody: custody(home), profiles: files().get(".packdeck/profiles.json") };
+  const reopen = denyRead(at(GROK));
+  let opened = false;
+  onWrite = () => { if (!opened) reopen(); opened = true; };
+  try {
+    assert.throws(() => switchSet(world, "Daily", false), /pd-daily was not captured for this change set; review this set again/);
+    assert.ok(opened, "it opened during the switch");
+    assert.deepEqual({ agents: agents(), custody: custody(home), profiles: files().get(".packdeck/profiles.json") }, before);
+  } finally {
+    reopen();
+  }
+});
+
+// A closed folder is named only while Packdeck's record is of that very folder. Every other one stays foreign, and so does
+// Packdeck's own once it was edited. No step changes the folder or the record, so one home serves them all.
+test("a closed folder that is not Packdeck's, and an open one that was edited, are still left as not Packdeck's", { skip }, (t) => {
+  const mine = (at: (file: string) => string) => {
+    fs.rmSync(at(GROK), { recursive: true, force: true });
+    fs.mkdirSync(at(GROK));
+    fs.writeFileSync(path.join(at(GROK), "mine.txt"), "mine");
+  };
+  const cases: Record<string, { on: boolean; closes: boolean; change: (at: (file: string) => string) => void }> = {
+    "a folder with no record": { on: false, closes: true, change: mine },
+    "another folder in the plugin's place": { on: true, closes: true, change: mine },
+    "a copy of the plugin in its place": { on: true, closes: true, change: (at) => { fs.cpSync(at(GROK), at("copy"), { recursive: true }); fs.rmSync(at(GROK), { recursive: true }); fs.renameSync(at("copy"), at(GROK)); } },
+    "an edited plugin": { on: true, closes: false, change: (at) => fs.writeFileSync(path.join(at(GROK), "mine.txt"), "mine") },
+  };
+  for (const [what, { on, closes, change }] of Object.entries(cases)) {
+    const world = daily(t, on, release);
+    const { home, engine, at } = world;
+    const steps: Record<string, () => { effects: string[] }> = {
+      "the profile off": () => engine.off("Daily"),
+      "the profile on": () => engine.on("Daily"),
+      "another profile on, previewed": () => switchSet(world, "Release", true),
+      "the profile off, previewed": () => switchSet(world, "Daily", false),
+      "the profile on, previewed": () => switchSet(world, "Daily", true),
+      "All off": () => engine.allProfilesOff(),
+      // Restore looks only at what Packdeck has on record.
+      ...(on ? { Restore: () => ({ effects: engine.restore() }) } : {}),
+    };
+    change(at);
+    const before = { plugin: tree(at(GROK)), custody: custody(home) };
+    assert.equal(before.custody !== undefined, on);
+    for (const [name, step] of Object.entries(steps)) {
+      closed(closes ? [at(GROK)] : [], () => {
+        const { effects } = step();
+        assert.ok(effects.some((line) => line.includes(at(GROK)) && NOT_PACKDECKS.test(line)), `${name}, ${what}: ${effects.join("\n")}`);
+        assert.deepEqual(effects.filter((line) => line.includes("could not open")), [], `${name}, ${what}`);
+      });
+      assert.deepEqual({ plugin: tree(at(GROK)), custody: custody(home) }, before, `${name}, ${what}`);
+    }
+  }
 });
