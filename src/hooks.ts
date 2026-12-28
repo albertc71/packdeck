@@ -1043,6 +1043,7 @@ export function restoreAllStashedHooks(
     try {
       unstashInlineHook(home, entry.id, allowRoots, beforeWrite, homes, run);
       run?.note("returned", name, entry.sourceFile);
+      run?.dropRecord(entry.sourceFile);
       restored += 1;
       changedFiles.push(entry.sourceFile);
       for (const h of entry.harnesses?.length ? entry.harnesses : [entry.harness]) {

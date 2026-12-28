@@ -68,6 +68,23 @@ export class RestoreRun {
     return this.files.get(path.resolve(file)) === null;
   }
 
+  // The file each record a listing would drop names, once for each record.
+  private readonly dropped: string[] = [];
+
+  dropRecord(file: string): void {
+    this.dropped.push(file);
+  }
+
+  // places, one for each record, without those whose record a listing would drop.
+  recordsLeft(places: string[]): string[] {
+    const left = [...places];
+    for (const file of this.dropped) {
+      const at = left.indexOf(file);
+      if (at >= 0) left.splice(at, 1);
+    }
+    return left;
+  }
+
   plan(): RestorePlan {
     return { changes: [...this.changes], sha256: createHash("sha256").update(JSON.stringify(this.changes)).digest("hex") };
   }

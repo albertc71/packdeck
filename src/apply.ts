@@ -1295,8 +1295,8 @@ function withoutPackdeck(book: FileJournal, next: string, options: ApplyOptions)
 // record's entry then gets its earlier bytes back here, or is removed, once no record names it.
 export function finishRestore(home: string, options: ApplyOptions, run?: RestoreRun): void {
   const state = loadState(home);
-  // A listing consumes no record, so a file is still named there only by an item it says stays.
-  const places = run?.dry ? run.changes.flatMap((change) => (change.group === "kept" && change.file !== undefined ? [change.file] : [])) : placesBesideJournals(home);
+  // A listing leaves every record on disk, so it takes away those it would have dropped.
+  const places = run?.dry ? run.recordsLeft(placesBesideJournals(home)) : placesBesideJournals(home);
   const finished = Object.entries(state.files).filter(([, book]) => (run?.dry ? run.waitsFor(book.path) : book.entries.length === 0 && !book.codexInstalls?.length) && !isLeftOut(book.path)
     && restoreTrouble(book.path, options.allowRoots) === null && !places.some((file) => sameFile(file, book.path)));
   if (finished.length === 0) return;

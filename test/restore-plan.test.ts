@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { codeViews } from "../src/code-views.ts";
 import { openEngine } from "../src/engine.ts";
-import { entityAllowRoots, homesFromEnv } from "../src/paths.ts";
+import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import type { RestoreChange, RestorePlan } from "../src/restore-plan.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { codexStandIn } from "./codex-stand-in.ts";
@@ -338,6 +338,64 @@ test("translated tool servers are listed as removed, and one the person changed 
   const removed = plan.changes.filter((change) => change.group === "part").map((change) => change.file);
   assert.deepEqual(removed.sort(), Object.values(files).filter((file) => file !== files.claude).sort());
   assert.equal(fs.readFileSync(files.claude, "utf8"), edited);
+});
+
+// Restores holding the list, and checks that the files it named for removal as a whole are exactly those Restore then
+// removed, apart from Packdeck's own folder and the files inside a folder the list names. Returns them.
+function removedWhole(open: () => ReturnType<typeof openEngine>, root: string, label: string): string[] {
+  const before = tree(root);
+  const plan = open().restorePlan();
+  let done: RestorePlan | undefined;
+  open().restore(false, { expect: plan.sha256, done: (told) => { done = told; } });
+  assert.deepEqual(done?.changes, plan.changes, `${label}: Restore did other than it listed`);
+  const after = tree(root);
+  const folders = [path.join(root, ".packdeck"), ...plan.changes.flatMap((change) => change.file ?? [])];
+  const removed = [...before].filter(([file, holds]) => holds !== "folder" && !after.has(file) && !folders.some((folder) => file.startsWith(folder + path.sep))).map(([file]) => file).sort();
+  assert.deepEqual(plan.changes.filter((change) => change.name === "the whole file, which Packdeck created").map((change) => change.file).sort(), removed, label);
+  return removed;
+}
+
+function withProfile(engine: ReturnType<typeof openEngine>): void {
+  engine.add(path.join(fixtures, "toolkit"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "toolkit");
+}
+
+test("a settings file that a profile switch and a translated tool server both wrote is listed as removed only when Restore removes it", (t) => {
+  for (const order of [["switch", "translate"], ["translate", "switch"]] as const) {
+    for (const grok of [null, "", 'model = "gpt-5.4"\n']) {
+      const label = `${order.join(", ")}, with ${JSON.stringify(grok)} in Grok Build's file`;
+      const root = fs.realpathSync.native(scratchFolder(t, "packdeck-restore-plan-shared-"));
+      const { homes, files } = translationSettings(root);
+      if (grok === null) fs.unlinkSync(files.grok);
+      else fs.writeFileSync(files.grok, grok);
+      const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+      const engine = open();
+      withProfile(engine);
+      for (const step of order) step === "switch" ? engine.on("Daily") : engine.applyMcpTranslation(linearSpec, engine.previewMcpTranslation(linearSpec).sha256);
+      const removed = removedWhole(open, root, label);
+      assert.equal(removed.includes(files.grok), grok === null, label);
+    }
+  }
+});
+
+test("a created settings file that a switched-off tool server still has to go back into is not listed as removed", (t) => {
+  const root = fs.realpathSync.native(scratchFolder(t, "packdeck-restore-plan-waiting-"));
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.claude, { recursive: true });
+  const settings = path.join(homes.claude, "settings.json");
+  const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const engine = open();
+  withProfile(engine);
+  engine.on("Daily");
+  fs.writeFileSync(settings, JSON.stringify({ ...JSON.parse(fs.readFileSync(settings, "utf8")), mcpServers: { docs: { command: "docs-server" } } }));
+  engine.toggleMcpServer("claude-settings:mcp:docs", false);
+  // Without its mcpServers key the server cannot go back, so Restore keeps its record and the file.
+  const { mcpServers, ...rest } = JSON.parse(fs.readFileSync(settings, "utf8"));
+  fs.writeFileSync(settings, JSON.stringify(rest));
+  assert.deepEqual(removedWhole(open, root, "the server cannot go back"), []);
+  fs.writeFileSync(settings, JSON.stringify({ mcpServers }));
+  assert.deepEqual(removedWhole(open, root, "the server goes back"), []);
 });
 
 test("Restore held to a list writes nothing once an edit changes what it would do", (t) => {

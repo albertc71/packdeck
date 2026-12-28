@@ -2389,6 +2389,7 @@ export function restoreAllStashedMcpServers(
       else if (run?.dry) run.leftOut(place, outcome.nextText);
       else guardedWriteMcpFile(entry.sourceFile, place, homes, allowRoots, currentText, beforeStat, outcome.nextText, beforeWrite);
       if (!run?.dry) saveStashedMcp(home, loadStashedMcp(home).filter((item) => item.id !== entry.id));
+      run?.dropRecord(entry.sourceFile);
       if (outcome.kind === "write") {
         run?.note("returned", name, entry.sourceFile);
         restored.push(entry);

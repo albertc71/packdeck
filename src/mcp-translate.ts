@@ -408,7 +408,9 @@ export function restoreMcpTranslations(options: Options, run?: RestoreRun): { no
           saveJournal(current.snapshot, current.entries.filter((entry) => !(entry.file === item.file && entry.name === item.name)));
         }, [expected(before), expected(current.snapshot)]);
       }
+      if (next === null) run?.note("removed", "the whole file, which Packdeck created", item.file);
       run?.note("part", name, item.file);
+      run?.dropRecord(item.file);
       const spec = HARNESSES.find((entry) => entry.id === target.harness);
       if (spec) effects.add(reloadLine(spec));
     } catch (error) {
