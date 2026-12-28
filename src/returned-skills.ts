@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { insideSource, sameFolderSpelledPlainly } from "./paths.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import type { QuarantineEntry } from "./types.ts";
 
 type Item = Pick<fs.Dirent, "name" | "isDirectory" | "isFile" | "isSymbolicLink">;
@@ -16,7 +17,7 @@ export interface FolderView {
 }
 
 export const DISK: FolderView = {
-  real: (place) => fs.realpathSync(place),
+  real: resolveLinks,
   list: (place) => fs.readdirSync(place, { withFileTypes: true }),
   stat: (place) => fs.statSync(place),
   isLink: (place) => fs.lstatSync(place).isSymbolicLink(),

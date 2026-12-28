@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, configReadersOfRoot, loadsSkillAt, readersOfRoot } from "./harness-registry.ts";
 import { shellVariables } from "./hook-home.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
 interface SkillRootSpec {
@@ -87,8 +88,8 @@ export function pathsOverlap(a: string, b: string): boolean {
   const right = norm(b);
   if (insideSource(left, right) || insideSource(right, left)) return true;
   try {
-    const realLeft = norm(fs.realpathSync(a));
-    const realRight = norm(fs.realpathSync(b));
+    const realLeft = norm(resolveLinks(a));
+    const realRight = norm(resolveLinks(b));
     return insideSource(realLeft, realRight) || insideSource(realRight, realLeft);
   } catch {
     return false;

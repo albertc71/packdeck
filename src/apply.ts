@@ -30,6 +30,7 @@ import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedup
 import { agentName } from "./harness-registry.ts";
 import { outermostClosed } from "./closed-folders.ts";
 import type { RestoreRun } from "./restore-plan.ts";
+import { resolveLinks } from "./resolve-links.ts";
 
 const GROK_NAME = agentName("grok");
 
@@ -1752,7 +1753,7 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
     const rest: string[] = [];
     while (true) {
       try {
-        const resolved = path.join(fs.realpathSync(current), ...rest);
+        const resolved = path.join(resolveLinks(current), ...rest);
         return process.platform === "win32" ? resolved.toLowerCase() : resolved;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

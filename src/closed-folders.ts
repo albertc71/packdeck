@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { insideSource, resolveHarnessHomes } from "./paths.ts";
 import { filesInLostFolders, waitingPath } from "./plugin-writes.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import type { Homes, StateFile } from "./types.ts";
 
@@ -62,7 +63,7 @@ export function leavingOut<T>(closed: ClosedFolder[], work: () => T, files: Clos
 // Packdeck's record names the resolved place of a file, so a folder behind a link is left out under every name it has there.
 function placesOf({ path: folder, recordedAt = [] }: ClosedFolder): string[] {
   try {
-    return [folder, fs.realpathSync(folder), ...recordedAt];
+    return [folder, resolveLinks(folder), ...recordedAt];
   } catch {
     return [folder, follow(folder).place, ...recordedAt];
   }

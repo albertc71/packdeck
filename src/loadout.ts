@@ -17,6 +17,7 @@ import { harnessReports } from "./harnesses.ts";
 import { antigravityGroupHooks, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
 import { insideSource, packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, askedProgram, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target } from "./plugin-parts.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, StateFile } from "./types.ts";
@@ -93,7 +94,7 @@ function installedSkillRank(harness: HarnessId, rootIndex: number): number {
 function besideOthers(harness: HarnessId, directory: string): { loadsBeside?: string } {
   if (!harnessSpec(harness)?.loadsEveryCopy) return {};
   try {
-    return { loadsBeside: fs.realpathSync(directory) };
+    return { loadsBeside: resolveLinks(directory) };
   } catch {
     return { loadsBeside: directory };
   }

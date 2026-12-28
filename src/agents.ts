@@ -16,6 +16,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, linkSteps, packFilesRoot, readBoundedFile, resolveHarnessHomes, sameSpelling } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary } from "./store.ts";
@@ -39,7 +40,7 @@ function sha256Buffer(bytes: Buffer): string {
 
 function safeRealPath(target: string): string | null {
   try {
-    return fs.realpathSync(target);
+    return resolveLinks(target);
   } catch {
     return null;
   }

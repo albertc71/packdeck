@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES, type FrontMatter } from "./front-matter.ts";
 import { parkedNames } from "./plugin-writes.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { DISK, type FolderView } from "./returned-skills.ts";
 import type { HarnessId, QuarantineEntry, SkillRecord, UnopenedFolder } from "./types.ts";
 
@@ -297,7 +298,7 @@ export function linksBefore(switchedOff: readonly QuarantineEntry[]): (file: str
         link = there;
       }
       // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
-      const start = from ? path.dirname(from) : fs.realpathSync(path.dirname(link));
+      const start = from ? path.dirname(from) : resolveLinks(path.dirname(link));
       target = path.resolve(start, fs.readlinkSync(link), path.relative(link, target));
     }
     return target;

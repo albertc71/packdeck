@@ -16,6 +16,7 @@ import { antigravityRefusedEntries } from "./harness-state.ts";
 import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
 import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { isGone } from "./skills.ts";
 import { loadPacks, loadProfiles, loadState } from "./store.ts";
 import { assignmentValue, tomlTableHeaders } from "./toml-edit.ts";
@@ -141,7 +142,7 @@ function normalizeKeyPath(target: string): string {
 
 function safeRealPath(target: string): string | null {
   try {
-    return fs.realpathSync(target);
+    return resolveLinks(target);
   } catch {
     return null;
   }
@@ -218,7 +219,7 @@ function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathRe
   if (!initial) return { status: "outside" };
 
   try {
-    const real = fs.realpathSync(target);
+    const real = resolveLinks(target);
     return insideRoot(real, realList) ? { status: "inside", realPath: real } : { status: "outside" };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ELOOP") return { status: "gone" };
@@ -344,7 +345,7 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
       const plugin = path.join(folder, entry.name);
       let target: string | undefined;
       try {
-        target = fs.realpathSync(plugin);
+        target = resolveLinks(plugin);
       } catch (error) {
         // A broken link cannot supply a plugin, unlike a directory we are not allowed to inspect.
         if (agent === "grok" && (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP")) continue;

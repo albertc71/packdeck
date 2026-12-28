@@ -9,6 +9,7 @@ import type { NetworkOptions } from "./net-guard.ts";
 import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
 import { replacePluginPath, withPluginWrites, writeDigest, treeDigests } from "./plugin-writes.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, gitSkillTrees, loadPack, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, removeTree, savePack } from "./store.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -31,7 +32,7 @@ function current(home: string, id: string, roots: () => Iterable<string>, check:
   const source = entry === undefined ? pack.source : pack.source.slice(0, -entry.length - 1);
   check(source, local ? "folder" : staged ? "link" : "github");
   if (local) {
-    if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isDirectory() || pathsOverlap(source, home) || fs.realpathSync(source) !== source) {
+    if (!fs.lstatSync(source, { throwIfNoEntry: false })?.isDirectory() || pathsOverlap(source, home) || resolveLinks(source) !== source) {
       throw new PackdeckError(`Cannot read the original folder for ${id} as a plain folder outside the library`);
     }
   }

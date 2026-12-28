@@ -11,6 +11,7 @@ import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDiges
 import { returnPlace, withSkillsBack } from "./returned-skills.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
+import { resolveLinks } from "./resolve-links.ts";
 export { removeTree } from "./remove-tree.ts";
 import type { EntityQuarantineEntry, GitRefKind, GrokDedupeMode, Homes, PackRecord, Profile, ProfileMember, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
@@ -1361,7 +1362,7 @@ function stagePackCopyWithRefs(
   } else if (parsed.local) {
     // Resolve only the root folder itself so a folder given through a direct symlink copies its contents
     // into files/ rather than failing with EEXIST trying to copy the symlink over the directory.
-    fs.cpSync(fs.realpathSync(parsed.local), directory, { recursive: true });
+    fs.cpSync(resolveLinks(parsed.local), directory, { recursive: true });
   }
   const refs = locatedSource.git
     ? checkedOut(directory, locatedSource.branch, locatedSource.commit, Boolean(locatedSource.branch), locatedSource.refKind)
@@ -1370,7 +1371,7 @@ function stagePackCopyWithRefs(
   try {
     const pack = describePack(directory, id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
     if (refs.refKind) pack.refKind = refs.refKind;
-    if (parsed.local) pack.source = fs.realpathSync(parsed.local);
+    if (parsed.local) pack.source = resolveLinks(parsed.local);
     pack.refresh = { kind: "add", digest: writeDigest(directory), folders: skillFolders, gitTrees: gitSkillTrees(directory, pack) };
     assertProfilesCompatibleWithPack(home, pack);
     savePack(home, pack);
