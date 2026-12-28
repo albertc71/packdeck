@@ -110,8 +110,8 @@ const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, s
 // switch leaves every file as if they had never been closed, and Restore puts each back as it was before Packdeck. Two
 // switches have to be asked for again. A library skill switched on stays recorded as off for the agents whose own folders
 // were closed, since their settings still hold that, and selected skills kept in a closed folder stay as they were. No
-// profile here holds a skill or subagent that an agent already has: Packdeck cannot compare one with a copy in a closed
-// folder, so the plugin it writes then differs until the folder opens, which tests of their own cover.
+// profile here holds a skill or subagent that an agent already has. Separate tests cover omissions based on recorded
+// copies and the fallback when only one subagent's directory is closed.
 type Closed = { shut: string[]; linked?: string[]; hidden?: string[]; deny?: typeof denyRead };
 function goesOnBeside(t: TestContext, cases: Closed[]): void {
   // The same steps with every folder open, for each choice of switches and selected skills a case leaves out.
@@ -610,8 +610,8 @@ test("a profile gives an agent its own copy of a subagent while the folder of th
   assert.deepEqual(filesOf(home), open);
 });
 
-// Codex reads ~/.agents/skills whether or not its own folder opens. The fix leaves its settings and its plugin's skills
-// for later then, so a duplicate there is not one the person can do anything about yet.
+// The writer can still omit a skill Codex was recorded as loading from ~/.agents/skills. The report skips Codex
+// until its own folder opens and Packdeck can check its settings again.
 test("beside an agent's closed folder, the duplicate fix reports no duplicate for that agent, and leaves out its copy of a skill it already has once the folder opens", { skip }, (t) => {
   const { home, engine, skill, snapshot } = agentFolders(t);
   skill("team/skills/house-style", "Applies the team's writing style");
