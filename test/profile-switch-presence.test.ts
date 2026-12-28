@@ -216,6 +216,8 @@ test("removing a Codex home during beforeWrite refuses without recreating it acr
     if (mode === "all-profiles-off") {
       engine.on("Daily");
       fs.rmSync(path.join(homes.codex, "config.toml"), { force: true });
+      // All profiles off leaves out a Codex folder it finds empty, so the write this test interrupts would never start.
+      fs.writeFileSync(path.join(homes.codex, "history.jsonl"), "");
       commands.length = 0;
     }
     const beforeClaude = fs.readFileSync(settings, "utf8");

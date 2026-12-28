@@ -256,7 +256,10 @@ for (const [how, close] of Object.entries(ways)) test(`change sets, single switc
 // copy there and lost track of its own, so the hook stayed once the folder was back.
 const beside = (t: TestContext, world: World, how: string) => {
   const { open } = closing(t, world, ".grok", ways[how], written(world, ".grok/plugins/pd-release"));
-  const saysSo = ({ effects }: Switched, what: string) => assert.equal(effects.filter((line) => line.includes(path.join(world.home, ".grok")) && line.includes(WAITING)).length, 1, `${what}: ${effects.join("\n")}`);
+  const saysSo = ({ effects }: Switched, what: string) => {
+    const left = effects.filter((line) => line.includes(path.join(world.home, ".grok")) && line.includes("it changed nothing there"));
+    assert.deepEqual(left.map((line) => line.includes(WAITING)), [true], `${what}: ${effects.join("\n")}`);
+  };
   return { open, saysSo };
 };
 for (const how of ["is gone", "is empty"]) test(`switching another agent's item goes through beside a folder that ${how}, and says that folder was left out`, { skip }, (t) => {

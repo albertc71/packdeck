@@ -4,13 +4,15 @@ import path from "node:path";
 import { insideSource, resolveHarnessHomes } from "./paths.ts";
 import { filesInLostFolders, waitingPath } from "./plugin-writes.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import type { Homes } from "./types.ts";
+import type { Homes, StateFile } from "./types.ts";
 
 export interface ClosedFolder {
   path: string;
   error: NodeJS.ErrnoException;
   // Where Packdeck keeps what it still has to put back there, for a folder that is not closed but gone or another one now.
   record?: string;
+  // Set for a folder that opens but holds nothing, though Packdeck has something in it on record.
+  emptied?: true;
 }
 
 let showing = false;
@@ -33,10 +35,10 @@ export function whileShowing<T>(work: () => T): T {
 
 export const isShowing = (): boolean => showing;
 
-// For a switch or Restore while an agent's own folder is closed or lost. Only the folders found so before it started read as
-// absent, for as long as it runs: one that opens meanwhile stays left out, since part of the work has already passed it
-// by, and one that closes meanwhile stops the work, which then rolls back. Whatever Packdeck has on record about a place
-// where isLeftOut is true must stay on record, because it cannot see whether that is still so.
+// For a switch or Restore while an agent's own folder is closed, lost or emptied. Only the folders found so before it
+// started read as absent, for as long as it runs: one that opens meanwhile stays left out, since part of the work has
+// already passed it by, and one that closes meanwhile stops the work, which then rolls back. Whatever Packdeck has on
+// record about a place where isLeftOut is true must stay on record, because it cannot see whether that is still so.
 export function leavingOut<T>(closed: ClosedFolder[], work: () => T): T {
   const outer = leftOut;
   leftOut = [...outer, ...closed.flatMap((folder) => [folder, ...resolvedPlace(folder)])];
@@ -61,17 +63,19 @@ function resolvedPlace(folder: ClosedFolder): ClosedFolder[] {
   }
 }
 
-export const couldNotOpen = (folder: ClosedFolder): string => folder.record
-  ? `Packdeck still has to put back what a stopped change wrote in ${folder.path}, and that folder is gone or is another one now`
-  : `Packdeck could not open ${folder.path} (${folder.error.code})`;
+export function couldNotOpen(folder: ClosedFolder): string {
+  if (folder.record) return `Packdeck still has to put back what a stopped change wrote in ${folder.path}, and that folder is gone or is another one now`;
+  if (folder.emptied) return `Packdeck found ${folder.path} empty`;
+  return `Packdeck could not open ${folder.path} (${folder.error.code})`;
+}
 
 export const isLeftOut = (target: string): boolean => leftOut.length > 0 && insideClosed(leftOut, target);
 
 // The folder left out that holds target, for a message that has to name it.
 export const leftOutAt = (target: string): ClosedFolder | undefined => leftOut.find((folder) => insideClosed([folder], target));
 
-// For whatever puts something of the person's back at target. A closed folder refuses that by itself, but the folder that
-// stands in for one that is gone would take it, and hide it once the agent's own is back.
+// For whatever writes at target itself, such as something of the person's it puts back. A closed folder refuses that, but
+// the folder that stands in for one that is gone, or an emptied one, would take it, and hide it once the agent's own is back.
 export function refuseLeftOut(target: string): void {
   const folder = leftOutAt(target);
   if (folder) throw new Error(couldNotOpen(folder));
@@ -140,9 +144,55 @@ export function closedAgentFolders(homes: Homes): ClosedFolder[] {
   return [...closed].map(([at, error]) => ({ path: at, error }));
 }
 
-// The folders a switch, a change set and Restore leave out: the closed ones, and each agent's folder where Packdeck still has to
-// put back what a stopped change wrote but that is gone or another one now, such as the empty one a drive was mounted on. A
-// change made there would be lost, or undone, when the folder comes back.
+// Where Packdeck wrote in the agents' folders, or moved something out of them, by each record it keeps of that. One that
+// cannot be read names nothing here: the work that needs it reports it. harness-switches.json is left out, as it names
+// settings only of agents a person added, which no profile switch writes and Restore keeps on record while they are missing.
+function recordedPlaces(home: string): string[] {
+  const read = <T>(file: string, places: (record: T) => string[]): string[] => {
+    try {
+      return places(JSON.parse(fs.readFileSync(path.join(home, file), "utf8")) as T);
+    } catch {
+      return [];
+    }
+  };
+  return [
+    ...read<StateFile>("state.json", (state) => [...Object.values(state.files).map((book) => book.path), ...Object.keys(state.grokPlugins ?? {}), ...Object.keys(state.antigravityCopies ?? {})]),
+    ...["disabled/manifest.json", "disabled/entities.json"].flatMap((file) => read<{ originalPath: string }[]>(file, (items) => items.map((item) => item.originalPath))),
+    ...read<{ sourceFile: string }[]>("disabled-hooks.json", (items) => items.map((item) => item.sourceFile)),
+    ...read<{ entries: { sourceFile: string }[] }>("disabled-mcp.json", ({ entries }) => entries.map((entry) => entry.sourceFile)),
+    ...read<{ entries: { file: string }[] }>("translated-mcp.json", ({ entries }) => entries.map((entry) => entry.file)),
+  ].filter((place) => typeof place === "string");
+}
+
+// The empty folder that stands where folder should be: itself, or the nearest one above it that is there, such as the one a
+// drive is mounted on. A link into a drive that is out is named as the link, since that is the name its agent uses.
+function emptyAt(folder: string): string | undefined {
+  for (let at = folder; ; at = path.dirname(at)) {
+    try {
+      return fs.readdirSync(at).length === 0 ? at : undefined;
+    } catch (error) {
+      if (!isGone(error) || path.dirname(at) === at) return undefined;
+    }
+    let target: string;
+    try { target = fs.readlinkSync(at); } catch { continue; }
+    return emptyAt(path.resolve(path.dirname(at), target)) && at;
+  }
+}
+
+// Each agent's folder that holds nothing although Packdeck has something in it on record. A drive that drops out leaves it
+// so, and so does someone who clears it; nothing tells the two apart. Taken for a folder never written in, it would be set
+// up afresh and the record of what is in the real one dropped, so it is left out until it holds something again.
+export function emptiedAgentFolders(home: string, homes: Homes): ClosedFolder[] {
+  const empty = [...new Set(agentFolders(homes).flatMap((folder) => emptyAt(folder) ?? []))];
+  if (empty.length === 0) return [];
+  const recorded = recordedPlaces(home);
+  return empty.map((at): ClosedFolder => ({ path: at, error: Object.assign(new Error(`${at} is empty`), { code: "ENOENT" }), emptied: true }))
+    .filter((folder) => recorded.some((file) => insideClosed([folder, ...resolvedPlace(folder)], file)));
+}
+
+// The folders a switch, a change set and Restore leave out: the closed ones, the emptied ones, and each agent's folder
+// where Packdeck still has to put back what a stopped change wrote but that is gone or another one now, such as the empty
+// one a drive was mounted on. A change made there would be lost, or undone, when the folder comes back.
 export function foldersToLeaveOut(home: string, homes: Homes): ClosedFolder[] {
   const found = closedAgentFolders(homes);
   const places = (folder: ClosedFolder) => [folder, ...resolvedPlace(folder)];
@@ -153,7 +203,7 @@ export function foldersToLeaveOut(home: string, homes: Homes): ClosedFolder[] {
     const [own] = agentFolders(homes).map(lost).filter((folder) => insideClosed(places(folder), file)).sort((a, b) => b.path.length - a.path.length);
     found.push(own ?? lost(path.dirname(file)));
   }
-  return found;
+  return [...found, ...emptiedAgentFolders(home, homes).filter((folder) => !insideClosed(found.flatMap(places), folder.path))];
 }
 
 // The skill scan also meets the folders inside a closed one, which its name covers.

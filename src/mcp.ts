@@ -1828,7 +1828,12 @@ function asNowListed(done: McpToggleResult, id: string, servers: McpServerRecord
 // still holds the record from before the switch.
 function switchMcpServer(home: string, options: ApplyOptions, servers: McpServerRecord[], id: string, enabled: boolean, harness?: HarnessId, partActions?: McpPartActions): McpToggleResult {
   const target = servers.find((item) => item.id === id);
-  if (!target) throw new PackdeckError(`no MCP server found: ${id}`);
+  if (!target) {
+    // The look skips an agent whose folder is left out, along with its switched off servers.
+    const file = resolvedSourceFileForId(id, options.homes);
+    if (file) refuseLeftOut(file);
+    throw new PackdeckError(`no MCP server found: ${id}`);
+  }
   // No server has a switch per agent: only its one entry, or a library server's one yes, can change. Passing over the
   // named agent would switch another agent's server.
   if (harness !== undefined && target.sourceKind === "library") {
