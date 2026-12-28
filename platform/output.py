@@ -19,6 +19,16 @@ REASONS = {'separate-fuses', 'source-only', 'volume-case', 'volume-birthtime', '
            'windows-job', 'posix-group', 'windows', 'windows-or-mac', 'posix', 'linux-only', 'links'}
 
 
+def parse_root_shard(value):
+    match = re.fullmatch(r'([1-9][0-9]{0,2})/([1-9][0-9]{0,2})', value) if isinstance(value, str) else None
+    if not match:
+        raise ValueError('Root shard must be index/total with whole numbers from 1 to 999')
+    index, total = int(match[1]), int(match[2])
+    if index > total:
+        raise ValueError('Root shard index must not exceed total')
+    return index, total
+
+
 def checked(line):
     if not line.startswith('CHECK ') or not line.isascii() or len(line) > 512:
         raise ValueError('Invalid summary record')
@@ -26,6 +36,13 @@ def checked(line):
     word, _, stage = event.partition(' ')
     if event in EVENTS or (word in ('failed', 'timeout') and stage in STAGES):
         return line
+    if word == 'root-shard':
+        try:
+            index, total = parse_root_shard(stage)
+        except ValueError:
+            raise ValueError('Unknown summary record') from None
+        if stage == f'{index}/{total}':
+            return line
     journey, _, step = stage.partition(' ')
     if word == 'stopped' and journey in JOURNEYS and step in STEPS:
         return line

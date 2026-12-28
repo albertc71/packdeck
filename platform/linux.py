@@ -5,6 +5,8 @@ import os
 import re
 import subprocess
 
+from output import parse_root_shard
+
 
 TOOLS = '''sh bash env cat echo printf test true false ls chmod mkdir rmdir rm cp mv ln touch readlink realpath dirname basename
 sed grep tr head tail awk cut sort tee wc uniq find xargs expr date du df sleep kill id ps stat uname arch mktemp which whoami
@@ -50,9 +52,15 @@ def memory_limits():
     return ['--ro-bind', str(lowest), '/sys/fs/cgroup/memory.max', '--ro-bind', str(lowest), '/sys/fs/cgroup/memory.high']
 
 
-def command(work, node, kind, mode):
+def command(work, node, kind, mode, root_shard=None):
     if not os.getuid():
         raise PermissionError('Use an unprivileged account')
+    shard = None
+    if root_shard is not None:
+        if mode != 'full':
+            raise ValueError('Root sharding is only for full rounds')
+        index, total = parse_root_shard(root_shard)
+        shard = f'{index}/{total}'
     args = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
             '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/run', '--dir', '/var/lib/xkb', '--dir', '/tmp/.X11-unix',
             '--bind', str(work), '/trial', '--chdir', '/trial/repo', '--hostname', 'trial',
@@ -92,6 +100,8 @@ def command(work, node, kind, mode):
     concurrency = os.environ.get('PACKDECK_TEST_CONCURRENCY', '')
     if re.fullmatch(r'[1-9][0-9]*', concurrency):
         args.extend(['--setenv', 'PACKDECK_TEST_CONCURRENCY', concurrency])
+    if shard is not None:
+        args.extend(['--setenv', 'PACKDECK_ROOT_SHARD', shard])
     if (work / 'candidate').is_dir():
         args.extend(['--ro-bind', str(work / 'candidate'), '/trial/candidate'])
     if mode in ('full', 'broad', 'unpacked'):

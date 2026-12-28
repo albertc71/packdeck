@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check
 import hosted
 from hosted import publish
+from output import checked, parse_root_shard
 
 
 class PrivateReport(unittest.TestCase):
@@ -146,6 +147,117 @@ class PrivateReport(unittest.TestCase):
         self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
         self.assertEqual(err.getvalue(), f'Private output of the failed stage: {files[0]}\n')
 
+    def test_root_shard_parser_and_summary_record_bounds(self):
+        for index in range(12):
+            for total in range(12):
+                value = f'{index}/{total}'
+                valid = 1 <= index <= total
+                with self.subTest(value=value):
+                    if valid:
+                        self.assertEqual(parse_root_shard(value), (index, total))
+                        self.assertEqual(checked(f'CHECK root-shard {value}'), f'CHECK root-shard {value}')
+                    else:
+                        with self.assertRaises(ValueError):
+                            parse_root_shard(value)
+                        with self.assertRaisesRegex(ValueError, 'Unknown summary record'):
+                            checked(f'CHECK root-shard {value}')
+        for value in ('1/1', '4/4', '999/999', '1/999'):
+            self.assertEqual(checked(f'CHECK root-shard {value}'), f'CHECK root-shard {value}')
+        for value in ('', ' ', '1/0', '01/4', '1/04', '1/1000', '1000/1000', ' 1/4', '1/4 ', '1/4 extra',
+                      '1//4', '1/4\n', '\u0661/4', '1/\u0664', '1\u0660/40', '1/4\u0660', '1.0/4', '-1/4', None, 42):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    parse_root_shard(value)
+                if isinstance(value, str):
+                    with self.assertRaises(ValueError):
+                        checked(f'CHECK root-shard {value}')
+        with self.assertRaises(ValueError):
+            checked('CHECK root-shard')
+
+    def test_hosted_validates_forwards_and_encrypts_sharded_root_failures(self):
+        (self.directory / 'platform').mkdir()
+        cert = 'platform/root-17-42.pem'
+        self.run_command('openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-noenc', '-subj', '/CN=test',
+                         '-keyout', 'private.pem', '-out', cert)
+        self.run_command('git', 'add', cert)
+        tree = self.run_command('git', 'write-tree').decode().strip()
+        commit = self.run_command('git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+                                  'commit-tree', tree, '-m', 'base').decode().strip()
+        self.env['BASE_REVISION'] = commit
+
+        real_run = subprocess.run
+
+        def run_hosted(mode, root_shard, rc=0, stdout='CHECK root-shard 2/4\nCHECK root\nCHECK complete\n', records=b''):
+            calls = []
+            def fake_run(cmd, *args, pass_fds=(), **kwargs):
+                if len(cmd) > 3 and str(cmd[3]).endswith('check.py'):
+                    calls.append(cmd)
+                    if rc and records and pass_fds:
+                        os.write(pass_fds[0], records)
+                    return subprocess.CompletedProcess(cmd, rc, stdout, '')
+                return real_run(cmd, *args, pass_fds=pass_fds, **kwargs)
+            out, log = StringIO(), StringIO()
+            env = {'MODE': mode, 'HEAD_REVISION': commit, 'GITHUB_SHA': commit, 'ImageVersion': '20261214.36.1'}
+            if root_shard is not None:
+                env['ROOT_SHARD'] = root_shard
+            with patch.dict(os.environ, env), \
+                 patch.object(hosted, 'target', return_value='ubuntu-26.04 26.04 x86_64'), \
+                 patch.object(hosted, 'prepare') as fake_prepare, \
+                 patch.object(hosted.subprocess, 'run', side_effect=fake_run), \
+                 redirect_stdout(log):
+                if rc:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        hosted.main(out)
+                else:
+                    hosted.main(out)
+            return calls, fake_prepare, out.getvalue(), log.getvalue()
+
+        with patch.object(hosted.subprocess, 'check_output', side_effect=[commit + '\n', b'{}', b'{}', b'']):
+            calls, fake_prepare, summary, log = run_hosted('full', '2/4')
+        self.assertEqual(fake_prepare.call_count, 1)
+        self.assertEqual(calls[0][-2:], ['--root-shard', '2/4'])
+        self.assertIn('| root shard 2/4\n', summary)
+        self.assertIn('CHECK root-shard 2/4\n', log)
+
+        with patch.object(hosted.subprocess, 'check_output', side_effect=[commit + '\n', b'{}', b'{}', b'']):
+            calls, _, summary, _ = run_hosted('full', '', stdout='CHECK root\nCHECK complete\n')
+        self.assertNotIn('--root-shard', calls[0])
+        self.assertNotIn('root shard', summary)
+
+        # Failed sharded root run seals both assertion failures and unexpected skips with no plaintext leak.
+        secret_records = (json.dumps({'name': 'secret-assert', 'file': '/trial/repo/test/a.test.ts', 'line': 7}) + '\n'
+                          + json.dumps({'name': 'secret-skip', 'unexpectedSkip': True}) + '\n').encode()
+        with patch.object(hosted.subprocess, 'check_output', side_effect=[commit + '\n', b'{}', b'{}', b'']):
+            _, _, summary, log = run_hosted('full', '3/4', rc=1,
+                                            stdout='CHECK root-shard 3/4\nCHECK failed root\n',
+                                            records=secret_records)
+        self.assertNotIn('secret-assert', summary + log)
+        self.assertNotIn('secret-skip', summary + log)
+        self.assertIn('CHECK root-shard 3/4\n', log)
+        _, pem, _ = summary.split('```')
+        # Decrypt with real openssl outside the mock patch.
+        opened = subprocess.run(['openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem'],
+                                cwd=self.directory, input=pem.encode(), capture_output=True, check=True).stdout
+        self.assertEqual(json.loads(opened)['tests'], [
+            {'name': 'secret-assert', 'file': 'a.test.ts', 'line': 7},
+            {'name': 'secret-skip', 'unexpectedSkip': True},
+        ])
+
+        for mode, bad_shard, expected in (
+            ('cli', '1/4', 'only for full rounds'),
+            ('unpacked', '1/4', 'only for full rounds'),
+            ('full', '0/4', 'whole numbers from 1 to 999'),
+            ('full', '5/4', 'must not exceed total'),
+            ('full', ' ', 'whole numbers from 1 to 999'),
+            ('full', '01/4', 'whole numbers from 1 to 999'),
+        ):
+            with self.subTest(mode=mode, shard=bad_shard), \
+                 patch.dict(os.environ, {'MODE': mode, 'ROOT_SHARD': bad_shard, 'HEAD_REVISION': commit,
+                                         'GITHUB_SHA': commit, 'ImageVersion': '20261214.36.1'}), \
+                 patch.object(hosted, 'prepare', side_effect=AssertionError('should not prepare')):
+                with self.assertRaisesRegex(ValueError, expected):
+                    hosted.main(StringIO())
+
 
 class MacBlocked(unittest.TestCase):
     def test_darwin_is_refused_before_setup_in_check_and_hosted(self):
@@ -182,30 +294,59 @@ class MacBlocked(unittest.TestCase):
         self.assertFalse(re.search(r'runs-on:\s*(?:macos-26|xcode-27)\b', workflow))
         self.assertIn('**Blocked, not passed:** Windows Server 2025 x64 (windows-2025), macOS 26 arm64 (macos-26) and macOS 27 arm64 (xcode-27).', workflow)
         script = textwrap.dedent(workflow.split("python3 -I - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
-        for diff_rc, expected_len in ((0, 1), (1, 4)):
-            with tempfile.TemporaryDirectory() as tmp:
-                summary, output = Path(tmp) / 'summary.md', Path(tmp) / 'output.txt'
-                fake_bin = Path(tmp) / 'bin'
-                fake_bin.mkdir()
-                fake_git = fake_bin / 'git'
-                fake_git.write_text(f'#!/bin/sh\nexit {diff_rc}\n', encoding='utf8')
-                fake_git.chmod(0o755)
-                env = {
-                    'PATH': f'{fake_bin}:{os.environ.get("PATH", "/usr/bin:/bin")}',
-                    'GITHUB_EVENT_NAME': 'pull_request',
-                    'GITHUB_STEP_SUMMARY': str(summary),
-                    'GITHUB_OUTPUT': str(output),
-                    'BASE': 'a' * 40,
-                }
-                subprocess.run([sys.executable, '-I', '-c', script], env=env, check=True, capture_output=True, text=True)
-                summary_text = summary.read_text(encoding='utf8')
-                self.assertIn('**Blocked, not passed:**', summary_text)
-                self.assertIn('macos-26', summary_text)
-                self.assertIn('xcode-27', summary_text)
-                matrix_line = next(l for l in output.read_text(encoding='utf8').splitlines() if l.startswith('matrix='))
-                rows = json.loads(matrix_line.split('=', 1)[1])['include']
-                self.assertEqual(len(rows), expected_len)
-                self.assertFalse(any('macos' in str(r) or 'xcode' in str(r) for r in rows))
+        markers = {
+            'platform/hosted.py': 'ROOT_SHARD',
+            'platform/check.py': '--root-shard',
+            'platform/linux.py': 'PACKDECK_ROOT_SHARD',
+            'platform/output.py': 'root-shard',
+        }
+        paths = tuple(markers)
+        for present_mask in range(1 << len(paths)):
+            present = {paths[bit]: markers[paths[bit]] for bit in range(len(paths)) if present_mask & (1 << bit)}
+            expected_sharded = len(present) == len(paths)
+            for diff_rc in (0, 1):
+                with self.subTest(present=sorted(present), diff_rc=diff_rc), tempfile.TemporaryDirectory() as tmp:
+                    summary, output = Path(tmp) / 'summary.md', Path(tmp) / 'output.txt'
+                    fake_bin = Path(tmp) / 'bin'
+                    fake_bin.mkdir()
+                    fake_git = fake_bin / 'git'
+                    present_json = json.dumps(present)
+                    fake_git.write_text(
+                        f'#!{sys.executable}\n'
+                        'import json, sys\n'
+                        'if sys.argv[1] == "diff": sys.exit(' + str(diff_rc) + ')\n'
+                        'if sys.argv[1] == "show":\n'
+                        '    target = sys.argv[2].split(":", 1)[1]\n'
+                        f'    present = json.loads({present_json!r})\n'
+                        '    if target in present:\n'
+                        '        print(present[target])\n'
+                        '        sys.exit(0)\n'
+                        '    sys.exit(128)\n'
+                        'sys.exit(2)\n',
+                        encoding='utf8',
+                    )
+                    fake_git.chmod(0o755)
+                    env = {
+                        'PATH': f'{fake_bin}:{os.environ.get("PATH", "/usr/bin:/bin")}',
+                        'GITHUB_EVENT_NAME': 'pull_request',
+                        'GITHUB_STEP_SUMMARY': str(summary),
+                        'GITHUB_OUTPUT': str(output),
+                        'BASE': 'a' * 40,
+                        'GITHUB_SHA': 'b' * 40,
+                    }
+                    subprocess.run([sys.executable, '-I', '-c', script], env=env, check=True, capture_output=True, text=True)
+                    summary_text = summary.read_text(encoding='utf8')
+                    self.assertIn('**Blocked, not passed:**', summary_text)
+                    self.assertIn('macos-26', summary_text)
+                    self.assertIn('xcode-27', summary_text)
+                    matrix_line = next(l for l in output.read_text(encoding='utf8').splitlines() if l.startswith('matrix='))
+                    rows = json.loads(matrix_line.split('=', 1)[1])['include']
+                    expected_rows = ([dict(node='24', mode='full', shard=f'{i}/4') for i in range(1, 5)]
+                                     if expected_sharded else [dict(node='24', mode='full')])
+                    if diff_rc == 1:
+                        expected_rows += [dict(node='24', mode='unpacked'), dict(node='22.18.0', mode='cli'), dict(node='26', mode='cli')]
+                    self.assertEqual(rows, expected_rows)
+                    self.assertFalse(any('macos' in str(r) or 'xcode' in str(r) for r in rows))
 
 
 if __name__ == '__main__':
