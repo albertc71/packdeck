@@ -513,6 +513,18 @@ export function* tomlStatements(text: string, strict = false): IterableIterator<
   if (strict && inValue(lex)) throw new Error("unclosed TOML value");
 }
 
+// All a statement says after its key: up to the end of the line that closes its last string, array or table.
+function statementValue(text: string, start: number): string {
+  let lex: Lex = { quote: null, depth: 0 };
+  let end = start;
+  do {
+    const lineEnd = text.indexOf("\n", end) + 1 || text.length;
+    lex = lexAfter(text.slice(end, lineEnd), lex);
+    end = lineEnd;
+  } while (inValue(lex) && end < text.length);
+  return text.slice(start, end);
+}
+
 const keyLine = new RegExp(String.raw`^\uFEFF?[ \t]*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*`);
 
 // The array boundary and item reader must agree on which brackets and quotes are data.
@@ -1075,7 +1087,7 @@ export function readTomlMcpServerTrees(text: string): Array<{ name: string; valu
     const into = target ?? (header.length === 0 && statement.keys[0] === "mcp_servers" ? root : null);
     if (!into) continue;
     const keys = target ? statement.keys : statement.keys.slice(1);
-    const value = parseTomlValueAt(text, statement.valueStart);
+    const value = parseTomlScalar(statementValue(text, statement.valueStart), true, true);
     if (value === undefined) return null;
     if (keys.length === 0) {
       if (isTable(value)) for (const [name, inner] of Object.entries(value)) put(root, name, inner);
@@ -1476,48 +1488,34 @@ function isStringRecord(value: unknown): value is Record<string, string> {
   return Object.values(value).every((v) => typeof v === "string");
 }
 
+// The end of the string that starts at start, or of the text when it is never closed. A triple-quoted string may end in
+// up to two quotes of its own.
+function tomlStringEnd(text: string, start: number): number {
+  const char = text[start];
+  const triple = text.startsWith(char.repeat(3), start);
+  const close = char.repeat(triple ? 3 : 1);
+  for (let i = start + close.length; i < text.length; i += 1) {
+    if (char === '"' && text[i] === "\\") i += 1;
+    else if (text.startsWith(close, i)) {
+      i += close.length;
+      for (let own = 0; triple && own < 2 && text[i] === char; own += 1) i += 1;
+      return i;
+    }
+  }
+  return text.length;
+}
+
 function stripTomlCommentsMultiline(text: string): string {
   let out = "";
-  let quote: '"""' | "'''" | '"' | "'" | null = null;
-  let inComment = false;
   for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inComment) {
-      if (ch === "\n") {
-        inComment = false;
-        out += ch;
-      }
-      continue;
+    if (text[i] === "#") {
+      const lineEnd = text.indexOf("\n", i);
+      if (lineEnd < 0) break;
+      i = lineEnd;
     }
-    if (quote) {
-      if ((quote === '"""' || quote === "'''") && text.slice(i, i + 3) === quote) {
-        out += quote;
-        i += 2;
-        quote = null;
-        continue;
-      }
-      if ((quote === '"' || quote === '"""') && ch === "\\" && i + 1 < text.length) {
-        out += ch + text[i + 1];
-        i += 1;
-        continue;
-      }
-      out += ch;
-      if ((quote === '"' || quote === "'") && ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "#") {
-      inComment = true;
-      continue;
-    }
-    const triple = text.slice(i, i + 3);
-    if (triple === '"""' || triple === "'''") {
-      quote = triple;
-      out += triple;
-      i += 2;
-      continue;
-    }
-    if (ch === '"' || ch === "'") quote = ch;
-    out += ch;
+    const end = text[i] === '"' || text[i] === "'" ? tomlStringEnd(text, i) : i + 1;
+    out += text.slice(i, end);
+    i = end - 1;
   }
   return out;
 }
@@ -1542,7 +1540,6 @@ function sliceTomlBalanced(text: string, start: number, openCh: string, closeCh:
   while (i < text.length && (text[i] === " " || text[i] === "\t")) i += 1;
   if (text[i] !== openCh) return "";
   let depth = 0;
-  let quote: '"' | "'" | null = null;
   let inComment = false;
   for (let j = i; j < text.length; j += 1) {
     const ch = text[j];
@@ -1550,13 +1547,8 @@ function sliceTomlBalanced(text: string, start: number, openCh: string, closeCh:
       if (ch === "\n") inComment = false;
       continue;
     }
-    if (quote) {
-      if (quote === '"' && ch === "\\") { j += 1; continue; }
-      if (ch === quote) quote = null;
-      continue;
-    }
     if (ch === "#") { inComment = true; continue; }
-    if (ch === '"' || ch === "'") quote = ch;
+    if (ch === '"' || ch === "'") j = tomlStringEnd(text, j) - 1;
     else if (ch === openCh) depth += 1;
     else if (ch === closeCh) {
       depth -= 1;
@@ -1566,12 +1558,12 @@ function sliceTomlBalanced(text: string, start: number, openCh: string, closeCh:
   return "";
 }
 
-function splitTomlTopLevel(inner: string): string[] {
+// gaps keeps the empty piece that two commas in a row leave, for a reader that refuses it.
+function splitTomlTopLevel(inner: string, gaps = false): string[] {
   const parts: string[] = [];
   let start = 0;
   let brace = 0;
   let bracket = 0;
-  let quote: '"' | "'" | null = null;
   let inComment = false;
   for (let i = 0; i < inner.length; i += 1) {
     const ch = inner[i];
@@ -1579,20 +1571,15 @@ function splitTomlTopLevel(inner: string): string[] {
       if (ch === "\n") inComment = false;
       continue;
     }
-    if (quote) {
-      if (quote === '"' && ch === "\\") { i += 1; continue; }
-      if (ch === quote) quote = null;
-      continue;
-    }
     if (ch === "#") { inComment = true; continue; }
-    if (ch === '"' || ch === "'") quote = ch;
+    if (ch === '"' || ch === "'") i = tomlStringEnd(inner, i) - 1;
     else if (ch === "{") brace += 1;
     else if (ch === "}") brace -= 1;
     else if (ch === "[") bracket += 1;
     else if (ch === "]") bracket -= 1;
     else if (ch === "," && brace === 0 && bracket === 0) {
       const piece = stripTomlCommentsMultiline(inner.slice(start, i)).trim();
-      if (piece) parts.push(piece);
+      if (piece || gaps) parts.push(piece);
       start = i + 1;
     }
   }
@@ -1601,41 +1588,57 @@ function splitTomlTopLevel(inner: string): string[] {
   return parts;
 }
 
-function parseTomlScalar(raw: string, allowDottedInline = false): unknown {
+// One string in any of TOML's four forms, with nothing beside it: a missing comma leaves two.
+const wholeTomlString = /^(?:"""(?:\r?\n)?((?:[^"\\]|\\[\s\S]|"{1,2}(?!"))*"{0,2})"""|'''(?:\r?\n)?((?:[^']|'{1,2}(?!'))*'{0,2})'''|"((?:[^"\\\r\n]|\\.)*)"|'([^'\r\n]*)')$/;
+
+function parseWholeTomlString(raw: string): string | undefined {
+  const [, block, literalBlock, basic, literal] = wholeTomlString.exec(raw) ?? [];
+  // A backslash at the end of a line joins it to the next text.
+  const escaped = block?.replace(/\\(?:[ \t]*\r?\n\s*|([\s\S]))/g, (all, char?: string) => (char === undefined ? "" : all)) ?? basic;
+  try { return escaped === undefined ? literalBlock ?? literal : decodeBasicString(escaped); } catch { return undefined; }
+}
+
+// whole is for a reader that must judge every value: the answer is undefined unless all of raw is one value TOML could
+// hold, where the loose reading leaves out what it does not know, and a number or date in a form only TOML has counts.
+function parseTomlScalar(raw: string, allowDottedInline = false, whole = false): unknown {
   const trimmed = stripTomlCommentsMultiline(raw).trim();
   if (!trimmed) return undefined;
   if (trimmed === "true") return true;
   if (trimmed === "false") return false;
   if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (whole && /^["']/.test(trimmed)) return parseWholeTomlString(trimmed);
   if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
     try { return unquote(trimmed); } catch { return undefined; }
   }
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    return allowDottedInline ? parseTomlInlineTableObject(trimmed) : Object.fromEntries(parseTomlInlineTable(trimmed));
+    return allowDottedInline ? parseTomlInlineTableObject(trimmed, whole) : Object.fromEntries(parseTomlInlineTable(trimmed));
   }
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-    return splitTomlTopLevel(trimmed.slice(1, -1))
-      .map((item) => parseTomlScalar(item, allowDottedInline))
-      .filter((item) => item !== undefined);
+    // The MCP reader allows dotted inline keys and normally keeps partial tables. Its argument lists must stay
+    // whole: joining or dropping one malformed item can separate a credential from the flag that hides it.
+    const requireAll = whole || allowDottedInline;
+    const items = splitTomlTopLevel(trimmed.slice(1, -1), requireAll).map((item) => parseTomlScalar(item, allowDottedInline, requireAll));
+    return requireAll && items.includes(undefined) ? undefined : items.filter((item) => item !== undefined);
   }
-  return undefined;
+  if (!whole || !tomlBareValue.test(trimmed)) return undefined;
+  const number = Number(trimmed.replaceAll("_", ""));
+  return Number.isNaN(number) ? trimmed : number;
 }
 
 const inlineEntryLine = new RegExp(
   String.raw`^\s*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*([\s\S]*)$`,
 );
 
-function parseTomlInlineTableObject(raw: string): Record<string, unknown> {
+function parseTomlInlineTableObject(raw: string, whole = false): Record<string, unknown> | undefined {
   const trimmed = raw.trim();
   const out: Record<string, unknown> = {};
   if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return out;
-  for (const part of splitTomlTopLevel(trimmed.slice(1, -1))) {
+  for (const part of splitTomlTopLevel(trimmed.slice(1, -1), whole)) {
     const match = inlineEntryLine.exec(part);
-    if (!match) continue;
-    const keys = Array.from(match[1].matchAll(headerKey), ([token]) => keyName(token));
-    if (keys.length === 0 || keys.some((key) => key === null)) continue;
-    const v = parseTomlScalar(match[2], true);
+    const keys = Array.from(match?.[1].matchAll(headerKey) ?? [], ([token]) => keyName(token));
+    const v = match && keys.length > 0 && !keys.includes(null) ? parseTomlScalar(match[2], true, whole) : undefined;
     if (v !== undefined) setOwnPath(out, keys as string[], v);
+    else if (whole) return undefined;
   }
   return out;
 }

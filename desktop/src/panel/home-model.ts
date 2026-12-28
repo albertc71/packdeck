@@ -4,7 +4,8 @@ import type { AgentIdentity } from "@/components/harness-icons"
 
 // Both are named with their extension so Node can load this file for the bounded checks.
 import { agentName } from "../../../src/harness-registry.ts"
-import { count, dedupeIssueCounts, harnessCapabilities, isSkillMember, isWholePackMember } from "./hub-shared.ts"
+import { healthNeeds, type Health, type HealthNeed } from "./health-needs.ts"
+import { count, dedupeIssueCounts, harnessCapabilities, isSkillMember, isWholePackMember, nameList as list } from "./hub-shared.ts"
 import type { AgentRecord, Clash, SlashCommandRecord, HookRecord, InstalledSkill, McpServerRecord, Pack, PartItem, Profile, ProfileMemberKind, Reload, Skill, Snapshot } from "./model"
 import type { ChangeOperation } from "./panel-state"
 
@@ -74,8 +75,8 @@ export type Need =
   | { id: string; kind: "approval"; title: string; detail: string; parts: PartItem[] }
   | { id: string; kind: "duplicates"; title: string; detail: string }
   | { id: string; kind: "reload"; title: string; detail: string; steps: Reload[] }
+  | HealthNeed
 
-const list = (names: string[]) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0] ?? "")
 export { list as nameList }
 
 const CLASH_NOUN = { skill: "", hook: "hook ", agent: "subagent ", mcp: "tool server ", command: "command " } as const
@@ -89,7 +90,7 @@ export const clashEffect = ({ kind }: Clash) => kind === "mcp" ? `${agentName("c
 
 // Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
 // Reload steps are left out while the first minute's last screen is showing them.
-export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean }): Need[] {
+export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean; health?: Health; mcpServers?: McpServerRecord[]; named?: string[]; noProfile?: boolean }): Need[] {
   const needs: Need[] = []
   const clashes = new Map<string, Clash>()
   for (const clash of input.clashes) {
@@ -140,6 +141,7 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
       title: `Tell ${input.reload.length === 1 ? input.reload[0].agent : `${input.reload.length} open agents`} about the change`,
     })
   }
+  if (input.health) needs.push(...healthNeeds({ health: input.health, mcpServers: input.mcpServers ?? [], named: input.named, noProfile: input.noProfile }))
   return needs
 }
 

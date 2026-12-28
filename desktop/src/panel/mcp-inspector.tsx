@@ -34,7 +34,9 @@ import {
   mcpIsOn,
   mcpStatusLabel,
   mcpTagKey,
+  nameList,
 } from "./hub-shared"
+import { secretAdvice } from "./health-details"
 import { useInspectorCopy } from "./inspector-copy"
 import {
   CONNECTION_NOT_CHECKED_LABEL,
@@ -53,7 +55,7 @@ const MCP_TABS: Array<[InspectorTab, string]> = [
 ]
 
 export function McpInspector({ mcpId }: { mcpId: string }) {
-  const { state, set, mcpServers, tags, target, labels, actions } = usePanel()
+  const { state, set, mcpServers, needs, tags, target, labels, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const { copiedKey, copyText } = useInspectorCopy()
   const [guidanceAgent, setGuidanceAgent] = React.useState<string | null>(
@@ -69,6 +71,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
     [tab, tags],
   )
   const busy = state.busy
+  const secret = needs.flatMap((need) => (need.kind === "secret" ? need.servers : [])).find((server) => server.id === mcpId)
 
   if (!mcp) {
     return (
@@ -529,6 +532,12 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
           </div>
         ) : tab === "config" ? (
           <div data-testid="mcp-config" className="flex flex-col gap-2">
+            {secret ? (
+              <Alert variant="warning" className="mb-1">
+                <ShieldAlertIcon />
+                <AlertDescription className="[overflow-wrap:anywhere]">{nameList(secret.fields)} {secret.fields.length === 1 ? "is" : "are"} written out in {secret.file}. {secretAdvice(secret.fields.length)}</AlertDescription>
+              </Alert>
+            ) : null}
             <div className="flex items-center justify-between gap-2">
               <Cap>Redacted config preview</Cap>
               <Button

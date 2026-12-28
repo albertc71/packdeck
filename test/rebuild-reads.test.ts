@@ -226,7 +226,7 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
     const setup = traced(() => { list = readsForWatchEnv(env); });
     assert.deepEqual(list.scripts.filter((script) => setup.opened.has(script)), [], "finding the scripts reads none of them; the refresh does");
 
-    const { seen, listed } = traced(() => { for (const name of REFRESH) requests[name]({} as never); });
+    const { seen, listed } = traced(() => { for (const name of REFRESH) requests[name]({} as never); requests["packdeck.doctor"]({ folders: false }); });
     const whole = [...list.files, ...list.scripts, ...list.folders, ...list.unfollowed.filter((entry) => !entry.itself).map((entry) => entry.path), list.claudeJson];
     const alone = list.unfollowed.filter((entry) => entry.itself).map((entry) => entry.path);
     // A folder on the way to one that is not followed is looked at only to see that it is a folder and no link.
