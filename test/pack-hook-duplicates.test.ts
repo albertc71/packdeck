@@ -1721,6 +1721,69 @@ test("a hook the settings start directly is listed as running twice until --fix 
   assert.deepEqual([written(), marks()], [alone, [["allowed", "unique", undefined]]]);
 });
 
+// Codex's copy names its script by the plugin's root and Antigravity's by a path from the plugin's folder. Once the pack no
+// longer matches the copy, only the script those words lead to can show that the settings start the same one.
+test("a script that asks env for any program is listed as running twice from an agent's old copy after its pack changes or goes away, and only while both start the same thing", DIRECT, (t) => {
+  for (const program of ["ruby", "perl", "python3.12"]) {
+    const { root, homes, bin, plugin, panel, add, allowAll, profileOn, list } = open(t, SPACED);
+    writeExecutableStandIn(bin, program);
+    const text = `#!/usr/bin/env ${program}\nexit\n`, own = path.join(homes.userHome!, "check");
+    write(own, text);
+    add("guard", [{ matcher: "Bash", command: `"${ROOT}/check" --strict` }], { check: text });
+    allowAll();
+    profileOn();
+    const agents = {
+      antigravity: { settings: path.join(homes.gemini, "hooks.json"), matcher: "run_command", copy: path.join(homes.gemini, "plugins", "pd-work"), hooks: "hooks.json" },
+      codex: { settings: path.join(homes.codex, "hooks.json"), matcher: "Bash", copy: path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", "local"), hooks: "hooks/codex-hooks.json" },
+    };
+    for (const { copy } of Object.values(agents)) fs.cpSync(plugin, copy, { recursive: true });
+    const [part] = list("library");
+    const marked = (agent: keyof typeof agents, command = "~/check --strict") => {
+      const { settings, matcher } = agents[agent];
+      write(settings, declared([{ matcher, command }]));
+      const { status, harnesses } = list("installed")[0].duplicateStatus;
+      fs.rmSync(settings);
+      return [status, harnesses];
+    };
+    const twice = (agent: string) => ["active-duplicate", [agent]], once = ["unique", undefined];
+    for (const change of ["changed", "deleted"]) {
+      if (change === "changed") write(path.join(part.pluginRoot!, "check"), `${text}# later\n`);
+      else {
+        panel["packdeck.profile.remove"]({ name: "Work", pack: part.packId! });
+        panel["packdeck.pack.remove"]({ pack: part.packId! });
+      }
+      for (const agent of ["antigravity", "codex"] as const) {
+        const where = `${program}, ${change}, ${agent}`;
+        assert.deepEqual(marked(agent), twice(agent), where);
+        assert.deepEqual(marked(agent, "~/check"), once, `${where}, without the argument`);
+        write(own, `${text}# mine\n`);
+        assert.deepEqual(marked(agent), once, `${where}, another script`);
+        write(own, text);
+      }
+    }
+
+    // What a copy edited by hand would start, or not, each beside the settings hook that matched it as Packdeck wrote it.
+    const command = (agent: keyof typeof agents) => path.join(agents[agent].copy, agents[agent].hooks);
+    const [script] = /\.\/parts\/\S+/.exec(fs.readFileSync(command("antigravity"), "utf8"))!;
+    const outside = path.join(root, "outside"), found = path.join(bin, program), from = (agent: keyof typeof agents, file: string) => path.relative(path.dirname(command(agent)), file);
+    write(outside, text);
+    const edits: [string, keyof typeof agents, string][] = [
+      ["another program than the first line asks for", "antigravity", `${path.join(bin, "echo")} ${script}`],
+      ["a script outside the plugin", "antigravity", `${found} ${from("antigravity", outside)}`],
+      ["a script that is not there", "antigravity", `${found} ${script}-gone`],
+      // Codex runs a hook from the folder it works in, so this path leads nowhere Packdeck can know.
+      ["a path from its hooks folder", "codex", `${found} ${from("codex", path.join(agents.codex.copy, script))}`],
+    ];
+    for (const [name, agent, line] of edits) {
+      const file = command(agent), kept = fs.readFileSync(file, "utf8");
+      write(file, kept.replace(/"command": ".*"/, () => `"command": ${JSON.stringify(`${line} --strict`)}`));
+      assert.deepEqual(marked(agent), once, `${program}, ${name}`);
+      write(file, kept);
+      assert.deepEqual(marked(agent), twice(agent), `${program}, ${name}, put back`);
+    }
+  }
+});
+
 // A failed Codex install left the plain command running twice while the Hooks list said standby. The installed copy
 // decides which command runs, regardless of the one Packdeck offers. Without a cached copy, the offered one counts.
 test("bounded check: direct script status follows the copy Codex runs even after removing the pack (3 offered states, 3 installed states, 3 ways to write the argument)", DIRECT, (t) => {
