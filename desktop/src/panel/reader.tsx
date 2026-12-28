@@ -9,7 +9,7 @@ import { agentName } from "../../../src/harness-registry"
 import { AgentInspector } from "./agent-inspector"
 import { CommandInspector } from "./command-inspector"
 import { clashEffect, type ClashNeed } from "./home-model"
-import { MEDIUM, SMALL } from "./home-parts"
+import { MEDIUM, Refusal, SMALL } from "./home-parts"
 import { HookInspector } from "./hook-inspector"
 import { movesSharedFolder, omissionLabel, omissionReason } from "./hub-shared"
 import { keptOn, skillEntry } from "./library-model"
@@ -287,8 +287,9 @@ function SkillFiles({ r }: { r: SkillReaderTarget }) {
 }
 
 function RawFile({ file, text, error }: { file: string; text: string | null; error: string }) {
+  if (error) return <div>{file ? <Path>{file}</Path> : null}<Refusal>{error}</Refusal></div>
   return (
-    <ReadText text={text} error={error}>{(shown) => (
+    <ReadText text={text}>{(shown) => (
       <>
         <div className="flex items-center justify-between gap-2"><Path>{file || "No file"}</Path><CopyButton key={shown} text={shown} /></div>
         <Code testId="raw-text">{shown}</Code>
