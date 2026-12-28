@@ -103,8 +103,6 @@ export interface DedupeOverlap {
   kind: DedupeKind;
   name: string;
   items: [DedupeItem, DedupeItem];
-  // The pack hook Deduplicate can put on standby, not a copy already standing by.
-  standbyPartId?: string;
   sameContent: boolean;
   sameRealPath: boolean;
   detail: string;
@@ -3985,7 +3983,6 @@ export function runDedupeCheck(
           kind: pub.kind,
           name: pub.name,
           items: [twin, pub],
-          ...(standby ? { standbyPartId: standby.partId } : {}),
           sameContent: matches(twin),
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
           detail: publishedTwinDetail(copyHarness, twin, pub, installed, writtenAgain),
