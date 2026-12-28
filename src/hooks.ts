@@ -3419,9 +3419,9 @@ function unquotePosixWord(word: string): string {
 // A switched-off hook's screen shows its entry, never its script.
 function homeInShownCommand(homes: Homes) {
   const read = readShHome(homes);
-  return (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">, words?: readonly string[]): HomeReader | null => {
-    if (hook.stashed || hook.sourceKind === "library" || hook.kind !== "command" || hook.prompt) return null;
-    const home = read(words ? { ...hook, words } : hook);
+  return (hook: FoundCommand, words: readonly string[]): HomeReader | null => {
+    if (hook.stashed) return null;
+    const home = read({ ...hook, words });
     return home === "unknown" ? null : home;
   };
 }
@@ -3431,7 +3431,7 @@ function homeInShownCommand(homes: Homes) {
 // Python environment, is the interpreter itself, and a bare name is looked up on PATH.
 function shownScriptWords(
   hook: FoundCommand & Pick<Partial<HookRecord>, "pluginRoot" | "sourceKind">,
-  homeFor: (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">, words?: readonly string[]) => HomeReader | null,
+  homeFor: (hook: FoundCommand, words: readonly string[]) => HomeReader | null,
 ): { own?: string; named?: string } {
   const { pluginRoot } = hook;
   const expand = (text: string) => pluginRoot

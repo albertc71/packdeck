@@ -122,6 +122,19 @@ export function shellHome(): string | null {
   return path.isAbsolute(home) ? home : null;
 }
 
+// The readers here remove quotes and no backslash, so a hook is compared with its backslashes respelled as sh reads them,
+// each in single quotes: the character after one that sh removes, or the backslash itself where double quotes keep it. In
+// PowerShell, or a shell that is not known, only the '\'' a generated plugin holds for an apostrophe is respelled, since
+// any other backslash can separate folders there. A quote that is never closed runs to the end, and is left as written.
+export function plainlyQuoted(command: string, posix: boolean): string {
+  return command.replace(/\\([^])|"((?:[^"\\]|\\[^])*)(?:(")|\\?$)|'[^']*(?:'(?:\\''[^']*')*)?/g, (part, escaped: string | undefined, inside: string, closed: string | undefined) => {
+    if (part.startsWith("'")) return part.replaceAll("'\\''", `'"'"'`);
+    if (!posix) return part;
+    if (escaped !== undefined) return escaped === "\n" ? "" : escaped === "'" ? `"'"` : `'${escaped}'`;
+    return closed ? `"${inside.replace(/\\(["\\$`\n])?/g, (_, char = "\\") => (char === "\n" ? "" : `"'${char}'"`))}"` : part;
+  });
+}
+
 const commentOrWord = /#[^\n]*|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\n;&|()<>'"\\])+/g;
 
 // What sh reads of a command: all but its comments, or null when a quote is left open, since sh then refuses the command.
@@ -155,10 +168,11 @@ export function readShHome(homes: Homes): (hook: HomeCommand) => HomeReading {
   return ({ command = "", words, sourceFile, shell, env, [unknownHome]: uncertain, explicitArgv, prompt }) => {
     if (!sh || explicitArgv || prompt) return null;
     if (words) {
-      if (!words.some(usesHome)) return null;
+      if (!words.some((word) => usesHome(plainlyQuoted(word, true)))) return null;
     } else {
-      if (!command.includes("~") && command.search(variable) === -1) return null;
-      const text = withoutComments(command);
+      if (!command.includes("~") && !command.includes("$")) return null;
+      const raw = withoutComments(command);
+      const text = raw === null ? null : plainlyQuoted(raw, true);
       // Blank lines and comments around one command are harmless. A newline between words starts another command.
       if (text === null || text.replace(commentOrWord, "w").trim().includes("\n")) return "unknown";
       if (!text.match(commentOrWord)?.some(usesHome)) return null;
