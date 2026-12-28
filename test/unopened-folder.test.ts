@@ -250,9 +250,9 @@ test("an agent with an empty folder is counted until Packdeck has something in i
   let beforeWrite = (_file: string) => {};
   const { home, engine, skill, snapshot } = agentFolders(t, { beforeWrite: (file) => beforeWrite(file) });
   const codex = path.join(home, ".codex");
-  const seen = () => {
+  const seen = (id = "codex") => {
     const { agents, unopenedFolders } = snapshot();
-    const { folderFound, emptiedFolders } = agents.find((agent) => agent.id === "codex")!;
+    const { folderFound, emptiedFolders } = agents.find((agent) => agent.id === id)!;
     return { folderFound, emptiedFolders, named: unopenedFolders.map((folder) => folder.path) };
   };
   const counted = { folderFound: true, emptiedFolders: undefined, named: [] };
@@ -271,6 +271,7 @@ test("an agent with an empty folder is counted until Packdeck has something in i
   };
   assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Release", enabled: true }] }), /the disk is full/);
   assert.deepEqual(seen(), { folderFound: false, emptiedFolders: [codex], named: [codex] });
+  emptied([path.join(home, ".copilot")], () => assert.deepEqual(seen("copilot"), { ...counted, named: [codex] }, "what is on record in Codex's folder says nothing of another agent's"));
   fs.rmdirSync(codex);
   fs.renameSync(`${codex}.away`, codex);
   assert.deepEqual(seen(), counted);
