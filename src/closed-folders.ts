@@ -74,11 +74,10 @@ const insidePlaces = (places: string[], target: string): boolean => places.some(
 // Where target leads, by every link on the way, as far as that way can be followed when its end is not there. there is the
 // deepest folder on it that is, or the root of a drive that is out, unless the way is closed, ends at a file or leads in a
 // circle.
-function follow(target: string): { place: string; there?: string } {
+function follow(target: string, lookingForGap = false): { place: string; there?: string } {
   let place = path.resolve(target);
   try {
-    // No more links are followed than Linux itself follows. A target such as gone/../link can lead back to its own link
-    // though the system finds only a missing folder.
+    // No more links are followed than Linux itself follows, even if a link changes during the lookup.
     for (let links = 0; links <= 40; links++) {
       let there = place;
       let entry = entryAt(there);
@@ -90,9 +89,14 @@ function follow(target: string): { place: string; there?: string } {
       }
       // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
       const led = spellOut(fs.realpathSync.native(path.dirname(there)), fs.readlinkSync(there));
-      // Joining an untraversable .. would leave out a folder the link never led to.
-      if (stepsBack(led)) return { place };
-      place = path.join(led, rest);
+      if (stepsBack(led)) {
+        // A missing step before .. can still tell Restore which drive is out, but never which folder the link led to.
+        const missing = lookingForGap && missingFrom(led);
+        if (!missing) return { place };
+        place = missing;
+      } else {
+        place = path.join(led, rest);
+      }
     }
   } catch {
     // Closed on the way, so place is as far as it could be followed.
@@ -267,7 +271,7 @@ function holdsNothing(folder: string): boolean {
 function gapsAt(folder: string): { path: string; within: string; empty?: string; link?: boolean }[] {
   const missing = missingFrom(folder);
   if (!missing) return [{ path: folder, within: folder, empty: folder }];
-  const { place, there } = follow(missing);
+  const { place, there } = follow(missing, true);
   if (!there) return [];
   const link = entryAt(missing) !== undefined;
   // On Windows a drive that is out takes its root with it, so nothing on it is there, whichever folder a link leads to.

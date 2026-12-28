@@ -13,10 +13,12 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { isLeftOut, leavingOut } from "../src/closed-folders.ts";
+import { foldersToLeaveOut, isLeftOut, leavingOut } from "../src/closed-folders.ts";
 import { scanNativePlugins } from "../src/native-plugins.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { agentFiles, agentFolders } from "./agent-folders.ts";
+import { commandHome } from "./command-home.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -352,6 +354,73 @@ test("an agent's folder whose link steps back from a folder that is gone leaves 
   const closed = { path: path.join(home, ".cursor"), error: Object.assign(new Error("ENOENT"), { code: "ENOENT" }) };
   const leftOut = (folder: string) => leavingOut([closed], () => isLeftOut(path.join(home, folder, "skills", "lint")));
   assert.deepEqual({ cursor: leftOut(".cursor"), claude: leftOut(".claude") }, { cursor: true, claude: false });
+});
+
+test("an agent's folder whose link steps back is named as empty only where the system finds an empty folder", { skip }, (t) => {
+  const home = homeIn(t);
+  const at = (...names: string[]) => path.join(home, ...names);
+  fs.mkdirSync(at("other", "dots"), { recursive: true });
+  link(at("dots"), at("other", "dots"));
+  // Read by its spelling, this one leads back to itself.
+  link(at(".cursor"), "dots/../.cursor");
+  link(at(".claude"), "dots/../claude");
+  fs.mkdirSync(at("claude"));
+  // The drive this one leads into is out.
+  link(at(".codex"), "dots/../drive/codex");
+  fs.mkdirSync(at("other", "drive"));
+  fs.mkdirSync(at(".packdeck"));
+  const files = Object.fromEntries([".cursor", ".claude", ".codex"].map((folder) => [folder, { path: at(folder, "hooks.json") }]));
+  fs.writeFileSync(at(".packdeck", "state.json"), JSON.stringify({ files }));
+  assert.deepEqual(foldersToLeaveOut(at(".packdeck"), defaultHomes(home)).map(({ path }) => path), [at(".codex")]);
+});
+
+// README, Skills: if the link a .. steps back through is on a disconnected drive, Restore must still name the
+// missing or empty folder and keep its record until it can put the agent's files back.
+test("Restore keeps the record when the link before a parent step is on the missing drive", { skip }, (t) => {
+  for (const gap of ["missing", "empty"]) {
+    const { home, engine, skill } = agentFolders(t);
+    const drive = path.join(home, "media", "disk");
+    const agent = path.join(home, ".claude");
+    const away = path.join(home, "disconnected");
+    fs.mkdirSync(path.join(drive, "work", "team"), { recursive: true });
+    fs.writeFileSync(path.join(home, "media", "readme.txt"), "Where drives go\n");
+    fs.renameSync(agent, path.join(drive, "work", "claude"));
+    link(path.join(drive, "team"), "work/team");
+    link(agent, "media/disk/team/../claude");
+    skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+    const original = agentFiles(home);
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+    engine.on("Daily");
+    fs.renameSync(drive, away);
+    if (gap === "empty") fs.mkdirSync(drive);
+    const notices = engine.restore();
+    assert.ok(notices.some((line) => line.startsWith(`Packdeck found ${agent} ${gap},`)), notices.join("\n"));
+    if (gap === "empty") fs.rmdirSync(drive);
+    assert.equal(fs.existsSync(drive), false);
+    fs.renameSync(away, drive);
+    engine.restore();
+    assert.deepEqual(agentFiles(home), original);
+  }
+});
+
+test("a hook that another agent reads through a link that steps back is not switched for one agent alone", { skip }, async (t) => {
+  const { home, write, packdeck } = commandHome(t, "packdeck-stepping-hook-");
+  write(".codex/hooks/check.sh", "#!/bin/sh\nnpm run lint\n");
+  fs.mkdirSync(path.join(home, ".codex", "parts"));
+  link(path.join(home, ".copilot", "parts"), path.join(home, ".codex", "parts"));
+  const borrowed = path.join(home, ".copilot", "hooks", "borrowed.sh");
+  for (const text of ["../parts/../hooks/check.sh", `${home}/.copilot/parts/../hooks/check.sh`]) {
+    fs.rmSync(borrowed, { force: true });
+    link(borrowed, text);
+    const hooks = JSON.parse((await packdeck("hooks", "--json")).stdout) as Array<{ id: string; sourceFile: string }>;
+    const { id, sourceFile } = hooks.find((hook) => hook.id.startsWith("codex:"))!;
+    const { status, stderr } = await packdeck("hooks", "off", id, "--harness", "codex");
+    assert.deepEqual({ status, stderr }, {
+      status: 1, stderr: `hook ${id} comes from ${sourceFile}, which codex and copilot read, so it cannot be switched for codex alone; nothing was changed`,
+    }, text);
+    assert.equal(fs.readFileSync(borrowed, "utf8"), "#!/bin/sh\nnpm run lint\n");
+  }
 });
 
 test("a plugin folder that steps back out of the plugin into a closed folder is named as leading outside", { skip: skip || readsEverything }, (t) => {

@@ -701,7 +701,10 @@ export function linkSteps(file: string): Array<{ place: string; asFolder: boolea
     }
     if (link !== null && links++ < 40) {
       steps.push({ place, asFolder });
-      goTo(path.resolve(folder, link));
+      // Folder is a real place, so each .. in the link's text steps back from where the names before it led, as the system
+      // does. path.resolve drops a name and the .. after it unread, as Windows itself does before it opens a path.
+      if (process.platform === "win32") goTo(path.resolve(folder, link));
+      else goTo(path.isAbsolute(link) ? link : `${folder}/${link}`);
     } else {
       try {
         folder = fs.realpathSync.native(place);
