@@ -36,7 +36,9 @@ def listen(taken):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('cache', type=Path)
-    parser.add_argument('mode', choices=['smoke', 'full', 'broad', 'unpacked', 'installed', 'portable', 'guards', 'cli'])
+    parser.add_argument('mode', choices=['smoke', 'full', 'broad', 'unpacked', 'installed', 'portable', 'guards', 'cli', 'root'])
+    parser.add_argument('tests', nargs='*', metavar='TEST',
+                        help='root test files committed at HEAD for root to run, such as test/apply.test.ts')
     parser.add_argument('--manifest', type=Path)
     parser.add_argument('--upgrade-from', type=Path,
                         help='previous Windows NSIS installer for a broad guest round to upgrade from')
@@ -67,8 +69,8 @@ def main():
             parser.error('Expected Linux x64')
     if (options.mode == 'installed') != bool(options.manifest):
         parser.error('installed requires a candidate manifest')
-    if options.windows_guest and options.mode == 'unpacked':
-        parser.error('unpacked is not supported by the Windows guest')
+    if options.windows_guest and options.mode in ('unpacked', 'root'):
+        parser.error(options.mode + ' is not supported by the Windows guest')
     if options.mode == 'portable' and not options.windows_guest:
         parser.error('portable requires a Windows guest')
     if options.unisolated_mac_host and options.mode not in ('guards', 'cli', 'smoke', 'full', 'installed', 'broad'):
@@ -77,9 +79,16 @@ def main():
         parser.error('--upgrade-from and --upgrade-from-sha256 must be given together')
     if options.upgrade_from and not (options.windows_guest and options.mode == 'broad'):
         parser.error('--upgrade-from is only for Windows guest broad rounds; installed takes upgradeFrom in its manifest')
+    if (options.mode == 'root') != bool(options.tests):
+        parser.error('root needs the test files to run, and no other mode takes any')
     if not (options.cache / 'ready').is_file():
         parser.error('stage a clean cache first')
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    if options.tests:
+        committed = subprocess.check_output(['git', 'ls-tree', '-z', '--name-only', revision, 'test/'], text=True).split('\0')
+        for name in options.tests:
+            if name not in committed or not name.endswith('.test.ts'):
+                parser.error(f'{name} is not a root test file committed at HEAD')
     with contextlib.ExitStack() as stack:
         guest = None
         arch = 'x64'
@@ -151,8 +160,8 @@ def main():
                     raise
                 result, lost = error.written, error
         else:
-            result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS)], cwd=repo, capture_output=True,
-                                    timeout=ROUND_SECONDS)
+            result = subprocess.run([*cmd, options.mode, str(port), revision, str(ROUND_SECONDS), *options.tests], cwd=repo,
+                                    capture_output=True, timeout=ROUND_SECONDS)
         # Only the trusted controller inherits this anonymous file. Neither a path supplied by a test nor a public stream is safe.
         if options.root_failures_fd is not None and options.root_failures_fd > 2 and (lost or result.returncode):
             with os.fdopen(options.root_failures_fd, 'wb') as failures:

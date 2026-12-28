@@ -1,12 +1,18 @@
-"""Checks of the Linux sandbox's memory limit. They need no Bubblewrap, no Node and no limit on the computer."""
+"""Checks of the Linux sandbox's memory limit and of its root rounds. They need no Bubblewrap, no Node and no limit on the
+computer."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from itertools import product
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check
 import linux
 
 GIB = 1024 ** 3
@@ -64,6 +70,84 @@ class MemoryLimit(unittest.TestCase):
             with self.subTest(membership), patch.object(linux, 'CGROUPS', self.scratch / 'groups'):
                 args = linux.command(self.scratch, Path('/opt/node/bin/node'), None, 'guards')
                 self.assertEqual(self.shown(args), expected)
+
+
+class RootRounds(unittest.TestCase):
+    """Intent: a root test that depends on the sandbox's settings, groups or tools meets them before a push, without the
+    full round's desktop install.
+    Rule: a root round hands the sandbox exactly the named tests, and only root tests committed at HEAD. Anything else is
+    refused, saying why, before a sandbox starts.
+    Rule: its sandbox shows every tool a desktop round's does except strace, which only desktop stages use.
+    Only the sandbox's command is a stand-in.
+    """
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name).resolve()
+        source, self.cache = self.scratch / 'source', self.scratch / 'cache'
+        (source / 'test/fixtures').mkdir(parents=True)
+        self.cache.mkdir()
+        (self.cache / 'ready').touch()
+        for name in ('one.test.ts', 'two words.test.ts', 'helper.ts', 'fixtures/inner.test.ts'):
+            (source / 'test' / name).touch()
+        for args in (['init', '-q'], ['add', '.'],
+                     ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'files']):
+            subprocess.run(['git', *args], cwd=source, check=True)
+        (source / 'test/uncommitted.test.ts').touch()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(source)
+
+    def round(self, *args, script='echo "CHECK complete"'):
+        """Run check.py with a stand-in sandbox. Returns what the sandbox was given, its error output and how it ended."""
+        given, err, ended = self.scratch / 'given', StringIO(), None
+        given.unlink(missing_ok=True)
+        stand_in = ['/bin/sh', '-c', f'printf "%s\\n" "$@" > "{given}"; {script}', 'sandbox']
+        with patch.object(check.sys, 'platform', 'linux'), patch.object(check.platform, 'machine', return_value='x86_64'), \
+             patch.object(check.shutil, 'which', return_value='/usr/bin/node'), \
+             patch.object(check.sys, 'argv', ['check.py', str(self.cache), *args]), \
+             patch.object(linux, 'command', return_value=stand_in), redirect_stdout(StringIO()), redirect_stderr(err):
+            try:
+                check.main()
+            except (Exception, SystemExit) as raised:
+                ended = raised
+        return given.read_text().splitlines() if given.exists() else None, err.getvalue(), ended
+
+    def test_the_sandbox_gets_exactly_the_named_tests(self):
+        for names in (['test/one.test.ts'], ['test/two words.test.ts', 'test/one.test.ts']):
+            with self.subTest(names):
+                given, _, ended = self.round('root', *names)
+                self.assertIsNone(ended)
+                self.assertEqual((given[0], given[4:]), ('root', names))
+
+    def test_a_failed_root_round_does_not_pass(self):
+        _, _, ended = self.round('root', 'test/one.test.ts', script='echo "CHECK failed root"; exit 1')
+        self.assertIsInstance(ended, RuntimeError)
+
+    def test_anything_but_committed_root_tests_is_refused_before_a_sandbox_starts(self):
+        not_committed = 'is not a root test file committed at HEAD'
+        refused = [(['root'], 'root needs the test files to run'), (['guards', 'test/one.test.ts'], 'no other mode takes any'),
+                   (['root', 'test/one.test.ts', '--windows-guest', 'vm'], 'root is not supported by the Windows guest')]
+        refused += [(['root', 'test/one.test.ts', name], f'{name} {not_committed}')
+                    for name in ('test/missing.test.ts', 'test/uncommitted.test.ts', 'test/helper.ts', 'test/fixtures/inner.test.ts',
+                                 'one.test.ts', './test/one.test.ts', 'test/*.test.ts', 'test', '')]
+        for args, why in refused:
+            with self.subTest(args):
+                given, err, ended = self.round(*args)
+                self.assertIsNone(given)
+                self.assertEqual(getattr(ended, 'code', ended), 2)
+                self.assertIn(why, err)
+
+    def test_the_sandbox_shows_every_desktop_tool_but_strace(self):
+        def programs(mode):
+            args = linux.command(self.scratch, Path('/opt/node/bin/node'), None, mode)
+            return {place for how, _, place in zip(args, args[1:], args[2:]) if how == '--ro-bind' and place.startswith('/usr/bin/')}
+
+        # GNU timeout can be missing where these tests run.
+        with patch.object(linux, 'gnu_timeout', return_value=('/usr/bin/gnutimeout', False)):
+            self.assertEqual(programs('smoke') - programs('root'), {'/usr/bin/strace'})
+            self.assertIn('/usr/bin/timeout', programs('root'))
+            self.assertLessEqual(programs('root'), programs('smoke'))
 
 
 if __name__ == '__main__':
