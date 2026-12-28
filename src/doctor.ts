@@ -87,8 +87,8 @@ function isLiteralSecretValue(value: string): boolean {
   return text !== "" && !isReference(text) && !PLAIN_WORDS.test(text) && !looksLikePath(text);
 }
 
-function looksLikePath(value: string): boolean {
-  return /^(?:[~.]?[\\/]|[A-Za-z]:[\\/])/.test(value.trim());
+export function looksLikePath(value: string): boolean {
+  return /^(?:~?[\\/]|(?:\.\.?[\\/])|[A-Za-z]:[\\/])/.test(value.trim());
 }
 
 export function hasTokenShape(value: string): boolean {

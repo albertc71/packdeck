@@ -5,10 +5,10 @@
 // that looks like a key is named before confirm when copied as written.
 import { createHash } from "node:crypto";
 import type { ApplyOptions } from "./apply.ts";
-import { setsStartupEnv, OPT_IN_RUNNERS } from "./checks.ts";
-import { hasTokenShape, shownName } from "./doctor.ts";
+import { checkOptInRunner, setsStartupEnv } from "./checks.ts";
+import { hasTokenShape, looksLikePath, shownName } from "./doctor.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
-import { isSecretSettingName, loadStashedMcp, readRawInstalledMcpSource, type RawInstalledMcpSource } from "./mcp.ts";
+import { isSecretSettingName, isWideOnlySensitiveFlag, loadStashedMcp, mcpArgsHideValues, readRawInstalledMcpSource, type RawInstalledMcpSource } from "./mcp.ts";
 import {
   applyMcpTranslation,
   ENV_NAME,
@@ -33,7 +33,6 @@ const HEX_KEY_RE = /^[0-9a-f]{20,}$/i;
 const BASE64_PAD_KEY_RE = /^[A-Za-z0-9_+/=-]{12,}={1,2}$/;
 const OPAQUE_KEY_RE = /^[A-Za-z0-9_.+/=-]{16,}$/;
 const PLUS_OR_SLASH_KEY_RE = /^[A-Za-z0-9_.+/=-]{12,}$/;
-const FILE_PATH_RE = /^(?:~?[\\/]|(?:\.\.?[\\/])|[A-Za-z]:[\\/])/;
 const PLAIN_HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
 const URL_IN_TEXT_RE = /https?:\/\/[^\s;,'"]+/gi;
 const CRED_PAIR_RE = /(?:^|[\s;,])["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*([=:])\s*["']?([^\s;,'"]+)/g;
@@ -138,15 +137,13 @@ function plainSkipReason(reason: string): string {
   }
 }
 
-function plainRefusal(message: string, command?: string): string {
+function plainRefusal(message: string, launchWords?: string[]): string {
   const runner = /it starts through the package runner ([^,]+), which downloads code each time/i.exec(message);
   if (runner) {
     const name = runner[1].trim();
-    const cmdName = command ? (command.split(/[\\/]/).pop() ?? "").toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "") : "";
-    const runnerCmd = name.split(" ")[0];
-    const direct = !command || cmdName === runnerCmd;
+    const optIn = launchWords ? checkOptInRunner(launchWords) : null;
     const windowsBlocked = process.platform === "win32" && (name === "npx" || name === "pnpm dlx");
-    if (OPT_IN_RUNNERS.has(name) && direct && !windowsBlocked) {
+    if (optIn?.runner != null && !windowsBlocked) {
       const example = name === "uvx" ? "name@1.2.3 or name==1.2.3" : name === "pipx run" ? "name==1.2.3" : "name@1.2.3";
       return `This server starts through the package runner ${name}, which downloads code each time. To copy it, turn on Allow package runners in Settings and pin an exact package version (for example, ${example}), or use an installed program.`;
     }
@@ -197,7 +194,7 @@ function looksLikeCopiedKey(value: string, isUrlPathPart = false): boolean {
   if (hasTokenShape(value)) return true;
   if (HEX_KEY_RE.test(value)) return true;
   if (PLAIN_HOSTNAME_RE.test(value)) return false;
-  if (!isUrlPathPart && FILE_PATH_RE.test(value) && !value.includes("+") && !value.endsWith("=")) return false;
+  if (!isUrlPathPart && looksLikePath(value) && !value.includes("+") && !value.endsWith("=")) return false;
   if (!isUrlPathPart && value.includes("/") && !value.includes("+") && !value.endsWith("=")) {
     if (!(/[a-z]/.test(value) && /[A-Z]/.test(value) && /[0-9]/.test(value))) return false;
   }
@@ -218,7 +215,7 @@ function safeDecodeSegment(segment: string): string {
 function findCopiedKeysInValue(rawValue: string, label: string, isUrlPathPart: boolean, depth = 0): McpCopyItem[] {
   const value = !rawValue.includes("://") && rawValue.includes("%") && depth < 2 ? safeDecodeSegment(rawValue) : rawValue;
   const items: McpCopyItem[] = [];
-  if (!isUrlPathPart && depth === 0 && !hasTokenShape(value) && FILE_PATH_RE.test(value) && value.includes(" ") && !/[=;+]/.test(value)) {
+  if (!isUrlPathPart && depth === 0 && !hasTokenShape(value) && looksLikePath(value) && value.includes(" ") && !/[=;+]/.test(value) && !/\s--?[A-Za-z]/.test(value)) {
     return items;
   }
   let remainder = value;
@@ -229,6 +226,10 @@ function findCopiedKeysInValue(rawValue: string, label: string, isUrlPathPart: b
     });
   }
   let foundCredential = USER_PASS_AT_RE.test(remainder);
+  if (!foundCredential && remainder.includes(" ")) {
+    const words = remainder.split(/\s+/).filter(Boolean).map((w) => w.replace(/^["']+|["']+$/g, ""));
+    if (mcpArgsHideValues(words)) foundCredential = true;
+  }
   if (!foundCredential) {
     CRED_PAIR_RE.lastIndex = 0;
     let pair: RegExpExecArray | null;
@@ -321,6 +322,10 @@ function findArgCopiedKeys(args: string[]): McpCopyItem[] {
     }
     const prev = index > 0 ? args[index - 1] : "";
     const flag = prev.startsWith("-") && !prev.includes("=") ? ` after ${shownName(prev)}` : "";
+    if (!/^--[A-Za-z]/.test(arg) && !prev.includes("=") && isWideOnlySensitiveFlag(prev)) {
+      items.push({ field: `Argument ${index + 1}${flag}` });
+      return;
+    }
     items.push(...findCopiedKeysInValue(arg, `Argument ${index + 1}${flag}`, false));
   });
   return items;
@@ -374,6 +379,7 @@ function candidateHarnesses(source: RawInstalledMcpSource): HarnessId[] {
 interface ExtractedSpec {
   transport: McpTransportKind;
   specBytes: Buffer | null;
+  launchWords?: string[];
   refusal: string | null;
   referencedEnvVars: string[];
   valuesLeftOut: McpCopyItem[];
@@ -648,6 +654,7 @@ function extractSpec(source: RawInstalledMcpSource): ExtractedSpec {
     return {
       transport: "stdio",
       specBytes: Buffer.from(JSON.stringify(spec)),
+      launchWords: [command, ...args],
       refusal: null,
       referencedEnvVars,
       valuesLeftOut,
@@ -733,16 +740,11 @@ function computePreview(
     throw new PackdeckError(`"${targetHarness}" is not a valid copy destination for this tool server.`);
   }
 
-  const sourceCommand = typeof source.rawEntry.command === "string"
-    ? source.rawEntry.command
-    : Array.isArray(source.rawEntry.command) && typeof source.rawEntry.command[0] === "string"
-      ? source.rawEntry.command[0]
-      : undefined;
   let reviewedProgram: ReviewedProgram | null = null;
   try {
     reviewedProgram = reviewTranslationProgram(extracted.specBytes, options);
   } catch (error) {
-    const message = plainRefusal(error instanceof Error ? error.message : String(error), sourceCommand);
+    const message = plainRefusal(error instanceof Error ? error.message : String(error), extracted.launchWords);
     return refusedPreview(baseSource, candidates, targetHarness, extracted, message);
   }
 
@@ -769,7 +771,7 @@ function computePreview(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!message.startsWith(`${h}: `)) {
-        globalRefusal = plainRefusal(message, sourceCommand);
+        globalRefusal = plainRefusal(message, extracted.launchWords);
         break;
       }
       targetSummaries.push({
