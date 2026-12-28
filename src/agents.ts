@@ -13,7 +13,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
-import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHarnessHomes } from "./paths.ts";
+import { entityAllowRoots, insideRoot, linkPlaces, linkSteps, packFilesRoot, readBoundedFile, resolveHarnessHomes, sameSpelling } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
@@ -45,41 +45,6 @@ function safeRealPath(target: string): string | null {
   }
 }
 
-// The places opening a file or folder goes through: every folder on the way and the target itself, and the same for
-// where each link leads. A link that leads nowhere is followed too, since switching a subagent on can put back what
-// it leads to.
-function linkPlaces(file: string): string[] {
-  const places: string[] = [];
-  let folder = "";
-  let rest: string[] = [];
-  const goTo = (target: string) => {
-    folder = path.parse(target).root;
-    rest = [...target.slice(folder.length).split(path.sep), ...rest];
-  };
-  goTo(path.resolve(file));
-  for (let links = 0; rest.length > 0;) {
-    const place = path.join(folder, rest.shift()!);
-    let link: string | null = null;
-    try {
-      link = fs.readlinkSync(place);
-    } catch {
-      // Not a link, or not there.
-    }
-    if (link !== null && links++ < 40) {
-      places.push(place);
-      goTo(path.resolve(folder, link));
-    } else {
-      try {
-        folder = fs.realpathSync.native(place);
-      } catch {
-        folder = place;
-      }
-      places.push(folder);
-    }
-  }
-  return places;
-}
-
 interface AgentDirSpec {
   dir: string;
   rootId: string;
@@ -91,17 +56,15 @@ interface AgentDirSpec {
   acceptToml?: boolean;
 }
 
-// The agents that read one subagent folder, or a link or nested agent.md inside one, now, whether or not the target is
-// there. folder holds where a scanned folder really sits alongside the file shapes it accepts, since a quarantined
-// subagent is no longer an entry in it.
+// What an agent reads in a subagent folder: either a scanned folder itself (alongside the file shapes it accepts, since
+// a quarantined subagent is no longer an entry in it), or the file path the agent opens through a link or nested
+// agent.md.
 interface AgentReaders {
   agents: HarnessId[];
-  places: string[];
+  steps: Array<{ place: string; asFolder: boolean }>;
   folder?: string;
   acceptToml?: boolean;
   allowNestedAgentMd?: boolean;
-  // A dangling link without a subagent file extension can only resolve to a nested <dir>/agent.md subagent.
-  dirOnly?: boolean;
 }
 
 function installedAgentDirs(homes: Homes): { dirs: AgentDirSpec[]; grokConfigFile: string; homeScope: string } {
@@ -138,8 +101,8 @@ function noteDirReaders(
   agents: HarnessId[],
   { acceptToml = false, allowNestedAgentMd = false }: { acceptToml?: boolean; allowNestedAgentMd?: boolean },
 ): void {
-  const dirPlaces = linkPlaces(dir);
-  readBy.push({ agents, places: dirPlaces, folder: dirPlaces.at(-1), acceptToml, allowNestedAgentMd });
+  const dirSteps = linkSteps(dir);
+  readBy.push({ agents, steps: dirSteps, folder: dirSteps.at(-1)?.place, acceptToml, allowNestedAgentMd });
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -151,25 +114,11 @@ function noteDirReaders(
     const full = path.join(dir, entry.name);
     const lower = entry.name.toLowerCase();
     const acceptedFile = lower.endsWith(".md") || (acceptToml && lower.endsWith(".toml"));
-    if (entry.isSymbolicLink()) {
-      let stat: fs.Stats | null = null;
-      try {
-        stat = fs.statSync(full);
-      } catch {
-        // Dangling link, for example to a switched-off subagent.
-      }
-      if (acceptedFile && !stat?.isDirectory()) {
-        readBy.push({ agents, places: linkPlaces(full), ...(allowNestedAgentMd ? { allowNestedAgentMd } : {}) });
-      }
-      if (allowNestedAgentMd) {
-        if (stat?.isDirectory()) {
-          readBy.push({ agents, places: linkPlaces(path.join(full, "agent.md")), allowNestedAgentMd });
-        } else if (!stat && !acceptedFile) {
-          readBy.push({ agents, places: linkPlaces(full), dirOnly: true, allowNestedAgentMd });
-        }
-      }
-    } else if (allowNestedAgentMd && entry.isDirectory()) {
-      readBy.push({ agents, places: linkPlaces(path.join(full, "agent.md")), allowNestedAgentMd });
+    if (entry.isSymbolicLink() && acceptedFile) {
+      readBy.push({ agents, steps: linkSteps(full) });
+    }
+    if (allowNestedAgentMd && (entry.isDirectory() || entry.isSymbolicLink())) {
+      readBy.push({ agents, steps: linkSteps(path.join(full, "agent.md")) });
     }
   }
 }
@@ -183,12 +132,6 @@ function agentReaders(homes: Homes): AgentReaders[] {
 }
 
 const agentHarnessList = new Intl.ListFormat("en-GB");
-
-// Windows and macOS open one file under any letter case, and the file system cannot give the real name of a subagent
-// that is switched off. On a volume there that does tell cases apart, the worst this does is refuse a switch.
-function sameSpelling(place: string): string {
-  return process.platform === "win32" || process.platform === "darwin" ? place.normalize("NFC").toLowerCase() : place;
-}
 
 // Why this switch cannot be for one agent alone, or null when it can or changes nothing. The readers are looked up now:
 // a quarantined record names only those of when it was switched off, and a link can lead another agent to the same file
@@ -204,17 +147,15 @@ function sharedAgentHarness(readBy: AgentReaders[], agent: AgentRecord, enabled:
   const targetParent = sameSpelling(linkPlaces(path.dirname(target)).at(-1)!);
   const place = path.join(targetParent, sameSpelling(name));
   const readers = new Set(readBy.filter((reader) => {
-    if (reader.folder !== undefined && sameSpelling(reader.folder) === targetParent) {
-      if (isDir ? reader.allowNestedAgentMd : (lower.endsWith(".md") || (reader.acceptToml && lower.endsWith(".toml")))) {
-        return true;
+    if (reader.folder !== undefined) {
+      if (sameSpelling(reader.folder) === targetParent) {
+        return isDir ? Boolean(reader.allowNestedAgentMd) : (lower.endsWith(".md") || (Boolean(reader.acceptToml) && lower.endsWith(".toml")));
       }
+      return isDir && reader.steps.some(({ place: at }) => insideRoot(sameSpelling(at), [place]));
     }
-    if (reader.dirOnly && !isDir) return false;
-    // A file link in a folder without nested agent.md cannot read a directory subagent itself, only a file reached through it.
-    const needsChild = isDir && reader.folder === undefined && !reader.dirOnly && !reader.allowNestedAgentMd;
-    return reader.places.some((at, index) => {
+    return reader.steps.some(({ place: at, asFolder }) => {
       const spelled = sameSpelling(at);
-      return (!needsChild || spelled !== place || index < reader.places.length - 1) && insideRoot(spelled, [place]);
+      return isDir ? (asFolder && insideRoot(spelled, [place])) : (!asFolder && spelled === place);
     });
   }).flatMap(({ agents }) => agents));
   if ([...readers].every((reader) => reader === harness)) return null;

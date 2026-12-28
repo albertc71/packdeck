@@ -47,7 +47,7 @@ import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
+import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
@@ -130,40 +130,6 @@ function safeRealPath(target: string): string | null {
   } catch {
     return null;
   }
-}
-
-// The places opening a file goes through: every folder on the way and the file, and the same for where each link leads. A
-// link that leads nowhere is followed too, since switching a hook on can put back what it leads to.
-function linkPlaces(file: string): string[] {
-  const places: string[] = [];
-  let folder = "";
-  let rest: string[] = [];
-  const goTo = (target: string) => {
-    folder = path.parse(target).root;
-    rest = [...target.slice(folder.length).split(path.sep), ...rest];
-  };
-  goTo(path.resolve(file));
-  for (let links = 0; rest.length > 0;) {
-    const place = path.join(folder, rest.shift()!);
-    let link: string | null = null;
-    try {
-      link = fs.readlinkSync(place);
-    } catch {
-      // Not a link, or not there.
-    }
-    if (link !== null && links++ < 40) {
-      places.push(place);
-      goTo(path.resolve(folder, link));
-    } else {
-      try {
-        folder = fs.realpathSync.native(place);
-      } catch {
-        folder = place;
-      }
-      places.push(folder);
-    }
-  }
-  return places;
 }
 
 function safeReadText(filePath: string, settings = false): string | null {
@@ -2194,12 +2160,6 @@ function hookReaders(homes: Homes, home: string): HookReaders[] {
 }
 
 const hookAgentList = new Intl.ListFormat("en-GB");
-
-// Windows and macOS open one file under any letter case, and the file system cannot give the real name of a hook that is
-// switched off. On a volume there that does tell cases apart, the worst this does is refuse a switch.
-function sameSpelling(place: string): string {
-  return process.platform === "win32" || process.platform === "darwin" ? place.normalize("NFC").toLowerCase() : place;
-}
 
 // Why this switch cannot be for one agent alone, or null when it can or changes nothing. The readers are looked up now:
 // a hook's saved record names only those of when it was switched off, and a link can lead another agent to the same file.
