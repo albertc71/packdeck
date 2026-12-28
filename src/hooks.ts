@@ -2027,7 +2027,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       }
     }
   }
-  const { loaded, held } = loadedPackHooks(home, homes, approved, declaredEntries);
+  const { loaded, held, unread } = loadedPackHooks(home, homes, approved, declaredEntries);
   // The audit can find an older hash or a profile's former name. Check the switches and script at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
   const auditedJson = (file: string, read = pluginJson) => {
@@ -2049,7 +2049,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity" }]);
     }
   }
-  return { parts: declared, loaded, held };
+  return { parts: declared, loaded, held, unread };
 }
 
 function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): void {
