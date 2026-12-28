@@ -308,6 +308,26 @@ test("an empty folder of an agent's that Packdeck may list but not look inside i
   });
 });
 
+// A review found that looking for the empty folder behind such a link never ended, so nothing could be shown or switched.
+// Each link leads back to its own name; the second only by its spelling, and the system finds no folder there at all.
+test("an agent's folder that became a link back to itself is left out, and the app and a switch go on without it", { skip: process.platform === "win32" && "a folder link holds a full path there, so it cannot be spelled this way" }, (t) => {
+  for (const [target, named] of [[".codex", [{ code: "ELOOP", agentFolder: true }]], ["drive/../.codex", []]] as const) {
+    const { home, engine, snapshot } = agentFolders(t);
+    const codex = path.join(home, ".codex");
+    const off = () => snapshot().installed.filter((item) => item.states[0].status !== "on").map((item) => item.name).sort();
+    engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "deploy-checks", enabled: false });
+    fs.renameSync(codex, `${codex}.away`);
+    fs.symlinkSync(target, codex);
+    const { agents, unopenedFolders } = snapshot();
+    assert.deepEqual(unopenedFolders, named.map((folder) => ({ path: codex, ...folder })), target);
+    assert.deepEqual(agents.filter((agent) => !agent.folderFound).map((agent) => agent.id), ["codex"], target);
+    engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false });
+    fs.unlinkSync(codex);
+    fs.renameSync(`${codex}.away`, codex);
+    assert.deepEqual(off(), ["code-review", "deploy-checks"], `what is off in both once Codex's folder is back, ${target}`);
+  }
+});
+
 // Every folder Packdeck reads subagents from, each with a subagent's file and a folder that holds another. The app lists the
 // second only where listed is true; the duplicate check reads it in all but ~/.agents/agents.
 const SUBAGENT_FOLDERS = [

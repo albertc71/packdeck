@@ -199,19 +199,22 @@ function holdsNothing(folder: string): boolean {
 
 // The empty folder that stands where folder should be: itself, or the nearest one above it that is there, such as the one a
 // drive is mounted on. A link into a drive that is out is named as the link, since that is the name its agent uses. asks
-// says whether a folder is worth looking into.
-function emptyAt(folder: string, asks: { onRecord: (at: string) => boolean; holdsKnown: (at: string) => boolean }): string | undefined {
+// says whether a folder is worth looking into. followed holds the links on the way: a target such as gone/../link can lead
+// back to its own link though the system finds only a missing folder.
+function emptyAt(folder: string, asks: { onRecord: (at: string) => boolean; holdsKnown: (at: string) => boolean }, followed: string[] = []): string | undefined {
   for (let at = folder; ; at = path.dirname(at)) {
-    if (fs.existsSync(at)) return asks.onRecord(at) && !asks.holdsKnown(at) && holdsNothing(at) ? at : undefined;
     let target: string;
     try {
+      if (fs.statSync(at, { throwIfNoEntry: false })) return asks.onRecord(at) && !asks.holdsKnown(at) && holdsNothing(at) ? at : undefined;
       target = fs.readlinkSync(at);
-    } catch {
-      if (path.dirname(at) === at) return undefined;
+    } catch (error) {
+      // Only a folder that is gone is looked for further up. One that is closed, or a link that leads back to itself, is not.
+      if (!isGone(error) || path.dirname(at) === at) return undefined;
       continue;
     }
+    if (followed.includes(at)) return undefined;
     // Packdeck's record can name what was there by the link alone, so where it leads is not held against the record too.
-    return asks.onRecord(at) && emptyAt(path.resolve(path.dirname(at), target), { ...asks, onRecord: () => true }) ? at : undefined;
+    return asks.onRecord(at) && emptyAt(path.resolve(path.dirname(at), target), { ...asks, onRecord: () => true }, [...followed, at]) ? at : undefined;
   }
 }
 
