@@ -372,11 +372,19 @@ export function apply(
       state.takeovers = discoverTakeovers(options.homes, packs, readIf, settingsEdit);
       rememberCopies(state, dedupePlan.installed);
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => {
-        const own = agent ? held.get(agent) : undefined;
-        const place = editOwned(home, state, file, writeOptions, mutate, confirm, agent, undefined, own);
-        // The next of the same agent's settings files misses this one too, in a folder that held nothing before.
-        own?.push(file);
-        return place;
+        if (!agent) return editOwned(home, state, file, writeOptions, mutate, confirm);
+        const own = held.get(agent)!;
+        try {
+          const place = editOwned(home, state, file, writeOptions, mutate, confirm, agent, undefined, own);
+          // The next of the same agent's settings files misses this one too, in a folder that held nothing before.
+          own.push(file);
+          return place;
+        } catch (error) {
+          // Files lost while one is being replaced fail that step by whatever it asks first, such as the file's access rules.
+          const lost = lostFiles(options, agent, own, file);
+          if (!lost || errorMessage(error).includes(lost) || !isFolder(path.dirname(file))) throw error;
+          throw new PackdeckError(`${lost}. ${errorMessage(error)}`, { cause: error });
+        }
       };
       if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
         releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
@@ -4789,12 +4797,17 @@ function goneFrom(held: string[], files: string[]): string | undefined {
   return files.find((file) => held.includes(file) && !pathExists(file)) ?? (held.some(pathExists) ? undefined : held[0]);
 }
 
-// Asked before the switch takes file for one that was never there.
-function assertHeld(options: ApplyOptions, agent: HarnessId, held: string[], file: string): void {
+// Why the switch stops at file when its agent's folder lost its files, or undefined when it did not.
+function lostFiles(options: ApplyOptions, agent: HarnessId, held: string[], file: string): string | undefined {
   const { folder, files } = settingsFolders(options.homes).find((item) => item.agent === agent)!;
   const gone = goneFrom(held, [file, ...files]);
-  if (gone === undefined) return;
-  throw new PackdeckError(`${gone} went missing during this switch, so Packdeck stopped it. Check that ${agentName(agent)}'s folder ${folder} has its files again, then switch again`);
+  return gone && `${gone} went missing during this switch, so Packdeck stopped it. Check that ${agentName(agent)}'s folder ${folder} has its files again, then switch again`;
+}
+
+// Asked before the switch takes file for one that was never there.
+function assertHeld(options: ApplyOptions, agent: HarnessId, held: string[], file: string): void {
+  const lost = lostFiles(options, agent, held, file);
+  if (lost) throw new PackdeckError(lost);
 }
 
 // For a switch that is put back by another one: called before the first, and what it returns once that has failed. folders are

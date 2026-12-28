@@ -264,6 +264,44 @@ for (const { name: agent, folder, files } of [
   }
 });
 
+// Intent: the report that a switch which loses Antigravity's files says nothing of it. A new config.json is prepared beside the
+// old one and then moved over it. Files lost between those steps fail the write by whatever it asks for first.
+test("Antigravity's folder emptied while its settings file is being replaced stops the switch, which names the folder, and Restore leaves nothing behind", { skip }, (t) => {
+  for (const [name, at] of [["openSync", 0], ["renameSync", 1]] as const) {
+    const world = prepared(t);
+    const folder = path.join(world.home, antigravity);
+    const before = { files: filesOf(world.home), profiles: world.profiles() };
+    let back: (() => void) | undefined;
+    const original = fs[name] as (...args: unknown[]) => unknown;
+    const step = t.mock.method(fs, name, (...args: unknown[]) => {
+      const file = String(args[at]);
+      if (!back && path.dirname(file) === folder && path.basename(file).includes("config.json")) back = emptied(folder);
+      return original(...args);
+    });
+    let said = "";
+    try {
+      world.engine.on("Release");
+    } catch (error) {
+      said = (error as Error).message;
+    } finally {
+      step.mock.restore();
+    }
+    const put = [...filesOf(world.home).keys()].filter((file) => inside(file, [antigravity]));
+    back!();
+    const label = `emptied before ${name}: ${said || "the switch went through"}`;
+    assert.ok(said.includes(`Check that Antigravity's folder ${folder} has its files again`), label);
+    assert.deepEqual(put, [], label);
+    // The new file prepared there went away with the others. No agent reads it under that name, so it is only named.
+    const copies = [...filesOf(world.home).keys()].filter((file) => !before.files.has(file));
+    assert.equal(copies.length, name === "renameSync" ? 1 : 0, label);
+    for (const file of copies) assert.ok(said.includes(path.join(world.home, file)), label);
+    const others = (all: Map<string, string>) => new Map([...all].filter(([file]) => !copies.includes(file)));
+    assert.deepEqual({ files: others(filesOf(world.home)), profiles: world.profiles() }, before, label);
+    world.engine.restore();
+    assert.deepEqual(others(agentFiles(world.home)), world.original, `${label}, Restore`);
+  }
+});
+
 // Before it writes anything, a switch reads the agents' settings to work out what each plugin needs. A folder emptied by then
 // must not be taken for one that held nothing when the switch began. Each round empties it just before one more of those reads.
 // The plugin of the profile that holds a skill from the folder may by then be worked out without it, which has to be said.
