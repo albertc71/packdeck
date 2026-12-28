@@ -1,8 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
-import { checkWriteRoute, heldFile, preparePluginCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
+import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
+import { recoverSettingsCopy, rememberSettingsCopy } from "./settings-staging.ts";
 import {
   applySettingsAccess,
   assertOwnedTemp,
@@ -26,6 +28,10 @@ function busy(): never {
 // How many writes this process is running. A lock this process owns while it runs none is one a finished write
 // could not release, so the next write retires it as it would a dead process's.
 let held = 0;
+
+// Settings can live outside the library. Attribute their staging records to the lock that serializes
+// the write, even when another library is being written while a yielding operation waits.
+const writingHome = new AsyncLocalStorage<string>();
 
 function alive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return true;
@@ -119,7 +125,7 @@ export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrou
   return withLibraryLock(home, (candidate) => {
     beforeRecovery?.();
     prepareWrite(home, candidate, onRecoveryTrouble);
-    return operation();
+    return writingHome.run(home, operation);
   }, onReleaseTrouble);
 }
 
@@ -158,6 +164,8 @@ function prepareWrite(home: string, candidate: string, onRecoveryTrouble?: (erro
     onRecoveryTrouble(error);
   }
   for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+    const kept = recoverSettingsCopy(home, entry);
+    if (kept) noteKept(home, kept);
     if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
     // A released lock whose removal failed. Another process retiring its own lock may be removing it too.
     if (entry.isDirectory() && /^\.retired-lock-[0-9a-f-]{36}$/.test(entry.name)) {
@@ -253,7 +261,7 @@ export async function withWriteLockYielding<T>(home: string, operation: () => Pr
   let result: T;
   try {
     prepareWrite(home, candidate);
-    result = await operation();
+    result = await writingHome.run(home, operation);
     finished = true;
   } finally {
     result = released(release, finished, result!, onReleaseTrouble);
@@ -358,7 +366,9 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       }
     }
     const targetAccess = priorAccess ?? options.restoreAccess;
-    staged = createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder);
+    const home = inPluginWrite ? undefined : writingHome.getStore();
+    staged = createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder,
+      home === undefined ? undefined : (owned) => rememberSettingsCopy(home, temporary, contents, owned));
     if (targetAccess) applySettingsAccess(file, temporary, targetAccess);
     else if (POSIX) fs.chmodSync(temporary, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
     else settingsAclOps.resetNewFileAcl(file, temporary);
@@ -387,6 +397,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       confirm: finalConfirm,
       ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}),
     });
+    staged.forget?.();
     return priorAccess;
   } catch (error) { refuse(error); }
 }
