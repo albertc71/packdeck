@@ -28,6 +28,7 @@ import {
   firstToggleableHookHarness,
   hookCanDirectToggle,
   hookIsOn,
+  activeHookDuplicateLabel,
   hookStatusLabel,
   hookTagKey,
   selectBatchHookTargets,
@@ -61,7 +62,7 @@ function matchesHookStatus(hook: HookRecord, harness: string, status: HookStatus
 function DuplicateBadge({ hook }: { hook: HookRecord }) {
   if (hook.duplicateStatus.status === "unique") return null
   if (hook.duplicateStatus.status === "active-duplicate") {
-    return <Badge variant="destructive" title={hook.duplicateStatus.detail}>Duplicate load</Badge>
+    return <Badge variant="destructive" title={hook.duplicateStatus.detail}>{activeHookDuplicateLabel(hook.duplicateStatus)}</Badge>
   }
   if (hook.duplicateStatus.status === "standby-duplicate") {
     return <Badge variant="secondary" title={hook.duplicateStatus.detail}>Duplicate, on standby</Badge>

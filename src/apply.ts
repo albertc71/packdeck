@@ -3604,7 +3604,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
 // Undo prepares the saved tree outside the marketplace. Its executable payload is compared to the output that today's
 // approvals permit, even when no ledger entry changed during the set. With managedOnly, which only recovery gives, a plugin
 // that saved switches it cannot read decide is left and named; Undo refuses instead, before it changes anything.
-export function refreshUndoPlugins(home: string, output: string, managedOnly = false, verified?: Map<string, string>, homes?: Homes, grokOverridesOut?: Map<string, GrokPluginOverrides>): string[] {
+export function refreshUndoPlugins(home: string, output: string, managedOnly = false, verified?: Map<string, string>, homes?: Homes, grokOverridesOut = new Map<string, GrokPluginOverrides>(), grokHooks?: Map<string, Buffer | null>): string[] {
   const plugins = path.join(output, "generated", "marketplace", "plugins");
   if (missingPlainly(plugins, output)) return [];
   const check = plainUnder(output);
@@ -3660,6 +3660,12 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     }
     const expected = new Map<string, Buffer>();
     if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected, undefined, undefined, home, undefined, switches, undefined, dedupe, grokOverridesOut, homes);
+    if (grokHooks && profile?.on && dedupe && [...dedupe.askHooks.values(), ...dedupe.omitHooks.values()].some((agents) => agents.has("grok"))) {
+      // Grok Build can read different hooks than Claude Code even when both get the same generated plugin.
+      const overrides = grokOverridesOut.get(slot.name);
+      const hooks = "hooks/hooks.json";
+      grokHooks.set(slot.name, overrides?.hooksJson !== undefined ? overrides.hooksJson : overrides?.extraFiles?.get(hooks) ?? expected.get(hooks) ?? null);
+    }
     const source = folderSource(folder);
     const record = source.read(PARTS_RECORD);
     let recorded = record === null;
@@ -3695,7 +3701,18 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     // Packdeck lays a plugin out for the agents switched on when it writes it, which need not be the ones on now. That excuses
     // its layout only: a hook left out now because an agent runs the person's own copy does not come back.
     const now = readPayload(filesSource(expected));
-    if (recorded && unexpectedPayload(readPayload(source), now, false, { layouts: "plugin", whole: now, idle: false }).length === 0) {
+    // Consent covers both forms of a command. Undo must still rewrite generated hook files when a current personal
+    // direct start requires a standby guard that is missing or still plain in the saved copy.
+    const sameHooks = (file: string) => {
+      const want = expected.get(file);
+      const saved = source.read(file);
+      return want === undefined ? saved === null : Buffer.isBuffer(saved) && want.equals(saved);
+    };
+    const needsStandby = Boolean(dedupe) && (
+      ([...dedupe!.askHooks.values()].some((agents) => agents.has("codex")) && !sameHooks(CODEX_HOOKS)) ||
+      ([...dedupe!.askHooks.values()].some((agents) => agents.has("claude")) && !sameHooks("hooks/hooks.json"))
+    );
+    if (recorded && !needsStandby && unexpectedPayload(readPayload(source), now, false, { layouts: "plugin", whole: now, idle: false }).length === 0) {
       verify(false);
       continue;
     }
