@@ -505,7 +505,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, highlighted,
           {item.icon}
           <div className="min-w-0 flex-1">
             <div className="truncate font-semibold">{item.title}</div>
-            <div className="truncate text-xs text-muted-foreground">{item.subtitle}</div>
+            <div className={`text-xs text-muted-foreground ${item.kind === "command" ? "line-clamp-2 [overflow-wrap:anywhere]" : "truncate"}`}>{item.subtitle}</div>
           </div>
           {item.badge ? <Badge variant="secondary" title={item.badgeTitle} className="shrink-0 text-xs">{item.badge}</Badge> : null}
         </button>
