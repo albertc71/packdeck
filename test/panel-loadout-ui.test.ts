@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 
 test("Loadout view stays hidden behind a default-off Settings switch and renders per-agent cost, profile deltas, and workspace badges when enabled", async (t) => {
@@ -291,4 +291,104 @@ test("Loadout view Antigravity tab matches a pack's Bash hook with run_command i
   assert.equal(profileActiveRow.getAttribute("data-testid"), "loadout-entry:hook:PreToolUse (run_command) · echo");
   assert.equal(profileActiveRow.getAttribute("data-resolution"), "active");
   assert.equal(installedBashRow.getAttribute("data-resolution"), "active");
+});
+
+// Intent: Loadout view marks a hook repeated with ~/ and its full home path as Duplicate and counts it in
+// the duplicate filter, while keeping a quoted tilde separate.
+test("Loadout view marks matching ~/ and full-path hooks Duplicate, counts them in Shadow / Dup, and leaves quoted tilde Active", { skip: process.platform === "win32" && "tests POSIX ~/ expansion" }, async (t) => {
+  const { dir, doc, nav, requests } = await setup(t, undefined, (root) => {
+    const homes = defaultHomes(root);
+    fs.mkdirSync(homes.claude, { recursive: true });
+    return { homes };
+  });
+  const bin = path.join(dir, "stand-in-bin");
+  for (const name of ["echo", "sh"]) writeExecutableStandIn(bin, name);
+  const restorePath = scopeExecutableSearch(bin);
+  const restoreHome = scopeHomeFolder(dir);
+  t.after(() => {
+    restoreHome();
+    restorePath();
+  });
+
+  const claudeDir = path.join(dir, ".claude");
+  fs.writeFileSync(
+    path.join(claudeDir, "settings.json"),
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: "sh ~/hooks/check.sh --strict" }] },
+          { matcher: "Write", hooks: [{ type: "command", command: `echo "${dir}/notes.txt"` }] },
+          { matcher: "Glob", hooks: [{ type: "command", command: "echo '~/literal'" }, { type: "command", command: `echo "${dir}/literal"` }] },
+        ],
+      },
+    }, null, 2),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(claudeDir, "settings.local.json"),
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: `sh "${dir}/hooks/check.sh" --strict` }] },
+        ],
+      },
+    }, null, 2),
+    "utf8",
+  );
+
+  const packDir = path.join(dir, "guard");
+  fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }), "utf8");
+  fs.writeFileSync(
+    path.join(packDir, "hooks", "hooks.json"),
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "echo ~/notes.txt" }] }],
+      },
+    }, null, 2),
+    "utf8",
+  );
+  const added = requests["packdeck.add"]({ source: packDir, folders: [] }) as { id: string };
+  const [libHook] = requests["packdeck.hooks.list"]({ sourceKind: "library" }).filter((h) => h.packId === added.id);
+  assert.ok(libHook?.approvalHash);
+  requests["packdeck.part.allow"]({ id: libHook.id, hash: libHook.approvalHash });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: added.id });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+  nav("settings");
+  await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
+  doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
+  await waitForDom(doc, "Loadout nav appears", () => Boolean(doc.querySelector('[data-focus-key="nav:loadout"]')));
+  nav("loadout");
+  await waitForDom(doc, "Claude Code tab renders", () => doc.querySelector('[data-testid="loadout-agent-tab:claude"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:claude"]')!.click();
+  await waitForDom(doc, "Claude Code panel renders all 6 hook rows", () =>
+    Boolean(doc.querySelector('[data-testid="loadout-agent-panel:claude"]')) &&
+    doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]').length === 6,
+  );
+
+  const hookRows = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]')];
+  assert.ok(doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("2 dup"));
+
+  const bashRows = hookRows().filter((row) => row.getAttribute("data-testid") === "loadout-entry:hook:PreToolUse (Bash) · sh");
+  assert.equal(bashRows.length, 2);
+  assert.equal(bashRows.find((r) => r.textContent?.includes("claude/settings.json"))?.getAttribute("data-resolution"), "active");
+  assert.equal(bashRows.find((r) => r.textContent?.includes("claude/settings.local.json"))?.getAttribute("data-resolution"), "duplicate");
+
+  const writeRows = hookRows().filter((row) => row.getAttribute("data-testid") === "loadout-entry:hook:PreToolUse (Write) · echo");
+  assert.equal(writeRows.length, 2);
+  assert.equal(writeRows.find((r) => r.textContent?.includes("claude/settings.json"))?.getAttribute("data-resolution"), "active");
+  assert.equal(writeRows.find((r) => r.textContent?.includes("profile:Work"))?.getAttribute("data-resolution"), "duplicate");
+
+  const globRows = hookRows().filter((row) => row.getAttribute("data-testid") === "loadout-entry:hook:PreToolUse (Glob) · echo");
+  assert.equal(globRows.length, 2);
+  assert.deepEqual(globRows.map((r) => r.getAttribute("data-resolution")), ["active", "active"]);
+
+  const dupFilter = [...doc.querySelectorAll("button")].find((btn) => btn.textContent?.trim() === "Shadow / Dup (2)");
+  assert.ok(dupFilter, "Shadow / Dup (2) filter button must render");
+  dupFilter.click();
+  await waitForDom(doc, "Shadow / Dup filter shows only the 2 duplicate rows", () => hookRows().length === 2);
+  assert.deepEqual(hookRows().map((r) => r.getAttribute("data-resolution")), ["duplicate", "duplicate"]);
 });
