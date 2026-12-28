@@ -192,6 +192,34 @@ test("Grok command delivery follows the terminal's selectors before and after Cl
   }
 });
 
+// The Plugins tab's rule: Grok loads the first folder that gives a plugin its name, and a folder by the first path to it.
+test("a profile's commands do not count on Grok while an earlier folder supplies its plugin", (t) => {
+  const { homes, engine, grok, slug, current } = notes(t);
+  const plugins = path.join(homes.grok, "plugins");
+  const active = () => {
+    const agents = engine.commands().find((c) => c.sourceKind === "library")!.activeHarnesses;
+    assert.deepEqual(current(), agents!.map((agent) => `${agent}:Notes:draft-notes`));
+    return agents;
+  };
+  const link = path.join(plugins, "a-link");
+  fs.symlinkSync(grok, link, "junction");
+  assert.deepEqual(active(), ["claude", "codex", "grok"], "a link beside it loads the same folder");
+  fs.unlinkSync(link);
+  const backup = path.join(plugins, "z-notes");
+  fs.cpSync(grok, backup, { recursive: true });
+  assert.deepEqual(active(), ["claude", "codex", "grok"], "a later copy loses its name");
+  const earlier = path.join(plugins, "backup-notes");
+  fs.renameSync(backup, earlier);
+  assert.deepEqual(active(), ["claude", "codex"]);
+  assert.equal(engine.nativePlugins().plugins.find((p) => p.agent === "grok" && p.pluginId === slug)!.state, "off");
+  engine.off("Notes");
+  const gains = () => engine.loadout().agents.filter((a) => a.profileImpacts.some((p) => p.deltaLoadedCount > 0)).map((a) => a.harness).sort();
+  assert.deepEqual(gains(), ["claude", "codex"]);
+  assert.ok(engine.loadout().warnings.some((w) => w.message === "Could not preview the commands in Notes"));
+  fs.rmSync(earlier, { recursive: true });
+  assert.deepEqual(gains(), ["claude", "codex", "grok"]);
+});
+
 test("Codex command activity uses its installed version before the marketplace and checks the selected skill", (t) => {
   const { homes, engine, slug, market, current } = notes(t);
   const cache = path.join(homes.codex, "plugins/cache/packdeck", slug);

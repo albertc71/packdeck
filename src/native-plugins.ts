@@ -2049,6 +2049,11 @@ function scanGrokPlugins(
   return results;
 }
 
+// Grok Build's user plugins in the order it loads them, for a view that needs only which of them it uses.
+export function grokPlugins(homes: Homes) {
+  return scanGrokPlugins(resolveHarnessHomes(homes), { version: 1, files: {}, takeovers: [] }, { warnings: [] });
+}
+
 // Never runs agy; reads only plugin metadata files in the Antigravity config folder.
 function scanAntigravityPlugins(
   geminiHome: string,
