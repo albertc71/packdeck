@@ -71,10 +71,10 @@ On Windows and macOS the app window opens on screen while it records. Keep it vi
 
 Packdeck's design system is built from [shadcn/ui](https://ui.shadcn.com/docs): its components are copied into `src/ui` and styled with Packdeck's own colours. `components.json` sets the Base UI style (`base-nova`), the zinc base colour, CSS variables, lucide icons and the `@/` alias for `src/ui`. Everything it needs (React, Base UI, Tailwind and the `shadcn` command, pinned at 4.24.1) is a devDependency: esbuild and the Tailwind CLI bundle it into plain files, so the installer packs no packages: `dist` and the isolated worker resources, plus the repository's `LICENSE` and `THIRD_PARTY_NOTICES.md` beside the app.
 
-- `src/ui/components/ui` holds the copied components. They are changed for Packdeck: Alert has `warning` and `info` variants; Badge has `brand`, `success` and `warning`; Switch is green when on; Input and Textarea keep 14 px text at every width; and the Sidebar never turns into a phone sheet. It stays in the window at the 760 px minimum and collapses to an icon rail (<kbd>Ctrl</kbd>+<kbd>B</kbd> in the gallery).
-- `src/ui/components` holds Packdeck's own pieces built from them, such as `PackdeckBrand`, the sidebar header that shows only the logo in the icon rail.
-- `src/ui/styles/globals.css` holds the colours, the bundled Geist font and 13 px body text.
-- `src/panel` holds the panel's screens (Home with the first minute and each profile's page, Library, the panel beside its list, the Ctrl+K Command Palette, the Ctrl+J Ask Packdeck dock, Settings, the notices, the empty views and Create). They are React components that import only from `src/ui`. In the panel the sidebar follows the window: it collapses to the icon rail at 900 px wide and below, and <kbd>Ctrl</kbd>+<kbd>B</kbd> is left to the page.
+- `src/ui/components/ui` holds the copied components. They are changed for Packdeck: Alert has `warning` and `info` variants; Badge has `brand`, `success` and `warning`; Switch is 36 by 22 px with three looks (on is filled green, `idle` is an outline with its knob on the right for something allowed but not active, and off is the same outline with its knob on the left); Input and Textarea keep 14 px text at every width; and the Sidebar is 76 px wide with a name under each icon (`SidebarMenuName`) and never turns into a phone sheet. It stays in the window at the 760 px minimum and collapses to an icon rail (<kbd>Ctrl</kbd>+<kbd>B</kbd> in the gallery).
+- `src/ui/components` holds Packdeck's own pieces built from them, such as `PackdeckBrand`, whose name only a screen reader says in the sidebar.
+- `src/ui/styles/globals.css` holds the colours, the corner and text sizes, thin scroll bars, the bundled Geist font and 13 px body text.
+- `src/panel` holds the panel's screens (Home with the first minute and each profile's page, Library, the panel beside its list, the Ctrl+K Command Palette, the Ctrl+J Ask Packdeck dock, Settings, the notices, the empty views and Create). The open page is one rounded sheet on the window's ground. They are React components that import only from `src/ui`. In the panel the sidebar follows the window: it collapses to the icon rail at 900 px wide and below, where the panel beside the Library's list lies over the list instead, and <kbd>Ctrl</kbd>+<kbd>B</kbd> is left to the page.
 - `src/ui/gallery` is a page that shows every component in the light theme beside the dark one. `npm run gallery` builds it into `dist-gallery` and opens it. It is never packaged.
 
 ### Add a component
@@ -94,15 +94,19 @@ Write the colour names as Tailwind classes, such as `bg-background`, `text-muted
 | --- | --- |
 | `background`, `foreground`, `surface`, `card`, `popover`, `muted`, `accent`, `border`, `input`, `ring` | shadcn's surfaces, text and lines |
 | `primary`, `secondary`, `destructive`, `destructive-foreground` | shadcn's buttons and errors; `destructive-foreground` is error text on a tinted fill |
-| `sidebar`, `sidebar-foreground`, `sidebar-primary`, `sidebar-accent`, `sidebar-border` | the sidebar |
-| `brand`, `brand-soft`, `brand-border`, `brand-foreground` | Packdeck's indigo: the current item, information and reload hints |
+| `sidebar`, `sidebar-foreground`, `sidebar-primary`, `sidebar-accent`, `sidebar-border` | the window's ground and the sidebar on it |
+| `control` | the fill of a quiet button or a field; a tinted part sets it to `background`, so they still show there |
+| `brand`, `brand-soft`, `brand-border`, `brand-foreground` | Packdeck's indigo: information and reload hints |
+| `brand-button`, `brand-button-hover` | the one filled button of a view |
 | `success`, `success-soft`, `success-border`, `success-foreground` | something on or up to date |
 | `warning`, `warning-soft`, `warning-border`, `warning-foreground` | clashes and other warnings |
-| `switch`, `switch-off`, `switch-thumb`, `switch-thumb-off` | the switch track and thumb |
+| `switch`, `switch-off`, `switch-thumb` | the switch: its fill when on, its outline and knob otherwise, and its knob when on |
+| `deck-raised`, `raise` | a profile on Home that is on: its fill and its shadow |
+| `scrollbar` | the scroll bars |
 
 The `-soft` names are fills, the `-border` names are outlines, and the `-foreground` names are text on those fills.
 
-Body text is 13 px. Text is set in Geist (Latin and Latin Extended, about 46 KB, under the SIL Open Font License) so Linux does not fall back to a wider font. The packaged app carries it in `dist/panel/fonts`. Code is set in the system's monospace font.
+Home, a profile's page, the Library and the panel beside it are set in 22, 16, 14, 13 and 12 px, at weight 400 or 560. Corners are 8 px on controls, 12 px on cards and the page's sheet, and 16 px on dialogs. Body text is 13 px. Text is set in Geist (Latin and Latin Extended, about 46 KB, under the SIL Open Font License) so Linux does not fall back to a wider font. The packaged app carries it in `dist/panel/fonts`. Code is set in the system's monospace font.
 
 ### Build
 

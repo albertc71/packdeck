@@ -42,13 +42,13 @@ export function ContentsSummary({
   }
 
   return (
-    <section className="overflow-hidden rounded-lg border bg-surface/40" data-testid={`contents:${focusKey}`}>
+    <section className="overflow-hidden rounded-lg bg-background" data-testid={`contents:${focusKey}`}>
       <button
         type="button"
         aria-expanded={open}
         data-focus-key={focusKey}
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left text-xs hover:bg-surface/80"
+        className="flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left text-xs hover:bg-accent"
       >
         {open ? <ChevronDownIcon className="size-3.5 text-muted-foreground" /> : <ChevronRightIcon className="size-3.5 text-muted-foreground" />}
         <span className="font-semibold">{label}</span>
@@ -71,9 +71,9 @@ export function ContentsSummary({
       </button>
 
       {open ? (
-        <div className="flex flex-col gap-2 border-t bg-background p-3 text-xs">
+        <div className="flex flex-col gap-2 p-3 pt-1 text-xs">
           {partsError ? (
-            <div className="rounded border border-warning-border bg-warning-soft/60 px-2.5 py-1.5 text-warning-foreground">
+            <div className="rounded-lg bg-warning-soft px-2.5 py-1.5 text-warning-foreground">
               Part status unavailable: {partsError}
             </div>
           ) : null}

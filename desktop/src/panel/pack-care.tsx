@@ -64,17 +64,17 @@ export function PackHeading({ packId, size, kind }: { packId: string; size: numb
     skills && care?.sw.systemCount ? `${care.sw.systemCount} system kept on` : "",
   ].filter(Boolean).join(" · ")
   return (
-    <div className="flex h-full items-center gap-2.5 border-b px-1 pt-3">
+    <div className="flex h-full items-center gap-2.5 pt-3">
       {packId.startsWith("installed:") ? <HarnessIcon packId={packId} className="size-[18px] shrink-0" /> : <LibraryIcon className="size-[18px] shrink-0 text-muted-foreground" />}
       <div className="min-w-0 flex-1">
-        <h2 tabIndex={-1} data-pack-heading={packId} title={title} className="truncate text-sm leading-5 font-[650] outline-none">{title}</h2>
+        <h2 tabIndex={-1} data-pack-heading={packId} title={title} className="truncate text-sm leading-5 font-semibold outline-none">{title}</h2>
         <p title={pack && (skills || !info) ? `${sub} · ${pack.source}` : sub} className="truncate text-[13px] leading-[18px] text-muted-foreground">{sub}</p>
       </div>
       {pack && care ? (
         <>
           {care.updatable || care.remove || joining.length ? (
             <DropdownMenu>
-              <DropdownMenuTrigger render={<Button variant="ghost" size="icon" className="size-8 rounded-lg" aria-label={`More for ${care.title}`} title={`More for ${care.title}`} data-focus-key={`pack-menu:${packId}`} />}><EllipsisIcon /></DropdownMenuTrigger>
+              <DropdownMenuTrigger render={<Button variant="ghost" size="icon" aria-label={`More for ${care.title}`} title={`More for ${care.title}`} data-focus-key={`pack-menu:${packId}`} />}><EllipsisIcon /></DropdownMenuTrigger>
               <DropdownMenuContent align="end" className={MENU}>
                 {care.updatable ? <DropdownMenuItem className={MENU_ITEM} disabled={care.busy} title={care.updates ? undefined : UPDATES_OFF} onClick={care.update}>{care.updates ? "Update pack" : "Enable pack updates"}</DropdownMenuItem> : null}
                 {joining.map((profile) => care.holds(profile)

@@ -11,10 +11,10 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
 import { hookTitle, omissionFor, omissionReason } from "./hub-shared"
-import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
+import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, PAGE, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { agentList, count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile, type SkillOmission } from "./model"
 import { acting, useDescription, usePanel } from "./panel-state"
-import { PanelSwitch, switchLabel } from "./parts"
+import { PanelSwitch, StateWord, switchLabel } from "./parts"
 
 type RowMenu = Array<{ label: string; run: () => void; focusKey?: string }>
 
@@ -90,15 +90,15 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
   const empty = !p.members.length
 
   return (
-    <div className="mx-auto w-full max-w-[900px] px-8 pt-[26px] pb-[84px] max-[700px]:px-4 max-[700px]:pt-5" data-testid="profile-page">
-      <Button variant="ghost" className={`${QUIET} mb-2.5 -ml-1 gap-1`} data-focus-key="profile-back" onClick={() => actions.go("profiles")}><ChevronLeftIcon />Home</Button>
-      <div className="mb-[22px] flex flex-wrap items-start gap-3">
+    <div className={`relative ${PAGE}`} data-testid="profile-page">
+      <Button variant="ghost" className={`${QUIET} absolute top-[3px] -ml-1.5 h-6 gap-0.5 py-0 pr-1.5 pl-0 text-[13px] font-normal max-[900px]:top-0`} data-focus-key="profile-back" onClick={() => actions.go("profiles")}><ChevronLeftIcon />Home</Button>
+      <div className="mb-[22px] flex min-h-[50px] items-start gap-3">
         <div className="min-w-0 flex-1">
           <ScreenHeading className="text-2xl">{p.name}</ScreenHeading>
-          <p className="mt-[5px] text-muted-foreground">{p.on ? reached.length ? `On in ${count(reached.length, "agent")}` : "On" : "Off"}</p>
+          <p className="mt-[3px] text-muted-foreground">{p.on ? reached.length ? `On in ${count(reached.length, "agent")}` : "On" : "Off"}</p>
         </div>
         <DropdownMenu onOpenChange={menu.onOpenChange}>
-          <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="ghost" size="icon-lg" className="rounded-[9px] text-muted-foreground" aria-label="More for this profile" data-focus-key="profile-more" />}><EllipsisIcon /></DropdownMenuTrigger>
+          <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="ghost" size="icon" className="text-muted-foreground" aria-label="More for this profile" data-focus-key="profile-more" />}><EllipsisIcon /></DropdownMenuTrigger>
           <DropdownMenuContent align="end" sideOffset={6} finalFocus={menu.finalFocus} className={MENU}>
             <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("rename") }}><PencilIcon />Rename</DropdownMenuItem>
             <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("duplicate") }}><CopyIcon />Duplicate</DropdownMenuItem>
@@ -108,11 +108,11 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
             <DropdownMenuItem className={MENU_ITEM} variant="destructive" disabled={busy} onClick={() => { set({ error: "" }); setAction("delete") }}><Trash2Icon />Delete</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
-        <span className="flex pt-1"><PanelSwitch size="lg" checked={p.on} label={`Turn ${p.on ? "off" : "on"} ${p.name}`} focusKey={`profile-switch:${p.name}`} disabled={busy} onChange={() => actions.toggleProfile(p.name, !p.on)} /></span>
+        <span className="flex pt-1.5"><PanelSwitch checked={p.on} label={`Turn ${p.on ? "off" : "on"} ${p.name}`} focusKey={`profile-switch:${p.name}`} disabled={busy} onChange={() => actions.toggleProfile(p.name, !p.on)} /></span>
       </div>
       {partsError ? <Refusal>{partsError}</Refusal> : null}
       {empty ? (
-        <div className="rounded-xl border border-dashed px-5 py-9 text-center">
+        <div className="rounded-xl bg-muted px-5 py-9 text-center [--control:var(--background)]">
           <p className="font-medium">No skills in this profile yet</p>
           <p className="mt-1 text-[13px] text-muted-foreground">{packs.length ? "Pick them from your library." : "Add a pack someone shared, or look for the skills your agents have."}</p>
           <div className="mt-4 flex flex-wrap justify-center gap-2">
@@ -125,7 +125,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
           </div>
         </div>
       ) : (
-        <ul aria-label={`In ${p.name}`} className="list-none border-t p-0">
+        <ul aria-label={`In ${p.name}`} className="-mx-2.5 list-none p-0">
           {all.skills.map((skill) => {
             const item = catalog.find((entry) => entry.packId === skill.packId && entry.name === skill.name && (!skill.relativePath || entry.relativePath === skill.relativePath))
             return (
@@ -136,19 +136,19 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
           })}
           {all.hooks.map((hook) => {
             const name = hook.name ?? hook.id
-            return <CodeRow key={hook.id} name={hookTitle(hook)} detail={`Hook, runs on ${hook.event}`} part={partFor(hook.id)} status={hook.approvalStatus} clash={clashIn("hook", ...hookNames(hook))}
+            return <CodeRow key={hook.id} off={!p.on} name={hookTitle(hook)} detail={`Hook, runs on ${hook.event}`} part={partFor(hook.id)} status={hook.approvalStatus} clash={clashIn("hook", ...hookNames(hook))}
               onOpen={() => actions.openHookInspector(hook.id)} menu={menuFor(hook.packId, "hook", named(hook.id, name))} />
           })}
           {all.servers.map((server) => (
-            <CodeRow key={server.id} name={server.name} detail="Tool server, starts a program your agents can call" part={partFor(server.id)} status={server.approvalStatus} clash={clashIn("mcp", server.name)}
+            <CodeRow key={server.id} off={!p.on} name={server.name} detail="Tool server, starts a program your agents can call" part={partFor(server.id)} status={server.approvalStatus} clash={clashIn("mcp", server.name)}
               onOpen={() => actions.openMcpInspector(server.id)} menu={menuFor(server.packId, "mcp", named(server.id, server.name))} />
           ))}
           {all.subagents.map((agent) => (
-            <ItemRow key={agent.id} name={agent.name} detail={agent.description || "Subagent"} clash={clashIn("agent", agent.name)} onOpen={() => actions.openAgentInspector(agent.id)}
+            <ItemRow key={agent.id} active={p.on} name={agent.name} detail={agent.description || "Subagent"} clash={clashIn("agent", agent.name)} onOpen={() => actions.openAgentInspector(agent.id)}
               menu={menuFor(agent.packId, "agent", named(agent.id, agent.name))}><Kind>Subagent</Kind></ItemRow>
           ))}
           {all.commands.map((command) => (
-            <ItemRow key={command.id} name={`/${command.name}`} detail={command.description || "Command"} clash={clashIn("command", command.name)} onOpen={() => actions.openCommandInspector(command.id)}
+            <ItemRow key={command.id} active={p.on} name={`/${command.name}`} detail={command.description || "Command"} clash={clashIn("command", command.name)} onOpen={() => actions.openCommandInspector(command.id)}
               menu={menuFor(command.packId, "command", named(command.id, command.name))}><Kind>Command</Kind></ItemRow>
           ))}
           {bare.map((m) => <ItemRow key={`bare:${m.packId}`} name={packTitle(packFor(m.packId)!)} detail="Whole pack. It has nothing a profile can turn on." menu={packMenu(m.packId)}><Kind>Pack</Kind></ItemRow>)}
@@ -163,20 +163,20 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
                 detail={<>Packdeck could not open <span className="font-mono">{item.path}</span> ({reason}). Its skills&apos; names stay taken until the folder opens.</>}
                 menu={packMenu(item.packId)}
               >
-                <Badge variant="warning" className="h-6 px-2.5">Can&apos;t open folder</Badge>
+                <StateWord tone="warn">Can&apos;t open folder</StateWord>
               </ItemRow>
             )
           })}
           {lost.map((m, index) => {
             const label = m.memberName ?? m.skillName ?? m.memberId ?? m.packId
             return <ItemRow key={`lost:${index}`} name={m.kind === "command" ? `/${label}` : label} detail={`From ${packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}, no longer in your library`}
-              menu={[{ label: `Remove from ${p.name}`, run: remove(m), focusKey: `member-remove:${p.name}:${m.packId}:${m.skillName ?? m.memberId ?? ""}` }]}><Badge variant="warning">Unavailable</Badge></ItemRow>
+              menu={[{ label: `Remove from ${p.name}`, run: remove(m), focusKey: `member-remove:${p.name}:${m.packId}:${m.skillName ?? m.memberId ?? ""}` }]}><StateWord tone="warn">Unavailable</StateWord></ItemRow>
           })}
           {gone.map((item) => {
             const pack = packFor(item.packId)
             return (
               <ItemRow key={`gone:${item.packId}\n${item.name}`} name={item.name} detail={`Gone from ${pack ? packTitle(pack) : item.packId}, name still taken`} menu={[]}>
-                <Badge variant="warning" className="h-6 px-2.5">Name taken</Badge>
+                <StateWord tone="warn">Name taken</StateWord>
                 <Button variant="outline" className={SMALL} disabled={busy} aria-label={`Remove ${item.name} from ${p.name}`} data-focus-key={`member-remove:${p.name}:${item.packId}:${item.name}`} onClick={remove({ packId: item.packId, skillName: item.name })}>Remove</Button>
               </ItemRow>
             )
@@ -192,25 +192,26 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
 
 const Kind = ({ children }: { children: string }) => <span className="shrink-0 text-[13px] text-muted-foreground">{children}</span>
 
-function ItemRow({ name, detail, wrapDetail, clash, omission, onOpen, focusKey, menu, children }: { name: string; detail?: React.ReactNode; wrapDetail?: boolean; clash?: string; omission?: SkillOmission; onOpen?: () => void; focusKey?: string; menu: RowMenu; children?: React.ReactNode }) {
+// `active`: the agents can use it now. The name of one they cannot is lighter, as in the Library.
+function ItemRow({ name, active = false, detail, wrapDetail, clash, omission, onOpen, focusKey, menu, children }: { name: string; active?: boolean; detail?: React.ReactNode; wrapDetail?: boolean; clash?: string; omission?: SkillOmission; onOpen?: () => void; focusKey?: string; menu: RowMenu; children?: React.ReactNode }) {
   const { state } = usePanel()
   const words = (
     <>
-      <span className="flex items-center gap-2"><span className="truncate font-semibold">{name}</span>{clash ? <Badge variant="warning">{clash}</Badge> : null}</span>
+      <span className="flex items-center gap-2.5"><span className={`truncate ${active ? "font-semibold" : "text-muted-foreground"}`}>{name}</span>{clash ? <StateWord tone="warn">{clash}</StateWord> : null}</span>
       <span className={`block text-[13px] text-muted-foreground ${wrapDetail ? "whitespace-normal [overflow-wrap:anywhere]" : "truncate"}`}>{detail}</span>
       {omission ? (
         <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-          <Badge variant="warning" className="h-auto max-w-full whitespace-normal">{omission.all ? "Left out" : `Left out for ${agentList(omission.missing)}`}</Badge>
+          <span className="text-warning-foreground">{omission.all ? "Left out" : `Left out for ${agentList(omission.missing)}`}</span>
           {omissionReason(omission)}
         </span>
       ) : null}
     </>
   )
   return (
-    <li className="relative flex min-h-14 items-center gap-3.5 border-b px-1 py-2 hover:bg-surface">
+    <li className="relative flex min-h-[52px] items-center gap-3.5 rounded-lg px-2.5 py-1.5 transition-colors duration-120 hover:bg-muted hover:[--control:var(--background)]">
       {onOpen ? (
         <button type="button" data-focus-key={focusKey} onClick={onOpen} title={name}
-          className="min-w-0 flex-1 text-left outline-none after:absolute after:inset-0 focus-visible:after:rounded-lg focus-visible:after:ring-3 focus-visible:after:ring-ring/50">{words}</button>
+          className="min-w-0 flex-1 cursor-pointer text-left outline-none after:absolute after:inset-0 after:rounded-lg focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring">{words}</button>
       ) : <div className="min-w-0 flex-1">{words}</div>}
       <div className="relative z-[1] flex shrink-0 items-center gap-3">
         {children}
@@ -233,25 +234,26 @@ function SkillRow({ name, packId, relativePath, studioKey, item, focusKey, clash
   const { reached } = agentReach(agents)
   const isOn = Boolean(item?.isOn)
   const kept = item?.installed && keptByLink(item.installed)
+  const idle = !item?.installed && Boolean(off || omission?.all)
   return (
-    <ItemRow name={name} detail={description} clash={clash} omission={omission} focusKey={focusKey} menu={menu} onOpen={() => actions.openReader(packId, name, relativePath, undefined, studioKey)}>
+    <ItemRow name={name} active={isOn && !idle} detail={description} clash={clash} omission={omission} focusKey={focusKey} menu={menu} onOpen={() => actions.openReader(packId, name, relativePath, undefined, studioKey)}>
       {!omission?.all ? <span className="flex w-[90px] justify-end max-[560px]:hidden"><AgentStack agents={omission ? reached.filter((agent) => !omission.missing.includes(agent.id)) : reached} off={off} has={has} /></span> : null}
       {item && (item.canToggle || !item.installed || kept) ? (
-        <PanelSwitch size="md" checked={isOn} allowedOnly={(off || omission?.all) && isOn && !item.installed} label={kept ? `Turn off ${name}. ${kept.detail}` : switchLabel(`Turn ${isOn ? "off" : "on"} ${name}`, item.copies, item.packId, item.reach)} focusKey={`profile-skill-switch:${item.key}`} disabled={state.busy}
+        <PanelSwitch checked={isOn} allowedOnly={isOn && idle} label={kept ? `Turn off ${name}. ${kept.detail}` : switchLabel(`Turn ${isOn ? "off" : "on"} ${name}`, item.copies, item.packId, item.reach)} focusKey={`profile-skill-switch:${item.key}`} disabled={state.busy}
           onChange={() => (item.installed ? actions.toggleInstalled(item.packId, item.installed.relativePath, !isOn) : actions.toggleSkill(item.packId, item.name, item.relativePath))} />
       ) : null}
     </ItemRow>
   )
 }
 
-function CodeRow({ name, detail, part, status, clash, onOpen, menu }: { name: string; detail: string; part?: PartItem; status?: string; clash?: string; onOpen: () => void; menu: RowMenu }) {
+function CodeRow({ name, off, detail, part, status, clash, onOpen, menu }: { name: string; off: boolean; detail: string; part?: PartItem; status?: string; clash?: string; onOpen: () => void; menu: RowMenu }) {
   const now = part?.status ?? status
   const waits = now === "needs-yes" || now === "changed"
   return (
-    <ItemRow name={name} detail={part?.refused ?? detail} clash={clash} onOpen={onOpen} menu={menu}>
-      {now === "refused" ? <Badge variant="destructive" className="h-6 px-2.5">Refused</Badge>
-        : waits ? <><Badge variant="warning" className="h-6 px-2.5">{now === "changed" ? "Changed" : "Needs your yes"}</Badge><Button variant="outline" className={SMALL} aria-label={`Review ${name}`} onClick={onOpen}>Review</Button></>
-        : now === "allowed" ? <Badge variant="success" className="h-6 px-2.5">Allowed</Badge> : null}
+    <ItemRow name={name} active={!off && now === "allowed"} detail={part?.refused ?? detail} clash={clash} onOpen={onOpen} menu={menu}>
+      {now === "refused" ? <StateWord tone="bad">Refused</StateWord>
+        : waits ? <><StateWord tone="warn">{now === "changed" ? "Changed" : "Needs your yes"}</StateWord><Button variant="outline" className={SMALL} aria-label={`Review ${name}`} onClick={onOpen}>Review</Button></>
+        : now === "allowed" ? <StateWord tone="ok">Allowed</StateWord> : null}
     </ItemRow>
   )
 }
@@ -266,7 +268,7 @@ function AddSkills({ profile: p, lead }: { profile: Profile; lead?: boolean }) {
       <Popover.Trigger render={<Button variant={lead ? "brand" : "outline"} className={MEDIUM} data-focus-key="profile-add-skills" />}><PlusIcon data-icon="inline-start" />Add skills</Popover.Trigger>
       <Popover.Portal>
         <Popover.Positioner sideOffset={6} align="start" className="z-50">
-          <Popover.Popup aria-label="Add skills to profile" className="flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-xl border bg-popover p-3 text-sm text-popover-foreground shadow-md outline-none">
+          <Popover.Popup aria-label="Add skills to profile" className="flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 rounded-xl bg-popover p-3 text-sm text-popover-foreground shadow-md ring-1 ring-foreground/10 outline-none">
             <NativeSelect aria-label="Pack to add from" value={picked?.id ?? ""} onChange={(event) => setPicker(event.target.value)}>
               <NativeSelectOption value="">Choose a pack</NativeSelectOption>
               {available.map((pack) => <NativeSelectOption key={pack.id} value={pack.id}>{packTitle(pack)}</NativeSelectOption>)}
@@ -306,9 +308,9 @@ function Folders({ profile: p }: { profile: Profile }) {
         <p>Pick a folder, then run <b className="font-semibold text-foreground">packdeck use</b> there to switch to {p.name}. Nothing is written in the folder.</p>
         {bindingsError ? <Refusal>{bindingsError}</Refusal> : null}
         {bound.length ? (
-          <ul className="list-none divide-y rounded-[9px] border p-0" aria-label={`Bound folders for ${p.name}`}>
+          <ul className="list-none p-0" aria-label={`Bound folders for ${p.name}`}>
             {bound.map((binding) => (
-              <li key={binding.directory} className="flex items-center gap-2 py-1 pr-1 pl-3">
+              <li key={binding.directory} className="flex items-center gap-2">
                 <FolderIcon className="size-4 shrink-0" />
                 <span className="min-w-0 flex-1 text-foreground [overflow-wrap:anywhere]">{binding.directory}</span>
                 {!binding.exists ? <Badge variant="warning">Missing folder</Badge> : null}
@@ -319,7 +321,7 @@ function Folders({ profile: p }: { profile: Profile }) {
           </ul>
         ) : null}
         <form className="flex flex-wrap items-center gap-2" onSubmit={bind}>
-          <Input className="h-8 flex-[1_1_220px] text-[13px]" placeholder="/path/to/project" aria-label={`Directory to bind to ${p.name}`} value={folder} onChange={(event) => setFolder(event.target.value)} />
+          <Input className="h-[30px] flex-[1_1_220px] text-[13px]" placeholder="/path/to/project" aria-label={`Directory to bind to ${p.name}`} value={folder} onChange={(event) => setFolder(event.target.value)} />
           {window.packdeckPickDirectory ? (
             <Button type="button" variant="outline" className={SMALL} disabled={busy}
               onClick={() => void window.packdeckPickDirectory?.(folder).then((picked) => { if (picked) setFolder(picked) }).catch((error) => set({ error: error instanceof Error ? error.message : String(error) }))}>
@@ -356,7 +358,7 @@ function ActionSheet({ profile: p, action, onClose }: { profile: Profile; action
     <Sheet title={action === "delete" ? `Delete ${p.name}?` : action === "rename" ? `Rename ${p.name}` : `Duplicate ${p.name}`} busy={acting(state)} onClose={onClose}
       description={action === "delete" ? `Its packs remain in the library.${bound ? ` ${count(bound, "folder binding")} will be removed.` : ""}` : undefined}>
       <form onSubmit={submit}>
-        {action !== "delete" ? <Input autoFocus className="mt-3.5 h-[38px] rounded-[9px] px-3" aria-label={action === "rename" ? "New profile name" : "Name of copy"} value={name} onChange={(event) => setName(event.target.value)} /> : null}
+        {action !== "delete" ? <Input autoFocus className="mt-3.5 h-9" aria-label={action === "rename" ? "New profile name" : "Name of copy"} value={name} onChange={(event) => setName(event.target.value)} /> : null}
         {blocked ? <p className="mt-3 text-[13px] text-muted-foreground">Turn this profile off first; this action does not change agent settings.</p> : null}
         {state.error ? <Refusal>{state.error}</Refusal> : null}
         <SheetEnd>

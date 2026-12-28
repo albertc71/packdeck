@@ -22,13 +22,13 @@ export function PanelShell({ name, children }: { name: string; children: React.R
   const refused = state.refusedChange && state.refusedChange.reader === state.reader ? state.refusedChange.reason : ""
   return (
     <>
-      <div className="flex items-start gap-2 pt-4 pr-3 pb-1 pl-[18px]">
-        <h2 id="item-panel-name" title={name} className="mt-0.5 line-clamp-2 min-w-0 flex-1 text-lg leading-7 font-[650] tracking-[-.01em] [overflow-wrap:anywhere]">{name}</h2>
-        <Button variant="ghost" size="icon" className="size-8 shrink-0 rounded-lg" aria-label="Close panel" data-focus-key="close-inspector" onClick={actions.closeReader}><XIcon /></Button>
+      <div className="flex items-start gap-2 pt-[18px] pr-4 pb-1 pl-[22px] group-data-over/panel:pl-8">
+        <h2 id="item-panel-name" title={name} className="mt-1 line-clamp-2 min-w-0 flex-1 text-lg font-semibold [overflow-wrap:anywhere]">{name}</h2>
+        <Button variant="ghost" size="icon" className="shrink-0 text-muted-foreground" aria-label="Close panel" data-focus-key="close-inspector" onClick={actions.closeReader}><XIcon /></Button>
       </div>
-      <div className="doc-scroll min-h-0 flex-1 overflow-auto px-[18px] pb-6">{children}</div>
+      <div className="doc-scroll min-h-0 flex-1 overflow-auto px-[22px] pb-6 group-data-over/panel:pl-8">{children}</div>
       {/* Below the part that scrolls, so no switch moves under the pointer when the reason appears. */}
-      {refused ? <div data-testid="panel-refusal" className="max-h-[35vh] shrink-0 overflow-auto border-t px-[18px] pb-3.5"><Refusal>{refused}</Refusal></div> : null}
+      {refused ? <div data-testid="panel-refusal" className="max-h-[35vh] shrink-0 overflow-auto px-[22px] pb-3.5 group-data-over/panel:pl-8"><Refusal>{refused}</Refusal></div> : null}
     </>
   )
 }
@@ -44,15 +44,15 @@ export function Missing({ name, what }: { name: string; what: string }) {
 
 export const Said = ({ children }: { children: React.ReactNode }) => <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{children}</p>
 
-const BOX = { plain: "bg-secondary", ok: "bg-success-soft", warn: "bg-warning-soft text-warning-foreground", bad: "bg-destructive/10 text-destructive-foreground" }
-export type Tone = keyof typeof BOX
+const TONE = { plain: "font-normal", ok: "", warn: "text-warning-foreground", bad: "text-destructive-foreground" }
+export type Tone = keyof typeof TONE
 
 export function StateBox({ title, detail, tone = "plain", testId, children }: { title: React.ReactNode; detail?: React.ReactNode; tone?: Tone; testId?: string; children?: React.ReactNode }) {
   return (
-    <div data-testid={testId} className={`mt-3.5 flex items-center gap-3 rounded-xl px-3.5 py-3 ${BOX[tone]}`}>
+    <div data-testid={testId} className="mt-4 flex items-center gap-3">
       <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-        <b className="block text-sm font-semibold">{title}</b>
-        {detail ? <span className={`block text-[13px] ${tone === "plain" || tone === "ok" ? "text-muted-foreground" : ""}`}>{detail}</span> : null}
+        <b className={`block text-sm ${TONE[tone]}`}>{title}</b>
+        {detail ? <span className="block text-[13px] text-muted-foreground">{detail}</span> : null}
       </div>
       {children}
     </div>
@@ -67,16 +67,16 @@ export function Part({ id, title, note, children }: { id: string; title: string;
   const shown = open.includes(id)
   const body = React.useId()
   return (
-    <section data-part={id} className="border-t first-of-type:mt-4">
+    <section data-part={id} className="-mx-2 first-of-type:mt-4">
       <h3>
         <button type="button" aria-expanded={shown} aria-controls={shown ? body : undefined} data-focus-key={`part:${id}`} onClick={() => toggle(id)}
-          className="flex min-h-11 w-full items-center gap-2 rounded-lg text-left text-sm font-medium outline-none hover:text-brand-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand">
+          className="flex min-h-[38px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-left text-sm transition-colors duration-120 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
           <span className="min-w-0 flex-1">{title}</span>
-          {note ? <span className="max-w-[55%] shrink-0 truncate text-[13px] font-normal text-muted-foreground">{note}</span> : null}
-          <ChevronRightIcon aria-hidden="true" className={`size-4 shrink-0 text-muted-foreground transition-transform duration-150 ${shown ? "rotate-90" : ""}`} />
+          {note ? <span className="max-w-[55%] shrink-0 truncate text-[13px] text-muted-foreground">{note}</span> : null}
+          <ChevronRightIcon aria-hidden="true" className={`size-[15px] shrink-0 text-muted-foreground transition-transform duration-150 ${shown ? "rotate-90" : ""}`} />
         </button>
       </h3>
-      {shown ? <div id={body} className="grid grid-cols-[minmax(0,1fr)] gap-2.5 pb-4 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{children}</div> : null}
+      {shown ? <div id={body} className="grid grid-cols-[minmax(0,1fr)] gap-2.5 px-2 pt-1 pb-4 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{children}</div> : null}
     </section>
   )
 }
@@ -121,7 +121,7 @@ export function CopyButton({ text, label = "Copy", disabled }: { text: string | 
 }
 
 export function Code({ children, testId, tall }: { children: string; testId?: string; tall?: boolean }) {
-  return <pre data-testid={testId} className={`rounded-lg bg-secondary px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground ${tall ? "break-all" : "max-h-72 overflow-auto [overflow-wrap:anywhere]"}`}>{children}</pre>
+  return <pre data-testid={testId} className={`rounded-lg bg-background px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground ${tall ? "break-all" : "max-h-72 overflow-auto [overflow-wrap:anywhere]"}`}>{children}</pre>
 }
 
 // A file read for the panel: its text once it is here, why it could not be read, or that it is on its way.
@@ -140,7 +140,7 @@ const seen = (text: string) => text.replace(/(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}
 export function RunsExactly({ what, text }: { what: string; text: string }) {
   return (
     <div className="mt-3.5 grid grid-cols-[minmax(0,1fr)] gap-1.5">
-      <h3 className="text-[13px] font-medium">{what}</h3>
+      <h3 className="text-[13px] text-muted-foreground">{what}</h3>
       <Code testId="runs-exactly" tall>{seen(text)}</Code>
     </div>
   )
@@ -217,7 +217,7 @@ export function AgentsPart({ lines, everyAgent, note, children }: { lines: Agent
         ))}
         {without.map((agent) => (
           <li key={agent.id} className="flex min-h-9 items-center gap-2.5">
-            <HarnessIcon harness={agent.id} className="size-[18px] shrink-0 opacity-35 grayscale" />
+            <HarnessIcon harness={agent.id} className="size-[18px] shrink-0 opacity-40 grayscale" />
             <span className="min-w-0 flex-1 text-sm">{agent.display}</span>
             <span>Not there</span>
           </li>
@@ -285,7 +285,7 @@ function Tags({ tagKey }: { tagKey: string }) {
             <li key={tag}>
               <Badge variant="outline" className={`h-7 max-w-full gap-1.5 pr-0.5 text-[13px] ${tagBadgeClass(tag)}`}>
                 <TagIcon className="size-3" /><span className="truncate">{tag}</span>
-                <button type="button" aria-label={`Remove tag ${tag}`} disabled={busy} data-focus-key={`tag-remove:${tag}`} onClick={() => actions.setSkillTags(tagKey, own.filter((item) => item !== tag))} className="grid size-6 place-items-center rounded-full outline-none hover:bg-background/40 focus-visible:outline-2 focus-visible:outline-brand"><XIcon className="size-3" /></button>
+                <button type="button" aria-label={`Remove tag ${tag}`} disabled={busy} data-focus-key={`tag-remove:${tag}`} onClick={() => actions.setSkillTags(tagKey, own.filter((item) => item !== tag))} className="grid size-6 place-items-center rounded-full hover:bg-background/40 focus-visible:outline-2 focus-visible:outline-ring"><XIcon className="size-3" /></button>
               </Badge>
             </li>
           ))}
@@ -298,7 +298,7 @@ function Tags({ tagKey }: { tagKey: string }) {
         actions.setSkillTags(tagKey, [...own, ...added])
         setDraft("")
       }}>
-        <Input aria-label="Add tag" placeholder="Such as docs, tests" className="h-8 min-w-0 flex-1 text-[13px]" data-focus-key="tag-input" value={draft} disabled={busy} onChange={(event) => setDraft(event.target.value)} />
+        <Input aria-label="Add tag" placeholder="Such as docs, tests" className="h-[30px] min-w-0 flex-1 text-[13px]" data-focus-key="tag-input" value={draft} disabled={busy} onChange={(event) => setDraft(event.target.value)} />
         <Button type="submit" variant="outline" className={SMALL} disabled={busy || !draft.trim()}>Add tag</Button>
       </form>
       {others.length ? (
@@ -320,7 +320,7 @@ export function TagsPart({ tagKey }: { tagKey: string }) {
 
 // Where an item came from: its pack, with what a person can do to all of it, then the item's own file.
 export function SourcePart({ packId, skills = false, title = "Where it came from", note, children }: { packId: string; skills?: boolean; title?: string; note?: string; children: React.ReactNode }) {
-  return <Part id="files" title={title} note={note}><div className="border-b pb-3"><PackCare packId={packId} skills={skills} /></div>{children}</Part>
+  return <Part id="files" title={title} note={note}><div className="pb-1.5"><PackCare packId={packId} skills={skills} /></div>{children}</Part>
 }
 
 export function DuplicateBox({ duplicate, fixable = duplicate?.status === "active-duplicate" }: { duplicate: DuplicateStatus | undefined; fixable?: boolean }) {

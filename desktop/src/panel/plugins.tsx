@@ -182,7 +182,7 @@ export function Plugins() {
 
   return (
     <div className="flex min-h-0 w-full flex-1 overflow-auto max-[900px]:flex-col">
-      <div className="flex min-w-0 flex-1 flex-col gap-4 p-[18px]" data-testid="plugin-list">
+      <div className="flex min-w-0 flex-1 flex-col gap-4 py-[18px] pr-[18px] pl-12 max-[900px]:pl-8" data-testid="plugin-list">
         {/* A narrow window puts the change card below the whole list, so a set the agent staged is pointed to here. */}
         {waiting > 0 ? (
           <div className="hidden items-center gap-2 rounded-lg border bg-card p-3 text-xs max-[900px]:flex">

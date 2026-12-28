@@ -36,6 +36,7 @@ import type {
   LoadoutResolution,
 } from "../../../src/loadout"
 import { harnessSpec, isAgentNamed } from "../../../src/harness-registry"
+import { EDGE } from "./home-parts"
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
 
@@ -190,7 +191,7 @@ export function Loadout() {
   return (
     <div data-testid="loadout-view" className="loadout-view flex min-h-0 flex-1 flex-col overflow-auto bg-surface">
       {/* Optional read-only workspace folder picker bar */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-background px-[18px] py-2.5">
+      <div className={`flex shrink-0 flex-wrap items-center gap-2 border-b bg-background py-2.5 ${EDGE}`}>
         <form
           className="flex min-w-[220px] flex-1 items-center gap-1.5"
           onSubmit={(e) => {
@@ -267,7 +268,7 @@ export function Loadout() {
       {report?.workspace ? (
         <div
           data-testid="loadout-workspace-status"
-          className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-background/70 px-[18px] py-2 text-xs"
+          className={`flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-background/70 py-2 text-xs ${EDGE}`}
         >
           <span className="font-medium text-muted-foreground">Workspace:</span>
           <span className="max-w-[320px] truncate font-mono text-[11.5px]" title={report.workspace.path}>{report.workspace.path}</span>
@@ -295,7 +296,7 @@ export function Loadout() {
       ) : null}
 
       {loadError ? (
-        <div role="alert" className="mx-[18px] mt-3 flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground">
+        <div role="alert" className="mx-12 mt-3 flex max-[900px]:mr-4 max-[900px]:ml-8 items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground">
           <TriangleAlertIcon className="size-4 shrink-0" />
           <span>{loadError}</span>
         </div>
@@ -307,7 +308,7 @@ export function Loadout() {
           Calculating effective loadout…
         </div>
       ) : report && activeAgent ? (
-        <div className="flex flex-col gap-4 px-[18px] py-4">
+        <div className={`flex flex-col gap-4 py-4 ${EDGE}`}>
           {/* Summary KPI strip */}
           <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
             <Card size="sm" className="gap-0.5 p-3">

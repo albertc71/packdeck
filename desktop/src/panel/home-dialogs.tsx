@@ -24,7 +24,7 @@ export function CreateProfileDialog() {
   return (
     <Sheet title="New profile" description="A profile is a set of skills you turn on and off together." busy={acting(state)} onClose={actions.cancelCreate}>
       <form aria-label="Create profile" onSubmit={(event) => { event.preventDefault(); create() }}>
-        <Input id="input-name" className="mt-3.5 h-[38px] rounded-[9px] px-3" aria-label="Profile name" placeholder="Name, such as Writing" autoFocus aria-invalid={missingName}
+        <Input id="input-name" className="mt-3.5 h-9" aria-label="Profile name" placeholder="Name, such as Writing" autoFocus aria-invalid={missingName}
           value={state.name} onChange={(event) => set({ name: event.target.value, ...(missingName ? { error: "" } : {}) })} />
         {state.error ? <Refusal>{state.error}</Refusal> : null}
         <SheetEnd>

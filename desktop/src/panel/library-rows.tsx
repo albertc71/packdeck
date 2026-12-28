@@ -6,13 +6,13 @@ import { LockIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 
-import { AgentStack } from "./home-parts"
+import { AgentStack, COLUMN } from "./home-parts"
 import { firstToggleableHookHarness, hookIsReadOnly } from "./hub-shared"
 import { EntryFacts } from "./library-facts"
 import { tileHeight, useLibraryColumns, useVisibleLines } from "./library-lines"
 import { libraryLines, typeLabel, type LibraryEntry, type LibraryKind } from "./library-model"
 import { useDescription, usePanel, type Panel } from "./panel-state"
-import { PanelSwitch, switchLabel } from "./parts"
+import { PanelSwitch, StateWord, switchLabel } from "./parts"
 
 type Actions = Panel["actions"]
 type Shared = Pick<Panel, "set" | "latestActions" | "labels"> & { details: boolean }
@@ -60,12 +60,6 @@ export function entrySwitchLabel(entry: LibraryEntry) {
   return `Toggle ${({ hooks: "hook", agents: "subagent", mcp: "tool server", commands: "command" } as const)[entry.kind]} ${entry.name}`
 }
 
-const PILL = "shrink-0 truncate rounded-full px-[9px] py-[3px] text-[13px] leading-[18px] font-medium"
-export const TONE = { warn: "bg-warning-soft text-warning-foreground", ok: "bg-success-soft text-success-foreground", bad: "bg-destructive/10 text-destructive-foreground", plain: "bg-secondary text-muted-foreground" }
-export function Pill({ tone, title, className = "", children }: { tone: keyof typeof TONE; title?: string; className?: string; children: React.ReactNode }) {
-  return <span title={title} className={`${PILL} ${TONE[tone]} ${className}`}>{children}</span>
-}
-
 const above = "relative z-10"
 // Hidden by opacity alone, so the space stays, Tab still reaches the control and a screen reader still names it.
 // Without a pointer that hovers, such as a touch screen, there is no way to ask, so it always shows.
@@ -81,14 +75,14 @@ function EntryControl({ entry, tile, latestActions }: { entry: LibraryEntry; til
   if (control.type === "waits") {
     return (
       <>
-        {tile ? null : <Pill tone="warn" className="@max-[400px]/list:sr-only">{control.text}</Pill>}
-        <Button variant="outline" size="sm" className={`${above} h-8 rounded-lg px-3 text-[13px] font-[550]`} aria-label={`Review ${entry.name}`} data-focus-key={`${PREFIX[entry.kind]}-review:${entry.key}`} onClick={() => openEntry(latestActions.current, entry)}>Review</Button>
+        {tile ? null : <StateWord tone="warn" className="@max-[400px]/list:sr-only">{control.text}</StateWord>}
+        <Button variant="outline" size="sm" className={above} aria-label={`Review ${entry.name}`} data-focus-key={`${PREFIX[entry.kind]}-review:${entry.key}`} onClick={() => openEntry(latestActions.current, entry)}>Review</Button>
       </>
     )
   }
-  if (control.type === "allowed") return <Pill tone="ok">Allowed</Pill>
-  if (control.type === "refused") return <Pill tone="bad" title={control.why}>Refused</Pill>
-  return <Pill tone={control.warn ? "warn" : "plain"} title={control.why} className={tile ? "shrink!" : ""}>{control.text}</Pill>
+  if (control.type === "allowed") return <StateWord tone="ok">Allowed</StateWord>
+  if (control.type === "refused") return <StateWord tone="bad" title={control.why}>Refused</StateWord>
+  return <StateWord tone={control.warn ? "warn" : "plain"} title={control.why} className={tile ? "shrink!" : ""}>{control.text}</StateWord>
 }
 
 type ItemProps = Shared & { entry: LibraryEntry; tile: boolean; selected: boolean; open: boolean; position: number; size: number }
@@ -120,7 +114,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       data-focus-key={`${PREFIX[entry.kind]}-select:${entry.key}`}
       onCheckedChange={() => set((s) => ({ selectedKeys: s.selectedKeys.includes(entry.key) ? s.selectedKeys.filter((key) => key !== entry.key) : [...s.selectedKeys, entry.key] }))}
       // The pointer can cross from the row to the box in the margin without leaving either.
-      className={`z-10 size-[17px] before:absolute before:-inset-x-2 before:-inset-y-5 data-checked:border-brand data-checked:bg-brand data-checked:text-background dark:data-checked:bg-brand ${onRequest} group-data-picking/list:opacity-100 ${tile ? "absolute! top-3.5 right-3.5 before:-inset-2" : "absolute! top-5 -left-[25px]"}`}
+      className={`z-10 size-[17px] before:absolute before:-inset-x-2 before:-inset-y-5 ${onRequest} group-data-picking/list:opacity-100 ${tile ? "absolute! top-3.5 right-3.5 before:-inset-2" : "absolute! top-[17px] -left-[21px]"}`}
     />
   )
   const note = tile ? tileNote(entry) : ""
@@ -134,17 +128,17 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
         aria-expanded={open}
         data-focus-key={`${PREFIX[entry.kind]}-inspect:${entry.key}`}
         onClick={() => open ? latestActions.current.closeReader() : openEntry(latestActions.current, entry)}
-        className={`block max-w-full truncate text-left text-sm font-semibold outline-none after:absolute after:inset-0 after:rounded-[inherit] focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-brand ${tile ? "pr-6" : ""}`}
+        className={`block max-w-full cursor-pointer truncate text-left text-sm outline-none after:absolute after:inset-0 after:rounded-[inherit] focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring ${entry.on ? "font-semibold" : "text-muted-foreground"} ${tile ? "pr-6" : ""}`}
       >
         {entry.name}
       </button>
       {entry.kind === "skills" ? <SkillLine entry={entry} id={`${id}-line`} tile={tile} /> : <Line entry={entry} id={`${id}-line`} tile={tile} />}
-      {note ? <span title={entry.trouble?.why} className="block truncate text-[13px] leading-[18px] font-medium text-warning-foreground">{note}</span> : null}
+      {note ? <span title={entry.trouble?.why} className="block truncate text-[13px] leading-[18px] text-warning-foreground">{note}</span> : null}
       {preview ? <code className="mt-1 line-clamp-2 font-mono text-xs leading-[18px] text-muted-foreground [overflow-wrap:anywhere]">{preview}</code> : null}
       {details ? <EntryFacts entry={entry} labels={labels} /> : null}
     </span>
   )
-  const trouble = entry.trouble && !tile ? <Pill tone="warn" title={entry.trouble.why} className="max-w-[30%]">{entry.trouble.text}</Pill> : null
+  const trouble = entry.trouble && !tile ? <StateWord tone="warn" title={entry.trouble.why} className="max-w-[30%]">{entry.trouble.text}</StateWord> : null
   const test = testable ? (
     <Button
       variant="outline"
@@ -154,7 +148,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       data-focus-key={`${PREFIX[entry.kind]}-terminal:${entry.key}`}
       data-testid={`${PREFIX[entry.kind]}-terminal:${entry.key}`}
       onClick={() => testEntry(latestActions.current, entry)}
-      className={`${above} h-8 rounded-lg px-3 text-[13px] font-[550] ${onRequest}`}
+      className={`${above} ${onRequest}`}
     >
       Test
     </Button>
@@ -163,7 +157,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const place = { [ITEM_ATTRIBUTE[entry.kind]]: entry.key, "data-item": entry.key, "aria-setsize": size, "aria-posinset": position }
   return tile ? (
     <div role="listitem" {...place} style={{ height: tileHeight(details, entry.kind) }}
-      className={`group/item relative flex min-w-0 flex-col rounded-xl border p-3.5 ${open || selected ? "border-brand-border bg-brand-soft" : "bg-card hover:bg-surface"}`}>
+      className={`group/item relative flex min-w-0 flex-col rounded-xl bg-muted p-3.5 [--control:var(--background)] ${open || selected ? "ring-2 ring-brand-border" : "hover:ring-1 hover:ring-input"}`}>
       {tick}
       {name}
       <span className="flex min-h-8 min-w-0 items-center gap-2">
@@ -173,7 +167,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
     </div>
   ) : (
     <div role="listitem" {...place}
-      className={`group/item relative flex h-full items-center gap-3.5 border-b px-1 ${open || selected ? "bg-surface" : "hover:bg-surface"}`}>
+      className={`group/item relative flex h-full items-center gap-3.5 rounded-lg px-2.5 transition-colors duration-120 ${open || selected ? "bg-muted [--control:var(--background)]" : "hover:bg-muted hover:[--control:var(--background)]"}`}>
       {tick}
       {name}
       {trouble}{test}
@@ -242,7 +236,7 @@ export function LibraryList({ kind, entries, groups, heading, tiles, resetKey, o
     <Busy.Provider value={state.busy}>
       <div ref={ref} onScroll={measure} data-picking={state.picking || selected.size ? "" : undefined}
         className="library-list group/list @container/list relative min-h-0 flex-1 overflow-auto [overflow-anchor:none] [scrollbar-gutter:stable]">
-        <div className="mx-auto w-full max-w-[900px] px-8 pb-12 max-[700px]:pr-4">
+        <div className={`${COLUMN} pb-12`}>
           <div ref={inner} role="list" aria-label={typeLabel(kind)} className="relative" style={{ height: total }}>
             {shown.map((index) => {
               const line = lines[index]
@@ -251,7 +245,7 @@ export function LibraryList({ kind, entries, groups, heading, tiles, resetKey, o
               if (line.type === "group") {
                 return <div key={line.key} role="listitem" aria-setsize={size} aria-posinset={places[index]} data-item={line.key} className="absolute inset-x-0" style={at}>{heading(line.packId, line.size)}</div>
               }
-              if (line.type === "row") return <div key={line.key} role="presentation" className="absolute inset-x-0" style={at}>{item(line.entry, places[index])}</div>
+              if (line.type === "row") return <div key={line.key} role="presentation" className="absolute -inset-x-2.5" style={at}>{item(line.entry, places[index])}</div>
               return (
                 <div key={line.key} role="presentation" className="absolute inset-x-0 grid items-start gap-3.5" style={{ ...at, gridTemplateColumns: `repeat(${across}, minmax(0, 1fr))` }}>
                   {line.entries.map((entry, column) => item(entry, places[index] + column))}

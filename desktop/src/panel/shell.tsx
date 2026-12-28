@@ -11,11 +11,14 @@ import {
   SidebarFooter,
   SidebarHeader,
   SidebarMenu,
+  SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
+  SidebarMenuName,
 } from "@/components/ui/sidebar"
 
 import { agentReach, nameList } from "./home-model"
+import { EDGE } from "./home-parts"
 import { harnessCapabilities } from "./hub-shared"
 import { count } from "./model"
 import { draftSending } from "./live-reply"
@@ -33,10 +36,8 @@ export const VIEW_NAMES: Record<View, string> = {
   plugins: "Plugins",
 }
 
-const words = "group-data-[collapsible=icon]:hidden"
-const row = "relative gap-[11px] rounded-[9px] px-2.5 group-data-[collapsible=icon]:h-10! group-data-[collapsible=icon]:w-full! group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0!"
-const navRow = `${row} h-[38px] font-medium data-active:bg-brand-soft data-active:font-semibold data-active:text-brand-foreground data-active:hover:bg-brand-soft data-active:hover:text-brand-foreground [&_svg]:size-[18px]`
-const footRow = `${row} h-8 gap-2.5 text-[13px]`
+// A name too long for the slim column is said short under its icon, and in full by its tooltip and to a screen reader.
+const full = (children: string) => ({ children, hidden: false })
 
 export function PanelSidebar() {
   const { state, set, needs, actions, agents } = usePanel()
@@ -66,30 +67,21 @@ export function PanelSidebar() {
   ] as Array<[View, React.ComponentType]>).filter(([id]) => viewOn(state.data, id) && (id !== "live" || state.data?.liveReply === "tab"))
   return (
     <Sidebar role="complementary">
-      <SidebarHeader className="gap-3.5 px-2.5 pt-3.5 pb-3 max-[900px]:px-[9px]">
-        <PackdeckBrand className="px-2 pt-0.5 group-data-[collapsible=icon]:px-0" />
+      <SidebarHeader className="gap-0 px-2 pt-3.5 pb-0.5">
+        <PackdeckBrand className="mb-3 h-[30px]" />
         {viewOn(state.data, "command-palette") ? (
-          <Button
-            variant="outline"
-            aria-label="Search or ask"
-            title={`Search skills, profiles and commands (${searchShortcut})`}
-            data-focus-key="open-palette"
-            onClick={() => set({ paletteOpen: true })}
-            className="h-9 w-full justify-start gap-2.5 rounded-[9px] px-2.5 text-[13px] font-normal text-muted-foreground group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
-          >
-            <SearchIcon className="size-[18px]" />
-            <span className={words}>Search or ask</span>
-            <kbd className={`ml-auto font-sans text-xs ${words}`}>{searchShortcut}</kbd>
-          </Button>
+          <SidebarMenuButton aria-label="Search or ask" tooltip={full(`Search skills, profiles and commands (${searchShortcut})`)} data-focus-key="open-palette" onClick={() => set({ paletteOpen: true })}>
+            <SearchIcon /><SidebarMenuName>Search</SidebarMenuName>
+          </SidebarMenuButton>
         ) : null}
       </SidebarHeader>
-      <SidebarContent className="px-2.5 max-[900px]:px-[9px]">
+      <SidebarContent className="px-2">
         <nav id="nav" aria-label="Packdeck sections">
           <SidebarMenu className="gap-0.5">
             {!viewOn(state.data, "settings") && !viewOn(state.data, "command-palette") ? (
               <SidebarMenuItem>
-                <SidebarMenuButton aria-label="Open Plugins" tooltip="Open Plugins" className={navRow} onClick={() => actions.go("plugins")}>
-                  <SlidersHorizontalIcon /><span className={words}>Open Plugins</span>
+                <SidebarMenuButton aria-label="Open Plugins" tooltip="Open Plugins" onClick={() => actions.go("plugins")}>
+                  <SlidersHorizontalIcon /><SidebarMenuName>Plugins</SidebarMenuName>
                 </SidebarMenuButton>
               </SidebarMenuItem>
             ) : null}
@@ -99,7 +91,6 @@ export function PanelSidebar() {
                 <SidebarMenuItem key={id}>
                   <SidebarMenuButton
                     isActive={view === id}
-                    className={navRow}
                     aria-label={waiting ? `${name}, ${waiting} ${waiting === 1 ? "needs" : "need"} you` : name}
                     aria-current={view === id ? "page" : undefined}
                     tooltip={name}
@@ -107,48 +98,43 @@ export function PanelSidebar() {
                     onClick={() => (id === "studio" && asking ? actions.openThread(asking) : id === "studio" && state.data?.liveReply !== "tab" && running.length === 1 ? actions.openThread(running[0]) : actions.go(id))}
                   >
                     <Icon />
-                    <span className={words}>{name}</span>
-                    {id === "studio" && sendMark ? <span className={`ml-auto text-xs font-normal ${words}`}>{sendMark}</span> : null}
-                    {waiting ? <span data-testid="needs-count" className="ml-auto grid h-5 min-w-5 place-items-center rounded-full bg-warning-soft px-1.5 text-xs font-semibold text-warning-foreground tabular-nums group-data-[collapsible=icon]:absolute group-data-[collapsible=icon]:top-px group-data-[collapsible=icon]:right-px group-data-[collapsible=icon]:h-[17px] group-data-[collapsible=icon]:min-w-[17px] group-data-[collapsible=icon]:px-1">{waiting}</span> : null}
+                    <SidebarMenuName>{name}</SidebarMenuName>
+                    {id === "studio" && sendMark ? <SidebarMenuName className="font-normal text-muted-foreground">{sendMark}</SidebarMenuName> : null}
                   </SidebarMenuButton>
-                  {/* The icon rail has no room beside the icon, so the mark sits over the button's corner. */}
-                  {id === "studio" && sendMark ? <i role="img" aria-label={sendMark} className="pointer-events-none absolute top-1 right-1 hidden size-2 rounded-full bg-primary group-data-[collapsible=icon]:block" /> : null}
+                  {waiting ? <SidebarMenuBadge aria-hidden="true" data-testid="needs-count">{waiting}</SidebarMenuBadge> : null}
+                  {/* The icon rail has no room for the words, so the mark sits over the button's corner. */}
+                  {id === "studio" && sendMark ? <i role="img" aria-label={sendMark} className="pointer-events-none absolute top-1 right-1 hidden size-2 rounded-full bg-brand group-data-[collapsible=icon]:block" /> : null}
                 </SidebarMenuItem>
               )
             })}
           </SidebarMenu>
         </nav>
       </SidebarContent>
-      <SidebarFooter className="gap-0.5 px-2.5 pt-2 pb-3 max-[900px]:px-[9px]">
+      <SidebarFooter className="px-2 pt-2 pb-3">
         <SidebarMenu className="gap-0.5">
-          {agentsLabel && viewOn(state.data, "settings") ? (
+          {leftOut.length && viewOn(state.data, "settings") ? (
             <SidebarMenuItem>
               <SidebarMenuButton
                 aria-label={agentsLabel}
-                tooltip={agentsLabel}
-                className={`h-auto min-h-9 gap-1.5 rounded-[9px] px-2.5 text-[13px] group-data-[collapsible=icon]:h-auto! group-data-[collapsible=icon]:w-full! group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:py-2!${leftOut.length ? " flex-wrap" : ""}`}
+                tooltip={full(agentsLabel)}
                 onClick={() => set({ view: "settings", reader: null, confirmPack: "", focusConnections: false, focusAgents: true })}
               >
-                {here.slice(0, 4).map((agent) => <HarnessIcon key={agent.id} harness={agent.id} className="size-[18px]!" />)}
-                {here.length ? <span className={`ml-0.5 ${words}`}>{here.length} ready{leftOut.length ? "," : ""}</span> : null}
-                {/* The icon rail shows no words, so a second mark would only repeat the first. */}
-                {leftOut.map(({ says }, index) => (
-                  <span key={says} className={`flex basis-full items-center gap-1.5 ${index ? words : "group-data-[collapsible=icon]:basis-auto"}`}>
-                    <span className="grid size-[18px] shrink-0 place-items-center"><i aria-hidden="true" className="size-2 rounded-full bg-warning" /></span>
-                    <span className={words}>{says}</span>
-                  </span>
-                ))}
+                <span className="relative">
+                  <HarnessIcon harness={leftOut[0].those[0].id} className="size-[18px]" />
+                  <i aria-hidden="true" className="absolute -top-1 -right-1.5 size-2 rounded-full bg-warning ring-2 ring-sidebar" />
+                </span>
+                {leftOut.map(({ says }) => <SidebarMenuName key={says} className="text-center whitespace-normal">{says}</SidebarMenuName>)}
               </SidebarMenuButton>
             </SidebarMenuItem>
           ) : null}
           <SidebarMenuItem>
-            <SidebarMenuButton aria-label="Hooks and approvals" tooltip="Hooks and approvals" className={footRow} onClick={() => actions.go("skills", "all", "hooks")}>
-              <ShieldCheckIcon /><span className={words}>Hooks and approvals</span>
+            <SidebarMenuButton aria-label="Hooks and approvals" tooltip={full("Hooks and approvals")} onClick={() => actions.go("skills", "all", "hooks")}>
+              <ShieldCheckIcon /><SidebarMenuName>Approvals</SidebarMenuName>
             </SidebarMenuButton>
           </SidebarMenuItem>
           <SidebarMenuItem>
-            <SidebarMenuButton aria-label="Restore agent settings" tooltip="Restore agent settings" className={footRow} data-focus-key="restore-settings" onClick={() => set({ restoreOpen: true })}>
-              <RotateCcwIcon /><span className={words}>Restore agent settings</span>
+            <SidebarMenuButton aria-label="Restore agent settings" tooltip={full("Restore agent settings")} data-focus-key="restore-settings" onClick={() => set({ restoreOpen: true })}>
+              <RotateCcwIcon /><SidebarMenuName>Restore</SidebarMenuName>
             </SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>
@@ -162,10 +148,10 @@ export function ViewHead() {
   const view = shownView(state)
   if (view === "profiles" || view === "skills") return null
   return (
-    <header id="top" className="flex shrink-0 flex-wrap items-center gap-2 px-5 pt-5 pb-3 max-[700px]:px-4">
-      <h1 className="mr-auto text-2xl leading-tight font-[650] tracking-tight">{VIEW_NAMES[view]}</h1>
+    <header id="top" className={`flex shrink-0 flex-wrap items-start gap-2 pt-[26px] pb-3 max-[900px]:pt-5 ${EDGE}`}>
+      <h1 className="mr-auto text-2xl font-semibold tracking-[-.015em]">{VIEW_NAMES[view]}</h1>
       {view === "studio" && viewOn(state.data, "ask-packdeck") ? (
-        <Button variant="outline" className="h-9 px-3.5" title="Ask Packdeck (Ctrl+J)" data-focus-key="ask-packdeck"
+        <Button variant="outline" title="Ask Packdeck (Ctrl+J)" data-focus-key="ask-packdeck"
           aria-pressed={state.data?.askPanel !== "studio" ? state.askDock : undefined} onClick={actions.toggleAskPackdeck}>
           <MessageSquareIcon data-icon="inline-start" />Ask Packdeck
         </Button>

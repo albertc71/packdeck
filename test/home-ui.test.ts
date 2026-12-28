@@ -1072,7 +1072,7 @@ async function clashing(t: TestContext, daily: string, review: string, kits: str
   return panel;
 }
 const clashRows = (doc: Document) => [...doc.querySelectorAll('[data-need="clash"] p')].map((node) => [node.firstChild!.textContent, node.querySelector("span")!.textContent]);
-const badges = (doc: Document) => [...doc.querySelectorAll('[data-testid="profile-page"] [data-slot="badge"]')].map((node) => node.textContent);
+const badges = (doc: Document) => [...doc.querySelectorAll('[data-testid="profile-page"] [data-slot="state-word"]')].map((node) => node.textContent);
 
 test("one skill in two profiles asks which keeps it, and names the whole pack the choice takes apart", async (t) => {
   const { doc, button, requests } = await clashing(t, "pstack", "pstack");
@@ -1140,7 +1140,7 @@ test("a hook that two profiles share is said to run in each, and the other kinds
   ]);
   await openProfile(doc, "Daily");
   const row = [...doc.querySelectorAll('[data-testid="profile-page"] li')].find((item) => item.textContent!.includes("Hook, runs on PreToolUse"))!;
-  assert.deepEqual([...row.querySelectorAll('[data-slot="badge"]')].map((badge) => badge.textContent), ["Also in Review", "Allowed"]);
+  assert.deepEqual([...row.querySelectorAll('[data-slot="state-word"]')].map((badge) => badge.textContent), ["Also in Review", "Allowed"]);
 });
 
 test("a whole pack that brings nothing still has a row that can remove it", async (t) => {
@@ -1153,7 +1153,9 @@ test("a whole pack that brings nothing still has a row that can remove it", asyn
   requests["packdeck.profile.add"]({ name: "Daily", pack: "bare-kit" });
   await refresh();
   await openProfile(doc, "Daily");
-  assert.deepEqual([...doc.querySelectorAll('[aria-label="In Daily"] > li')].map((row) => row.querySelector(".font-semibold")!.textContent), ["bare-kit"]);
+  const members = [...doc.querySelectorAll('[aria-label="In Daily"] > li')].map((row) => row.textContent!);
+  assert.equal(members.length, 1);
+  assert.match(members[0], /^bare-kit/);
   await chooseMenu(doc, "More for bare-kit", "Remove bare-kit from Daily");
   await waitForDom(doc, "the pack leaves", () => doc.querySelector("#app[aria-busy=false]") && !doc.querySelector('[aria-label="In Daily"]'));
   assert.deepEqual(requests["packdeck.snapshot"]().profiles[0].members, []);

@@ -104,7 +104,7 @@ function PaletteDialog() {
             aria-activedescendant={active}
             aria-label="Command palette search"
             placeholder="Search skills, hooks, subagents, tool servers, commands, packs, profiles or actions…"
-            className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
+            className="h-7 border-0 bg-transparent px-0 text-sm focus-visible:outline-none"
             value={query}
             onChange={(e) => { setQuery(e.target.value); select(0) }}
             onKeyDown={(e) => keys.current?.(e)}
@@ -118,7 +118,7 @@ function PaletteDialog() {
 }
 
 function CommandPalette() {
-  const { state, set } = usePanel()
+  const { state, set, actions } = usePanel()
   const on = viewOn(state.data, "command-palette")
 
   React.useEffect(() => {
@@ -129,8 +129,12 @@ function CommandPalette() {
         const search = document.querySelector<HTMLInputElement>("#skills-search")
         if (search) {
           event.preventDefault()
-          search.focus()
-          search.select()
+          const find = () => { search.focus(); search.select() }
+          // An item's panel that lies over the list covers the search box too.
+          if (search.closest("[inert]")) {
+            actions.closeReader()
+            setTimeout(find)
+          } else find()
         }
       }
       if (event.key.toLowerCase() === "k") {
@@ -140,7 +144,7 @@ function CommandPalette() {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [set, state.view, state.confirmOff, state.sharedSwitch, state.paletteOpen, state.terminalTarget, on])
+  }, [set, actions, state.view, state.confirmOff, state.sharedSwitch, state.paletteOpen, state.terminalTarget, on])
 
   return state.paletteOpen && on ? <PaletteDialog /> : null
 }
@@ -162,7 +166,7 @@ function useAskShortcut() {
   }, [blocked])
 }
 
-// A window near its 760 px minimum keeps both panes and shrinks the sidebar to its icon rail.
+// A window near its 760 px minimum shrinks the sidebar to its icon rail, and an item's panel lies over the list.
 const NARROW = "(max-width: 900px)"
 function useNarrow() {
   const query = React.useMemo(() => (typeof matchMedia === "function" ? matchMedia(NARROW) : null), [])
@@ -240,24 +244,25 @@ function Panel() {
   const shown = shownView(state)
   useAskShortcut()
   const draft = Boolean(state.reader && "draft" in state.reader && state.reader.draft)
+  const item = Boolean(state.data && state.reader && !draft)
   const docked = state.askDock && state.data?.askPanel !== "studio" && viewOn(state.data, "ask-packdeck")
   return (
-    <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy || state.readerRefreshing} className="h-svh min-h-0 overflow-hidden">
+    <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy || state.readerRefreshing} className="h-svh min-h-0 overflow-hidden bg-sidebar">
       <PanelSidebar />
       {/* Not SidebarInset, which is a main element: a view's heading is the page's banner and only the screen is its main
           content. */}
-      <div className="relative flex h-svh w-full min-w-0 flex-1 flex-col bg-background">
+      <div data-testid="sheet" className="relative my-2 mr-2 flex w-full min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-background ring-1 ring-border">
         <ViewHead />
         <Notices />
         <div className="relative flex min-h-0 flex-1">
-          <main id="content" className="flex min-h-0 min-w-0 flex-1">
+          <main id="content" inert={item && narrow} className="flex min-h-0 min-w-0 flex-1">
             {state.busy && !state.data ? (
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
             ) : shown === "profiles" ? <Home /> : shown === "skills" ? <Library /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
           </main>
           {/* One panel stands beside the screen at a time: the open item, or Ask Packdeck. A failed check takes both away
               with the last library, as nothing fresh says what they show is still so. */}
-          {state.data && state.reader && !draft ? <ItemPanel><Reader /></ItemPanel> : docked && state.data ? <AskDock /> : null}
+          {item ? <ItemPanel over={narrow}><Reader /></ItemPanel> : docked && state.data ? <AskDock /> : null}
         </div>
         {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
         <CommandPalette />

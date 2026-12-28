@@ -56,7 +56,6 @@ import { Separator } from "@/components/ui/separator"
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
@@ -66,6 +65,7 @@ import {
   SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
+  SidebarMenuName,
   SidebarProvider,
   SidebarRail,
   SidebarTrigger,
@@ -238,7 +238,7 @@ function Showcase() {
         <Row>
           <Switch aria-label="On" defaultChecked />
           <Switch aria-label="Off" />
-          <Switch aria-label="Small" size="sm" defaultChecked />
+          <Switch aria-label="Allowed, not active" idle defaultChecked />
           <Switch aria-label="Disabled" disabled />
         </Row>
       </Section>
@@ -451,7 +451,7 @@ function Gallery() {
                     <SidebarMenuItem key={item.title}>
                       <SidebarMenuButton isActive={index === 0} tooltip={item.title}>
                         <item.icon />
-                        <span>{item.title}</span>
+                        <SidebarMenuName>{item.title}</SidebarMenuName>
                       </SidebarMenuButton>
                       {item.count !== undefined && <SidebarMenuBadge>{item.count}</SidebarMenuBadge>}
                     </SidebarMenuItem>
@@ -460,9 +460,6 @@ function Gallery() {
               </SidebarGroupContent>
             </SidebarGroup>
           </SidebarContent>
-          <SidebarFooter>
-            <Badge variant="brand" className="group-data-[collapsible=icon]:hidden">Claude Code · Reload</Badge>
-          </SidebarFooter>
           <SidebarRail />
         </Sidebar>
         <SidebarInset className="min-w-0">

@@ -134,7 +134,7 @@ A moment after Home opens, **Needs you** adds what `packdeck blind-spots` and `p
 
 Press a profile to open its own page, with everything in it as one list. Its menu renames, duplicates, exports or deletes it, or uses only that profile. **New** on Home creates a profile, adds a link or folder, mixes a profile with AI, saves what is on now, or imports profiles.
 
-**Hooks and approvals** and **Restore agent settings** stay in the sidebar on every screen.
+**Approvals** (hooks and approvals) and **Restore** (restore agent settings) stay in the sidebar on every screen.
 
 Several profiles can be on at once. A profile can hold whole packs or individual skills, hooks, agents, MCP servers and slash commands. If two profiles that are on hold the same item, Packdeck names it. Switching a profile writes settings, registers plugins and names reload steps only for agents whose folder Packdeck found.
 
@@ -202,11 +202,11 @@ The panels of skills and subagents have a **Test in terminal** button. A row has
 
 ### The rest of the app
 
-- **Search or ask:** The search box in the sidebar, or Ctrl+K, searches skills, hooks, subagents, packs, profiles and actions, including Deduplicate and Plugins/History. Choose a result to open its panel or run the action.
+- **Search or ask:** **Search** in the sidebar, or Ctrl+K, searches skills, hooks, subagents, packs, profiles and actions, including Deduplicate and Plugins/History. Choose a result to open its panel or run the action.
 - **Add a link or folder:** Adds a pack from a link or a folder in its own review dialog, separate from Create. It is **Add** in the Library, and is also under New on Home, where you can browse for the folder. Check choices runs the checks on the skills you chose, and Save to library then adds them.
 - **Create:** Writes a request for a new skill or plugin and shows it to you in full, so you can copy it into your own AI app. Paste the reply back and Packdeck checks it. It can also send the request for you, as [AI routes and Send](#ai-routes-and-send) describes.
 - **Plugins and History:** Open it from **Settings → Advanced** or with Ctrl+K. It lists what Packdeck is made of, including its locked core and local views. Switch a view off and press Apply, and Change set history lists the change with an Undo, next to the Direct switch receipts.
-- **Settings:** The basic settings are Display, Pack updates, Custom skill folders (with folder browsing), the detected Agents with a plain explanation of how each is switched, and Restore settings, which puts Packdeck's settings changes back as Restore agent settings in the sidebar does. Advanced holds Packdeck modules (Plugins and History), Command line, Switching, Create, AI connections and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
+- **Settings:** The basic settings are Display, Pack updates, Custom skill folders (with folder browsing), the detected Agents with a plain explanation of how each is switched, and Restore settings, which puts Packdeck's settings changes back as Restore in the sidebar does. Advanced holds Packdeck modules (Plugins and History), Command line, Switching, Create, AI connections and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
 
 ## Keys
 
@@ -402,7 +402,7 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 The desktop app in `desktop` runs on Windows, macOS and Linux and follows the system's light or dark theme. [desktop/README.md](desktop/README.md) explains how to run it and build its installers.
 
-The sidebar has Home, Library, Create and Settings, with the agents Packdeck found, Hooks and approvals, and Restore agent settings below them. Plugins and History open from Settings → Advanced or with Ctrl+K. Loadout is hidden until you enable it under Settings → Display → Loadout view.
+The slim sidebar has Search, Home, Library, Create and Settings, with Approvals (hooks and approvals) and Restore (restore agent settings) below them. Point at one for its full name. An agent shows there only when Packdeck can't open its folder; Settings lists every agent. Plugins and History open from Settings → Advanced or with Ctrl+K. Loadout is hidden until you enable it under Settings → Display → Loadout view.
 
 The Library, its **View** button, the panel beside the list and the command palette work as described under [What it does](#what-it-does). In a narrow window the panel covers the list until you close it.
 

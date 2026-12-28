@@ -757,8 +757,8 @@ journey("desktop window drives every panel action through the shared engine", { 
   await click(page, "Add to Daily");
   await closeInspector(page);
   await packMenu(page, "example/ponytail", "Add whole pack to Review");
-  assert.deepEqual(await (await openProfile(page, "Daily")).locator('ul[aria-label="In Daily"] .font-semibold').allInnerTexts(), ["tdd"]);
-  assert.deepEqual(await (await openProfile(page, "Review")).locator('ul[aria-label="In Review"] .font-semibold').allInnerTexts(), ["ponytail"]);
+  assert.deepEqual(await (await openProfile(page, "Daily")).locator('ul[aria-label="In Daily"] [data-focus-key^="profile-reader:"]').evaluateAll((rows) => rows.map((row) => row.getAttribute("title"))), ["tdd"]);
+  assert.deepEqual(await (await openProfile(page, "Review")).locator('ul[aria-label="In Review"] [data-focus-key^="profile-reader:"]').evaluateAll((rows) => rows.map((row) => row.getAttribute("title"))), ["ponytail"]);
   await tab(page, "Home");
 
   // Each profile is its own Claude Code plugin; its switch sets only its own entry.
@@ -1407,7 +1407,8 @@ journey("an agent's own folder the app cannot open is named while every other ag
     assert.deepEqual(await installed(), ["installed:codex:deploy-checks"]);
     assert.match(await notice.innerText(), /1 agent folder could not be opened/);
     assert.equal(await agentsRow.count(), 1, "the sidebar counts the agent it cannot open, by name for a screen reader");
-    assert.match((await agentsRow.innerText()).replace(/\s+/g, " ").trim(), /^\d+ ready, 1 can't open$/);
+    assert.equal((await agentsRow.innerText()).trim(), "1 can't open");
+    assert.equal(await agentsRow.locator("[data-slot=sidebar-menu-name]").evaluate((name) => name.scrollWidth > name.clientWidth), false, "the slim sidebar shows those words whole");
     assert.ok((await notice.innerText()).includes(closed), "the notice names the folder");
     assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the folder a second time as a duplicate check's warning");
     await shot(page, "closed-agent-folder-skills");
@@ -1506,7 +1507,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
   await skills.filter({ hasText: "release-notes" }).waitFor();
   assert.deepEqual(await installed(), ["installed:claude:release-notes", "installed:codex:deploy-checks"]);
   assert.equal(await notice.count(), 0, "a folder that opens again is no longer named");
-  assert.equal(await agentsRow.count(), 0, "the sidebar counts it as ready again");
+  assert.equal(await page.getByRole("complementary").getByRole("button", { name: /agents? ready/ }).count(), 0, "the sidebar says nothing of agents that all open");
   assert.match(await said("claude"), /\bDetected/);
 });
 
@@ -2644,19 +2645,33 @@ journey("a closed folder inside a plugin that came with an agent is named under 
   }
 });
 
+// The approved calm look's text: these sizes, each regular or its one heavier weight.
+const TEXT_PX = [12, 13, 14, 16, 22], TEXT_WEIGHTS = [400, 560];
+
 // The approved plan's limits for a calm window, read from what the person can see in it.
-const calm = (page: Page) => page.evaluate(() => {
-  const seen = (box: DOMRect) => box.width > 1 && box.height > 1 && box.bottom > 0 && box.top < innerHeight;
+const calm = (page: Page) => page.evaluate(([sizes, weights]) => {
+  // What is left of a box once each part around it that scrolls or clips has cut it.
+  const seen = ({ left, top, right, bottom }: DOMRect, node: Element) => {
+    [left, top, right, bottom] = [Math.max(left, 0), Math.max(top, 0), Math.min(right, innerWidth), Math.min(bottom, innerHeight)];
+    for (let at = node.parentElement; at; at = at.parentElement) {
+      if (getComputedStyle(at).overflowY === "visible") continue;
+      const cut = at.getBoundingClientRect();
+      [left, top, right, bottom] = [Math.max(left, cut.left), Math.max(top, cut.top), Math.min(right, cut.right), Math.min(bottom, cut.bottom)];
+    }
+    return right - left > 1 && bottom - top > 1;
+  };
   const presses = [...document.querySelectorAll("button, a[href], input, select, textarea, summary")]
-    .filter((node) => seen(node.getBoundingClientRect()) && !node.closest('[aria-hidden="true"], [inert]') && node.checkVisibility({ opacityProperty: true })).length;
-  const sizes = new Set<number>(), walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    .filter((node) => seen(node.getBoundingClientRect(), node) && !node.closest('[aria-hidden="true"], [inert]') && node.checkVisibility({ opacityProperty: true })).length;
+  const odd = new Set<string>(), walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const range = document.createRange();
     range.selectNodeContents(node);
-    if (node.textContent!.trim() && seen(range.getBoundingClientRect()) && !node.parentElement!.closest(".sr-only, script, style")) sizes.add(parseFloat(getComputedStyle(node.parentElement!).fontSize));
+    if (!node.textContent!.trim() || !seen(range.getBoundingClientRect(), node.parentElement!) || node.parentElement!.closest(".sr-only, script, style")) continue;
+    const { fontSize, fontWeight } = getComputedStyle(node.parentElement!);
+    if (!sizes.includes(parseFloat(fontSize)) || !weights.includes(Number(fontWeight))) odd.add(`${node.textContent!.trim().slice(0, 40)}: ${fontSize} at ${fontWeight}`);
   }
-  return { presses, sizes: [...sizes].sort((a, b) => a - b), wide: document.documentElement.scrollWidth > innerWidth };
-});
+  return { presses, odd: [...odd], wide: document.documentElement.scrollWidth > innerWidth };
+}, [TEXT_PX, TEXT_WEIGHTS]);
 
 journey("the first minute shares installed skills by keyboard alone, and the first screen and Home stay calm", { timeout: 120_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
@@ -2670,9 +2685,9 @@ journey("the first minute shares installed skills by keyboard alone, and the fir
     for (const width of [1180, 760]) {
       await page.setViewportSize({ width, height: 760 });
       await settled(page);
-      const { presses, sizes, wide } = await calm(page);
+      const { presses, odd, wide } = await calm(page);
       assert.ok(presses <= most, `${presses} things to press at ${width} px, at most ${most}`);
-      assert.ok(sizes[0] >= 12 && sizes.length <= 6, `text sizes at ${width} px: ${sizes}`);
+      assert.deepEqual(odd, [], `text outside the approved sizes and weights at ${width} px`);
       assert.equal(wide, false, `nothing is cut off at ${width} px`);
     }
     // The check for motion further on must not meet the sidebar still sliding from this change of width.
@@ -2817,8 +2832,8 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
 });
 
 // The approved plan for the Library: "one search box, one View button and one button for each type the person has, Hooks
-// always"; at most 45 things to press and at least 9 skills in a 1180 by 760 window with the demo library; a panel "beside
-// the list, without dim or blur". The answer to its question about details: a switch in Settings that puts them on each row.
+// always"; at most 45 things to press in a 1180 by 760 window with the demo library, where the approved calm look also
+// keeps at least 11 skills in view; a panel "beside the list, without dim or blur". The answer to its question about details: a switch in Settings that puts them on each row.
 journey("the Library shows the demo library calmly, its panel leaves the list in use, and Show details stays on after a restart", { timeout: 180_000 + 4 * SHOT_ROOM_MS + 2 * QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-calm-");
   const demo: Record<string, string> = createDemoHome(path.join(root, "demo"));
@@ -2836,14 +2851,14 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   }).length);
   const limits = async (what: string) => {
     await settled(page);
-    const { presses, sizes, wide } = await calm(page);
+    const { presses, odd, wide } = await calm(page);
     assert.ok(presses <= 45, `${presses} things to press ${what}, at most 45`);
-    assert.ok(sizes[0] >= 12 && sizes.length <= 6, `text sizes ${what}: ${sizes}`);
+    assert.deepEqual(odd, [], `text outside the approved sizes and weights ${what}`);
     assert.equal(wide, false, `nothing is cut off ${what}`);
-    t.diagnostic(`${what}: ${presses} things to press, ${await whole()} whole rows, text sizes ${sizes}`);
+    t.diagnostic(`${what}: ${presses} things to press, ${await whole()} whole rows`);
   };
   await limits("in the list");
-  assert.ok(await whole() >= 9, `${await whole()} whole skills in the list, at least 9`);
+  assert.ok(await whole() >= 11, `${await whole()} whole skills in the list, at least 11`);
   assert.equal(await page.getByRole("searchbox").count(), 1);
   assert.equal(await page.getByRole("button", { name: "View", exact: true }).count(), 1);
   assert.deepEqual(await page.getByRole("group", { name: "Types" }).getByRole("button").allInnerTexts().then((all) => all.map((text) => text.replace(/\s+/g, " ").trim())), ["Skills 12", "Hooks"]);
@@ -2917,6 +2932,154 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   await tab(again.page, "Settings");
   assert.equal(await again.page.getByRole("switch", { name: "Show details" }).getAttribute("aria-checked"), "true");
   await quit(t, again);
+});
+
+// The approved calm look: "one place for page titles", which stays "even when a side panel opens"; and text in five sizes
+// and two weights.
+journey("every page's title starts at one place, also beside a side panel, and its text keeps the calm sizes and weights", { timeout: 180_000 + 10 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-titles-");
+  const demo: Record<string, string> = createDemoHome(path.join(root, "demo"));
+  seedLibrary(demo);
+  const env = { ...scratch(root), ...Object.fromEntries(Object.entries(demo).filter(([name]) => /^(PACKDECK|GIT_CONFIG)_/.test(name))) };
+  const { page } = await launch(root, env);
+  await page.setViewportSize({ width: 1180, height: 760 });
+  await tab(page, "Home");
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+
+  const titled = async (what: string, level = 1) => {
+    await settled(page);
+    await shot(page, `title-${what.toLowerCase().replaceAll(" ", "-")}-${await page.evaluate(() => innerWidth)}`);
+    const { odd, wide } = await calm(page);
+    assert.deepEqual(odd, [], `text outside the approved sizes and weights: ${what}`);
+    assert.equal(wide, false, `nothing is cut off: ${what}`);
+    return page.locator(`h${level}`).first().evaluate((node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const { left, top } = range.getBoundingClientRect();
+      return [left, top].map(Math.round);
+    });
+  };
+  for (const width of [1180, 760]) {
+    await page.setViewportSize({ width, height: 760 });
+    await tab(page, "Home");
+    const home = await titled("Home");
+    await openProfile(page, "Daily");
+    assert.deepEqual(await titled("Profile"), home, `a profile's page at ${width} px`);
+    await tab(page, "Installed");
+    assert.deepEqual(await titled("Library"), home, `Library at ${width} px`);
+    await openItem(page, page.locator("[data-skill-key]").first());
+    // In the narrow window the panel stands where the page stood, so its own title starts at the page's left edge.
+    if (width === 760) assert.equal((await titled("Panel", 2))[0], home[0], "the panel over the list");
+    else assert.deepEqual(await titled("Library beside its panel"), home);
+    await closeInspector(page);
+    await tab(page, "Settings");
+    // Settings' own text is not in the calm look yet, so only its title is read.
+    assert.deepEqual(await page.locator("h1").evaluate((node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const { left, top } = range.getBoundingClientRect();
+      return [left, top].map(Math.round);
+    }), home, `Settings at ${width} px`);
+  }
+});
+
+// The approved calm look: "At 760 wide the panel covers the list, so the covered list must not take keyboard focus", while
+// the approved Library's panel beside the list leaves it in use. Tried for every kind of item at the window's narrowest,
+// on both sides of the width where the panel starts to cover, and at its usual width.
+journey("a side panel over the page keeps the keyboard and screen readers out of what it covers, and one beside the list does not", { timeout: 300_000 }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-covered-");
+  const env = scratch(root);
+  for (const name of ["commit-message", "release-notes"]) writeSkill(env.PACKDECK_CLAUDE_SKILLS, name, "Drafts text from the staged changes.");
+  const { page } = await launch(root, env);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 1180, height: 760 });
+  // This pack holds one of every kind the Library shows.
+  await addPack(page, path.join(fixtures, "toolkit"));
+  const session = await page.context().newCDPSession(page);
+
+  // Walks the whole window with Tab, as a person at the keyboard does, until it comes round, and says which sides it met.
+  const walk = async () => {
+    const met = new Set<string>();
+    const start = await page.evaluateHandle((): { node?: Element } => ({}));
+    try {
+      for (let presses = 0; presses < 150; presses++) {
+        await page.keyboard.press("Tab");
+        const [side, round] = await start.evaluate((start): [string, boolean] => {
+          const node = document.activeElement!;
+          const side = node.closest("[data-item-panel]") ? "panel" : node.closest("#content") ? "page" : node.closest('[data-slot="sidebar"]') ? "sidebar" : "";
+          const round = node === start.node;
+          if (side) start.node ??= node;
+          return [side, round];
+        });
+        if (round) {
+          // The walk leaves a sidebar name's tooltip fading out, and one still there takes the next Escape for itself.
+          await page.waitForFunction(() => !document.querySelector('[data-slot="tooltip-content"]'));
+          return [...met].sort();
+        }
+        if (side) met.add(side);
+      }
+    } finally { await start.dispose(); }
+    assert.fail("Tab never comes round");
+  };
+  // What a screen reader is given, from the browser's own accessibility tree.
+  const read = async () => {
+    const { nodes } = await session.send("Accessibility.getFullAXTree");
+    return nodes.some((node) => !node.ignored && node.role?.value === "heading" && node.name?.value === "Library");
+  };
+  // Whether the panel is drawn over the page, read from the pixels' owner and not from how the app marks it.
+  const covers = () => page.evaluate(() => {
+    const { left, top, width } = document.querySelector("#content h1")!.getBoundingClientRect();
+    return Boolean(document.elementFromPoint(left + width / 2, top + 5)?.closest("[data-item-panel]"));
+  });
+  const kinds: Array<[tab: string, row: string]> = [["skills", "skill"], ["hooks", "hook"], ["agents", "agent"], ["mcp", "mcp"], ["commands", "command"]];
+  const covered: Record<number, boolean> = {};
+  let states = 0;
+  for (const width of [760, 899, 900, 901, 1180]) {
+    await page.setViewportSize({ width, height: 760 });
+    for (const [kind, row] of kinds) {
+      const where = `${kind} at ${width} px`;
+      await hubTab(page, kind).click();
+      const opener = page.locator(`[data-focus-key^="${row}-inspect:"]`).first();
+      const key = await opener.getAttribute("data-focus-key");
+      await settled(page);
+      assert.deepEqual([await walk(), await read()], [["page", "sidebar"], true], `closed: ${where}`);
+      await opener.focus();
+      await page.keyboard.press("Enter");
+      await panelOf(page).getByRole("heading", { level: 2 }).waitFor();
+      await settled(page);
+      const over = await covers();
+      covered[width] ??= over;
+      assert.equal(over, covered[width], `every kind's panel stands in the same place: ${where}`);
+      assert.deepEqual([await walk(), await read()], [over ? ["panel", "sidebar"] : ["page", "panel", "sidebar"], !over], `${over ? "over the page" : "beside the list"}: ${where}`);
+      await page.keyboard.press("Escape");
+      await panelOf(page).waitFor({ state: "detached", timeout: 5000 }).catch(() => assert.fail(`Escape closes it: ${where}`));
+      await page.waitForFunction((key) => document.activeElement?.getAttribute("data-focus-key") === key, key, { timeout: 5000 });
+      states += 2;
+    }
+  }
+  assert.deepEqual(covered, { 760: true, 899: true, 900: true, 901: false, 1180: false });
+
+  // A window narrowed while the list has the keyboard hands it to the panel that now covers the list, and widened again
+  // gives the list back.
+  await hubTab(page, "skills").click();
+  await openItem(page, page.locator("[data-skill-key]").first());
+  await page.locator('[data-focus-key^="skill-inspect:"]').nth(1).focus();
+  await page.setViewportSize({ width: 760, height: 760 });
+  await page.waitForFunction(() => document.activeElement?.closest("[data-item-panel]"), null, { timeout: 5000 });
+  assert.deepEqual(await walk(), ["panel", "sidebar"]);
+  await page.setViewportSize({ width: 1180, height: 760 });
+  await settled(page);
+  assert.deepEqual(await walk(), ["page", "panel", "sidebar"]);
+
+  // The search box the panel covers is still one Ctrl+F away, which closes the panel to reach it.
+  await page.setViewportSize({ width: 760, height: 760 });
+  await settled(page);
+  assert.equal(await covers(), true);
+  await page.keyboard.press("ControlOrMeta+f");
+  await panelOf(page).waitFor({ state: "detached", timeout: 5000 }).catch(() => assert.fail("Ctrl+F closes the panel over the search box"));
+  await page.waitForFunction(() => document.activeElement?.id === "skills-search", null, { timeout: 5000 });
+  t.diagnostic(`${states + 2} states walked with Tab`);
 });
 
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
@@ -6226,10 +6389,8 @@ if (payload.includes("rm -rf")) {
   await addPack(page, guardPack);
   await rescan(page);
 
-  // 1. Offline SVG icons + live-detected harnesses in Sidebar & Settings (plain-English switching explanations)
-  const ready = page.getByRole("button", { name: /^\d+ agents ready$/ });
-  assert.equal(await ready.locator("svg").count(), 4, "the sidebar shows the first four agents");
-  await ready.click();
+  // 1. Offline SVG icons + live-detected harnesses in Settings (plain-English switching explanations)
+  await tab(page, "Settings");
   const agentsPanel = page.locator('[data-testid="settings-agents-panel"]');
   await agentsPanel.scrollIntoViewIfNeeded();
   for (const id of ["copilot", "kimi", "opencode"]) {

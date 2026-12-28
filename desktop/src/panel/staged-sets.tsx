@@ -42,7 +42,7 @@ function StagedCard({ item }: { item: StagedSet }) {
       {item.decision === "unconfirmed" ? <Note>Apply was pressed, but its outcome was not recorded. Check History before anything else.</Note> : null}
       <details className="text-xs">
         <summary className="cursor-pointer [overflow-wrap:anywhere]">Staged file <span className="font-mono">{item.name}</span></summary>
-        <pre aria-label="Staged file" tabIndex={0} className="mt-1 max-h-60 overflow-auto rounded-md bg-muted px-2.5 py-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">{item.file}</pre>
+        <pre aria-label="Staged file" tabIndex={0} className="mt-1 max-h-60 overflow-auto rounded-md bg-muted px-2.5 py-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{item.file}</pre>
       </details>
       {open ? (
         <div className="flex gap-1.5">

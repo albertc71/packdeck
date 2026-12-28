@@ -40,117 +40,118 @@
   }
 }
 
-/* Packdeck's light and dark colours, carried over from the hand-built panel's stylesheet. The light success and
-   warning text colours are darker than that panel's so their labels keep 4.5:1 contrast on the tinted fills;
-   -foreground names are the text colours for those fills.
+/* Packdeck's light and dark colours. The page is a sheet (--background) on the window's ground (--sidebar), and a tint
+   (--muted, --surface) or the stronger tint (--secondary, --accent) sets something apart on it, not a line. Text keeps
+   4.5:1 on every one of these, and a switch keeps 3:1 on the sheet and the tint. -foreground names are the text colours
+   for their fills.
    [data-theme] repeats them so a forced theme takes its own colours inside a page of the other one. */
 :root,
 [data-theme] {
   color-scheme: light;
-  --radius: 0.625rem;
+  --radius: 0.5rem;
   --background: #ffffff;
-  --foreground: #18181b;
-  --surface: #fafafa;
+  --foreground: #1d1d22;
+  --surface: #f5f5f7;
   --card: #ffffff;
-  --card-foreground: #18181b;
+  --card-foreground: #1d1d22;
   --popover: #ffffff;
-  --popover-foreground: #18181b;
-  --primary: #18181b;
+  --popover-foreground: #1d1d22;
+  --primary: #1d1d22;
   --primary-foreground: #ffffff;
-  --secondary: #ececef;
-  --secondary-foreground: #18181b;
-  --muted: #f1f1f3;
-  --muted-foreground: #5f5f69;
-  --accent: #f1f1f3;
-  --accent-foreground: #18181b;
+  --secondary: #ebebee;
+  --secondary-foreground: #1d1d22;
+  --muted: #f5f5f7;
+  --control: var(--muted);
+  --muted-foreground: #61616c;
+  --accent: #ebebee;
+  --accent-foreground: #1d1d22;
   --destructive: #dc2626;
   --destructive-foreground: #b91c1c;
-  --border: #e4e4e7;
+  --border: #e9e9ed;
   --input: #d4d4d8;
-  --ring: #4f46e5;
-  --chart-1: #4f46e5;
-  --chart-2: #16a34a;
-  --chart-3: #d97706;
+  --ring: #6a66e0;
+  --chart-1: #5753d0;
+  --chart-2: #3d9a68;
+  --chart-3: #925a10;
   --chart-4: #dc2626;
-  --chart-5: #5f5f69;
-  --sidebar: #f6f6f7;
-  --sidebar-foreground: #52525b;
-  --sidebar-primary: #4f46e5;
+  --chart-5: #61616c;
+  --sidebar: #f4f4f6;
+  --sidebar-foreground: #61616c;
+  --sidebar-primary: #5753d0;
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #ececef;
-  --sidebar-accent-foreground: #18181b;
-  --sidebar-border: #e4e4e7;
-  --sidebar-ring: #4f46e5;
-  --brand: #4f46e5;
-  --brand-button: #4f46e5;
-  --brand-button-hover: #4338ca;
-  --brand-soft: rgba(79, 70, 229, 0.09);
-  --brand-border: rgba(79, 70, 229, 0.3);
-  --brand-foreground: #4338ca;
-  --success: #16a34a;
-  --success-soft: rgba(22, 163, 74, 0.1);
-  --success-border: rgba(22, 163, 74, 0.3);
-  --success-foreground: #166534;
-  --warning: #d97706;
-  --warning-soft: rgba(217, 119, 6, 0.09);
-  --warning-border: rgba(217, 119, 6, 0.35);
-  --warning-foreground: #92400e;
-  --switch: #16a34a;
-  --switch-off: #dcdce1;
+  --sidebar-accent: #ebebee;
+  --sidebar-accent-foreground: #1d1d22;
+  --sidebar-border: #e9e9ed;
+  --sidebar-ring: #6a66e0;
+  --brand: #5753d0;
+  --brand-button: #5753d0;
+  --brand-button-hover: #4d49b7;
+  --brand-soft: rgb(87 83 208 / 0.09);
+  --brand-border: rgb(87 83 208 / 0.3);
+  --brand-foreground: #4a45bd;
+  --success: #3d9a68;
+  --success-soft: rgb(61 154 104 / 0.11);
+  --success-border: rgb(61 154 104 / 0.3);
+  --success-foreground: #246b45;
+  --warning: #925a10;
+  --warning-soft: rgb(146 90 16 / 0.09);
+  --warning-border: rgb(146 90 16 / 0.3);
+  --warning-foreground: #925a10;
+  --switch: #3d9a68;
+  --switch-off: #8b8b96;
   --switch-thumb: #ffffff;
-  --switch-thumb-off: #ffffff;
+  --scrollbar: #d3d3d9;
+  --deck-raised: #ffffff;
+  --raise: 0 0 0 1px rgb(20 20 30 / 0.07), 0 6px 18px -8px rgb(20 20 30 / 0.16);
 
   @variant dark {
     color-scheme: dark;
-    --background: #111113;
-    --foreground: #ededef;
-    --surface: #17171a;
-    --card: #1b1b1f;
-    --card-foreground: #ededef;
-    --popover: #1b1b1f;
-    --popover-foreground: #ededef;
-    --primary: #ededef;
-    --primary-foreground: #111113;
-    --secondary: #26262d;
-    --secondary-foreground: #ededef;
-    --muted: #212126;
-    --muted-foreground: #a0a0ab;
-    --accent: #212126;
-    --accent-foreground: #ededef;
+    --background: #1b1b1e;
+    --foreground: #e7e7eb;
+    --surface: #232327;
+    --card: #1b1b1e;
+    --card-foreground: #e7e7eb;
+    --popover: #1b1b1e;
+    --popover-foreground: #e7e7eb;
+    --primary: #e7e7eb;
+    --primary-foreground: #1b1b1e;
+    --secondary: #2b2b30;
+    --secondary-foreground: #e7e7eb;
+    --muted: #232327;
+    --muted-foreground: #a2a2ad;
+    --accent: #2b2b30;
+    --accent-foreground: #e7e7eb;
     --destructive: #ef4444;
     --destructive-foreground: #fca5a5;
-    --border: #2b2b32;
-    --input: #373742;
-    --ring: #6366f1;
-    --chart-1: #6366f1;
-    --chart-2: #22c55e;
-    --chart-3: #f59e0b;
+    --border: #2c2c32;
+    --input: #3a3a42;
+    --chart-1: #8783ec;
+    --chart-2: #4aa877;
+    --chart-3: #d9a441;
     --chart-4: #ef4444;
-    --chart-5: #a0a0ab;
-    --sidebar: #0c0c0e;
-    --sidebar-foreground: #b4b4bd;
-    --sidebar-primary: #6366f1;
-    --sidebar-primary-foreground: #ffffff;
-    --sidebar-accent: #1b1b1f;
-    --sidebar-accent-foreground: #ededef;
-    --sidebar-border: #2b2b32;
-    --sidebar-ring: #6366f1;
-    --brand: #6366f1;
-    --brand-soft: rgba(99, 102, 241, 0.16);
-    --brand-border: rgba(99, 102, 241, 0.42);
-    --brand-foreground: #a5b4fc;
-    --success: #22c55e;
-    --success-soft: rgba(34, 197, 94, 0.14);
-    --success-border: rgba(34, 197, 94, 0.35);
-    --success-foreground: #86efac;
-    --warning: #f59e0b;
-    --warning-soft: rgba(245, 158, 11, 0.13);
-    --warning-border: rgba(245, 158, 11, 0.38);
-    --warning-foreground: #fcd34d;
-    --switch: #22c55e;
-    --switch-off: #3a3a43;
-    --switch-thumb: #ffffff;
-    --switch-thumb-off: #ededef;
+    --chart-5: #a2a2ad;
+    --sidebar: #141416;
+    --sidebar-foreground: #a2a2ad;
+    --sidebar-accent: #2b2b30;
+    --sidebar-accent-foreground: #e7e7eb;
+    --sidebar-border: #2c2c32;
+    --brand: #8783ec;
+    --brand-soft: rgb(135 131 236 / 0.16);
+    --brand-border: rgb(135 131 236 / 0.4);
+    --brand-foreground: #b3b0f4;
+    --success: #4aa877;
+    --success-soft: rgb(74 168 119 / 0.15);
+    --success-border: rgb(74 168 119 / 0.35);
+    --success-foreground: #85cfa8;
+    --warning: #d9a441;
+    --warning-soft: rgb(217 164 65 / 0.13);
+    --warning-border: rgb(217 164 65 / 0.35);
+    --warning-foreground: #d9a441;
+    --switch: #4aa877;
+    --switch-off: #7d7d88;
+    --scrollbar: #3d3d45;
+    --deck-raised: #2b2b30;
+    --raise: 0 0 0 1px rgb(255 255 255 / 0.07), 0 8px 20px -10px rgb(0 0 0 / 0.6);
   }
 }
 
@@ -169,6 +170,8 @@
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
+  /* The fill of a quiet button or a field. A tinted box sets --control to the sheet, or they would vanish on it. */
+  --color-control: var(--control);
   --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
@@ -207,19 +210,26 @@
   --color-switch: var(--switch);
   --color-switch-off: var(--switch-off);
   --color-switch-thumb: var(--switch-thumb);
-  --color-switch-thumb-off: var(--switch-thumb-off);
-  --radius-sm: calc(var(--radius) * 0.6);
-  --radius-md: calc(var(--radius) * 0.8);
+  /* Three corners: 8 px for a control, 12 px for a card or the sheet, 16 px for a dialog. */
+  --radius-sm: var(--radius);
+  --radius-md: var(--radius);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) * 1.4);
-  --radius-2xl: calc(var(--radius) * 1.8);
-  --radius-3xl: calc(var(--radius) * 2.2);
-  --radius-4xl: calc(var(--radius) * 2.6);
+  --radius-xl: calc(var(--radius) * 1.5);
+  --radius-2xl: calc(var(--radius) * 2);
+  --radius-3xl: calc(var(--radius) * 2);
+  /* Five text sizes, 22, 16, 14, 13 (text-[13px]) and 12 px, in two weights, 400 and 560. */
+  --text-2xl: 1.375rem;
+  --text-2xl--line-height: 1.3;
+  --text-lg: 1rem;
+  --text-lg--line-height: 1.4;
+  --font-weight-medium: 560;
+  --font-weight-semibold: 560;
+  --font-weight-bold: 560;
 }
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border;
   }
   html,
   body {
@@ -231,10 +241,22 @@
     font-size: 13px;
     line-height: 1.45;
   }
+  b,
+  strong {
+    font-weight: var(--font-weight-semibold);
+  }
+  /* The colour is inherited and the width is not. Any ::-webkit-scrollbar rule would be ignored beside these two. */
+  :root,
+  [data-theme] {
+    scrollbar-color: var(--scrollbar) transparent;
+  }
+  * {
+    scrollbar-width: thin;
+  }
 }
 
-/* A profile on Home is a small deck of cards: two more edges show behind it, and they rise in the profile's own colour
-   when it is on. */
+/* A profile on Home is a small deck of cards. One that is off lies flat; one that is on is raised, with two more edges
+   behind it in the profile's own colour, mixed into the sheet. */
 @layer components {
   .deck {
     position: relative;
@@ -242,12 +264,14 @@
   .deck-card {
     position: relative;
     z-index: 1;
-    height: 156px;
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    background: var(--card);
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.05);
-    transition: border-color 180ms;
+    height: 132px;
+    border-radius: 12px;
+    background: var(--muted);
+    transition: background-color 180ms, box-shadow 180ms;
+  }
+  .deck[data-on] > .deck-card {
+    background: var(--deck-raised);
+    box-shadow: var(--raise);
   }
   .deck::before,
   .deck::after {
@@ -255,25 +279,23 @@
     position: absolute;
     height: 24px;
     border-radius: 12px 12px 0 0;
-    background: var(--switch-off);
-    transition: transform 180ms ease-out, background-color 180ms;
+    opacity: 0;
+    transition: transform 180ms cubic-bezier(0.2, 0.7, 0.3, 1), opacity 180ms;
   }
   .deck::before {
     inset: -12px 26px auto;
-    opacity: 0.55;
-    transform: translateY(6px);
+    background: color-mix(in srgb, var(--deck) 26%, var(--background));
+    transform: translateY(10px);
   }
   .deck::after {
     inset: -6px 13px auto;
-    transform: translateY(3px);
+    background: color-mix(in srgb, var(--deck) 48%, var(--background));
+    transform: translateY(5px);
   }
   .deck[data-on]::before,
   .deck[data-on]::after {
-    background: var(--deck);
+    opacity: 1;
     transform: none;
-  }
-  .deck[data-on] > .deck-card {
-    border-color: color-mix(in srgb, var(--deck) 40%, var(--border));
   }
 }
 

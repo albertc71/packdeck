@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { DedupeDetails } from "./dedupe-details"
 import { HealthDetails } from "./health-details"
 import { clashChoice, nameList, type ClashNeed, type Need } from "./home-model"
-import { ReloadSteps, Refusal, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
+import { MEDIUM, ReloadSteps, Refusal, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
 import { isWholePackMember, packTitle } from "./model"
 import { acting, applyChecked, useDescription, usePanel, viewOn } from "./panel-state"
 
@@ -49,12 +49,12 @@ export function NeedsYou() {
   const row = (need: Row) => {
     const Icon = ICONS[need.kind]
     return (
-      <li key={need.id} data-need={need.kind} className="flex flex-wrap items-center gap-3 py-[11px] pr-3 pl-3.5">
-        <span className={`grid size-[30px] shrink-0 place-items-center rounded-[9px] ${need.kind === "reload" ? "bg-brand-soft text-brand-foreground" : "bg-warning-soft text-warning-foreground"}`}><Icon className="size-4" /></span>
-        <p className="min-w-[150px] flex-1 font-medium [overflow-wrap:anywhere]">{need.title}{need.detail ? <span className="block text-[13px] font-normal text-muted-foreground">{need.detail}</span> : null}</p>
+      <li key={need.id} data-need={need.kind} className="flex flex-wrap items-center gap-3 py-2 pr-2.5 pl-3.5">
+        <Icon aria-hidden="true" className={`size-[18px] shrink-0 ${need.kind === "reload" ? "text-muted-foreground" : "text-warning-foreground"}`} />
+        <p className="min-w-[150px] flex-1 [overflow-wrap:anywhere]">{need.title}{need.detail ? <span className="block text-[13px] text-muted-foreground">{need.detail}</span> : null}</p>
         {button(need)}
         {open === need.id && unfolds(need) ? (
-          <div className="basis-full pb-1 pl-[42px]">
+          <div className="basis-full pb-1 pl-[30px]">
             {need.kind === "reload" ? <ReloadSteps steps={need.steps} /> : need.kind === "duplicates" ? <DedupeDetails /> : <HealthDetails need={need} />}
           </div>
         ) : null}
@@ -63,12 +63,12 @@ export function NeedsYou() {
   }
   return (
     <>
-      <ul aria-label="Needs you" className="mb-7 list-none divide-y overflow-hidden rounded-xl border bg-card p-0">
+      <ul aria-label="Needs you" className="mb-[34px] list-none rounded-xl bg-muted px-0 py-1 [--control:transparent]">
         {needs.map((need) => need.kind === "smaller" ? (
           <React.Fragment key={need.id}>
             <li data-need={need.kind}>
               <button type="button" data-focus-key={need.id} aria-expanded={!folded} onClick={() => setFolded(!folded)}
-                className="flex w-full items-center gap-3 py-[13px] pr-[18px] pl-3.5 text-left font-medium transition-colors outline-none hover:bg-surface focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset">
+                className="flex min-h-11 w-full cursor-pointer items-center gap-3 rounded-lg py-2 pr-[18px] pl-3.5 text-left transition-colors duration-120 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
                 <span className="flex-1">{need.title}</span>
                 <ChevronDownIcon className={`size-4 text-muted-foreground transition-transform ${folded ? "" : "rotate-180"}`} />
               </button>
@@ -135,7 +135,7 @@ export function ClashDialog({ need: { clash, versions: different }, onClose }: {
         {split.size ? ` A profile that lets go of it keeps the pack's other skills, but no longer gets new ones: ${nameList([...split].map(([title, names]) => `${title} in ${nameList(names)}`))}.` : ""}
         {held ? ` ${held} holds ${clash.name} inside a whole pack that also brings hooks, tool servers, subagents or commands, so you change it there.` : ""}
       </p>
-      <SheetEnd><Button variant="outline" className="h-9 rounded-[9px] px-3.5" disabled={acting(state)} onClick={onClose}>Decide later</Button></SheetEnd>
+      <SheetEnd><Button variant="outline" className={MEDIUM} disabled={acting(state)} onClick={onClose}>Decide later</Button></SheetEnd>
     </Sheet>
   )
 }

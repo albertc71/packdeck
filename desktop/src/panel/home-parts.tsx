@@ -2,6 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon, type AgentIdentity } from "@/components/harness-icons"
+import { ChevronRightIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 
@@ -9,9 +10,14 @@ import { contentsOf, loadedCoverage } from "./home-model"
 import type { Profile, Reload } from "./model"
 import { usePanel } from "./panel-state"
 
-export const MEDIUM = "h-9 rounded-[9px] px-3.5 font-[550]"
-export const SMALL = "h-8 rounded-lg px-3 text-[13px] font-[550]"
-export const BIG = "h-[46px] rounded-[11px] px-[22px] text-[15px] font-semibold"
+// Every page starts 48 px from the sheet's left edge, under one 26 px top, so no title moves between screens. A narrow
+// window keeps 32 px there: a Library row's tick box stands in that margin.
+export const EDGE = "px-12 max-[900px]:pr-4 max-[900px]:pl-8"
+export const COLUMN = `w-full max-w-[1016px] ${EDGE}`
+export const PAGE = `${COLUMN} pt-[26px] pb-[84px] max-[900px]:pt-5`
+export const MEDIUM = "h-[34px] px-3.5"
+export const SMALL = "h-[30px] px-3 text-[13px]"
+export const BIG = "h-11 px-6"
 export const MENU = "w-[248px] rounded-xl p-1.5"
 export const MENU_ITEM = "h-9 gap-2.5 rounded-lg px-2.5"
 export const QUIET = "h-auto rounded-lg px-1 py-1 text-sm font-medium text-muted-foreground hover:bg-transparent hover:text-foreground hover:underline dark:hover:bg-transparent"
@@ -21,9 +27,11 @@ export function Fold({ title, open, children }: { title: string; open?: boolean;
   // Opened from outside only, so the person can still fold it: a value React kept would open it again on every redraw.
   React.useEffect(() => { if (open && details.current) details.current.open = true }, [open])
   return (
-    <details ref={details} className="mt-3.5">
-      <summary className="cursor-pointer rounded-sm py-1 text-sm font-medium text-muted-foreground hover:text-foreground">{title}</summary>
-      <div className="grid gap-1.5 pt-1.5 pl-4 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{children}</div>
+    <details ref={details} className="group/fold mt-3.5">
+      <summary className="-ml-1.5 flex w-fit max-w-full cursor-pointer list-none items-center gap-1.5 rounded-lg py-1 pr-2 pl-1 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
+        <ChevronRightIcon className="size-4 shrink-0 transition-transform duration-150 group-open/fold:rotate-90" />{title}
+      </summary>
+      <div className="grid gap-1.5 pt-1.5 pl-5 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{children}</div>
     </details>
   )
 }
@@ -33,8 +41,8 @@ export function AgentStack({ agents, off, has, max = Infinity, className = "" }:
   const shown = all.length > max ? all.slice(0, max - 1) : all
   const names = all.map((agent) => agent.display).join(", ")
   return (
-    <span role="img" aria-label={names || "No agent yet"} title={all.length > shown.length ? names : undefined} className={`flex shrink-0 items-center gap-1.5 transition-opacity duration-150 ${off ? "opacity-35 grayscale" : ""} ${className}`}>
-      {shown.map((agent) => <HarnessIcon key={agent.id} harness={agent.id} className="size-[18px]" />)}
+    <span role="img" aria-label={names || "No agent yet"} title={all.length > shown.length ? names : undefined} className={`flex shrink-0 items-center gap-1.5 transition-opacity duration-150 ${off ? "opacity-40 grayscale" : ""} ${className}`}>
+      {shown.map((agent) => <HarnessIcon key={agent.id} harness={agent.id} className="size-4" />)}
       {all.length > shown.length ? <span className="text-xs">{`+${all.length - shown.length}`}</span> : null}
     </span>
   )
@@ -78,9 +86,9 @@ export function Sheet({ title, description, onClose, busy, wide, footer, bodyRef
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
       {footer ? (
-        <DialogContent showCloseButton={false} data-testid={testId} className={`flex max-h-[88vh] flex-col overflow-hidden rounded-2xl p-[22px] ${wide ? "sm:max-w-[520px]" : "sm:max-w-[440px]"}`}>
+        <DialogContent showCloseButton={false} data-testid={testId} className={`flex max-h-[88vh] flex-col overflow-hidden p-[22px] ${wide ? "sm:max-w-[520px]" : "sm:max-w-[440px]"}`}>
           <div className="shrink-0">
-            <DialogTitle className="text-lg leading-snug font-[620] [overflow-wrap:anywhere]">{title}</DialogTitle>
+            <DialogTitle className="text-lg leading-snug [overflow-wrap:anywhere]">{title}</DialogTitle>
             {description ? <DialogDescription className="mt-1.5">{description}</DialogDescription> : null}
           </div>
           <div ref={bodyRef} data-testid="sheet-body" className="min-h-0 flex-1 overflow-y-auto pr-1">
@@ -91,8 +99,8 @@ export function Sheet({ title, description, onClose, busy, wide, footer, bodyRef
           </div>
         </DialogContent>
       ) : (
-        <DialogContent showCloseButton={false} data-testid={testId} className={`block max-h-[88vh] overflow-y-auto rounded-2xl p-[22px] ${wide ? "sm:max-w-[520px]" : "sm:max-w-[440px]"}`}>
-          <DialogTitle className="text-lg leading-snug font-[620] [overflow-wrap:anywhere]">{title}</DialogTitle>
+        <DialogContent showCloseButton={false} data-testid={testId} className={`block max-h-[88vh] overflow-y-auto p-[22px] ${wide ? "sm:max-w-[520px]" : "sm:max-w-[440px]"}`}>
+          <DialogTitle className="text-lg leading-snug [overflow-wrap:anywhere]">{title}</DialogTitle>
           {description ? <DialogDescription className="mt-1.5">{description}</DialogDescription> : null}
           {children}
         </DialogContent>
@@ -127,7 +135,7 @@ export const SheetEnd = ({ children }: { children: React.ReactNode }) => <div cl
 
 export function SheetRow({ title, detail, children }: { title: React.ReactNode; detail?: React.ReactNode; children?: React.ReactNode }) {
   return (
-    <li className="flex items-center gap-3 border-t py-2.5 first:border-t-0">
+    <li className="flex items-center gap-3 py-2">
       <div className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{title}{detail ? <span className="block text-[13px] font-normal text-muted-foreground">{detail}</span> : null}</div>
       {children}
     </li>
@@ -169,5 +177,5 @@ export function ScreenHeading({ className = "", children }: { className?: string
   React.useEffect(() => {
     if (!document.activeElement || document.activeElement === document.body) heading.current?.focus({ preventScroll: true })
   }, [])
-  return <h1 ref={heading} tabIndex={-1} className={`leading-tight font-[650] tracking-[-.02em] outline-none [overflow-wrap:anywhere] ${className}`}>{children}</h1>
+  return <h1 ref={heading} tabIndex={-1} className={`font-semibold tracking-[-.015em] outline-none [overflow-wrap:anywhere] ${className}`}>{children}</h1>
 }

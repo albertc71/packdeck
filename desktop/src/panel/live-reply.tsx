@@ -4,6 +4,7 @@ import * as React from "react"
 
 import { Button } from "@/components/ui/button"
 
+import { EDGE } from "./home-parts"
 import { liveFiles } from "./live-files"
 import { usePanel, type Sending } from "./panel-state"
 import { Note } from "./parts"
@@ -143,7 +144,7 @@ export function Live() {
   const { state } = usePanel()
   const running = draftSending(state)
   return (
-    <div className="min-h-0 flex-1 overflow-auto px-[18px] pt-3.5 pb-5">
+    <div className={`min-h-0 flex-1 overflow-auto pt-3.5 pb-5 ${EDGE}`}>
       <div className="flex max-w-[760px] flex-col gap-3.5">
         {running.length === 0 ? <Note>No Send is running. A reply shows here while it is written.</Note> : null}
         {running.map((id) => (

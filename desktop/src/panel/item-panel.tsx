@@ -19,7 +19,8 @@ export const readerId = (reader: ReaderTarget): string =>
 const holdsText = (target: EventTarget | null) =>
   (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type !== "checkbox")) && target.value !== ""
 
-export function ItemPanel({ children }: { children: React.ReactNode }) {
+// `over`: the window is too narrow for both, so the panel lies over the whole list, which is inert meanwhile.
+export function ItemPanel({ over, children }: { over: boolean; children: React.ReactNode }) {
   const { state, actions } = usePanel()
   const frame = React.useRef<HTMLElement>(null)
   // Kept while the panel stands, so a person comparing items finds the same parts open on each.
@@ -36,6 +37,11 @@ export function ItemPanel({ children }: { children: React.ReactNode }) {
   }), [open])
   const id = readerId(state.reader!)
   React.useEffect(() => frame.current?.focus({ preventScroll: true }), [id])
+  // A window made narrower takes the keyboard from the list it covers.
+  React.useEffect(() => {
+    const at = document.activeElement
+    if (over && (!at || at === document.body || at.closest("[inert]"))) frame.current?.focus({ preventScroll: true })
+  }, [over])
 
   const close = React.useRef(actions.closeReader)
   close.current = actions.closeReader
@@ -54,7 +60,8 @@ export function ItemPanel({ children }: { children: React.ReactNode }) {
       tabIndex={-1}
       aria-labelledby="item-panel-name"
       data-item-panel
-      className="flex w-[clamp(320px,34vw,372px)] shrink-0 flex-col border-l bg-background outline-none duration-150 animate-in fade-in-0 slide-in-from-right-2 max-[680px]:absolute max-[680px]:inset-y-0 max-[680px]:right-0 max-[680px]:z-20 max-[680px]:shadow-xl"
+      data-over={over ? "" : undefined}
+      className={`group/panel flex flex-col bg-muted outline-none [--control:var(--background)] duration-160 ease-out animate-in fade-in-0 slide-in-from-right-2.5 ${over ? "absolute inset-0 z-20" : "my-2 mr-2 w-[340px] shrink-0 rounded-lg"}`}
     >
       <FoldsContext.Provider value={folds}>{children}</FoldsContext.Provider>
     </aside>

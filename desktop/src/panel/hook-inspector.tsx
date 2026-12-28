@@ -126,7 +126,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
             : notLoaded ? notLoaded.detail ?? "Antigravity did not load any hooks from this file."
             : hook.stashed || hook.quarantined ? "Packdeck moved its files aside. Its switch puts them back."
             : hookCanDirectToggle(hook) ? undefined : hook.states.find((s) => s.detail)?.detail ?? "Packdeck cannot switch this hook."}>
-          {hook.enforced || notLoaded || hookIsReadOnly(hook) ? null : <PanelSwitch size="md" checked={isOn} focusKey="panel-switch" label={`Switch hook ${title}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
+          {hook.enforced || notLoaded || hookIsReadOnly(hook) ? null : <PanelSwitch checked={isOn} focusKey="panel-switch" label={`Switch hook ${title}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
         </StateBox>
       )}
       <DuplicateBox duplicate={hook.duplicateStatus} fixable={hook.canDeduplicate ?? false} />
@@ -246,7 +246,7 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
         <h4 className="text-[13px] font-medium text-foreground">Check trigger</h4>
         <Badge variant="secondary" className="text-xs">Preview only · no script runs</Badge>
       </div>
-      <div className="flex flex-col gap-3 rounded-lg border bg-card p-3 text-xs">
+      <div className="flex flex-col gap-3 rounded-lg bg-background p-3 text-xs">
         <div className="grid gap-2">
           <div className="flex flex-col gap-1">
             <label htmlFor="hook-trigger-event" className="text-[13px] text-muted-foreground">
@@ -284,14 +284,14 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
         <div
           data-testid="hook-trigger-result"
           aria-live="polite"
-          className={`flex flex-col gap-2 rounded-md border p-2.5 ${
+          className={`flex flex-col gap-2 rounded-md p-2.5 ${
             result.status === "match"
-              ? "border-success-border bg-success-soft/50"
+              ? "bg-success-soft"
               : result.status === "no-match"
-                ? "border-destructive/30 bg-destructive/10"
+                ? "bg-destructive/10"
                 : result.status === "not-evaluated"
-                  ? "border-warning-border bg-warning-soft/50"
-                  : "border-border bg-surface"
+                  ? "bg-warning-soft"
+                  : "bg-muted"
           }`}
         >
           <div className="flex flex-wrap items-center gap-2">
@@ -301,7 +301,7 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
             <span className="min-w-0 flex-1 font-medium text-foreground [overflow-wrap:anywhere]">{result.summary}</span>
           </div>
 
-          <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2">
+          <div className="flex flex-col gap-1.5 pt-1">
             <div data-testid="hook-trigger-dialect" className="flex flex-wrap items-start gap-2">
               <span className="w-full text-xs font-medium text-muted-foreground">Dialect</span>
               <Badge variant={result.dialect.supported ? "secondary" : "warning"} className="text-xs">
@@ -335,14 +335,14 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
           </div>
 
           {result.notes.length > 0 ? (
-            <ul className="m-0 list-disc space-y-0.5 border-t border-border/60 pt-2 pl-4 text-xs text-muted-foreground">
+            <ul className="m-0 list-disc space-y-0.5 pt-1 pl-4 text-xs text-muted-foreground">
               {result.notes.map((note, idx) => (
                 <li key={idx} className="[overflow-wrap:anywhere]">{note}</li>
               ))}
             </ul>
           ) : null}
 
-          <p data-testid="hook-trigger-disclaimer" className="m-0 border-t border-border/60 pt-2 text-xs text-muted-foreground">
+          <p data-testid="hook-trigger-disclaimer" className="m-0 pt-1 text-xs text-muted-foreground">
             {result.disclaimer}
           </p>
         </div>
@@ -517,7 +517,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
 
   return (
     <div data-testid="hook-test-run-tab" className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-surface px-3 py-2 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-background px-3 py-2 text-xs">
         <div className="flex items-center gap-1.5 text-muted-foreground">
           <ShieldCheckIcon className="size-3.5 shrink-0 text-success-foreground" />
           <span>Preview-first isolated runner. Hooks never auto-run and test runs never edit approvals.json.</span>
@@ -747,7 +747,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             </Button>
           </div>
         </div>
-        <div className="rounded-lg border bg-card p-2.5 text-xs">
+        <div className="rounded-lg bg-background p-2.5 text-xs">
           {optInNames.length > 0 || alwaysBlockedNames.length > 0 ? (
             <div className="flex flex-col gap-2">
               {optInNames.length > 0 ? (
@@ -800,7 +800,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           )}
 
           {showKeptEnv && preview ? (
-            <div className="mt-2.5 max-h-36 overflow-auto border-t pt-2">
+            <div className="mt-2.5 max-h-36 overflow-auto pt-1">
               <div className="mb-1 text-xs font-medium text-muted-foreground">Variables passed to the hook:</div>
               <div className="flex flex-col gap-1 font-mono text-xs">
                 {preview.env.kept.map((entry) => (
@@ -831,7 +831,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               <RotateCcwIcon data-icon="inline-start" />Refresh preview
             </Button>
           </div>
-          <div className="flex flex-col gap-2 rounded-lg border bg-card p-3 text-xs">
+          <div className="flex flex-col gap-2 rounded-lg bg-background p-3 text-xs">
             {preview.httpRequest ? (
               <>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -888,7 +888,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             </div>
 
             {preview.warnings.length > 0 ? (
-              <div className="flex flex-col gap-1 rounded border border-warning-border bg-warning-soft px-2.5 py-1.5 text-xs text-warning-foreground">
+              <div className="flex flex-col gap-1 rounded-lg bg-warning-soft px-2.5 py-1.5 text-xs text-warning-foreground">
                 {preview.warnings.map((w, i) => (
                   <div key={i} className="flex items-start gap-1.5">
                     <TriangleAlertIcon className="mt-0.5 size-3 shrink-0" />
@@ -901,7 +901,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         </section>
       ) : null}
 
-      <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+      <div className="flex flex-wrap items-center gap-2 pt-1">
         <Button
           type="button"
           variant="brand"
@@ -936,7 +936,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       ) : null}
 
       {result ? (
-        <section data-testid="hook-test-result" className="flex flex-col gap-3 rounded-lg border bg-card p-3.5">
+        <section data-testid="hook-test-result" className="flex flex-col gap-3 rounded-lg bg-background p-3.5">
           <div className="flex flex-wrap items-center gap-2">
             <h4 className="text-[13px] font-medium text-foreground">Test result</h4>
             <Badge
@@ -998,7 +998,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             </div>
           </div>
 
-          <div data-testid="hook-scratch-diff" className="flex flex-col gap-1.5 border-t pt-2.5">
+          <div data-testid="hook-scratch-diff" className="flex flex-col gap-1.5 pt-1">
             <div className="flex flex-wrap items-center gap-2">
               <h4 className="text-[13px] font-medium text-foreground">Scratch file diff</h4>
               <span className="text-xs text-muted-foreground">{result.scratchDiff.summary}</span>
@@ -1009,7 +1009,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             {result.scratchDiff.available && result.scratchDiff.changes.length > 0 ? (
               <div className="flex flex-col gap-2">
                 {result.scratchDiff.changes.map((entry) => (
-                  <div key={`${entry.status}:${entry.path}`} className="rounded border bg-surface p-2 text-xs">
+                  <div key={`${entry.status}:${entry.path}`} className="rounded-lg bg-muted p-2 text-xs">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge
                         variant={entry.status === "added" ? "success" : entry.status === "deleted" ? "destructive" : "warning"}
@@ -1023,7 +1023,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                       </span>
                     </div>
                     {entry.diff ? (
-                      <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-muted p-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-background p-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
                         {entry.diff}
                       </pre>
                     ) : null}
