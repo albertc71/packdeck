@@ -16,11 +16,12 @@ import {
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { closedBy, folderEntries, isLeftOut, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { closedBy, folderEntries, isLeftOut, isShowing, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
 import {
   antigravityPluginEnabled,
   antigravityRuns,
+  cannotCheckPlugins,
   canonicalHookIdentity,
   codexRuns,
   comparableMatcher,
@@ -1956,15 +1957,22 @@ function loadedPackHooks(
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const installed = installedInCodex ? codexHooks(folder, slug) : undefined;
     const hooksFile = installed?.file ?? path.join(folder, config);
-    const closed = unopenedPlugins && outermostClosed(path.dirname(hooksFile));
-    if (closed) unopenedPlugins(closed.path, closed.error);
     const configJson = installed?.config ?? pluginJson(hooksFile);
     const written = pluginJson(path.join(folder, PARTS_RECORD)).parts;
+    // Claude Code alone reads hooks from a published skill's front matter; skip walking skills when the plugin recorded no parts.
+    const inSkills = harness === "claude" && Array.isArray(written) && written.length > 0;
+    // Codex's manifest says where its hooks are, and Claude Code's where its skills are.
+    const manifestFolder = installedInCodex ? ".codex-plugin" : inSkills ? ".claude-plugin" : undefined;
+    const manifestClosed = manifestFolder && outermostClosed(path.join(folder, manifestFolder));
+    for (const closed of [outermostClosed(path.dirname(hooksFile)), manifestClosed]) if (closed) unopenedPlugins?.(closed.path, closed.error);
     // Only Antigravity's form of hooks.json depends on plugin.json.
     const manifest = harness === "antigravity" ? pluginJson(path.join(folder, "plugin.json")) : null;
     const pluginItems = pluginHooks(configJson, manifest, hooksFile, folder, harness, slug, true);
-    // Claude Code alone reads hooks from a published skill's front matter; skip walking skills when the plugin recorded no parts.
-    if (harness === "claude" && Array.isArray(written) && written.length > 0) pluginItems.push(...pluginSkillHooks(folder, slug, true));
+    if (inSkills) {
+      // A caller that neither only shows nor hears of closed folders may be about to write, so it stops there by name.
+      if (manifestClosed && !isShowing() && !unopenedPlugins) throw cannotCheckPlugins(harness, manifestClosed);
+      pluginItems.push(...pluginSkillHooks(folder, slug, true, manifestClosed ? null : undefined));
+    }
     if (pluginItems.length) {
       // Only call a copy old when both selected routes are known and the replacement no longer runs this hook unconditionally.
       const next = path.join(home, "generated", "marketplace", "plugins", slug);

@@ -170,6 +170,18 @@ test("beside a closed folder of one profile's plugin every switch still goes thr
   }
 });
 
+// Listing the hooks takes Claude Code's skills from that manifest, and a hook switch lists them before it writes.
+test("a hook switch beside the closed manifest folder of a profile's plugin is refused by that folder's name and changes nothing", { skip }, (t) => {
+  const { at, engine, snapshot, files } = daily(t, true);
+  const manifest = at(`${OWN}/.claude-plugin`);
+  const lint = snapshot().hooks.find((hook) => hook.command === "npm run lint")!;
+  const before = files();
+  closed([manifest], () => assert.throws(() => engine.toggleHook(lint.id, false), { message: cannotCheck(manifest, "Claude Code") }));
+  assert.deepEqual(files(), before);
+  engine.toggleHook(lint.id, false);
+  assert.notDeepEqual(files(), before, "it goes through once the folder opens");
+});
+
 // The look before the fix cannot see a folder that closes while the fix runs. The check after it still has to stop, and must
 // not say that nothing changed.
 test("a copy of a profile's plugin that closes while the duplicate fix runs still stops it by name, without a claim that nothing changed", { skip }, (t) => {
@@ -213,6 +225,9 @@ test("packdeck dedupe and packdeck hooks name a closed plugins folder in plain w
     const { status, stdout, stderr } = packdeck("dedupe");
     assert.deepEqual({ status, stderr }, { status: 1, stderr: "" }, "it goes on, and finds the copies made above");
     assert.ok(stdout.includes(`${at(folder)} could not be read (EACCES)`), `dedupe beside ${folder}`);
+  });
+  // Its manifest tells which hooks Codex runs from its copy, and which skills Claude Code reads hooks from.
+  for (const folder of [CODEX, `${CODEX}/0.0.0`, `${CODEX}/0.0.0/.codex-plugin`, `${OWN}/.claude-plugin`]) closed([at(folder)], () => {
     const list = packdeck("hooks", "--json");
     assert.deepEqual({ status: list.status, stderr: list.stderr, ids: ids(list.stdout) }, { status: 0, stderr: `Packdeck could not open ${at(folder)} (EACCES), so this list may not show which agents load a pack's hook from there.\n`, ids: ids(everyHook.stdout) }, `hooks --json beside ${folder}`);
   });

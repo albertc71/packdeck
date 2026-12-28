@@ -100,7 +100,7 @@ export function ClosedAgentFolders() {
         <UnreadNotice
           label="Profile plugin folders Packdeck could not open"
           title={`${count(profilePlugins.length, "profile plugin folder")} could not be opened.`}
-          detail={`What an agent loads from ${them(profilePlugins)} could not be checked, so Packdeck may refuse to deduplicate or miss a duplicate until you can open ${them(profilePlugins)} again.`}
+          detail={`What an agent loads from ${them(profilePlugins)} could not be checked, so Packdeck may refuse to deduplicate or to switch a hook, or miss a duplicate, until you can open ${them(profilePlugins)} again.`}
           items={profilePlugins.map((folder) => ({ key: folder.path, ...folder }))}
         />
       ) : null}
