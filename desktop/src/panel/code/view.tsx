@@ -20,22 +20,34 @@ export const withMarks = (text: string): React.ReactNode => {
   return pieces.some((piece) => piece.hidden !== undefined) ? <Pieces pieces={pieces} /> : text
 }
 
-// What a selection stands for in the file: a mark gives back its character. row names a drawn line that holds no line
-// ending of its own, so one is put back between two of them.
+const ENDINGS: Record<string, string> = { CRLF: "\r\n", CR: "\r", LF: "\n" }
+
+// What a selection stands for in the file: a mark gives back its character or its line ending. row names a drawn line
+// that holds no line ending of its own, so one is put back between two of them.
 export function selectedSource(root: Element, range: Range, row?: string): string {
   const walker = root.ownerDocument.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */)
   let out = ""
   let last: Element | null = null
+  // An ending mark gives the line's ending, so the line feed drawn or put back after it is not added again.
+  let ended = false
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
     if (!range.intersectsNode(node)) continue
     const from = node === range.startContainer ? range.startOffset : 0
     const to = node === range.endContainer ? range.endOffset : node.data.length
     if (from >= to) continue
     const at = row ? node.parentElement!.closest(row) : null
-    if (last && at && at !== last) out += "\n"
+    if (last && at && at !== last && !ended) out += "\n"
     last = at ?? last
+    const ending = node.parentElement!.closest("[data-ending]")
+    if (ending) {
+      const real = ENDINGS[ending.getAttribute("data-ending")!] ?? ""
+      out += real
+      ended = real !== ""
+      continue
+    }
     const mark = node.parentElement!.closest("[data-cp]")
-    out += mark ? String.fromCodePoint(Number(mark.getAttribute("data-cp"))) : node.data.slice(from, to)
+    out += mark ? String.fromCodePoint(Number(mark.getAttribute("data-cp"))) : node.data.slice(ended && node.data[from] === "\n" ? from + 1 : from, to)
+    ended = false
   }
   return out
 }
@@ -48,7 +60,7 @@ export function copySource(event: React.ClipboardEvent<Element>, row?: string): 
   const range = selection.getRangeAt(0)
   if (!root.contains(range.commonAncestorContainer)) return
   // Lines that are elements of their own copy well enough as they are, unless a mark stands in for a character.
-  if (row && ![...root.querySelectorAll("[data-cp]")].some((mark) => range.intersectsNode(mark))) return
+  if (row && ![...root.querySelectorAll("[data-cp], [data-ending]")].some((mark) => range.intersectsNode(mark))) return
   event.preventDefault()
   event.clipboardData.setData("text/plain", selectedSource(root, range, row))
 }

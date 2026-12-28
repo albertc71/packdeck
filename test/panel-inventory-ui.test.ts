@@ -46,7 +46,7 @@ test("Plugins and Instructions show read-only data and which files differ, and t
 
       // Instruction files & drifted copies + .cursor/rules/*.mdc credited to the terminal version of Grok Build
       fs.writeFileSync(path.join(homes.claude, "CLAUDE.md"), "# Rules\nAlways test.\nUse strict types.\n");
-      fs.writeFileSync(path.join(homes.codex, "AGENTS.md"), "# Rules\nAlways test.\nUse loose types.\n");
+      fs.writeFileSync(path.join(homes.codex, "AGENTS.md"), "# Rules\nAlways test.\r\nUse loose types.\n");
       fs.mkdirSync(path.join(homes.cursor, "rules"), { recursive: true });
       fs.writeFileSync(path.join(homes.cursor, "rules", "style.mdc"), "---\ndescription: Style guide\nalwaysApply: true\n---\nPrefer concise code.\n");
 
@@ -91,6 +91,16 @@ test("Plugins and Instructions show read-only data and which files differ, and t
   assert.match(driftPanel.textContent ?? "", /Different/);
   assert.match(driftPanel.textContent ?? "", /Use strict types/);
   assert.match(driftPanel.textContent ?? "", /Use loose types/);
+
+  // A copy of the comparison keeps each column heading on its own line and gives each line its own ending.
+  const table = driftPanel.querySelector('[role="table"]')!;
+  const headings = [...table.querySelectorAll('[role="columnheader"]')].map((cell) => cell.textContent);
+  let copied = "";
+  const copy = new doc.defaultView!.Event("copy", { bubbles: true, cancelable: true });
+  Object.defineProperty(copy, "clipboardData", { value: { setData: (_type: string, value: string) => { copied = value; } } });
+  doc.defaultView!.getSelection()!.selectAllChildren(table);
+  table.dispatchEvent(copy);
+  assert.ok(copied.startsWith(`${headings.join("\n")}\n# Rules\n# Rules\nAlways test.\nAlways test.\r\n`), JSON.stringify(copied));
 
   // Command palette includes both new read-only views
   const paletteBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key="open-palette"]');

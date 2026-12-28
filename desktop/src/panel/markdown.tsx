@@ -23,11 +23,14 @@ function inline(value: string): React.ReactNode[] {
   return out.map((node, key) => <React.Fragment key={key}>{node}</React.Fragment>)
 }
 
+// Spaces and tabs only: trim() would also drop hidden characters, which must be shown.
+const tidy = (line: string) => line.replace(/^[ \t]+|[ \t]+$/g, "")
+
 // The subset of Markdown skill files use: headings, paragraphs, lists and fenced code.
 function markdown(text: string, file: string, flags: LineFlag[]): React.ReactNode[] {
   const { lines } = frontMatter(text)
   // The front matter is not drawn, so a block's numbers start past the lines it held.
-  const skipped = text.split(/\r\n?|\n/).length - lines.length
+  const skipped = text.split(/\r?\n/).length - lines.length
   const blocks: React.ReactNode[] = []
   type List = { tag: "ul" | "ol"; items: string[] }
   let paragraph: string[] = [], list = null as List | null, pre = null as { lines: string[]; line: number; lang: string } | null
@@ -54,8 +57,8 @@ function markdown(text: string, file: string, flags: LineFlag[]): React.ReactNod
       continue
     }
     if (pre) { pre.lines.push(line); continue }
-    if (!line.trim()) { flush(); continue }
-    const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line)
+    if (!tidy(line)) { flush(); continue }
+    const heading = /^(#{1,6})[ \t]+([^]+?)[ \t]*#*[ \t]*$/.exec(line)
     if (heading) {
       flush()
       // A part of the panel is already headed by an h3, so the file's own headings start below it.
@@ -63,7 +66,7 @@ function markdown(text: string, file: string, flags: LineFlag[]): React.ReactNod
       blocks.push(<Heading key={blocks.length}>{inline(heading[2])}</Heading>)
       continue
     }
-    const item = /^\s*(?:([-+*])\s+|(\d+)\.\s+)(.*)$/.exec(line)
+    const item = /^[ \t]*(?:([-+*])[ \t]+|(\d+)\.[ \t]+)([^]*)$/.exec(line)
     if (item) {
       flushParagraph()
       const tag = item[2] ? "ol" : "ul"
@@ -72,7 +75,7 @@ function markdown(text: string, file: string, flags: LineFlag[]): React.ReactNod
       continue
     }
     flushList()
-    paragraph.push(line.trim())
+    paragraph.push(tidy(line))
   }
   // An unclosed fence still shows its lines.
   flush()

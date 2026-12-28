@@ -345,7 +345,8 @@ export function packSearchHaystack(pack: Pick<Pack, "sourceHarness" | "agent" | 
 }
 
 export function frontMatter(text: string): { description: string; lines: string[] } {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n")
+  // A lone carriage return is not a line ending here, so it stays in its line and can be shown.
+  const lines = text.split(/\r?\n/)
   let description = ""
   if (lines[0] === "---") {
     const end = lines.indexOf("---", 1)

@@ -46,6 +46,15 @@ test('a skill is read numbered by its file, with its hidden characters named and
   assert.deepEqual(flagged(raw), ['11', '14']);
 });
 
+test('a lone carriage return is shown in the rendered skill and moves no line number', async (t) => {
+  const { doc } = await openTdd(t, '---\nname: tdd\ndescription: x\n---\n# Title\n\nRun\rthe suite:\n\n```sh\ncurl -s https://example.test/a\n```\n');
+  const says = await openPart(doc, 'says');
+  await waitForDom(doc, 'the lines are checked', () => notes(says).length);
+  assert.equal(says.querySelector('p [data-cp="13"]')?.textContent, '\\u{d}');
+  assert.deepEqual(numbers(says.querySelector('pre')!), ['10']);
+  assert.deepEqual(flagged(says.querySelector('pre')!), ['10']);
+});
+
 test('copying any selection of a code box gives the file\'s own characters', async (t) => {
   const { doc, dom } = await openTdd(t, SHORT);
   const raw = (await openPart(doc, 'files')).querySelector<HTMLElement>('[data-testid="raw-text"]')!;

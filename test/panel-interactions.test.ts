@@ -3005,6 +3005,21 @@ test('Improve in the panel opens a copy with a side-by-side diff and saves it as
   assert.match(whole('copy').textContent!, /^Step 498: run the tests\.CRLF\n/);
   turn('Previous', 'copy');
 
+  // A copy out of either view gives the endings the boxed marks stand for, not the marks' names.
+  const copied = (box: Element) => {
+    let data = '';
+    const event = new doc.defaultView!.Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: { setData: (_type: string, value: string) => { data = value; } } });
+    doc.defaultView!.getSelection()!.selectAllChildren(box);
+    box.dispatchEvent(event);
+    return data;
+  };
+  await until('page 1 of both sides shows', () => onPage('original', 1) && onPage('copy', 1));
+  assert.equal(copied(whole('original')), text(1).split(/(?<=\n)/).slice(0, 500).join(''));
+  const table = copied(doc.querySelector('[aria-label="Side by side: SKILL.md"]')!);
+  assert.ok(table.includes('First check\r\n') && table.includes('Second check \r\n') && !table.includes('CRLF'), JSON.stringify(table));
+  assert.ok(!table.includes('\r\n\n'), 'no line break is added after an ending: ' + JSON.stringify(table));
+
   // Both long sides read page by page, each mark turned back into the characters it stands for.
   const read = { original: '', copy: '' };
   for (let page = 1; ; page++) {

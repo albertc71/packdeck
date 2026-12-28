@@ -2,13 +2,13 @@
 // shown, not dropped."
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { codeLines, pagesOf, type Lang, type Piece } from '../desktop/src/panel/code/text.ts';
+import { codeLines, fenceLanguage, languageOf, pagesOf, type Lang, type Piece } from '../desktop/src/panel/code/text.ts';
 import { hookTitle } from '../desktop/src/panel/hub-shared.ts';
 
 const LANGS: (Lang | null)[] = [null, 'bash', 'javascript', 'typescript', 'json', 'yaml', 'toml', 'python', 'powershell', 'ruby', 'markdown', 'markup', 'diff'];
-const HIDDEN = ['\r', '\u202e', '\u200b', '\ufeff', '\u00ad', '\u0000', '\u2028', '\u{e0041}', '\u3164'];
+const HIDDEN = ['\r', '\u202e', '\u200b', '\ufeff', '\u00ad', '\u0000', '\u2028', '\u{e0041}', '\u3164', '\ufe00'];
 // What opens, closes or breaks a token in the languages above, and each kind of hidden character.
-const FRAGMENTS = ['a', ' ', '\n', '\r\n', '\t', '"', "'", '#', '$x', '`', '```', '{', '}', ':', '<<E\n', '/*', '\\', '<!--', 'https://a.test', ...HIDDEN];
+const FRAGMENTS = ['a', ' ', '\n', '\r\n', '\t', '"', "'", '#', '$x', '`', '```', '{', '}', ':', '<<E\n', '/*', '\\', '<!--', 'https://a.test', '\ufe0f', ...HIDDEN];
 
 const readBack = (lines: Piece[][]) => lines.flat().map((piece) => piece.hidden === undefined ? piece.text : String.fromCodePoint(piece.hidden)).join('');
 
@@ -30,6 +30,19 @@ test('every short text reads back exactly in every language, with each hidden ch
       }
     }
   }
+});
+
+test('a color boundary inside a hidden character moves nothing after it', () => {
+  // The Ruby grammar ends a token between the two halves of the tag character here.
+  const text = '":$\u{e0041}\nputs "b"\u200b\n';
+  const lines = codeLines(text, 'ruby');
+  assert.equal(readBack(lines), text);
+  assert.ok(lines[1].some((piece) => piece.kind === 'string' && piece.text === '"b"'), JSON.stringify(lines[1]));
+});
+
+test('a fence word or a file ending that every object has names no language', () => {
+  assert.equal(fenceLanguage('constructor', 'a'), null);
+  assert.equal(languageOf('notes.constructor', 'a'), null);
 });
 
 test('a command names a carriage return even before a line feed', () => {

@@ -4,6 +4,7 @@ import * as React from "react"
 import { TerminalIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 
+import { languageOf } from "./code/text"
 import { CodeView } from "./code/view"
 import { MEDIUM } from "./home-parts"
 import { agentCanDirectToggle, agentIsOn, agentStatusLabel, agentTagKey, canAddAgentToProfile, entityStateLabel } from "./hub-shared"
@@ -53,7 +54,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
         <ReadText text={read?.content} error={state.readerError}>{(content) => (
           <>
             <div className="flex flex-wrap gap-2"><CopyButton key={read!.body} label="Copy prompt" text={read!.body} /><CopyButton key={content} label="Copy whole file" text={content} /></div>
-            <AgentPrompt body={read!.body.trim()} content={content} />
+            <AgentPrompt body={read!.body} content={content} file={agent.sourceFile} />
           </>
         )}</ReadText>
       </Part>
@@ -81,12 +82,12 @@ const SettingsList = ({ settings }: { settings: Array<[string, unknown]> }) => (
   <ul className="grid gap-0.5">{settings.map(([field, value]) => <li key={field} className="font-mono text-xs"><span className="text-muted-foreground">{field}: </span>{setting(value)}</li>)}</ul>
 )
 
-// The prompt, numbered and checked as the lines it holds in its file. A TOML subagent keeps its prompt as a value
-// that the file does not spell line by line, so that one is numbered on its own.
-function AgentPrompt({ body, content }: { body: string; content: string }) {
-  if (!body) return <p>This file holds no prompt.</p>
-  const at = content.indexOf(body)
-  return at < 0
-    ? <CodeView testId="agent-raw-prompt" text={body} lang="markdown" checkAs="prompt.md" />
-    : <CodeView testId="agent-raw-prompt" text={body} lang="markdown" checkAs="prompt.md" checked={content} startLine={content.slice(0, at).split("\n").length} />
+// The prompt, colored, numbered and checked as the lines it holds in its file.
+function AgentPrompt({ body, content, file }: { body: string; content: string; file: string }) {
+  // Only the blank lines around it are left out; trim() would also drop hidden characters.
+  const prompt = body.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "")
+  if (!prompt.trim()) return <p>This file holds no prompt.</p>
+  // The body ends the file, so its last occurrence is the one, even when the front matter repeats it.
+  const startLine = content.slice(0, content.lastIndexOf(prompt)).split("\n").length
+  return <CodeView testId="agent-raw-prompt" text={prompt} lang={languageOf(file, content) ?? "markdown"} checkAs={file} checked={content} startLine={startLine} />
 }

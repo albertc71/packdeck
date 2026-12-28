@@ -110,7 +110,7 @@ if (payload.includes("rm -rf")) {
   fs.mkdirSync(path.join(claudeHome, "agents"), { recursive: true });
   fs.writeFileSync(
     path.join(claudeHome, "agents", "code-reviewer.md"),
-    `---\nname: code-reviewer\ndescription: Reviews code diffs.\nmodel: claude-sonnet-4-5\ntools:\n  - Read\n  - Grep\n---\n\nReview every diff for edge cases and missing tests.\n`,
+    `---\nname: code-reviewer\ndescription: Reviews code diffs.\nmodel: claude-sonnet-4-5\ntools:\n  - Read\n  - Grep\nnote: Review every diff for edge cases and missing tests.\n---\n\nReview every diff for edge cases and missing tests.\n`,
   );
   fs.mkdirSync(path.join(grokHome, "agents"), { recursive: true });
   fs.writeFileSync(
@@ -554,8 +554,8 @@ test("A subagent's panel shows frontmatter, model, tools, raw prompt and toggles
   await waitForDom(doc, "agent raw prompt loaded", () =>
     doc.querySelector('[data-testid="agent-raw-prompt"]')?.textContent?.includes("Review every diff for edge cases"),
   );
-  // The prompt's numbers are the lines it holds in its file, past the settings above it.
-  assert.equal(doc.querySelector('[data-testid="agent-raw-prompt"] .code-line')!.getAttribute("data-n"), "10");
+  // The prompt's numbers are the lines it holds in its file, past the settings above it, which here repeat it.
+  assert.equal(doc.querySelector('[data-testid="agent-raw-prompt"] .code-line')!.getAttribute("data-n"), "11");
   assert.match(doc.querySelector('[data-testid="agent-model"]')!.textContent!, /claude-sonnet-4-5/);
   assert.match(doc.querySelector('[data-testid="agent-tools"]')!.textContent!, /Read/);
   assert.match(doc.querySelector('[data-testid="agent-tools"]')!.textContent!, /Grep/);
@@ -569,6 +569,17 @@ test("A subagent's panel shows frontmatter, model, tools, raw prompt and toggles
   sw.click();
   await idle();
   assert.equal(fs.existsSync(path.join(claudeHome, "agents", "code-reviewer.md")), true, "Claude agent restored");
+  await closePanel(doc);
+
+  // A TOML subagent's prompt is its whole file, colored as TOML.
+  await openItem(doc, [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="agent-inspect:"]')]
+    .find((b) => b.textContent?.trim() === "fast-checker")!);
+  await openPart(doc, "says");
+  const toml = await waitForDom(doc, "TOML subagent prompt", () =>
+    doc.querySelector('[data-testid="agent-raw-prompt"]')?.textContent?.includes("gpt-5-codex"),
+  ).then(() => doc.querySelector('[data-testid="agent-raw-prompt"]')!);
+  assert.equal(toml.querySelector(".code-line")!.getAttribute("data-n"), "1");
+  assert.ok([...toml.querySelectorAll(".code-string")].some((piece) => piece.textContent === '"gpt-5-codex"'));
   await closePanel(doc);
 
   // Toggle Grok agent natively in config.toml

@@ -26,14 +26,17 @@ const NAMES: Lang[] = ["bash", "javascript", "typescript", "json", "yaml", "toml
 export function fenceLanguage(word: string, text: string): Lang | null {
   if (!word) return languageOf(undefined, text)
   if (word === "shell") return "bash"
-  return NAMES.find((name) => name === word) ?? BY_EXTENSION[word] ?? null
+  return NAMES.find((name) => name === word) ?? byExtension(word)
 }
+
+// The word comes from a file, so a name every object has, such as constructor, must not count as an ending.
+const byExtension = (word: string): Lang | null => Object.hasOwn(BY_EXTENSION, word) ? BY_EXTENSION[word] : null
 
 // An extension decides when the file has one; without it, a shebang line or a text that reads as JSON.
 export function languageOf(file: string | undefined, text: string): Lang | null {
   const base = file?.split(/[\\/]/).pop() ?? ""
   const extension = /\.([a-z0-9]+)$/i.exec(base)?.[1].toLowerCase()
-  if (extension) return BY_EXTENSION[extension] ?? null
+  if (extension) return byExtension(extension)
   const shebang = /^#![^\n]*?\b(sh|bash|zsh|dash|node|deno|python|ruby|pwsh)(?:[23](?:\.\d+)?)?\b/.exec(text)
   if (shebang) return BY_SHEBANG[shebang[1]]
   if (/^\s*[[{]/.test(text)) {
@@ -151,10 +154,12 @@ function marked(pieces: Piece[], text: string, showReturns?: boolean): Piece[] {
   if (!hidden.length) return pieces
   const out: Piece[] = []
   let start = 0
+  // Past the piece's start when a mark drawn with the piece before already holds its first unit.
+  let drawn = 0
   let next = 0
   for (const piece of pieces) {
     const end = start + piece.text.length
-    let at = start
+    let at = Math.max(start, drawn)
     while (next < hidden.length && hidden[next].index < end) {
       const found = hidden[next]
       // A pattern can end a token between the two halves of one character; the mark is drawn with the first half.
@@ -167,7 +172,8 @@ function marked(pieces: Piece[], text: string, showReturns?: boolean): Piece[] {
       next++
     }
     if (at < end) out.push({ ...piece, text: text.slice(at, end) })
-    start = Math.max(end, at)
+    drawn = at
+    start = end
   }
   return out
 }

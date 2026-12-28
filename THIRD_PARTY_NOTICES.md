@@ -101,7 +101,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### MIT License
 
-Used by shadcn/ui, the shadcn package, Base UI, Floating UI, clsx, cn, React, react-dom, scheduler, use-sync-external-store, reselect, Tailwind CSS, tw-animate-css, xmlchars and Electron, each under the copyright line listed above. This is the text from shadcn/ui; the others differ only in their copyright line.
+Used by shadcn/ui, the shadcn package, Base UI, Floating UI, clsx, cn, React, react-dom, scheduler, use-sync-external-store, reselect, Tailwind CSS, tw-animate-css, prismjs, xmlchars and Electron, each under the copyright line listed above. This is the text from shadcn/ui; the others differ only in their copyright line.
 
 ```text
 MIT License

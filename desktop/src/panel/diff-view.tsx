@@ -110,7 +110,7 @@ export function SideBySideTable({
   const flagged = new Set(flags.map((flag) => flag.line))
   return (
     <>
-    <div role="table" aria-label={ariaLabel} tabIndex={0} className={`${maxHeightClass} overflow-auto bg-surface`} onCopy={(event) => copySource(event, "[role=cell]")} onKeyDown={selectAllWithin}>
+    <div role="table" aria-label={ariaLabel} tabIndex={0} className={`${maxHeightClass} overflow-auto bg-surface`} onCopy={(event) => copySource(event, "[role=cell], [role=columnheader]")} onKeyDown={selectAllWithin}>
       {leftHeader !== undefined && rightHeader !== undefined ? (
         <div role="row" className="sticky top-0 grid grid-cols-2 border-b bg-muted/60 px-2 py-1 font-sans text-xs font-medium text-muted-foreground">
           <div role="columnheader" className="truncate">{leftHeader}</div>
@@ -123,12 +123,15 @@ export function SideBySideTable({
             const line = row[side]
             // "same" means the text lines up; its endings can still differ, and then each side names its own.
             const ending = line ? line.end ?? (row.kind === "same" && row.left?.end !== row.right?.end ? "LF" : undefined) : undefined
+            const marked = side === "right" && !!line && flagged.has(line.n)
+            // A marked line keeps the warning tint, which the side's own tint would cover.
+            const tint = !marked && line && row.kind !== "same" && (side === "left") === (row.kind === "removed") ? SIDE_CLASS[row.kind] : ""
             return (
               <div
                 role="cell"
                 key={side}
-                data-flagged={side === "right" && line && flagged.has(line.n) ? "" : undefined}
-                className={`code-cell flex min-w-0 gap-2 px-2 py-px ${side === "right" && leftHeader !== undefined ? "border-l" : ""} ${line && row.kind !== "same" && (side === "left") === (row.kind === "removed") ? SIDE_CLASS[row.kind] : ""}`}
+                data-flagged={marked ? "" : undefined}
+                className={`code-cell flex min-w-0 gap-2 px-2 py-px ${side === "right" && leftHeader !== undefined ? "border-l" : ""} ${tint}`}
               >
                 <span className="code-number-cell code-text min-w-8 shrink-0 text-right text-muted-foreground tabular-nums select-none" data-n={line?.n ?? ""} />
                 <span className="code-text min-w-0 flex-1">{line ? <Pieces pieces={sides[side].lines[line.n - 1] ?? []} /> : null}{ending ? <EndingMark end={ending} /> : null}</span>
