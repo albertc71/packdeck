@@ -1007,6 +1007,69 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
   pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
 }
 
+// One part of a switch. run does it and gives what undoes it, when it can be undone after a later part fails.
+export interface SwitchStep { id: string; run: () => (() => void) | void }
+
+// Checks the move of one file into or out of the folder for switched-off files. Gives the move, or null when the file is
+// already as asked.
+export function checkedMove(home: string, input: QuarantineEntityInput, { enabled, quarantined }: { enabled: boolean; quarantined?: boolean }, allowRoots: string[]): SwitchStep["run"] | null {
+  // Keep the exact record for the inverse move. A fresh scan could pick up a different file at the same path.
+  const held = loadEntityQuarantine(home).find((entry) => entry.entityKind === input.entityKind && entry.id === input.id);
+  if (!enabled) {
+    if (quarantined) return null;
+    if (held) throw new PackdeckError("another copy is already switched off");
+    const { confirmTarget, rawLink } = checkEntityQuarantine(home, input, allowRoots);
+    return () => {
+      confirmTarget();
+      const entry = quarantineEntity(home, input, allowRoots);
+      // The saved record resolves a relative link for Restore. An undo must put back its original spelling.
+      const original = entry.isSymlink && rawLink ? { ...entry, symlinkTarget: rawLink } : entry;
+      return () => restoreQuarantinedEntity(home, original, allowRoots);
+    };
+  }
+  if (!held && quarantined) throw new PackdeckError(`quarantined ${input.entityKind} record missing`);
+  if (!held) return null;
+  checkEntityRestore(held, allowRoots);
+  return () => {
+    const digest = held.isSymlink ? undefined : writeDigest(held.quarantinePath);
+    restoreQuarantinedEntity(home, held, allowRoots);
+    return () => {
+      const file = held.originalPath;
+      // Windows gives a folder link back with a separator added to its target, so compare where the links lead.
+      const leads = (target = "") => path.resolve(path.dirname(file), target);
+      if (held.isSymlink ? leads(fs.readlinkSync(file)) !== leads(held.symlinkTarget) : writeDigest(file) !== digest) {
+        throw new PackdeckError(`${file} changed after restore`);
+      }
+      quarantineEntity(home, { ...held, targetPath: file }, allowRoots);
+    };
+  };
+}
+
+// A write can still fail after every check, so each step stays reversible until the last one is done.
+export function runAllOrNone(steps: SwitchStep[]): void {
+  const undo: Array<{ id: string; run: () => void }> = [];
+  let current = "";
+  try {
+    for (const { id, run } of steps) {
+      current = id;
+      const back = run();
+      if (back) undo.push({ id, run: back });
+    }
+  } catch (error) {
+    const left: string[] = [];
+    for (const { id, run } of undo.reverse()) {
+      try {
+        run();
+      } catch (failure) {
+        left.push(`${id} could not be put back: ${failure instanceof Error ? failure.message : String(failure)}`);
+      }
+    }
+    // A step can report that a copy or a switch record remains. Do not promise that nothing moved in that case.
+    const reason = `${current} cannot be switched: ${error instanceof Error ? error.message : String(error)}`;
+    throw new PackdeckError([reason, ...left].join("; "), { cause: error });
+  }
+}
+
 export function restoreAllQuarantinedEntities(
   home: string,
   allowRoots: string[],

@@ -178,7 +178,8 @@ for (const { name, how, refuse, folders = agents } of closes) {
 const sorted = (files: Map<string, string>) => new Map([...files].map(([file, text]) => [file, text.split("\n").sort().join("\n")]));
 
 type Switched = { effects: string[] };
-// One item of each kind, with the switch for it alone and the one for several at once.
+// One item of each kind, with the switch for it alone, the one for several at once and, for a hook, the one for several a
+// command names.
 function itemsOf({ engine, snapshot }: World) {
   const { commands, hooks, mcpServers, subagents } = snapshot();
   const agent = subagents.find((item) => item.name === "reviewer")!;
@@ -186,11 +187,11 @@ function itemsOf({ engine, snapshot }: World) {
   const hook = hooks.find((item) => item.command === "npm run types")!;
   const server = mcpServers.find((item) => item.name === "tickets")!;
   const skill = { packId: "installed:claude", relativePath: "code-review" };
-  const items: { folder: string; name: string; to(enabled: boolean): Switched; many(enabled: boolean): Switched }[] = [
+  const items: { folder: string; name: string; to(enabled: boolean): Switched; many(enabled: boolean): Switched; named?(enabled: boolean): Switched }[] = [
     { folder: ".claude", name: "code-review", to: (enabled) => engine.toggleInstalledSkill({ ...skill, enabled }), many: (enabled) => engine.toggleInstalledMany({ items: [skill], enabled }) },
     { folder: ".claude", name: "reviewer", to: (enabled) => engine.toggleAgent(agent.id, enabled, "claude"), many: (enabled) => engine.toggleAgentsMany([{ id: agent.id, enabled, harness: "claude" }]) },
     { folder: ".claude", name: "ship", to: (enabled) => engine.toggleCommand(command.id, enabled), many: (enabled) => engine.toggleCommandsMany([{ id: command.id, enabled }]) },
-    { folder: ".codex", name: "npm run types", to: (enabled) => engine.toggleHook(hook.id, enabled), many: (enabled) => engine.toggleHooksMany([{ id: hook.id, enabled }]) },
+    { folder: ".codex", name: "npm run types", to: (enabled) => engine.toggleHook(hook.id, enabled), many: (enabled) => engine.toggleHooksMany([{ id: hook.id, enabled }]), named: (enabled) => engine.switchNamedHooks([hook.id], enabled) },
     { folder: ".gemini", name: "tickets", to: (enabled) => engine.toggleMcpServer(server.id, enabled), many: (enabled) => engine.toggleMcpServersMany([{ id: server.id, enabled }]) },
   ];
   return items;
@@ -237,7 +238,7 @@ for (const [how, close] of Object.entries(ways)) test(`change sets, single switc
         world.engine.off("Release");
         assert.deepEqual(on(world), [], folder);
         world.engine.on("Release");
-        for (const { name, to } of itsOwn) assert.throws(() => to(true), (error: Error) => error.message.includes(place), name);
+        for (const { name, to, named = to } of itsOwn) for (const change of [to, named]) assert.throws(() => change(true), (error: Error) => error.message.includes(place), name);
         assert.deepEqual([others(), on(world)], [sorted(without(switched.files, folder)), ["Release"]], folder);
         assert.deepEqual(standIn(), stood, folder);
         open();
@@ -262,8 +263,8 @@ for (const how of ["is gone", "is empty"]) test(`switching another agent's item 
   const world = prepared(t);
   const items = itemsOf(world);
   const { saysSo } = beside(t, world, how);
-  for (const { name, to, many } of items) {
-    for (const [at, change] of [to, many].entries()) {
+  for (const { name, to, many, named } of items) {
+    for (const [at, change] of [to, many, ...(named ? [named] : [])].entries()) {
       for (const enabled of [false, true]) {
         const before = filesOf(world.home);
         saysSo(change(enabled), `${name} ${enabled ? "on" : "off"}${at ? " with others" : ""}`);
@@ -276,6 +277,7 @@ for (const how of ["is gone", "is empty"]) test(`switching another agent's item 
 const yeses: Record<string, (engine: World["engine"], hook: { id: string; approvalHash?: string }) => Switched> = {
   "switched off": (engine, { id }) => engine.toggleHook(id, false),
   "switched off with others": (engine, { id }) => engine.toggleHooksMany([{ id, enabled: false }]),
+  "switched off by a command that names several": (engine, { id }) => engine.switchNamedHooks([id], false),
   "whose yes is taken back": (engine, { id }) => engine.denyPart(id),
   "whose yes goes with package runners": (engine) => engine.setPackageRunners(false),
   "given its yes": (engine, { id, approvalHash }) => engine.allowPart(id, approvalHash!),

@@ -678,8 +678,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         printReport({ ...result, effects: [...result.effects, ...result.notices] });
         return;
       }
-      requireHookIds(ids, engine.hooks());
-      const result = engine.toggleHooksMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
+      const result = engine.switchNamedHooks(ids, action === "on", harness);
       emit(result);
       printReport({ ...result, effects: [...result.effects, ...result.notices] });
       return;
@@ -1677,12 +1676,6 @@ function refuseUnusedPair(said: string, given: string[], loose: string[], kind: 
   const named = ["--skill", "--hook", "--agent", "--mcp", "--command"].find((name) => given.includes(name));
   if (!named && kind === "skill") throw new PackdeckError("--kind skill goes with --skill");
   if (named && kind !== undefined && `--${kind}` !== named) throw new PackdeckError(`${said} does not take --kind ${kind} with ${named}`);
-}
-
-// Each id is looked up before the first is switched, so an id that matches nothing leaves the others as they were.
-function requireHookIds(ids: string[], known: { id: string }[]): void {
-  const missing = ids.find((id) => !known.some((item) => item.id === id));
-  if (missing !== undefined) throw new PackdeckError(`no hook found with id ${missing}`);
 }
 
 function parseSkillArgs(argv: string[]): { enabled: boolean; names: string[]; pack?: string; harness?: HarnessId | "all"; relPath?: string; anyway: boolean } {
