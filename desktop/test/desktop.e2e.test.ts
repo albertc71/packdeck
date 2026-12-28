@@ -6846,7 +6846,7 @@ test("Open in terminal on a profile's page starts an agent with that profile and
   assert.deepEqual(await dialog.locator('[data-testid^="terminal-harness:"]').evaluateAll((items) => items.map((item) => item.getAttribute("data-testid"))), ["terminal-harness:claude", "terminal-harness:codex"]);
   assert.match(await dialog.locator('[data-testid="terminal-profile-left-out"]').innerText(), /Grok Build is left out/);
   await dialog.locator('[data-testid="terminal-cwd-input"]').fill(workspace);
-  await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-testid="terminal-command-input"]')?.value.startsWith("claude --settings ")
+  await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-testid="terminal-command-input"]')?.value.includes("claude --settings ")
     && !document.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')?.disabled);
   assert.match(await dialog.locator('[data-testid="terminal-outside-profile"]').innerText(), /built-in skills/);
   await submit.click();

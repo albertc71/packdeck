@@ -2,9 +2,10 @@
 // session, so Packdeck owns only the tables it wrote there, and only while each still reads as it wrote it.
 import fs from "node:fs";
 import path from "node:path";
+import { settingsPlace } from "./apply.ts";
 import { PackdeckError } from "./store.ts";
-import { tableBlocks, tomlStatements } from "./toml-edit.ts";
-import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
+import { codexPluginIds, readTomlTopLevel, tableBlocks, tomlPaths } from "./toml-edit.ts";
+import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
 
 // texts holds every content Packdeck may have left there: two while a write is under way, one after it.
 type ProfileFiles = Record<string, { profile: string; texts: string[] }>;
@@ -64,36 +65,68 @@ export function withoutOwnTables(current: string, written: string): string | nul
 
 const holdsNothing = (text: string) => text.split("\n").every((line) => line.trim() === "");
 
-// A second definition of one of Packdeck's tables would make Codex refuse the file, or read one of the two.
+const skillPaths = (text: string): string[] => tables(text).filter((table) => table.header === "[[skills.config]]").flatMap((table) => {
+  const { path: file } = readTomlTopLevel(table.lines.slice(table.lines.indexOf("\n") + 1));
+  return typeof file === "string" ? [file] : [];
+});
+
+// A second definition of something Packdeck's tables define would make Codex refuse the file, or read one of the two.
 function redefines(rest: string, mine: string): boolean {
-  const key = (table: { header: string; lines: string }) => (table.header.startsWith("[[") ? `${table.header} ${/^[ \t]*(?:path|name)[ \t]*=.*$/m.exec(table.lines)?.[0].trim()}` : table.header);
-  const taken = new Set(tables(rest).map(key));
-  if (tables(mine).some((table) => taken.has(key(table)))) return true;
-  // The same tables spelled as dotted keys or inline tables above the first header.
-  for (const statement of tomlStatements(rest)) {
-    if ("header" in statement) return false;
-    if (statement.keys?.[0] === "plugins" || statement.keys?.[0] === "skills") return true;
+  const plugins = new Set(codexPluginIds(mine));
+  const skills = new Set(skillPaths(mine));
+  for (const { path: [top, second, ...deeper], under, header } of tomlPaths(rest)) {
+    if (top === "plugins") {
+      // Under [plugins] or above any header, a key defines the table; a header does when it opens the table itself.
+      if (header === null ? under <= 1 && (second === undefined || plugins.has(second)) : second === undefined ? header === "array" : deeper.length === 0 && plugins.has(second)) return true;
+    } else if (top === "skills" && skills.size > 0) {
+      if (header === null ? under <= 1 && (second === undefined || second === "config") : second === undefined ? header === "array" : second === "config" && deeper.length === 0 && header === "table") return true;
+    }
   }
-  return false;
+  return skillPaths(rest).some((file) => skills.has(file));
 }
 
+// The bytes of a file that is the one plain file of its name, never what a link or a pipe put there leads to.
 function read(file: string): string | null {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return null;
-  if (!stat.isFile()) throw new PackdeckError(`${file} is not a plain file`);
-  return fs.readFileSync(file, "utf8");
+  const refused = () => new PackdeckError(`${file} is not a plain file with one name`);
+  if (!stat.isFile() || stat.nlink !== 1) throw refused();
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.nlink !== 1) throw refused();
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
-const unchanged = (file: string, text: string) => () => {
-  if (read(file) !== text) throw new PackdeckError(`${file} changed as Packdeck was writing it; nothing was written there`);
+function holds(file: string, text: string): boolean {
+  try {
+    return read(file) === text;
+  } catch {
+    // What read refuses is not what Packdeck wrote.
+    return false;
+  }
+}
+
+const unchanged = (place: string, roots: string[], text: string | null) => () => {
+  if (settingsPlace(place, roots) !== place || read(place) !== text) throw new PackdeckError(`${place} changed as Packdeck was writing it; nothing was written there`);
 };
 
 // Writes text's tables to Codex's profile file, keeping whatever else a file Packdeck made now holds. Returns why it
 // cannot, having written nothing. With write false it only looks.
-export function writeProfileFile(home: string, file: string, profile: string, text: string, write: boolean): string | null {
+export function writeProfileFile(home: string, roots: string[], file: string, profile: string, text: string, write: boolean): string | null {
   const files = load(home);
-  const known = Object.hasOwn(files, file) ? files[file] : undefined;
-  const current = read(file);
+  let place: string;
+  let current: string | null;
+  try {
+    place = settingsPlace(file, roots);
+    current = read(place);
+  } catch (error) {
+    return (error as Error).message;
+  }
+  const known = Object.hasOwn(files, place) ? files[place] : undefined;
   let next = text;
   if (current !== null) {
     if (!known) return `Packdeck did not write ${file}, so it left it as it is. Rename or delete that file, then try again.`;
@@ -109,18 +142,29 @@ export function writeProfileFile(home: string, file: string, profile: string, te
   if (!write) return null;
   // Only Packdeck's own text is ever recorded, never the merged file, so nobody else's lines can pass for Packdeck's.
   // The earlier texts stay until the write is done, so one that fails part way is still recognized.
-  files[file] = { profile, texts: [...new Set([...(known?.texts ?? []), text])] };
+  files[place] = { profile, texts: [...new Set([...(known?.texts ?? []), text])] };
   save(home, files);
-  if (current === null) fs.writeFileSync(file, next, { flag: "wx", mode: 0o600 });
-  else if (current !== next) atomicWriteSettings(file, next, { confirm: unchanged(file, current) });
-  files[file] = { profile, texts: [text] };
+  if (current !== next) {
+    try {
+      atomicWriteSettings(place, next, { createMode: 0o600, confirm: unchanged(place, roots, current) });
+    } catch (error) {
+      // A write that did not land leaves no claim on whatever is there.
+      if (!holds(place, next)) {
+        if (known) files[place] = known;
+        else delete files[place];
+        save(home, files);
+      }
+      throw error;
+    }
+  }
+  files[place] = { profile, texts: [text] };
   save(home, files);
   return null;
 }
 
 // Removes each profile file Packdeck wrote. Lines added to one since stay in it, and one whose own lines were changed is
 // left whole; both are named.
-export function removeProfileFiles(home: string): string[] {
+export function removeProfileFiles(home: string, roots: string[]): string[] {
   const notices: string[] = [];
   let files: ProfileFiles;
   try {
@@ -131,6 +175,7 @@ export function removeProfileFiles(home: string): string[] {
   if (Object.keys(files).length === 0) return notices;
   for (const [file, { texts }] of Object.entries(files)) {
     try {
+      if (settingsPlace(file, roots) !== file) throw new PackdeckError(`${file} is no longer where Packdeck wrote it`);
       const current = read(file);
       if (current !== null) {
         const rest = texts.includes(current) ? "" : texts.map((written) => withoutOwnTables(current, written)).find((value) => value !== null);
@@ -138,10 +183,10 @@ export function removeProfileFiles(home: string): string[] {
           notices.push(`Packdeck left ${file}: a line it wrote there was changed`);
           continue;
         }
-        unchanged(file, current)();
-        if (holdsNothing(rest)) fs.unlinkSync(file);
+        const confirm = unchanged(file, roots, current);
+        if (holdsNothing(rest)) atomicRemoveSettings(file, { confirm, expected: current });
         else {
-          atomicWriteSettings(file, rest, { confirm: unchanged(file, current) });
+          atomicWriteSettings(file, rest, { confirm });
           notices.push(`Packdeck took its own lines out of ${file} and kept the lines added since`);
         }
       }

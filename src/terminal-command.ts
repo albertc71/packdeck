@@ -146,8 +146,8 @@ export interface TerminalLaunchPreview {
   launchUnavailableReason: string | null;
   warnings: string[];
   previewHash: string;
-  // Present for a profile target. blocked says why the agent cannot open with it.
-  profile?: { name: string; outside: OutsideProfile[]; blocked: string | null };
+  // Present for a profile target. blocked says why the agent cannot open with it, and notices name what it leaves out.
+  profile?: { name: string; outside: OutsideProfile[]; blocked: string | null; notices: string[] };
 }
 
 export interface TerminalLaunchResult {

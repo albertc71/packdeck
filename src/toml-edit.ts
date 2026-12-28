@@ -546,6 +546,27 @@ function statementValue(text: string, start: number): string {
   return text.slice(start, end);
 }
 
+// Each table a header opens and each key an assignment sets, as the whole path it names however that is spelled. under is
+// how many of the path's keys its table header gave; header is null on an assignment.
+export function* tomlPaths(text: string): IterableIterator<{ path: string[]; under: number; header: "table" | "array" | null }> {
+  let table: string[] = [];
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      table = Array.from(statement.header.replace(/^\[+|\]+$/g, "").matchAll(headerKey), ([key]) => keyName(key) ?? key);
+      yield { path: table, under: table.length, header: statement.header.startsWith("[[") ? "array" : "table" };
+    } else if (statement.keys) yield { path: [...table, ...statement.keys], under: table.length, header: null };
+  }
+}
+
+// The id of every plugin a Codex settings file says anything about.
+export function codexPluginIds(text: string): string[] {
+  const inline = readTomlTopLevel(text).plugins;
+  return [...new Set([
+    ...(inline && typeof inline === "object" ? Object.keys(inline) : []),
+    ...[...tomlPaths(text)].flatMap(({ path }) => (path[0] === "plugins" && path.length > 1 ? [path[1]] : [])),
+  ])];
+}
+
 const keyLine = new RegExp(String.raw`^\uFEFF?[ \t]*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*`);
 
 // The array boundary and item reader must agree on which brackets and quotes are data.

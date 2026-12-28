@@ -90,7 +90,7 @@ const steps: Record<string, (world: World) => void> = {
   },
   restore: (world) => {
     const before = read(world);
-    const notices = removeProfileFiles(world.home);
+    const notices = removeProfileFiles(world.home, [world.home]);
     assertKept(world, before, "restore");
     if (world.ours && world.theirs.length === 0) assert.equal(read(world), null, "restore left a file that held only Packdeck's lines");
     // A file left with a line of Packdeck's changed is named, never passed over.
@@ -104,7 +104,7 @@ const steps: Record<string, (world: World) => void> = {
 
 function open(world: World, text: string) {
   const before = read(world);
-  const refused = writeProfileFile(world.home, world.file, "writing", text, true);
+  const refused = writeProfileFile(world.home, [world.home], world.file, "writing", text, true);
   assert.equal(refused === null, before === null || world.ours, `open ${refused === null ? "wrote over" : "refused"}:\n${before}\n${refused}`);
   if (refused !== null) return assert.equal(read(world), before, "a refused open changed the file");
   assertKept(world, before, "open");
@@ -121,7 +121,7 @@ test(`Codex profile files: every sequence of up to ${BOUND} steps keeps files an
   const names = Object.keys(steps);
   let ran = 0;
   const run = (sequence: string[]) => {
-    const home = path.join(root, String(ran++));
+    const home = path.join(fs.realpathSync.native(root), String(ran++));
     fs.mkdirSync(home);
     const world: World = { home, file: path.join(home, "pd-writing.config.toml"), ours: false, theirs: [] };
     try {
@@ -143,7 +143,43 @@ test("Codex profile files: a record Packdeck cannot read stops it from writing",
   const home = scratchFolder(t, "packdeck-codex-record-");
   const file = path.join(home, "pd-writing.config.toml");
   fs.writeFileSync(path.join(home, "codex-profile-files.json"), "{ cut off");
-  assert.throws(() => writeProfileFile(home, file, "writing", BEFORE, true), /could not read its record/);
+  assert.throws(() => writeProfileFile(home, [home], file, "writing", BEFORE, true), /could not read its record/);
   assert.equal(fs.existsSync(file), false);
-  assert.match(removeProfileFiles(home).join("\n"), /could not read its record/);
+  assert.match(removeProfileFiles(home, [home]).join("\n"), /could not read its record/);
+});
+
+// Codex refuses a file that defines a table twice or adds to an inline one, so a later open must not write one.
+for (const [spelled, added] of [
+  ["an inline plugins table", 'plugins = { "new@market" = { enabled = true } }\n'],
+  ["a dotted plugin key", 'plugins."pd-writing@packdeck".enabled = true\n'],
+  ["a key under [plugins]", '[plugins]\n"other@market" = { enabled = true }\n'],
+  ["a dotted skills list", "skills.config = []\n"],
+  ["the same skill path in double quotes", '[[skills.config]]\npath = "/home/person/.codex/skills/mine/SKILL.md"\nenabled = true\n'],
+] as const) {
+  test(`Codex profile files: reopening is refused when someone added ${spelled}`, (t) => {
+    const home = fs.realpathSync.native(scratchFolder(t, "packdeck-codex-twice-"));
+    const file = path.join(home, "pd-writing.config.toml");
+    assert.equal(writeProfileFile(home, [home], file, "writing", BEFORE, true), null);
+    const now = added.startsWith("[") ? `${BEFORE}\n${added}` : `${added}${BEFORE}`;
+    fs.writeFileSync(file, now);
+    assert.match(writeProfileFile(home, [home], file, "writing", AFTER, true) ?? "", /now sets something this profile has to set/);
+    assert.equal(fs.readFileSync(file, "utf8"), now);
+  });
+}
+
+test("Codex profile files: a link, a second name or a folder outside the homes is refused with nothing written", { skip: process.platform === "win32" }, (t) => {
+  const root = fs.realpathSync.native(scratchFolder(t, "packdeck-codex-place-"));
+  const [home, outside] = [path.join(root, "home"), path.join(root, "outside")];
+  for (const folder of [home, outside]) fs.mkdirSync(folder);
+  const theirs = path.join(outside, "theirs.toml");
+  fs.writeFileSync(theirs, HAND_WRITTEN);
+  fs.symlinkSync(theirs, path.join(home, "linked.config.toml"));
+  fs.linkSync(theirs, path.join(home, "second.config.toml"));
+  fs.symlinkSync(outside, path.join(home, "away"));
+  for (const file of ["linked.config.toml", "second.config.toml", path.join("away", "new.config.toml")]) {
+    assert.notEqual(writeProfileFile(home, [home], path.join(home, file), "writing", BEFORE, true), null, file);
+  }
+  assert.equal(fs.readFileSync(theirs, "utf8"), HAND_WRITTEN);
+  assert.deepEqual(fs.readdirSync(outside), ["theirs.toml"]);
+  assert.equal(fs.existsSync(path.join(home, "codex-profile-files.json")), false);
 });

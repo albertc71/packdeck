@@ -329,6 +329,14 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
   const blocked = previewFresh ? (preview?.profile?.blocked ?? null) : null
   // A profile's command is only worth copying once the engine has built it for what is chosen now.
   const canCopy = Boolean(command.trim()) && (!forProfile || (previewFresh && !blocked))
+  const notices = preview?.profile?.notices.length ? (
+    <ul
+      data-testid="terminal-profile-notices"
+      className="flex flex-col gap-1 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground"
+    >
+      {preview.profile.notices.map((notice) => <li key={notice} className="[overflow-wrap:anywhere]">{notice}</li>)}
+    </ul>
+  ) : null
   const outside = preview?.profile ? (
     <section className="flex flex-col gap-1.5" data-testid="terminal-outside-profile">
       <h3 className="text-xs font-semibold">Also loaded from outside the profile</h3>
@@ -388,6 +396,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                 <CheckCircle2Icon className="mt-px size-3.5 shrink-0 text-success" />
                 <span className="min-w-0 [overflow-wrap:anywhere]">Opened <strong>{targetTitle}</strong> in {opened.agent}, in a {opened.terminal} window at <span className="font-mono">{opened.cwd}</span></span>
               </p>
+              {notices}
               {outside}
             </>
           ) : (
@@ -430,7 +439,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                 <div
                   role="radiogroup"
                   aria-label="Harness CLI"
-                  className="grid grid-cols-4 gap-1.5 max-[560px]:grid-cols-2"
+                  className={`grid gap-1.5 ${forProfile ? "grid-cols-2" : "grid-cols-4 max-[560px]:grid-cols-2"}`}
                 >
                   {harnesses.map((item) => {
                     const selected = item.id === harness
@@ -651,6 +660,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                 />
               </section>
 
+              {notices}
               {outside}
             </>
           )}

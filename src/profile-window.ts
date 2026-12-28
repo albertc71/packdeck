@@ -10,10 +10,10 @@ import { HARNESSES } from "./harness-registry.ts";
 import { scanHooks } from "./hooks.ts";
 import { scanMcpServers } from "./mcp.ts";
 import { scanNativePlugins } from "./native-plugins.ts";
-import { realPath, skillRootMeta } from "./paths.ts";
-import { loadQuarantine, PackdeckError, presentSkills, profileSkills, recordedName, rootSkills } from "./store.ts";
+import { readBoundedFile, realPath, skillRootMeta } from "./paths.ts";
+import { isWholePackMember, loadQuarantine, PackdeckError, presentSkills, profileSkills, recordedName, rootSkills } from "./store.ts";
 import { PROFILE_TERMINAL_HARNESS_IDS, type OutsideProfile } from "./terminal-command.ts";
-import { formatTomlKey, quoteToml, readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
+import { codexPluginIds, formatTomlKey, quoteToml, readTomlTopLevel, tomlPaths } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { EntityStateStatus, HarnessEntityState, HarnessId, ProfileMember } from "./types.ts";
 
@@ -46,7 +46,8 @@ const display = (agent: HarnessId) => HARNESSES.find((spec) => spec.id === agent
 
 function readText(file: string): string {
   try {
-    return fs.readFileSync(file, "utf8");
+    // A workspace folder is not the person's own, so a pipe there must not hold the read.
+    return readBoundedFile(file, 16 * 1024 * 1024).toString("utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
     throw new PackdeckError(`Packdeck could not read ${file}`);
@@ -90,11 +91,12 @@ const runs = (record: { harnesses?: HarnessId[]; states?: HarnessEntityState[]; 
 export function profileWindow(home: string, options: ApplyOptions, request: ProfileWindowRequest): ProfileWindow {
   const { agent, cwd, write } = request;
   const platform = request.platform ?? process.platform;
-  const plugin = windowPlugin(home, options, request.name, agent, write);
+  // Looks first: nothing is written until the window is known to open.
+  let plugin = windowPlugin(home, options, request.name, agent, false);
   const { homes } = options;
-  const userHome = homes.userHome ?? path.dirname(homes.claude);
-  const agentHome = homes[agent];
-  const env: Array<[string, string]> = path.resolve(agentHome) === path.resolve(userHome, `.${agent}`) ? [] : [[agent === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME", agentHome]];
+  const userHome = path.resolve(homes.userHome ?? path.dirname(homes.claude));
+  const agentHome = path.resolve(homes[agent]);
+  const env: Array<[string, string]> = agentHome === path.join(userHome, `.${agent}`) ? [] : [[agent === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME", agentHome]];
   const covered = (kind: string) => plugin.omissions.filter((item) => item.harness === agent && item.kind === kind);
 
   // The profile's own skills, and the personal copies its plugin leaves to the agent because they are the same skill.
@@ -113,12 +115,19 @@ export function profileWindow(home: string, options: ApplyOptions, request: Prof
   const isKept = (skill: (typeof personal)[number]) => kept.has(realPath(skill.symlinkTarget ?? skill.directory));
   const switchedOff = personal.filter((skill) => !isKept(skill));
 
-  const members = (kind: ProfileMember["kind"]) => new Set(plugin.profile.members.filter((member) => member.kind === kind).map((member) => member.memberId));
-  const outsideParts = <T extends { id: string; name: string }>(records: T[], kind: "hook" | "mcp" | "agent") => {
-    const mine = members(kind);
+  // Whether the profile holds this record. A whole installed folder is its skills only, so it holds no other part.
+  const held = (kind: ProfileMember["kind"], record: { id: string; name: string; packId: string }) => plugin.profile.members.some((member) => {
+    if (member.kind === kind && member.memberId === record.id) return true;
+    if (member.packId !== record.packId) return false;
+    if (isWholePackMember(member)) return !record.packId.startsWith("installed:");
+    return member.kind === kind && (member.memberId ? member.memberId === record.name : member.memberName?.toLowerCase() === record.name.toLowerCase());
+  });
+  const outsideParts = <T extends { id: string; name: string; packId: string }>(records: T[], kind: "hook" | "mcp" | "agent") => {
     const names = new Set(covered(kind).map((item) => item.name));
-    return records.filter((record) => !mine.has(record.id) && !names.has(record.name)).map((record) => record.name);
+    return records.filter((record) => !held(kind, record) && !names.has(record.name)).map((record) => record.name);
   };
+  const commands = scanCommands(homes, home).filter((record) => runs(record, agent));
+  const slash = (record: (typeof commands)[number]) => record.slashName.replace(/^\//, "");
 
   const outside: OutsideProfile[] = [];
   const name = (label: string, names: string[]) => {
@@ -155,16 +164,18 @@ export function profileWindow(home: string, options: ApplyOptions, request: Prof
     ]) enabled[id] = false;
     for (const [id, on] of plugin.enabled) enabled[id] = on;
     // Claude Code switches personal skills and commands by name, so one that shares a name with a kept one stays loaded.
-    const keptNames = new Set(personal.filter(isKept).flatMap((skill) => [skill.name, path.basename(skill.relativePath ?? skill.directory)]));
-    const commandMembers = members("command");
-    const commands = scanCommands(homes, home).filter((record) => runs(record, agent) && !commandMembers.has(record.id)).map((record) => record.slashName.replace(/^\//, ""));
-    const offNames = [...switchedOff.flatMap((skill) => [skill.name, path.basename(skill.relativePath ?? skill.directory)]), ...commands];
+    const keptNames = new Set([
+      ...personal.filter(isKept).flatMap((skill) => [skill.name, path.basename(skill.relativePath ?? skill.directory)]),
+      ...commands.filter((record) => held("command", record)).map(slash),
+    ]);
+    const offNames = [...switchedOff.flatMap((skill) => [skill.name, path.basename(skill.relativePath ?? skill.directory)]), ...commands.filter((record) => !held("command", record)).map(slash)];
     name("Skills that share a name with one in the profile", offNames.filter((item) => keptNames.has(item)));
     const text = JSON.stringify({
       extraKnownMarketplaces: { packdeck: { source: { source: "directory", path: plugin.marketplace } } },
       enabledPlugins: enabled,
       skillOverrides: Object.fromEntries([...new Set(offNames)].filter((item) => !keptNames.has(item)).sort().map((item) => [item, "off"])),
     });
+    if (write && !blocked) plugin = windowPlugin(home, options, request.name, agent, true);
     // PowerShell changes the quotes inside an argument it passes to a program, so Windows reads the same text from a file.
     if (platform === "win32") {
       const file = path.join(home, "windows", `${plugin.slug}.json`);
@@ -176,18 +187,17 @@ export function profileWindow(home: string, options: ApplyOptions, request: Prof
     } else argv = ["claude", "--settings", text];
   } else {
     const config = readText(path.join(agentHome, "config.toml"));
-    const headers = [...tomlTableHeaders(config)];
-    if (readTomlTopLevel(config).profile !== undefined || headers.includes(`[profiles.${plugin.slug}]`)) {
+    if (readTomlTopLevel(config).profile !== undefined || [...tomlPaths(config)].some(({ path: [top, second] }) => top === "profiles" && second === plugin.slug)) {
       blocked = `Codex refuses --profile while ${path.join(agentHome, "config.toml")} holds its old profile settings`;
     } else if (!plugin.installed) {
       blocked = `Codex has no current copy of ${request.name}. Turn ${request.name} on once, then open it again.`;
     }
-    const ids = headers.flatMap((header) => {
-      const [, key] = /^\[plugins\.("(?:[^"\\]|\\.)*"|[A-Za-z0-9_-]+)\]$/.exec(header) ?? [];
-      return key === undefined ? [] : [key.startsWith('"') ? (JSON.parse(key) as string) : key];
-    });
+    // Codex reads a trusted folder's own settings over the profile file, so its plugins are also set on the command line.
+    const projectIds = upward(cwd).map((folder) => path.join(folder, ".codex", "config.toml"))
+      .filter((file) => path.dirname(file) !== agentHome).flatMap((file) => codexPluginIds(readText(file)));
+    const ids = [...codexPluginIds(config), ...projectIds, ...scanNativePlugins(homes, home).plugins.filter((item) => item.agent === "codex").map((item) => item.pluginId)];
     const enabled = new Map<string, boolean>([...ids.map((id): [string, boolean] => [id, false]), ...plugin.enabled]);
-    name("Commands", scanCommands(homes, home).filter((record) => runs(record, agent)).map((record) => record.slashName));
+    name("Commands", commands.filter((record) => !held("command", record)).map((record) => record.slashName));
     const tables = [
       ...[...enabled].sort(([left], [right]) => (left < right ? -1 : 1)).map(([id, on]) => `[plugins.${formatTomlKey(id)}]\nenabled = ${on}\n`),
       ...[...new Set(switchedOff.map((skill) => path.join(skill.directory, "SKILL.md")))].sort().map((file) => `[[skills.config]]\npath = ${quoteToml(file)}\nenabled = false\n`),
@@ -195,8 +205,10 @@ export function profileWindow(home: string, options: ApplyOptions, request: Prof
     const text = [`# Written by Packdeck for the profile ${request.name.replace(/\p{Cc}/gu, " ")}. Restore removes it.`, "", tables.join("\n")].join("\n");
     const file = path.join(agentHome, `${plugin.slug}.config.toml`);
     if (!blocked && !fs.existsSync(agentHome)) blocked = `Packdeck found no Codex folder at ${agentHome}`;
-    blocked ??= writeProfileFile(home, file, request.name, text, write);
-    argv = ["codex", "--profile", plugin.slug];
+    blocked ??= writeProfileFile(home, options.allowRoots, file, request.name, text, write);
+    // Literal quotes, since PowerShell changes double quotes inside an argument.
+    const override = [...new Set(projectIds)].sort().map((id) => `${quoteToml(id)}={enabled=${enabled.get(id)}}`);
+    argv = ["codex", "--profile", plugin.slug, ...(override.length > 0 ? ["-c", `plugins={${override.join(",")}}`] : [])];
   }
   outside.push({ label: `${display(agent)}'s own`, names: agent === "claude" ? ["built-in skills", "claude.ai connectors", "anything your organization manages"] : ["built-in skills", "anything your organization manages"] });
   return { profile: request.name, agent, argv, env, outside, blocked, notices: plugin.notices };

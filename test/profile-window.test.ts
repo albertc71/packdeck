@@ -75,7 +75,7 @@ test("packdeck opens a profile in Claude Code from its command line and writes n
 });
 
 test("packdeck opens a profile in Codex through a profile file it owns, and Restore removes it", async (t) => {
-  const { home, packdeck, settings, open, codexFile, engine } = setup(t);
+  const { home, settings, open, codexFile, engine } = setup(t);
 
   // Codex loads only a plugin it has installed, so without one nothing is written.
   const refused = await open("codex");
@@ -92,15 +92,16 @@ test("packdeck opens a profile in Codex through a profile file it owns, and Rest
   const written = fs.readFileSync(codexFile, "utf8");
   assert.ok(written.includes('[plugins."pd-writing@packdeck"]\nenabled = true\n'), written);
   assert.ok(written.includes('[plugins."other@market"]\nenabled = false\n'), written);
-  assert.ok(written.includes(`[[skills.config]]\npath = ${JSON.stringify(path.join(home, ".codex", "skills", "notes", "SKILL.md"))}\nenabled = false\n`), written);
+  assert.ok(written.includes(`[[skills.config]]\npath = '${path.join(home, ".codex", "skills", "notes", "SKILL.md")}'\nenabled = false\n`), written);
   assert.deepEqual(settings(), before);
 
-  assert.equal((await packdeck("restore")).status, 0);
+  // Restore removes installed Codex plugins with the agent's own commands, which only this engine has stand-ins for.
+  engine.restore();
   assert.equal(fs.existsSync(codexFile), false);
 });
 
 test("packdeck leaves a Codex profile file it did not write", async (t) => {
-  const { packdeck, open, codexFile, engine } = setup(t);
+  const { open, codexFile, engine } = setup(t);
   engine.on("writing");
   engine.off("writing");
   const theirs = 'model = "o5"\n';
@@ -109,6 +110,45 @@ test("packdeck leaves a Codex profile file it did not write", async (t) => {
   const { status, stderr } = await open("codex");
   assert.equal(status, 1);
   assert.match(stderr, /Packdeck did not write/);
-  assert.equal((await packdeck("restore")).status, 0);
+  engine.restore();
   assert.equal(fs.readFileSync(codexFile, "utf8"), theirs);
+});
+
+test("a Codex window switches off a plugin its settings name in another spelling, or a folder's settings turn on", async (t) => {
+  const { write, open, codexFile, engine, settings } = setup(t);
+  write(".codex/config.toml", 'model = "gpt-5.2-codex"\nplugins."dotted@market".enabled = true\n\n[plugins."other@market"]\nenabled = true\n');
+  write("project/.codex/config.toml", 'plugins = { "folder@market" = { enabled = true } }\n');
+  engine.on("writing");
+  engine.off("writing");
+  const before = settings();
+
+  const { status, stdout, stderr } = await open("codex");
+  assert.equal(status, 0, stderr);
+  // Codex reads a trusted folder's settings over the profile file, and the command line over both.
+  assert.deepEqual(JSON.parse(stdout).argv, ["codex", "--profile", "pd-writing", "-c", "plugins={'folder@market'={enabled=false}}"]);
+  const written = fs.readFileSync(codexFile, "utf8");
+  for (const id of ["dotted@market", "folder@market", "other@market"]) assert.ok(written.includes(`[plugins."${id}"]\nenabled = false\n`), written);
+  assert.deepEqual(settings(), before);
+});
+
+test("a command the profile holds stays on in Claude Code when a personal skill of its name is switched off", async (t) => {
+  const { write, open, engine } = setup(t);
+  write(".claude/commands/mine.md", "Say hello.\n");
+  const command = engine.commands().find((item) => item.sourceKind === "installed" && item.name === "mine")!;
+  engine.addToProfile("writing", command.packId, undefined, undefined, { kind: "command", memberId: command.id });
+
+  const { status, stdout, stderr } = await open("claude");
+  assert.equal(status, 0, stderr);
+  const preview = JSON.parse(stdout);
+  assert.deepEqual(JSON.parse(preview.argv[2]).skillOverrides, {});
+  assert.deepEqual(outsideNames(preview, "Skills that share a name with one in the profile"), ["mine"]);
+});
+
+test("a Claude Code window that cannot open writes none of the profile's plugin", (t) => {
+  const { write, engine, project, homes, generated } = setup(t);
+  write(".claude/settings.json", `${JSON.stringify({ extraKnownMarketplaces: { packdeck: { source: { source: "directory", path: project } } } })}\n`);
+  fs.rmSync(path.join(homes.packdeck, "generated"), { recursive: true, force: true });
+
+  assert.throws(() => engine.prepareProfileTerminal("writing", "claude", project), /another marketplace named packdeck/);
+  assert.equal(fs.existsSync(generated), false);
 });

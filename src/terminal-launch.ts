@@ -695,7 +695,7 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
     launchUnavailableReason: window?.blocked ?? gate.reason,
     warnings,
     previewHash,
-    ...(window ? { profile: { name: opts.targetInfo.name, outside: window.outside, blocked: window.blocked } } : {}),
+    ...(window ? { profile: { name: opts.targetInfo.name, outside: window.outside, blocked: window.blocked, notices: window.notices } } : {}),
   };
 }
 

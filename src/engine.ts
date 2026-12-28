@@ -3950,10 +3950,8 @@ export function openEngine(options: EngineOptions) {
     prepareProfileTerminal(name: string, harness: string, cwd: string): void {
       const agent = normalizeTerminalHarnessId(harness);
       if (!agent) throw new PackdeckError("Packdeck can open a profile in Claude Code or Codex only.");
-      const found = windowFor(name, agent, cwd, false);
-      if (found.blocked) throw new PackdeckError(found.blocked);
-      const written = windowFor(name, agent, cwd, true);
-      if (written.blocked) throw new PackdeckError(written.blocked);
+      const { blocked } = windowFor(name, agent, cwd, true);
+      if (blocked) throw new PackdeckError(blocked);
     },
     async launchTerminalTest(
       input: TerminalLaunchRunInput,
@@ -4191,7 +4189,7 @@ export function openEngine(options: EngineOptions) {
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
       // Harness switches are put back first: they depend on nothing else here, so a later refusal cannot strand them.
-      const switched = [...(scope.kind === "switched-off" ? [] : restoreSwitches(options.home, switchedAgents, run, baseHomes)), ...removeProfileFiles(options.home)];
+      const switched = [...(scope.kind === "switched-off" ? [] : restoreSwitches(options.home, switchedAgents, run, baseHomes)), ...removeProfileFiles(options.home, options.allowRoots)];
       const cleaned = restored(() => restore(options.home, (settings) => {
         if (options.settingsRoots) {
           const base = options.settingsRoots(settings);
