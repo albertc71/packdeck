@@ -199,11 +199,45 @@ for (const { name, field, damaged, readable } of both) {
   });
 
   test(`bounded check: a pack's hook that an agent's settings run too is never called not loaded, nor its second run left out, on a guess (${name})`, (t) => {
-    const { engine, homes, at, settingsRunStop } = library(t);
+    const { engine, homes, at, settingsRunStop, part, claudeSettings } = library(t);
     settingsRunStop();
     const file = at(name), grokConfig = path.join(homes.grok, "config.toml"), agents = ["claude", "grok"];
     const marks = () => engine.hooks().filter((hook) => hook.event === "Stop").map(({ sourceKind, duplicateStatus: { status, harnesses } }) => [sourceKind, status, harnesses]);
     const pair = (own: string, pack: string) => [["installed", own, own === "unique" ? undefined : agents], ["library", pack, agents]];
+    const possible = pair("possible-duplicate", "possible-duplicate");
+    if (name === "profiles.json") {
+      // Taking the yes back cannot refresh these plugins without the profiles. The parts list alone does not say which script remains.
+      const saved = fs.readFileSync(file), ledger = fs.readFileSync(at("approvals.json")), stop = part("Stop");
+      const generated = at("generated", "marketplace", "plugins", "pd-daily"), grok = path.join(homes.grok, "plugins", "pd-daily");
+      const copies = [generated, grok].map((folder) => path.join(folder, "hooks", "hooks.json"));
+      const commands = () => copies.map((copy) => fs.readFileSync(copy, "utf8"));
+      const original = commands();
+      for (const [what, text] of damaged.filter(whole)) {
+        fs.writeFileSync(file, text);
+        assert.deepEqual(marks(), possible, `${what}: approved`);
+        engine.denyPart(stop.id);
+        assert.deepEqual(commands(), original, what);
+        assert.deepEqual(marks(), possible, `${what}: withdrawn with both copies retained`);
+        fs.writeFileSync(copies[1], original[1].replace("check.sh", "older.sh"));
+        assert.deepEqual(marks(), ["installed", "library"].map((kind) => [kind, "possible-duplicate", ["claude"]]), `${what}: only Claude Code still matches`);
+        fs.writeFileSync(copies[1], original[1]);
+        fs.writeFileSync(at("approvals.json"), ledger);
+      }
+      // Codex reads its installed copy, not the generated one. A stale parts list there must not count a different event.
+      const codex = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily", "0.0.0");
+      const settings = path.join(homes.codex, "hooks.json"), hooks = path.join(codex, "hooks", "codex-hooks.json");
+      fs.writeFileSync(file, "{}");
+      fs.cpSync(generated, codex, { recursive: true });
+      fs.writeFileSync(settings, JSON.stringify({ hooks: { Stop: JSON.parse(fs.readFileSync(claudeSettings, "utf8")).hooks.Stop } }));
+      engine.denyPart(stop.id);
+      assert.deepEqual(marks(), [possible[0], ["installed", "possible-duplicate", ["codex"]], ["library", "possible-duplicate", ["claude", "codex", "grok"]]]);
+      fs.writeFileSync(hooks, fs.readFileSync(hooks, "utf8").replace('"Stop"', '"SessionStart"'));
+      assert.deepEqual(marks(), [possible[0], ["installed", "unique", undefined], possible[1]]);
+      fs.rmSync(settings);
+      fs.rmSync(codex, { recursive: true });
+      fs.writeFileSync(at("approvals.json"), ledger);
+      fs.writeFileSync(file, saved);
+    }
     const moments: Array<[string, () => void, unknown]> = [
       ["the plugin holds the hook", () => {}, pair("active-duplicate", "active-duplicate")],
       ["Grok Build's own list no longer names the plugin", () => fs.writeFileSync(grokConfig, fs.readFileSync(grokConfig, "utf8").replace('enabled = ["pd-daily"]', "enabled = []")), pair("active-duplicate", "active-duplicate")],
@@ -215,7 +249,7 @@ for (const { name, field, damaged, readable } of both) {
       assert.deepEqual(marks(), whenRead, moment);
       for (const [what, text] of damaged.filter(whole)) {
         fs.writeFileSync(file, text);
-        assert.deepEqual(marks(), name === "profiles.json" ? pair("possible-duplicate", "possible-duplicate") : whenRead, `${moment}: ${what}`);
+        assert.deepEqual(marks(), name === "profiles.json" ? possible : whenRead, `${moment}: ${what}`);
       }
       fs.writeFileSync(file, saved);
     }

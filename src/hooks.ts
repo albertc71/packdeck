@@ -44,6 +44,7 @@ import {
   unquoteShellWord,
   writtenHookIdentity,
   type CanonicalIdentity,
+  type CopyHarness,
 } from "./dedupe.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-state.ts";
@@ -1761,7 +1762,8 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[] | Found
 
 interface LoadedPackHooks {
   loaded: Map<string, { harness: HarnessId; standsBy?: string }[]>;
-  unread: HarnessId[];
+  // Without the profiles, an approved hook may be loaded anywhere, but a withdrawn one only where a matching copy remains.
+  unread: Map<string, HarnessId[]>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
   held: Map<HarnessId, { slug: string; identity: CanonicalIdentity; stale?: boolean }[]>;
 }
@@ -1787,11 +1789,23 @@ function loadedPackHooks(
   homes: Homes,
   hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>,
   declared: ReadonlyMap<string, { part: ExecPart; record: HookRecord }>,
+  audited: ReturnType<typeof activeCopies>,
 ): LoadedPackHooks {
   const loaded: LoadedPackHooks["loaded"] = new Map();
   const held: LoadedPackHooks["held"] = new Map();
+  const unread: LoadedPackHooks["unread"] = new Map();
   const { profiles, error } = readProfiles(home);
-  if (error) return { loaded, held, unread: COPY_HARNESSES.filter((harness) => !homes.inactiveAgents?.includes(harness)) };
+  const retained = new Map<string, CopyHarness>();
+  if (error) {
+    const agents = COPY_HARNESSES.filter((harness) => !homes.inactiveAgents?.includes(harness));
+    for (const id of hooks.keys()) unread.set(id, agents);
+    // The audit gives us folders, not proof of a load. Claude Code ignores its cache, and Antigravity's own switches decide independently.
+    for (const { id, reader, where, claude } of audited) {
+      if (claude || !reader || reader === "antigravity" || hooks.has(id) || !declared.has(id)) continue;
+      const harness = agents.find((agent) => agent === reader);
+      if (harness) retained.set(where, harness);
+    }
+  }
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   const readPlainJson = (file: string): { state: "missing" } | { state: "invalid" } | { state: "ok"; value: Record<string, unknown> } => {
     try {
@@ -1826,9 +1840,15 @@ function loadedPackHooks(
     if (!isRecord(declared.value.hooks)) return undefined;
     return { file: hooksFile, config: declared.value };
   };
-  // Antigravity can load an installed copy even when every profile is off.
-  if (profiles.length === 0) return { loaded, held, unread: [] };
-  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
+  if (!error && profiles.length === 0) return { loaded, held, unread };
+  const plugins = error
+    ? [...retained].map(([folder, harness]) => ({
+      folder, harness, installedInCodex: harness === "codex",
+      // A Codex cache entry is a version folder under the plugin name.
+      slug: path.basename(harness === "codex" ? path.dirname(folder) : folder),
+    }))
+    : loadedPlugins(home, homes, profiles).plugins;
+  for (const { harness, folder, slug, installedInCodex } of plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const installed = installedInCodex ? codexHooks(folder, slug) : undefined;
@@ -1840,7 +1860,7 @@ function loadedPackHooks(
     const pluginItems = pluginHooks(configJson, manifest, hooksFile, folder, harness, slug, true);
     // Claude Code alone reads hooks from a published skill's front matter; skip walking skills when the plugin recorded no parts.
     if (harness === "claude" && Array.isArray(written) && written.length > 0) pluginItems.push(...pluginSkillHooks(folder, slug, true));
-    if (pluginItems.length) {
+    if (!error && pluginItems.length) {
       // Only call a copy old when both selected routes are known and the replacement no longer runs this hook unconditionally.
       const next = path.join(home, "generated", "marketplace", "plugins", slug);
       const offered = installed && codexHooks(next, slug);
@@ -1897,7 +1917,7 @@ function loadedPackHooks(
       const program = askedProgram(hook.part);
       const plain = holds();
       if (plain || (program && holds(true))) {
-        loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, ...(plain ? {} : { standsBy: program! }) }]);
+        if (!error) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, ...(plain ? {} : { standsBy: program! }) }]);
         if (plain && form !== "antigravity") {
           const entry = declared.get(hook.part.id);
           const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
@@ -1906,9 +1926,9 @@ function loadedPackHooks(
         }
       }
     }
-    // Count a still-active row as running the pack's current hook only when an unconsumed entry in the copy still matches it.
+    // A still-active row can run the pack's current hook only if an unconsumed entry in the copy still matches it.
     for (const id of stillActive) {
-      if (loaded.get(id)?.some((copy) => copy.harness === harness && !copy.standsBy)) continue;
+      if (unread.get(id)?.includes(harness) || loaded.get(id)?.some((copy) => copy.harness === harness && !copy.standsBy)) continue;
       const entry = declared.get(id)!;
       const expected = libraryHookIdentity(entry.record, entry.part, harness);
       if (!expected) continue;
@@ -1921,11 +1941,12 @@ function loadedPackHooks(
       const at = remaining.findIndex(({ identity }) => sameContent(identity, expected));
       if (at >= 0) {
         remaining.splice(at, 1);
-        loaded.set(id, [...(loaded.get(id) ?? []), { harness }]);
+        if (error) unread.set(id, [...(unread.get(id) ?? []), harness]);
+        else loaded.set(id, [...(loaded.get(id) ?? []), { harness }]);
       }
     }
   }
-  return { loaded, held, unread: [] };
+  return { loaded, held, unread };
 }
 
 export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", "antigravity", "grok"];
@@ -2027,7 +2048,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       }
     }
   }
-  const { loaded, held, unread } = loadedPackHooks(home, homes, approved, declaredEntries);
+  const { loaded, held, unread } = loadedPackHooks(home, homes, approved, declaredEntries, audited);
   // The audit can find an older hash or a profile's former name. Check the switches and script at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
   const auditedJson = (file: string, read = pluginJson) => {
@@ -2171,7 +2192,8 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
       if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
       return isActiveStatus(s.status);
     }).map((s) => s.harness);
-  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) => s.status === "allowed" && unread.includes(s.harness)).map((s) => s.harness);
+  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) =>
+    (s.status === "allowed" || s.status === "still-active") && unread.get(hook.id)?.includes(s.harness)).map((s) => s.harness);
   const active = records.filter(isActive);
   const oldCodexCopies = (held.get("codex") ?? []).filter((copy) => copy.stale);
   // Three agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
