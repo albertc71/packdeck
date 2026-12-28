@@ -128,6 +128,7 @@ function drawnSwitch(theme: string, label: string) {
       fill: style.backgroundColor === clear ? "none" : style.backgroundColor,
       edge: style.boxShadow.match(/(rgb\([^)]*\)) 0px 0px 0px 1\.5px inset/)?.[1] ?? "none",
       thumb: getComputedStyle(thumb).backgroundColor,
+      rim: getComputedStyle(thumb).boxShadow.match(/(rgb\([^)]*\)) 0px 0px 0px 1px/)?.[1],
       behind: getComputedStyle(column).backgroundColor,
     };
   }, [theme, label]);
@@ -143,18 +144,20 @@ function contrast(a: string, b: string) {
 }
 
 // The calm look plan's switch: on is filled green, allowed but not active is an outline with the knob right, off is an
-// outline with the knob left; 36 by 22 with a press area of 24 or more, and 3:1 against what is behind it.
+// outline with the knob left; 36 by 22 with a press area of 24 or more, and 3:1 against what is behind it, its knob too.
 test("a switch shows on, allowed but not active, and off apart in both themes, large enough to press and to see, and flips on a click", async () => {
   const colours = { light: { on: "rgb(61, 154, 104)", outline: "rgb(139, 139, 150)" }, dark: { on: "rgb(74, 168, 119)", outline: "rgb(125, 125, 136)" } };
   for (const [theme, { on, outline }] of Object.entries(colours)) {
     const states = { "On": { knob: "right", fill: on, edge: "none", thumb: "rgb(255, 255, 255)" }, "Allowed, not active": { knob: "right", fill: "none", edge: outline, thumb: outline }, "Off": { knob: "left", fill: "none", edge: outline, thumb: outline } };
     for (const [label, look] of Object.entries(states)) {
-      const { size, press, behind, ...drawn } = await drawnSwitch(theme, label);
+      const { size, press, behind, rim, ...drawn } = await drawnSwitch(theme, label);
       assert.deepEqual(drawn, look, `${label} in ${theme}`);
       assert.deepEqual(size, [36, 22], `${label} in ${theme}`);
       assert.ok(Math.min(...press) >= 24, `${label} in ${theme} takes a press on ${press.join(" by ")}`);
       const against = contrast(look.fill === "none" ? look.edge : look.fill, behind);
       assert.ok(against >= 3, `${label} in ${theme} is ${against.toFixed(2)}:1`);
+      const knob = contrast(drawn.thumb, rim ?? (look.fill === "none" ? behind : look.fill));
+      assert.ok(knob >= 3, `the knob of ${label} in ${theme} is ${knob.toFixed(2)}:1`);
     }
   }
   const off = page.locator("[data-theme=light] [data-slot=switch][aria-label=Off]");

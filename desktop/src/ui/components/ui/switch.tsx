@@ -16,9 +16,10 @@ function Switch({ className, idle = false, ...props }: SwitchPrimitive.Root.Prop
       )}
       {...props}
     >
+      {/* White on the dark theme's green is 2.93 to 1. The light theme's green around the knob gives its edge 3.49. */}
       <SwitchPrimitive.Thumb
         data-slot="switch-thumb"
-        className="pointer-events-none absolute top-[5px] left-[5px] block size-3 rounded-full bg-switch-off transition-[translate,background-color] duration-160 ease-out data-checked:translate-x-3.5 data-checked:group-not-data-idle/switch:top-[3px] data-checked:group-not-data-idle/switch:left-[3px] data-checked:group-not-data-idle/switch:size-4 data-checked:group-not-data-idle/switch:bg-switch-thumb"
+        className="pointer-events-none absolute top-[5px] left-[5px] block size-3 rounded-full bg-switch-off transition-[translate,background-color] duration-160 ease-out data-checked:translate-x-3.5 data-checked:group-not-data-idle/switch:top-[3px] data-checked:group-not-data-idle/switch:left-[3px] data-checked:group-not-data-idle/switch:size-4 data-checked:group-not-data-idle/switch:bg-switch-thumb data-checked:group-not-data-idle/switch:shadow-[0_0_0_1px_#3d9a68]"
       />
     </SwitchPrimitive.Root>
   )
