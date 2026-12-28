@@ -203,11 +203,9 @@ function arrayItems(raw: string): ArrayItem[] {
   return items;
 }
 
-function removeArrayItem(raw: string, value: string): string {
-  const items = arrayItems(raw);
-  const at = items.findIndex((item) => item.value === value);
-  if (at < 0) return raw;
+function removeArraySpan(raw: string, items: ReadonlyArray<{ start: number; end: number }>, at: number): string {
   const item = items[at];
+  if (!item) return raw;
   const lineStart = raw.lastIndexOf("\n", item.start - 1) + 1;
   const lineEndAt = raw.indexOf("\n", item.end);
   const after = raw.slice(item.end, lineEndAt < 0 ? raw.length : lineEndAt);
@@ -217,15 +215,15 @@ function removeArrayItem(raw: string, value: string): string {
   if (lineStart > 0 && /^[ \t]*$/.test(raw.slice(lineStart, item.start)) && /^[ \t]*,?[ \t]*(?:#[^\r\n]*)?\r?$/.test(after) && lineEndAt >= 0) {
     let rest = raw.slice(lineEndAt + 1);
     if (commaAt > lineEndAt) {
-      const at = commaAt - (lineEndAt + 1);
-      const lineFrom = rest.lastIndexOf("\n", at) + 1;
-      const lineTo = rest.indexOf("\n", at);
+      const commaPos = commaAt - (lineEndAt + 1);
+      const lineFrom = rest.lastIndexOf("\n", commaPos) + 1;
+      const lineTo = rest.indexOf("\n", commaPos);
       const whole = rest.slice(lineFrom, lineTo < 0 ? rest.length : lineTo);
       // A comma-only line goes with the comma; a comment on it stays on a line of its own.
       rest =
         /^[ \t]*,[ \t]*(?:#[^\r\n]*)?\r?$/.test(whole) && lineTo >= 0
           ? rest.slice(0, lineFrom) + (/#/.test(whole) ? `${whole.replace(/^([ \t]*),[ \t]*/, "$1")}\n` : "") + rest.slice(lineTo + 1)
-          : rest.slice(0, at) + rest.slice(at + 1).replace(/^[ \t]+/, "");
+          : rest.slice(0, commaPos) + rest.slice(commaPos + 1).replace(/^[ \t]+/, "");
     }
     // A comment beside the item, whoever wrote it, stays on a line of its own.
     const kept = /#/.test(after) ? `${raw.slice(0, item.start)}${after.replace(/^[ \t]*,?[ \t]*/, "")}\n` : raw.slice(0, lineStart);
@@ -233,17 +231,23 @@ function removeArrayItem(raw: string, value: string): string {
   }
   if (commaAt >= 0) {
     const between = raw.slice(item.end, commaAt);
-    const after = raw.slice(commaAt + 1).replace(/^[ \t]+/, "");
-    return raw.slice(0, item.start) + (between.trim() === "" ? "" : between) + after;
+    const tail = raw.slice(commaAt + 1).replace(/^[ \t]+/, "");
+    return raw.slice(0, item.start) + (between.trim() === "" ? "" : between) + tail;
   }
   if (at > 0) {
     // Only the comma that separated it from the item before goes; a comment between the two stays.
     const before = items[at - 1].end;
-    const commaAt = before + separatorComma(raw.slice(before, item.start));
-    const kept = raw.slice(commaAt + 1, item.start);
-    return raw.slice(0, commaAt) + (kept.trim() === "" ? "" : kept) + raw.slice(item.end);
+    const sepComma = before + separatorComma(raw.slice(before, item.start));
+    const kept = raw.slice(sepComma + 1, item.start);
+    return raw.slice(0, sepComma) + (kept.trim() === "" ? "" : kept) + raw.slice(item.end);
   }
   return raw.slice(0, item.start) + raw.slice(item.end);
+}
+
+function removeArrayItem(raw: string, value: string): string {
+  const items = arrayItems(raw);
+  const at = items.findIndex((item) => item.value === value);
+  return at < 0 ? raw : removeArraySpan(raw, items, at);
 }
 
 // The comma after an item, which may sit on a line of its own, skipping whitespace and comments; -1 when none follows.
@@ -269,8 +273,7 @@ function separatorComma(between: string): number {
   return 0;
 }
 
-function appendArrayItem(raw: string, spelling: string, newline: string): string {
-  const items = arrayItems(raw);
+function appendArraySpan(raw: string, items: ReadonlyArray<{ start: number; end: number }>, spelling: string, newline: string): string {
   const close = raw.lastIndexOf("]");
   const last = items[items.length - 1];
   if (!last) {
@@ -297,6 +300,20 @@ function appendArrayItem(raw: string, spelling: string, newline: string): string
   // The last item had no comma: it gets one before its comment, and the new item follows in the same style.
   const head = `${raw.slice(0, last.end)},${raw.slice(last.end, stop)}`;
   return `${head}${ending}${indentText}${spelling}${raw.slice(stop)}`;
+}
+
+function insertArraySpan(raw: string, items: ReadonlyArray<{ start: number; end: number }>, spelling: string, index: number, newline: string): string {
+  if (items.length === 0 || index >= items.length) return appendArraySpan(raw, items, spelling, newline);
+  const target = items[Math.max(0, index)];
+  const lineStart = raw.lastIndexOf("\n", target.start - 1) + 1;
+  const indentText = raw.slice(lineStart, target.start);
+  const ownLine = lineStart > 0 && /^[ \t]*$/.test(indentText);
+  if (ownLine) return `${raw.slice(0, lineStart)}${indentText}${spelling},${newline}${raw.slice(lineStart)}`;
+  return `${raw.slice(0, target.start)}${spelling}, ${raw.slice(target.start)}`;
+}
+
+function appendArrayItem(raw: string, spelling: string, newline: string): string {
+  return appendArraySpan(raw, arrayItems(raw), spelling, newline);
 }
 
 export function skillsConfigValue(text: string, skillPath: string): string {
@@ -893,11 +910,30 @@ export interface ParsedTomlHook {
   grouped?: { group: ReadonlyMap<string, unknown>; hook: ReadonlyMap<string, unknown> };
   groupIndex: number;
   hookIndex: number;
+  rawHookIndex?: number;
+  groupOrderIndex?: number;
   // Exact character span of the removable block in source text (the [[hooks]] or [[hooks.<Event>]] / [[hooks.<Event>.hooks]] block).
   blockStart: number;
   blockEnd: number;
   canSpliceBlock: boolean;
   splice?: TomlHookSplice;
+}
+
+export interface TomlHookGroup {
+  kind: "inline-array" | "nested-table" | "table-array" | "direct";
+  event: string;
+  groupIndex: number;
+  matcher: string;
+  header: string;
+  contentEnd: number;
+  hooksArraySpan?: { start: number; end: number };
+  children?: Array<{ start: number; end: number }>;
+}
+
+export interface TomlHookLayout {
+  hooks: ParsedTomlHook[];
+  groups: TomlHookGroup[];
+  eventArrays: Array<{ event: string; arrStart: number; arrEnd: number }>;
 }
 
 export interface ParsedTomlMcpServer {
@@ -1295,11 +1331,14 @@ export function tomlMcpServerDefinition(text: string, serverName: string): TomlM
   };
 }
 
-// Parses TOML hooks in Grok Build styles ([[hooks.<Event>]] with inline hooks=[{...}] or nested [[hooks.<Event>.hooks]],
-// [hooks] table event arrays, and top-level dotted hooks.<Event> = [...]) and Kimi Code style ([[hooks]]).
-export function parseTomlHooks(text: string): ParsedTomlHook[] {
+// Parses TOML hooks and their group structure in one pass for Grok Build styles
+// ([[hooks.<Event>]] with inline hooks=[{...}] or nested [[hooks.<Event>.hooks]], [hooks] table event arrays,
+// and top-level dotted hooks.<Event> = [...]) and Kimi Code style ([[hooks]]).
+export function parseTomlHookLayout(text: string): TomlHookLayout {
   const results: ParsedTomlHook[] = [];
-  if (!text.trim()) return results;
+  const groups: TomlHookGroup[] = [];
+  const eventArrays: Array<{ event: string; arrStart: number; arrEnd: number }> = [];
+  if (!text.trim()) return { hooks: results, groups, eventArrays };
   const blocks = [...tableBlocks(text)];
   const eventGroupCounts = new Map<string, number>();
   let kimiIndex = 0;
@@ -1309,13 +1348,19 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
     matcher: string;
     enforced: boolean;
     groupIndex: number;
+    groupOrderIndex: number;
+    groupInfo: TomlHookGroup;
     hookIndex: number;
+    nestedTotalCount: number;
     blockStart: number;
-    blockEnd: number;
+    rawEnd: number;
+    contentEnd: number;
     groupHeader: string;
     nestedResults: ParsedTomlHook[];
     inlineCount: number;
+    lastChildRawEnd: number;
   } | null = null;
+  let lastHookRawEnd = -1;
   // The last group of each event and that group's last hook, which any later table under either still belongs to.
   const lastGroups = new Map<string, { group: Map<string, unknown>; hook?: Map<string, unknown> }>();
 
@@ -1332,6 +1377,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
     const eventArrayRaw = sliceTomlBalanced(text, arrStart, "[", "]");
     if (!eventArrayRaw) return;
     const eventArrayEnd = arrStart + eventArrayRaw.length;
+    eventArrays.push({ event, arrStart, arrEnd: eventArrayEnd });
     const groupSpans = tomlArrayElementSpans(eventArrayRaw);
     for (let gi = 0; gi < groupSpans.length; gi += 1) {
       const gSpan = groupSpans[gi];
@@ -1345,11 +1391,20 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       const matcher = typeof groupObj.matcher === "string" ? groupObj.matcher : "";
       const groupEnforced = groupObj.enforced === true;
       const hooksProp = inlineTablePropertySpan(groupRaw, "hooks");
-      if (!hooksProp) continue;
-      const hooksArrStart = groupStart + hooksProp.valueStart;
-      const hooksArrRaw = sliceTomlBalanced(text, hooksArrStart, "[", "]");
+      const hooksArrStart = hooksProp ? groupStart + hooksProp.valueStart : -1;
+      const hooksArrRaw = hooksProp ? sliceTomlBalanced(text, hooksArrStart, "[", "]") : null;
+      const hooksArrEnd = hooksArrRaw ? hooksArrStart + hooksArrRaw.length : -1;
+      const groupOrderIndex = groups.length;
+      groups.push({
+        kind: "table-array",
+        event,
+        groupIndex,
+        matcher,
+        header: "",
+        contentEnd: groupEnd,
+        ...(hooksArrRaw ? { hooksArraySpan: { start: hooksArrStart, end: hooksArrEnd } } : {}),
+      });
       if (!hooksArrRaw) continue;
-      const hooksArrEnd = hooksArrStart + hooksArrRaw.length;
       const itemSpans = tomlArrayElementSpans(hooksArrRaw);
       const groupKeys = inlineTableKeys(groupRaw);
       let hookIndex = 0;
@@ -1386,6 +1441,8 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
           grouped: { group: groupKeys, hook: inlineTableKeys(itemRaw) },
           groupIndex,
           hookIndex: hookIndex++,
+          rawHookIndex: hi,
+          groupOrderIndex,
           blockStart: itemStart,
           blockEnd: itemEnd,
           canSpliceBlock: true,
@@ -1432,10 +1489,12 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
     const segs = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
     const body = text.slice(block.headerEnd, block.end);
     const fields = readBlockFields(body);
+    const contentEnd = blockContentEnd(text, block.headerEnd, block.end);
 
     // [hooks] table with <Event> = [{ matcher = ..., hooks = [...] }]
     if (!isArray && segs.length === 1 && segs[0] === "hooks") {
       currentEventBlock = null;
+      lastHookRawEnd = -1;
       const stmts = statementSpans(body);
       for (const stmt of stmts) {
         if (stmt.keys.length === 1) {
@@ -1460,7 +1519,10 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       const matcher = typeof fields.matcher === "string" ? fields.matcher : "";
       const command = typeof fields.command === "string" ? fields.command : undefined;
       const url = typeof fields.url === "string" ? fields.url : undefined;
-      if (!command && !url) continue;
+      if (!command && !url) {
+        lastHookRawEnd = -1;
+        continue;
+      }
       const hookType = typeof fields.type === "string" ? fields.type : url ? "http" : "command";
       const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
       const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
@@ -1485,11 +1547,13 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         ...(name ? { name } : {}),
         groupIndex: kimiIndex,
         hookIndex: 0,
+        rawHookIndex: 0,
         blockStart: block.start,
-        blockEnd: block.end,
+        blockEnd: contentEnd,
         canSpliceBlock: true,
-        splice: { kind: "block", start: block.start, end: block.end },
+        splice: { kind: "block", start: block.start, end: contentEnd },
       });
+      lastHookRawEnd = block.end;
       kimiIndex += 1;
       continue;
     }
@@ -1501,25 +1565,45 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       eventGroupCounts.set(event, groupIndex + 1);
       const matcher = typeof fields.matcher === "string" ? fields.matcher : "";
       const blockEnforced = fields.enforced === true;
-      const rawGroupHeader = text.slice(block.start, block.end).trimEnd();
+      const hooksSpan = Array.isArray(fields.hooks) ? blockHooksArraySpan(text, block.headerEnd, body) : null;
+      const isDirect = !Array.isArray(fields.hooks) && (typeof fields.command === "string" || typeof fields.url === "string");
+      const groupHeader = Array.isArray(fields.hooks)
+        ? stripHooksAssignmentFromBlock(text, block, contentEnd)
+        : text.slice(block.start, contentEnd).trimEnd();
+      const groupOrderIndex = groups.length;
+      const groupInfo: TomlHookGroup = {
+        kind: Array.isArray(fields.hooks) ? "inline-array" : isDirect ? "direct" : "nested-table",
+        event,
+        groupIndex,
+        matcher,
+        header: groupHeader,
+        contentEnd,
+        ...(hooksSpan ? { hooksArraySpan: hooksSpan } : {}),
+        ...(!Array.isArray(fields.hooks) && !isDirect ? { children: [] } : {}),
+      };
+      groups.push(groupInfo);
       currentEventBlock = {
         event,
         matcher,
         enforced: blockEnforced,
         groupIndex,
+        groupOrderIndex,
+        groupInfo,
         hookIndex: 0,
+        nestedTotalCount: 0,
         blockStart: block.start,
-        blockEnd: block.end,
-        groupHeader: rawGroupHeader,
+        rawEnd: block.end,
+        contentEnd,
+        groupHeader,
         nestedResults: [],
         inlineCount: 0,
+        lastChildRawEnd: -1,
       };
       const group = tableKeys(body);
       lastGroups.set(event, { group });
+      lastHookRawEnd = -1;
       if (Array.isArray(fields.hooks)) {
-        const hooksSpan = blockHooksArraySpan(text, block.headerEnd, body);
         const rawItems = hooksSpan ? tomlArrayElementSpans(text.slice(hooksSpan.start, hooksSpan.end)) : [];
-        const groupHeaderWithoutHooks = stripHooksAssignmentFromBlock(text, block);
         const onlyItemInArray = rawItems.length === 1;
         for (let hi = 0; hi < rawItems.length; hi += 1) {
           const itemSpan = rawItems[hi];
@@ -1555,8 +1639,10 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
             grouped: { group, hook: inlineTableKeys(itemRaw) },
             groupIndex,
             hookIndex: currentEventBlock.hookIndex++,
+            rawHookIndex: hi,
+            groupOrderIndex,
             blockStart: block.start,
-            blockEnd: block.end,
+            blockEnd: contentEnd,
             canSpliceBlock: Boolean(hooksSpan),
             ...(hooksSpan
               ? {
@@ -1568,16 +1654,16 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
                     itemStart,
                     itemEnd,
                     groupStart: block.start,
-                    groupEnd: block.end,
-                    groupHeader: groupHeaderWithoutHooks,
+                    groupEnd: contentEnd,
+                    groupHeader,
                     onlyItemInArray,
                   },
                 }
               : {}),
           });
+          lastHookRawEnd = block.end;
         }
-      } else if (typeof fields.command === "string" || typeof fields.url === "string") {
-        // Direct command/url on [[hooks.<Event>]]
+      } else if (isDirect) {
         const command = typeof fields.command === "string" ? fields.command : undefined;
         const url = typeof fields.url === "string" ? fields.url : undefined;
         const hookType = typeof fields.type === "string" ? fields.type : url ? "http" : "command";
@@ -1602,11 +1688,14 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
           ...(headers ? { headers } : {}),
           groupIndex,
           hookIndex: currentEventBlock.hookIndex++,
+          rawHookIndex: 0,
+          groupOrderIndex,
           blockStart: block.start,
-          blockEnd: block.end,
+          blockEnd: contentEnd,
           canSpliceBlock: true,
-          splice: { kind: "block", start: block.start, end: block.end },
+          splice: { kind: "block", start: block.start, end: contentEnd },
         });
+        lastHookRawEnd = block.end;
       }
       continue;
     }
@@ -1617,13 +1706,29 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       const parentMatch = currentEventBlock && currentEventBlock.event === event ? currentEventBlock : null;
       const matcher = typeof fields.matcher === "string" ? fields.matcher : (parentMatch?.matcher ?? "");
       const groupIndex = parentMatch ? parentMatch.groupIndex : (eventGroupCounts.get(event) ?? 0);
-      const hookIndex = parentMatch ? parentMatch.hookIndex++ : 0;
+      let rawHookIndex = 0;
+      if (parentMatch) {
+        // Count every nested handler (including prompt-only tables) before deciding whether removing one drops the group header.
+        rawHookIndex = parentMatch.nestedTotalCount;
+        parentMatch.nestedTotalCount += 1;
+        parentMatch.groupInfo.children?.push({ start: block.start, end: contentEnd });
+        parentMatch.lastChildRawEnd = block.end;
+        if (parentMatch.nestedTotalCount > 1) {
+          for (const item of parentMatch.nestedResults) {
+            if (item.splice?.kind === "nested-table") item.splice.onlyHookInGroup = false;
+          }
+        }
+      }
       const last = lastGroups.get(event);
       const hook = tableKeys(body);
       if (last) last.hook = hook;
       const command = typeof fields.command === "string" ? fields.command : undefined;
       const url = typeof fields.url === "string" ? fields.url : undefined;
-      if (!command && !url) continue;
+      if (!command && !url) {
+        lastHookRawEnd = -1;
+        continue;
+      }
+      const hookIndex = parentMatch ? parentMatch.hookIndex++ : 0;
       const hookType = typeof fields.type === "string" ? fields.type : url ? "http" : "command";
       const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
       const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
@@ -1631,6 +1736,12 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       const enforced = fields.enforced === true || parentMatch?.enforced === true ? true : fields.enforced === false ? false : undefined;
       const env = isStringRecord(fields.env) ? fields.env : undefined;
       const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
+      const onlyInGroup = Boolean(
+        parentMatch &&
+        parentMatch.nestedTotalCount === 1 &&
+        parentMatch.inlineCount === 0 &&
+        parentMatch.rawEnd === block.start,
+      );
       const parsedHook: ParsedTomlHook = {
         style: "grok-event-table",
         event,
@@ -1648,29 +1759,26 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         ...(last && parentMatch ? { grouped: { group: last.group, hook } } : {}),
         groupIndex,
         hookIndex,
+        rawHookIndex,
+        ...(parentMatch ? { groupOrderIndex: parentMatch.groupOrderIndex } : {}),
         blockStart: block.start,
-        blockEnd: block.end,
+        blockEnd: contentEnd,
         canSpliceBlock: true,
         splice: parentMatch
           ? {
               kind: "nested-table",
               start: block.start,
-              end: block.end,
+              end: contentEnd,
               parentStart: parentMatch.blockStart,
-              parentEnd: parentMatch.blockEnd,
+              parentEnd: parentMatch.contentEnd,
               groupHeader: parentMatch.groupHeader,
-              onlyHookInGroup: false,
+              onlyHookInGroup: onlyInGroup,
             }
-          : { kind: "block", start: block.start, end: block.end },
+          : { kind: "block", start: block.start, end: contentEnd },
       };
       results.push(parsedHook);
-      if (parentMatch) {
-        parentMatch.nestedResults.push(parsedHook);
-        const only = parentMatch.nestedResults.length === 1 && parentMatch.inlineCount === 0 && parentMatch.blockEnd === parsedHook.blockStart;
-        for (const item of parentMatch.nestedResults) {
-          if (item.splice?.kind === "nested-table") item.splice.onlyHookInGroup = only;
-        }
-      }
+      lastHookRawEnd = block.end;
+      if (parentMatch) parentMatch.nestedResults.push(parsedHook);
       continue;
     }
 
@@ -1682,14 +1790,26 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
 
     // Subtable belonging directly to the preceding TOML hook block (headers, http_headers, env, etc.).
     if (!isArray && segs[0] === "hooks") {
+      if (
+        currentEventBlock &&
+        segs.length >= 4 &&
+        segs[1] === currentEventBlock.event &&
+        segs[2] === "hooks" &&
+        currentEventBlock.lastChildRawEnd === block.start &&
+        currentEventBlock.groupInfo.children?.length
+      ) {
+        currentEventBlock.groupInfo.children[currentEventBlock.groupInfo.children.length - 1].end = contentEnd;
+        currentEventBlock.lastChildRawEnd = block.end;
+      }
       const last = results[results.length - 1];
-      const isKimiSub = Boolean(last && segs.length >= 2 && last.style === "kimi-array-table" && last.blockEnd === block.start);
-      const isGrokNestedSub = Boolean(last && segs.length >= 4 && segs[2] === "hooks" && last.style === "grok-event-table" && last.event === segs[1] && last.blockEnd === block.start);
-      const isGrokGroupSub = Boolean(last && segs.length >= 3 && segs[2] !== "hooks" && last.style === "grok-event-table" && last.event === segs[1] && last.blockEnd === block.start && last.splice?.kind !== "nested-table");
+      const isKimiSub = Boolean(last && segs.length >= 2 && last.style === "kimi-array-table" && lastHookRawEnd === block.start);
+      const isGrokNestedSub = Boolean(last && segs.length >= 4 && segs[2] === "hooks" && last.style === "grok-event-table" && last.event === segs[1] && lastHookRawEnd === block.start);
+      const isGrokGroupSub = Boolean(last && segs.length >= 3 && segs[2] !== "hooks" && last.style === "grok-event-table" && last.event === segs[1] && lastHookRawEnd === block.start && last.splice?.kind !== "nested-table");
       if ((isKimiSub || isGrokNestedSub || isGrokGroupSub) && last) {
-        last.blockEnd = block.end;
-        if (last.splice?.kind === "block" || last.splice?.kind === "nested-table") last.splice.end = block.end;
-        else if (last.splice?.kind === "inline-array") last.splice.groupEnd = block.end;
+        last.blockEnd = contentEnd;
+        lastHookRawEnd = block.end;
+        if (last.splice?.kind === "block" || last.splice?.kind === "nested-table") last.splice.end = contentEnd;
+        else if (last.splice?.kind === "inline-array") last.splice.groupEnd = contentEnd;
         if (segs[segs.length - 1] === "headers" || segs[segs.length - 1] === "http_headers") {
           const merged: Record<string, string> = { ...(last.headers ?? {}) };
           for (const [k, v] of Object.entries(fields)) {
@@ -1705,12 +1825,20 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         }
         continue;
       }
+      if (currentEventBlock && segs.length >= 4 && segs[1] === currentEventBlock.event && segs[2] === "hooks") {
+        continue;
+      }
     }
 
     currentEventBlock = null;
+    lastHookRawEnd = -1;
   }
 
-  return results;
+  return { hooks: results, groups, eventArrays };
+}
+
+export function parseTomlHooks(text: string): ParsedTomlHook[] {
+  return parseTomlHookLayout(text).hooks;
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {
@@ -2066,6 +2194,23 @@ function statementSpans(body: string): Array<{ keys: string[]; start: number; en
   return out;
 }
 
+// End of the last line inside [headerEnd, blockEnd) that is neither blank nor a standalone comment,
+// so comments above the following table stay with that table when this block is removed or saved.
+function blockContentEnd(text: string, headerEnd: number, blockEnd: number): number {
+  let lex: Lex = { quote: null, depth: 0 };
+  let lastEnd = headerEnd;
+  let pos = headerEnd;
+  while (pos < blockEnd) {
+    const nl = text.indexOf("\n", pos);
+    const lineEnd = nl < 0 || nl >= blockEnd ? blockEnd : nl + 1;
+    const line = text.slice(pos, nl < 0 || nl >= blockEnd ? blockEnd : nl);
+    if (inValue(lex) || !/^[ \t]*(?:#[^\r]*)?\r?$/.test(line)) lastEnd = lineEnd;
+    lex = lexAfter(line, lex);
+    pos = lineEnd;
+  }
+  return lastEnd;
+}
+
 function blockHooksArraySpan(text: string, headerEnd: number, body: string): { start: number; end: number } | null {
   for (const stmt of statementSpans(body)) {
     if (stmt.keys.length !== 1 || stmt.keys[0] !== "hooks") continue;
@@ -2076,106 +2221,30 @@ function blockHooksArraySpan(text: string, headerEnd: number, body: string): { s
   return null;
 }
 
-function stripHooksAssignmentFromBlock(text: string, block: TableBlock): string {
-  const body = text.slice(block.headerEnd, block.end);
+function stripHooksAssignmentFromBlock(text: string, block: TableBlock, contentEnd: number): string {
+  const body = text.slice(block.headerEnd, contentEnd);
   for (const stmt of statementSpans(body)) {
     if (stmt.keys.length === 1 && stmt.keys[0] === "hooks") {
-      const without = text.slice(block.start, block.headerEnd + stmt.start) + text.slice(block.headerEnd + stmt.end, block.end);
+      const without = text.slice(block.start, block.headerEnd + stmt.start) + text.slice(block.headerEnd + stmt.end, contentEnd);
       return without.trimEnd();
     }
   }
-  return text.slice(block.start, block.end).trimEnd();
+  return text.slice(block.start, contentEnd).trimEnd();
 }
 
-// Removes one element from a TOML array while keeping sibling formatting, comments and line endings intact.
 function removeTomlArrayElement(text: string, arrayStart: number, arrayEnd: number, itemIndex: number): { afterText: string; removedItem: string } {
   const raw = text.slice(arrayStart, arrayEnd);
   const items = tomlArrayElementSpans(raw);
   const item = items[itemIndex];
   if (!item) throw new Error(`TOML array item ${itemIndex} not found`);
   const removedItem = raw.slice(item.start, item.end);
-  const lineStart = raw.lastIndexOf("\n", item.start - 1) + 1;
-  const lineEndAt = raw.indexOf("\n", item.end);
-  const after = raw.slice(item.end, lineEndAt < 0 ? raw.length : lineEndAt);
-  const commaAt = nextComma(raw, item.end);
-  let nextRaw: string;
-  if (lineStart > 0 && /^[ \t]*$/.test(raw.slice(lineStart, item.start)) && /^[ \t]*,?[ \t]*(?:#[^\r\n]*)?\r?$/.test(after) && lineEndAt >= 0) {
-    let rest = raw.slice(lineEndAt + 1);
-    if (commaAt > lineEndAt) {
-      const at = commaAt - (lineEndAt + 1);
-      const lineFrom = rest.lastIndexOf("\n", at) + 1;
-      const lineTo = rest.indexOf("\n", at);
-      const whole = rest.slice(lineFrom, lineTo < 0 ? rest.length : lineTo);
-      rest =
-        /^[ \t]*,[ \t]*(?:#[^\r\n]*)?\r?$/.test(whole) && lineTo >= 0
-          ? rest.slice(0, lineFrom) + (/#/.test(whole) ? `${whole.replace(/^([ \t]*),[ \t]*/, "$1")}\n` : "") + rest.slice(lineTo + 1)
-          : rest.slice(0, at) + rest.slice(at + 1).replace(/^[ \t]+/, "");
-    }
-    const kept = /#/.test(after) ? `${raw.slice(0, item.start)}${after.replace(/^[ \t]*,?[ \t]*/, "")}\n` : raw.slice(0, lineStart);
-    nextRaw = kept + rest;
-  } else if (commaAt >= 0) {
-    const between = raw.slice(item.end, commaAt);
-    const tail = raw.slice(commaAt + 1).replace(/^[ \t]+/, "");
-    nextRaw = raw.slice(0, item.start) + (between.trim() === "" ? "" : between) + tail;
-  } else if (itemIndex > 0) {
-    const before = items[itemIndex - 1].end;
-    const sepComma = before + separatorComma(raw.slice(before, item.start));
-    const kept = raw.slice(sepComma + 1, item.start);
-    nextRaw = raw.slice(0, sepComma) + (kept.trim() === "" ? "" : kept) + raw.slice(item.end);
-  } else {
-    nextRaw = raw.slice(0, item.start) + raw.slice(item.end);
-  }
+  const nextRaw = removeArraySpan(raw, items, itemIndex);
   return { afterText: text.slice(0, arrayStart) + nextRaw + text.slice(arrayEnd), removedItem };
 }
 
 function insertTomlArrayElement(text: string, arrayStart: number, arrayEnd: number, itemText: string, index: number): string {
   const raw = text.slice(arrayStart, arrayEnd);
-  const newline = lineEnding(text);
-  const items = tomlArrayElementSpans(raw);
-  const close = raw.lastIndexOf("]");
-  let nextRaw: string;
-  if (items.length === 0) {
-    const open = raw.indexOf("[");
-    if (!raw.includes("\n")) {
-      nextRaw = `${raw.slice(0, open + 1)}${itemText}${raw.slice(open + 1)}`;
-    } else {
-      const closeLine = raw.lastIndexOf("\n", close) + 1;
-      const indent = /^[ \t]*$/.test(raw.slice(closeLine, close)) ? `${raw.slice(closeLine, close)}  ` : "  ";
-      nextRaw = `${raw.slice(0, closeLine)}${indent}${itemText},${newline}${raw.slice(closeLine)}`;
-    }
-  } else if (index >= items.length) {
-    const last = items[items.length - 1];
-    const lineStart = raw.lastIndexOf("\n", last.start - 1) + 1;
-    const indentText = raw.slice(lineStart, last.start);
-    const ownLine = lineStart > 0 && /^[ \t]*$/.test(indentText);
-    const commaAt = nextComma(raw, last.end);
-    const comma = commaAt >= 0;
-    const closesHere = !raw.slice(last.end, close).includes("\n") || (comma && !raw.slice(commaAt, close).includes("\n"));
-    if (!ownLine || closesHere) {
-      nextRaw = `${raw.slice(0, last.end)}, ${itemText}${raw.slice(last.end)}`;
-    } else {
-      const lineEndAt = raw.indexOf("\n", comma ? commaAt : last.end);
-      const eol = lineEndAt < 0 ? raw.length : lineEndAt;
-      const crlf = eol > 0 && raw[eol - 1] === "\r";
-      const stop = crlf ? eol - 1 : eol;
-      const ending = crlf ? "\r\n" : newline;
-      if (comma) {
-        nextRaw = `${raw.slice(0, stop)}${ending}${indentText}${itemText},${raw.slice(stop)}`;
-      } else {
-        nextRaw = `${raw.slice(0, last.end)},${raw.slice(last.end, stop)}${ending}${indentText}${itemText}${raw.slice(stop)}`;
-      }
-    }
-  } else {
-    const target = items[Math.max(0, index)];
-    const lineStart = raw.lastIndexOf("\n", target.start - 1) + 1;
-    const indentText = raw.slice(lineStart, target.start);
-    const ownLine = lineStart > 0 && /^[ \t]*$/.test(indentText);
-    if (ownLine) {
-      nextRaw = `${raw.slice(0, lineStart)}${indentText}${itemText},${newline}${raw.slice(lineStart)}`;
-    } else {
-      nextRaw = `${raw.slice(0, target.start)}${itemText}, ${raw.slice(target.start)}`;
-    }
-  }
+  const nextRaw = insertArraySpan(raw, tomlArrayElementSpans(raw), itemText, index, lineEnding(text));
   return text.slice(0, arrayStart) + nextRaw + text.slice(arrayEnd);
 }
 
@@ -2216,6 +2285,7 @@ export interface RemovedTomlHook {
   tomlBlock?: string;
   tomlInlineItem?: string;
   tomlGroupHeader?: string;
+  tomlItemIndex?: number;
   tomlSplice: "block" | "inline-array" | "nested-table" | "table-array";
   removedGroup?: boolean;
   removedEvent?: boolean;
@@ -2223,12 +2293,14 @@ export interface RemovedTomlHook {
 
 export function removeParsedTomlHook(beforeText: string, target: ParsedTomlHook): RemovedTomlHook {
   const splice = target.splice;
+  const rawIndex = target.rawHookIndex;
   if (!splice || splice.kind === "block") {
     const start = splice?.start ?? target.blockStart;
     const end = splice?.end ?? target.blockEnd;
     return {
       afterText: spliceOutRange(beforeText, start, end),
       tomlBlock: beforeText.slice(start, end),
+      ...(rawIndex !== undefined ? { tomlItemIndex: rawIndex } : {}),
       tomlSplice: "block",
     };
   }
@@ -2240,6 +2312,7 @@ export function removeParsedTomlHook(beforeText: string, target: ParsedTomlHook)
         tomlBlock: beforeText.slice(splice.groupStart, splice.groupEnd),
         tomlInlineItem: itemText,
         tomlGroupHeader: splice.groupHeader,
+        tomlItemIndex: splice.itemIndex,
         tomlSplice: "inline-array",
         removedGroup: true,
       };
@@ -2249,6 +2322,7 @@ export function removeParsedTomlHook(beforeText: string, target: ParsedTomlHook)
       afterText,
       tomlInlineItem: removedItem,
       tomlGroupHeader: splice.groupHeader,
+      tomlItemIndex: splice.itemIndex,
       tomlSplice: "inline-array",
       removedGroup: false,
     };
@@ -2260,6 +2334,7 @@ export function removeParsedTomlHook(beforeText: string, target: ParsedTomlHook)
         afterText: spliceOutRange(beforeText, splice.parentStart, splice.end),
         tomlBlock: childBlock,
         tomlGroupHeader: splice.groupHeader,
+        ...(rawIndex !== undefined ? { tomlItemIndex: rawIndex } : {}),
         tomlSplice: "nested-table",
         removedGroup: true,
       };
@@ -2268,6 +2343,7 @@ export function removeParsedTomlHook(beforeText: string, target: ParsedTomlHook)
       afterText: spliceOutRange(beforeText, splice.start, splice.end),
       tomlBlock: childBlock,
       tomlGroupHeader: splice.groupHeader,
+      ...(rawIndex !== undefined ? { tomlItemIndex: rawIndex } : {}),
       tomlSplice: "nested-table",
       removedGroup: false,
     };
@@ -2275,21 +2351,21 @@ export function removeParsedTomlHook(beforeText: string, target: ParsedTomlHook)
   const itemText = beforeText.slice(splice.itemStart, splice.itemEnd);
   if (splice.itemCount > 1) {
     const { afterText, removedItem } = removeTomlArrayElement(beforeText, splice.hooksArrayStart, splice.hooksArrayEnd, splice.itemIndex);
-    return { afterText, tomlInlineItem: removedItem, tomlSplice: "table-array", removedGroup: false, removedEvent: false };
+    return { afterText, tomlInlineItem: removedItem, tomlItemIndex: splice.itemIndex, tomlSplice: "table-array", removedGroup: false, removedEvent: false };
   }
   const groupText = beforeText.slice(splice.groupStart, splice.groupEnd);
   if (splice.groupCount > 1) {
     const { afterText } = removeTomlArrayElement(beforeText, splice.eventArrayStart, splice.eventArrayEnd, splice.groupIndexInEvent);
-    return { afterText, tomlBlock: groupText, tomlInlineItem: itemText, tomlSplice: "table-array", removedGroup: true, removedEvent: false };
+    return { afterText, tomlBlock: groupText, tomlInlineItem: itemText, tomlItemIndex: splice.itemIndex, tomlSplice: "table-array", removedGroup: true, removedEvent: false };
   }
   let afterText = spliceOutRange(beforeText, splice.eventAssignStart, splice.eventAssignEnd);
   if (splice.tableBlockStart >= 0 && splice.onlyKeyInTable) {
     const hooksTable = findTable(afterText, "[hooks]");
-    if (hooksTable && tableIsBare(afterText, "[hooks]")) {
-      afterText = spliceOutRange(afterText, hooksTable.start, hooksTable.end);
+    if (hooksTable && blockContentEnd(afterText, hooksTable.headerEnd, hooksTable.end) === hooksTable.headerEnd) {
+      afterText = spliceOutRange(afterText, hooksTable.start, hooksTable.headerEnd);
     }
   }
-  return { afterText, tomlBlock: groupText, tomlInlineItem: itemText, tomlSplice: "table-array", removedGroup: true, removedEvent: true };
+  return { afterText, tomlBlock: groupText, tomlInlineItem: itemText, tomlItemIndex: splice.itemIndex, tomlSplice: "table-array", removedGroup: true, removedEvent: true };
 }
 
 export interface StashedTomlHookReinsert {
@@ -2300,6 +2376,7 @@ export interface StashedTomlHookReinsert {
   tomlBlock?: string;
   tomlInlineItem?: string;
   tomlGroupHeader?: string;
+  tomlItemIndex?: number;
   tomlSplice?: "block" | "inline-array" | "nested-table" | "table-array";
   removedGroup?: boolean;
 }
@@ -2307,32 +2384,18 @@ export interface StashedTomlHookReinsert {
 export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlHookReinsert): string {
   const nl = lineEnding(currentText || entry.tomlBlock || entry.tomlGroupHeader || "\n");
   const mode = entry.tomlSplice ?? "block";
+  const itemPos = entry.tomlItemIndex ?? entry.hookIndex;
+  const layout = mode === "block" ? null : parseTomlHookLayout(currentText);
+  const headerMatches = (g: TomlHookGroup) =>
+    g.matcher === entry.matcher && (!entry.tomlGroupHeader || g.header.trim() === entry.tomlGroupHeader.trim());
 
-  if (mode === "inline-array" && entry.tomlInlineItem) {
-    const blocks = [...tableBlocks(currentText)];
-    const candidates: Array<{ groupIndex: number; matcher: string; header: string; arr: { start: number; end: number } }> = [];
-    let eventCount = 0;
-    for (const block of blocks) {
-      if (!block.header.startsWith("[[")) continue;
-      const inner = block.header.slice(2, -2);
-      const segs = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
-      if (segs.length !== 2 || segs[0] !== "hooks" || segs[1] !== entry.event) continue;
-      const gi = eventCount++;
-      const body = currentText.slice(block.headerEnd, block.end);
-      const arr = blockHooksArraySpan(currentText, block.headerEnd, body);
-      if (!arr) continue;
-      const fields = readBlockFields(body);
-      const matcher = typeof fields.matcher === "string" ? fields.matcher : "";
-      const header = stripHooksAssignmentFromBlock(currentText, block);
-      candidates.push({ groupIndex: gi, matcher, header, arr });
-    }
-    const headerMatches = (c: { matcher: string; header: string }) =>
-      c.matcher === entry.matcher && (!entry.tomlGroupHeader || c.header.trim() === entry.tomlGroupHeader.trim());
+  if (mode === "inline-array" && entry.tomlInlineItem && layout) {
+    const candidates = layout.groups.filter((g) => g.kind === "inline-array" && g.event === entry.event && g.hooksArraySpan);
     const target =
-      candidates.find((c) => c.groupIndex === entry.groupIndex && headerMatches(c)) ??
+      candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
       candidates.find(headerMatches);
-    if (target) {
-      return insertTomlArrayElement(currentText, target.arr.start, target.arr.end, entry.tomlInlineItem, entry.hookIndex ?? Number.MAX_SAFE_INTEGER);
+    if (target?.hooksArraySpan) {
+      return insertTomlArrayElement(currentText, target.hooksArraySpan.start, target.hooksArraySpan.end, entry.tomlInlineItem, itemPos ?? Number.MAX_SAFE_INTEGER);
     }
     if (entry.tomlBlock && entry.removedGroup) {
       return appendTomlText(currentText, entry.tomlBlock);
@@ -2343,54 +2406,18 @@ export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlH
     return appendTomlText(currentText, `${header}${nl}hooks = [${entry.tomlInlineItem}]`);
   }
 
-  if (mode === "nested-table" && entry.tomlBlock) {
-    const blocks = [...tableBlocks(currentText)];
-    type GroupInfo = {
-      groupIndex: number;
-      matcher: string;
-      header: string;
-      blockEnd: number;
-      children: Array<{ start: number; end: number }>;
-    };
-    const groups: GroupInfo[] = [];
-    let eventCount = 0;
-    let active: GroupInfo | null = null;
-    for (const block of blocks) {
-      const isArray = block.header.startsWith("[[");
-      const inner = block.header.replace(/^\[+|\]+$/g, "");
-      const segs = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
-      if (isArray && segs.length === 2 && segs[0] === "hooks" && segs[1] === entry.event) {
-        const gi = eventCount++;
-        const body = currentText.slice(block.headerEnd, block.end);
-        const hasInlineHooks = blockHooksArraySpan(currentText, block.headerEnd, body) !== null;
-        if (hasInlineHooks) {
-          active = null;
-          continue;
-        }
-        const fields = readBlockFields(body);
-        const matcher = typeof fields.matcher === "string" ? fields.matcher : "";
-        const header = currentText.slice(block.start, block.end).trimEnd();
-        active = { groupIndex: gi, matcher, header, blockEnd: block.end, children: [] };
-        groups.push(active);
-      } else if (isArray && segs.length === 3 && segs[0] === "hooks" && segs[1] === entry.event && segs[2] === "hooks" && active) {
-        active.children.push({ start: block.start, end: block.end });
-      } else if (!isArray && segs[0] === "hooks" && segs[1] === entry.event && segs[2] === "hooks" && segs.length >= 4 && active && active.children.length > 0 && active.children[active.children.length - 1].end === block.start) {
-        active.children[active.children.length - 1].end = block.end;
-      } else {
-        active = null;
-      }
-    }
-    const headerMatches = (g: GroupInfo) =>
-      g.matcher === entry.matcher && (!entry.tomlGroupHeader || g.header.trim() === entry.tomlGroupHeader.trim());
+  if (mode === "nested-table" && entry.tomlBlock && layout) {
+    const candidates = layout.groups.filter((g) => g.kind === "nested-table" && g.event === entry.event);
     const target =
-      groups.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
-      groups.find(headerMatches);
+      candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
+      candidates.find(headerMatches);
     if (target) {
-      const idx = entry.hookIndex ?? target.children.length;
-      if (idx >= 0 && idx < target.children.length) {
-        return insertTomlBlockAt(currentText, target.children[idx].start, entry.tomlBlock, nl);
+      const children = target.children ?? [];
+      const idx = itemPos ?? children.length;
+      if (idx >= 0 && idx < children.length) {
+        return insertTomlBlockAt(currentText, children[idx].start, entry.tomlBlock, nl);
       }
-      const pos = target.children.length > 0 ? target.children[target.children.length - 1].end : target.blockEnd;
+      const pos = children.length > 0 ? children[children.length - 1].end : target.contentEnd;
       return insertTomlBlockAt(currentText, pos, entry.tomlBlock, nl);
     }
     const header =
@@ -2399,79 +2426,35 @@ export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlH
     return appendTomlText(currentText, `${header}${nl}${nl}${entry.tomlBlock.trimEnd()}`);
   }
 
-  if (mode === "table-array" && entry.tomlInlineItem) {
-    const findEventArrays = (): Array<{ arrStart: number; arrEnd: number }> => {
-      const found: Array<{ arrStart: number; arrEnd: number }> = [];
-      const blocks = [...tableBlocks(currentText)];
-      const firstStart = blocks.length > 0 ? blocks[0].start : currentText.length;
-      if (firstStart > 0) {
-        for (const stmt of statementSpans(currentText.slice(0, firstStart))) {
-          if (stmt.keys.length === 2 && stmt.keys[0] === "hooks" && stmt.keys[1] === entry.event) {
-            const s = skipHorizontalSpace(currentText, stmt.valueStart);
-            const raw = sliceTomlBalanced(currentText, s, "[", "]");
-            if (raw) found.push({ arrStart: s, arrEnd: s + raw.length });
-          }
-        }
-      }
-      for (const block of blocks) {
-        if (block.header !== "[hooks]") continue;
-        const body = currentText.slice(block.headerEnd, block.end);
-        for (const stmt of statementSpans(body)) {
-          if (stmt.keys.length === 1 && stmt.keys[0] === entry.event) {
-            const s = skipHorizontalSpace(currentText, block.headerEnd + stmt.valueStart);
-            const raw = sliceTomlBalanced(currentText, s, "[", "]");
-            if (raw) found.push({ arrStart: s, arrEnd: s + raw.length });
-          }
-        }
-      }
-      return found;
-    };
-    const eventArrays = findEventArrays();
-    const groups: Array<{ groupIndex: number; matcher: string; hooksStart: number; hooksEnd: number }> = [];
-    let gi = 0;
-    for (const ea of eventArrays) {
-      const rawArr = currentText.slice(ea.arrStart, ea.arrEnd);
-      for (const gSpan of tomlArrayElementSpans(rawArr)) {
-        const gRaw = rawArr.slice(gSpan.start, gSpan.end);
-        const gObj = Object.fromEntries(parseTomlInlineTable(gRaw));
-        const prop = inlineTablePropertySpan(gRaw, "hooks");
-        if (!prop) continue;
-        const hs = ea.arrStart + gSpan.start + prop.valueStart;
-        const hRaw = sliceTomlBalanced(currentText, hs, "[", "]");
-        if (!hRaw) continue;
-        groups.push({ groupIndex: gi++, matcher: typeof gObj.matcher === "string" ? gObj.matcher : "", hooksStart: hs, hooksEnd: hs + hRaw.length });
-      }
-    }
+  if (mode === "table-array" && entry.tomlInlineItem && layout) {
+    const candidates = layout.groups.filter((g) => g.kind === "table-array" && g.event === entry.event && g.hooksArraySpan);
     const matchingGroup =
-      groups.find((g) => g.groupIndex === entry.groupIndex && g.matcher === entry.matcher) ??
-      groups.find((g) => g.matcher === entry.matcher);
-    if (matchingGroup) {
-      return insertTomlArrayElement(currentText, matchingGroup.hooksStart, matchingGroup.hooksEnd, entry.tomlInlineItem, entry.hookIndex ?? Number.MAX_SAFE_INTEGER);
+      candidates.find((g) => g.groupIndex === entry.groupIndex && g.matcher === entry.matcher) ??
+      candidates.find((g) => g.matcher === entry.matcher);
+    if (matchingGroup?.hooksArraySpan) {
+      return insertTomlArrayElement(currentText, matchingGroup.hooksArraySpan.start, matchingGroup.hooksArraySpan.end, entry.tomlInlineItem, itemPos ?? Number.MAX_SAFE_INTEGER);
     }
     const groupLiteral = entry.removedGroup && entry.tomlBlock
       ? entry.tomlBlock
       : `{ ${entry.matcher ? `matcher = ${quoteToml(entry.matcher, false)}, ` : ""}hooks = [${entry.tomlInlineItem}] }`;
-    if (eventArrays.length > 0) {
-      return insertTomlArrayElement(currentText, eventArrays[0].arrStart, eventArrays[0].arrEnd, groupLiteral, entry.groupIndex ?? Number.MAX_SAFE_INTEGER);
+    const eventArr = layout.eventArrays.find((ea) => ea.event === entry.event);
+    if (eventArr) {
+      return insertTomlArrayElement(currentText, eventArr.arrStart, eventArr.arrEnd, groupLiteral, entry.groupIndex ?? Number.MAX_SAFE_INTEGER);
     }
     const hooksTable = findTable(currentText, "[hooks]");
     if (hooksTable) {
-      const assign = `${formatTomlKey(entry.event)} = [${groupLiteral}]${nl}`;
-      const bodyRaw = currentText.slice(hooksTable.headerEnd, hooksTable.end);
-      const bodyTrimmed = bodyRaw.replace(/(?:\r?\n)+$/, "");
-      const trailing = bodyRaw.slice(bodyTrimmed.length);
-      const sep = bodyTrimmed.length > 0 && !bodyTrimmed.endsWith("\n") ? nl : "";
-      const head = currentText.slice(0, hooksTable.headerEnd) + bodyTrimmed + sep;
-      return `${head}${assign}${trailing}${currentText.slice(hooksTable.end)}`;
+      const insertAt = blockContentEnd(currentText, hooksTable.headerEnd, hooksTable.end);
+      const before = currentText.slice(0, insertAt);
+      const sep = before.length > 0 && !before.endsWith("\n") ? nl : "";
+      return `${before}${sep}${formatTomlKey(entry.event)} = [${groupLiteral}]${nl}${currentText.slice(insertAt)}`;
     }
     if (declaresAsKey(currentText, "hooks")) {
       const blocks = [...tableBlocks(currentText)];
-      const insertAt = blocks.length > 0 ? blocks[0].start : currentText.length;
-      const topRaw = currentText.slice(0, insertAt);
-      const topTrimmed = topRaw.replace(/(?:\r?\n)+$/, "");
-      const trailing = topRaw.slice(topTrimmed.length);
-      const sep = topTrimmed.length > 0 ? nl : "";
-      return `${topTrimmed}${sep}hooks.${formatTomlKey(entry.event)} = [${groupLiteral}]${nl}${trailing}${currentText.slice(insertAt)}`;
+      const firstTable = blocks.length > 0 ? blocks[0].start : currentText.length;
+      const insertAt = blockContentEnd(currentText, 0, firstTable);
+      const before = currentText.slice(0, insertAt);
+      const sep = before.length > 0 && !before.endsWith("\n") ? nl : "";
+      return `${before}${sep}hooks.${formatTomlKey(entry.event)} = [${groupLiteral}]${nl}${currentText.slice(insertAt)}`;
     }
     return appendTomlText(currentText, `[hooks]${nl}${formatTomlKey(entry.event)} = [${groupLiteral}]`);
   }

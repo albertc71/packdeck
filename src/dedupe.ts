@@ -18,7 +18,7 @@ import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
 import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
-import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
+import { assignmentValue, parseTomlHookLayout, readTomlTableBooleans, tomlStatements, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 
 export type DedupeKind = "skill" | "hook" | "agent";
@@ -2052,64 +2052,119 @@ function checkExecutableExtensions(dir: string, harness: HarnessId, warnings: De
   }
 }
 
-// Grok Build 2.0.15 maps these exact JSON event spellings to its canonical snake_case event names in disabled-hooks.
-const GROK_EVENT_CANONICAL: Record<string, string> = {
-  session_start: "session_start",
-  SessionStart: "session_start",
-  sessionStart: "session_start",
-  user_prompt_submit: "user_prompt_submit",
-  UserPromptSubmit: "user_prompt_submit",
-  pre_tool_use: "pre_tool_use",
-  PreToolUse: "pre_tool_use",
-  preToolUse: "pre_tool_use",
-  post_tool_use: "post_tool_use",
-  PostToolUse: "post_tool_use",
-  postToolUse: "post_tool_use",
-  post_tool_use_failure: "post_tool_use_failure",
-  PostToolUseFailure: "post_tool_use_failure",
-  postToolUseFailure: "post_tool_use_failure",
-  stop: "stop",
-  Stop: "stop",
-  notification: "notification",
-  Notification: "notification",
-  subagent_start: "subagent_start",
-  SubagentStart: "subagent_start",
-  subagentStart: "subagent_start",
-  subagent_stop: "subagent_stop",
-  SubagentStop: "subagent_stop",
-  subagentStop: "subagent_stop",
-  pre_compact: "pre_compact",
-  PreCompact: "pre_compact",
-  preCompact: "pre_compact",
-  session_end: "session_end",
-  SessionEnd: "session_end",
-  sessionEnd: "session_end",
+// Grok Build 2.0.15 maps these exact event spellings to canonical snake_case names in disabled-hooks.
+// SubagentEnd aliases print subagent_stop but are numbered in a separate group bucket from SubagentStop.
+const GROK_EVENT_SPECS: Record<string, { canonical: string; bucket: string }> = {
+  session_start: { canonical: "session_start", bucket: "session_start" },
+  SessionStart: { canonical: "session_start", bucket: "session_start" },
+  sessionStart: { canonical: "session_start", bucket: "session_start" },
+  user_prompt_submit: { canonical: "user_prompt_submit", bucket: "user_prompt_submit" },
+  UserPromptSubmit: { canonical: "user_prompt_submit", bucket: "user_prompt_submit" },
+  beforeSubmitPrompt: { canonical: "user_prompt_submit", bucket: "user_prompt_submit" },
+  pre_tool_use: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
+  PreToolUse: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
+  preToolUse: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
+  beforeShellExecution: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
+  beforeMCPExecution: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
+  beforeReadFile: { canonical: "pre_tool_use", bucket: "pre_tool_use" },
+  post_tool_use: { canonical: "post_tool_use", bucket: "post_tool_use" },
+  PostToolUse: { canonical: "post_tool_use", bucket: "post_tool_use" },
+  postToolUse: { canonical: "post_tool_use", bucket: "post_tool_use" },
+  afterShellExecution: { canonical: "post_tool_use", bucket: "post_tool_use" },
+  afterMCPExecution: { canonical: "post_tool_use", bucket: "post_tool_use" },
+  afterFileEdit: { canonical: "post_tool_use", bucket: "post_tool_use" },
+  afterAgentResponse: { canonical: "post_tool_use", bucket: "post_tool_use" },
+  afterAgentThought: { canonical: "post_tool_use", bucket: "post_tool_use" },
+  post_tool_use_failure: { canonical: "post_tool_use_failure", bucket: "post_tool_use_failure" },
+  PostToolUseFailure: { canonical: "post_tool_use_failure", bucket: "post_tool_use_failure" },
+  postToolUseFailure: { canonical: "post_tool_use_failure", bucket: "post_tool_use_failure" },
+  stop: { canonical: "stop", bucket: "stop" },
+  Stop: { canonical: "stop", bucket: "stop" },
+  stop_failure: { canonical: "stop_failure", bucket: "stop_failure" },
+  StopFailure: { canonical: "stop_failure", bucket: "stop_failure" },
+  stopFailure: { canonical: "stop_failure", bucket: "stop_failure" },
+  stop_cancelled: { canonical: "stop_cancelled", bucket: "stop_cancelled" },
+  StopCancelled: { canonical: "stop_cancelled", bucket: "stop_cancelled" },
+  stopCancelled: { canonical: "stop_cancelled", bucket: "stop_cancelled" },
+  notification: { canonical: "notification", bucket: "notification" },
+  Notification: { canonical: "notification", bucket: "notification" },
+  permission_denied: { canonical: "permission_denied", bucket: "permission_denied" },
+  PermissionDenied: { canonical: "permission_denied", bucket: "permission_denied" },
+  permissionDenied: { canonical: "permission_denied", bucket: "permission_denied" },
+  subagent_start: { canonical: "subagent_start", bucket: "subagent_start" },
+  SubagentStart: { canonical: "subagent_start", bucket: "subagent_start" },
+  subagentStart: { canonical: "subagent_start", bucket: "subagent_start" },
+  subagent_stop: { canonical: "subagent_stop", bucket: "subagent_stop" },
+  SubagentStop: { canonical: "subagent_stop", bucket: "subagent_stop" },
+  subagentStop: { canonical: "subagent_stop", bucket: "subagent_stop" },
+  subagent_end: { canonical: "subagent_stop", bucket: "subagent_end" },
+  SubagentEnd: { canonical: "subagent_stop", bucket: "subagent_end" },
+  subagentEnd: { canonical: "subagent_stop", bucket: "subagent_end" },
+  pre_compact: { canonical: "pre_compact", bucket: "pre_compact" },
+  PreCompact: { canonical: "pre_compact", bucket: "pre_compact" },
+  preCompact: { canonical: "pre_compact", bucket: "pre_compact" },
+  post_compact: { canonical: "post_compact", bucket: "post_compact" },
+  PostCompact: { canonical: "post_compact", bucket: "post_compact" },
+  postCompact: { canonical: "post_compact", bucket: "post_compact" },
+  session_end: { canonical: "session_end", bucket: "session_end" },
+  SessionEnd: { canonical: "session_end", bucket: "session_end" },
+  sessionEnd: { canonical: "session_end", bucket: "session_end" },
 };
 
-export function grokCanonicalEvent(rawEvent: string): string | null {
-  return Object.hasOwn(GROK_EVENT_CANONICAL, rawEvent) ? GROK_EVENT_CANONICAL[rawEvent] : null;
+export function grokEventSpec(rawEvent: string): { canonical: string; bucket: string } | null {
+  return Object.hasOwn(GROK_EVENT_SPECS, rawEvent) ? GROK_EVENT_SPECS[rawEvent] : null;
 }
 
-// Grok Build 2.0.15 numbers hook groups per canonical snake_case event in JSON key order across a hooks JSON file,
-// and keeps raw array indices inside each group's hooks array.
+export function grokCanonicalEvent(rawEvent: string): string | null {
+  return grokEventSpec(rawEvent)?.canonical ?? null;
+}
+
+// Grok Build 2.0.15 numbers hook groups per canonical event bucket in file key order,
+// keeping raw array indices inside each group's hooks array.
 export function grokJsonHookNames(hooksObj: Record<string, unknown>, stem: string): Map<string, string> {
   const out = new Map<string, string>();
   const mergedGroups = new Map<string, number>();
   for (const [rawEvent, groups] of Object.entries(hooksObj)) {
     if (!Array.isArray(groups)) continue;
-    const canon = grokCanonicalEvent(rawEvent);
+    const spec = grokEventSpec(rawEvent);
     for (let gi = 0; gi < groups.length; gi += 1) {
       const group = groups[gi];
       if (!group || typeof group !== "object" || Array.isArray(group)) continue;
       const rec = group as Record<string, unknown>;
       if (!Array.isArray(rec.hooks)) continue;
-      const mergedGi = canon ? (mergedGroups.get(canon) ?? 0) : -1;
-      if (canon) mergedGroups.set(canon, mergedGi + 1);
-      if (!canon) continue;
+      const mergedGi = spec ? (mergedGroups.get(spec.bucket) ?? 0) : -1;
+      if (spec) mergedGroups.set(spec.bucket, mergedGi + 1);
+      if (!spec) continue;
       for (let hi = 0; hi < rec.hooks.length; hi += 1) {
-        out.set(`${rawEvent}\0${gi}\0${hi}`, `global/${stem}:${canon}[${mergedGi}].hooks[${hi}]`);
+        out.set(`${rawEvent}\0${gi}\0${hi}`, `global/${stem}:${spec.canonical}[${mergedGi}].hooks[${hi}]`);
       }
     }
+  }
+  return out;
+}
+
+// Canonical disabled-hooks names (indexed by position in layout.hooks) for Grok Build TOML hook files
+// (user: for config.toml, managed: for managed_config.toml, requirements/user: for unsigned requirements.toml).
+export function grokTomlHookNames(layout: TomlHookLayout, prefix: string): Map<number, string> {
+  const out = new Map<number, string>();
+  const mergedGroups = new Map<string, number>();
+  const groupAssigned = new Map<number, { canonical: string; mergedGi: number }>();
+  for (let i = 0; i < layout.groups.length; i += 1) {
+    const g = layout.groups[i];
+    if (g.kind === "direct") continue;
+    const spec = grokEventSpec(g.event);
+    if (!spec) continue;
+    const mergedGi = mergedGroups.get(spec.bucket) ?? 0;
+    mergedGroups.set(spec.bucket, mergedGi + 1);
+    groupAssigned.set(i, { canonical: spec.canonical, mergedGi });
+  }
+  for (let i = 0; i < layout.hooks.length; i += 1) {
+    const h = layout.hooks[i];
+    if (h.groupOrderIndex === undefined) continue;
+    const assigned = groupAssigned.get(h.groupOrderIndex);
+    if (!assigned) continue;
+    const hi = h.rawHookIndex ?? h.hookIndex;
+    out.set(i, `${prefix}:${assigned.canonical}[${assigned.mergedGi}].hooks[${hi}]`);
   }
   return out;
 }
@@ -2184,9 +2239,12 @@ function extractTomlHooks(
   disabledGrokNames?: ReadonlySet<string>,
   grokPrefix?: string,
 ): void {
+  const layout = settingsRead(filePath, () => parseTomlHookLayout(text), () => ({ hooks: [], groups: [], eventArrays: [] }));
+  const grokNames = disabledGrokNames && grokPrefix ? grokTomlHookNames(layout, grokPrefix) : null;
   let idx = 0;
-  for (const parsed of settingsRead(filePath, () => parseTomlHooks(text), () => [])) {
-    const grokName = grokPrefix ? `${grokPrefix}:${parsed.event}[${parsed.groupIndex}].hooks[${parsed.hookIndex}]` : undefined;
+  for (let i = 0; i < layout.hooks.length; i += 1) {
+    const parsed = layout.hooks[i];
+    const grokName = grokNames?.get(i);
     if (disabledGrokNames && grokName && isGrokHookDisabled(disabledGrokNames, grokName)) continue;
     const rawTarget = parsed.command
       ? (parsed.args?.length ? `${parsed.command} ${parsed.args.join(" ")}` : parsed.command)
@@ -2413,7 +2471,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     }
   }
   const grokConfigText = readGrokConfigText(grokConfig, undefined, homeScope);
-  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, hookHome);
+  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, hookHome, grokDisabledHooks, "user");
 
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
     const parsed = readJsonSafe(file, warnings, "claude", homeScope);

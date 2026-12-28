@@ -283,6 +283,7 @@ export interface StashedHookEntry {
   tomlBlock?: string;
   tomlInlineItem?: string;
   tomlGroupHeader?: string;
+  tomlItemIndex?: number;
   tomlSplice?: "block" | "inline-array" | "nested-table" | "table-array";
   beforeFileSha256: string;
   afterFileSha256: string;

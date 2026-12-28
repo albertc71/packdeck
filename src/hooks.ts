@@ -25,6 +25,7 @@ import {
   enabledAntigravityGroup,
   grokJsonHookNames,
   grokPolicyFiles,
+  grokTomlHookNames,
   hookClashName,
   loadedPlugins,
   normalizeHookEvent,
@@ -53,7 +54,7 @@ import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, 
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
-import { parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type RemovedTomlHook } from "./toml-edit.ts";
+import { parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
@@ -771,6 +772,7 @@ function takeHookOut(hook: HookRecord, place: string, beforeText: string): { tex
             ...(toml!.tomlBlock !== undefined ? { tomlBlock: toml!.tomlBlock } : {}),
             ...(toml!.tomlInlineItem !== undefined ? { tomlInlineItem: toml!.tomlInlineItem } : {}),
             ...(toml!.tomlGroupHeader !== undefined ? { tomlGroupHeader: toml!.tomlGroupHeader } : {}),
+            ...(toml!.tomlItemIndex !== undefined ? { tomlItemIndex: toml!.tomlItemIndex } : {}),
             tomlSplice: toml!.tomlSplice,
             ...(toml!.removedGroup !== undefined ? { removedGroup: toml!.removedGroup } : {}),
             ...(toml!.removedEvent !== undefined ? { removedEvent: toml!.removedEvent } : {}),
@@ -911,8 +913,9 @@ function collidingGrokDisabledFile(
   return null;
 }
 
-// Editing a ~/.grok/hooks/<stem>.json file shifts handler indices after the edit. Refuse before writing if an existing
-// entry in ~/.grok/disabled-hooks would move onto another hook or keep a restored hook disabled.
+// Editing ~/.grok/hooks/<stem>.json, ~/.grok/config.toml, or ~/.grok/requirements.toml shifts handler indices
+// after the edit. Refuse before writing if an existing entry in ~/.grok/disabled-hooks would move onto another
+// hook or keep a restored hook disabled.
 function assertGrokDisabledHooksUnshifted(
   homes: Homes | undefined,
   sourceFile: string,
@@ -920,39 +923,65 @@ function assertGrokDisabledHooksUnshifted(
   afterText: string | null,
   enabled: boolean,
 ): void {
-  if (!homes || path.extname(sourceFile).toLowerCase() !== ".json") return;
+  if (!homes) return;
+  const ext = path.extname(sourceFile).toLowerCase();
+  const grokDir = sameSpelling(linkPlaces(homes.grok).at(-1)!);
   const grokHooksDir = sameSpelling(linkPlaces(path.join(homes.grok, "hooks")).at(-1)!);
   const fileDir = sameSpelling(linkPlaces(path.dirname(sourceFile)).at(-1)!);
-  if (fileDir !== grokHooksDir) return;
+  const baseName = path.basename(sourceFile);
+  const baseKey = process.platform === "win32" || process.platform === "darwin" ? baseName.toLowerCase() : baseName;
+  let target: { kind: "json"; stem: string; prefix: string } | { kind: "toml"; prefix: string } | null = null;
+  if (ext === ".json" && fileDir === grokHooksDir) {
+    const stem = path.basename(sourceFile, path.extname(sourceFile));
+    target = { kind: "json", stem, prefix: `global/${stem}:` };
+  } else if (ext === ".toml" && fileDir === grokDir && baseKey === "config.toml") {
+    target = { kind: "toml", prefix: "user:" };
+  } else if (ext === ".toml" && fileDir === grokDir && baseKey === "requirements.toml") {
+    target = { kind: "toml", prefix: "requirements/user:" };
+  }
+  if (!target) return;
   const disabledFile = path.join(homes.grok, "disabled-hooks");
   const disabledState = readGrokDisabledHooksState(homes.grok, homes.userHome);
   if (disabledState.unreadable) {
     throw new PackdeckError(`${disabledFile} could not be read (${disabledState.unreadable}), so Packdeck cannot check whether editing ${sourceFile} would shift a disabled hook`);
   }
-  const stem = path.basename(sourceFile, path.extname(sourceFile));
-  const prefix = `global/${stem}:`;
-  if (![...disabledState.names].some((name) => name.startsWith(prefix))) return;
+  if (![...disabledState.names].some((name) => name.startsWith(target.prefix))) return;
 
   const hitsIn = (text: string | null): Array<{ grokName: string; sig: string }> => {
     if (!text) return [];
-    const parsed = parseJsonOrJsonc(text);
-    if (!parsed || !isRecord(parsed.value) || !isRecord(parsed.value.hooks)) return [];
-    const names = grokJsonHookNames(parsed.value.hooks, stem);
     const out: Array<{ grokName: string; sig: string }> = [];
-    for (const [rawEvent, groups] of Object.entries(parsed.value.hooks)) {
-      if (!Array.isArray(groups)) continue;
-      for (let gi = 0; gi < groups.length; gi += 1) {
-        const group = groups[gi];
-        if (!isRecord(group) || !Array.isArray(group.hooks)) continue;
-        const matcher = typeof group.matcher === "string" ? group.matcher : "";
-        for (let hi = 0; hi < group.hooks.length; hi += 1) {
-          const rec = group.hooks[hi];
-          if (!isRecord(rec) || !extractHookDetails(rec)) continue;
-          const grokName = names.get(`${rawEvent}\0${gi}\0${hi}`);
-          if (grokName && disabledState.names.has(grokName)) {
-            out.push({ grokName, sig: JSON.stringify([rawEvent, matcher, rec]) });
+    if (target.kind === "json") {
+      const parsed = parseJsonOrJsonc(text);
+      if (!parsed || !isRecord(parsed.value) || !isRecord(parsed.value.hooks)) return [];
+      const names = grokJsonHookNames(parsed.value.hooks, target.stem);
+      for (const [rawEvent, groups] of Object.entries(parsed.value.hooks)) {
+        if (!Array.isArray(groups)) continue;
+        for (let gi = 0; gi < groups.length; gi += 1) {
+          const group = groups[gi];
+          if (!isRecord(group) || !Array.isArray(group.hooks)) continue;
+          const matcher = typeof group.matcher === "string" ? group.matcher : "";
+          for (let hi = 0; hi < group.hooks.length; hi += 1) {
+            const rec = group.hooks[hi];
+            if (!isRecord(rec) || !extractHookDetails(rec)) continue;
+            const grokName = names.get(`${rawEvent}\0${gi}\0${hi}`);
+            if (grokName && disabledState.names.has(grokName)) {
+              out.push({ grokName, sig: JSON.stringify([rawEvent, matcher, rec]) });
+            }
           }
         }
+      }
+      return out;
+    }
+    const layout = parseTomlHookLayout(text);
+    const names = grokTomlHookNames(layout, target.prefix.slice(0, -1));
+    for (let i = 0; i < layout.hooks.length; i += 1) {
+      const item = layout.hooks[i];
+      const grokName = names.get(i);
+      if (grokName && disabledState.names.has(grokName)) {
+        out.push({
+          grokName,
+          sig: JSON.stringify([item.event, item.matcher, item.type, item.command, item.args, item.url]),
+        });
       }
     }
     return out;
@@ -1067,7 +1096,6 @@ function scanStandardJsonHookFile(
     packId: string;
     harnesses: HarnessId[];
     storage: "inline-json" | "standalone-file";
-    mode: "stash" | "quarantine";
     grokStem?: string;
     grokDisabledState?: { names: Set<string>; unreadable?: string };
     grokDisabledFile?: string;
@@ -1250,7 +1278,6 @@ function scanAntigravityHooksJson(
       packId: "installed:gemini",
       harnesses: ["antigravity"],
       storage: "inline-json",
-      mode: "stash",
       state,
       relativeBase: geminiHome,
       seenIds,
@@ -1347,7 +1374,11 @@ function scanTomlHookFile(
     packId: string;
     harness: HarnessId;
     relativeBase: string;
-    grokSource?: string;
+    grokDisabledPrefix?: "user" | "managed" | "requirements/user";
+    grokDisabledState?: { names: Set<string>; unreadable?: string };
+    grokDisabledFile?: string;
+    suppressedByManagedOnly?: boolean;
+    readOnlyReason?: string;
     state: StateFile;
     enforced?: boolean;
     policyReason?: string;
@@ -1360,13 +1391,16 @@ function scanTomlHookFile(
   noteReaders(opts.records, filePath, [opts.harness]);
   const text = safeReadText(filePath, true);
   if (!text) return;
-  const parsed = settingsRead(filePath, () => parseTomlHooks(text), () => []);
+  const layout = settingsRead(filePath, () => parseTomlHookLayout(text), () => ({ hooks: [], groups: [], eventArrays: [] }));
+  const parsed = layout.hooks;
   if (parsed.length === 0) return;
+  const grokNames = opts.grokDisabledPrefix ? grokTomlHookNames(layout, opts.grokDisabledPrefix) : null;
   const baseDir = path.dirname(filePath);
   const fileName = path.basename(filePath);
   const relPath = path.relative(opts.relativeBase, filePath).split(path.sep).join("/") || fileName;
 
-  for (const item of parsed) {
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i];
     const kind: HookKind = item.type === "http" || (!item.type && item.url)
       ? "http"
       : item.type === "prompt"
@@ -1382,6 +1416,7 @@ function scanTomlHookFile(
     }
     const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
     const normEvent = displayHookEvent(item.event);
+    const grokHookName = grokNames?.get(i);
     const itemEnforced = Boolean(opts.enforced || item.enforced);
     const reason = opts.policyReason ?? (item.enforced ? "Enforced by policy configuration; cannot be disabled" : undefined);
     const id = makeStableInlineId(opts.rootId, relPath, item.event, identity.idHash.slice(0, 8), opts.seenIds, opts.reservedIds);
@@ -1398,13 +1433,42 @@ function scanTomlHookFile(
       };
     } else if (opts.allowManagedOnly === null) {
       state = unknownPolicy();
-    } else if (opts.harness === "grok" && opts.allowManagedOnly && opts.grokSource === "config.toml") {
+    } else if (opts.suppressedByManagedOnly && opts.allowManagedOnly) {
       state = {
         harness: "grok",
         status: "off-external",
         detail: "Suppressed by allow_managed_hooks_only",
         canToggle: false,
         mode: "read-only",
+      };
+    } else if (opts.readOnlyReason) {
+      const disabledByExact = Boolean(grokHookName && opts.grokDisabledState?.names.has(grokHookName));
+      state = {
+        harness: opts.harness,
+        status: disabledByExact ? "off-external" : "on",
+        detail: disabledByExact && grokHookName
+          ? `Disabled by ${grokHookName} in ~/.grok/disabled-hooks; ${opts.readOnlyReason}`
+          : opts.readOnlyReason,
+        canToggle: false,
+        mode: "read-only",
+      };
+    } else if (opts.grokDisabledPrefix && opts.grokDisabledState?.unreadable) {
+      state = {
+        harness: opts.harness,
+        status: "read-only",
+        detail: `${opts.grokDisabledFile} could not be read (${opts.grokDisabledState.unreadable}), so Packdeck cannot tell which hooks are off`,
+        canToggle: false,
+        mode: "read-only",
+      };
+    } else if (grokHookName && opts.grokDisabledState?.names.has(grokHookName)) {
+      const byPackdeck = opts.grokDisabledFile
+        ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`)
+        : false;
+      state = {
+        harness: opts.harness,
+        status: byPackdeck ? "off-packdeck" : "off-external",
+        canToggle: true,
+        mode: "disabled-hooks",
       };
     } else {
       state = {
@@ -1433,6 +1497,7 @@ function scanTomlHookFile(
       ...(item.timeout !== undefined ? { timeout: item.timeout } : {}),
       ...(item.failClosed !== undefined ? { failClosed: item.failClosed } : {}),
       ...(item.env ? { env: item.env } : {}),
+      ...(grokHookName ? { grokHookName } : {}),
       groupIndex: item.groupIndex,
       hookIndex: item.hookIndex,
       sourceFile: filePath,
@@ -1485,7 +1550,6 @@ function scanStandaloneHookDirectory(
         packId: opts.packId,
         harnesses: opts.harnesses,
         storage: "standalone-file",
-        mode: opts.grokDir ? "stash" : "quarantine",
         ...(opts.grokDir
           ? {
               grokStem: stem,
@@ -2406,7 +2470,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       packId: "installed:claude",
       harnesses: claudeHarnesses,
       storage: "inline-json",
-      mode: "stash",
       state,
       relativeBase: homes.claude,
       seenIds,
@@ -2421,7 +2484,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       packId: "policy:grok-system",
       harness: "grok",
       relativeBase: homes.grokSystem,
-      grokSource: "requirements/system",
       state,
       enforced: true,
       policyReason: "Enforced by system requirements.toml; cannot be disabled",
@@ -2433,7 +2495,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       packId: "policy:grok-system",
       harness: "grok",
       relativeBase: homes.grokSystem,
-      grokSource: "system_managed",
       state,
       enforced: true,
       policyReason: "Enforced by system managed_config.toml; cannot be disabled",
@@ -2452,7 +2513,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       packId: signed ? "policy:grok" : "installed:grok",
       harness: "grok",
       relativeBase: homes.grok,
-      grokSource: signed ? "requirements/signed" : "requirements/user",
+      ...(signed === false ? { grokDisabledPrefix: "requirements/user" as const, grokDisabledState, grokDisabledFile } : {}),
       state,
       enforced: signed === true,
       ...(signed === null ? { allowManagedOnly: null } : {}),
@@ -2463,12 +2524,17 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     });
   }
 
+  // ~/.grok/managed_config.toml is synced from the organization server and checked against a signature;
+  // never rewrite it.
   scanTomlHookFile(path.join(homes.grok, "managed_config.toml"), {
     rootId: "grok",
     packId: "installed:grok",
     harness: "grok",
     relativeBase: homes.grok,
-    grokSource: "managed_config.toml",
+    grokDisabledPrefix: "managed",
+    grokDisabledState,
+    grokDisabledFile,
+    readOnlyReason: "Managed by your organization in ~/.grok/managed_config.toml; Packdeck does not edit this file because sync or signature checks can revert or reject changes",
     state,
     seenIds,
     reservedIds,
@@ -2480,7 +2546,10 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     packId: "installed:grok",
     harness: "grok",
     relativeBase: homes.grok,
-    grokSource: "config.toml",
+    grokDisabledPrefix: "user",
+    grokDisabledState,
+    grokDisabledFile,
+    suppressedByManagedOnly: true,
     state,
     allowManagedOnly,
     seenIds,
@@ -2511,7 +2580,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     packId: "installed:codex",
     harnesses: ["codex"],
     storage: "inline-json",
-    mode: "stash",
     state,
     relativeBase: homes.codex,
     seenIds,
@@ -2550,7 +2618,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     packId: "installed:copilot",
     harnesses: ["copilot"],
     storage: "inline-json",
-    mode: "stash",
     state,
     relativeBase: resolved.copilot,
     seenIds,
@@ -2602,7 +2669,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       packId: "installed:opencode",
       harnesses: ["opencode"],
       storage: "inline-json",
-      mode: "stash",
       state,
       relativeBase: resolved.opencode,
       seenIds,
@@ -2620,7 +2686,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     packId: "installed:cursor",
     harnesses: cursorHarnesses,
     storage: "inline-json",
-    mode: "stash",
     state,
     relativeBase: resolved.cursor,
     seenIds,
@@ -2645,7 +2710,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     packId: "installed:agents",
     harnesses: sharedHarnesses,
     storage: "inline-json",
-    mode: "stash",
     state,
     relativeBase: resolved.agents,
     seenIds,
@@ -2952,13 +3016,8 @@ function stashSwitchOf(home: string, place: string, text: string | null, hooks: 
 }
 
 // Throws when the list shows a hook as on only because the file that would switch it off could not be read.
-function checkNativeHookIsOn(hook: HookRecord, { agent }: NativeHook, homes: Homes): void {
-  if (agent === "grok") {
-    const file = path.join(homes.grok, "disabled-hooks");
-    const info = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (info && !info.isFile()) throw new PackdeckError(`${file} is not a plain file, so Packdeck cannot tell which hooks are off`);
-    if (info) fs.readFileSync(file);
-  } else if (agent === "pi") {
+function checkNativeHookIsOn(_hook: HookRecord, { agent }: NativeHook, homes: Homes): void {
+  if (agent === "pi") {
     const file = path.join(resolveHarnessHomes(homes).pi, "settings.json");
     if (fs.statSync(file, { throwIfNoEntry: false })) JSON.parse(fs.readFileSync(file, "utf8"));
   }
