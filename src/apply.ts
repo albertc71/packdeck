@@ -381,8 +381,9 @@ export function apply(
           return place;
         } catch (error) {
           // Files lost while one is being replaced fail that step by whatever it asks first, such as the file's access rules.
+          // existsSync, not isFolder, which throws for a folder that closes meanwhile and would replace the error told here.
           const lost = lostFiles(options, agent, own, file);
-          if (!lost || errorMessage(error).includes(lost) || !isFolder(path.dirname(file))) throw error;
+          if (!lost || errorMessage(error).includes(lost) || !fs.existsSync(path.dirname(file))) throw error;
           throw new PackdeckError(`${lost}. ${errorMessage(error)}`, { cause: error });
         }
       };

@@ -135,10 +135,11 @@ function closingAt(t: TestContext, world: World, folder: string, close: (folder:
 // Bounded check of one rule on the real engine: when an agent's own folder stops opening or empties during a switch, every
 // other agent's files and the plugins Packdeck generates are as they were before a switch that refuses, or as the switch
 // leaves them if it still finishes; a refused switch names the folder and each file or plugin copy there that still holds
-// the change, and no other copy; and once the folder is back, Restore leaves every file as it was before Packdeck, whether
-// or not the same switch is asked for again first. Nothing is written in a folder that is gone or empty by then. The bound is
-// one folder closing once, just before each settings write of five switches: a profile switched on, one switched off, a pack
-// put into one that is on, an installed skill off, and a library skill off.
+// the change, and no other copy, and never says of a folder it could not open that its files went missing; and once the
+// folder is back, Restore leaves every file as it was before Packdeck, whether or not the same switch is asked for again
+// first. Nothing is written in a folder that is gone or empty by then. The bound is one folder closing once, just before
+// each settings write of five switches: a profile switched on, one switched off, a pack put into one that is on, an
+// installed skill off, and a library skill off.
 // - Refusing to open: each of the four folders a profile is written in, and for the profile switched on also Cursor's,
 //   which a switch only reads. Only for that profile is the switch asked for again. For the skill, Codex's and Grok's.
 // - Missing: the same four for the profile switched on, Grok's for the pack, and Codex's and Grok's for the skill.
@@ -184,6 +185,7 @@ for (const [name, run] of Object.entries(switches)) {
         if (refused) {
           refusals += 1;
           assert.ok(said.includes(path.join(world.home, folder)), `${label}, the error names the folder: ${said}`);
+          if (how === "cannot be opened") assert.doesNotMatch(said, /went missing/, label);
         }
         for (const [file, text] of files) {
           // An agent whose folder is missing counts as not installed, so a switch that finishes may have passed it by.
@@ -266,7 +268,7 @@ for (const { name: agent, folder, files } of [
 
 // Intent: the report that a switch which loses Antigravity's files says nothing of it. A new config.json is prepared beside the
 // old one and then moved over it. Files lost between those steps fail the write by whatever it asks for first.
-test("Antigravity's folder emptied while its settings file is being replaced stops the switch, which names the folder, and Restore leaves nothing behind", { skip }, (t) => {
+test("Antigravity's folder emptied while its settings file is being replaced stops the switch, which names the folder, and Restore leaves nothing behind but the new file prepared there", { skip }, (t) => {
   for (const [name, at] of [["openSync", 0], ["renameSync", 1]] as const) {
     const world = prepared(t);
     const folder = path.join(world.home, antigravity);
