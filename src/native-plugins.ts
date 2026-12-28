@@ -1154,7 +1154,9 @@ function inspectPluginParts(
   const portableProbe = probeLstat(portableFile);
   if (portableSchema && portableProbe.ok) {
     const exact = agentPluginMcp === "exact";
-    if (portableProbe.stat.isSymbolicLink() ? exact : !portableProbe.stat.isFile()) {
+    // readPluginJson says nothing about a link with no file at its end, and an empty list would hide why.
+    const target = exact ? { status: "inside" as const, realPath: portableFile } : resolveWithinPlugin(portableFile, installPath, realRoot);
+    if (target.status === "gone" || (target.status === "inside" && !safeLstat(target.realPath)?.isFile())) {
       warnings.push(`Skipped ${AGENT_PLUGIN_MCP_FILE}: it is not a regular file`);
     } else {
       const parsed = readPluginJson(portableFile, AGENT_PLUGIN_MCP_FILE, seenMcpFiles);

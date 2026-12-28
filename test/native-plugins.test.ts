@@ -355,8 +355,9 @@ test("a Codex plugin is listed by the first manifest Codex reads, for every mix 
 });
 
 // The ask: the list names the tool servers in an Agent Plugins mcp.json for each agent that loads that format. Every row
-// was read off codex-cli 0.180.0 (mcp list) and agy 1.6.4 (plugin validate) for the same mix of files. Claude Code and
-// Grok Build do not load the format.
+// was read off codex-cli 0.180.0 (mcp list) and agy 1.6.4 (plugin validate) for the same mix of files, but for one: agy
+// follows a link out of the plugin, where Packdeck never reads. Claude Code and Grok Build do not load the format.
+// A file the agent would look at but whose servers are not listed is named in a warning (VISION.md: failures are named, never guessed).
 test("tool servers in mcp.json are listed exactly when the agent reads that file, for every mix of manifest and mcp.json", (t) => {
   const root = makeTemp(t);
   const homes = defaultHomes(root);
@@ -388,6 +389,11 @@ test("tool servers in mcp.json are listed exactly when the agent reads that file
     "own beside plain root": { root: plain, own: plain },
   };
   const servers = { linear: { type: "stdio", command: "node", args: ["server.js"], env: { LINEAR_KEY: SECRET } } };
+  const outside = path.join(root, "outside-mcp.json");
+  writeJson(outside, { ...schema("1.0", "mcp"), mcpServers: servers });
+  const links: Record<string, string> = canLinkFiles(t, root)
+    ? { link: "shared.json", "link to a folder": "servers", "link to nothing": "gone.json", "link to itself": "mcp.json", "link out": outside }
+    : {};
   const files: Record<string, unknown> = {
     absent: undefined,
     "1.0": { ...schema("1.0", "mcp"), mcpServers: servers },
@@ -398,7 +404,7 @@ test("tool servers in mcp.json are listed exactly when the agent reads that file
     "no server map": { ...schema("1.0", "mcp"), ...servers },
     broken: "{ nope",
     folder: undefined,
-    ...(canLinkFiles(t, root) && { link: { ...schema("1.0", "mcp"), mcpServers: servers } }),
+    ...links,
   };
 
   const installed: Record<string, unknown> = {};
@@ -412,9 +418,10 @@ test("tool servers in mcp.json are listed exactly when the agent reads that file
         if (declared.own) writeJson(path.join(plugin, own, "plugin.json"), declared.own);
         const target = path.join(plugin, "mcp.json");
         if (file === "folder") fs.mkdirSync(target);
-        else if (file === "link") {
-          writeJson(path.join(plugin, "shared.json"), content);
-          fs.symlinkSync("shared.json", target);
+        else if (links[file]) {
+          writeJson(path.join(plugin, "shared.json"), files["1.0"]);
+          fs.mkdirSync(path.join(plugin, "servers"));
+          fs.symlinkSync(links[file], target);
         } else if (typeof content === "string") writeText(target, content);
         else if (content) writeJson(target, content);
         const pluginId = agent === "codex" || agent === "claude" ? `${name}@mkt` : name;
