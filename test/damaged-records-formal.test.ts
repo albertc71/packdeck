@@ -59,12 +59,16 @@ const state: StateFile = {
   antigravityCopies: { "/home/dev/.gemini/plugins/pd-old": digest, "/home/dev/.gemini/plugins/pd-daily": { identity: "66306:1442", hash: digest } },
   agentHomes: { codex: ["/home/dev/.codex"], gemini: ["/home/dev/.gemini"], grok: ["/home/dev/.grok"], claude: ["/home/dev/.claude"] },
   grokPlugins: { "/home/dev/.grok/plugins/pd-daily": { identity: "66306:1443", hash: digest } },
+  installedCopies: [{
+    kind: "skill", name: "code-review", root: "claude", path: "/home/dev/.claude/skills/code-review",
+    realPath: "/home/dev/.claude/skills/code-review", sha256: digest, loadedBy: ["claude"],
+  }],
 };
 
 // The fields a file may leave out: those added after the first version. Every other field is needed.
 const later: Record<Name, string[]> = {
   "profiles.json": ["skillName", "relativePath", "kind", "memberId", "memberName"],
-  "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "codexInstalls", "codexCopies", "antigravityCopies", "agentHomes", "codex", "gemini", "grok", "claude", "grokPlugins"],
+  "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "codexInstalls", "codexCopies", "antigravityCopies", "agentHomes", "codex", "gemini", "grok", "claude", "grokPlugins", "installedCopies"],
 };
 // Kinds a value may also be: the version is not read, a backup is null for a file Packdeck made, a flag may be off, and an
 // Antigravity copy was once a bare hash.

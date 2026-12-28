@@ -3937,7 +3937,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const { switches, error: switchesError } = readSwitches(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
   // An audit can skip an off profile that still cannot be listed after ambiguous names are left out.
-  const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode, readSettings, inventorySkills);
+  // Reuse the state checked above: the strict read for writes would abort the audit before it could return the warning.
+  const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode, readSettings, inventorySkills, state);
   const eligible = new Set<string>();
   const agreed = new Set<string>();
   for (const pack of packs) {

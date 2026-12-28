@@ -311,6 +311,8 @@ function isStateFile(value: unknown): value is StateFile {
     && isListOf((item) => isObject(item) && isText(item.agent) && isText(item.pluginId) && isText(item.packId))(value.takeovers)
     && missingOr(isRecordOf((copy) => isText(copy) || isCopyRecord(copy)))(value.antigravityCopies)
     && missingOr(isRecordOf(isCopyRecord))(value.grokPlugins)
+    && missingOr(isListOf((copy) => isObject(copy) && [copy.kind, copy.name, copy.root, copy.path, copy.realPath, copy.sha256].every(isText)
+      && isListOf(isText)(copy.loadedBy)))(value.installedCopies)
     && missingOr((homes) => isObject(homes) && [homes.codex, homes.gemini, homes.grok, homes.claude].every(missingOr(isListOf(isText))))(value.agentHomes);
 }
 

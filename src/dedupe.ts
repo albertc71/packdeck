@@ -2858,9 +2858,10 @@ export function buildApplyDedupePlan(
   grokMode: GrokDedupeMode,
   readSettings?: SettingsReader,
   skillsOf: typeof inventorySkills = pluginSkills,
+  state = loadState(home),
 ): ApplyDedupePlan {
   const closed = agentsLeftOut(homes);
-  const recorded = copiesOutOfSight(home, homes, loadState(home).installedCopies);
+  const recorded = copiesOutOfSight(home, homes, state.installedCopies);
   const { items: scanned, warnings, grokCompat } = scanRootItems(homes, home, grokMode, readSettings, recorded);
   const loadedThen = new Map(recorded.map((copy) => [`${copy.kind}\0${copy.path}`, copy.loadedBy]));
   // The settings of an agent whose own folder is left out cannot say what it switched off, so only what it loaded by the
