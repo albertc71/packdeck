@@ -4,12 +4,10 @@
 // to itself. VISION.md: "Failures are named, never guessed", and Packdeck puts every change back exactly.
 // Rule: a scan ends and lists the skill in every folder the system opens from the skills folder, each once.
 // Bounded check: every link text of one to three steps over nine names, relative and as a full path.
-// Rule, from the review of that repair: while a skill is off, it is listed and each file in it reads as before the switch,
-// and a link that led nowhere still leads nowhere.
+// Rule: while a skill is off, it is listed and each file in it reads as before the switch, and a link that led nowhere
+// still leads nowhere.
 // Bounded check: every link text of one to four steps over eight names that ends in a file, for the links inside a skill,
 // and of one to three steps over six names, for a linked skill, with each other skill they step through on and off.
-// The same review asked that no other place read a link's text its own way: the last three tests hold a subagent's folder, an
-// agent's folder and a plugin's.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -348,6 +346,14 @@ test("an agent's folder that is such a link and leads nowhere is left out of a s
   assert.equal(leavingOut([closed], () => isLeftOut(path.join(home, "other", "cursor", "skills", "lint"))), true);
 });
 
+test("an agent's folder whose link steps back from a folder that is gone leaves no other agent's folder out of a switch", { skip }, (t) => {
+  const home = homeIn(t);
+  link(path.join(home, ".cursor"), "gone/../.claude");
+  const closed = { path: path.join(home, ".cursor"), error: Object.assign(new Error("ENOENT"), { code: "ENOENT" }) };
+  const leftOut = (folder: string) => leavingOut([closed], () => isLeftOut(path.join(home, folder, "skills", "lint")));
+  assert.deepEqual({ cursor: leftOut(".cursor"), claude: leftOut(".claude") }, { cursor: true, claude: false });
+});
+
 test("a plugin folder that steps back out of the plugin into a closed folder is named as leading outside", { skip: skip || readsEverything }, (t) => {
   const home = homeIn(t);
   const homes = defaultHomes(home);
@@ -364,4 +370,30 @@ test("a plugin folder that steps back out of the plugin into a closed folder is 
   let found;
   try { found = scanNativePlugins(homes).plugins.find(({ id }) => id.includes("tidy")); } finally { allowAgain(); }
   assert.deepEqual(found?.warnings, ["Skipped .claude-plugin/ symlink outside plugin root"]);
+});
+
+test("a plugin lists a subagent whose link steps back only where the system opens it, and names a link stopped by a closed folder", { skip: skip || readsEverything }, (t) => {
+  const home = homeIn(t);
+  const homes = defaultHomes(home);
+  const vault = path.join(home, "other", "vault");
+  fs.mkdirSync(path.join(vault, "kit"), { recursive: true });
+  fs.mkdirSync(path.join(homes.claude, "plugins"), { recursive: true });
+  const installed = ["open", "gone", "closed"].map((kit) => {
+    const plugin = path.join(homes.claude, "plugins", "cache", "acme", kit, "1.0.0");
+    write(path.join(plugin, "agents", "review.md"), "review");
+    write(path.join(plugin, "drafts", "lint.md"), "lint");
+    link(path.join(plugin, "agents", "lint.md"), "../kit/../drafts/lint.md");
+    if (kit === "open") fs.mkdirSync(path.join(plugin, "kit"));
+    if (kit === "closed") link(path.join(plugin, "kit"), path.join(vault, "kit"));
+    return [`${kit}@acme`, [{ scope: "user", installPath: plugin, version: "1.0.0" }]];
+  });
+  fs.writeFileSync(path.join(homes.claude, "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: Object.fromEntries(installed) }));
+  const allowAgain = denyRead(vault);
+  let found;
+  try { found = scanNativePlugins(homes).plugins; } finally { allowAgain(); }
+  assert.deepEqual(Object.fromEntries(found.map(({ name, parts, warnings }) => [name, { agents: parts.agents, warnings }])), {
+    open: { agents: ["lint", "review"], warnings: [] },
+    gone: { agents: ["review"], warnings: [] },
+    closed: { agents: ["review"], warnings: ["Could not open agents/lint.md/ (permission denied, EACCES); anything inside it is missing here"] },
+  });
 });

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { insideSource, resolveHarnessHomes } from "./paths.ts";
 import { filesInLostFolders, waitingPath } from "./plugin-writes.ts";
-import { resolveLinks, spellOut } from "./resolve-links.ts";
+import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import type { Homes, StateFile } from "./types.ts";
 
@@ -90,6 +90,8 @@ function follow(target: string): { place: string; there?: string } {
       }
       // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
       const led = spellOut(fs.realpathSync.native(path.dirname(there)), fs.readlinkSync(there));
+      // Joining an untraversable .. would leave out a folder the link never led to.
+      if (stepsBack(led)) return { place };
       place = path.join(led, rest);
     }
   } catch {
