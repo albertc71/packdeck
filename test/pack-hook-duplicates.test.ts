@@ -1760,12 +1760,14 @@ const antigravityGroups = (name: EventName, matcher: { matcher?: string } = { ma
   const hook = { type: "command", command: `echo ${item.word}` };
   return [`by-hand-${item.word}`, { [name(item)]: [item.tool ? { ...matcher, hooks: [hook] } : hook] }];
 })));
+// The settings holding each hook twice: under the exact name, and as spelled.
+const antigravityTwice = JSON.stringify({ ...JSON.parse(antigravityGroups(exactly)), ...Object.fromEntries(Object.entries(JSON.parse(antigravityGroups(asSpelled))).map(([group, hooks]) => [`${group}-again`, hooks])) });
 const spellingsOf = (items: Spelled[]) => items.map(({ spelling }) => spelling).sort();
-const markOf = (rows: { command?: string; duplicateStatus: { status: string } }[], { word }: Spelled) => rows.find(({ command }) => command?.endsWith(` ${word}`))!.duplicateStatus.status;
-// The Hooks list compares only the four events Packdeck writes for Antigravity.
+const rowsOf = <Row extends { command?: string }>(rows: Row[], { word }: Spelled) => rows.filter(({ command }) => command?.endsWith(` ${word}`));
+// Beside a plugin copy or a pack's hook, the Hooks list compares only the four events Packdeck writes for Antigravity.
 const comparedSpellings = antigravitySpellings.filter(({ event }) => ["PreToolUse", "PostToolUse", "SessionStart", "Stop"].includes(event));
 
-test("bounded check: dedupe and the Hooks list count a hook in two of Antigravity's places exactly when Antigravity runs its event as each place spells it (51 spellings, 6 pairs of places)", (t) => {
+test("bounded check: dedupe and the Hooks list count a hook in two of Antigravity's places exactly when Antigravity runs its event as each place spells it (51 spellings, 7 pairs of places)", (t) => {
   assert.equal(antigravitySpellings.length, 51);
   const { homes, panel, list } = open(t);
   for (const name of ["Work", "Home"]) panel["packdeck.profile.create"]({ name });
@@ -1783,7 +1785,8 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
   };
   // The Agent Plugins form has no matcher, so the settings hook beside it has none either.
   const besideAgentPlugins = (settings: EventName, inCopy: EventName) => () => { write(settingsFile, antigravityGroups(settings, {})); agentPlugins("pd-work", inCopy); };
-  const pairs: Record<string, { place: () => void; runs: (item: Spelled) => boolean }> = {
+  const pairs: Record<string, { place: () => void; runs: (item: Spelled) => boolean; compared?: Spelled[] }> = {
+    "settings as spelled and with the exact name": { place: () => write(settingsFile, antigravityTwice), runs: ({ ran }) => ran, compared: antigravitySpellings },
     "settings as spelled, a copy with the exact name": { place: both(asSpelled, exactly), runs: ({ ran }) => ran },
     "settings with the exact name, a copy as spelled": { place: both(exactly, asSpelled), runs: ({ ran }) => ran },
     "settings and a copy as spelled": { place: both(asSpelled, asSpelled), runs: ({ ran }) => ran },
@@ -1791,14 +1794,26 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
     "settings with the exact name, an Agent Plugins copy as spelled": { place: besideAgentPlugins(exactly, asSpelled), runs: ({ event, spelling }) => event in antigravityRan && agentPluginsRan.includes(spelling) },
     "an Agent Plugins copy as spelled, one with the exact name": { place: () => { agentPlugins("pd-work", asSpelled); agentPlugins("pd-home", exactly); }, runs: ({ spelling }) => agentPluginsRan.includes(spelling) },
   };
-  for (const [name, { place, runs }] of Object.entries(pairs)) {
+  for (const [name, { place, runs, compared = comparedSpellings }] of Object.entries(pairs)) {
     for (const file of [settingsFile, plugins]) fs.rmSync(file, { recursive: true, force: true });
     place();
     const found = panel["packdeck.dedupe"]({}).activeDuplicates.map((item) => `${item.harness} ${item.kind} ${item.name.split(" ").at(-1)}`).sort();
     assert.deepEqual(found, antigravitySpellings.filter(runs).map(({ word }) => `antigravity hook ${word}`).sort(), `dedupe: ${name}`);
     if (!fs.existsSync(settingsFile)) continue;
     const rows = list("installed");
-    assert.deepEqual(spellingsOf(comparedSpellings.filter((item) => markOf(rows, item) === "active-duplicate")), spellingsOf(comparedSpellings.filter(runs)), `the Hooks list: ${name}`);
+    for (const item of compared) {
+      assert.deepEqual([...new Set(rowsOf(rows, item).map(({ duplicateStatus }) => duplicateStatus.status))], [runs(item) ? "active-duplicate" : "unique"], `the Hooks list: ${JSON.stringify(item.spelling)}, ${name}`);
+    }
+  }
+
+  // Other agents read ~/.agents/hooks.json too, and a name only Antigravity ignores keeps their mark.
+  for (const file of [settingsFile, plugins]) fs.rmSync(file, { recursive: true, force: true });
+  const shared = Object.fromEntries(antigravitySpellings.map(({ spelling, word }) => [spelling, ["", ""].map(() => ({ hooks: [{ type: "command", command: `echo ${word}` }] }))]));
+  write(path.join(homes.agents, "hooks.json"), JSON.stringify({ hooks: shared }));
+  const rows = list("installed");
+  for (const item of antigravitySpellings) {
+    const marked = rowsOf(rows, item).map(({ duplicateStatus: { harnesses = [] } }) => [harnesses.includes("claude"), harnesses.includes("antigravity")]);
+    assert.deepEqual(marked, [[true, item.ran], [true, item.ran]], `~/.agents/hooks.json, Claude Code then Antigravity: ${JSON.stringify(item.spelling)}`);
   }
 });
 
@@ -1825,20 +1840,18 @@ test("bounded check: a pack's hook is active twice in Antigravity, and is left o
     write(path.join(copy, "hooks.json"), JSON.stringify(Object.fromEntries(Object.entries(whole).map(([id, group]) => [id, { [inCopy(byId.get(id)!)]: Object.values(group)[0] }]))));
     const packs = list("library"), mine = list("installed");
     for (const item of comparedSpellings) {
-      assert.deepEqual([markOf(packs, item), markOf(mine, item)], item.ran ? ["active-duplicate", "active-duplicate"] : ignored, `${JSON.stringify(item.spelling)} in ${where}: the pack's hook, then the settings hook`);
+      assert.deepEqual([packs, mine].flatMap((rows) => rowsOf(rows, item).map(({ duplicateStatus }) => duplicateStatus.status)), item.ran ? ["active-duplicate", "active-duplicate"] : ignored, `${JSON.stringify(item.spelling)} in ${where}: the pack's hook, then the settings hook`);
     }
   }
   panel["packdeck.dedupe"]({ fix: true });
   assert.deepEqual(spellingsIn(written()), spellingsOf(comparedSpellings.filter(({ ran }) => !ran)), "the hooks the plugin keeps beside the settings");
 
   // The settings hold each hook under the exact name too. The pack's hook then names only the ones Antigravity runs.
-  const again = Object.entries(JSON.parse(antigravityGroups(asSpelled))).map(([group, hooks]) => [`${group}-again`, hooks]);
-  write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ ...JSON.parse(antigravityGroups(exactly)), ...Object.fromEntries(again) }));
+  write(path.join(homes.gemini, "hooks.json"), antigravityTwice);
   const packs = list("library"), mine = list("installed");
-  for (const { event, spelling, ran, word } of comparedSpellings) {
-    const ofWord = ({ command }: { command?: string }) => command!.endsWith(` ${word}`);
-    const running = mine.filter((row) => ofWord(row) && (row.rawEvent === event || (ran && row.rawEvent === spelling)));
-    assert.deepEqual([...packs.find(ofWord)!.duplicateStatus.hookIds!].sort(), running.map(({ id }) => id).sort(), `the hooks named beside the pack's: ${JSON.stringify(spelling)}`);
+  for (const item of comparedSpellings) {
+    const running = rowsOf(mine, item).filter(({ rawEvent }) => rawEvent === item.event || (item.ran && rawEvent === item.spelling));
+    assert.deepEqual([...rowsOf(packs, item)[0].duplicateStatus.hookIds!].sort(), running.map(({ id }) => id).sort(), `the hooks named beside the pack's: ${JSON.stringify(item.spelling)}`);
   }
 });
 
