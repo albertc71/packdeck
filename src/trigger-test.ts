@@ -47,6 +47,8 @@ export interface TriggerAgent extends TriggerRoute {
   descriptionsOmitted?: true;
   // Skills or skill folders of this agent that could not be read, so its route may be another one.
   unread: string[];
+  // The same for folders found empty though Packdeck changed something in them.
+  emptied?: string[];
 }
 
 export interface TriggerExpectation {
@@ -128,9 +130,16 @@ export interface ExpectationInput {
   route: Pick<TriggerRoute, "outcome" | "skills">;
   // Null when the agent has no skill of that name; otherwise whether it can pick it, and why not.
   has: { loaded: boolean; automatic: boolean; call: string | null; detail?: string } | null;
-  // Skills or skill folders this agent reads that could not be read, so what it would pick is not known.
+  // Skills or skill folders this agent reads that could not be read, or were found empty, so what it would pick is not known.
   unread: string[];
+  emptied?: string[];
 }
+
+// What kept some of an agent's skills from being compared.
+const notCompared = ({ unread, emptied = [] }: Pick<ExpectationInput, "unread" | "emptied">): string[] => [
+  ...(unread.length ? [`${unread.join(", ")} could not be read`] : []),
+  ...(emptied.length ? [`${emptied.join(", ")} ${emptied.length > 1 ? "are" : "is"} empty`] : []),
+];
 
 // Passes when at least one agent loads the skill and every agent that loads it routes the request to it alone. An agent
 // without the skill cannot route to it, so it neither passes nor fails the check. One whose skills could not all be read
@@ -140,10 +149,11 @@ export function judgeExpectation(skill: string, agents: readonly ExpectationInpu
   let loaded = 0;
   let missed = 0;
   let unreadable = 0;
-  for (const { display, route, has, unread } of agents) {
-    if (unread.length > 0) {
+  for (const { display, route, has, ...missing } of agents) {
+    const why = notCompared(missing);
+    if (why.length > 0) {
       unreadable++;
-      reasons.push(`${display} could not be checked, because ${unread.join(", ")} could not be read`);
+      reasons.push(`${display} could not be checked, because ${why.join(" and ")}`);
       continue;
     }
     if (!has) continue;
@@ -248,7 +258,7 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
   const overrides = readClaudeOverrides(path.join(homes.claude, "settings.json"));
   const rootPaths = new Map(homes.skillRoots.map((root) => [root.id, root.path]));
   const warnings = new Set(loadout.warnings.map(({ path: at, message }) => (at === undefined || message.includes(at) ? message : `${at}: ${message}`)));
-  const failedIn = (root: string): string[] => loadout.warnings.flatMap(({ path: at }) => at !== undefined && (insideSource(at, root) || insideSource(root, at)) ? [at] : []);
+  const failedIn = (root: string): Array<{ at: string; emptied?: true }> => loadout.warnings.flatMap(({ path: at, emptied }) => at !== undefined && (insideSource(at, root) || insideSource(root, at)) ? [{ at, emptied }] : []);
   const agents: TriggerAgent[] = [];
   const expectation: ExpectationInput[] = [];
   for (const agent of usable) {
@@ -257,7 +267,11 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     const skills: TriggerSkill[] = [];
     // A listed skill whose file failed is named by itself, also when it is not active: the name that decided so may be out of date.
     const listed = new Map(entries.map((entry) => [entryTextFile(entry), entry.sourceLabel]));
-    const unread = new Set(agent.folderClosed ? ["its own folder"] : homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map((at) => listed.get(at) ?? `the ${root.id} skill folder`)));
+    const failed = agent.folderClosed
+      ? [{ name: "its own folder", emptied: agent.folderEmptied }]
+      : homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map(({ at, emptied }) => ({ name: listed.get(at) ?? `the ${root.id} skill folder`, emptied })));
+    const unread = new Set(failed.filter((item) => !item.emptied).map((item) => item.name));
+    const emptied = [...new Set(failed.filter((item) => item.emptied).map((item) => item.name))];
     if (agent.harness === "codex" && loadout.warnings.some(({ path: at }) => at === path.join(homes.codex, "config.toml"))) unread.add("config.toml");
     for (const entry of entries) {
       if (!entry.activeOnSession) continue;
@@ -278,13 +292,14 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
       }
     }
     const route = routeRequest(request, skills);
-    if (entries.length > 0 || unread.size > 0) {
+    const missing = { unread: [...unread], ...(emptied.length ? { emptied } : {}) };
+    if (entries.length > 0 || unread.size > 0 || emptied.length > 0) {
       agents.push({
         harness: agent.harness,
         display: agent.display,
         considered: skills.length,
         ...(agent.descriptionsOmitted ? { descriptionsOmitted: true as const } : {}),
-        unread: [...unread],
+        ...missing,
         ...route,
       });
     }
@@ -294,7 +309,7 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     expectation.push({
       display: agent.display,
       route,
-      unread: [...unread],
+      ...missing,
       has: loaded.length > 0
         ? { loaded: true, automatic: loaded.some((skill) => skill.automatic), call: loaded.find((skill) => skill.call)?.call ?? null }
         : away ? { loaded: false, automatic: false, call: null, detail: away.statusDetail ?? away.resolution } : null,
@@ -325,6 +340,7 @@ export function formatTriggerText(report: TriggerReport): string {
     lines.push(`${agent.display}: ${verdict}`);
     const next = agent.closest.filter((match) => !agent.skills.includes(match.skill));
     if (agent.unread.length > 0) lines.push(`  not compared, because it could not be read: ${agent.unread.join(", ")}`);
+    if (agent.emptied) lines.push(`  not compared, because it is empty: ${agent.emptied.join(", ")}`);
     if (next.length > 0) lines.push(`  next closest: ${next.map((match) => `${match.skill} ${percent(match.score)}`).join(", ")}`);
     if (agent.descriptionsOmitted) lines.push(`  ${CODEX_OMITS_DESCRIPTIONS}`);
   }

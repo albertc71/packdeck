@@ -238,6 +238,8 @@ export interface LoadoutWarning {
   path?: string;
   scope: "workspace" | "user" | "library";
   message: string;
+  // Set for an agent's own folder that was found empty rather than closed.
+  emptied?: true;
 }
 
 export interface LoadoutReport {
@@ -1643,7 +1645,9 @@ const withoutPath = (error: Error): string => error.message.split(", ")[0];
 
 function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions, emptied: ClosedFolder[]): LoadoutReport {
   const closed = [...closedAgentFolders(homes), ...emptied];
-  const warnings: LoadoutWarning[] = closed.map((folder) => ({ path: folder.path, scope: "user", message: folder.emptied ? "Found an agent's folder empty, though Packdeck changed something in it before" : `Could not open an agent's folder: ${withoutPath(folder.error)}` }));
+  const warnings: LoadoutWarning[] = closed.map((folder) => folder.emptied
+    ? { path: folder.path, scope: "user", message: "Found an agent's folder empty, though Packdeck changed something in it before", emptied: true }
+    : { path: folder.path, scope: "user", message: `Could not open an agent's folder: ${withoutPath(folder.error)}` });
   // Two agents can share a folder, which is named once.
   const unopened = (what: string) => (folder: string, error: NodeJS.ErrnoException) => {
     if (insideClosed(closed, folder) || warnings.some((warning) => warning.path === folder)) return;
