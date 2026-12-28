@@ -24,7 +24,7 @@ export function Ask() {
     ...packs.filter((pack) => !pack.id.startsWith("installed:")).flatMap((pack) => pack.skills.map((skill) => ({ key: skill.studioKey ?? `${pack.id}:${skill.relativePath ?? skill.name}`, name: skill.name, source: skill.studioKey ?? pack.id })))]
   const sending = state.sending.ask
   const { updateAsk, refreshAsk } = actions
-  React.useEffect(() => { if (!sending) void refreshAsk() }, [refreshAsk])
+  React.useEffect(() => { void refreshAsk() }, [refreshAsk])
   React.useEffect(() => { if (asked) void actions.loadRoutes() }, [asked !== null])
 
   const open = (id: string | null) => void run(async () => updateAsk({ current: id ? await request("packdeck.ask.get", { id }) : null, shown: null, text: "", attachment: "", pasted: "" }), "Opening conversation")
@@ -107,6 +107,7 @@ export function Ask() {
         </NativeSelect>
       </label>
       <div><Button data-focus-key="show-ask" disabled={state.busy || Boolean(sending) || !text.trim()} onClick={show}>Show request</Button></div>
+      {!asked && sending ? <SendProgress sending={sending} onCancel={() => actions.cancelSend("ask")} /> : null}
       {asked ? (
         <Card size="sm" aria-label="Request" className="gap-2.5 px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-2">

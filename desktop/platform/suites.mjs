@@ -29,6 +29,11 @@ const linuxOnly = new Set([
 ]);
 const linuxReasons = new Set(['runs only on Linux x64', "the report reads Linux's /proc", 'the Xvfb launcher runs only on Linux', 'the tray test runs only on Linux',
   "records in a built file of the unpacked app, and finds the engine's process in /proc", 'test isolation is checked only on Linux']);
+// Linux tray journeys that need a private session bus and PyGObject, which the offline boundary omits.
+const linuxTrayTests = new Set([
+  'PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine',
+  'staying in the tray tells of a waiting Antigravity permission question, lets the person answer, and reopening shows the running Send',
+]);
 // Tests of process groups, POSIX file modes and names that skip with no reason on Windows.
 const posixOnly = new Set([
   'proofs disconnect and quit main first, retaining both UI and exit failures',
@@ -68,7 +73,7 @@ function category(name, reason, suite, exe, platform, node) {
     if (win && reason === 'needs a folder its owner cannot write to') return 'posix';
   }
   // The offline boundary offers no session bus and no PyGObject.
-  if (platform === 'linux' && suite === 'e2e' && name.startsWith('PACK-586 kept in the tray') && reason === 'needs dbus-daemon and python3 with PyGObject') return 'disconnected';
+  if (platform === 'linux' && suite === 'e2e' && linuxTrayTests.has(name) && reason === 'needs dbus-daemon and python3 with PyGObject') return 'disconnected';
   if (platform !== 'linux' && (reason ? linuxReasons.has(reason) : linuxOnly.has(name))) return 'linux-only';
   if (win && !reason && posixOnly.has(name)) return 'posix';
   if (win && reason === 'Windows lets a path pass through a folder it may not list') return 'posix';

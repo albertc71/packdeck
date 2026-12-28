@@ -6,7 +6,8 @@ import { liveText } from "./live-text.ts";
 import { AskRequestChanged } from "./conversation.ts";
 import { collectingSettingsErrors, PackdeckError, StopNotConfirmed } from "./store.ts";
 import type { SignInEvent } from "./sign-in.ts";
-import { AGENT_LABELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
+import { AGENT_LABELS, DEFAULT_MODELS, SEND_OUTPUT_BYTES, sendableAgents, type AgentId } from "./ai-runner.ts";
+import { CLAUDE_DEFAULT_MODEL } from "./claude-code.ts";
 import type { RequestAsk } from "./threads.ts";
 import type { HookDialect, HookGuardrailInput } from "./hook-runner.ts";
 import { hookReach, mcpReach, skillDetails } from "./checks.ts";
@@ -241,9 +242,50 @@ export function createSnapshotMemory() {
   return { reads: createSharedReads(), snapshots: createSnapshotSource<object>(randomUUID()) };
 }
 
+export type SendScope = "draft" | "ask" | "plan" | "organizer";
+
+export interface ActiveSendSummary {
+  send: string;
+  target: string;
+  scope: SendScope;
+  title: string;
+  request: string;
+  kind: string;
+  label: string;
+  model: string | null;
+  startedAt: number;
+  cancelling: boolean;
+  permission: { number: number; title: string } | null;
+}
+
+export interface ActiveSend extends Omit<ActiveSendSummary, "permission"> {
+  stage: SendStage | null;
+  permission: (PermissionAsk & { number: number }) | null;
+  reply: string;
+  thinking: string;
+  end: { reply: number; thinking: number };
+  conversation?: string | null;
+  organizer?: { snapshot: string; page: number };
+}
+
+export type SendOutcome =
+  | { status: "checked"; label?: string; value?: unknown }
+  | { status: "stale-preview"; message: string }
+  | { status: "cancelled" }
+  | { status: "failed"; message: string; stale?: boolean };
+
+const FINISHED_SEND_KEEP_MS = 5 * 60_000;
+const FINISHED_SEND_MAX = 32;
+
+function defaultRouteModel(agent: string | undefined): string | null {
+  if (agent === "claude") return CLAUDE_DEFAULT_MODEL;
+  if (agent === "codex" || agent === "grok") return DEFAULT_MODELS[agent];
+  return null;
+}
+
 // programs hears whether a program AI work started may still run, as programCount says, before any such program
-// starts.
-export function createPanelRequests(engine = engineFromEnv(), options: { programs?: (running: boolean) => void; memory?: ReturnType<typeof createSnapshotMemory> } = {}) {
+// starts. sends hears each time the list of running named Sends or their waiting permission questions changes.
+export function createPanelRequests(engine = engineFromEnv(), options: { programs?: (running: boolean) => void; sends?: (active: ActiveSendSummary[]) => void; memory?: ReturnType<typeof createSnapshotMemory> } = {}) {
   // Kept for the quit whenever it comes, even after its Send has already answered: a program may still run.
   let unconfirmed: StopNotConfirmed | null = null;
   const programs = programCount(() => unconfirmed !== null, options.programs ?? (() => undefined));
@@ -260,12 +302,86 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   const lives = new Map<string, ReturnType<typeof liveText>>();
   // The permission question each named Send waits on.
   const permissions = new Map<string, { number: number; ask: PermissionAsk; answer: (option: string | null) => void }>();
+  type ActiveEntry = {
+    target: string;
+    scope: SendScope;
+    title: string;
+    request: string;
+    kind: string;
+    label: string;
+    model: string | null;
+    startedAt: number;
+    cancelling: boolean;
+    conversation?: string | null;
+    organizer?: { snapshot: string; page: number };
+  };
+  const activeSends = new Map<string, ActiveEntry>();
+  // Outcomes of recently finished named Sends so a window that reopened mid-Send learns how it ended on its next poll.
+  const finishedSends = new Map<string, { outcome: SendOutcome; timer: NodeJS.Timeout }>();
+  const reportSends = () => {
+    if (!options.sends) return;
+    const summary: ActiveSendSummary[] = [...activeSends.entries()].map(([send, entry]) => {
+      const asked = permissions.get(send);
+      return {
+        send,
+        target: entry.target,
+        scope: entry.scope,
+        title: entry.title,
+        request: entry.request,
+        kind: entry.kind,
+        label: entry.label,
+        model: entry.model,
+        startedAt: entry.startedAt,
+        cancelling: entry.cancelling,
+        permission: asked ? { number: asked.number, title: asked.ask.title } : null,
+      };
+    });
+    options.sends(summary);
+  };
+  const recordFinished = (send: string, outcome: SendOutcome) => {
+    const previous = finishedSends.get(send);
+    if (previous) clearTimeout(previous.timer);
+    const timer = setTimeout(() => finishedSends.delete(send), FINISHED_SEND_KEEP_MS);
+    timer.unref();
+    finishedSends.set(send, { outcome, timer });
+    if (finishedSends.size > FINISHED_SEND_MAX) {
+      const oldest = finishedSends.keys().next().value;
+      if (oldest !== undefined) {
+        clearTimeout(finishedSends.get(oldest)?.timer);
+        finishedSends.delete(oldest);
+      }
+    }
+  };
+  const beginNamedSend = (send: string | undefined, entry: Omit<ActiveEntry, "startedAt" | "cancelling">): ActiveEntry | null => {
+    if (send === undefined) return null;
+    const active: ActiveEntry = { ...entry, startedAt: Date.now(), cancelling: false };
+    const previous = finishedSends.get(send);
+    if (previous) {
+      clearTimeout(previous.timer);
+      finishedSends.delete(send);
+    }
+    activeSends.set(send, active);
+    reportSends();
+    return active;
+  };
+  const endNamedSend = (send: string | undefined, outcome: SendOutcome) => {
+    if (send === undefined) return;
+    activeSends.delete(send);
+    recordFinished(send, outcome);
+    reportSends();
+  };
+  const cancelledOutcome = (active: ActiveEntry | null, error: unknown): SendOutcome => {
+    const message = failure(error);
+    if (active?.cancelling && /^Send cancelled\b/.test(message)) return { status: "cancelled" };
+    return { status: "failed", message };
+  };
   let questions = 0;
   function askThroughPanel(send: string, id: string, ask: PermissionAsk, over: AbortSignal): Promise<string | null> {
     return new Promise((resolve) => {
       const close = (option: string | null) => {
         over.removeEventListener("abort", end);
-        permissions.delete(send);
+        const removed = permissions.delete(send);
+        if (removed) reportSends();
         const chosen = ask.options.find((item) => item.id === option);
         if (chosen) engine.threads.add(id, { role: "event", text: `You chose “${chosen.name}” when Antigravity asked: ${ask.title}` });
         resolve(chosen?.id ?? null);
@@ -273,6 +389,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       const end = () => close(null);
       over.addEventListener("abort", end, { once: true });
       permissions.set(send, { number: ++questions, ask, answer: close });
+      reportSends();
     });
   }
   async function tracked<T>(
@@ -718,8 +835,22 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.organize.request": async ({ page }: { page?: number } = {}) => { const request = await engine.organizerRequest(page ?? 0); return { ...request, sendable: request.skills === 0 ? [] : sendableAgents({ prompt: "organize", draft: "organize" }) }; },
     "packdeck.organize.check": ({ reply, request, page, snapshot }: { reply: unknown; request: string; page?: number; snapshot: string }) => engine.organizerCheck(reply, request, page ?? 0, needSnapshot(snapshot)),
     "packdeck.organize.send": async ({ agent, request, page, snapshot, model, send }: { agent: string; request: string; page?: number; snapshot: string; model?: string; send?: string }) => {
-      return tracked("packdeck.organize.send", { agent }, (signal) => engine.organizerSend({ agent, sha256: request, snapshot: needSnapshot(snapshot), page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send)
-        .finally(() => { if (send !== undefined) stages.delete(send); });
+      const checkedSnapshot = needSnapshot(snapshot);
+      const label = AGENT_LABELS[agent as AgentId] ?? agent;
+      const active = beginNamedSend(send, { target: "organizer", scope: "organizer", title: "Library organizer", request, kind: "", label, model: model ?? defaultRouteModel(agent), organizer: { snapshot: checkedSnapshot, page: page ?? 0 } });
+      let outcome: SendOutcome = { status: "failed", message: "Send stopped" };
+      try {
+        const result = await tracked("packdeck.organize.send", { agent }, (signal) => engine.organizerSend({ agent, sha256: request, snapshot: checkedSnapshot, page, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send);
+        outcome = { status: "checked", label, value: { reply: result.reply, ...(result.warning ? { warning: result.warning } : {}) } };
+        return result;
+      } catch (error) {
+        const base = cancelledOutcome(active, error);
+        outcome = base.status === "failed" && /library changed/.test(base.message) ? { ...base, stale: true } : base;
+        throw error;
+      } finally {
+        if (send !== undefined) stages.delete(send);
+        endNamedSend(send, outcome);
+      }
     },
     // Ask: a private conversation that remembers. Each question is a request shown whole before it is copied or sent.
     "packdeck.routes.recent": async () => {
@@ -737,9 +868,24 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.ask.suggestion": (input: Parameters<typeof engine.converseSuggestion>[0]) => engine.converseSuggestion(input),
     "packdeck.ask.reply": ({ request, reply, ...input }: AskInput & { request: string; reply: unknown }) =>
       checkAskPreview(() => engine.converseReply({ ...askInput(input), sha256: request, reply })),
-    "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) =>
-      checkAskPreview(() => tracked("packdeck.ask.send", { agent }, (signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
-        .finally(() => { if (send !== undefined) stages.delete(send); }),
+    "packdeck.ask.send": async ({ agent, request, model, send, ...input }: AskInput & { agent: string; request: string; model?: string; send?: string }) => {
+      const label = AGENT_LABELS[agent as AgentId] ?? agent;
+      const active = beginNamedSend(send, { target: "ask", scope: "ask", title: "Ask", request, kind: "", label, model: model ?? defaultRouteModel(agent), conversation: input.conversation ?? null });
+      let outcome: SendOutcome = { status: "failed", message: "Send stopped" };
+      try {
+        const result = await checkAskPreview(() => tracked("packdeck.ask.send", { agent }, (signal) => engine.converseSend({ ...askInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send));
+        outcome = "status" in result
+          ? { status: "stale-preview", message: result.message }
+          : { status: "checked", label, value: result.conversation };
+        return result;
+      } catch (error) {
+        outcome = cancelledOutcome(active, error);
+        throw error;
+      } finally {
+        if (send !== undefined) stages.delete(send);
+        endNamedSend(send, outcome);
+      }
+    },
     // Ask Packdeck: each message is a change-plan request shown whole before it is copied or sent. A reply's change set
     // changes nothing until the person presses Apply on the check they were shown.
     "packdeck.plan.request": async (input: { conversation?: string | null; text: string }) => {
@@ -748,9 +894,24 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     },
     "packdeck.plan.reply": ({ request, reply, ...input }: { conversation?: string | null; text: string; request: string; reply: unknown }) =>
       checkAskPreview(() => engine.changePlanReply({ ...planInput(input), sha256: request, reply })),
-    "packdeck.plan.send": async ({ agent, request, model, send, ...input }: { conversation?: string | null; text: string; agent: string; request: string; model?: string; send?: string }) =>
-      checkAskPreview(() => tracked("packdeck.plan.send", { agent }, (signal) => engine.changePlanSend({ ...planInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
-        .finally(() => { if (send !== undefined) stages.delete(send); }),
+    "packdeck.plan.send": async ({ agent, request, model, send, ...input }: { conversation?: string | null; text: string; agent: string; request: string; model?: string; send?: string }) => {
+      const label = AGENT_LABELS[agent as AgentId] ?? agent;
+      const active = beginNamedSend(send, { target: "plan", scope: "plan", title: "Ask Packdeck", request, kind: "", label, model: model ?? defaultRouteModel(agent), conversation: input.conversation ?? null });
+      let outcome: SendOutcome = { status: "failed", message: "Send stopped" };
+      try {
+        const result = await checkAskPreview(() => tracked("packdeck.plan.send", { agent }, (signal) => engine.changePlanSend({ ...planInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send));
+        outcome = "status" in result
+          ? { status: "stale-preview", message: result.message }
+          : { status: "checked", label, value: result.conversation };
+        return result;
+      } catch (error) {
+        outcome = cancelledOutcome(active, error);
+        throw error;
+      } finally {
+        if (send !== undefined) stages.delete(send);
+        endNamedSend(send, outcome);
+      }
+    },
     "packdeck.plan.check": async (input: { conversation: string; message: number }) => withClashNote(await engine.changePlanCheck(input)),
     "packdeck.plan.decide": (input: { conversation: string; message: number; decision: "apply" | "discard"; digest?: string }) => engine.changePlanDecide(input),
     "packdeck.plan.undo": (input: { conversation: string; message: number }) => engine.changePlanUndo(input),
@@ -833,11 +994,17 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // which the draft list reads as the route used last.
     "packdeck.send": async ({ id, agent, route, destination, request, revision, text, fix, revise, review, model, send }: { id: string; agent?: string; route?: string; destination?: string; request: string; revision?: string; text?: string; fix?: boolean; revise?: boolean; review?: "security" | "compatibility"; model?: string; send?: string }) => {
       engine.threads.ensure(id);
-      let label = route ?? AGENT_LABELS[agent as AgentId] ?? agent;
+      const thread = engine.threads.get(id);
+      const matchedRequest = thread?.messages.find((item) => item.role === "request" && item.sha256 === request);
+      let label = route ?? AGENT_LABELS[agent as AgentId] ?? agent ?? "AI";
       const kind: ReplyKind = review ?? "reply";
+      const requestKind = matchedRequest?.role === "request" ? matchedRequest.kind : (review ?? (fix ? "fix" : revise ? "revise" : thread?.kind ?? ""));
+      const title = thread?.title || (thread?.kind === "build" ? "Build" : thread?.kind === "import" ? "Review" : thread?.kind === "mix" ? "Mix" : "");
       let reply: string | null = null;
       const live = liveText(SEND_OUTPUT_BYTES);
       if (send !== undefined) lives.set(send, live);
+      const active = beginNamedSend(send, { target: id, scope: "draft", title, request, kind: requestKind, label, model: model ?? defaultRouteModel(agent) });
+      let outcome: SendOutcome = { status: "failed", message: "Send stopped" };
       try {
         const result = await tracked("packdeck.send", { agent, route }, (signal) => engine.send(id, {
           agent, route, destination, sha256: request, revision, text, fix, revise, review, model, signal,
@@ -851,6 +1018,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         engine.threads.add(id, { role: "reply", kind, text: reply ?? "", accepted: true, ...(live.thinking() ? { thinking: live.thinking() } : {}) });
         if (route !== undefined) label = result.send.route === "claude-code" ? AGENT_LABELS.claude : AGENT_LABELS.codex;
         engine.threads.add(id, { role: "event", text: `Sent to ${label} (${result.send.model})${route === undefined ? "" : `, chosen by ${route}`}; the reply was checked`, route: result.send.route });
+        outcome = { status: "checked", label };
         return result;
       } catch (error) {
         // A Send that stopped after the route had written some of its reply keeps that text, marked never checked.
@@ -859,12 +1027,42 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         if (reply !== null) engine.threads.add(id, { role: "reply", kind, text: reply, accepted: false, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
         else if (route === undefined && (live.reply() || live.thinking())) engine.threads.add(id, { role: "reply", kind, text: live.reply(), accepted: false, partial: true, error: failure(error), ...(live.thinking() ? { thinking: live.thinking() } : {}) });
         engine.threads.add(id, { role: "event", text: `Send to ${label} stopped: ${failure(error)}` });
+        outcome = cancelledOutcome(active, error);
         throw error;
       } finally {
         if (send !== undefined) { stages.delete(send); lives.delete(send); }
+        endNamedSend(send, outcome);
       }
     },
+    "packdeck.send.list": (): ActiveSend[] => [...activeSends.entries()].map(([send, entry]) => {
+      const read = lives.get(send)?.read({ reply: 0, thinking: 0 });
+      const asked = permissions.get(send);
+      return {
+        send,
+        target: entry.target,
+        scope: entry.scope,
+        title: entry.title,
+        request: entry.request,
+        kind: entry.kind,
+        label: entry.label,
+        model: entry.model,
+        startedAt: entry.startedAt,
+        cancelling: entry.cancelling,
+        stage: stages.get(send) ?? null,
+        permission: asked ? { number: asked.number, ...asked.ask } : null,
+        reply: read?.reply ?? "",
+        thinking: read?.thinking ?? "",
+        end: read?.end ?? { reply: 0, thinking: 0 },
+        ...(entry.conversation !== undefined ? { conversation: entry.conversation } : {}),
+        ...(entry.organizer !== undefined ? { organizer: entry.organizer } : {}),
+      };
+    }),
     "packdeck.send.cancel": ({ send }: { send: string }) => {
+      const active = activeSends.get(send);
+      if (active && !active.cancelling) {
+        active.cancelling = true;
+        reportSends();
+      }
       const controller = named.get(send);
       controller?.abort();
       return { cancelled: controller !== undefined };
@@ -872,9 +1070,22 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // since names how much of the reply and of the thinking an earlier answer already carried, so each answer holds
     // only what is new; end is what to pass next.
     "packdeck.send.status": ({ send, since }: { send: string; since?: { reply?: number; thinking?: number } }) => {
+      const running = activeSends.has(send);
       const read = lives.get(send)?.read(since);
       const asked = permissions.get(send);
-      return { stage: stages.get(send) ?? null, permission: asked ? { number: asked.number, ...asked.ask } : null, reply: read?.reply ?? "", thinking: read?.thinking ?? "", end: read?.end ?? { reply: since?.reply ?? 0, thinking: since?.thinking ?? 0 }, replyBytes: read?.replyBytes ?? 0, thinkingBytes: read?.thinkingBytes ?? 0 };
+      const finished = !running ? finishedSends.get(send)?.outcome : undefined;
+      return {
+        running,
+        cancelling: activeSends.get(send)?.cancelling ?? false,
+        stage: stages.get(send) ?? null,
+        permission: asked ? { number: asked.number, ...asked.ask } : null,
+        reply: read?.reply ?? "",
+        thinking: read?.thinking ?? "",
+        end: read?.end ?? { reply: since?.reply ?? 0, thinking: since?.thinking ?? 0 },
+        replyBytes: read?.replyBytes ?? 0,
+        thinkingBytes: read?.thinkingBytes ?? 0,
+        ...(finished ? { outcome: finished } : {}),
+      };
     },
     // The person's answer to the question the status shows. number names that question, so a click that arrives
     // after it was replaced answers nothing.

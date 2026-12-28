@@ -29,7 +29,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, couldNotOpen, foldersToLeaveOut, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, couldNotOpen, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -1013,9 +1013,9 @@ export function openEngine(options: EngineOptions) {
       input.signal?.removeEventListener("abort", cancel);
     }
   };
-  // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
-  // folder or one of its subagents' is closed, and say so for each folder they left out. The result a receipt keeps is
-  // this one, so it names the folders too.
+  // Skill and profile switches, All off, the duplicate fix, the Grok setting and Restore go on for everything else while
+  // an agent's own folder or one of its subagents' is closed, and say so for each folder they left out. The result a
+  // receipt keeps is this one, so it names the folders too.
   const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
     const closed = [...agents, ...subagents];
     if (!closed.length) return run(closed);
@@ -3100,7 +3100,8 @@ export function openEngine(options: EngineOptions) {
         const before = loadSettings(options.home);
         saveSettings(options.home, { ...before, grokDedupeMode: mode });
         try {
-          return apply(options.home, options);
+          return leavingClosed(() => apply(options.home, options), named,
+            "it saved the setting but changed nothing there. Once you can open that folder, run packdeck dedupe --fix.");
         } catch (error) {
           saveSettings(options.home, before);
           throw error;
@@ -3109,6 +3110,23 @@ export function openEngine(options: EngineOptions) {
     },
     dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
       const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
+      // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
+      // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
+      // out absent agents, including any whose own folder is closed, while leavingOut skips the closed folders themselves.
+      // Only actually closed folders belong here: a gone or replaced recovery folder is not unreadable.
+      if (!opts?.fix && !isShowing()) {
+        const homes = registry().homes;
+        const agents = closedAgentFolders(homes);
+        const subagents = closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path));
+        const closed = [...agents, ...subagents];
+        if (closed.length) {
+          const report = leavingOut(closed, () => check(homes));
+          for (const folder of closed) report.warnings.push({
+            code: "unreadable-path", path: folder.path, message: `${folder.path} could not be read (${folder.error.code ?? "error"})`,
+          });
+          return { ...report, clean: false };
+        }
+      }
       if (!opts?.fix) return check(registry().homes);
       let left: ClosedFolder[] = [];
       const applied = locked(() => leavingClosed((closed) => {

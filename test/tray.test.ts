@@ -9,14 +9,18 @@ import {
   changesTrayMenu,
   createTrayController,
   escapeMenuLabel,
+  permissionNotice,
   switchNotice,
   trayTooltip,
   type QuietAnswer,
   type TrayActions,
   type TrayCommand,
+  type TraySend,
   type TraySnapshot,
   type TraySwitch,
 } from "../desktop/src/tray.ts";
+import { EventEmitter } from "node:events";
+import { createRequests, type Answer, type EngineRequest } from "../desktop/src/requests.ts";
 
 function recordActions() {
   const calls: string[] = [];
@@ -282,4 +286,284 @@ test("only a change to profiles or folder bindings, or a report too full to name
   assert.equal(changesTrayMenu(["/home/dev/.claude/settings.json", "/home/dev/.packdeck/profiles.json"]), true);
   assert.equal(changesTrayMenu(["/home/dev/.packdeck/switches.json", "/home/dev/.claude/skills/tdd"]), false);
   assert.equal(changesTrayMenu(Array.from({ length: 64 }, (_, i) => `/home/dev/.claude/skills/s${i}`)), true);
+});
+
+function sampleSend(overrides: Partial<TraySend> = {}): TraySend {
+  return {
+    send: "send-1",
+    target: "11111111-1111-4111-8111-111111111111",
+    scope: "draft",
+    title: "Mix: Testing & QA",
+    request: "a".repeat(64),
+    kind: "mix",
+    label: "Antigravity",
+    model: null,
+    startedAt: 1000,
+    cancelling: false,
+    permission: null,
+    ...overrides,
+  };
+}
+
+// Intent: while a Send runs or waits for the person's permission answer, the tray menu and tooltip surface
+// it and open Packdeck directly to that Send, without carrying raw call detail in the OS notification.
+test("tray menu, tooltip, and permission notice show running and waiting Sends and open the chosen Send", () => {
+  const opened: TraySend[] = [];
+  const actions: TrayActions = {
+    toggleProfile: () => undefined,
+    useBinding: () => undefined,
+    allProfilesOff: () => undefined,
+    openSend: (send) => opened.push(send),
+    showWindow: () => undefined,
+    quit: () => undefined,
+  };
+  const snap: TraySnapshot = { profiles: [{ name: "Daily", on: true }] };
+  const waiting = sampleSend({ permission: { number: 1, title: "Run command & edit\nfile" } });
+  const running = sampleSend({ send: "send-2", target: "22222222-2222-4222-8222-222222222222", title: "Build helper", label: "Claude Code" });
+
+  assert.equal(trayTooltip(snap, [running]), "Packdeck — Sending to Claude Code");
+  assert.equal(trayTooltip(snap, [waiting, running]), "Packdeck — Antigravity asks: Run command & edit file");
+  assert.equal(trayTooltip(snap, [waiting, sampleSend({ send: "send-3", permission: { number: 2, title: "Write" } })]), "Packdeck — 2 Sends waiting for your answer");
+  assert.equal(trayTooltip(snap, [running, sampleSend({ send: "send-4" })]), "Packdeck — 2 Sends running");
+
+  assert.deepEqual(permissionNotice(waiting), {
+    title: "Antigravity asks for permission",
+    body: "Mix: Testing & QA: Run command & edit file\nOpen Packdeck to review and answer.",
+  });
+
+  const menu = buildTrayMenuTemplate(snap, actions, [running, waiting]);
+  assert.equal(menu[0].label, "Answer Antigravity: Run command && edit file", "waiting permission questions come first");
+  assert.equal(menu[0].sublabel, "Mix: Testing & QA");
+  assert.equal(menu[1].label, "Sending to Claude Code: Build helper");
+  assert.equal(menu[2].type, "separator");
+  assert.equal(menu[3].label, "1 profile on");
+
+  menu[0].click?.();
+  menu[1].click?.();
+  assert.deepEqual(opened.map((item) => item.send), ["send-1", "send-2"]);
+});
+
+// Intent: when Packdeck stays in the tray and a Send waits for the person's answer, the person is told and can answer.
+// Rule: Whenever a Send is waiting for the person's permission answer while Packdeck stays in the tray with no visible
+// window and is not quitting, Packdeck notifies the person once per unanswered question and offers a clickable tray
+// menu item to open that Send; answering, cancelling, ending the Send, or an engine exit clears both the menu entry
+// and any notification for it, and reopening the window dismisses open notifications without notifying again for a
+// question already told or notifying during quit.
+// Bounded check: every reachable order of up to 7 events across one running Send with up to two sequential permission
+// questions, window close (staying in tray or quitting), window reopen, clicking an active notification or tray Send
+// item, engine exit, and quit, exercised directly on createTrayController and createRequests.
+test("formal bounded check: tray permission notices, menu entries, and openSend delivery hold across every reachable event order", async (t) => {
+  class StubEngine extends EventEmitter {
+    postMessage(message: EngineRequest): void {
+      if ("id" in message) {
+        if (message.name === "packdeck.stop-ai") setImmediate(() => this.emit("message", { id: message.id, ok: true, value: { stopped: true } }));
+        else setImmediate(() => this.emit("message", { id: message.id, ok: true, value: null }));
+      }
+    }
+    kill(): boolean { return true; }
+    pushSends(sends: TraySend[]): void { this.emit("message", { sends }); }
+  }
+
+  type Ev = "start" | "ask1" | "answer1" | "ask2" | "end" | "exit" | "closeTray" | "closeQuit" | "reopen" | "clickNotice" | "clickMenu" | "quit";
+  const EVENTS: readonly Ev[] = ["start", "ask1", "answer1", "ask2", "end", "exit", "closeTray", "closeQuit", "reopen", "clickNotice", "clickMenu", "quit"];
+  const DEPTH = 7;
+
+  async function checkOrder(order: readonly Ev[]): Promise<boolean> {
+    let windowOpen = true;
+    let rendererReady = true;
+    let keepInTray = true;
+    let quitting = false;
+    let sendStarted = false;
+    let sendRunning = false;
+    let currentQuestion: 0 | 1 | 2 = 0;
+    let askedCount = 0;
+    let engine: StubEngine | null = null;
+
+    const expectedNotified = new Set<number>();
+    const expectedOpenNotices = new Set<number>();
+
+    const noticedCounts = new Map<number, number>();
+    const liveNotices = new Map<number, { click: () => void }>();
+    const deliveredCommands: TrayCommand[] = [];
+
+    const requests = createRequests({
+      env: Promise.resolve({ PATH: "/bin" }),
+      fork: () => (engine = new StubEngine()),
+      quit: () => undefined,
+      stopFailed: () => undefined,
+      onSends: (sends) => controller.updateSends(sends),
+    });
+
+    const controller = createTrayController({
+      showWindow: () => {
+        if (!windowOpen) {
+          windowOpen = true;
+          rendererReady = false;
+          controller.windowVisibilityChanged();
+        }
+      },
+      sendIfReady: (command) => {
+        if (!windowOpen || !rendererReady) return false;
+        deliveredCommands.push(command);
+        return true;
+      },
+      onMenuChange: () => undefined,
+      quit: () => {
+        quitting = true;
+        controller.beginQuit();
+      },
+      resting: () => keepInTray && !windowOpen,
+      windowVisible: () => windowOpen,
+      canNotify: () => !quitting && !windowOpen && keepInTray,
+      notifyPermission: (send, _notice, onClick) => {
+        const num = send.permission!.number;
+        noticedCounts.set(num, (noticedCounts.get(num) ?? 0) + 1);
+        liveNotices.set(num, { click: onClick });
+        return () => { liveNotices.delete(num); };
+      },
+      switchQuietly: async () => ({ switched: false }),
+    });
+
+    requests.launch();
+    const pushState = () => {
+      if (!engine) return;
+      if (!sendRunning) {
+        engine.pushSends([]);
+        return;
+      }
+      engine.pushSends([sampleSend({
+        permission: currentQuestion === 0 ? null : { number: currentQuestion, title: `Question ${currentQuestion}` },
+      })]);
+    };
+
+    const syncExpected = () => {
+      for (const n of [...expectedOpenNotices]) {
+        if (currentQuestion !== n || !sendRunning || windowOpen || quitting) expectedOpenNotices.delete(n);
+      }
+      if (!quitting && !windowOpen && keepInTray && sendRunning && currentQuestion !== 0 && !expectedNotified.has(currentQuestion)) {
+        expectedNotified.add(currentQuestion);
+        expectedOpenNotices.add(currentQuestion);
+      }
+    };
+
+    const assertInvariants = (stepLabel: string) => {
+      const menu = controller.menuTemplate();
+      const answerItems = menu.filter((item) => item.label?.startsWith("Answer "));
+      const runningItems = menu.filter((item) => item.label?.startsWith("Sending to "));
+      if (sendRunning && currentQuestion !== 0) {
+        assert.equal(answerItems.length, 1, `expected Answer menu item at ${stepLabel}`);
+        assert.equal(answerItems[0].label, `Answer Antigravity: Question ${currentQuestion}`, stepLabel);
+        assert.equal(controller.tooltip(), `Packdeck — Antigravity asks: Question ${currentQuestion}`, stepLabel);
+      } else if (sendRunning) {
+        assert.equal(answerItems.length, 0, `no Answer item without question at ${stepLabel}`);
+        assert.equal(runningItems.length, 1, `expected Sending item at ${stepLabel}`);
+        assert.equal(controller.tooltip(), "Packdeck — Sending to Antigravity", stepLabel);
+      } else {
+        assert.equal(answerItems.length, 0, `no Answer item once Send ended at ${stepLabel}`);
+        assert.equal(runningItems.length, 0, `no Sending item once Send ended at ${stepLabel}`);
+      }
+      assert.deepEqual([...liveNotices.keys()].sort(), [...expectedOpenNotices].sort(), `open notifications mismatch at ${stepLabel}`);
+      for (const q of [1, 2] as const) {
+        assert.equal(noticedCounts.get(q) ?? 0, expectedNotified.has(q) ? 1 : 0, `notification count for Q${q} at ${stepLabel}`);
+      }
+    };
+
+    for (const ev of order) {
+      if (quitting) return false;
+      if (ev === "start") {
+        if (sendStarted || !engine) return false;
+        sendStarted = true;
+        sendRunning = true;
+        pushState();
+      } else if (ev === "ask1") {
+        if (!sendRunning || askedCount !== 0) return false;
+        askedCount = 1;
+        currentQuestion = 1;
+        pushState();
+      } else if (ev === "answer1") {
+        if (!sendRunning || currentQuestion !== 1) return false;
+        currentQuestion = 0;
+        pushState();
+      } else if (ev === "ask2") {
+        if (!sendRunning || askedCount !== 1 || currentQuestion !== 0) return false;
+        askedCount = 2;
+        currentQuestion = 2;
+        pushState();
+      } else if (ev === "end") {
+        if (!sendRunning) return false;
+        sendRunning = false;
+        currentQuestion = 0;
+        pushState();
+      } else if (ev === "exit") {
+        if (!engine || !sendRunning) return false;
+        const gone = engine;
+        engine = null;
+        sendRunning = false;
+        currentQuestion = 0;
+        gone.emit("exit", 1);
+      } else if (ev === "closeTray") {
+        if (!windowOpen) return false;
+        keepInTray = true;
+        windowOpen = false;
+        rendererReady = false;
+        controller.windowVisibilityChanged();
+      } else if (ev === "closeQuit") {
+        if (!windowOpen) return false;
+        keepInTray = false;
+        windowOpen = false;
+        rendererReady = false;
+        controller.windowVisibilityChanged();
+        quitting = true;
+        controller.beginQuit();
+      } else if (ev === "reopen") {
+        if (windowOpen) return false;
+        windowOpen = true;
+        rendererReady = true;
+        controller.windowVisibilityChanged();
+        controller.takePending();
+      } else if (ev === "clickNotice") {
+        if (liveNotices.size === 0) return false;
+        const before = deliveredCommands.length;
+        const notice = liveNotices.values().next().value!;
+        notice.click();
+        assert.equal(windowOpen, true, `clicking notification opens window (${order.join(", ")})`);
+        const pending = controller.takePending();
+        const delivered = deliveredCommands.slice(before);
+        const commands = [...delivered, ...pending];
+        assert.equal(commands.filter((c) => c.kind === "openSend").length, 1, `clicking notification delivers one openSend (${order.join(", ")})`);
+        rendererReady = true;
+      } else if (ev === "clickMenu") {
+        const item = controller.menuTemplate().find((row) => row.label?.startsWith("Answer ") || row.label?.startsWith("Sending to "));
+        if (!item) return false;
+        const before = deliveredCommands.length;
+        item.click?.();
+        assert.equal(windowOpen, true, `clicking tray Send item opens window (${order.join(", ")})`);
+        const pending = controller.takePending();
+        const delivered = deliveredCommands.slice(before);
+        const commands = [...delivered, ...pending];
+        assert.equal(commands.filter((c) => c.kind === "openSend").length, 1, `clicking tray Send item delivers one openSend (${order.join(", ")})`);
+        rendererReady = true;
+      } else if (ev === "quit") {
+        quitting = true;
+        controller.beginQuit();
+        requests.beginQuit();
+      }
+      syncExpected();
+      assertInvariants(`${order.join(", ")} @ ${ev}`);
+    }
+    return true;
+  }
+
+  let checked = 0;
+  async function walk(prefix: Ev[]): Promise<void> {
+    for (const ev of EVENTS) {
+      const next = [...prefix, ev];
+      if (!(await checkOrder(next))) continue;
+      checked++;
+      if (next.length < DEPTH) await walk(next);
+    }
+  }
+  await walk([]);
+  assert.ok(checked > 5000, `expected broad state-space coverage, checked ${checked}`);
+  t.diagnostic(`checked ${checked} reachable event orders up to depth ${DEPTH}`);
 });
