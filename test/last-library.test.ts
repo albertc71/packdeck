@@ -12,7 +12,7 @@ import { homesFromEnv } from "../src/paths.ts";
 import { fixtures, panelWindow, tick, waitForDom } from "./panel-setup.ts";
 
 // What the panel may ask while the check runs. Any other request could change something.
-const READS = new Set(["packdeck.snapshot", "packdeck.draft.list", "packdeck.send.list", "packdeck.parts", "packdeck.read", "packdeck.routes.recent", "packdeck.plugins.check"]);
+const READS = new Set(["packdeck.snapshot", "packdeck.draft.list", "packdeck.send.list", "packdeck.parts", "packdeck.read", "packdeck.routes.recent", "packdeck.plugins.check", "packdeck.doctor"]);
 
 // Rule: until this launch's own check has answered, no switch press and no tray command changes anything, and a library
 // from the last launch is on screen only while that check runs. Every kind of saved copy, both ends of the check, both
