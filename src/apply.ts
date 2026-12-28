@@ -7021,7 +7021,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
       run?.note("removed", `Codex plugin ${id}`, book.path);
     // Gone, or not the copy Packdeck's install left: no longer Packdeck's, and any copy there is left alone.
     } else {
-      if (copy !== null) run?.note("kept", `Codex plugin ${id}`, book.path, "its copy is not the one Packdeck installed");
+      if (copy !== "") run?.note("kept", `Codex plugin ${id}`, book.path, "its copy is not the one Packdeck installed");
       if (run?.dry) forgetCodexInstall(book, id);
       else retireCodexInstall(home, state, book, id);
     }

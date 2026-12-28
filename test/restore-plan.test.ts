@@ -178,6 +178,16 @@ test("with a profile's plugin installed in Codex, the list names the marketplace
   }
 });
 
+test("a plugin the person removed from Codex themselves is not listed as left", (t) => {
+  const made = library(t, new Set<Feature>(["profile", "codexPlugin"]));
+  // Codex may leave the plugin's folder after its version folder is removed.
+  fs.rmSync(path.join(made.homes.codex, "plugins", "cache", "packdeck", "pd-daily", "0.0.0"), { recursive: true });
+  const plan = made.open().restorePlan();
+  made.open().restore(false, { expect: plan.sha256 });
+  assert.deepEqual(plan.changes.filter((change) => change.group === "kept"), []);
+  assert.equal(fs.existsSync(made.config), false, "Restore took out what was left of the plugin's settings");
+});
+
 test("a settings entry edited by hand and a folder whose place was taken are listed as left, with the reason", (t) => {
   const { made, plan } = listThenRestore(t, new Set<Feature>(["profile", "handEdit", "skillOff", "skillPlaceTaken"]), "edited");
   const kept = plan.changes.filter((change) => change.group === "kept");
