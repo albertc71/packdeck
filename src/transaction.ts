@@ -12,9 +12,11 @@ import {
   captureSettingsAccess,
   cleanupOwnedFile,
   createPrivateOwnedFile,
+  sameParentDirectory,
   settingsAclOps,
   settingsAccessEqual,
   verifySettingsAclExternal,
+  verifySettingsAclExternalMany,
   verifySettingsFastStat,
   type SettingsAccess,
 } from "./settings-access.ts";
@@ -414,6 +416,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
         (copy, created) => inPluginWrite ? preparePluginSettingsCopy(copy, created) : settingsStageRecord(home!, copy), options.checkFolder);
     }
     const prepared = staged = stage ?? createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder, undefined, targetAccess);
+    const { parentStat, parentReal } = prepared;
     const writable = stage ? settingsStagingPath(stage.stage) : temporary;
     const links = stage && !stage.stage.privateOnly ? 2n : 1n;
     if (targetAccess) {
@@ -425,8 +428,10 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     }
     const changed = `Packdeck's pending write for ${file} changed before publication`;
     const stagedStat = stage ? assertStagedSettings(stage, changed) : assertOwnedTemp(temporary, prepared.identity, changed);
+    const expectedBytes = typeof contents === "string" ? Buffer.from(contents) : contents;
     const confirmLive = () => {
       options.checkFolder?.();
+      if (!POSIX && !sameParentDirectory(path.dirname(file), parentStat, parentReal)) throw new Error(`${file} parent folder changed`);
       const now = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
       assertPlainWritableSettingsTarget(file, now);
       if (!priorStat && now) throw new Error(`${file} appeared while Packdeck was preparing to write it`);
@@ -436,20 +441,34 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     const checkAcl = () => {
       if (priorStat && priorAccess) {
         assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
-        verifySettingsAclExternal(file, priorAccess);
+        if (POSIX) verifySettingsAclExternal(file, priorAccess);
+        else {
+          const currentStaging = stage ? settingsStagingPath(stage.stage) : temporary;
+          const errorMessage = `${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`;
+          verifySettingsAclExternalMany([{ file, expected: priorAccess, errorMessage }, { file: currentStaging, expected: priorAccess, errorMessage }]);
+        }
+      }
+    };
+    const confirmCopy = (expectedStat: fs.BigIntStats, checkBytes = !POSIX) => {
+      const currentStaging = stage ? settingsStagingPath(stage.stage) : temporary;
+      const copy = stage
+        ? assertStagedSettings(stage, changed, expectedStat)
+        : assertOwnedTemp(temporary, expectedStat, changed, { checkMetadata: true });
+      if (checkBytes && (copy.ctimeNs !== expectedStat.ctimeNs || !fs.readFileSync(currentStaging).equals(expectedBytes))) {
+        throw new Error(changed);
       }
     };
     // Slow ACL probes precede detachment, but the configured route and bytes are checked after it.
     const ownedStage = stage;
     const confirmStaging = ownedStage && (() => {
       checkAcl();
-      assertStagedSettings(ownedStage, changed, stagedStat);
+      confirmCopy(stagedStat);
     });
-    const finalConfirm = () => {
-      if (!stage) checkAcl();
+    const finalConfirm = (retry?: { stat?: fs.BigIntStats }) => {
+      if (!stage || retry) checkAcl();
       options.confirm?.();
       confirmLive();
-      if (!stage) assertOwnedTemp(temporary, stagedStat, changed, { checkMetadata: true });
+      if (!stage || retry) confirmCopy(retry?.stat ?? stagedStat, Boolean(retry) || !POSIX);
     };
     if (inPluginWrite) {
       options.confirm?.();

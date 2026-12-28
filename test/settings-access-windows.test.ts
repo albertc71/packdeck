@@ -27,7 +27,7 @@ import {
 import { atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
 import { candidateNode } from "../src/windows-job.ts";
-import { plainFolder } from "./scratch-folder.ts";
+import { plainFolder, scratchFolder } from "./scratch-folder.ts";
 
 // Intent: On Windows, a standard user can turn a profile on and off when Claude Code and Codex settings
 // files already exist, in the installed app and the Microsoft Store app, and each file keeps its access rules.
@@ -242,12 +242,16 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
       });
       process.exit(0);
     }
+    if (kind === "powershell" && st0.mode !== "no-start") console.log("READY");
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     rl.on("line", (line) => {
       if (!line.trim()) return;
       const req = JSON.parse(line);
       const st = readState();
-      if (st.mode === "hang") return;
+      if (st.mode === "hang") {
+        fs.appendFileSync(statePath + ".requests", req.op + "\\n");
+        return;
+      }
       if (st.mode === "bad-protocol") { process.stdout.write("GARBAGE\\n"); return; }
       if (req.op === "read") {
         if (st.mode === "record") saveState({ ...st, argv: [...process.execArgv, ...process.argv.slice(1)], line });
@@ -290,12 +294,14 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
   const origHelper = settingsAclOps.windowsHelper;
   const origClmRead = settingsAclOps.windowsClmRead;
   const origTimeout = settingsAclOps.timeoutMs;
+  const origStartup = settingsAclOps.startupTimeoutMs;
   const origSid = settingsAclOps.currentWindowsSid;
   const origPath = process.env.PATH;
   t.after(() => {
     settingsAclOps.windowsHelper = origHelper;
     settingsAclOps.windowsClmRead = origClmRead;
     settingsAclOps.timeoutMs = origTimeout;
+    settingsAclOps.startupTimeoutMs = origStartup;
     settingsAclOps.currentWindowsSid = origSid;
     process.env.PATH = origPath;
     settingsAclOps.closeWindowsHelper();
@@ -467,8 +473,14 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "bad-protocol");
   assert.throws(() => settingsAclOps.readWindowsSecurity([target]), /protocol mismatch/);
 
-  const pidFile = path.join(dir, "hung.pid");
+  // A blocked PowerShell startup and a stalled permission request used to share one deadline.
   settingsAclOps.closeWindowsHelper();
+  settingsAclOps.startupTimeoutMs = 200;
+  writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "no-start");
+  assert.throws(() => settingsAclOps.readWindowsSecurity([target]), /timed out starting PowerShell before reading access rules/);
+  settingsAclOps.startupTimeoutMs = origStartup;
+
+  const pidFile = path.join(dir, "hung.pid");
   // Warm the helper with a normal read first so the child PID is definitely live before injecting a hang.
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "normal", pidFile);
   assert.equal(settingsAclOps.readWindowsSecurity([target])[0].owner, USER_SID);
@@ -476,7 +488,7 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
   assert.ok(Number.isInteger(hungPid) && hungPid > 0);
   settingsAclOps.timeoutMs = 200;
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "hang", pidFile);
-  assert.throws(() => settingsAclOps.readWindowsSecurity([target]), /timed out/);
+  assert.throws(() => settingsAclOps.readWindowsSecurity([target]), /timed out reading access rules/);
   let alive = true;
   for (const until = Date.now() + 10_000; Date.now() < until;) {
     try { process.kill(hungPid, 0); } catch (error) {
@@ -491,6 +503,75 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
   settingsAclOps.timeoutMs = startupLimit;
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "normal");
   assert.equal(settingsAclOps.readWindowsSecurity([target])[0].owner, USER_SID);
+  settingsAclOps.timeoutMs = 200;
+  writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "hang");
+  assert.throws(() => ensureWindowsPrivateStaging(targetWithUnicode, target), /timed out locking private staging access/);
+  assert.equal(fs.readFileSync(`${stateFile}.requests`, "utf8"), "read\nset\n", "a stalled request must not be replayed");
+});
+
+// Windows readers blocked both publication and rollback. VISION.md requires a change
+// to undo its own work without replacing a hand edit, even when a reader delays it.
+test("bounded check: Windows sharing waits recheck settings on direct writes, journaled writes and rollback", (t) => {
+  const platform = process.platform;
+  t.after(() => { Object.defineProperty(process, "platform", { value: platform }); });
+  // The ACL code keeps the real host's platform. Exercise the Windows rename policy with real files.
+  Object.defineProperty(process, "platform", { value: "win32" });
+  const before = '{"theme":"dark"}\n', after = '{"theme":"light"}\n', edit = '{"theme":"auto"}\n';
+  for (const route of ["direct", "journal", "rollback"]) {
+    for (const event of ["released", "denied", "edit", "copy", "permissions", "folder", "disk full"]) {
+      const dir = scratchFolder(t, "packdeck-reader-");
+      const file = path.join(dir, "settings.json");
+      fs.writeFileSync(file, before);
+      const rollback = route === "rollback";
+      const live = rollback ? after : before;
+      let attempts = 0;
+      const rename = fs.renameSync;
+      t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+        if (to !== file || path.basename(String(from)).startsWith(".plugin-backup-") !== rollback) return rename(from, to);
+        attempts++;
+        if (attempts > 1 && event !== "denied") return rename(from, to);
+        assert.ok(attempts < 50, "persistent denial must stop");
+        assert.equal(fs.readFileSync(file, "utf8"), live);
+        if (event === "edit") fs.writeFileSync(file, edit);
+        if (event === "copy") fs.writeFileSync(from, edit);
+        if (event === "permissions") fs.chmodSync(file, 0o444);
+        if (event === "folder") {
+          const stat = fs.lstatSync;
+          t.mock.method(fs, "lstatSync", (...args: unknown[]) => {
+            if (args[0] === dir) throw new Error("folder closed");
+            return Reflect.apply(stat, fs, args);
+          });
+        }
+        const code = event === "disk full" ? "ENOSPC" : "EPERM";
+        throw Object.assign(new Error(code), { code });
+      });
+      const write = () => {
+        atomicWriteSettings(file, after, {
+          checkFolder: () => { fs.lstatSync(dir); },
+          confirm: () => { if (fs.readFileSync(file, "utf8") !== before) throw new Error("edited settings"); },
+        });
+        if (rollback) throw new Error("abort after publication");
+      };
+      const run = () => route === "direct" ? write() : withPluginWrites(dir, write);
+      try {
+        if (event === "released" && !rollback) run();
+        else if (event === "released") assert.throws(run, /^Error: abort after publication$/);
+        else assert.throws(run, /EPERM|EACCES|ENOSPC|changed|edited|folder closed/);
+      } finally {
+        t.mock.restoreAll();
+        if (event === "permissions") fs.chmodSync(file, 0o600);
+      }
+      const label = `${route}: ${event}`;
+      if (event === "denied") assert.ok(attempts > 1 && attempts < 50, label);
+      else assert.equal(attempts, event === "released" ? 2 : 1, label);
+      const wanted = event === "edit" ? edit : event === "released" ? (rollback ? before : after) : live;
+      assert.equal(fs.readFileSync(file, "utf8"), wanted, label);
+      if (event === "denied" && rollback) {
+        recoverPluginWrites(dir);
+        assert.equal(fs.readFileSync(file, "utf8"), before);
+      }
+    }
+  }
 });
 
 // Read the two files independently of Packdeck's reader, parser and equality checks. Use Windows' own

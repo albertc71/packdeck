@@ -299,7 +299,7 @@ function removeSettingsCell(anchor: string, cell: string): void {
 
 // Preserve access inheritance at the exposed name, but publish from the private name so a live
 // settings file never has two links, even if the process stops during rename.
-export function prepareSettingsPublication(stage: SettingsStage, target: string): () => void {
+export function prepareSettingsPublication(stage: SettingsStage, target: string): { source: string; stat: fs.BigIntStats; publish: () => void } {
   const at = stageEntries(stage);
   if (path.resolve(target) !== stage.publishTo || !at?.anchor || (at.copy && (stage.privateOnly || !at.owned || at.anchor.nlink !== 2n)) || (!at.copy && at.anchor.nlink !== 1n)) {
     throw stageChanged(stage, at?.copy ? stage.copy : settingsStagePath(stage));
@@ -314,16 +314,20 @@ export function prepareSettingsPublication(stage: SettingsStage, target: string)
     throw stageChanged(stage, single?.copy ? stage.copy : stage.anchor);
   }
   checkStageBytes(stage, stage.anchor, single.anchor, false, true);
-  return () => {
-    fs.renameSync(stage.anchor, target);
-    // A later write may replace the published inode before this empty staging folder can be removed.
-    stage.retiring = true;
+  return {
+    source: stage.anchor,
+    stat: single.anchor,
+    publish: () => {
+      fs.renameSync(stage.anchor, target);
+      // A later write may replace the published inode before this empty staging folder can be removed.
+      stage.retiring = true;
+    },
   };
 }
 
 export function createSettingsStage(source: string, copy: string, bytes: string | Buffer, writeVia: "path" | "fd", target: string, access: SettingsAccess | undefined,
   remember: (stage: SettingsStage, created: fs.BigIntStats) => { save: () => void; forget: () => void; unrecorded?: () => boolean }, checkFolder?: () => void,
-): StageEntry & { cleanup: (checkFolder?: () => void) => void; finish: () => void } {
+): StageEntry & { parentStat: fs.BigIntStats; parentReal: string; cleanup: (checkFolder?: () => void) => void; finish: () => void } {
   copy = path.resolve(copy);
   const parent = path.dirname(copy);
   const real = fs.realpathSync.native(parent);
@@ -387,7 +391,7 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
       throw error;
     }
     return {
-      stage: ready, identity: created, cleanup: clean,
+      stage: ready, identity: created, parentStat: before, parentReal: real, cleanup: clean,
       finish() {
         // The rename already succeeded. A failed retirement save must not strand an empty cell
         // that can still be removed before another write replaces the published inode.

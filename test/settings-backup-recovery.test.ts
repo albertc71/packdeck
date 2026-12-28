@@ -15,7 +15,6 @@ for (const stage of ["ensurePrivateStaging", "applyAcl"] as const) {
       const root = scratchFolder(t, "packdeck-reopen-");
       const home = path.join(root, ".packdeck");
       const folder = path.join(root, ".claude");
-      const away = `${folder}.away`;
       const file = path.join(folder, "settings.json");
       const original = '{"theme":"dark"}\n';
       fs.mkdirSync(home);
@@ -30,17 +29,19 @@ for (const stage of ["ensurePrivateStaging", "applyAcl"] as const) {
         if (!path.basename(target).startsWith(".plugin-backup-")) return Reflect.apply(check, settingsAclOps, args);
         backup = target;
         assert.equal(fs.readFileSync(target, "utf8"), expected);
-        // Windows can deny renaming a folder containing the still-open handle. Move it as
-        // that handle closes, before the error handler can look up the backup by name.
-        if (process.platform === "win32") {
-          const close = fs.closeSync;
-          t.mock.method(fs, "closeSync", (fd: number) => { close(fd); fs.renameSync(folder, away); }, { times: 1 });
-        } else fs.renameSync(folder, away);
+        // Refuse the writer's folder lookups, not a directory rename that an unrelated
+        // open handle on Windows can block before the intended fault ever happens.
+        for (const method of ["statSync", "lstatSync"] as const) {
+          const stat = fs[method];
+          t.mock.method(fs, method, (...args: unknown[]) => {
+            if (args[0] === folder) throw Object.assign(new Error("folder closed"), { code: "EACCES", path: folder });
+            return Reflect.apply(stat, fs, args);
+          });
+        }
         throw new Error("folder closed during backup access check");
       });
       assert.throws(() => withPluginWrites(home, () => atomicWriteSettings(file, '{"theme":"light"}\n')), /folder closed during backup/);
       t.mock.restoreAll();
-      fs.renameSync(away, folder);
       assert.equal(fs.readFileSync(backup, "utf8"), expected);
       const edited = beforeBytes ? '{"theme":"custom"}\n' : "";
       if (change === "edited") fs.writeFileSync(backup, edited);

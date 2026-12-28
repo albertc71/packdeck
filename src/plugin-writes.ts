@@ -224,16 +224,29 @@ function backupOf(home: string, file: string): string {
 // between its two renames doesn't lose the original tree, including the identities in its ownership records.
 export const writeNode = node;
 
-export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: () => void; confirmStaging?: () => void; afterPark?: () => void; settingsAccess?: SettingsAccess; stage?: SettingsStage; owner?: string } = {}): void {
+// Windows can deny an atomic replacement while a reader has the old file open. Never
+// unlink it to get around sharing, or reuse a successful check across the wait.
+function publishFile(publish: () => void, recheck?: () => void): void {
+  for (let attempt = 0; ; attempt++) {
+    try { return publish(); } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!recheck || process.platform !== "win32" || attempt >= 20 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt + 1);
+    recheck();
+  }
+}
+
+export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: (retry?: { stat?: fs.BigIntStats }) => void; confirmStaging?: () => void; afterPark?: () => void; settingsAccess?: SettingsAccess; stage?: SettingsStage; owner?: string } = {}): void {
   refuseWaiting(file);
   if (options.stage && source !== undefined) assertSettingsStagePaths(options.stage, source, file);
   if (!current) {
     options.confirmStaging?.();
-    const publish = options.stage && prepareSettingsPublication(options.stage, file);
+    const preparedPub = options.stage && prepareSettingsPublication(options.stage, file);
     options.confirm?.();
     if (source === undefined) removeTree(file, true);
-    else if (publish) publish();
-    else fs.renameSync(source, file);
+    else if (preparedPub) publishFile(preparedPub.publish, options.settingsAccess ? () => options.confirm?.({ stat: preparedPub.stat }) : undefined);
+    else publishFile(() => fs.renameSync(source, file), options.settingsAccess ? () => options.confirm?.({}) : undefined);
     return;
   }
   file = path.resolve(file);
@@ -331,34 +344,63 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   if (backupCopy) current.pending.prepared = current.pending.prepared!.filter((copy) => copy !== backupCopy);
   if (prepared && !prepared.settings) prepared.made = nextNode;
   save(current.home, current.pending);
-  let publish: (() => void) | undefined;
-  const sourceChanged = () => sourceFile !== undefined && (writeDigest(sourceFile) !== next || node(sourceFile) !== nextNode || (publishedNode && fileNode(sourceFile) !== publishedNode));
+  const { home, pending } = current;
+  let preparedPub: ReturnType<typeof prepareSettingsPublication> | undefined;
+  const sourceChanged = () => {
+    const currentSource = options.stage ? settingsStagingPath(options.stage) : sourceFile;
+    return currentSource !== undefined && (writeDigest(currentSource) !== next || node(currentSource) !== nextNode || (publishedNode && fileNode(currentSource) !== publishedNode));
+  };
   const checkChanged = () => new Error(`${file} or its replacement changed before it could be written`);
-  try {
-    if (options.stage) {
-      checkWriteRoute(file);
-      options.confirmStaging?.();
-      if (backupStat && stagedBackup) assertStagedSettings(stagedBackup, backupChanged(), backupStat);
-      if (sourceChanged()) throw checkChanged();
-      publish = prepareSettingsPublication(options.stage, file);
-    }
-    checkWriteRoute(file);
-    options.confirm?.();
-    if (writeDigest(file) !== old || node(file) !== oldNode || (!options.stage && sourceChanged())) throw checkChanged();
-  } catch (error) {
-    current.pending.steps.pop();
-    if (backupCopy) current.pending.prepared!.push(backupCopy);
-    current.pending.tracked = current.pending.trackedBefore;
-    save(current.home, current.pending);
+  const abortStep = (error: unknown): never => {
+    pending.steps.pop();
+    if (backupCopy) pending.prepared!.push(backupCopy);
+    pending.tracked = pending.trackedBefore;
+    let saved = false;
+    try {
+      save(home, pending);
+      saved = true;
+    } catch { /* Recovery still has the step on disk if the journal could not be updated. */ }
     if (old !== ABSENT && !parked) {
       if (stagedBackup) {
-        try { stagedBackup.cleanup(); } catch { /* recovery still has the copy's own record */ }
-      } else {
+        try { stagedBackup.cleanup(); } catch (cleanup) {
+          if (saved && error instanceof Error) {
+            error.message += cleanup instanceof ChangedOutside
+              ? `; ${cleanup.message}`
+              : `; Packdeck kept ${settingsConflictPath(cleanup, settingsStagePath(stagedBackup.stage) || backup)}: ${String(cleanup)}`;
+          }
+        }
+      } else if (saved) {
         dropUnused(step, () => removeTree(backup));
       }
     }
     throw error;
-  }
+  };
+  const verifyBackup = () => {
+    if (!backupStat || !stagedBackup) return;
+    assertStagedSettings(stagedBackup, backupChanged(), backupStat);
+    if (writeDigest(settingsStagingPath(stagedBackup.stage)) !== old) throw new ChangedOutside(backupChanged());
+  };
+  try {
+    if (options.stage) {
+      checkWriteRoute(file);
+      options.confirmStaging?.();
+      verifyBackup();
+      if (sourceChanged()) throw checkChanged();
+      preparedPub = prepareSettingsPublication(options.stage, file);
+    }
+    checkWriteRoute(file);
+    options.confirm?.();
+    if (writeDigest(file) !== old || node(file) !== oldNode || (!options.stage && sourceChanged())) throw checkChanged();
+  } catch (error) { abortStep(error); }
+  const recheck = () => {
+    try {
+      checkWriteRoute(file);
+      if (preparedPub) checkWriteRoute(preparedPub.source);
+      verifyBackup();
+      options.confirm?.(preparedPub ? { stat: preparedPub.stat } : {});
+      if (writeDigest(file) !== old || node(file) !== oldNode || sourceChanged()) throw checkChanged();
+    } catch (error) { abortStep(error); }
+  };
   if (parked) {
     fs.renameSync(file, backup);
     if (options.afterPark) {
@@ -367,8 +409,8 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     }
   }
   if (source !== undefined) {
-    if (publish) publish();
-    else fs.renameSync(source, file);
+    if (preparedPub) publishFile(preparedPub.publish, settingsAccess && !parked ? recheck : undefined);
+    else publishFile(() => fs.renameSync(source, file), settingsAccess && !parked ? recheck : undefined);
   }
   if (prepared && !options.stage) current.pending.prepared = current.pending.prepared!.filter((copy) => copy !== prepared);
   step.phase = "applied";
@@ -915,36 +957,36 @@ function restore(step: Step, record: () => void): void {
     if (writeDigest(file) !== next) throw new ChangedOutside(`${file} changed outside Packdeck; its recovery copy was kept`);
     return curLive;
   };
-  const verifySettingsRecovery = (liveStat?: fs.BigIntStats, backupStat?: fs.BigIntStats) => {
+  const verifySettingsRecovery = (liveStat?: fs.BigIntStats, backupStat?: fs.BigIntStats, source = recoverySource) => {
     const access = step.settingsAccess;
     if (!access || old === ABSENT) return;
     // Run slow external ACL checks first (batched in one call on Windows), then cheap identity, metadata, and digest checks right before rename(2).
     const aclChecks: Parameters<typeof verifySettingsAclExternalMany>[0] = [
-      { file: recoverySource, expected: access, errorMessage: backupChanged(recoverySource).message, createError: () => backupChanged(recoverySource) },
+      { file: source, expected: access, errorMessage: backupChanged(source).message, createError: () => backupChanged(source) },
     ];
     if (now !== ABSENT) aclChecks.push({ file, expected: access, errorMessage: accessChanged });
     verifySettingsAclExternalMany(aclChecks);
-    const curBackup = fs.lstatSync(recoverySource, { bigint: true, throwIfNoEntry: false });
-    if (!curBackup?.isFile() || (step.backupNode && fileNode(recoverySource) !== step.backupNode)) {
-      throw backupChanged(recoverySource);
+    const curBackup = fs.lstatSync(source, { bigint: true, throwIfNoEntry: false });
+    if (!curBackup?.isFile() || (step.backupNode && fileNode(source) !== step.backupNode)) {
+      throw backupChanged(source);
     }
-    const links = step.backupStage && recoverySource === backup ? 2 : 1;
+    const links = step.backupStage && source === backup ? 2 : 1;
     if (step.backupStage) {
       try {
-        if (settingsBackupSource(step.backupStage) !== recoverySource) throw backupChanged(recoverySource);
+        if (settingsBackupSource(step.backupStage) !== source) throw backupChanged(source);
       } catch (error) {
         if (error instanceof SettingsBackupChanged) throw error;
-        if (error instanceof ChangedOutside) throw backupChanged(settingsConflictPath(error, recoverySource));
+        if (error instanceof ChangedOutside) throw backupChanged(settingsConflictPath(error, source));
         throw error;
       }
     }
     try {
-      verifySettingsFastStat(recoverySource, access, backupStat, curBackup, links);
+      verifySettingsFastStat(source, access, backupStat, curBackup, links);
     } catch (error) {
-      if (error instanceof ChangedOutside) throw backupChanged(recoverySource, error.message);
+      if (error instanceof ChangedOutside) throw backupChanged(source, error.message);
       throw error;
     }
-    if (writeDigest(recoverySource) !== old) throw backupChanged(recoverySource);
+    if (writeDigest(source) !== old) throw backupChanged(source);
     return { curLive: verifyLiveSettings(liveStat), curBackup };
   };
   const checked = verifySettingsRecovery();
@@ -960,16 +1002,28 @@ function restore(step: Step, record: () => void): void {
   }
   if (old !== ABSENT) {
     if (step.backupStage) {
-      let publish: () => void;
-      try { publish = prepareSettingsPublication(step.backupStage, file); }
+      let preparedPub: ReturnType<typeof prepareSettingsPublication>;
+      try { preparedPub = prepareSettingsPublication(step.backupStage, file); }
       catch (error) {
         if (error instanceof ChangedOutside) throw backupChanged(settingsConflictPath(error, settingsStagePath(step.backupStage) || recoverySource));
         throw error;
       }
       checkWriteRoute(file);
       verifyLiveSettings(checked?.curLive);
-      publish();
-    } else fs.renameSync(backup, file);
+      publishFile(preparedPub.publish, step.settingsAccess && !parked ? () => {
+        checkWriteRoute(file);
+        checkWriteRoute(preparedPub.source);
+        if (step.folderNode && node(path.dirname(file)) !== step.folderNode) throw new ChangedOutside(`the folder containing ${file} changed during recovery`);
+        verifySettingsRecovery(checked?.curLive, preparedPub.stat, preparedPub.source);
+      } : undefined);
+    } else {
+      publishFile(() => fs.renameSync(backup, file), step.settingsAccess && !parked ? () => {
+        checkWriteRoute(file);
+        checkWriteRoute(backup);
+        if (step.folderNode && node(path.dirname(file)) !== step.folderNode) throw new ChangedOutside(`the folder containing ${file} changed during recovery`);
+        verifySettingsRecovery(checked?.curLive, checked?.curBackup);
+      } : undefined);
+    }
   }
 }
 

@@ -495,7 +495,7 @@ const WINDOWS_PS_READ = `function Read-Security($target) {
 // Fallback for Node 22/24 without node:ffi: uses -InputFormat None with [Console]::In.ReadLine() so stdin streams
 // line-by-line without waiting for EOF; under Constrained Language Mode it emits CLM and exits immediately so callers
 // switch to CLM-safe one-shot Get-Acl reads and icacls (without /L) for locks, resets, and pure-inherited restores.
-const WINDOWS_PS_SECURITY_SCRIPT = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { 'CLM'; exit 0 }; ${WINDOWS_PS_READ}; while ($null -ne ($line = [Console]::In.ReadLine())) { if ($line.Trim() -eq '') { continue }; $req = $line | ConvertFrom-Json; $id = $req.id; try { if ($req.op -eq 'read') { $out = @(); foreach ($target in $req.targets) { $t = [string]$target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $out += (Read-Security $t) }; [Console]::Out.WriteLine("OK $id " + ($out -join "\`t")) } elseif ($req.op -eq 'set') { $t = [string]$req.target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm([string]$req.sddl, [System.Security.AccessControl.AccessControlSections]::Access); [System.IO.File]::SetAccessControl($t, $acl); [Console]::Out.WriteLine("OK $id " + (Read-Security $t)) } else { [Console]::Out.WriteLine("ERR $id unknown op") } } catch { $msg = ("$_" -replace "[\\r\\n]+", ' ').Trim(); [Console]::Out.WriteLine("ERR $id $msg") }; [Console]::Out.Flush() }`;
+const WINDOWS_PS_SECURITY_SCRIPT = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { 'CLM'; exit 0 }; ${WINDOWS_PS_READ}; [Console]::Out.WriteLine("READY"); [Console]::Out.Flush(); while ($null -ne ($line = [Console]::In.ReadLine())) { if ($line.Trim() -eq '') { continue }; $req = $line | ConvertFrom-Json; $id = $req.id; try { if ($req.op -eq 'read') { $out = @(); foreach ($target in $req.targets) { $t = [string]$target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $out += (Read-Security $t) }; [Console]::Out.WriteLine("OK $id " + ($out -join "\`t")) } elseif ($req.op -eq 'set') { $t = [string]$req.target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm([string]$req.sddl, [System.Security.AccessControl.AccessControlSections]::Access); [System.IO.File]::SetAccessControl($t, $acl); [Console]::Out.WriteLine("OK $id " + (Read-Security $t)) } else { [Console]::Out.WriteLine("ERR $id unknown op") } } catch { $msg = ("$_" -replace "[\\r\\n]+", ' ').Trim(); [Console]::Out.WriteLine("ERR $id $msg") }; [Console]::Out.Flush() }`;
 
 export function windowsSecurityBackendCommand(nodePath = nodeWithFfi()): WindowsSecurityBackendCommand {
   const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
@@ -682,6 +682,15 @@ let child = null;
 let partial = "";
 let pending = null;
 let idleTimer = null;
+function send(c) {
+  if (Atomics.load(ctrl, 0) !== 0) return;
+  if (workerData.powershell) {
+    Atomics.store(pending.signal, 1, 1);
+    Atomics.notify(pending.signal, 1, 1);
+  }
+  c.stdin.write(pending.line + "\\n");
+  pending.line = null;
+}
 function finish(reply) {
   if (!pending) return;
   const p = pending;
@@ -689,6 +698,10 @@ function finish(reply) {
   p.port.postMessage(reply);
   Atomics.store(p.signal, 0, 1);
   Atomics.notify(p.signal, 0, 1);
+  if (p.line !== null) {
+    Atomics.store(p.signal, 1, 1);
+    Atomics.notify(p.signal, 1, 1);
+  }
   scheduleIdle();
 }
 function killChild(reason) {
@@ -733,10 +746,15 @@ function ensureChild() {
     for (const raw of lines) {
       const line = raw.replace(/\\r$/, "");
       if (!line || !pending) continue;
-      if (line === "CLM") {
+      if (line === "CLM" && pending.line !== null) {
         finish({ ok: false, clm: true, payload: "" });
         killChild("clm");
         return;
+      }
+      if (pending.line !== null) {
+        if (line !== "READY") { killChild("protocol mismatch before startup"); return; }
+        send(c);
+        continue;
       }
       const match = /^(OK|ERR) (\\d+)(?: (.*))?$/.exec(line);
       if (!match || Number(match[2]) !== pending.id) {
@@ -775,11 +793,12 @@ parentPort.on("message", (msg) => {
   }
   clearTimeout(idleTimer);
   idleTimer = null;
-  pending = { id: msg.id, signal: msg.signal, port: msg.port };
+  pending = msg;
   try {
+    const starting = workerData.powershell && !child;
     const c = ensureChild();
     if (!c) { killChild("helper cancelled"); return; }
-    c.stdin.write(msg.line + "\\n");
+    if (!starting) send(c);
   } catch (err) {
     killChild(err && err.message ? err.message : String(err));
   }
@@ -819,7 +838,7 @@ function runWindowsHelper(cmd: WindowsSecurityBackendCommand, payload: Record<st
       eval: true,
       // A caller using --input-type=module must not change how the worker evaluates require().
       execArgv: ["--input-type=commonjs"],
-      workerData: { file: cmd.file, args: cmd.args, env: cmd.env, idleMs: WINDOWS_HELPER_IDLE_MS, ctrlBuf: ctrl.buffer },
+      workerData: { file: cmd.file, args: cmd.args, env: cmd.env, powershell: cmd.kind === "powershell", idleMs: WINDOWS_HELPER_IDLE_MS, ctrlBuf: ctrl.buffer },
     });
     worker.unref();
     worker.on("error", () => { if (activeWinBridge?.worker === worker) closeWindowsSecurityHelper(); });
@@ -831,9 +850,17 @@ function runWindowsHelper(cmd: WindowsSecurityBackendCommand, payload: Record<st
     activeWinBridge = { key, worker, ctrl };
   }
   const bridge = activeWinBridge;
-  const signal = new Int32Array(new SharedArrayBuffer(4));
+  // Separate words keep a delayed startup notification from waking the reply wait.
+  const signal = new Int32Array(new SharedArrayBuffer(8));
   const { port1, port2 } = new MessageChannel();
   bridge.worker.postMessage({ id, line, signal, port: port2 }, [port2]);
+  // A cold PowerShell, including one restarted after idle, has not received a request
+  // until it signals readiness. A CLM reply or a launch error can go straight to done.
+  if (cmd.kind === "powershell" && Atomics.wait(signal, 1, 0, settingsAclOps.startupTimeoutMs) === "timed-out") {
+    port1.close();
+    closeWindowsSecurityHelper();
+    throw new Error(`Packdeck timed out starting PowerShell before ${action} for ${file}`);
+  }
   const wait = Atomics.wait(signal, 0, 0, settingsAclOps.timeoutMs);
   const reply = wait === "timed-out" ? undefined : (receiveMessageOnPort(port1)?.message as WindowsHelperReply | undefined);
   port1.close();
@@ -987,6 +1014,7 @@ export function applyWindowsAcl(file: string, target: string, access: SettingsAc
 
 export const settingsAclOps = {
   timeoutMs: ACL_HELPER_TIMEOUT_MS,
+  startupTimeoutMs: 45_000,
   windowsHelper: windowsSecurityBackendCommand,
   windowsClmRead: undefined as ((targets: string[]) => { file: string; args: string[]; env: NodeJS.ProcessEnv }) | undefined,
   closeWindowsHelper: closeWindowsSecurityHelper,

@@ -73,6 +73,8 @@ function setup(t: TestContext) {
 function killWriter(world: ReturnType<typeof setup>, when: "empty" | "staged" | "published" | "finished") {
   const script = `
     import fs from 'node:fs';
+    import path from 'node:path';
+    import { writtenPath } from ${JSON.stringify(new URL("./written-path.ts", import.meta.url).href)};
     import { settingsAclOps } from ${JSON.stringify(new URL("../src/settings-access.ts", import.meta.url).href)};
     import { atomicWriteSettings, withWriteLock } from ${JSON.stringify(new URL("../src/transaction.ts", import.meta.url).href)};
     const [home, file, pending, when] = process.argv.slice(1);
@@ -81,7 +83,7 @@ function killWriter(world: ReturnType<typeof setup>, when: "empty" | "staged" | 
     const write = fs.writeFileSync;
     fs.writeFileSync = (target, ...args) => {
       write(target, ...args);
-      if (when === 'staged' && String(target).endsWith('.tmp') && args[0] === pending) stop();
+      if (when === 'staged' && args[0] === pending && writtenPath(target, [path.dirname(file)])?.endsWith('.tmp')) stop();
     };
     const rename = fs.renameSync;
     fs.renameSync = (from, to) => {

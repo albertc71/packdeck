@@ -52,6 +52,9 @@ const matt = fileURLToPath(new URL("./fixtures/matt", import.meta.url));
 const posix = process.platform !== "win32";
 const nonRootPosix = posix && process.getuid?.() !== 0;
 
+// Codex stores a portable marketplace path; Claude and individual skill entries use native paths.
+const codexSource = (root: string) => JSON.stringify(`${root.split(path.sep).join("/")}/.packdeck/generated/marketplace`);
+
 function expectedVersions(root: string) {
   const marketplace = path.join(root, ".packdeck", "generated", "marketplace");
   const tddSkill = path.join(root, ".packdeck", "library", "matt", "files", "skills", "tdd", "SKILL.md");
@@ -63,9 +66,9 @@ function expectedVersions(root: string) {
     claudeTddOff: `{\n  "skillOverrides": {"tdd": "off"},\n  "enabledPlugins": {"pd-daily@packdeck": true},\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${mpJson}}}},"theme":"dark"}\n`,
     claudeOff: `{\n  "enabledPlugins": {"pd-daily@packdeck": false},\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${mpJson}}}},"theme":"dark"}\n`,
     codexInit: 'model = "gpt-5"\n',
-    codexOn: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`,
-    codexTddOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n\n[[skills.config]]\npath = '${tddSkill}'\nenabled = false\n`,
-    codexOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = false\n`,
+    codexOn: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${codexSource(root)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`,
+    codexTddOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${codexSource(root)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n\n[[skills.config]]\npath = '${tddSkill}'\nenabled = false\n`,
+    codexOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${codexSource(root)}\n\n[plugins."pd-daily@packdeck"]\nenabled = false\n`,
     agyInit: '{"theme":"dark"}\n',
     agyOn: '{\n  "plugins": {"pd-daily": {"enabled":true}},"theme":"dark"}\n',
     agyOff: '{\n  "plugins": {"pd-daily": {"enabled":false}},"theme":"dark"}\n',
@@ -351,7 +354,7 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
     const zero = makeHomes(t, false);
     fs.writeFileSync(zero.files.codex, "");
     zero.engine.on("Daily");
-    const expectedNonEmpty = `[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(path.join(zero.root, ".packdeck", "generated", "marketplace"))}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`;
+    const expectedNonEmpty = `[marketplaces.packdeck]\nsource_type = "local"\nsource = ${codexSource(zero.root)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`;
     assert.equal(fs.readFileSync(zero.files.codex, "utf8"), expectedNonEmpty);
     const seen: Array<string | null> = [];
     const origRename = fs.renameSync;
