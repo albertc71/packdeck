@@ -3338,12 +3338,12 @@ export function openEngine(options: EngineOptions) {
     verifyHookGuardrails(id: string, previewHash: string, signal?: AbortSignal) {
       return verifyHookGuardrails(options.homes, options.home, id, previewHash, signal, options.crewEnv);
     },
-    toggleHook(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string): HookToggleResult {
+    toggleHook(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string, mode?: "named"): HookToggleResult {
       return toggleHook(options.home, options, id, enabled, harness, {
         allowPart: (partId, hash) => engine.allowPart(partId, hash),
         denyPart: (partId) => engine.denyPart(partId),
         ...(approvalHash ? { approvalHash } : {}),
-      });
+      }, mode);
     },
     toggleHooksMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }>) {
       return toggleHooksMany(options.home, options, items, {

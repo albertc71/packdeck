@@ -673,7 +673,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const ids = positionalArgs(rest.slice(1));
       const id = required(ids[0], `hooks ${action} needs a hook id`);
       if (ids.length === 1) {
-        const result = engine.toggleHook(id, action === "on", harness);
+        const result = engine.toggleHook(id, action === "on", harness, undefined, "named");
         emit(result);
         printReport({ ...result, effects: [...result.effects, ...result.notices] });
         return;
