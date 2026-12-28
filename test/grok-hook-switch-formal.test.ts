@@ -446,10 +446,10 @@ test("bounded check: every subset across all Grok config.toml hook shapes switch
 
   // Cross-form hand edits between stash and restore stay valid TOML or refuse without losing the stashed hook.
   // Direction A: stashed from [hooks] PreToolUse = [...], hand-edited to [[hooks.PreToolUse]] (inline or nested).
-  for (const editedForm of [
-    'model = "grok-4.6"\n\n[[hooks.PreToolUse]]\nmatcher = "Shell"\nhooks = [{ type = "command", command = "echo other" }]\n',
-    'model = "grok-4.6"\n\n[[hooks.PreToolUse]]\nmatcher = "Read"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo other"\n',
-  ]) {
+  for (const [editedMatcher, editedForm] of [
+    ["Shell", 'model = "grok-4.6"\n\n[[hooks.PreToolUse]]\nmatcher = "Shell"\nhooks = [{ type = "command", command = "echo other" }]\n'],
+    ["Read", 'model = "grok-4.6"\n\n[[hooks.PreToolUse]]\nmatcher = "Read"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo other"\n'],
+  ] as const) {
     const { home, write, engine } = openFixture(t, "packdeck-grok-xform-a-");
     const file = path.join(home, ".grok", "config.toml");
     write(".grok/config.toml", 'model = "grok-4.6"\n\n[hooks]\nPreToolUse = [{ matcher = "Shell", hooks = [{ type = "command", command = "echo saved" }] }]\n');
@@ -458,15 +458,19 @@ test("bounded check: every subset across all Grok config.toml hook shapes switch
     fs.writeFileSync(file, editedForm);
     engine.toggleHook(saved.id, true, "grok");
     const restored = fs.readFileSync(file, "utf8");
-    assert.ok(parseToml(restored), "direction A produces valid TOML");
+    assert.ok(parseToml(restored), `direction A (${editedMatcher}) produces valid TOML`);
     assert.deepEqual(
-      sortLoaded(independentGrokLoad(home)).map((h) => h.command),
-      ["echo other", "echo saved"],
+      sortLoaded(independentGrokLoad(home)),
+      sortLoaded([
+        { source: "config.toml", event: "pre_tool_use", matcher: editedMatcher, command: "echo other" },
+        { source: "config.toml", event: "pre_tool_use", matcher: "Shell", command: "echo saved" },
+      ]),
+      `direction A (${editedMatcher}) preserves event and matcher`,
     );
   }
 
   // Direction B: stashed from [[hooks.PreToolUse]] inline array, hand-edited to [hooks] PreToolUse = [...].
-  for (const editedMatcher of ["Shell", "Read"]) {
+  for (const editedMatcher of ["Shell", "Read"] as const) {
     const { home, write, engine } = openFixture(t, "packdeck-grok-xform-b-");
     const file = path.join(home, ".grok", "config.toml");
     write(".grok/config.toml", 'model = "grok-4.6"\n\n[[hooks.PreToolUse]]\nmatcher = "Shell"\nhooks = [{ type = "command", command = "echo saved" }]\n');
@@ -480,8 +484,12 @@ test("bounded check: every subset across all Grok config.toml hook shapes switch
     const restored = fs.readFileSync(file, "utf8");
     assert.ok(parseToml(restored), `direction B (${editedMatcher}) produces valid TOML`);
     assert.deepEqual(
-      sortLoaded(independentGrokLoad(home)).map((h) => h.command),
-      ["echo other", "echo saved"],
+      sortLoaded(independentGrokLoad(home)),
+      sortLoaded([
+        { source: "config.toml", event: "pre_tool_use", matcher: editedMatcher, command: "echo other" },
+        { source: "config.toml", event: "pre_tool_use", matcher: "Shell", command: "echo saved" },
+      ]),
+      `direction B (${editedMatcher}) preserves event and matcher`,
     );
   }
 
@@ -511,6 +519,153 @@ test("bounded check: every subset across all Grok config.toml hook shapes switch
     assert.throws(() => engine.toggleHook(saved.id, true, "grok"), /invalid TOML/);
     assert.equal(fs.readFileSync(file, "utf8"), rewritten, "file unchanged on invalid TOML guard");
     assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.id === saved.id)?.stashed, true, "stash preserved on invalid TOML guard");
+  }
+
+  // Parted TOML groups: when another table separates a group header from one of its hooks or subtables,
+  // every hook in the parted group is marked read-only so splicing never removes its header or orphans siblings,
+  // while another contiguous group of the same event stays unaffected and switchable, and disabled-hooks still resolves its name.
+  const partedLayouts: Array<{
+    name: string;
+    toml: string;
+    partedCmds: string[];
+    expectedPartedNames: Record<string, string>;
+    disabledLine?: string;
+    disabledCmd?: string;
+    keepCmd: string;
+  }> = [
+    {
+      name: "two nested hooks parted by [ui]",
+      toml: [
+        "[[hooks.PreToolUse]]",
+        'matcher = "Shell"',
+        "",
+        "[[hooks.PreToolUse.hooks]]",
+        'type = "command"',
+        'command = "echo parted-1"',
+        "",
+        "[ui]",
+        'theme = "dark"',
+        "",
+        "[[hooks.PreToolUse.hooks]]",
+        'type = "command"',
+        'command = "echo parted-2"',
+        "",
+        "[[hooks.PreToolUse]]",
+        'matcher = "Read"',
+        'hooks = [{ type = "command", command = "echo keep" }]',
+        "",
+      ].join("\n"),
+      partedCmds: ["echo parted-1", "echo parted-2"],
+      expectedPartedNames: {
+        "echo parted-1": "user:pre_tool_use[0].hooks[0]",
+        "echo parted-2": "user:pre_tool_use[0].hooks[1]",
+      },
+      disabledLine: "user:pre_tool_use[0].hooks[1]",
+      disabledCmd: "echo parted-2",
+      keepCmd: "echo keep",
+    },
+    {
+      name: "group header parted from its only hook by [ui]",
+      toml: [
+        "[[hooks.PreToolUse]]",
+        'matcher = "Shell"',
+        "",
+        "[ui]",
+        'theme = "dark"',
+        "",
+        "[[hooks.PreToolUse.hooks]]",
+        'type = "command"',
+        'command = "echo parted-only"',
+        "",
+        "[[hooks.PreToolUse]]",
+        'matcher = "Read"',
+        'hooks = [{ type = "command", command = "echo keep" }]',
+        "",
+      ].join("\n"),
+      partedCmds: ["echo parted-only"],
+      expectedPartedNames: {
+        "echo parted-only": "user:pre_tool_use[0].hooks[0]",
+      },
+      disabledLine: "user:pre_tool_use[0].hooks[0]",
+      disabledCmd: "echo parted-only",
+      keepCmd: "echo keep",
+    },
+    {
+      name: "hook env subtable parted by another event table",
+      toml: [
+        "[[hooks.PreToolUse]]",
+        'matcher = "Shell"',
+        "",
+        "[[hooks.PreToolUse.hooks]]",
+        'type = "command"',
+        'command = "echo parted-env"',
+        "",
+        "[[hooks.Stop]]",
+        "[[hooks.Stop.hooks]]",
+        'type = "command"',
+        'command = "echo stop-other"',
+        "",
+        "[hooks.PreToolUse.hooks.env]",
+        'MODE = "strict"',
+        "",
+        "[[hooks.PreToolUse]]",
+        'matcher = "Read"',
+        'hooks = [{ type = "command", command = "echo keep" }]',
+        "",
+      ].join("\n"),
+      partedCmds: ["echo parted-env"],
+      expectedPartedNames: {
+        "echo parted-env": "user:pre_tool_use[0].hooks[0]",
+      },
+      keepCmd: "echo keep",
+    },
+  ];
+
+  for (const layout of partedLayouts) {
+    const { home, write, engine } = openFixture(t, "packdeck-grok-parted-");
+    const file = path.join(home, ".grok", "config.toml");
+    write(".grok/config.toml", layout.toml);
+    const baseline = sortLoaded(independentGrokLoad(home));
+    const hooks = engine.hooks({ harness: "grok" });
+    for (const cmd of layout.partedCmds) {
+      const h = hooks.find((item) => item.command === cmd)!;
+      assert.ok(h, `${layout.name}: found ${cmd}`);
+      assert.equal(h.grokHookName, layout.expectedPartedNames[cmd], `${layout.name}: ${cmd} grokHookName`);
+      assert.equal(h.states[0].status, "on", `${layout.name}: ${cmd} status`);
+      assert.equal(h.states[0].canToggle, false, `${layout.name}: ${cmd} read-only`);
+      assert.equal(h.states[0].mode, "read-only", `${layout.name}: ${cmd} mode`);
+      assert.throws(() => engine.toggleHook(h.id, false, "grok"), /cannot splice safely/);
+      assert.equal(fs.readFileSync(file, "utf8"), layout.toml, `${layout.name}: file unchanged after refusing ${cmd}`);
+      assert.deepEqual(sortLoaded(independentGrokLoad(home)), baseline, `${layout.name}: all hooks intact`);
+    }
+
+    // Sibling contiguous PreToolUse group remains independently switchable without disturbing the parted group.
+    const keepHook = hooks.find((item) => item.command === layout.keepCmd)!;
+    assert.equal(keepHook.states[0].canToggle, true, `${layout.name}: keep hook toggleable`);
+    engine.toggleHook(keepHook.id, false, "grok");
+    assert.deepEqual(
+      sortLoaded(independentGrokLoad(home)),
+      baseline.filter((item) => item.command !== layout.keepCmd),
+      `${layout.name}: switching keep hook off leaves parted hooks running`,
+    );
+    engine.toggleHook(keepHook.id, true, "grok");
+    assert.equal(fs.readFileSync(file, "utf8"), layout.toml, `${layout.name}: keep hook restored cleanly`);
+
+    // Pre-existing disabled-hooks entry for a parted hook is recognized and can be re-enabled without editing config.toml.
+    if (layout.disabledLine && layout.disabledCmd) {
+      write(".grok/disabled-hooks", `${layout.disabledLine}\n`);
+      const offHook = engine.hooks({ harness: "grok" }).find((item) => item.command === layout.disabledCmd)!;
+      assert.equal(offHook.states[0].status, "off-external", `${layout.name}: parted hook seen off-external`);
+      assert.equal(offHook.states[0].mode, "disabled-hooks", `${layout.name}: parted hook off via disabled-hooks`);
+      assert.deepEqual(
+        sortLoaded(independentGrokLoad(home)),
+        baseline.filter((item) => item.command !== layout.disabledCmd),
+        `${layout.name}: oracle agrees parted hook is disabled`,
+      );
+      engine.toggleHook(offHook.id, true, "grok");
+      assert.equal(fs.readFileSync(file, "utf8"), layout.toml, `${layout.name}: config.toml untouched on disabled-hooks re-enable`);
+      assert.deepEqual(sortLoaded(independentGrokLoad(home)), baseline, `${layout.name}: parted hook re-enabled`);
+    }
   }
 });
 

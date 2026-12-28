@@ -928,6 +928,7 @@ export interface TomlHookGroup {
   contentEnd: number;
   hooksArraySpan?: { start: number; end: number };
   children?: Array<{ start: number; end: number }>;
+  parted?: boolean;
 }
 
 export interface TomlHookLayout {
@@ -1343,7 +1344,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
   const eventGroupCounts = new Map<string, number>();
   let kimiIndex = 0;
 
-  let currentEventBlock: {
+  type EventGroupBlock = {
     event: string;
     matcher: string;
     enforced: boolean;
@@ -1356,13 +1357,25 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
     rawEnd: number;
     contentEnd: number;
     groupHeader: string;
-    nestedResults: ParsedTomlHook[];
+    groupResults: ParsedTomlHook[];
     inlineCount: number;
     lastChildRawEnd: number;
-  } | null = null;
+    parted: boolean;
+  };
+  let currentEventBlock: EventGroupBlock | null = null;
+  let lastKimiHook: ParsedTomlHook | null = null;
   let lastHookRawEnd = -1;
   // The last group of each event and that group's last hook, which any later table under either still belongs to.
-  const lastGroups = new Map<string, { group: Map<string, unknown>; hook?: Map<string, unknown> }>();
+  const lastGroups = new Map<string, { group: Map<string, unknown>; hook?: Map<string, unknown>; block: EventGroupBlock }>();
+  const markGroupParted = (groupBlock: EventGroupBlock | undefined): void => {
+    if (!groupBlock) return;
+    groupBlock.parted = true;
+    groupBlock.groupInfo.parted = true;
+    for (const item of groupBlock.groupResults) {
+      item.canSpliceBlock = false;
+      item.splice = undefined;
+    }
+  };
 
   const pushTableArrayEvent = (
     event: string,
@@ -1528,7 +1541,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
       const env = isStringRecord(fields.env) ? fields.env : undefined;
       const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
       const name = typeof fields.name === "string" ? fields.name : undefined;
-      results.push({
+      const parsedKimi: ParsedTomlHook = {
         style: "kimi-array-table",
         event,
         matcher,
@@ -1549,7 +1562,9 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         blockEnd: contentEnd,
         canSpliceBlock: true,
         splice: { kind: "block", start: block.start, end: contentEnd },
-      });
+      };
+      results.push(parsedKimi);
+      lastKimiHook = parsedKimi;
       lastHookRawEnd = block.end;
       kimiIndex += 1;
       continue;
@@ -1592,12 +1607,13 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         rawEnd: block.end,
         contentEnd,
         groupHeader,
-        nestedResults: [],
+        groupResults: [],
         inlineCount: 0,
         lastChildRawEnd: -1,
+        parted: false,
       };
       const group = tableKeys(body);
-      lastGroups.set(event, { group });
+      lastGroups.set(event, { group, block: currentEventBlock });
       lastHookRawEnd = -1;
       if (Array.isArray(fields.hooks)) {
         const rawItems = hooksSpan ? tomlArrayElementSpans(text.slice(hooksSpan.start, hooksSpan.end)) : [];
@@ -1620,7 +1636,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           const env = isStringRecord(rec.env) ? rec.env : undefined;
           const headers = isStringRecord(rec.headers) ? rec.headers : isStringRecord(rec.http_headers) ? rec.http_headers : undefined;
           currentEventBlock.inlineCount += 1;
-          results.push({
+          const parsedInline: ParsedTomlHook = {
             style: "grok-event-table",
             event,
             matcher,
@@ -1657,7 +1673,9 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
                   },
                 }
               : {}),
-          });
+          };
+          results.push(parsedInline);
+          currentEventBlock.groupResults.push(parsedInline);
           lastHookRawEnd = block.end;
         }
       } else if (isDirect) {
@@ -1670,7 +1688,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         const enforced = typeof fields.enforced === "boolean" ? fields.enforced : undefined;
         const env = isStringRecord(fields.env) ? fields.env : undefined;
         const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
-        results.push({
+        const parsedDirect: ParsedTomlHook = {
           style: "grok-event-table",
           event,
           matcher,
@@ -1691,7 +1709,9 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           blockEnd: contentEnd,
           canSpliceBlock: true,
           splice: { kind: "block", start: block.start, end: contentEnd },
-        });
+        };
+        results.push(parsedDirect);
+        currentEventBlock.groupResults.push(parsedDirect);
         lastHookRawEnd = block.end;
       }
       continue;
@@ -1700,24 +1720,29 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
     // Nested Grok style: [[hooks.<Event>.hooks]]
     if (isArray && segs.length === 3 && segs[0] === "hooks" && segs[2] === "hooks") {
       const event = segs[1];
+      const last = lastGroups.get(event);
       const parentMatch = currentEventBlock && currentEventBlock.event === event ? currentEventBlock : null;
+      const ownerBlock = parentMatch ?? last?.block ?? null;
+      // When another table parted this hook from its [[hooks.<Event>]] header, refuse splicing every hook of the group.
+      if (!parentMatch) markGroupParted(last?.block);
       const matcher = typeof fields.matcher === "string" ? fields.matcher : (parentMatch?.matcher ?? "");
-      const groupIndex = parentMatch ? parentMatch.groupIndex : (eventGroupCounts.get(event) ?? 0);
+      const groupIndex = ownerBlock ? ownerBlock.groupIndex : (eventGroupCounts.get(event) ?? 0);
       // Count every nested handler before skipping non-command/url entries so both group removal and legacy guardrail hookIndex stay aligned.
-      const hookIndex = parentMatch ? parentMatch.hookIndex++ : 0;
+      const hookIndex = ownerBlock ? ownerBlock.hookIndex++ : 0;
       let rawHookIndex = 0;
-      if (parentMatch) {
-        rawHookIndex = parentMatch.nestedTotalCount;
-        parentMatch.nestedTotalCount += 1;
-        parentMatch.groupInfo.children?.push({ start: block.start, end: contentEnd });
-        parentMatch.lastChildRawEnd = block.end;
-        if (parentMatch.nestedTotalCount > 1) {
-          for (const item of parentMatch.nestedResults) {
-            if (item.splice?.kind === "nested-table") item.splice.onlyHookInGroup = false;
+      if (ownerBlock) {
+        rawHookIndex = ownerBlock.nestedTotalCount;
+        ownerBlock.nestedTotalCount += 1;
+        if (parentMatch) {
+          parentMatch.groupInfo.children?.push({ start: block.start, end: contentEnd });
+          parentMatch.lastChildRawEnd = block.end;
+          if (parentMatch.nestedTotalCount > 1) {
+            for (const item of parentMatch.groupResults) {
+              if (item.splice?.kind === "nested-table") item.splice.onlyHookInGroup = false;
+            }
           }
         }
       }
-      const last = lastGroups.get(event);
       const hook = tableKeys(body);
       if (last) last.hook = hook;
       const command = typeof fields.command === "string" ? fields.command : undefined;
@@ -1730,10 +1755,12 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
       const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
       const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
       const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
-      const enforced = fields.enforced === true || parentMatch?.enforced === true ? true : fields.enforced === false ? false : undefined;
+      const enforced = fields.enforced === true || ownerBlock?.enforced === true ? true : fields.enforced === false ? false : undefined;
       const env = isStringRecord(fields.env) ? fields.env : undefined;
       const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
+      const canSplice = Boolean(parentMatch && !parentMatch.parted);
       const onlyInGroup = Boolean(
+        canSplice &&
         parentMatch &&
         parentMatch.nestedTotalCount === 1 &&
         parentMatch.inlineCount === 0 &&
@@ -1757,25 +1784,27 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         groupIndex,
         hookIndex,
         rawHookIndex,
-        ...(parentMatch ? { groupOrderIndex: parentMatch.groupOrderIndex } : {}),
+        ...(ownerBlock ? { groupOrderIndex: ownerBlock.groupOrderIndex } : {}),
         blockStart: block.start,
         blockEnd: contentEnd,
-        canSpliceBlock: true,
-        splice: parentMatch
+        canSpliceBlock: canSplice,
+        ...(canSplice && parentMatch
           ? {
-              kind: "nested-table",
-              start: block.start,
-              end: contentEnd,
-              parentStart: parentMatch.blockStart,
-              parentEnd: parentMatch.contentEnd,
-              groupHeader: parentMatch.groupHeader,
-              onlyHookInGroup: onlyInGroup,
+              splice: {
+                kind: "nested-table",
+                start: block.start,
+                end: contentEnd,
+                parentStart: parentMatch.blockStart,
+                parentEnd: parentMatch.contentEnd,
+                groupHeader: parentMatch.groupHeader,
+                onlyHookInGroup: onlyInGroup,
+              },
             }
-          : { kind: "block", start: block.start, end: contentEnd },
+          : {}),
       };
       results.push(parsedHook);
       lastHookRawEnd = block.end;
-      if (parentMatch) parentMatch.nestedResults.push(parsedHook);
+      if (ownerBlock) ownerBlock.groupResults.push(parsedHook);
       continue;
     }
 
@@ -1787,6 +1816,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
 
     // Subtable belonging directly to the preceding TOML hook block (headers, http_headers, env, etc.).
     if (!isArray && segs[0] === "hooks") {
+      let attachedPromptChild = false;
       if (
         currentEventBlock &&
         segs.length >= 4 &&
@@ -1797,16 +1827,16 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
       ) {
         currentEventBlock.groupInfo.children[currentEventBlock.groupInfo.children.length - 1].end = contentEnd;
         currentEventBlock.lastChildRawEnd = block.end;
+        attachedPromptChild = true;
       }
       const last = results[results.length - 1];
       const isKimiSub = Boolean(last && segs.length >= 2 && last.style === "kimi-array-table" && lastHookRawEnd === block.start);
       const isGrokNestedSub = Boolean(last && segs.length >= 4 && segs[2] === "hooks" && last.style === "grok-event-table" && last.event === segs[1] && lastHookRawEnd === block.start);
-      const isGrokGroupSub = Boolean(last && segs.length >= 3 && segs[2] !== "hooks" && last.style === "grok-event-table" && last.event === segs[1] && lastHookRawEnd === block.start && last.splice?.kind !== "nested-table");
+      const isGrokGroupSub = Boolean(last && segs.length >= 3 && segs[2] !== "hooks" && last.style === "grok-event-table" && last.event === segs[1] && lastHookRawEnd === block.start && last.splice?.kind === "block");
       if ((isKimiSub || isGrokNestedSub || isGrokGroupSub) && last) {
         last.blockEnd = contentEnd;
         lastHookRawEnd = block.end;
         if (last.splice?.kind === "block" || last.splice?.kind === "nested-table") last.splice.end = contentEnd;
-        else if (last.splice?.kind === "inline-array") last.splice.groupEnd = contentEnd;
         if (segs[segs.length - 1] === "headers" || segs[segs.length - 1] === "http_headers") {
           const merged: Record<string, string> = { ...(last.headers ?? {}) };
           for (const [k, v] of Object.entries(fields)) {
@@ -1822,9 +1852,17 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         }
         continue;
       }
-      if (currentEventBlock && segs.length >= 4 && segs[1] === currentEventBlock.event && segs[2] === "hooks") {
+      if (attachedPromptChild) {
         continue;
       }
+    }
+
+    // Any other table under hooks.<Event> is parted from its hook or group header, so refuse splicing that group.
+    if (segs[0] === "hooks" && segs.length >= 3) {
+      markGroupParted(lastGroups.get(segs[1])?.block);
+    } else if (!isArray && segs[0] === "hooks" && segs.length === 2 && lastKimiHook && !lastGroups.has(segs[1])) {
+      lastKimiHook.canSpliceBlock = false;
+      lastKimiHook.splice = undefined;
     }
 
     currentEventBlock = null;
@@ -2453,7 +2491,7 @@ function insertIntoInlineArrayTableForm(
   const inlineItem = entry.tomlInlineItem!;
   const headerMatches = (g: TomlHookGroup) =>
     g.matcher === entry.matcher && (!entry.tomlGroupHeader || g.header.trim() === entry.tomlGroupHeader.trim());
-  const candidates = layout.groups.filter((g) => g.kind === "inline-array" && g.event === entry.event && g.hooksArraySpan);
+  const candidates = layout.groups.filter((g) => g.kind === "inline-array" && !g.parted && g.event === entry.event && g.hooksArraySpan);
   const target =
     candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
     candidates.find(headerMatches);
@@ -2494,7 +2532,7 @@ export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlH
     if (hasTableArrayForEvent) {
       throw new Error(`cannot restore [[hooks.${entry.event}.hooks]] because ${entry.event} is now declared as an inline array under [hooks]; edit the file by hand`);
     }
-    const candidates = layout.groups.filter((g) => g.kind === "nested-table" && g.event === entry.event);
+    const candidates = layout.groups.filter((g) => g.kind === "nested-table" && !g.parted && g.event === entry.event);
     const target =
       candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
       candidates.find(headerMatches);
