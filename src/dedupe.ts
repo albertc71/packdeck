@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { agentPluginMcpSchema } from "./agent-plugin-format.ts";
+import { agentPluginHooksSchema } from "./agent-plugin-format.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
@@ -1620,7 +1620,7 @@ export function enabledAntigravityGroup(group: unknown): group is Record<string,
   return !!group && typeof group === "object" && !Array.isArray(group) && (group as Record<string, unknown>).enabled !== false;
 }
 
-// The events agy plugin validate 1.6.4 names for hooks.json, in Antigravity's own form and in an Agent Plugins package.
+// The events agy plugin validate 1.6.4 names for hooks.json, in Antigravity's own form and in the Agent Plugins 1.1.0 form.
 // Antigravity ignores a hook on any other, so it runs from no place. ANTIGRAVITY_EVENTS is only what Packdeck writes.
 const ANTIGRAVITY_RUNS = new Set([...ANTIGRAVITY_EVENTS, "PreInvocation", "PostInvocation"].map(normalizeHookEvent));
 const AGENT_PLUGIN_RUNS = new Set(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"].map(normalizeHookEvent));
@@ -1629,13 +1629,20 @@ function antigravityRunHooks(group: object, runs: ReadonlySet<string> = ANTIGRAV
   return Object.fromEntries(Object.entries(group).filter(([event]) => runs.has(normalizeHookEvent(event))));
 }
 
+// agy plugin validate 1.6.4 reads a hooks.json with a $schema only as an Agent Plugins file whose plugin.json declares
+// the same version, and then only its "hooks" map, where "enabled" is an event it ignores and turns nothing off. It skips
+// the file with any other $schema, even Antigravity's own.
+function antigravityCopyHooks(declared: Record<string, unknown>, manifest: Record<string, unknown> | null): Record<string, unknown>[] {
+  if (declared.$schema === undefined) return Object.values(declared).filter(enabledAntigravityGroup).map((group) => antigravityRunHooks(group));
+  return declared.$schema === agentPluginHooksSchema(manifest ?? {}) ? [antigravityRunHooks(Object(declared.hooks), AGENT_PLUGIN_RUNS)] : [];
+}
+
 // Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
 export function pluginHooks(
   declared: Record<string, unknown>, manifest: Record<string, unknown> | null, file: string, pluginRoot: string, harness: CopyHarness, slug: string, anyLauncher = false,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
-  const runs = manifest && agentPluginMcpSchema(manifest) ? AGENT_PLUGIN_RUNS : ANTIGRAVITY_RUNS;
-  const maps = harness === "antigravity" ? Object.values(declared).filter(enabledAntigravityGroup).map((group) => antigravityRunHooks(group, runs)) : [declared.hooks];
+  const maps = harness === "antigravity" ? antigravityCopyHooks(declared, manifest) : [declared.hooks];
   for (const hooks of maps) extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
   return items;
 }

@@ -9,3 +9,8 @@ export function agentPluginMcpSchema(manifest: Record<string, unknown>): string 
   }
   return null;
 }
+
+// Agent Plugins has hooks from 1.1.0 on. A 1.0.0 package has no schema for them.
+export function agentPluginHooksSchema(manifest: Record<string, unknown>): string | undefined {
+  return manifest.$schema === `${SCHEMAS}1.1.0/plugin.schema.json` ? `${SCHEMAS}1.1.0/hooks.schema.json` : undefined;
+}
