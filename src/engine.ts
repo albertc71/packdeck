@@ -72,6 +72,7 @@ import {
   commandLimit,
   CommandStillRunning,
   PackdeckError,
+  nothingSwitched,
   addPackAtomic,
   checkImportSlot,
   checkPackSlot,
@@ -1196,7 +1197,7 @@ export function openEngine(options: EngineOptions) {
       lines.push(...notSwitched(name, left.map(({ state }) => state)));
       return [];
     });
-    const refused = `${reasons.join("; ")}${unmatched ? unseen() : ""}; nothing was switched`;
+    const refused = nothingSwitched(reasons, unmatched ? unseen() : "");
     // Only when --anyway would let the whole switch through is it offered, with what it does to each of these skills. Any
     // other reason, such as a library copy of the same skill, makes reasons the longer list.
     if (reasons.length && warnings.length === reasons.length) throw new LinkedSkillKept(`${refused}. ${warnings.join(" ")}`);
@@ -3344,8 +3345,8 @@ export function openEngine(options: EngineOptions) {
     toggleAgent(id: string, enabled: boolean, harness?: HarnessId): AgentToggleResult {
       return toggleAgent(options.home, options, id, enabled, harness);
     },
-    toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>) {
-      return toggleAgentsMany(options.home, options, items);
+    toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, mode?: "named") {
+      return toggleAgentsMany(options.home, options, items, mode);
     },
     skillsKeptByPlugins(): KeptByPlugin[] {
       const packs = loadPacks(options.home);

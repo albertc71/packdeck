@@ -674,7 +674,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         printReport({ ...result, effects: [...result.effects, ...result.notices] });
         return;
       }
-      requireIds("hook", ids, engine.hooks());
+      requireHookIds(ids, engine.hooks());
       const result = engine.toggleHooksMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
       emit(result);
       printReport({ ...result, effects: [...result.effects, ...result.notices] });
@@ -927,8 +927,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
         return;
       }
-      requireIds("agent", ids, engine.agents());
-      const result = engine.toggleAgentsMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
+      const result = engine.toggleAgentsMany(ids.map((id) => ({ id, enabled: action === "on", harness })), "named");
       emit(result);
       printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
       return;
@@ -1677,9 +1676,9 @@ function refuseUnusedPair(said: string, given: string[], loose: string[], kind: 
 }
 
 // Each id is looked up before the first is switched, so an id that matches nothing leaves the others as they were.
-function requireIds(kind: "hook" | "agent", ids: string[], known: { id: string }[]): void {
+function requireHookIds(ids: string[], known: { id: string }[]): void {
   const missing = ids.find((id) => !known.some((item) => item.id === id));
-  if (missing !== undefined) throw new PackdeckError(`no ${kind} found with id ${missing}`);
+  if (missing !== undefined) throw new PackdeckError(`no hook found with id ${missing}`);
 }
 
 function parseSkillArgs(argv: string[]): { enabled: boolean; names: string[]; pack?: string; harness?: HarnessId | "all"; relPath?: string; anyway: boolean } {
