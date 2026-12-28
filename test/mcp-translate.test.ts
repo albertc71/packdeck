@@ -40,6 +40,13 @@ test("a native stdio launch keeps argv boundaries and maps named environment var
   assert.match(native("codex"), /^env_vars = \["GIT_AUTHOR_NAME"\]\r?$/m);
   assert.match(native("grok"), /^env = \{ GIT_AUTHOR_NAME = "\$\{GIT_AUTHOR_NAME\}" \}$/m);
   assert.deepEqual(preview.skipped, [{ harness: "antigravity", reason: "no documented environment reference for this entry" }]);
+  const keyPaths = engine.previewMcpTranslation(Buffer.from(JSON.stringify({
+    name: "key-paths",
+    transport: "stdio",
+    command: "git",
+    args: ["--credentials", "/path/creds.json", "--key", "~/.ssh/id_rsa", "--ssh-key", "/home/me/.ssh/id_ed25519", "--tls-key", "./certs/server.key"],
+  })));
+  assert.ok(keyPaths.writes.length > 0);
 });
 
 test("detected settings with an occupied name and an absent tool are not changed", (t) => {

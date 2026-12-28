@@ -74,6 +74,8 @@ test("property: copy preview guards secret values and names left-out, unsupporte
     "account-key",
     "header-colon",
     "main-colon-key",
+    "stdio-cmd-plain",
+    "stdio-cmd-path",
   ] as const;
 
   const cursorFile = path.join(path.dirname(files.claude), ".cursor", "mcp.json");
@@ -239,6 +241,12 @@ test("property: copy preview guards secret values and names left-out, unsupporte
       } else if (argCase === "main-colon-key") {
         args = ["main:AbCd1234EfGh5678"];
         expectCopiedKeys.push("Argument 1");
+      } else if (argCase === "stdio-cmd-plain") {
+        args = ["--stdio", `server --token tok_plain_${i}`];
+        expectCopiedKeys.push("Argument 2 after --stdio");
+      } else if (argCase === "stdio-cmd-path") {
+        args = [`/usr/local/bin/my-server --api-key ak_path_${i}`];
+        expectCopiedKeys.push("Argument 1");
       }
       if (src === "opencode") {
         entry.type = "local";
@@ -393,7 +401,14 @@ test("Cursor ${env:NAME} and Gemini CLI $NAME references carry over, $NAME is le
           "--host", "db1.internal.example.com",
           "/Users/me/Library/Application Support/Claude/Project2024",
           "/Volumes/Backup Disk/Reports-2024/notes",
+          "/Users/me/My - Notes/file.txt",
+          "my-server --port 3306",
         ],
+      },
+      key_file_paths: {
+        type: "stdio",
+        command: "git",
+        args: ["--credentials", "/path/creds.json", "--key", "~/.ssh/id_rsa", "--ssh-key", "/home/me/.ssh/id_ed25519", "--tls-key", "./certs/server.key"],
       },
       docs_path_url: {
         type: "http",
@@ -425,6 +440,19 @@ test("Cursor ${env:NAME} and Gemini CLI $NAME references carry over, $NAME is le
   const ordinary = engine().previewMcpCopy("claude-json:mcp:ordinary_values", "codex");
   assert.equal(ordinary.canCopy, true);
   assert.deepEqual(ordinary.copiedAsWritten, []);
+
+  assert.equal(redactMcpArg("/path/creds.json", "--credentials"), "/path/creds.json");
+  assert.equal(redactMcpArg("~/.ssh/id_rsa", "--key"), "~/.ssh/id_rsa");
+  assert.equal(redactMcpArg("/home/me/.ssh/id_ed25519", "--ssh-key"), "/home/me/.ssh/id_ed25519");
+  assert.equal(redactMcpArg("./certs/server.key", "--tls-key"), "./certs/server.key");
+  const keyFilePaths = engine().previewMcpCopy("claude-json:mcp:key_file_paths", "codex");
+  assert.equal(keyFilePaths.canCopy, true);
+  assert.deepEqual(keyFilePaths.copiedAsWritten.map((item) => item.field), [
+    "Argument 2 after --credentials",
+    "Argument 4 after --key",
+    "Argument 6 after --ssh-key",
+    "Argument 8 after --tls-key",
+  ]);
 
   const docsUrl = engine().previewMcpCopy("claude-json:mcp:docs_path_url", "codex");
   assert.equal(docsUrl.canCopy, true);
