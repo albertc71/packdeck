@@ -134,7 +134,7 @@ You only see agents whose folder Packdeck found on this computer. After a switch
 
 A moment after Home opens, **Needs you** adds what `packdeck blind-spots` and `packdeck doctor` find that you can act on: skills an agent cannot see, passwords and keys saved in a tool server's settings, descriptions an agent cuts short, and any file Packdeck could not read. Skills an agent cannot see are listed once you have a profile to share them with. A row about an agent names it, and its button shows the details and the next step. For a file Packdeck could not read, the step is to fix it and press **Check again**. Packdeck names the field that holds a password or key, never its value, and changes no file. Further agents with the same problems share one row, such as **3 smaller things**.
 
-Press a profile to open its own page, with everything in it as one list. Its menu renames, duplicates, exports or deletes it, or uses only that profile. **New** on Home creates a profile, adds a link or folder, mixes a profile with AI, saves what is on now, or imports profiles.
+Press a profile to open its own page, with everything in it as one list. Its menu renames, duplicates, exports or deletes it, uses only that profile, or [opens an agent in a terminal with it](#open-an-agent-with-one-profile). **New** on Home creates a profile, adds a link or folder, mixes a profile with AI, saves what is on now, or imports profiles.
 
 **Approvals** (hooks and approvals) and **Restore** (restore agent settings) stay in the sidebar on every screen.
 
@@ -385,6 +385,7 @@ Only **All agents** also:
 For **All agents** or the agent you choose, Restore:
 - releases individual switches that changed agent settings, but keeps your local enablement choices for saved Create copies
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins))
+- takes its own lines out of each Codex profile file it wrote to [open an agent with one profile](#open-an-agent-with-one-profile), and removes the file if nothing else is in it
 - uninstalls the Claude Code profile plugins it has on record for the Claude home it uses now, with Claude Code's own command, and keeps what they saved. It leaves the others and names each one Claude Code still lists, with the command that removes it (see [When Restore uninstalls a Claude Code plugin](docs/agent-commands.md#when-restore-uninstalls-a-claude-code-plugin))
 - takes Packdeck's own marketplace out of the list Claude Code keeps in `plugins/known_marketplaces.json`. It leaves an entry named `packdeck` that points to another folder. It also leaves Packdeck's own entry if `settings.json` named the same folder before Packdeck changed it, because Claude Code would add it again. It names each entry it leaves, with the command that removes it: `claude plugin marketplace remove packdeck`. That command also uninstalls that marketplace's plugins and deletes what they saved. If only `settings.json` names the folder, it tells you which line to take out. If it cannot read one of the files, it names the file for you to repair.
 - removes each MCP server entry that `packdeck mcp translate` wrote, as recorded in `~/.packdeck/translated-mcp.json`. If nothing else changed, it puts back the settings file's earlier bytes or removes the file it created. If you changed something else, it removes only its own entry. If you changed the entry by hand, it keeps it and names it.
@@ -562,7 +563,7 @@ packdeck commands on|off <command-id>
 packdeck native-plugins
 packdeck instructions
 packdeck launch-cmd --list-harnesses
-packdeck launch-cmd [--skill <name-or-key> [--pack <pack>] [--path <relpath>] | --agent <id-or-name> | <name-or-id>] [--harness <id|agy>] [--cwd <dir>] [--prompt <text>] [--command <cmd>] [--terminal <id>] [--launch --preview-hash <sha256>]
+packdeck launch-cmd [--skill <name-or-key> [--pack <pack>] [--path <relpath>] | --agent <id-or-name> | --profile <name> | <name-or-id>] [--harness <id|agy>] [--cwd <dir>] [--prompt <text>] [--command <cmd>] [--terminal <id>] [--launch --preview-hash <sha256>]
 packdeck setting single-skill-switch on
 packdeck setting single-skill-switch off
 packdeck setting withdraw-before-removal on|off
@@ -809,6 +810,15 @@ To inspect an [Agent Plugins](https://agent-plugins.org/specification) folder, u
 3. Add `--launch --preview-hash <sha256>` to open it in your own terminal app, detached, in the workspace directory you chose.
 
 The terminal app is Windows Terminal or PowerShell on Windows, iTerm2 or Terminal.app on macOS, and the default terminal on Linux. On Linux you can set `PACKDECK_TERMINAL` to use another one.
+
+### Open an agent with one profile
+
+A profile's menu has **Open in terminal**, for Claude Code and Codex. `packdeck launch-cmd --profile <name> --harness claude` (or `codex`) does the same from a terminal. The agent in that one window loads the profile's plugins, skills and commands, whether the profile is on or off. Other windows keep what is switched on now, and your agents' settings files stay as they are.
+
+- **Claude Code** gets the set on its command line, with `--settings`. On Windows, Packdeck puts it in a file under `~/.packdeck/windows` and passes that file.
+- **Codex** opens with `--profile pd-<name>`, which reads `~/.codex/pd-<name>.config.toml`. Codex loads only plugins it has installed, so turn the profile on once first; you can turn it off again. Packdeck never overwrites a file there that it did not write. Codex saves choices you make in that window, such as the model, into the same file, and Packdeck keeps those lines. If a line Packdeck wrote there is changed, it leaves the file as it is and says so.
+
+Hooks and tool servers need the same yes as when you switch a profile on. Some things load from outside the profile all the same, such as the workspace folder's own skills and settings, instruction files such as `CLAUDE.md` or `AGENTS.md`, hooks, MCP servers and subagents you set up yourself, and the agent's built-in skills. Packdeck lists what it finds before and after it opens the window. Grok Build is left out until Packdeck has tested it, and Antigravity cannot take a profile for one window.
 
 ### Checking your setup with doctor
 

@@ -2,6 +2,8 @@ import { updatePack } from "./update-pack.ts";
 import { codeViews, viewsAllowed, withdrawViews, type CodeRun } from "./code-views.ts";
 import { answersAs, binding, chooseRoute, chooseSource, packagedWorker, purposeOf, type Invoke } from "./code-contracts.ts";
 import { readRecords, restoreSwitches, switchOwner } from "./harness-switch.ts";
+import { removeProfileFiles } from "./codex-profile-file.ts";
+import { isWindowAgent, profileWindow, type ProfileWindow } from "./profile-window.ts";
 import { spawn, spawnSync, type SpawnSyncReturns, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -55,6 +57,8 @@ import {
   executeTerminalLaunch,
   getTerminalEnvironment,
   getTerminalHarnessSpec,
+  normalizeTerminalHarnessId,
+  PROFILE_TERMINAL_HARNESS_IDS,
   type TerminalDetectOptions,
   type TerminalEnvironment,
   type TerminalHarnessId,
@@ -1498,14 +1502,31 @@ export function openEngine(options: EngineOptions) {
     const missing = absentAgents(options.homes);
     return { routes, skills, inventory: () => buildInstalledInventory(options.homes, options.home, skills, missing) };
   };
+  const windowFor = (name: string, agent: TerminalHarnessId, cwd: string, write: boolean): ProfileWindow => {
+    if (!isWindowAgent(agent)) throw new PackdeckError("Packdeck can open a profile in Claude Code or Codex only.");
+    const profile = loadProfiles(options.home).find((item) => item.name === name);
+    if (!profile) throw new PackdeckError(`no profile ${name}`);
+    assertCanTurnOn(options.home, profile);
+    return profileWindow(options.home, options, { name, agent, cwd, write });
+  };
   const resolveTerminalLaunchTarget = (
     target: TerminalTestTarget,
   ): {
     targetInfo: TerminalTestTargetInfo;
     inactiveHintForHarness: (harnessId: TerminalHarnessId) => string | null;
+    profileCommand?: (harness: TerminalHarnessId, cwd: string) => ProfileWindow;
   } => {
-    if (!target || (target.kind !== "skill" && target.kind !== "agent")) {
-      throw new PackdeckError("terminal launch target must be a skill or an agent");
+    if (!target || (target.kind !== "skill" && target.kind !== "agent" && target.kind !== "profile")) {
+      throw new PackdeckError("terminal launch target must be a skill, an agent or a profile");
+    }
+    if (target.kind === "profile") {
+      const profile = loadProfiles(options.home).find((item) => item.name === target.name);
+      if (!profile) throw new PackdeckError(`no profile ${target.name}`);
+      return {
+        targetInfo: { kind: "profile", id: profile.name, name: profile.name, harnesses: [...PROFILE_TERMINAL_HARNESS_IDS] },
+        inactiveHintForHarness: () => null,
+        profileCommand: (harness, cwd) => windowFor(profile.name, harness, cwd, false),
+      };
     }
     if (target.kind === "agent") {
       if (typeof target.id !== "string" || !target.id.trim()) {
@@ -3917,12 +3938,22 @@ export function openEngine(options: EngineOptions) {
         ...detectOpts,
         targetInfo: resolved.targetInfo,
         inactiveHintForHarness: resolved.inactiveHintForHarness,
+        profileCommand: resolved.profileCommand,
         ...(input.harness !== undefined ? { harness: input.harness } : {}),
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
         ...(input.command !== undefined ? { command: input.command } : {}),
         ...(input.terminalId !== undefined ? { terminalId: input.terminalId } : {}),
       });
+    },
+    // Writes the files a profile terminal's command reads, so the command then runs as previewed. A refusal writes nothing.
+    prepareProfileTerminal(name: string, harness: string, cwd: string): void {
+      const agent = normalizeTerminalHarnessId(harness);
+      if (!agent) throw new PackdeckError("Packdeck can open a profile in Claude Code or Codex only.");
+      const found = windowFor(name, agent, cwd, false);
+      if (found.blocked) throw new PackdeckError(found.blocked);
+      const written = windowFor(name, agent, cwd, true);
+      if (written.blocked) throw new PackdeckError(written.blocked);
     },
     async launchTerminalTest(
       input: TerminalLaunchRunInput,
@@ -3935,6 +3966,7 @@ export function openEngine(options: EngineOptions) {
         ...runOpts,
         targetInfo: resolved.targetInfo,
         inactiveHintForHarness: resolved.inactiveHintForHarness,
+        profileCommand: resolved.profileCommand,
         confirmed: input.confirmed,
         previewHash: input.previewHash,
         ...(input.harness !== undefined ? { harness: input.harness } : {}),
@@ -4159,7 +4191,7 @@ export function openEngine(options: EngineOptions) {
       // under the lock; one opened with its own homes keeps exactly those.
       let current: ApplyOptions = options;
       // Harness switches are put back first: they depend on nothing else here, so a later refusal cannot strand them.
-      const switched = scope.kind === "switched-off" ? [] : restoreSwitches(options.home, switchedAgents, run, baseHomes);
+      const switched = [...(scope.kind === "switched-off" ? [] : restoreSwitches(options.home, switchedAgents, run, baseHomes)), ...removeProfileFiles(options.home)];
       const cleaned = restored(() => restore(options.home, (settings) => {
         if (options.settingsRoots) {
           const base = options.settingsRoots(settings);
@@ -4480,6 +4512,18 @@ export function openEngine(options: EngineOptions) {
     }),
     addCustomSkillRoot: (...args: Parameters<typeof engine.addCustomSkillRoot>) => locked(() => engine.addCustomSkillRoot(...args)),
     removeCustomSkillRoot: (...args: Parameters<typeof engine.removeCustomSkillRoot>) => locked(() => engine.removeCustomSkillRoot(...args)),
+    prepareProfileTerminal: (...args: Parameters<typeof engine.prepareProfileTerminal>) => locked(() => engine.prepareProfileTerminal(...args)),
+    launchTerminalTest: async (...args: Parameters<typeof engine.launchTerminalTest>) => {
+      const [input, runOpts] = args;
+      if (input?.target?.kind === "profile" && input.confirmed) {
+        const preview = engine.previewTerminalLaunch(input, runOpts);
+        // Nothing is written for a launch that is about to be refused.
+        if (preview.canLaunch && preview.previewHash === input.previewHash) {
+          locked(() => engine.prepareProfileTerminal(preview.profile!.name, preview.harness.id, preview.cwd));
+        }
+      }
+      return engine.launchTerminalTest(...args);
+    },
     setSingleSkillSwitch: (...args: Parameters<typeof engine.setSingleSkillSwitch>) => locked(() => engine.setSingleSkillSwitch(...args)),
     setBatchLibrarySwitch: (...args: Parameters<typeof engine.setBatchLibrarySwitch>) => locked(() => engine.setBatchLibrarySwitch(...args)),
     setPackageRunners: (...args: Parameters<typeof engine.setPackageRunners>) => locked(() => engine.setPackageRunners(...args)),

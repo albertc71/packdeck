@@ -14,16 +14,19 @@ import {
   evaluateTerminalLaunchGate,
   formatCopyCommandWithCwd,
   formatShellCommand,
+  getTerminalHarnessSpec,
   MAX_COMMAND_CHARS,
   MAX_PROMPT_CHARS,
   normalizeTerminalHarnessId,
   pickDefaultTerminalHarness,
   PREVIEW_HASH_RE,
+  PROFILE_TERMINAL_HARNESS_IDS,
   quotePosixArg,
   quotePowerShellArg,
   TERMINAL_HARNESSES,
   type HarnessCliStatus,
   type NativeTerminalInfo,
+  type OutsideProfile,
   type TerminalEnvironment,
   type TerminalHarnessId,
   type TerminalLaunchPreview,
@@ -559,6 +562,8 @@ export function buildNativeTerminalSpawnPlan(
 
 export interface BuildPreviewOptions extends TerminalDetectOptions {
   targetInfo: TerminalTestTargetInfo;
+  // For a profile target: the command that loads that profile, built for the chosen agent and folder.
+  profileCommand?: (harness: TerminalHarnessId, cwd: string) => { argv: string[]; env: Array<[string, string]>; outside: OutsideProfile[]; blocked: string | null; notices: string[] };
   harness?: string;
   cwd?: string;
   prompt?: string;
@@ -570,7 +575,9 @@ export interface BuildPreviewOptions extends TerminalDetectOptions {
 export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalLaunchPreview {
   const platform = opts.platform ?? process.platform;
   const env = opts.env ?? process.env;
-  const terminalEnv = getTerminalEnvironment({ ...opts, env, platform });
+  const detected = getTerminalEnvironment({ ...opts, env, platform });
+  const offered: readonly string[] | null = opts.targetInfo.kind === "profile" ? PROFILE_TERMINAL_HARNESS_IDS : null;
+  const terminalEnv = offered ? { ...detected, harnesses: detected.harnesses.filter((item) => offered.includes(item.id)) } : detected;
 
   let selectedId: TerminalHarnessId;
   if (opts.harness !== undefined && opts.harness.trim() !== "") {
@@ -579,6 +586,9 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
       throw new PackdeckError(
         `Unknown harness CLI "${opts.harness}". Choose one of: grok, claude, codex, agy (antigravity), pi, copilot, kimi, opencode.`,
       );
+    }
+    if (offered && !offered.includes(normalized)) {
+      throw new PackdeckError(`Packdeck can open a profile in Claude Code or Codex, not in ${getTerminalHarnessSpec(normalized).label}.`);
     }
     selectedId = normalized;
   } else {
@@ -613,8 +623,10 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
     throw new PackdeckError(`Test prompt exceeds the ${MAX_PROMPT_CHARS} character limit.`);
   }
 
-  const argv = buildHarnessArgv(selectedId, rawPrompt);
-  const generatedCommand = formatShellCommand(argv, platform);
+  const window = opts.targetInfo.kind === "profile" ? opts.profileCommand!(selectedId, workspace.cwd) : null;
+  const harnessArgv = buildHarnessArgv(selectedId, rawPrompt);
+  const argv = window ? [...window.argv, ...harnessArgv.slice(1)] : harnessArgv;
+  const generatedCommand = formatShellCommand(argv, platform, window?.env);
   const commandCustomized = opts.command !== undefined && opts.command !== generatedCommand;
   const command = opts.command !== undefined ? opts.command : generatedCommand;
 
@@ -639,6 +651,8 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
   if (inactiveHint) {
     warnings.push(inactiveHint);
   }
+  warnings.push(...(window?.notices ?? []));
+  if (window?.blocked) warnings.push(window.blocked);
 
   const gate = evaluateTerminalLaunchGate({
     confirmed: true,
@@ -677,10 +691,11 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
     commandCustomized,
     argv,
     copyCommandWithCwd: formatCopyCommandWithCwd(command, workspace.cwd, platform),
-    canLaunch: gate.allowed,
-    launchUnavailableReason: gate.reason,
+    canLaunch: gate.allowed && !window?.blocked,
+    launchUnavailableReason: window?.blocked ?? gate.reason,
     warnings,
     previewHash,
+    ...(window ? { profile: { name: opts.targetInfo.name, outside: window.outside, blocked: window.blocked } } : {}),
   };
 }
 
@@ -713,6 +728,7 @@ export async function executeTerminalLaunch(opts: ExecuteLaunchOptions): Promise
     command: preview.command,
   });
 
+  if (preview.profile?.blocked) throw new PackdeckError(preview.profile.blocked);
   if (!gate.allowed || !preview.terminal) {
     throw new PackdeckError(gate.reason ?? "Terminal launch was refused.");
   }

@@ -775,6 +775,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.commands.toggleMany": ({ items }: { items: Array<{ expect?: string; id: string; enabled: boolean }> }) =>
       engine.toggleCommandsMany(items),
     "packdeck.terminal.preview": (input: TerminalLaunchPreviewInput) => engine.previewTerminalLaunch(input),
+    // Before a profile command is copied, the files it reads have to be there.
+    "packdeck.terminal.prepare": ({ name, harness, cwd }: { name: string; harness: string; cwd: string }) => {
+      if (typeof name !== "string" || typeof harness !== "string" || typeof cwd !== "string") throw new PackdeckError("packdeck.terminal.prepare needs a profile name, an agent and a folder");
+      return engine.prepareProfileTerminal(name, harness, cwd);
+    },
     "packdeck.terminal.launch": (input: TerminalLaunchRunInput) => {
       if (typeof input?.previewHash !== "string" || !PREVIEW_HASH_RE.test(input.previewHash)) {
         throw new PackdeckError("packdeck.terminal.launch requires the exact 64-character previewHash returned by packdeck.terminal.preview");

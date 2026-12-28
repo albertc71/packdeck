@@ -6816,6 +6816,59 @@ test("Test in terminal starts from a skill's row, its panel and a subagent's pan
   await page.locator('[data-focus-key="close-inspector"]').click();
 });
 
+// Intent: from a saved profile, a person opens Claude Code in their own terminal with that profile only, while every
+// other window keeps what is switched on now. The window says which profile it opened, names what loads from outside it,
+// and says why Grok Build is left out. Codex says what it needs first instead of opening without the profile.
+test("Open in terminal on a profile's page starts an agent with that profile and changes no agent settings", { skip: process.platform !== "linux" && "the launch is read from a Linux stand-in terminal", timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const bin = programFolder(root);
+  const workspace = path.join(root, "work");
+  fs.mkdirSync(workspace);
+  const launchLog = path.join(root, "terminal-launch.json");
+  Object.assign(env, standInTerminal(bin, launchLog));
+  const skill = path.join(root, "notes-pack", "skills", "release-notes");
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: release-notes\ndescription: Writes release notes.\n---\n\nWrite them.\n");
+  const engine = engineFromEnv(env);
+  const pack = engine.add(path.join(root, "notes-pack"), []);
+  engine.createProfile("Writing");
+  engine.addToProfile("Writing", pack.id);
+  const settings = [path.join(root, "claude", "settings.json"), path.join(root, "codex", "config.toml")];
+  const before = settings.map((file) => fs.readFileSync(file, "utf8"));
+
+  const { app, page } = await launch(root, env);
+  const dialog = page.locator('[data-testid="terminal-launch-dialog"]');
+  const submit = dialog.locator('[data-testid="terminal-launch-submit"]');
+  await openProfile(page, "Writing");
+  await chooseMenu(page, "More for this profile", "Open in terminal");
+  await dialog.locator('[data-testid="terminal-command-input"]').waitFor();
+  assert.deepEqual(await dialog.locator('[data-testid^="terminal-harness:"]').evaluateAll((items) => items.map((item) => item.getAttribute("data-testid"))), ["terminal-harness:claude", "terminal-harness:codex"]);
+  assert.match(await dialog.locator('[data-testid="terminal-profile-left-out"]').innerText(), /Grok Build is left out/);
+  await dialog.locator('[data-testid="terminal-cwd-input"]').fill(workspace);
+  await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[data-testid="terminal-command-input"]')?.value.startsWith("claude --settings ")
+    && !document.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')?.disabled);
+  assert.match(await dialog.locator('[data-testid="terminal-outside-profile"]').innerText(), /built-in skills/);
+  await submit.click();
+  assert.match(await dialog.locator('[data-testid="terminal-opened"]').innerText(), /^Opened Writing in Claude Code/);
+  for (let i = 0; i < 100 && !fs.existsSync(launchLog); i += 1) await delay(50);
+  const recorded = JSON.parse(fs.readFileSync(launchLog, "utf8")) as { argv: string[]; cwd: string };
+  assert.equal(recorded.cwd, workspace);
+  assert.ok(recorded.argv.some((word) => word.includes("claude --settings ") && word.includes('"pd-writing@packdeck":true')), recorded.argv.join("\n"));
+  await dialog.locator('[data-testid="terminal-opened-done"]').click();
+  await dialog.waitFor({ state: "detached" });
+
+  // Codex holds no copy of the profile's plugin until the profile has been on once.
+  await chooseMenu(page, "More for this profile", "Open in terminal");
+  await dialog.locator('[data-testid="terminal-harness:codex"]').click();
+  assert.match(await dialog.locator('[data-testid="terminal-profile-blocked"]').innerText(), /Turn Writing on once/);
+  assert.equal(await submit.isDisabled(), true);
+  assert.equal(await dialog.locator('[data-testid="terminal-copy-command"]').isDisabled(), true);
+  assert.equal(fs.existsSync(path.join(root, "codex", "pd-writing.config.toml")), false);
+  assert.deepEqual(settings.map((file) => fs.readFileSync(file, "utf8")), before);
+  await quit(t, app);
+});
+
 // Intent: Test in terminal finds fallback agents under a short login PATH on macOS and Linux.
 // Only Linux launches here: the macOS fallback launch test covers the shell line without opening a terminal window.
 test("Test in terminal detects ~/.local/bin and Homebrew fallback agents under a short login-shell PATH", { skip: windows && "POSIX fallback folders", timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {

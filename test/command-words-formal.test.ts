@@ -33,7 +33,7 @@ const FORMS: Record<string, [number, string?]> = {
   "plugins check": [1], "plugins apply": [1], "plugins stage": [1], "plugins history": [0], "plugins undo": [0],
   parts: [1], "parts allow": [1], "parts deny": [1],
   "setting single-skill-switch": [1], "setting withdraw-before-removal": [1], "setting package-runners": [1], "setting grok-dedupe": [1], "setting pack-updates": [1],
-  "launch-cmd": [1, "--list-harnesses --skill= --agent= --pack= --path= --harness= --cwd= --prompt= --command= --terminal= --launch --preview-hash="],
+  "launch-cmd": [1, "--list-harnesses --skill= --agent= --profile= --pack= --path= --harness= --cwd= --prompt= --command= --terminal= --launch --preview-hash="],
   "stage import": [1, "--entry= --source= --destination="], "stage folder": [1], "stage mix": [0, "--name= --profile="], "stage build": [0, "--text= --for= --kind="],
   inspect: [1], check: [1, "--review= --reply="], prompts: [1], confirm: [1], cancel: [1], validate: [1, "--draft= --folder="],
   request: [1, "--text= --fix --review= --route="], send: [1, "--agent= --route= --request= --destination= --text= --fix --review= --model="],
@@ -132,6 +132,9 @@ test("a line that names two things where the command reads one stops before it s
     ["read team-pack:alpha --pack other-pack --skill gamma", "read does not take team-pack:alpha with --pack"],
     ["launch-cmd --skill alpha beta", "launch-cmd does not take beta with --skill"],
     ["launch-cmd --agent reviewer --path skills/alpha", "launch-cmd does not take --path with --agent"],
+    // A profile is named once, by --profile alone.
+    ["launch-cmd --profile writing alpha", "launch-cmd does not take alpha with --profile"],
+    ["launch-cmd --profile writing --profile work", "launch-cmd does not take --profile with --profile"],
     [`hooks off ${hook.id} other`, "no hook found with id other"],
     [`agents off ${agent.id} other`, "no agent found with id other"],
   ];

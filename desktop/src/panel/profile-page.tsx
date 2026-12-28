@@ -2,7 +2,7 @@
 import * as React from "react"
 import { Popover } from "@base-ui/react/popover"
 
-import { ChevronLeftIcon, CopyIcon, DownloadIcon, EllipsisIcon, FolderIcon, LibraryIcon, PencilIcon, PlayIcon, PlusIcon, Trash2Icon, XIcon } from "@/components/icons"
+import { ChevronLeftIcon, CopyIcon, DownloadIcon, EllipsisIcon, FolderIcon, LibraryIcon, PencilIcon, PlayIcon, PlusIcon, TerminalIcon, Trash2Icon, XIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -103,6 +103,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
             <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("rename") }}><PencilIcon />Rename</DropdownMenuItem>
             <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("duplicate") }}><CopyIcon />Duplicate</DropdownMenuItem>
             <DropdownMenuItem className={MENU_ITEM} disabled={busy || (p.on && !othersOn)} onClick={() => actions.useProfile(p.name, true)}><PlayIcon />Use only this profile</DropdownMenuItem>
+            <DropdownMenuItem className={MENU_ITEM} disabled={busy || empty} onClick={() => actions.openTerminalTest({ kind: "profile", name: p.name })}><TerminalIcon />Open in terminal</DropdownMenuItem>
             <DropdownMenuItem className={MENU_ITEM} disabled={busy} data-focus-key="profiles-export" onClick={onExport}><DownloadIcon />Export</DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem className={MENU_ITEM} variant="destructive" disabled={busy} onClick={() => { set({ error: "" }); setAction("delete") }}><Trash2Icon />Delete</DropdownMenuItem>

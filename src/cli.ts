@@ -1423,6 +1423,11 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     const preview = engine.previewTerminalLaunch(input);
+    if (preview.profile) {
+      // The printed command reads files, so they are written now for it to run as copied.
+      if (preview.profile.blocked) throw new PackdeckError(preview.profile.blocked);
+      engine.prepareProfileTerminal(preview.profile.name, preview.harness.id, preview.cwd);
+    }
     if (asJson) emit(preview);
     else printTerminalLaunchPreview(preview);
     return;
@@ -1719,7 +1724,7 @@ const FORMS = new Map(Object.entries({
   "parts allow, parts deny": "<part-id>",
   "setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting pack-updates": "<on|off>",
   "setting grok-dedupe": "<smart-omission|disable-compat>",
-  "launch-cmd": "[name] --list-harnesses --skill= --agent= --pack= --path= --harness= --cwd= --prompt= --command= --terminal= --launch --preview-hash=",
+  "launch-cmd": "[name] --list-harnesses --skill= --agent= --profile= --pack= --path= --harness= --cwd= --prompt= --command= --terminal= --launch --preview-hash=",
   "stage import": "<link> --entry= --source= --destination=",
   "stage folder": "<folder>",
   "stage mix": "--name= --profile=",
@@ -1850,7 +1855,7 @@ const ONE_OF: Record<string, string[][]> = {
   "profile add": [["--skill", "--hook", "--agent", "--mcp", "--command", "--member"]],
   "profile remove": [["--skill", "--hook", "--agent", "--mcp", "--command", "--member"]],
   "profile import": [["--file", "<file>"]],
-  "launch-cmd": [["--skill", "--agent", "[name]"], ["--agent", "--path"]],
+  "launch-cmd": [["--skill", "--agent", "--profile", "[name]"], ["--agent", "--path"], ["--profile", "--pack"], ["--profile", "--path"]],
   "read": [["--pack", "[pack:skill]"]],
   "stage import": [["--source", "--entry"]],
   "hooks test": [["--event", "--preset"]],
@@ -2190,6 +2195,7 @@ interface ParsedLaunchCmdArgs {
   listHarnesses: boolean;
   skill?: string;
   agent?: string;
+  profile?: string;
   positional?: string;
   pack?: string;
   relativePath?: string;
@@ -2207,6 +2213,7 @@ function parseLaunchCmdArgs(argv: string[]): ParsedLaunchCmdArgs {
   let listHarnesses = false;
   let skill: string | undefined;
   let agent: string | undefined;
+  let profile: string | undefined;
   let pack: string | undefined;
   let relativePath: string | undefined;
   let harness: string | undefined;
@@ -2234,6 +2241,9 @@ function parseLaunchCmdArgs(argv: string[]): ParsedLaunchCmdArgs {
       i += 1;
     } else if (arg === "--agent") {
       agent = needVal(i, arg);
+      i += 1;
+    } else if (arg === "--profile") {
+      profile = needVal(i, arg);
       i += 1;
     } else if (arg === "--pack") {
       pack = needVal(i, arg);
@@ -2268,6 +2278,7 @@ function parseLaunchCmdArgs(argv: string[]): ParsedLaunchCmdArgs {
     listHarnesses,
     ...(skill !== undefined ? { skill } : {}),
     ...(agent !== undefined ? { agent } : {}),
+    ...(profile !== undefined ? { profile } : {}),
     ...(positionals[0] !== undefined ? { positional: positionals[0] } : {}),
     ...(pack !== undefined ? { pack } : {}),
     ...(relativePath !== undefined ? { relativePath } : {}),
@@ -2340,6 +2351,7 @@ function resolveCliLaunchTarget(
   engine: ReturnType<typeof engineFromEnv>,
   parsed: ParsedLaunchCmdArgs,
 ): TerminalTestTarget {
+  if (parsed.profile !== undefined) return { kind: "profile", name: parsed.profile };
   if (parsed.skill) {
     const matches = findSkillTargets(engine, parsed.skill, parsed.pack, parsed.relativePath);
     if (matches.length === 0) throw new PackdeckError(`no skill found: ${parsed.skill}`);
@@ -2357,7 +2369,7 @@ function resolveCliLaunchTarget(
     }
     return matches[0];
   }
-  const query = required(parsed.positional, "launch-cmd needs --skill <name>, --agent <id-or-name>, a target name, or --list-harnesses");
+  const query = required(parsed.positional, "launch-cmd needs --skill <name>, --agent <id-or-name>, --profile <name>, a target name, or --list-harnesses");
   const skills = findSkillTargets(engine, query, parsed.pack, parsed.relativePath);
   const agents = parsed.relativePath ? [] : findAgentTargets(engine, query, parsed.pack);
   if (skills.length === 1 && agents.length === 0) return skills[0];
@@ -2394,6 +2406,10 @@ function printTerminalLaunchPreview(preview: TerminalLaunchPreview): void {
   console.log(`Prompt:     ${visible(preview.prompt)}`);
   console.log(`Command:    ${visible(preview.command)}`);
   console.log(`Hash:       ${preview.previewHash}`);
+  if (preview.profile) {
+    console.log("Also loaded, from outside the profile:");
+    for (const { label, names } of preview.profile.outside) console.log(`  ${label}: ${visible(names.join(", "))}`);
+  }
   for (const warn of preview.warnings) {
     console.error(`warning: ${visible(warn)}`);
   }

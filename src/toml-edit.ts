@@ -424,7 +424,7 @@ function lexAfter(line: string, lex: Lex, strictStack?: string[]): Lex {
 
 type TableBlock = { header: string; start: number; headerEnd: number; end: number };
 
-function* tableBlocks(text: string): IterableIterator<TableBlock> {
+export function* tableBlocks(text: string): IterableIterator<TableBlock> {
   let block: Omit<TableBlock, "end"> | undefined;
   let lex: Lex = { quote: null, depth: 0 };
   let start = 0;
@@ -687,7 +687,7 @@ function decodeBasicString(body: string): string {
   });
 }
 
-function quoteToml(value: string, preferLiteral = true): string {
+export function quoteToml(value: string, preferLiteral = true): string {
   if (!value.isWellFormed()) throw new Error("Cannot write invalid Unicode to TOML");
   // Single-line literals cannot escape apostrophes or control characters. TOML allows a raw tab but, unlike JSON, not DEL.
   if (preferLiteral && !/['\u0000-\u0008\u000a-\u001f\u007f]/.test(value)) return `'${value}'`;
