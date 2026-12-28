@@ -20,7 +20,7 @@ import { isStrictDescendant } from "./quarantine.ts";
 import { capture, digest, isSettingsTarget, putBack, putBackSettings, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertCanAdd, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
-import type { ProfileOutcome } from "./apply.ts";
+import type { ProfileOutcome, undoNativeOwnership } from "./apply.ts";
 import { boundDigest, type Bound, type ShownChecks } from "./shown-checks.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import { switchClashes } from "./profile-preview-rule.ts";
@@ -850,7 +850,7 @@ export interface Host {
   grokCopies(): (source: string, to: string) => string;
   // A published Grok Build folder as it stands now, with the key its ownership record uses.
   grokCustody(dest: string): { key: string; custody: { identity: string; hash: string } | null; recorded: { identity: string; hash: string } | null };
-  undoOwnership(reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes" | "grokPlugins">;
+  undoOwnership(reverting: ReadonlySet<string>): ReturnType<typeof undoNativeOwnership>;
   safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
@@ -1342,6 +1342,7 @@ function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwners
   const state = copy === null ? { version: 1, files: {}, takeovers: [] } as StateFile : JSON.parse(fs.readFileSync(copy, "utf8")) as StateFile;
   const before = JSON.stringify(state);
   // What the saved journal says about a folder left out is older than what is in it.
+  native.restoreCopies(state);
   state.files = keepLeftOut(state.files, native.files);
   if (state.antigravityCopies) state.antigravityCopies = keepLeftOut(state.antigravityCopies, native.antigravityCopies);
   if (state.grokPlugins || Object.keys(native.grokPlugins ?? {}).length) state.grokPlugins = { ...keepLeftOut(state.grokPlugins, native.grokPlugins), ...native.grokPlugins };

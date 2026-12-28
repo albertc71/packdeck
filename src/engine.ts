@@ -876,7 +876,7 @@ export function openEngine(options: EngineOptions) {
     refreshUndoPlugins: (output, grokHooks) => refreshUndoPlugins(options.home, output, false, undefined, undoneHomes(), undefined, grokHooks),
     grokCopies: () => grokCopies(options.home, undoneHomes()),
     grokCustody: (dest) => grokCustodyOf(options.home, dest),
-    undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),
+    undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting, undoneHomes),
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, undoneHomes(), agent, file, text),
     confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
     undoTrouble: (removed, restored, profiles, existingQuarantine, existingSwitches) => {

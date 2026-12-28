@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
-import { buildApplyDedupePlan, cannotCheckPlugins, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
+import { buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
@@ -7358,7 +7358,7 @@ function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: stri
 
 // Restore keeps a previously verified record when it cannot inspect the cache. Undo must keep that same record
 // and its backup for retry; it never promotes a different or previously unverified copy.
-export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes" | "grokPlugins"> {
+export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>, undoneHomes: () => Homes) {
   const current = loadState(home);
   const files: StateFile["files"] = {};
   for (const [file, book] of Object.entries(current.files)) {
@@ -7419,7 +7419,9 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
   const gemini = (current.agentHomes?.gemini ?? []).filter((place) => mayHoldCopies(place, "antigravity"));
   const claude = (current.agentHomes?.claude ?? []).filter((place) => mayHoldCopies(place, "claude"));
   const grok = (current.agentHomes?.grok ?? []).filter((place) => isLeftOut(place) || Object.keys(grokPlugins).some((folder) => insideRoot(folder, [place])));
-  return { files, antigravityCopies, grokPlugins, ...(codex.length || gemini.length || claude.length || grok.length ? { agentHomes: { codex, gemini, claude, grok } } : {}) };
+  // Only after the plugin list is back do we know the homes to use for the restored journal.
+  const restoreCopies = (saved: StateFile) => rememberCopies(saved, copiesAfterUndo(home, undoneHomes(), saved.installedCopies, current.installedCopies));
+  return { files, antigravityCopies, grokPlugins, restoreCopies, ...(codex.length || gemini.length || claude.length || grok.length ? { agentHomes: { codex, gemini, claude, grok } } : {}) };
 }
 
 const CODEX_MARKETPLACE = "[marketplaces.packdeck]";

@@ -784,6 +784,37 @@ const dailyOn = [{ op: "switch", id: "profile:Daily", enabled: true }];
 // The folder of each agent a profile is turned on in.
 const profileFolders = [".claude", ".codex", ".gemini", ".grok"];
 
+// README.md: while a folder is left out, a plugin goes by the last switch that could read it. Undo lost that record
+// for the first set, or brought back a copy since removed or switched off in settings outside the copy's own folder.
+test("Undo keeps the last readable copies and settings for the next profile switch beside a closed or emptied folder", { skip }, (t) => {
+  for (const deny of [denyRead, dropOut]) for (const first of [true, false]) {
+    const { home, engine, skill, write } = agentFolders(t);
+    skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+    const own = ".codex/skills/deploy-checks";
+    const shared = ".agents/skills/house-style";
+    for (const folder of [own, shared]) write(`team/skills/${path.basename(folder)}/SKILL.md`, fs.readFileSync(path.join(home, folder, "SKILL.md"), "utf8"));
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+    const plugin = path.join(home, ".packdeck/generated/marketplace/plugins/pd-daily");
+    const given = () => [own, shared].map((folder) => ["skills", "codex-skills"].filter((dir) => fs.existsSync(path.join(plugin, dir, path.basename(folder), "SKILL.md"))).length);
+    if (!first) {
+      engine.off("Daily");
+      assert.deepEqual(given(), [0, 0]);
+      fs.rmSync(path.join(home, own), { recursive: true });
+      fs.appendFileSync(path.join(home, ".codex/config.toml"), `\n[[skills.config]]\npath = ${JSON.stringify(path.join(home, shared, "SKILL.md"))}\nenabled = false\n`);
+    }
+    applySet(engine, dailyOn);
+    const expected = first ? [0, 0] : [1, 1];
+    assert.deepEqual(given(), expected, "with Codex's folder open");
+    closed([path.join(home, ".codex")], () => {
+      engine.plugins.undo();
+      engine.on("Daily");
+      assert.ok(fs.existsSync(path.join(plugin, "skills/sprint-notes/SKILL.md")));
+      assert.deepEqual(given(), expected, `after Undo with Codex's folder ${deny === dropOut ? "emptied" : "closed"}`);
+    }, deny);
+  }
+});
+
 // What Packdeck wrote in a folder is on record only since the set Undo takes back, and the record Undo puts back is older.
 // Each folder is closed in turn, before any other change.
 test("Undo of the sets that first wrote in a folder closed since keeps what they wrote there on record, so Restore still takes it out", { skip }, (t) => {
@@ -1000,6 +1031,41 @@ test("packdeck parts allow finds a pack's hook beside a closed folder and asks f
   closed([path.join(home, ".claude")], () => {
     assert.deepEqual(packdeck(home, "parts", "allow", id), { status: 1, stdout: "", stderr: "parts allow asks you in a terminal; run it yourself, not from a script or an agent" });
   });
+});
+
+// README.md: --harness never changes a hook for an unnamed agent. Grok Build was missing from the list of readers
+// precisely when Packdeck could not tell whether it also read the hook.
+test("packdeck hooks with --harness refuses a change Grok Build may also read while its folder is closed or emptied", { skip }, (t) => {
+  for (const deny of [denyRead, dropOut]) {
+    const { home, engine } = profilesOff(t);
+    engine.on("Daily");
+    const at = path.join(home, ".grok");
+    fs.mkdirSync(path.join(home, ".cursor/hooks"));
+    fs.writeFileSync(path.join(home, ".cursor/hooks/audit.sh"), "#!/bin/sh\ngit diff --check\n");
+    const hooks = JSON.parse(packdeck(home, "hooks", "list", "--json").stdout) as Array<{ id: string; command?: string }>;
+    const id = (command: string) => hooks.find((hook) => hook.command === command)!.id;
+    const groups = { claude: [id("npm run lint")], cursor: [id("npm run format"), id(path.join(home, ".cursor/hooks/audit.sh"))] };
+    closed([at], () => {
+      for (const [harness, ids] of Object.entries(groups)) {
+        for (const action of ["off", "on"]) {
+          const before = filesOf(home, [".grok"]);
+          const named = (what: string) => packdeck(home, "hooks", what, ...ids, "--harness", harness);
+          const refusal = named(action);
+          assert.equal(refusal.status, 1, refusal.stderr);
+          assert.ok(refusal.stderr.includes(at) && ids.every((id) => refusal.stderr.includes(id)), refusal.stderr);
+          assert.deepEqual(filesOf(home, [".grok"]), before);
+          const noop = named(action === "on" ? "off" : "on");
+          assert.equal(noop.status, 0, noop.stderr);
+          assert.deepEqual(filesOf(home, [".grok"]), before);
+          const all = packdeck(home, "hooks", action, ...ids);
+          assert.equal(all.status, 0, all.stderr);
+          assert.notDeepEqual(filesOf(home, [".grok"]), before);
+        }
+      }
+      const toggle = createPanelRequests(engine)["packdeck.hooks.toggle"];
+      for (const enabled of [false, true]) assert.ok(toggle({ id: hookId(engine, "npm run lint"), harness: "claude", enabled }).changed);
+    }, deny);
+  }
 });
 
 // Intent: the maintainer's ruling for a command that names several skills, one of them kept off by a closed folder. It

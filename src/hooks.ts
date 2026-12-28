@@ -4873,26 +4873,36 @@ function sameReaders(readers: readonly HarnessId[], confirmed?: readonly Harness
   return seen.size === expected.size && [...expected].every((agent) => seen.has(agent));
 }
 
-// Which agents currently read the same file or folder as this hook when switching it for harness would affect another
-// agent too, or null when the switch affects harness alone or changes nothing. Looked up live: a saved record only
-// names readers from when the hook was switched off, and a link can lead another agent to the same file. An agent's
-// own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent alone.
-function sharedHookReaders(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): HarnessId[] | null {
+// The readers of this hook's file or folder, or null when the switch changes nothing or holds for harness alone. Looked up
+// live: a saved record only names readers from when the hook was switched off, and a link can lead another agent to the
+// same file. An agent's own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent
+// alone.
+function hookFileReaders(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): HookReaders[] | null {
   const state = hook.states.find((item) => item.harness === harness);
   if (!state || (state.mode !== "stash" && state.mode !== "quarantine")) return null;
   if (enabled !== Boolean(hook.stashed || hook.quarantined)) return null;
   const hookFolder = sameSpelling(linkPlaces(path.dirname(hook.sourceFile)).at(-1)!);
   const place = path.join(hookFolder, sameSpelling(path.basename(hook.sourceFile)));
-  const agents = [...new Set(readBy.filter(({ places, folder }) => {
+  return readBy.filter(({ places, folder }) => {
     return (folder !== undefined && sameSpelling(folder) === hookFolder) || places.some((at) => insideRoot(sameSpelling(at), [place]));
-  }).flatMap(({ agents }) => agents))];
+  });
+}
+
+// Which agents the app must name before it switches this hook for harness, or null when no other agent reads it.
+function sharedHookReaders(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): HarnessId[] | null {
+  const agents = [...new Set((hookFileReaders(readBy, hook, enabled, harness) ?? []).flatMap(({ agents }) => agents))];
   return agents.every((agent) => agent === harness) ? null : agents;
 }
 
-function sharedHookHarness(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): string | null {
-  const agents = sharedHookReaders(readBy, hook, enabled, harness);
-  if (!agents) return null;
-  return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.length === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
+function sharedHookHarness(homes: Homes, readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): string | null {
+  const matching = hookFileReaders(readBy, hook, enabled, harness);
+  if (!matching) return null;
+  // Grok Build drops out of the scan when its settings are left out, not necessarily out of the hook's readers.
+  const grok = leftOutSwitch(homes, hook.id, "grok");
+  if (grok) return `${couldNotOpen(grok)}, so it cannot tell whether the ${agentName("grok")} also reads hook ${hook.id}`;
+  const agents = new Set(matching.flatMap(({ agents }) => agents));
+  if ([...agents].every((agent) => agent === harness)) return null;
+  return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.size === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
 }
 
 function linksIn(folder: string): string[] {
@@ -5389,7 +5399,7 @@ function switchHook(
   if (harness && mode) {
     const readBy = hookReaders(options.homes, home);
     if (mode === "named") {
-      const shared = sharedHookHarness(readBy, hook, enabled, harness);
+      const shared = sharedHookHarness(options.homes, readBy, hook, enabled, harness);
       if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
     } else {
       const readers = sharedHookReaders(readBy, hook, enabled, harness);
@@ -5770,7 +5780,7 @@ export function switchNamedHooks(
         if (enabled ? on : state.status === "off-external" || state.status === "off-packdeck") continue;
         throw new PackdeckError(state.detail ?? "Packdeck cannot switch it");
       }
-      const shared = harness && sharedHookHarness(readBy, hook, enabled, harness);
+      const shared = harness && sharedHookHarness(options.homes, readBy, hook, enabled, harness);
       if (shared) {
         reasons.push(shared);
         continue;
