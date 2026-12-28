@@ -74,8 +74,8 @@ export const isLeftOut = (target: string): boolean => leftOut.length > 0 && insi
 // The folder left out that holds target, for a message that has to name it.
 export const leftOutAt = (target: string): ClosedFolder | undefined => leftOut.find((folder) => insideClosed([folder], target));
 
-// For whatever puts something of the person's back at target. A closed folder refuses that by itself, but the folder that
-// stands in for one that is gone, or an emptied one, would take it, and hide it once the agent's own is back.
+// For whatever writes at target itself, such as something of the person's it puts back. A closed folder refuses that, but
+// the folder that stands in for one that is gone, or an emptied one, would take it, and hide it once the agent's own is back.
 export function refuseLeftOut(target: string): void {
   const folder = leftOutAt(target);
   if (folder) throw new Error(couldNotOpen(folder));

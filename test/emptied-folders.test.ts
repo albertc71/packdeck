@@ -209,8 +209,8 @@ test("a tool server translated into a folder that was then emptied is taken out 
   assert.deepEqual([...agentFiles(home)].filter(([file]) => file.startsWith(".codex/")), [...original].filter(([file]) => file.startsWith(".codex/")));
 });
 
-// A finding of the review of this change: a translation still made a settings file in the emptied folder, which then no
-// longer read as emptied, so the next switch or Restore lost the record of what is in the real one.
+// A settings file made in the emptied folder would stop it reading as emptied, and the next switch or Restore would then
+// lose the record of what is in the real one.
 test("a tool server translated for every agent is not written in an emptied folder, which the preview names, and Restore leaves nothing behind once its files are back", (t) => {
   const targets: Record<string, string[]> = { ".claude": ["claude"], ".codex": ["codex"], ".grok": ["grok"], ".gemini": ["antigravity", "gemini-cli"], ".config/opencode": ["opencode"] };
   const all = Object.values(targets).flat().sort();
@@ -233,6 +233,29 @@ test("a tool server translated for every agent is not written in an emptied fold
     assert.deepEqual(own(restored), own(original), folder);
     assert.deepEqual([...restored].filter(([, text]) => text.includes(linearUrl)), [], `the server is gone from the other agents beside ${folder}`);
   }
+});
+
+// With every profile off Ask writes the one Codex setting itself, not through a profile's switch, so it has to refuse for
+// the same reason. Codex alone reads ~/.agents/skills once the other agents that do are switched off.
+test("a skill Ask offers to switch off is refused by name while Codex's folder is emptied, and Restore leaves nothing behind once its files are back", async (t) => {
+  const { home, homes, engine: first, original, snapshot } = prepared(t, false);
+  first.toggleMcpServer(snapshot().mcpServers.find((server) => server.name === "docs")!.id, false);
+  first.plugins.apply({ operations: ["grok", "pi"].map((id) => ({ op: "switch", id: `agent:${id}`, enabled: false })) });
+  const engine = openEngine({ home: homes.packdeck, homes: defaultHomes(home), allowRoots: [home], registerWithCli: false, accountsHome: scratchFolder(t, "packdeck-accounts-") });
+  const at = path.join(home, ".codex");
+  const question = { conversation: null, text: "Which of my skills can go?", library: true };
+  const request = await engine.converseRequest(question);
+  const skill = request.targets.find((target) => target.name === "house-style")!.id;
+  const answer = await engine.converseReply({ ...question, sha256: request.sha256, reply: { answer: "You can switch this one off.", suggestions: [{ action: "switch-off", skill }] } });
+  const putBack = dropOut(at);
+  const pressed = await engine.converseSuggestion({ conversation: answer.id, message: 1, suggestion: skill, decision: "switch-off" });
+  assert.deepEqual(fs.readdirSync(at), []);
+  assert.equal(pressed.applied, undefined);
+  assert.ok(pressed.warning?.endsWith(`Packdeck found ${at} empty`), pressed.warning);
+  assert.equal(saidEmpty(engine.on("Daily").effects).length, 1);
+  putBack();
+  engine.restore();
+  assert.deepEqual(agentFiles(home), original);
 });
 
 test("a tool server is translated into an empty folder Packdeck has nothing in on record", (t) => {
