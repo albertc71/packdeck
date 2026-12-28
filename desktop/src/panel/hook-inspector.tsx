@@ -141,7 +141,8 @@ export function HookInspector({ hookId }: { hookId: string }) {
   // Antigravity.
   const same = [hook.id, ...(hook.duplicateStatus.hookIds ?? [])]
   const packCopies = hooks.filter((item) => item.storage === "library-part" && same.includes(item.id) && item.duplicateStatus.status === "active-duplicate")
-  const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && hook.duplicateStatus.status !== "standby-duplicate" && (packCopies.length === 0 || packCopies.some(({ id, duplicateStatus }) =>
+  const antigravityOnly = hook.duplicateStatus.status === "active-duplicate" && hook.duplicateStatus.harnesses?.every((id) => id === "antigravity")
+  const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && hook.duplicateStatus.status !== "standby-duplicate" && (packCopies.length === 0 ? !antigravityOnly : packCopies.some(({ id, duplicateStatus }) =>
     dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness)) ||
     dedupe?.activeDuplicates.some((pair) => pair.standbyPartId === id && duplicateStatus.harnesses?.includes(pair.harness))))
 

@@ -1615,12 +1615,18 @@ function extractHooksFromObject(
   }
 }
 
-// A fallback cannot run beside the matching direct start. Stripping its guard for comparison would mark the
-// settings hook as running twice even after Codex installed the replacement.
-export function pluginHookIdentities(declared: Record<string, unknown>, file: string, pluginRoot: string): CanonicalIdentity[] {
+export function enabledAntigravityGroup(group: unknown): group is Record<string, unknown> {
+  return !!group && typeof group === "object" && !Array.isArray(group) && (group as Record<string, unknown>).enabled !== false;
+}
+
+// Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
+export function pluginHooks(
+  declared: Record<string, unknown>, file: string, pluginRoot: string, harness: CopyHarness, slug: string, anyLauncher = false,
+): DedupeItem[] {
   const items: DedupeItem[] = [];
-  extractHooksFromObject(declared, "", file, items, path.dirname(file), undefined, pluginRoot, true, true);
-  return items.filter((item) => !item.asksFirst).map(({ identity }) => identity);
+  const maps = harness === "antigravity" ? Object.values(declared).filter(enabledAntigravityGroup) : [declared.hooks];
+  for (const hooks of maps) extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
+  return items;
 }
 
 type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; file: string; fileName?: string };
@@ -1986,10 +1992,8 @@ function extractAntigravityHooksFromObject(
     extractHooksFromObject(obj, rootId, filePath, items, baseDir, hookHome);
     return;
   }
-  for (const [groupName, rawGroup] of Object.entries(obj)) {
-    if (!rawGroup || typeof rawGroup !== "object" || Array.isArray(rawGroup)) continue;
-    const group = rawGroup as Record<string, unknown>;
-    if (group.enabled === false) continue;
+  for (const [groupName, group] of Object.entries(obj)) {
+    if (!enabledAntigravityGroup(group)) continue;
     const before = items.length;
     extractHooksFromObject({ hooks: group }, rootId, filePath, items, baseDir, hookHome);
     for (let i = before; i < items.length; i++) {
@@ -2903,6 +2907,11 @@ function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]):
   }
 }
 
+export function antigravityPluginEnabled(plugins: unknown, slug: string): boolean {
+  const setting = (plugins as Record<string, unknown> | undefined)?.[slug];
+  return setting !== false && (setting as { enabled?: unknown } | undefined)?.enabled !== false;
+}
+
 // The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it
 // installed, which falls behind Packdeck's own when an install fails, so its copy counts wherever it holds one. Grok Build
 // loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
@@ -2921,14 +2930,12 @@ export function loadedPlugins(
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
   const config = path.join(homes.gemini, "config.json");
-  const agyConfig = readingLibrary() ? readJsonSettings(config) : readJsonSafe(config, [], "antigravity", homes.userHome ?? "");
-  const agySettings = (agyConfig?.plugins ?? {}) as Record<string, unknown>;
-  const agyDisabled = (slug: string) => agySettings[slug] === false || (agySettings[slug] as { enabled?: unknown } | undefined)?.enabled === false;
+  const agySettings = (readingLibrary() ? readJsonSettings(config) : readJsonSafe(config, [], "antigravity", homes.userHome ?? ""))?.plugins;
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const places: Record<CopyHarness, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
     claude: { root: generated, loads: (_, on) => on },
     codex: { root: generated, loads: (_, on) => on },
-    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && !agyDisabled(slug) },
+    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agySettings, slug) },
     grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
   };
   const plugins = COPY_HARNESSES
@@ -3007,38 +3014,13 @@ function scanPublishedPluginForHarness(
   }
 
   // 2. Published hooks for this harness.
-  if (harness === "antigravity") {
-    const agyHooksFile = path.join(pluginDir, "hooks.json");
-    const parsed = readJsonSafe(agyHooksFile, warnings, harness);
-    if (parsed) {
-      const before = items.length;
-      for (const value of Object.values(parsed)) {
-        if (value && typeof value === "object" && !Array.isArray(value)) {
-          extractHooksFromObject({ hooks: value }, `published:${slug}`, agyHooksFile, items, pluginDir, undefined, pluginDir);
-        }
-      }
-      for (let i = before; i < items.length; i++) {
-        items[i].sourceKind = "profile";
-        items[i].profileName = profile.name;
-        items[i].slug = slug;
-        items[i].targetHarnesses = [harness];
-      }
-    }
-  } else {
-    const hooksRel = harness === "codex" && typeof manifest?.hooks === "string"
-      ? manifest.hooks
-      : "hooks/hooks.json";
-    const hooksFile = path.resolve(pluginDir, hooksRel);
-    const parsed = readJsonSafe(hooksFile, warnings, harness);
-    if (parsed) {
-      const before = items.length;
-      extractHooksFromObject(parsed, `published:${slug}`, hooksFile, items, path.dirname(hooksFile), undefined, pluginDir);
-      for (let i = before; i < items.length; i++) {
-        items[i].sourceKind = "profile";
-        items[i].profileName = profile.name;
-        items[i].slug = slug;
-        items[i].targetHarnesses = [harness];
-      }
+  const hooksRel = harness === "antigravity" ? "hooks.json"
+    : harness === "codex" && typeof manifest?.hooks === "string" ? manifest.hooks : "hooks/hooks.json";
+  const hooksFile = path.resolve(pluginDir, hooksRel);
+  const parsed = readJsonSafe(hooksFile, warnings, harness);
+  if (parsed) {
+    for (const hook of pluginHooks(parsed, hooksFile, pluginDir, harness, slug)) {
+      items.push({ ...hook, sourceKind: "profile", profileName: profile.name, slug, targetHarnesses: [harness] });
     }
   }
 
