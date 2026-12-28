@@ -15,7 +15,7 @@ import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } f
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
 import { expandV6 } from "./net-guard.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from "./paths.ts";
-import { packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { CODEX_EVENTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { removeTree } from "./remove-tree.ts";
 import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, StopNotConfirmed } from "./store.ts";
 import { parseTomlHooks } from "./toml-edit.ts";
@@ -457,6 +457,10 @@ function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undef
     if (norm === "stop" || norm === "sessionend") return "Stop";
     return rawEvent?.trim() || "PreToolUse";
   }
+  if (dialect === "codex") {
+    const event = [...CODEX_EVENTS].find((name) => normalizeHookEvent(name) === norm);
+    if (event) return event;
+  }
   const map: Record<string, string> = {
     pretooluse: "PreToolUse",
     posttooluse: "PostToolUse",
@@ -719,6 +723,52 @@ export function buildHookStdinPreset(
   };
   const labelPrefix = dialect === "grok" ? agentName("grok") : dialect === "codex" ? "Codex" : "Claude Code";
 
+  if (dialect === "codex") {
+    // The fields https://learn.chatgpt.com/docs/hooks lists for these events. It gives permission_mode to Interrupt but
+    // not to model requests. Codex adds agent_id and agent_type to a model request only from a subagent's thread, and
+    // this sample stands for the main thread. The page leaves token_usage's members to Codex's generated schemas.
+    const turn = { ...common, model: "gpt-6.1-terra", turn_id: "packdeck-test-turn" };
+    if (canonicalEvent === "PreModelRequest") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${labelPrefix} PreModelRequest`,
+        description: `Before ${labelPrefix} sends a model request, including each retry`,
+        payload: turn,
+      };
+    }
+    if (canonicalEvent === "PostModelRequest") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${labelPrefix} PostModelRequest`,
+        description: `After a ${labelPrefix} model request completes, fails or is cancelled`,
+        payload: {
+          ...turn,
+          status: "completed",
+          error: null,
+          token_usage: {
+            input_tokens: 24763,
+            cached_input_tokens: 24448,
+            cache_write_input_tokens: 0,
+            output_tokens: 122,
+            reasoning_output_tokens: 64,
+            total_tokens: 24885,
+          },
+        },
+      };
+    }
+    if (canonicalEvent === "Interrupt") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${labelPrefix} Interrupt`,
+        description: `When a running ${labelPrefix} turn is interrupted`,
+        payload: { ...turn, permission_mode: "default" },
+      };
+    }
+  }
+
   if (canonicalEvent === "PostToolUse") {
     return {
       dialect,
@@ -879,19 +929,7 @@ const DIALECT_PRESET_EVENTS: Record<HookDialect, string[]> = {
     "PostInvocation",
     "Stop",
   ],
-  codex: [
-    "PreToolUse",
-    "PostToolUse",
-    "PermissionRequest",
-    "UserPromptSubmit",
-    "SessionStart",
-    "SessionEnd",
-    "Stop",
-    "PreCompact",
-    "PostCompact",
-    "SubagentStart",
-    "SubagentStop",
-  ],
+  codex: [...CODEX_EVENTS],
   cursor: [
     "beforeShellExecution",
     "afterShellExecution",
