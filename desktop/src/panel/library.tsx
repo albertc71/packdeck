@@ -138,7 +138,8 @@ export function Library() {
 
   return (
     <div className="skills-hub flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="shrink-0 overflow-hidden [scrollbar-gutter:stable]">
+      {/* The filters and unread notices can fill a short window. Keep room for the results or their Refresh action. */}
+      <div className="max-h-[calc(100%-var(--bottom-bar,0px)-10rem)] shrink-0 overflow-y-auto [scrollbar-gutter:stable]">
         <div className="mx-auto w-full max-w-[900px] px-8 pt-[26px] pb-3 max-[700px]:pr-4">
           <div className="flex items-center gap-2">
             <ScreenHeading className="mr-auto text-2xl">Library</ScreenHeading>
