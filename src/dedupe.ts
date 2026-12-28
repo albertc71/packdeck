@@ -13,7 +13,7 @@ import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, askedProgram, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, askedProgram, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
@@ -1814,6 +1814,13 @@ function canStart(file: string): boolean {
   }
 }
 
+// Packdeck pins the program a plugin's script starts through, even one outside the list of known interpreters. Only where
+// the script's first line agrees with that program does a direct start of the script run the same.
+function firstLineGives(program: string, bytes: Buffer | undefined): boolean {
+  const name = firstLineProgram(bytes);
+  return name !== null && (name === path.basename(program) || (path.isAbsolute(name) && normalizeProgramPath(name) === normalizeProgramPath(program)));
+}
+
 // What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report
 // agree; anyLauncher is for the list alone, which counts one script as one hook whichever program starts it.
 export function writtenHookIdentity(
@@ -1843,8 +1850,6 @@ export function writtenHookIdentity(
     hook.argv,
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
-  // Packdeck pins the program a script starts through, even one outside the list of known interpreters. Only a plugin's
-  // own script whose first line agrees with that program can be read as a direct start this way.
   if (options?.within && hook.hookType === "command" && !hook.argv && script?.launcher.length !== 0 && process.platform !== "win32") {
     const [program, file, ...argv] = splitShellWords(target, { posixBlanks: true });
     // Only Antigravity's copy names its script from the plugin's folder, where its hooks.json stands. The others keep
@@ -1852,8 +1857,7 @@ export function writtenHookIdentity(
     const from = baseDir === options.within ? baseDir : null;
     if (program && file && path.isAbsolute(program) && (from !== null || path.isAbsolute(file))) {
       const bytes = script?.bytes ?? resolveLocalScriptBytesFromTokens([file], from, options.within)?.bytes;
-      const name = firstLineProgram(bytes);
-      if (name && (name === path.basename(program) || (path.isAbsolute(name) && normalizeProgramPath(name) === normalizeProgramPath(program)))) {
+      if (firstLineGives(program, bytes)) {
         const direct = comparableHookIdentity(hook.event, hook.matcher, hook.hookType, target, null, bytes, argv.join(" "), argv, null, options.anyLauncher ? null : []);
         if (options.anyLauncher) return direct;
         identity.startedDirectly = direct.sha256;
@@ -2549,9 +2553,10 @@ export function buildProfileItems(
             scriptArgs = scriptArgv.join(" ");
             scriptLauncher = normalizeLauncher([hook.program ?? hook.launch[0]]);
           }
-          // A pack can also start its script through a program that is not a known interpreter, such as ruby.
-          const [, file = "", ...argv] = hook.launch ?? [];
-          const started = scriptBytes ? { bytes: scriptBytes, argv: scriptArgv } : { bytes: hook.support.get(file.replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\//, "")), argv };
+          // The program Packdeck writes before the pack's own script, whether the pack names it or its first line does.
+          const [pinned, [file = "", ...argv]] = hook.runWith ? [hook.runWith[0], hook.launch ?? []] : [hook.program, hook.launch?.slice(1) ?? []];
+          const startedBytes = file.startsWith(`${ROOT_WORD}/`) ? hook.support.get(path.posix.normalize(file.slice(ROOT_WORD.length).replace(/^\/+/, ""))) : undefined;
+          const startsDirectly = pinned !== null && firstLineGives(pinned, startedBytes);
           const addHookItem = (
             id: string,
             entry: { entry: Record<string, unknown>; matcher?: string } | null,
@@ -2580,7 +2585,7 @@ export function buildProfileItems(
             const normEvent = normalizeHookEvent(hook.event ?? "");
             const normMatcher = matcher.trim();
             const normTarget = target.trim();
-            const startedDirectly = started.bytes ? comparableHookIdentity(hook.event ?? "", matcher, hookType, target, null, started.bytes, "", started.argv, null, []).sha256 : undefined;
+            const startedDirectly = startsDirectly ? comparableHookIdentity(hook.event ?? "", matcher, hookType, target, null, startedBytes, "", argv, null, []).sha256 : undefined;
             const program = ask ? askedProgram(hook) : null;
             const inCodex = program ? targetEntry(hook, "codex") : null;
             const codexCommand = inCodex && !("reason" in inCodex) ? String(inCodex.entry.command) : undefined;
@@ -3338,9 +3343,10 @@ export function runDedupeCheck(
         const { startedDirectly } = pub.identity;
         const matches = (item: DedupeItem) => sameContentIn(copyHarness, item, pub) || item.id === standby?.coveredBy ||
           (startedDirectly !== undefined && !pub.asksFirst && identityIn(copyHarness, item).sha256 === startedDirectly);
-        // Regenerating the plugin writes the same start again unless the pack's hook now stands by or is no longer written.
-        const writtenAgain = startedDirectly !== undefined && !standby &&
-          selection.emittedProfileItems.some(({ slug, identity }) => slug === pub.slug && identity.startedDirectly === startedDirectly);
+        // Regenerating the plugin writes the same start again unless the pack's hook will stand by or is no longer written.
+        const writtenAgain = startedDirectly !== undefined && !standby && selection.emittedProfileItems.some((item) =>
+          item.slug === pub.slug && item.identity.startedDirectly === startedDirectly &&
+          !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId));
         const rootMatch = selection.activeItems.find(
           (active) => active.kind === pub.kind && (sameRealPath(active.identity.realPath, pub.identity.realPath) || matches(active)),
         );

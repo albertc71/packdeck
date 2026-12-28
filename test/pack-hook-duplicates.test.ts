@@ -2490,3 +2490,41 @@ test("a script a pack's skill starts through a program is listed for Claude Code
   panel["packdeck.dedupe"]({ fix: true });
   assert.deepEqual(listed(), [["claude", true]]);
 });
+
+// Intent: the report names --fix exactly where --fix ends the pair, also for the copy Codex keeps from before a pack was
+// updated: what is written next decides, not the old copy. It said both stay where the update starts the same script
+// through another program, or moves it so that the new copy stands by.
+test("after a pack is updated, packdeck dedupe names --fix for the copy Codex kept exactly where the new copy no longer runs beside the settings hook", DIRECT, (t) => {
+  const updates: Record<string, { command: string; moved?: true; condition?: true; ends: boolean }> = {
+    "another program than the first line's": { command: `sh "${ROOT}/check" --strict`, ends: true },
+    "the script in another folder": { command: `"${ROOT}/scripts/check" --strict`, moved: true, ends: true },
+    // The new copy does not stand by for a hook that may stay silent.
+    "the script in another folder, beside a hook with a condition": { command: `"${ROOT}/scripts/check" --strict`, moved: true, condition: true, ends: false },
+    "the first line's program, named by the pack": { command: `node "${ROOT}/check" --strict`, ends: false },
+    "another argument": { command: `"${ROOT}/check" --loose`, ends: true },
+  };
+  for (const [name, { command, moved, condition, ends }] of Object.entries(updates)) {
+    const { homes, plugin, panel, add, allowAll, profileOn, list } = open(t, SPACED), text = "#!/usr/bin/env node\nexit\n";
+    const inCodex = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", "local");
+    const install = () => {
+      fs.rmSync(inCodex, { recursive: true, force: true });
+      fs.cpSync(plugin, inCodex, { recursive: true });
+    };
+    write(path.join(homes.userHome!, "check"), text);
+    add("guard", [{ matcher: "Bash", command: `"${ROOT}/check" --strict` }], { check: text });
+    allowAll();
+    profileOn();
+    install();
+    // Written after the copy, which would stand by for it otherwise.
+    write(path.join(homes.codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "~/check --strict", ...(condition ? { if: "Bash(git *)" } : {}) }] }] } }));
+    const files = list("library")[0].pluginRoot!;
+    write(path.join(files, "hooks", "hooks.json"), declared([{ matcher: "Bash", command }]));
+    if (moved) write(path.join(files, "scripts", "check"), text);
+    allowAll();
+    const said = () => panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, detail }) => [harness, /; run packdeck dedupe --fix/.test(detail), /; Packdeck leaves both in place$/.test(detail)]);
+    assert.deepEqual(said(), [["codex", ends, !ends]], `${name}, before --fix`);
+    panel["packdeck.dedupe"]({ fix: true });
+    install();
+    assert.deepEqual(said(), ends ? [] : [["codex", false, true]], `${name}, after --fix`);
+  }
+});
