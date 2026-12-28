@@ -1663,12 +1663,9 @@ export function antigravityRuns(event: string): boolean {
   return ANTIGRAVITY_RUNS.has(event.toLowerCase());
 }
 
-// Codex 0.180.0 lists a hook in its hooks.json only on these events and only as spelled here, and ignores any other.
-// CODEX_EVENTS is only what Packdeck writes.
-const CODEX_RUNS = new Set([...CODEX_EVENTS, "PreModelRequest", "PostModelRequest", "Interrupt"]);
-
+// Codex 0.180.0 lists a hook in its hooks.json only on one of its own events, spelled exactly so, and ignores any other.
 export function codexRuns(event: string): boolean {
-  return CODEX_RUNS.has(event);
+  return CODEX_EVENTS.has(event);
 }
 
 function runHooks(group: object, runs: (event: string) => boolean): Record<string, unknown> {
