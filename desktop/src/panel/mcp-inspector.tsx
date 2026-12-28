@@ -3,7 +3,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { ShieldAlertIcon } from "@/components/icons"
+import { CopyIcon, ShieldAlertIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 
@@ -13,7 +13,7 @@ import { canAddMcpToProfile, canApproveMcp, canDenyMcp, entityStateLabel, mcpCan
 import { serverLine } from "./library-model"
 import { buildMcpConnectionGuidance, CONNECTION_NOT_CHECKED_LABEL } from "./mcp-guidance"
 import type { HarnessId, McpServerRecord } from "./model"
-import { AgentsPart, Approval, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Approval, Code, CopyButton, Doings, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
@@ -46,6 +46,13 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
             <PanelSwitch checked={on} focusKey="panel-switch" label={`Switch tool server ${mcp.name}`} disabled={state.busy || !canToggle} onChange={() => actions.toggleMcp(mcp.id, !on)} />
           </StateBox>
           {runs}
+          {!mcp.stashed ? (
+            <Doings>
+              <Button type="button" variant="outline" className={SMALL} data-testid="mcp-copy-open" data-focus-key="mcp-copy-open" disabled={state.busy} onClick={() => actions.openCopyMcp({ id: mcp.id, name: mcp.name })}>
+                <CopyIcon data-icon="inline-start" />Copy to another agent
+              </Button>
+            </Doings>
+          ) : null}
         </>
       )}
       <DuplicateBox duplicate={mcp.duplicateStatus} fixable={false} />
