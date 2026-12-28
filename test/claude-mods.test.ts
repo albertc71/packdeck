@@ -15,6 +15,8 @@ import { packMods, type Mod } from "../src/mods.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { PackRecord } from "../src/types.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { passesThrough } from "./agent-folders.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "bin.js");
@@ -237,7 +239,7 @@ function assertNamed(mods: Mod[], folder: string, hooksFiles: string[], linksFol
   assert.ok(found > 0);
 }
 
-test("every modules entry is named once, as the file it leads to inside the plugin or as unreadable", { skip: process.platform === "win32" && "the cases need file links, which a standard Windows account cannot make" }, (t: TestContext) => {
+test("every modules entry is named once, as the file it leads to inside the plugin or as unreadable", { skip: process.platform === "win32" && "Links to files need a right that Windows accounts lack by default." }, (t: TestContext) => {
   const root = fs.realpathSync(scratchFolder(t, "packdeck-mod-entries-"));
   const homes = defaultHomes(root);
   const marker = path.join(root, "ran");
@@ -291,7 +293,7 @@ test("an entry Claude Code refuses and a declaration Packdeck cannot read are na
   assert.deepEqual(mods("{\"hooks\": {}}"), []);
 });
 
-test("where Packdeck cannot look for a mod, hooks list says so instead of finding no hooks", { skip: process.platform === "win32" && "the cases need file links, which a standard Windows account cannot make" }, async (t) => {
+test("where Packdeck cannot look for a mod, hooks list says so instead of finding no hooks", { skip: process.platform === "win32" && "Links to files need a right that Windows accounts lack by default." }, async (t) => {
   const root = fs.realpathSync(scratchFolder(t, "packdeck-mod-unseen-"));
   const outside = fs.realpathSync(scratchFolder(t, "packdeck-mod-elsewhere-"));
   const homes = defaultHomes(root);
@@ -344,7 +346,7 @@ test("where Packdeck cannot look for a mod, hooks list says so instead of findin
   assert.equal(fs.existsSync(marker), false, "no mod ran");
 });
 
-test("a skills folder entry Packdeck cannot open is named without being called a plugin", { skip: (process.platform === "win32" || process.getuid?.() === 0) && "the case needs a folder its own user cannot open" }, (t: TestContext) => {
+test("a skills folder entry Packdeck cannot open is named without being called a plugin", { skip: passesThrough || readsEverything }, (t: TestContext) => {
   const root = fs.realpathSync(scratchFolder(t, "packdeck-mod-closed-"));
   const homes = defaultHomes(root);
   const skillsDir = path.join(homes.claude, "skills");
@@ -365,7 +367,7 @@ test("a skills folder entry Packdeck cannot open is named without being called a
 });
 
 // A pack with skills has its parts read only at the plugins above them, so no other list would name this folder.
-test("a folder Packdeck cannot open in a pack's plugin without a skill is named", { skip: (process.platform === "win32" || process.getuid?.() === 0) && "the case needs a folder its own user cannot open" }, async (t) => {
+test("a folder Packdeck cannot open in a pack's plugin without a skill is named", { skip: readsEverything }, async (t) => {
   const root = fs.realpathSync(scratchFolder(t, "packdeck-mod-shut-"));
   const env = fileOnlyEnv(root);
   const run = (...args: string[]) => new Promise<string>((resolve, reject) => {
@@ -380,10 +382,10 @@ test("a folder Packdeck cannot open in a pack's plugin without a skill is named"
   });
   await run("add", pair);
   const shut = path.join(root, ".packdeck", "library", "pair", "files", "beta", "servers");
-  fs.chmodSync(shut, 0);
+  const open = denyRead(shut);
   try {
-    assert.match(await run("hooks", "list"), /beta\/servers of the plugin pair, which Packdeck cannot read \(EACCES\)/);
+    assert.match(await run("hooks", "list"), /beta\/servers of the plugin pair, which Packdeck cannot read \((EACCES|EPERM)\)/);
   } finally {
-    fs.chmodSync(shut, 0o755);
+    open();
   }
 });
