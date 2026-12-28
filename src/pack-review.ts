@@ -19,7 +19,7 @@ export interface ReviewPart {
   url?: string;
   envKeys?: string[];
   headerKeys?: string[];
-  // The pack's files the yes covers.
+  // The pack's files the yes covers; for a refused part, those it names.
   files: string[];
   reach: ReachCard;
 }

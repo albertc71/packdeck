@@ -51,7 +51,7 @@ import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuard
 import { agentReaders, agentReadersAt, LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentSwitch, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
-import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, loadStashedMcp, mcpReaders, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, shownLaunch, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
+import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, loadStashedMcp, mcpReaders, readMcpServerSource, redactMcpUrl, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, shownLaunch, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
 import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations, translatedAgents } from "./mcp-translate.ts";
 import { commandReaders, LIBRARY_COMMAND_HARNESSES, libraryCommandId, readCommandSource, scanCommands, toggleCommand, toggleCommandsMany, type CommandSourceRead, type CommandToggleResult } from "./commands.ts";
 import {
@@ -1324,6 +1324,9 @@ export function openEngine(options: EngineOptions) {
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T, outcome?: Outcome): T => leavingClosed(run, named, outcome);
+  // A pack's list is looked at as the library is, so a folder or settings file of an agent that cannot be read stops
+  // neither the list nor a refusal. Writing the parts an agent is given still refuses as any switch does.
+  const reading = <T,>(work: () => T): T => whileShowing(() => collectingSettingsErrors({ errors: new Map(), closed: closedAgentFolders(registry().homes) }, work));
   // Turning package runners off leaves out only a folder that is gone, replaced, emptied or a missing linked Grok folder:
   // a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the line says what
   // refreshes a pack's part instead.
@@ -4158,17 +4161,19 @@ export function openEngine(options: EngineOptions) {
     },
     // One pack's whole list waiting for a yes, with what each part runs.
     packReview(packId: string): PackReview {
-      return packReview(options, packId);
+      return reading(() => packReview(options, packId));
     },
     // One yes for the picked parts of the list the person was shown, all recorded in one write.
     allowPack(packId: string, shown: ShownPart[], picked: string[]): ApplyReport | { effects: string[] } {
-      const chosen = pickShown(waitingParts(options, packId).map((row) => row.part), shown, picked);
+      const chosen = pickShown(reading(() => waitingParts(options, packId)).rows.map((row) => row.part), shown, picked);
       const at = new Date().toISOString();
       const approvals = loadApprovals(options.home).filter((approval) => !chosen.some((part) => part.id === approval.id));
-      return reapply(options, packId, [...approvals, ...chosen.map((part) => yesFor(part, at))]);
+      const report = reapply(options, packId, [...approvals, ...chosen.map((part) => yesFor(part, at))]);
+      dropRefusals(options.home, (refusal) => chosen.some((part) => part.id === refusal.id));
+      return report;
     },
     refusePack(packId: string, shown: ShownPart[], picked: string[]): { effects: string[] } {
-      const chosen = pickShown(waitingParts(options, packId).map((row) => row.part), shown, picked);
+      const chosen = pickShown(reading(() => waitingParts(options, packId)).rows.map((row) => row.part), shown, picked);
       const at = new Date().toISOString();
       const standing = loadRefusals(options.home).filter((refusal) => !chosen.some((part) => part.id === refusal.id));
       saveRefusals(options.home, [...standing, ...chosen.map((part) => ({ id: part.id, packId, hash: part.hash, at }))]);
@@ -5307,22 +5312,26 @@ function yesFor(part: ExecPart, at: string): Approval {
 
 // The parts of one pack that are on its list for a yes: those waiting for one and not refused by the person, and those
 // Packdeck refuses, which are listed with their reason. No other pack's part can be on it.
-function waitingParts(options: EngineOptions, packId: string, inventory: Inventory = new Map()): { part: ExecPart; changed: boolean }[] {
-  const pack = loadPacks(options.home).find((item) => item.id === packId);
+function waitingParts(options: EngineOptions, packId: string, inventory: Inventory = new Map()) {
+  const packs = loadPacks(options.home);
+  const pack = packs.find((item) => item.id === packId);
   if (!pack) throw new PackdeckError(`no pack ${packId}`);
   const approvals = loadApprovals(options.home);
   const refusals = loadRefusals(options.home);
   const active = activeCopies(options.home, options.homes, approvals, inventory).filter((item) => !item.kept);
   const read = packParts(packFilesRoot(options.home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(options.home) });
-  return read.flatMap((parts) => [...parts.hooks, ...parts.servers]).flatMap((part) => {
+  const rows = read.flatMap((parts) => [...parts.hooks, ...parts.servers]).flatMap((part) => {
     const { status } = describePart(part, approvals, active, [], true);
     const listed = status === "refused" || ((status === "needs-yes" || status === "changed") && !declinedNow(refusals, part));
     return listed ? [{ part, changed: status === "changed" }] : [];
   });
+  return { rows, read, packs };
 }
 
 function reviewPart(part: ExecPart, changed: boolean): ReviewPart {
-  const launch = part.kind === "server" ? shownLaunch(part) : part.host !== null ? { url: part.command } : { command: part.command };
+  // A hook that sends to an address instead of running a command has that address as its command.
+  const address = part.kind === "hook" && typeof part.entry.command !== "string" && typeof part.entry.url === "string" ? part.entry.url : null;
+  const launch = part.kind === "server" ? shownLaunch(part) : address !== null ? { url: redactMcpUrl(address).url } : { command: part.command };
   const files = [...part.support].map(([file, bytes]) => ({ file, text: bytes.toString("utf8") }));
   const name = part.kind === "hook" ? displayHookEvent(part.event ?? "Hook") : part.key;
   return {
@@ -5334,17 +5343,15 @@ function reviewPart(part: ExecPart, changed: boolean): ReviewPart {
     name,
     ...(part.matcher ? { matcher: part.matcher } : {}),
     ...launch,
-    files: files.map(({ file }) => file),
+    // A refused part has no bytes read for a yes, so it lists the files it names.
+    files: files.length ? files.map(({ file }) => file) : [...new Set(part.named)],
     reach: partReach({ config: part.config, ...(part.kind === "hook" ? { event: name } : {}), ...launch, credentialNames: [...("envKeys" in launch ? launch.envKeys ?? [] : []), ...("headerKeys" in launch ? launch.headerKeys ?? [] : [])] }, files),
   };
 }
 
 function packReview(options: EngineOptions, packId: string): PackReview {
-  const inventory: Inventory = new Map();
-  const parts = waitingParts(options, packId, inventory).map(({ part, changed }) => reviewPart(part, changed));
-  const packs = loadPacks(options.home);
-  const pack = packs.find((item) => item.id === packId)!;
-  const read = packParts(packFilesRoot(options.home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(options.home) });
+  const { rows, read, packs } = waitingParts(options, packId);
+  const parts = rows.map(({ part, changed }) => reviewPart(part, changed));
   const unread = read.unreadFiles.flatMap((found) => {
     const kinds = found.kinds.filter((kind) => kind === "hook" || kind === "server");
     return kinds.length > 0 ? [{ file: found.file, reason: unreadPackFileReason(found, kinds) }] : [];

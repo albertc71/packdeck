@@ -20,11 +20,13 @@ import { SaveCurrentProfileDialog } from "./save-current-profile-dialog"
 const DECK_COLOURS = ["#4f46e5", "#0d9488", "#c2571a", "#7c3aed", "#be185d", "#0369a1"]
 
 export function Home() {
-  const { state, set, profiles, profilesError, profileFor } = usePanel()
+  const { state, set, profiles, profilesError, profileFor, packFor } = usePanel()
   const [sync, setSync] = React.useState<{ mode: ProfileSyncMode; first?: string } | null>(null)
   const open = profileFor(state.profileOpen)
+  // A pack removed from the panel beside its list, or a library that could not be read, leaves no page to show.
+  const reviewing = packFor(state.packReview) ? state.packReview : ""
   // The control on the profiles themselves that opened the page now showing, which takes the keyboard back.
-  const inside = state.profileOpen ? `profile:${state.profileOpen}` : state.packReview ? `approval:${state.packReview}` : ""
+  const inside = state.profileOpen ? `profile:${state.profileOpen}` : reviewing ? `approval:${reviewing}` : ""
   const came = React.useRef("")
   React.useEffect(() => {
     if (inside) { came.current = inside; return }
@@ -40,7 +42,7 @@ export function Home() {
   return (
     <div className="min-w-0 flex-1 overflow-auto text-sm">
       {open ? <ProfilePage key={open.name} profile={open} onExport={() => setSync({ mode: "export", first: open.name })} />
-        : state.packReview ? <PackReviewPage key={state.packReview} packId={state.packReview} />
+        : reviewing ? <PackReviewPage key={reviewing} packId={reviewing} />
         : done ? <FirstDone done={done} />
         : !state.data ? <Unread />
         : profilesError ? <UnreadProfiles />

@@ -10,6 +10,7 @@ import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { LIST_CHANGED, type ShownPart } from "../src/pack-review.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -35,14 +36,16 @@ function setup(t: TestContext) {
   for (const name of ["node", "sh", "npx"]) writeExecutableStandIn(bin, name);
   t.after(scopeExecutableSearch(bin));
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
-  const [guard, other] = [["guard-kit", GUARD], ["other-kit", OTHER]].map(([name, files]) => {
-    const source = path.join(root, name as string);
-    for (const [file, text] of Object.entries(files as Record<string, string>)) {
+  const add = (name: string, files: Record<string, string>) => {
+    const source = path.join(root, name);
+    for (const [file, text] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(source, file)), { recursive: true });
       fs.writeFileSync(path.join(source, file), text);
     }
     return engine.add(source).id;
-  });
+  };
+  const guard = add("guard-kit", GUARD);
+  const other = add("other-kit", OTHER);
   // The library's copy is what an agent would run, so it is what a case edits.
   const filesRoot = path.join(homes.packdeck, "library", guard, "files");
   const list = (pack: string) => engine.packReview(pack).parts;
@@ -51,7 +54,7 @@ function setup(t: TestContext) {
   const forget = () => {
     for (const file of ["approvals.json", "refusals.json"]) fs.rmSync(path.join(homes.packdeck, file), { force: true });
   };
-  return { engine, homes, guard, other, filesRoot, list, running, yeses, forget };
+  return { engine, homes, guard, other, add, filesRoot, list, running, yeses, forget };
 }
 
 function subsets<T>(items: readonly T[]): T[][] {
@@ -157,11 +160,18 @@ test("bounded check: a refusal silences a part only until its files change, and 
   assert.deepEqual(settings(), before);
 });
 
-test("a yes for one part, removing the pack and Restore each forget a refusal", (t) => {
-  const { engine, homes, guard, list, running } = setup(t);
+test("a later yes, removing the pack and Restore each forget a refusal", (t) => {
+  const { engine, homes, guard, filesRoot, list, running } = setup(t);
   const refuseAll = () => engine.refusePack(guard, list(guard), RUNS.map((file) => running(file)));
   const refusals = () => JSON.parse(fs.readFileSync(path.join(homes.packdeck, "refusals.json"), "utf8")).refusals.length;
   const summary = (file: number) => engine.mcpSnapshot().partSummaries.filter((part) => part.declined)[file];
+  // A pack's own yes is given for newer bytes than were refused, so going back to the refused ones asks again.
+  engine.refusePack(guard, list(guard), [running("check.js")]);
+  fs.appendFileSync(path.join(filesRoot, "check.js"), "// changed\n");
+  engine.allowPack(guard, list(guard), [running("check.js")]);
+  fs.writeFileSync(path.join(filesRoot, "check.js"), GUARD["check.js"]);
+  assert.equal(refusals(), 0, "after the pack's yes");
+  assert.deepEqual(list(guard).filter((part) => part.changed).map((part) => part.name), ["SessionStart"]);
   refuseAll();
   const first = summary(0);
   engine.allowPart(first.id!, first.hash!);
@@ -172,4 +182,44 @@ test("a yes for one part, removing the pack and Restore each forget a refusal", 
   refuseAll();
   engine.removePack(guard);
   assert.equal(refusals(), 0, "after the pack is removed");
+});
+
+// The ask: each hook and tool server with its "exact command, files", and "a refused part names its reason". An address
+// can carry a password or token, which is hidden everywhere else a tool server's address is shown.
+test("an address a hook sends to is shown without its secrets, and a refused part lists the files it names", (t) => {
+  const { add, list } = setup(t);
+  const odd = add("odd-kit", {
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "odd-kit" }),
+    "hooks/hooks.json": JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "http", url: "https://build:s3cret@hooks.example.com/notify?token=t0ken" }] }] } }),
+    ".mcp.json": JSON.stringify({ mcpServers: { lint: { command: "npx", args: ["-y", "@odd-kit/lint", "${CLAUDE_PLUGIN_ROOT}/rules.json"] } } }),
+    "rules.json": "{}\n",
+  });
+  const [address, server] = list(odd);
+  assert.match(address.url!, /^https:\/\/[^/]*hooks\.example\.com\/notify\?token=/);
+  assert.equal(address.command, undefined);
+  assert.doesNotMatch(JSON.stringify(address), /s3cret|t0ken/);
+  assert.deepEqual(server.files, ["rules.json"]);
+  assert.notEqual(server.refused, null);
+});
+
+// VISION.md keeps hooks, tool servers and yes prompts visible, so a damaged file of an agent cannot take the list away.
+test("an agent's half-edited settings file stops neither a pack's list nor a refusal", (t) => {
+  const { engine, homes, guard, list, running } = setup(t);
+  fs.mkdirSync(path.join(homes.claude, "plugins"), { recursive: true });
+  for (const file of ["settings.json", path.join("plugins", "installed_plugins.json")]) fs.writeFileSync(path.join(homes.claude, file), '{\n  "enabledPlugins": {},\n');
+  assert.equal(list(guard).length, 4);
+  engine.refusePack(guard, list(guard), [running("check.js")]);
+  assert.equal(list(guard).length, 3);
+});
+
+test("an agent folder that cannot be opened stops neither a pack's list nor a refusal", { skip: readsEverything || (process.platform === "win32" && "Windows permits lookup through a folder that denies listing") }, (t) => {
+  const { engine, homes, guard, list, running } = setup(t);
+  const reopen = [homes.claude, homes.codex].map((folder) => denyRead(folder));
+  try {
+    assert.equal(list(guard).length, 4);
+    engine.refusePack(guard, list(guard), [running("check.js")]);
+    assert.equal(list(guard).length, 3);
+  } finally {
+    for (const open of reopen) open();
+  }
 });
