@@ -1873,7 +1873,7 @@ function grokClaudeSettings({ userHome, claude }: ReturnType<typeof resolveHarne
   const original = path.join(userHome, ".claude");
   const shared = path.relative(claude, original) === "";
   const label = shared ? "settings.json" : "~/.claude/settings.json";
-  const bytes = safeReadBytes(path.join(original, "settings.json"), userHome, MAX_JSON_BYTES, warnings, label, "agent-settings");
+  const bytes = safeReadBytes(path.join(original, "settings.json"), [original, userHome], MAX_JSON_BYTES, warnings, label, "agent-settings");
   if (!bytes) {
     for (const warning of warnings) {
       const message = `${shared ? AGENT_LABELS.claude : AGENT_LABELS.grok}: ${warning}`;
