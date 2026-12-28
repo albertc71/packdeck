@@ -140,7 +140,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       {details ? <EntryFacts entry={entry} labels={labels} /> : null}
     </span>
   )
-  const trouble = entry.trouble && !tile ? <Pill tone="warn" title={entry.trouble.why} className="max-w-72">{entry.trouble.text}</Pill> : null
+  const trouble = entry.trouble && !tile ? <Pill tone="warn" title={entry.trouble.why} className="max-w-[30%]">{entry.trouble.text}</Pill> : null
   const test = testable ? (
     <Button
       variant="outline"
