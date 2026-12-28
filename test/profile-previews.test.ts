@@ -143,22 +143,34 @@ test("a change made while the preview is open is not confirmed with it", async (
   assert.deepEqual(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: true }), { switched: false });
 });
 
-// A scan can make an installed skill ambiguous. Reading other profiles must still work without guessing which copy to enable.
-test("an ambiguous skill in an off profile leaves the snapshot and other clash previews available", async (t) => {
+// A scan can make an installed skill ambiguous. A switch of another profile must still show and apply its own clashes.
+test("an ambiguous skill in an off profile leaves the snapshot and other clash previews usable through Apply", async (t) => {
   const root = scratchFolder(t, "packdeck-ambiguous-preview-");
   const homes = defaultHomes(root);
   const api = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }));
   const install = (pack: string) => fs.cpSync(path.join(fixtures, pack, "skills", "tdd"), path.join(homes.claude, "skills", pack), { recursive: true });
   install("matt");
+  const other = path.join(homes.claude, "skills", "ub-mode");
+  fs.cpSync(path.join(fixtures, "ub", "skills", "ub-mode"), other, { recursive: true });
   api["packdeck.scan"]();
   make({ api, name: "Unresolved", pack: "installed:claude" });
+  api["packdeck.profile.add"]({ name: "Unresolved", pack: "installed:claude", skill: "ub-mode" });
   for (const [name, pack] of [["Daily", "matt"], ["Review", "pstack"]]) {
     api["packdeck.add"]({ source: path.join(fixtures, pack), folders: [] });
     make({ api, name, pack });
   }
   api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const set = { operations: [{ op: "switch", id: "profile:Review", enabled: true }] };
+  const initial = await api["packdeck.plugins.check"]({ set });
   install("pstack");
+  fs.appendFileSync(path.join(other, "SKILL.md"), "\nRun the checks.\n");
   api["packdeck.scan"]();
+  // The first folder is still there. The new ambiguity must not hide the edit to the skill still being copied.
+  assert.throws(() => api["packdeck.plugins.apply"]({ set, digest: initial.digest }), (error: Error) => {
+    assert.match(error.message, /Unresolved: tdd is in .+ and .+/);
+    assert.match(error.message, /the skill ub-mode in Unresolved has other text/);
+    return true;
+  });
   const snapshot = api["packdeck.snapshot"]();
   assert.deepEqual(snapshot.profiles.map(({ name }) => name).sort(), ["Daily", "Review", "Unresolved"]);
   assert.deepEqual(snapshot.clashes, []);
@@ -166,10 +178,102 @@ test("an ambiguous skill in an off profile leaves the snapshot and other clash p
   const refused = await api["packdeck.plugins.check"]({ set: { operations: [{ op: "switch", id: "profile:Unresolved", enabled: true }] } });
   assert.equal(refused.ok, false);
   assert.match(refused.refusals[0].text, /name the folder/);
-  // A direct switch rebuilds even inactive plugins. Failure to resolve one is not a failed rollback.
-  assert.throws(() => api["packdeck.profile.switch"]({ name: "Review", enabled: true }), {
+  const before = files(homes.packdeck, homes.claude);
+  assert.throws(() => api["packdeck.profile.switch"]({ name: "Unresolved", enabled: true }), {
     message: /^tdd is in .+ and .+; name the folder with --skills$/,
   });
+  assert.deepEqual(files(homes.packdeck, homes.claude), before);
+  // Even while tdd is ambiguous the other skill still goes into the plugin and must not change under the preview.
+  const shown = await api["packdeck.plugins.check"]({ set });
+  assert.deepEqual(shown.clashes, snapshot.allClashes);
+  fs.appendFileSync(path.join(other, "SKILL.md"), "\nThen review the changes.\n");
+  assert.throws(() => api["packdeck.plugins.apply"]({ set, digest: shown.digest }), /the skill ub-mode in Unresolved has other text/);
+  const fresh = await api["packdeck.plugins.check"]({ set });
+  // A new folder label for a copy still left out changes nothing that Apply writes.
+  fs.renameSync(path.join(homes.claude, "skills", "pstack"), path.join(homes.claude, "skills", "renamed"));
+  api["packdeck.scan"]();
+  api["packdeck.plugins.apply"]({ set, digest: fresh.digest });
+  assert.deepEqual(api["packdeck.snapshot"]().clashes, snapshot.allClashes);
+});
+
+// An omitted skill's files are not helpers of its parent, even when both are members of the same profile.
+test("an ambiguous skill nested in another member stays out of Restore, Apply and the files bound by the preview", async (t) => {
+  const root = scratchFolder(t, "packdeck-nested-copy-");
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const api = createPanelRequests(engine);
+  const parent = path.join(homes.claude, "skills", "ub-mode");
+  fs.cpSync(path.join(fixtures, "ub", "skills", "ub-mode"), parent, { recursive: true });
+  fs.writeFileSync(path.join(parent, "notes.md"), "Review each change.\n");
+  fs.cpSync(path.join(fixtures, "matt", "skills", "tdd"), path.join(homes.claude, "skills", "matt"), { recursive: true });
+  engine.scan();
+  engine.createProfile("Reading");
+  for (const skill of ["tdd", "ub-mode"]) engine.addToProfile("Reading", "installed:claude", skill);
+  engine.createProfile("Work");
+  engine.on("Work");
+  const nested = path.join(parent, "pstack");
+  fs.cpSync(path.join(fixtures, "pstack", "skills", "tdd"), nested, { recursive: true });
+  const helper = path.join(nested, "example.md");
+  fs.writeFileSync(helper, "Start with a failing test.\n");
+  engine.scan();
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-reading");
+  const parentOnly = () => {
+    const members = fs.readdirSync(plugin, { recursive: true, encoding: "utf8" });
+    assert.ok(members.some((file) => file.endsWith(path.join("ub-mode", "notes.md"))));
+    assert.deepEqual(members.filter((file) => file.split(path.sep).includes("pstack")), []);
+  };
+  engine.restore();
+  parentOnly();
+  const set = { operations: [{ op: "switch", id: "profile:Work", enabled: true }] };
+  const shown = await api["packdeck.plugins.check"]({ set });
+  fs.appendFileSync(helper, "Then write the code.\n");
+  api["packdeck.plugins.apply"]({ set, digest: shown.digest });
+  assert.equal(isOn({ api }, "Work"), true);
+  parentOnly();
+});
+
+// Profiles: a second, differing copy of a skill held by name must not block another switch or supply a guessed copy.
+// Vary which folder arrived first, whether it was saved by path, whether the texts differ and which way Work switches.
+test("a second copy of a named skill leaves unrelated switches and the saved selection intact", (t) => {
+  for (const first of ["matt", "pstack"]) for (const second of ["matt", "pstack"]) {
+    for (const pinned of [false, true]) for (const turnOn of [true, false]) {
+      const root = scratchFolder(t, "packdeck-named-copy-");
+      const homes = defaultHomes(root);
+      const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+      const original = first === "matt" ? "a" : "b";
+      const other = original === "a" ? "b" : "a";
+      const install = (pack: string, folder: string, skill = "tdd") => fs.cpSync(path.join(fixtures, pack, "skills", skill), path.join(homes.claude, "skills", folder), { recursive: true });
+      install(first, original);
+      install("ub", "ub-mode", "ub-mode");
+      engine.scan();
+      engine.createProfile("Reading");
+      engine.addToProfile("Reading", "installed:claude", "tdd", pinned ? original : undefined);
+      engine.addToProfile("Reading", "installed:claude", "ub-mode");
+      engine.add(path.join(fixtures, "matt"));
+      engine.createProfile("Work");
+      engine.addToProfile("Work", "matt", "grill-with-docs");
+      if (!turnOn) engine.on("Work");
+      const saved = engine.status().profiles;
+      install(second, other);
+      engine.scan();
+      const report = turnOn ? engine.on("Work") : engine.off("Work");
+      const ambiguous = !pinned && first !== second;
+      const label = JSON.stringify({ first, second, pinned, turnOn });
+      assert.deepEqual(engine.status().profiles, saved.map((p) => p.name === "Work" ? { ...p, on: turnOn } : p), label);
+      const published = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-reading");
+      const texts = fs.readdirSync(published, { recursive: true }).filter((file) => path.basename(String(file)) === "SKILL.md")
+        .map((file) => fs.readFileSync(path.join(published, String(file)), "utf8"));
+      const expected = [fs.readFileSync(path.join(fixtures, "ub", "skills", "ub-mode", "SKILL.md"), "utf8")];
+      if (!ambiguous) expected.push(fs.readFileSync(path.join(fixtures, first, "skills", "tdd", "SKILL.md"), "utf8"));
+      assert.deepEqual(new Set(texts), new Set(expected), label);
+      assert.equal(report.effects.filter((line) => /Reading: left out the skill tdd/.test(line)).length, ambiguous ? 1 : 0, label);
+      if (ambiguous) {
+        const before = files(homes.packdeck, homes.claude);
+        assert.throws(() => engine.useProfile("Reading"), /name the folder/, label);
+        assert.deepEqual(files(homes.packdeck, homes.claude), before, label);
+      } else engine.on("Reading");
+    }
+  }
 });
 
 // A profile can also be switched on by a change set. Each preview must name the clash before the person presses Apply.

@@ -228,10 +228,10 @@ export function packAuthor(root: string, fallback: string): { author: string; pl
 
 // The list passes over links, since one can lead to a file outside the skill's folder. links, when given, receives each
 // one passed over, so that a caller who copies the skill can say what it left out. A name in SKIP is in neither, linked
-// or not.
-export function listSkillFiles(directory: string, links?: string[], unopened?: DiscoverOptions["unopened"]): string[] {
+// or not. An excluded skill may have been listed by a link in the scan, so compare real folders during the walk.
+export function listSkillFiles(directory: string, links?: string[], unopened?: DiscoverOptions["unopened"], excluded?: ReadonlySet<string>): string[] {
   const inSkill = (file: string) => path.relative(directory, file).replaceAll("\\", "/");
-  return walk(directory, false, undefined, { unopened, passedOver: links && ((link) => links.push(inSkill(link))) }).map(inSkill).sort();
+  return walk(directory, false, undefined, { unopened, excluded, passedOver: links && ((link) => links.push(inSkill(link))) }).map(inSkill).sort();
 }
 
 // The file that holds an installed or library skill's text.
@@ -367,7 +367,8 @@ function walk(
   root: string,
   followLinks = false,
   check?: () => void,
-  { observeDirectory, keepUnreadable, unopened, readAt, passedOver, folders }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "readAt"> & {
+  { observeDirectory, keepUnreadable, unopened, readAt, passedOver, folders, excluded }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened" | "readAt"> & {
+    excluded?: ReadonlySet<string>;
     passedOver?: (link: string) => void;
     // Filled with every folder walked, by path.dirname of the files listed in it: the root may be given another way.
     folders?: Map<string, MetFolder>;
@@ -386,6 +387,7 @@ function walk(
       if (!isGone(error)) unopened?.(directory, error as NodeJS.ErrnoException);
       return;
     }
+    if (outer && excluded?.has(real)) return;
     const known = visited.get(real);
     if (known) {
       if (outer) known.outer.push(outer);

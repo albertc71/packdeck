@@ -16,7 +16,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
@@ -1355,11 +1355,28 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
   };
 }
 
+// A competing copy can sit inside a different member. Neither its text nor its helpers belong in that member's files.
+function pluginContents(profile: Profile, packs: PackRecord[]) {
+  const ambiguousSkills: { name: string; packId: string; folders: string[] }[] = [];
+  const excluded = new Set<string>();
+  const held = pluginSkills(profile, packs, (name, packId, folders, copies) => {
+    ambiguousSkills.push({ name, packId, folders });
+    for (const copy of copies) excluded.add(skillRealFolder(copy));
+  });
+  return { held, ambiguousSkills, excluded };
+}
+
 export interface ProfileOutcome {
   // The installed skills each profile's plugin is written from, or why they could not be told. files names what would be
   // copied; shownAt is only for telling a change, since two folders can hold the same skill.
   // own is the same for the person's own subagents and commands a profile holds, each read from the agent's folder.
-  skills: { profile: string; skills: { packId: string; name: string; files: string; shownAt: string }[]; own: { kind: "subagent" | "command"; packId: string; at: string; name: string; files: string }[]; trouble?: string }[];
+  skills: {
+    profile: string;
+    skills: { packId: string; name: string; files: string; shownAt: string }[];
+    own: { kind: "subagent" | "command"; packId: string; at: string; name: string; files: string }[];
+    ambiguousSkills?: ReturnType<typeof pluginContents>["ambiguousSkills"];
+    trouble?: string;
+  }[];
   // What a profile's plugin leaves out for an agent that loads a copy of its own.
   omitted: { profile: string; agent: string; kind: "skill" | "hook" | "agent"; name: string }[];
   // The hook stays in the plugin in both cases, but the fallback writes a different command.
@@ -1372,11 +1389,11 @@ export const UNREAD_SKILL = "unreadable";
 
 // Names what writeProfilePlugin would copy of an installed skill: SKILL.md's text, wherever that file leads, and each
 // other file it can read with its permissions, since a script keeps its own.
-function skillFilesDigest(skill: SkillRecord): string {
+function skillFilesDigest(skill: SkillRecord, excluded: ReadonlySet<string>): string {
   const hash = createHash("sha256");
   try { hash.update(digest(readSkillText(skill))); }
   catch { return UNREAD_SKILL; }
-  for (const file of listSkillFiles(skill.directory, undefined, () => {})) {
+  for (const file of listSkillFiles(skill.directory, undefined, undefined, excluded)) {
     if (file === "SKILL.md") continue;
     let copied: ReturnType<typeof readPackFile>;
     try { copied = readPackFile(path.join(skill.directory, file)); }
@@ -1405,11 +1422,13 @@ export function profileOutcome(home: string, base: ApplyOptions, homes: Homes, p
   const skills = profiles.map((profile): ProfileOutcome["skills"][number] => {
     try {
       const present = writable(profile, packs);
-      const held = profileSkills(present.profile, present.packs);
+      const { held, ambiguousSkills, excluded } = pluginContents(present.profile, present.packs);
+      // Other profiles can publish the same parent without this profile's exclusions.
+      const cache = excluded.size ? new Map<string, string>() : contents;
       for (const skill of held) names.set(path.resolve(skill.directory), skill.name);
-      return { profile: profile.name, skills: held.filter((skill) => installed.has(skill.packId)).map((skill) => {
-        const files = contents.get(skill.directory) ?? skillFilesDigest(skill);
-        contents.set(skill.directory, files);
+      return { profile: profile.name, ambiguousSkills, skills: held.filter((skill) => installed.has(skill.packId)).map((skill) => {
+        const files = cache.get(skill.directory) ?? skillFilesDigest(skill, excluded);
+        cache.set(skill.directory, files);
         return { packId: skill.packId, name: skill.name, files, shownAt: skill.directory };
       }), own: present.profile.members.flatMap(({ kind, packId, relativePath: at, memberName }) =>
         (kind === "agent" || kind === "command") && at && packId.startsWith("installed:")
@@ -1974,7 +1993,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     };
     // A profile can list one pack twice; each skill folder is written once, since every file in the plugin is created afresh.
     const listed = new Set<string>();
-    const skills = profileSkills(profile, packs).flatMap<{ skill: SkillRecord; harnesses: readonly (typeof COPY_HARNESSES)[number][]; text: Buffer }>((skill) => {
+    const { held: selected, ambiguousSkills, excluded } = pluginContents(profile, packs);
+    for (const { name, packId, folders } of ambiguousSkills) {
+      leaveOut(`the skill ${name}`, packId, `the copies in ${folders.join(" and ")} differ. The profile keeps the skill by name`);
+    }
+    const skills = selected.flatMap<{ skill: SkillRecord; harnesses: readonly (typeof COPY_HARNESSES)[number][]; text: Buffer }>((skill) => {
       const key = path.resolve(skill.directory);
       if (listed.has(key)) return [];
       listed.add(key);
@@ -2036,7 +2059,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const roots = harnesses.length === COPY_HARNESSES.length ? ["skills"] : harnesses.map(scopedSkillRoot);
       const links: string[] = [];
       const closed = new Map<string, unknown>();
-      const files = dry && !unread ? [] : listSkillFiles(skill.directory, links, (folder, error) => closed.set(folder, error));
+      const files = dry && !unread ? [] : listSkillFiles(skill.directory, links, (folder, error) => closed.set(folder, error), excluded);
       // The list passes over links, and a SKILL.md can be one. Its text was read above, through the link, and is what is written.
       if (!files.includes("SKILL.md")) files.push("SKILL.md");
       const leftOut = links.filter((link) => link !== "SKILL.md").sort();
@@ -3160,7 +3183,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
   const active = profile.on ? profile : availableMembers(profile, packs, true);
   const skills: SkillRecord[] = [];
   const seenDirs = new Set<string>();
-  for (const skill of profileSkills(active, packs)) {
+  for (const skill of pluginSkills(active, packs)) {
     const key = path.resolve(skill.directory);
     if (seenDirs.has(key)) continue;
     seenDirs.add(key);
@@ -3816,7 +3839,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const packs = loadPacks(home);
   const { switches, error: switchesError } = readSwitches(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
-  // Auditing copies can skip an unresolved off profile. A write must instead refuse before rollback is armed.
+  // An audit can skip an off profile that still cannot be listed after ambiguous names are left out.
   const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode, readSettings, inventorySkills);
   const eligible = new Set<string>();
   const agreed = new Set<string>();
@@ -6944,7 +6967,7 @@ function jsonAbsentCanDelete(text: string, keyPath: string[], key: string): bool
 }
 
 function describe(profile: Profile, packs: PackRecord[]): string {
-  return `Packdeck profile ${profile.name}: ${profileSkills(profile, packs).map((skill) => skill.name).join(", ")}`;
+  return `Packdeck profile ${profile.name}: ${pluginSkills(profile, packs).map((skill) => skill.name).join(", ")}`;
 }
 
 function readIf(file: string): string {
