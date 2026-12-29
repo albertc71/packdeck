@@ -2096,6 +2096,7 @@ function scanAntigravityPlugins(
   const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(geminiHome, "plugins");
   const folderMap = folders.directPlugins(pluginsDir, geminiHome, "skipped plugins symlink outside Gemini config home");
+  const installationUnknown = folders.blocked.has(pluginsDir);
 
   const allIds = new Set<string>([...Object.keys(configPlugins), ...folderMap.keys()]);
   const loadOrder = [...allIds].map((pluginId) => ({ pluginId, key: antigravityLoadKey(pluginId) })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
@@ -2116,7 +2117,7 @@ function scanAntigravityPlugins(
       manifestStatus = inspected.manifestStatus;
       parts = inspected.parts;
       unopenedFolders = inspected.unopenedFolders;
-    } else if (entry !== undefined && !folders.blocked.has(pluginsDir)) {
+    } else if (entry !== undefined && !installationUnknown) {
       warnings.push("Listed in config.json plugins without a folder in plugins/");
     }
     if (refused.includes(pluginId)) warnings.push("Invalid value in config.json plugins. Antigravity ignores every entry there until it is corrected");
@@ -2132,6 +2133,9 @@ function scanAntigravityPlugins(
       stateDetail = `Antigravity rejects this plugin manifest${fault ? ` (${fault})` : ""}`;
     } else if (configUnread) {
       stateDetail = configJson ? "Could not read config.json plugins" : "Could not read config.json";
+    } else if (!folder && (enabled === true || entryIgnored)) {
+      stateKind = installationUnknown ? "unknown" : "off";
+      stateDetail = installationUnknown ? (entryIgnored ? ignored : "Could not check plugins folder") : "No matching folder in plugins/";
     } else if (enabled === true) {
       stateKind = "on";
       stateDetail = "Enabled in config.json plugins";
@@ -2141,9 +2145,6 @@ function scanAntigravityPlugins(
     } else if (folder) {
       stateKind = "on";
       stateDetail = entryIgnored ? `On by default. ${ignored}` : "Present in plugins folder (no explicit disable in config.json)";
-    } else if (entryIgnored) {
-      stateKind = folders.blocked.has(pluginsDir) ? "unknown" : "off";
-      stateDetail = folders.blocked.has(pluginsDir) ? ignored : "No matching folder in plugins/";
     }
     if (folder && stateKind === "on") {
       const loadedName = typeof manifest?.name === "string" && manifest.name ? manifest.name : pluginId;
@@ -2177,7 +2178,7 @@ function scanAntigravityPlugins(
       stateDetail,
       source: folder ? "plugins/" : "config.json",
       installPath: folder,
-      ...(folders.blocked.has(pluginsDir) ? { installationUnknown: true as const } : {}),
+      ...(installationUnknown ? { installationUnknown: true as const } : {}),
       scopes: folder ? [{ scope: "user", installPath: folder }] : [],
       parts,
       warnings,

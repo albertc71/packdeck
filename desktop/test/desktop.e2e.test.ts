@@ -1873,6 +1873,36 @@ journey("Antigravity's and Codex's plugins folders closed as a whole are named i
   }
 });
 
+journey("Third-party plugins shows a folderless Antigravity entry as Off without counting it as On", { timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  fs.writeFileSync(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), "{}");
+  for (const name of ["CODEX", "GROK"]) fs.writeFileSync(path.join(env[`PACKDECK_${name}_HOME`]!, "config.toml"), "");
+  const gemini = env.PACKDECK_GEMINI_HOME!;
+  fs.writeFileSync(path.join(gemini, "config.json"), JSON.stringify({ plugins: {
+    "team-old": { enabled: true },
+    "team-live": { enabled: true },
+  } }));
+  const installed = path.join(gemini, "plugins", "team-live");
+  fs.mkdirSync(installed, { recursive: true });
+  fs.writeFileSync(path.join(installed, "plugin.json"), JSON.stringify({ name: "team-live", version: "1.0.0" }));
+
+  const { page } = await launch(root, env);
+  await tab(page, "Installed");
+  await hubTab(page, "native-plugins").click();
+  const panel = page.locator("#content");
+  const missing = panel.locator('[data-native-plugin="antigravity:team-old"]');
+  const present = panel.locator('[data-native-plugin="antigravity:team-live"]');
+  await missing.getByText("Off", { exact: true }).waitFor();
+  await present.getByText("On", { exact: true }).waitFor();
+  await panel.getByText("1 on", { exact: true }).waitFor();
+  await panel.getByText("1 off", { exact: true }).waitFor();
+  assert.equal(await missing.getByRole("region", { name: "Warnings for team-old" }).innerText(), "Listed in config.json plugins without a folder in plugins/");
+  assert.equal(await present.getByRole("region", { name: "Warnings for team-live" }).count(), 0);
+  await missing.locator("details summary").click();
+  await missing.locator("details").getByText("State: No matching folder in plugins/", { exact: true }).waitFor();
+});
+
 // An unreadable agent plugins folder used to leave the tab claiming the inventory was empty.
 journey("Third-party plugins names a closed agent plugins folder instead of showing the empty state and recovers on Refresh", {
   skip: readsEverything, timeout: 90_000,
