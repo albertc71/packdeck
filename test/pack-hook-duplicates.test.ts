@@ -2584,3 +2584,87 @@ test("after a pack is updated, packdeck dedupe names --fix for the copy Codex ke
     assert.deepEqual(said(), ends ? [] : [["codex", false, true]], `${name}, after --fix`);
   }
 });
+
+// Intent: once a pack changed, the report still said Packdeck leaves both in place for a hook the pack's skill had declared,
+// although --fix writes the plugin without it. Rule: for each hook a skill in Claude Code's plugin copy declares beside the
+// same start elsewhere, the report names --fix exactly when --fix ends that duplicate, and otherwise says both stay.
+test("bounded check: packdeck dedupe names --fix for a hook a pack's skill declares exactly when --fix ends the duplicate (4 ways to run it twice, 15 states of the pack)", (t) => {
+  type Declared = { event?: string; matcher?: string; command: string }[];
+  const text = "#!/usr/bin/env node\nprocess.exit(0);\n", posix = process.platform !== "win32";
+  // own is the start in Claude Code's settings; without it the pack's own hooks.json holds the other copy.
+  const forms: Record<string, { file: string; command: string; own?: (file: string) => string }> = {
+    "a script in the skill's folder": { file: "skills/ship/check.mjs", command: `node "${ROOT}/skills/ship/check.mjs" --strict`, own: (file) => `node ${file} --strict` },
+    // On Windows no first line is read, so there the settings name the program.
+    "a script beside the skills": { file: "check.mjs", command: posix ? `"${ROOT}/check.mjs" --strict` : `node "${ROOT}/check.mjs" --strict`, own: (file) => `${posix ? "" : "node "}${file} --strict` },
+    "a script the pack's own hooks.json starts too": { file: "check.mjs", command: `node "${ROOT}/check.mjs" --strict` },
+    "an installed program given a file of the pack": { file: "check.mjs", command: `echo "${ROOT}/check.mjs"` },
+  };
+  const stays = "ship pretooluse stays", ends = "ship pretooluse ends";
+  let checked = 0;
+  for (const [form, { file, command, own }] of Object.entries(forms)) {
+    const { homes, home, panel, add, allowAll, profileOn, list } = open(t);
+    const skill = (name: string, hooks: Declared) => `---\nname: ${name}\ndescription: Ships a release.\n${hooks.length ? `hooks: ${JSON.stringify(JSON.parse(declared(hooks)).hooks)}\n` : ""}---\nShip it.\n`;
+    const twice = [{ event: "Stop", command }, { command }], inFolder = file.startsWith("skills/ship/");
+    const pack = { [file]: text, "tools/check.mjs": text, "hooks/hooks.json": declared(own ? [] : twice), "skills/ship/SKILL.md": skill("ship", [{ command }]), "skills/tag/SKILL.md": skill("tag", []) };
+    add("release", own ? [] : twice, pack);
+    allowAll();
+    profileOn();
+    if (own) {
+      write(path.join(home, "check.mjs"), text);
+      const start = own(posix ? "~/check.mjs" : `"${path.join(home, "check.mjs")}"`);
+      settingsOf({ homes }, "claude")(twice.map((hook) => ({ ...hook, command: start })));
+    }
+    const chosen = path.join(homes.packdeck, "profiles.json"), wholePack = fs.readFileSync(chosen, "utf8");
+    const files = list("library")[0].pluginRoot!, mine = path.join(homes.claude, "skills", "ship");
+    const put = (parts: Record<string, string>) => { for (const [name, value] of Object.entries(parts)) write(path.join(files, name), value); };
+    const ship = (hooks: Declared) => put({ "skills/ship/SKILL.md": skill("ship", hooks) });
+    const allow = () => { for (const { id, approvalHash, approvalStatus } of list("library")) if (approvalStatus !== "allowed") panel["packdeck.part.allow"]({ id, hash: approvalHash! }); };
+    const fix = () => panel["packdeck.dedupe"]({ fix: true });
+    const moved = [{ command: command.replace(file, "tools/check.mjs") }];
+    // Each hook keeps its yes while another is allowed, unless its script shares a folder with the file that changed.
+    const states: Record<string, { change: () => void; said: string[] }> = {
+      "unchanged": { change: () => {}, said: [stays] },
+      "no matcher, once * with spaces around it": { change: () => { ship([{ matcher: " * ", command }]); allow(); put(pack); }, said: [stays] },
+      // The two paths hold one script, while a program is given another file.
+      "the script's other copy in the pack, allowed before": { change: () => { ship(moved); allow(); put(pack); fix(); ship(moved); }, said: [command.startsWith("echo") ? ends : stays] },
+      "another script": { change: () => put({ [file]: `${text}// later\n` }), said: [ends] },
+      "another argument": { change: () => ship([{ command: `${command} --later` }]), said: [ends] },
+      "another tool": { change: () => ship([{ matcher: "Read", command }]), said: [ends] },
+      "no hook": { change: () => ship([]), said: [ends] },
+      "one hook left of three": { change: () => { ship([...twice, { command }]); allow(); put(pack); }, said: inFolder ? [ends, ends, "ship stop ends"] : [ends, stays, "ship stop ends"] },
+      // The skill that loses the hook is reported first, so it must not take the place of the one that keeps it.
+      "the hook in another skill": { change: () => { put({ "skills/tag/SKILL.md": skill("tag", [{ command }]) }); allow(); ship([]); }, said: [ends, inFolder ? "tag pretooluse ends" : "tag pretooluse stays"] },
+      "another name in the skill's text": { change: () => put({ "skills/ship/SKILL.md": skill("send", [{ command }]) }), said: [inFolder ? ends : stays] },
+      "front matter that cannot be read": { change: () => put({ "skills/ship/SKILL.md": pack["skills/ship/SKILL.md"].replace("name: ship", "name: &a ship\n<<: *a") }), said: [ends] },
+      "no such skill": { change: () => fs.rmSync(path.join(files, "skills", "ship", "SKILL.md")), said: [ends] },
+      "a skill Claude Code has itself": { change: () => fs.cpSync(path.join(files, "skills", "ship"), mine, { recursive: true }), said: [ends] },
+      // Packdeck writes a skill's hooks only for a profile that holds the whole pack.
+      "a profile holding the skill and its hook but not the pack": { change: () => {
+        const [profile] = JSON.parse(wholePack), { packId } = list("library")[0];
+        const members = [{ packId, skillName: "ship" }, ...list("library").map(({ id }) => ({ packId, kind: "hook", memberId: id }))];
+        fs.writeFileSync(chosen, JSON.stringify([{ ...profile, members }]));
+      }, said: [ends] },
+      "no other copy after the change": { change: () => (own ? ship([]) : put({ "hooks/hooks.json": declared([]) })), said: [ends] },
+    };
+    const said = () => panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, detail }) => {
+      const [, name, still, event, end] = /^Skill (\w+) in published plugin pd-work (still )?declares hook (\w+):.*, so it runs twice while the skill is in use; (.*)$/.exec(detail) ?? [];
+      return harness === "claude" && !still && end === "Packdeck leaves both in place" ? `${name} ${event} stays` : still && end === "run packdeck dedupe --fix to regenerate" ? `${name} ${event} ends` : detail;
+    }).sort();
+    for (const [state, { change, said: expected }] of Object.entries(states)) {
+      change();
+      const at = `${form}, ${state}`;
+      assert.deepEqual(said(), [...expected].sort(), at);
+      fix();
+      // What --fix cannot end is still reported, under the name the skill then has.
+      const left = expected.filter((line) => line.endsWith("stays"));
+      assert.deepEqual(said(), state === "another name in the skill's text" ? left.map((line) => line.replace("ship", "send")) : left, `${at}, after --fix`);
+      fs.rmSync(mine, { recursive: true, force: true });
+      put(pack);
+      fs.writeFileSync(chosen, wholePack);
+      allow();
+      fix();
+      checked++;
+    }
+  }
+  assert.equal(checked, 60);
+});
