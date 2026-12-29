@@ -1375,8 +1375,9 @@ test("sets a coding agent staged share one Needs you row that opens their review
 
   await later();
   const third = await stage("grok-off.json", { title: "No Grok Build Send", operations: [{ op: "switch", id: "route:grok", enabled: false }] });
-  focus();
-  await until("the new set has its card", () => doc.querySelector(`[data-staged="${third.id}"]`));
+  nav("profiles");
+  await until("going to Home reads the new set, with no focus event", () => rows()[0]?.includes("2"));
+  assert.equal(await review(), third.id);
   await press(third.id, "Discard");
   await until("the discarded set is gone", () => !doc.querySelector(`[data-staged="${third.id}"]`));
   nav("profiles");

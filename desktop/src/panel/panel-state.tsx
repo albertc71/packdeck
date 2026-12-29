@@ -783,15 +783,15 @@ function usePanelState() {
     return () => { current = false; clearTimeout(timer) }
   }, [state.busy, state.data, keep])
 
-  // A coding agent stages sets from outside the app, so they are read again whenever a request ends and whenever the
-  // window comes back into focus. A failed read drops what was last read, so nothing offers a set that may be gone, and
-  // Home and the change card say why.
-  const [focused, setFocused] = React.useState(0)
+  // A coding agent stages sets from outside the app, so they are read again whenever a request ends, whenever the window
+  // comes back into focus and on going to Home or Plugins, where they are shown. A failed read drops what was last read,
+  // so nothing offers a set that may be gone, and Home and the change card say why.
+  const [stagedAsk, setStagedAsk] = React.useState(0)
+  const askStaged = React.useCallback(() => setStagedAsk((n) => n + 1), [])
   React.useEffect(() => {
-    const again = () => setFocused((n) => n + 1)
-    window.addEventListener("focus", again)
-    return () => window.removeEventListener("focus", again)
-  }, [])
+    window.addEventListener("focus", askStaged)
+    return () => window.removeEventListener("focus", askStaged)
+  }, [askStaged])
   React.useEffect(() => {
     if (state.busy) return
     let live = true
@@ -800,7 +800,7 @@ function usePanelState() {
       (error: unknown) => { if (live) keep({ staged: null, stagedError: (error as Error)?.message || String(error) }) },
     )
     return () => { live = false }
-  }, [state.busy, state.data, focused, keep])
+  }, [state.busy, state.data, stagedAsk, keep])
 
   // The routes check runs Claude Code, so Create reuses the last answer; Settings, a sign-in and Disconnect ask
   // again. A second ask while one is in flight waits on that one, and a failed check is forgotten so the next ask
@@ -1199,6 +1199,7 @@ function usePanelState() {
         focusStaged: false,
         ...(view === "profiles" ? { profileOpen: "" } : {}),
       }))
+      if (view === "plugins" || view === "profiles") askStaged()
     },
     // The review is the change card in the Plugins view; Home only takes the person there.
     reviewStaged: () => {

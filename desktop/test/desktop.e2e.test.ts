@@ -6691,7 +6691,8 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   // Hand-edited shim must be left untouched and flagged as Blocked in Settings.
   const edited = Buffer.concat([ownedBytes, Buffer.from(windows ? "rem user edit\r\n" : "# user edit\n")]);
   fs.writeFileSync(shimPath, edited);
-  await click(page, "Home");
+  await tab(page, "Home");
+  await idle(page);
   await click(page, "Settings");
   await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
@@ -6701,7 +6702,8 @@ journey("Settings packdeck command installs a working headless shim, runs built-
 
   // Restore exact owned bytes and remove cleanly through Settings.
   fs.writeFileSync(shimPath, ownedBytes);
-  await click(page, "Home");
+  await tab(page, "Home");
+  await idle(page);
   await click(page, "Settings");
   await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Installed" }).waitFor();
@@ -6716,7 +6718,8 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   const foreign = Buffer.from(windows ? "@echo off\r\necho foreign\r\n" : "#!/bin/sh\necho foreign\n");
   fs.mkdirSync(shimDir, { recursive: true });
   fs.writeFileSync(shimPath, foreign);
-  await click(page, "Home");
+  await tab(page, "Home");
+  await idle(page);
   await click(page, "Settings");
   await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
