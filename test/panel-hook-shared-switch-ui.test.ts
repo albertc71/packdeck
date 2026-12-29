@@ -207,7 +207,7 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 });
 
-test("Hook Inspector per-agent switch, Escape keeping Inspector open, 8-agent .agents hook, and Coverage Matrix cells", async (t) => {
+test("Hook Inspector per-agent switch, Escape keeping Inspector open, 7-agent .agents hook, and Coverage Matrix cells", async (t) => {
   const { at, doc, idle, findCard, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
   const claudeFile = at(".claude/settings.json");
   const agentsFile = at(".agents/hooks.json");
@@ -252,13 +252,14 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 8-agent .a
   await waitForDom(doc, "inspector closed", () => !doc.querySelector(".inspector-drawer"));
 
   findCard("echo shared").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:claude:"]')!.click();
-  const eightDlg = await waitDialog();
-  for (const name of ["Claude Code", "Codex", "Antigravity", "Grok Build terminal", "Grok Build desktop", "GitHub Copilot CLI", "Kimi Code CLI", "OpenCode"]) {
-    assert.ok(eightDlg.textContent!.includes(name), `8-agent dialog names ${name}`);
+  const sevenDlg = await waitDialog();
+  for (const name of ["Claude Code", "Codex", "Grok Build terminal", "Grok Build desktop", "GitHub Copilot CLI", "Kimi Code CLI", "OpenCode"]) {
+    assert.ok(sevenDlg.textContent!.includes(name), `7-agent dialog names ${name}`);
   }
-  assert.equal(eightDlg.querySelectorAll("[data-shared-reader]").length, 8);
+  assert.equal(sevenDlg.textContent!.includes("Antigravity"), false, "7-agent dialog excludes Antigravity");
+  assert.equal(sevenDlg.querySelectorAll("[data-shared-reader]").length, 7);
   assert.equal(fs.readFileSync(agentsFile, "utf8"), agentsOrig);
-  clickButton(eightDlg, "Cancel");
+  clickButton(sevenDlg, "Cancel");
   await waitNoDialog();
 
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
