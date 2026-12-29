@@ -39,6 +39,8 @@ export interface UnopenedFolder {
   code: string;
   // An agent's own folder, such as ~/.claude, rather than a folder inside one.
   agentFolder?: true;
+  // Such a folder that opens but holds nothing, though Packdeck has something in it on record.
+  emptied?: true;
   // A folder of subagents, such as ~/.claude/agents, or one inside it.
   subagentFolder?: true;
   // A folder of hooks, such as ~/.grok/hooks or ~/.pi/agent/extensions, or one inside it.

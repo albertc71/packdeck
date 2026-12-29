@@ -429,16 +429,17 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   };
   const { reads, snapshots } = options.memory ?? createSnapshotMemory();
   const readSnapshot = () => {
-    const closed = engine.closedAgentFolders();
+    const emptied = engine.emptiedAgentFolders();
+    const closed = [...engine.closedAgentFolders(), ...emptied];
     // Two skill roots can hold the same folder, which is named once.
-    const unopened = new Map<string, UnopenedFolder>(closed.map(({ path, error }) => [path, { path, code: error.code ?? "error", agentFolder: true }]));
+    const unopened = new Map<string, UnopenedFolder>(closed.map(({ path, error, emptied }) => [path, { path, code: error.code ?? "error", agentFolder: true, ...(emptied ? { emptied } : {}) }]));
     const named = (holds: Omit<UnopenedFolder, "path" | "code">) => (folder: string, { code }: NodeJS.ErrnoException) => {
       if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error", ...holds });
     };
     // Outside the shared reads, because taking the write lock can first finish an interrupted write.
     const library = { errors: new Map<string, string>(), closed };
     const installed = engine.installed(undefined, named({}), library);
-    const snapshot = reads.during(() => collectingSettingsErrors(library, () => {
+    const snapshot = whileShowing(() => reads.during(() => collectingSettingsErrors(library, () => {
       const subagents = engine.agents(undefined, named({ subagentFolder: true }));
       const hooks = engine.hooks(undefined, named({ hookFolder: true }));
       const commands = engine.commands(undefined, named({ commandFolder: true }));
@@ -507,7 +508,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         allClashes,
         grokSkillsOff,
       };
-    }));
+    })), emptied);
     // A first read of older hook tags may need the write lock. Use fresh reads under it, not the snapshot cache.
     snapshot.tags = engine.bindSettingsHookTags(snapshot.hooks, snapshot.tags);
     return snapshot;
@@ -600,7 +601,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // Opening an item only shows it, so like the snapshot that listed it, this goes on without a folder Packdeck cannot
     // open; the snapshot names that folder. The previews before a run or a save refuse.
     "packdeck.hooks.read": ({ id }: { id: string }) => {
-      const read = whileShowing(() => engine.readHook(id));
+      const read = whileShowing(() => engine.readHook(id), engine.emptiedAgentFolders());
       const code = read.hook.storage === "standalone-file" || read.hook.storage === "extension"
         ? { file: read.hook.relativePath, text: read.content }
         : read.scriptPath !== undefined && read.scriptContent !== undefined ? { file: read.scriptPath, text: read.scriptContent } : undefined;
@@ -728,7 +729,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.toggleAgent(id, enabled, harness),
     "packdeck.agents.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId }> }) =>
       engine.toggleAgentsMany(items),
-    "packdeck.agents.read": ({ id }: { id: string }) => whileShowing(() => engine.readAgent(id)),
+    "packdeck.agents.read": ({ id }: { id: string }) => whileShowing(() => engine.readAgent(id), engine.emptiedAgentFolders()),
     "packdeck.nativePlugins.list": () => engine.nativePlugins(),
     "packdeck.instructions.list": () => engine.instructions(),
     "packdeck.mcp.list": ({ harness, sourceKind, transport }: { harness?: HarnessId; sourceKind?: "installed" | "library"; transport?: "stdio" | "http" | "sse" | "unknown" } = {}) =>

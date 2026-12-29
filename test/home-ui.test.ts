@@ -8,6 +8,8 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
 import { installStandIns } from "./agent-env.ts";
+import { passesThrough } from "./agent-folders.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
 
 const DESKTOP = agentName("cursor");
@@ -461,6 +463,57 @@ test("Home tells a profile whose skill no agent has apart from an empty one", as
   refresh();
   await waitForDom(doc, "the skill in Daily", () => doc.querySelector("#app[aria-busy=false] .deck")?.textContent?.includes("1 skill"));
   assert.equal(await underHeading(doc), "No skills ready in your agents");
+});
+
+// The bug behind this one: with an agent's folder empty, as a drive that drops out leaves it, Home still counted the agent as
+// having the profile's skills. It leaves out one whose folder it cannot open too, and the sidebar names both kinds.
+test("Home leaves out an agent whose folder was emptied after a switch, the sidebar says why, and both count it again once the files are back", async (t) => {
+  const { dir, doc, requests, refresh } = await setup(t, undefined, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    for (const home of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(home, { recursive: true });
+    return { homes };
+  });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "matt", skill: "tdd" });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const sidebar = () => doc.querySelector('[role="complementary"] button[aria-label*="agents ready"]');
+  const reads = (label: string) => waitForDom(doc, label, () => doc.querySelector('#app[aria-busy=false] .deck[data-on]') && sidebar()?.getAttribute("aria-label") === label);
+  refresh();
+  await reads("4 agents ready");
+  assert.equal(await underHeading(doc), "1 skill ready in all 4 agents");
+
+  const grok = path.join(dir, "home", ".grok");
+  fs.renameSync(grok, `${grok}.away`);
+  fs.mkdirSync(grok);
+  refresh();
+  await reads("3 agents ready, 1 folder empty: Grok Build terminal");
+  assert.equal(await underHeading(doc), "1 skill ready in all 3 agents");
+  assert.equal(sidebar()!.textContent, "3 ready,1 folder empty");
+
+  if (!readsEverything && !passesThrough) {
+    const reopen = denyRead(path.join(dir, "home", ".codex"));
+    try {
+      refresh();
+      await reads("2 agents ready, 1 can't open: Codex, 1 folder empty: Grok Build terminal");
+      assert.equal(await underHeading(doc), "1 skill ready in all 2 agents");
+    } finally {
+      reopen();
+    }
+  }
+
+  fs.rmdirSync(grok);
+  fs.renameSync(`${grok}.away`, grok);
+  refresh();
+  await reads("4 agents ready");
+  assert.equal(await underHeading(doc), "1 skill ready in all 4 agents");
+
+  // Antigravity's folder is inside Gemini CLI's, so one empty folder can leave out both.
+  const gemini = path.join(dir, "home", ".gemini");
+  fs.renameSync(gemini, `${gemini}.away`);
+  fs.mkdirSync(gemini);
+  refresh();
+  await reads("3 agents ready, 1 folder empty: Antigravity and Gemini CLI");
+  assert.equal(sidebar()!.textContent, "3 ready,1 folder empty");
 });
 
 test("Undo of Use only this profile turns the others back on together", async (t) => {

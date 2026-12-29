@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { agentName } from "../src/harness-registry.ts";
 import { computeTriggerTest, judgeExpectation, routeRequest, type ExpectationInput, type TriggerReport, type TriggerSkill } from "../src/trigger-test.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { agentFolders, emptied } from "./agent-folders.ts";
 
 // Intent: the goal "a packdeck trigger test command showing which skill a prompt routes to", with its spec's
 // `--expect <skill>` routing checks, no model call, and "strictly read-only, modify no user settings".
@@ -243,6 +244,23 @@ test("an unreadable SKILL.md, skill folder or agent's own folder is named, and -
     assert.match(result.stdout, new RegExp(`^Expected release-notes: no; Claude Code could not be checked, because ${unread} could not be read$`, "m"), locked);
     assert.match(result.stdout, warning, locked);
   }
+});
+
+// A review found an emptied folder said to be unreadable, right above the warning that calls it empty. The Grok Build
+// terminal reads Claude Code's skills too, so it says the same of them.
+test("a folder found empty after Packdeck changed something in it is called empty by each agent that reads it, and --expect fails for them", (t) => {
+  const { home, engine } = agentFolders(t);
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false });
+  emptied([path.join(home, ".claude")], () => {
+    const { status, stdout, stderr } = run(home, ["test", "run the checks this deploy needs", "--expect", "deploy-checks"]);
+    assert.equal(status, 2, stderr);
+    assert.match(stdout, /^Codex: deploy-checks .*\n(?!  not compared)/m);
+    assert.match(stdout, /^Claude Code: .*\n  not compared, because it is empty: its own folder$/m);
+    assert.match(stdout, /^Grok Build terminal: .*\n  not compared, because it is empty: the claude skill folder$/m);
+    assert.match(stdout, /^Expected deploy-checks: no; Claude Code could not be checked, because its own folder is empty; Grok Build terminal could not be checked, because the claude skill folder is empty; /m);
+    assert.match(stdout, /^warning: \S+\.claude: Found an agent's folder empty, though Packdeck changed something in it before$/m);
+    assert.doesNotMatch(stdout, /could not be read/);
+  });
 });
 
 // Each row is one key from that agent's skill documentation, read 2026-12-22.

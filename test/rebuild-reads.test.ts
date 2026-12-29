@@ -162,20 +162,34 @@ function rich(t: TestContext, { moved, signature, settings }: Layout) {
 
 const READERS = ["accessSync", "existsSync", "lstatSync", "openSync", "opendirSync", "readFileSync", "readdirSync", "readlinkSync", "realpathSync", "statSync"] as const;
 
-// Runs something with every path the program asks the file system about noted, and apart those it lists the items of and
-// those whose content it reads.
-function traced(run: () => void): { seen: Set<string>; listed: Set<string>; opened: Set<string> } {
+// Runs something with every path the program asks the file system about noted, and apart those it lists the items of, those
+// it can only learn the first item of and those whose content it reads.
+function traced(run: () => void): { seen: Set<string>; listed: Set<string>; glanced: Set<string>; opened: Set<string> } {
   const seen = new Set<string>();
   const opened = new Set<string>();
   const listed = new Set<string>();
+  const glanced = new Set<string>();
   const calls = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
   const real = READERS.map((name) => [name, calls[name]] as const);
   for (const [name, call] of real) {
     calls[name] = Object.assign(function (this: unknown, target: unknown, ...rest: unknown[]) {
       if (typeof target === "string") seen.add(path.resolve(target));
-      if (typeof target === "string" && (name === "readdirSync" || name === "opendirSync")) listed.add(path.resolve(target));
+      if (typeof target === "string" && name === "readdirSync") listed.add(path.resolve(target));
       if (typeof target === "string" && (name === "readFileSync" || name === "openSync")) opened.add(path.resolve(target));
-      return call.call(this, target, ...rest);
+      const answer = call.call(this, target, ...rest);
+      if (typeof target === "string" && name === "opendirSync") {
+        const at = path.resolve(target);
+        const folder = answer as fs.Dir;
+        const next = folder.readSync.bind(folder);
+        let asked = false;
+        glanced.add(at);
+        folder.readSync = () => {
+          if (asked) listed.add(at);
+          asked = true;
+          return next();
+        };
+      }
+      return answer;
     }, call);
   }
   syncBuiltinESMExports();
@@ -185,7 +199,7 @@ function traced(run: () => void): { seen: Set<string>; listed: Set<string>; open
     for (const [name, call] of real) calls[name] = call;
     syncBuiltinESMExports();
   }
-  return { seen, listed, opened };
+  return { seen, listed, glanced, opened };
 }
 
 const inside = (file: string, folder: string) => file === folder || file.startsWith(folder + path.sep);
@@ -226,16 +240,24 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
     const setup = traced(() => { list = readsForWatchEnv(env); });
     assert.deepEqual(list.scripts.filter((script) => setup.opened.has(script)), [], "finding the scripts reads none of them; the refresh does");
 
-    const { seen, listed } = traced(() => { for (const name of REFRESH) requests[name]({} as never); requests["packdeck.doctor"]({ folders: false }); });
-    const whole = [...list.files, ...list.scripts, ...list.folders, ...list.unfollowed.filter((entry) => !entry.itself).map((entry) => entry.path), list.claudeJson];
-    const alone = list.unfollowed.filter((entry) => entry.itself).map((entry) => entry.path);
-    // A folder on the way to one that is not followed is looked at only to see that it is a folder and no link.
-    const way = list.unfollowed.map((entry) => entry.path);
-    const missing = [...seen].filter((file) =>
-      !whole.some((entry) => inside(file, entry)) &&
-      !ownWork(file, packdeck) &&
-      (listed.has(file) ? file !== packdeck : !alone.includes(file) && !way.some((entry) => inside(entry, file))));
-    assert.deepEqual(missing.map((file) => path.relative(home, file)).sort(), [], `read by a refresh, and not on the list: ${layout}`);
+    const refreshed = (list: RebuildReads, label: string) => {
+      const trace = traced(() => { for (const name of REFRESH) requests[name]({} as never); requests["packdeck.doctor"]({ folders: false }); });
+      const { seen, listed, glanced } = trace;
+      const whole = [...list.files, ...list.scripts, ...list.folders, ...list.unfollowed.filter((entry) => !entry.itself).map((entry) => entry.path), list.claudeJson];
+      const alone = list.unfollowed.filter((entry) => entry.itself).map((entry) => entry.path);
+      const emptiness = list.unfollowed.filter((entry) => entry.emptiness).map((entry) => entry.path);
+      // A folder on the way to one that is not followed is looked at only to see that it is a folder and no link.
+      const way = list.unfollowed.map((entry) => entry.path);
+      const missing = [...seen].filter((file) =>
+        !whole.some((entry) => inside(file, entry)) &&
+        !ownWork(file, packdeck) &&
+        (listed.has(file) ? file !== packdeck
+          : glanced.has(file) ? !emptiness.some((entry) => entry === file || (inside(entry, file) && !fs.existsSync(entry)))
+          : !alone.includes(file) && !way.some((entry) => inside(entry, file))));
+      assert.deepEqual(missing.map((file) => path.relative(home, file)).sort(), [], `read by a refresh, and not on the list: ${label}`);
+      return trace;
+    };
+    const { seen } = refreshed(list, layout);
 
     // The same entry has one name in every layout: where it is when no home is moved.
     const usual = (file: string) => {
@@ -247,6 +269,17 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
       all.add(usual(entry));
       if (seen.has(entry)) read.add(usual(entry));
     }
+
+    // Whether an agent's folder is empty is asked in every refresh. An agent that is not here must not make that list the
+    // person's whole home folder, or one the environment moved every agent to.
+    const homeOf = (name: string) => env[name] ?? path.join(home, HOMES[name]);
+    const [kimi, grok] = [homeOf("PACKDECK_KIMI_HOME"), homeOf("PACKDECK_GROK_HOME")];
+    for (const folder of [kimi, grok, homeOf("PACKDECK_OPENCODE_HOME"), path.join(home, ".config", "agents")]) fs.rmSync(folder, { recursive: true, force: true });
+    fs.mkdirSync(grok);
+    put(path.join(home, ".config", "htop", "htoprc"), "");
+    const { listed, glanced } = refreshed(readsForWatchEnv(env), `${layout}, with one agent's folder empty and two agents gone`);
+    assert.ok(glanced.has(grok), "the empty folder was found by looking into it");
+    assert.deepEqual([home, path.dirname(kimi)].filter((folder) => listed.has(folder) || glanced.has(folder)), [], `folders that hold more than an agent's own: ${layout}`);
   }
   assert.deepEqual([...all].filter((entry) => !read.has(entry)), [], "on the list, and read in no layout");
 });

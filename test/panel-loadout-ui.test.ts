@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
@@ -114,27 +115,51 @@ test("Loadout view stays hidden behind a default-off Settings switch and renders
 
 // A closed agent folder: a report that the app showed only an error when it could not open an agent's own folder, and a
 // review that then found the agent called not found, with the count of what it loads shown as if it were known.
-test("the matrix and the Loadout keep an agent whose folder cannot be opened and say so, instead of calling it not found or counting what it loads", {
-  skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
-}, async (t) => {
-  const { dir, doc, button, nav } = await setup(t);
+// An emptied one: a later report that the app still counted what an agent loads while the folder Packdeck wrote in was empty.
+const outOfReach = [
+  {
+    how: "cannot be opened", skip: readsEverything || passesThrough, leave: denyRead,
+    short: "Can't open", title: "Claude Code (Packdeck cannot open its folder)", cell: "Unknown: Packdeck can't open Claude Code's folder",
+    state: "Can't open its folder", why: "Packdeck could not open this agent's folder, so what it loads is unknown",
+    notice: { label: "Agent folders Packdeck could not open", says: /1 agent folder could not be opened\./ },
+  },
+  {
+    how: "is found empty", skip: false, leave: (folder: string) => {
+      fs.renameSync(folder, `${folder}.away`);
+      fs.mkdirSync(folder);
+      return () => { fs.rmdirSync(folder); fs.renameSync(`${folder}.away`, folder); };
+    },
+    short: "Folder empty", title: "Claude Code (its folder is empty)", cell: "Unknown: Claude Code's folder is empty",
+    state: "Its folder is empty", why: "Packdeck found this agent's folder empty, so what it loads is unknown",
+    notice: { label: "Agent folders Packdeck found empty", says: /1 agent folder is empty\..* change nothing in it until the files are back\. If you emptied it yourself, put any file in it/ },
+  },
+];
+for (const { how, skip, leave, short, title, cell, state, why, notice } of outOfReach) test(`the Library, Settings and the Loadout keep an agent whose folder ${how} and say so, instead of calling it not found or counting what it loads`, { skip }, async (t) => {
+  const { dir, doc, button, nav, requests } = await setup(t);
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
   nav("settings");
   await waitForDom(doc, "the Loadout switch", () => doc.querySelector('[aria-label="Loadout view"]'));
   doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
   await waitForDom(doc, "Loadout in the sidebar", () => doc.querySelector('[data-focus-key="nav:loadout"]'));
 
   // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
-  const reopen = denyRead(path.join(dir, "claude"));
+  const reopen = leave(path.join(dir, "claude"));
   try {
     nav("skills");
     await waitForDom(doc, "the layouts", () => doc.querySelector('[data-focus-key="skills-layout:matrix"]'));
     doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
     button("Refresh").click();
     const column = (id: string) => doc.querySelector(`[data-testid="coverage-matrix"] th[data-matrix-harness="${id}"]`);
-    await waitForDom(doc, "the closed agent's column", () => column("claude")?.textContent?.includes("Can't open"));
-    assert.equal(column("claude")!.getAttribute("title"), "Claude Code (Packdeck cannot open its folder)");
+    await waitForDom(doc, "the agent's column", () => column("claude")?.textContent?.includes(short));
+    const [named, ...others] = doc.querySelectorAll('section[aria-label^="Agent folders"]');
+    assert.deepEqual([named.getAttribute("aria-label"), others.length], [notice.label, 0]);
+    const said = named.textContent!;
+    assert.match(said, notice.says);
+    assert.ok(said.includes(path.join(dir, "claude")), said);
+    assert.equal(column("claude")!.getAttribute("title"), title);
     assert.equal(column("codex")!.getAttribute("title"), "Codex (detected)");
-    assert.deepEqual([...new Set([...doc.querySelectorAll('[data-matrix-cell$="::claude"]')].map((cell) => cell.getAttribute("title")))], ["Unknown: Packdeck can't open Claude Code's folder"]);
+    assert.deepEqual([...new Set([...doc.querySelectorAll('[data-matrix-cell$="::claude"]')].map((cell) => cell.getAttribute("title")))], [cell]);
     doc.querySelector<HTMLButtonElement>('[data-testid="matrix-show-all-agents"]')!.click();
     await waitForDom(doc, "an agent that is not here", () => column("cursor"));
     const absent = [...doc.querySelectorAll('th[data-matrix-harness]')].filter((head) => head.textContent?.includes("Not found")).length;
@@ -142,13 +167,16 @@ test("the matrix and the Loadout keep an agent whose folder cannot be opened and
     await waitForDom(doc, "only the agents here", () => !column("cursor"));
     assert.equal(doc.querySelector('[data-testid="matrix-show-all-agents"]')!.textContent, `Show all agents (+${absent})`);
 
+    nav("settings");
+    await waitForDom(doc, "the agent in Settings", () => doc.querySelector('[data-settings-agent="claude"]')?.textContent?.includes(state));
+
     nav("loadout");
     const tab = () => doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:claude"]');
-    await waitForDom(doc, "the closed agent's tab", tab);
-    assert.equal(tab()!.textContent, "Claude CodeCan't open");
+    await waitForDom(doc, "the agent's tab", tab);
+    assert.equal(tab()!.textContent, `Claude Code${short}`);
     tab()!.click();
-    await waitForDom(doc, "the closed agent's loadout", () => doc.querySelector('[data-testid="loadout-agent-panel:claude"]'));
-    assert.equal(doc.querySelector('[data-testid="loadout-agent-panel:claude"]')!.textContent, "Claude CodeCan't open its folderPackdeck could not open this agent's folder, so what it loads is unknown");
+    await waitForDom(doc, "the agent's loadout", () => doc.querySelector('[data-testid="loadout-agent-panel:claude"]'));
+    assert.equal(doc.querySelector('[data-testid="loadout-agent-panel:claude"]')!.textContent, `Claude Code${state}${why}`);
     for (const count of ["loadout-agent-tokens", "loadout-kind-filter:skill", "loadout-profile-impacts"]) assert.ok(!doc.querySelector(`[data-testid="${count}"]`), count);
   } finally {
     reopen();

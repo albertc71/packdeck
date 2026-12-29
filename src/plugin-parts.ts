@@ -613,6 +613,11 @@ function programName(token: string): string {
   return path.basename(posix(token)).toLowerCase().replace(/\.(?:cmd|exe|bat|ps1|com)$/, "");
 }
 
+// Whether a command's first word names an interpreter whose next word must be a file in the pack (judgeLaunch).
+export function isPackInterpreter(token: string): boolean {
+  return INTERPRETERS.has(programName(token));
+}
+
 const WINDOWS_PROGRAM = "a Windows program (PE)";
 // Windows starts a file as a program only by these extensions; any other, a batch file included, it hands to the
 // program its type names, whatever the file's first bytes.
@@ -1692,8 +1697,9 @@ const ANTIGRAVITY_TOOLS: Record<string, string[]> = {
   WebFetch: ["read_url_content"],
   Task: ["invoke_subagent"],
 };
-// Events Antigravity runs plugin hooks on.
-export const ANTIGRAVITY_EVENTS: ReadonlySet<string> = new Set(["PreToolUse", "PostToolUse", "SessionStart", "Stop"]);
+// Events Antigravity runs hooks on, as agy plugin validate 1.6.4 names them for a hooks.json in Antigravity's own form.
+// Google's plugins page names only four, without PreInvocation and PostInvocation.
+export const ANTIGRAVITY_EVENTS: ReadonlySet<string> = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop", "PreToolUse", "PostToolUse"]);
 // Events Codex runs hooks on, as its hooks documentation lists them for command hooks.
 export const CODEX_EVENTS: ReadonlySet<string> = new Set([
   "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact",
@@ -1707,7 +1713,7 @@ export function antigravityMatcher(matcher: string | undefined): string | null |
   return [...new Set(names.flatMap((item) => ANTIGRAVITY_TOOLS[item]))].join("|");
 }
 
-// Packdeck writes Antigravity's tool events grouped under a matcher and lifecycle events (SessionStart, Stop) as bare entries.
+// Packdeck writes Antigravity's tool events grouped under a matcher and its other events as bare entries.
 export function antigravityHookGrouped(event: string | undefined): boolean {
   return event === "PreToolUse" || event === "PostToolUse";
 }
