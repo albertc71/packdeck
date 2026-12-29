@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, type HarnessSpec } from "./harness-registry.ts";
 import { insideSource, pathsOverlap, routeLeaf } from "./paths.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { PackdeckError } from "./store.ts";
 import type { Homes, SkillRoot } from "./types.ts";
 
@@ -76,7 +77,7 @@ export function resolveManifest(manifest: Manifest, homes: Homes, existing: Skil
     const name = entry.path;
     const dir = folderPath(name, home);
     const info = routeLeaf(dir, home);
-    if (!info?.isDirectory() || !path.relative(fs.realpathSync(home), fs.realpathSync(dir))) throw new PackdeckError(`${name} must exist as a plain folder without links`);
+    if (!info?.isDirectory() || !path.relative(resolveLinks(home), resolveLinks(dir))) throw new PackdeckError(`${name} must exist as a plain folder without links`);
     if (pathsOverlap(dir, homes.packdeck)) throw new PackdeckError(`${name} overlaps the Packdeck library`);
     if (seen.some((other) => pathsOverlap(dir, other))) throw new PackdeckError(`${name} overlaps another Agent folder`);
     seen.push(dir);

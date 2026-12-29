@@ -10,6 +10,7 @@ import { closedBy } from "./closed-folders.ts";
 import { agentName } from "./harness-registry.ts";
 import { lineDiff, splitLines, type DiffRow } from "./line-diff.ts";
 import { insideRoot, resolveHarnessHomes } from "./paths.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { isGone } from "./skills.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
@@ -129,7 +130,7 @@ function compactPath(fullPath: string, userHome: string): string {
 
 function safeRealPath(target: string): string | null {
   try {
-    return fs.realpathSync(target);
+    return resolveLinks(target);
   } catch {
     return null;
   }
@@ -257,7 +258,7 @@ function readInstructionFile(spec: {
 
   let realTarget: string;
   try {
-    realTarget = fs.realpathSync(spec.fullPath);
+    realTarget = resolveLinks(spec.fullPath);
   } catch (error) {
     warnings.push(readFailure(error, base.isSymlink));
     return { record: base, rawText: null };
@@ -343,7 +344,7 @@ function collectRuleFiles(
   }
   let realDir: string;
   try {
-    realDir = fs.realpathSync(rulesDir);
+    realDir = resolveLinks(rulesDir);
   } catch (error) {
     const shown = compactPath(rulesDir, opts.userHome);
     globalWarnings.push(
@@ -468,7 +469,7 @@ function collectRuleFiles(
       let realTarget: string;
       let targetStat: fs.Stats;
       try {
-        realTarget = fs.realpathSync(full);
+        realTarget = resolveLinks(full);
         targetStat = fs.statSync(realTarget);
       } catch (error) {
         if (isRuleExt) {

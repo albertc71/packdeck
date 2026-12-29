@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveLinks } from "./resolve-links.ts";
 import { PackdeckError } from "./store.ts";
 import {
   buildHarnessArgv,
@@ -221,7 +222,7 @@ export function detectNativeTerminals(opts: TerminalDetectOptions = {}): NativeT
   const exists = opts.existsSync ?? ((p: string) => fs.existsSync(p));
   const checkExec = opts.isExecutable ?? ((p: string) => defaultIsExecutable(p, platform === "win32"));
   const resolveReal = opts.realpathSync ?? ((p: string) => {
-    try { return fs.realpathSync(p); } catch { return p; }
+    try { return resolveLinks(p); } catch { return p; }
   });
   const found: NativeTerminalInfo[] = [];
   const seenPaths = new Set<string>();

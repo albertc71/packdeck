@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { CREW_ROOTS, CREW_UNKNOWN, type CrewSource, type CrewState, type CrewCopy, type CrewBadge, type CrewConfig } from "./crew-reader-contract.ts";
+import { resolveLinks } from "./resolve-links.ts";
 
 const CHANNEL = "inf:settings:personal-resources:get";
 const EXCLUDED = "infinitary-axi";
@@ -13,7 +14,7 @@ function names(dir: string): string[] {
   try { return fs.readdirSync(dir).sort(); } catch { return []; }
 }
 function realPath(file: string): string | null {
-  try { return fs.realpathSync(file); } catch { return null; }
+  try { return resolveLinks(file); } catch { return null; }
 }
 function isFile(file: string): boolean {
   try { return fs.statSync(file).isFile(); } catch { return false; }

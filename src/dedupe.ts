@@ -16,6 +16,7 @@ import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, p
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PARTS_RECORD, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
 import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHookLayout, readTomlTableBooleans, tomlStatements, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
@@ -248,7 +249,7 @@ function hashText(hash: ReturnType<typeof createHash>, value: string): void {
   hashField(hash, Buffer.from(value, "utf8"));
 }
 
-// Both come from fs.realpathSync, already absolute and normal, so only the letter case Windows ignores is left to
+// Both come from resolveLinks, already absolute and normal, so only the letter case Windows ignores is left to
 // settle. Every pair of items is compared, so resolving them here again would repeat that thousands of times.
 function sameRealPath(left: string | null, right: string | null): boolean {
   if (!left || !right) return false;
@@ -635,7 +636,7 @@ function normalizeProgramPath(token: string): string {
   if (process.platform === "win32") return program.replaceAll("\\", "/");
   if (!path.isAbsolute(program)) return program;
   try {
-    return path.join(fs.realpathSync(path.dirname(program)), path.basename(program));
+    return path.join(resolveLinks(path.dirname(program)), path.basename(program));
   } catch {
     return program;
   }
@@ -755,7 +756,7 @@ export function canonicalFileIdentity(
   try {
     const lstat = fs.lstatSync(filePath);
     isSymlink = lstat.isSymbolicLink();
-    realPath = fs.realpathSync(filePath);
+    realPath = resolveLinks(filePath);
     if (isSymlink) symlinkTarget = realPath;
     const stat = fs.statSync(realPath);
     if (!stat.isFile()) {
@@ -805,7 +806,7 @@ export function canonicalSkillIdentity(
     } else if (fs.lstatSync(directory).isSymbolicLink()) {
       isSymlink = true;
     }
-    realRoot = fs.realpathSync(directory);
+    realRoot = resolveLinks(directory);
     if (isSymlink) symlinkTarget = realRoot;
     if (!fs.statSync(realRoot).isDirectory()) {
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} is not a directory` });
@@ -857,7 +858,7 @@ export function canonicalSkillIdentity(
         let target: string;
         let stat: fs.Stats;
         try {
-          target = fs.realpathSync(ledTo(full));
+          target = resolveLinks(ledTo(full));
           stat = fs.statSync(target);
         } catch (error) {
           pushLinkWarning(warnings, full, error, harness);
@@ -2992,7 +2993,7 @@ export function buildApplyDedupePlan(
 function resolveGrokPluginsDir(grokHome: string): string {
   const raw = path.join(grokHome, "plugins");
   try {
-    return fs.realpathSync(raw);
+    return resolveLinks(raw);
   } catch {
     return path.resolve(raw);
   }
@@ -3255,9 +3256,9 @@ export function verifyGrokInspect(
       .map(([name, sources]) => ({ name, sources }));
 
     const rawClaudePlugins = path.join(homes.claude, "plugins");
-    const claudePluginsRoot = normalizePath(fs.existsSync(rawClaudePlugins) ? fs.realpathSync(rawClaudePlugins) : rawClaudePlugins);
+    const claudePluginsRoot = normalizePath(fs.existsSync(rawClaudePlugins) ? resolveLinks(rawClaudePlugins) : rawClaudePlugins);
     const isUnderClaudePlugins = (pluginPath: string): boolean => {
-      const resolved = normalizePath(fs.existsSync(pluginPath) ? fs.realpathSync(pluginPath) : pluginPath);
+      const resolved = normalizePath(fs.existsSync(pluginPath) ? resolveLinks(pluginPath) : pluginPath);
       const rel = path.relative(claudePluginsRoot, resolved);
       return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
     };
@@ -3681,7 +3682,7 @@ export function runDedupeCheck(
     const configText = readGrokConfigText(grokConfig);
     const resolveRealPath = (target: string): string => {
       try {
-        return normalizePath(fs.realpathSync(target));
+        return normalizePath(resolveLinks(target));
       } catch {
         return normalizePath(path.resolve(target));
       }

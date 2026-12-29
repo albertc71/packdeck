@@ -11,6 +11,7 @@ import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDiges
 import { returnPlace, withSkillsBack } from "./returned-skills.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
+import { resolveLinks, stepsBack } from "./resolve-links.ts";
 export { removeTree } from "./remove-tree.ts";
 import type { EntityQuarantineEntry, GitRefKind, GrokDedupeMode, Homes, PackRecord, Profile, ProfileMember, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
@@ -1353,7 +1354,7 @@ function stagePackCopyWithRefs(
   } else if (parsed.local) {
     // Resolve only the root folder itself so a folder given through a direct symlink copies its contents
     // into files/ rather than failing with EEXIST trying to copy the symlink over the directory.
-    fs.cpSync(fs.realpathSync(parsed.local), directory, { recursive: true });
+    fs.cpSync(resolveLinks(parsed.local), directory, { recursive: true });
   }
   const refs = locatedSource.git
     ? checkedOut(directory, locatedSource.branch, locatedSource.commit, Boolean(locatedSource.branch), locatedSource.refKind)
@@ -1362,7 +1363,7 @@ function stagePackCopyWithRefs(
   try {
     const pack = describePack(directory, id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
     if (refs.refKind) pack.refKind = refs.refKind;
-    if (parsed.local) pack.source = fs.realpathSync(parsed.local);
+    if (parsed.local) pack.source = resolveLinks(parsed.local);
     pack.refresh = { kind: "add", digest: writeDigest(directory), folders: skillFolders, gitTrees: gitSkillTrees(directory, pack) };
     assertProfilesCompatibleWithPack(home, pack);
     savePack(home, pack);
@@ -1532,17 +1533,17 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
     ...scan,
     ...(returning ? { view: returning.view, knownName: (relativePath) => returning.names.get(relativePath) ?? scan?.knownName?.(relativePath) } : {}),
   });
-  // Apply compares real folders, and a link realpathSync cannot follow has none here. The disk tells it only once the skills are back.
-  if (returning) for (const skill of onDisk) {
-    if (!skill.isSymlink || skill.symlinkTarget) continue;
-    try { skill.symlinkTarget = returning.view.opened(skill.directory); } catch { /* Gone since the scan. */ }
-  }
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
   const ledTo = linksBefore(quarantine);
   const quarantinedForRoot: SkillRecord[] = quarantine
     .filter((entry) => entry.rootId === root.id && !seenRel.has(entry.relativePath))
     .map((entry) => {
-      const directory = entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath;
+      // The record keeps a full path as the person wrote it. No name can be joined to one that steps back, so the folder it
+      // leads to is used, and nothing where it leads nowhere.
+      const written = entry.isSymlink ? entry.symlinkTarget : undefined;
+      const led = written && stepsBack(written) ? ledTo(written) : written;
+      const target = led && !stepsBack(led) ? led : undefined;
+      const directory = target ?? entry.quarantinePath;
       const file = path.join(directory, "SKILL.md");
       const textFile = ledTo(file);
       return {
@@ -1554,7 +1555,7 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
         relativePath: entry.relativePath,
         folderName: path.basename(entry.relativePath),
         isSymlink: entry.isSymlink,
-        ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
+        ...(target ? { symlinkTarget: target } : {}),
         ...(textFile === file ? {} : { textFile }),
         harnesses,
       };

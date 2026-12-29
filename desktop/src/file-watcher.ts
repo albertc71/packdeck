@@ -10,6 +10,7 @@ import { hookReads, oncePerFile } from "../../src/hooks.ts";
 import { homesFromEnv, pluginSlug, withCustomSkillRoots } from "../../src/paths.ts";
 import { loadPlugins, type Plugin } from "../../src/plugins.ts";
 import { claudeServersDigest, rebuildReads, type RebuildReads } from "../../src/rebuild-reads.ts";
+import { resolveLinks } from "../../src/resolve-links.ts";
 import { loadProfiles, loadSettings } from "../../src/store.ts";
 import { MAX_PENDING_PATHS, type FsChangeEvent } from "./requests.ts";
 
@@ -276,7 +277,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   const waitForStream = options.waitForStream ?? (process.platform === "darwin" && !options.watchDir ? waitForMacStream : null);
   const fileWatch = options.fileWatch ?? defaultFileWatch;
   const lstat = options.lstat ?? ((target: string) => fs.lstatSync(target, { bigint: true }));
-  const realpath = options.realpath ?? ((target: string) => fs.realpathSync(target));
+  const realpath = options.realpath ?? ((target: string) => resolveLinks(target));
   const linksIn = (dir: string) => fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => entry.name);
   const now = options.now ?? (() => Date.now());
 
