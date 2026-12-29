@@ -31,7 +31,7 @@ import {
 import { atomicWrite, atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
 import { assignableSecondaryGid } from "./assignable-gid.ts";
-import { scratch as harnessScratch } from "./harness-fixture.ts";
+import { only, scratch as harnessScratch } from "./harness-fixture.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder } from "./scratch-folder.ts";
 import { writtenPath } from "./written-path.ts";
@@ -51,6 +51,10 @@ import { writtenPath } from "./written-path.ts";
 const matt = fileURLToPath(new URL("./fixtures/matt", import.meta.url));
 const posix = process.platform !== "win32";
 const nonRootPosix = posix && process.getuid?.() !== 0;
+const linuxX64WorkerOnly = { skip: only.skip && "needs the Linux x64 worker" };
+const linuxX64NonRootOnly = {
+  skip: (only.skip && "needs the Linux x64 worker") || (!nonRootPosix && "needs non-root POSIX permissions"),
+};
 
 // Codex stores a portable marketplace path; Claude and individual skill entries use native paths.
 const codexSource = (root: string) => JSON.stringify(`${root.split(path.sep).join("/")}/.packdeck/generated/marketplace`);
@@ -166,7 +170,7 @@ function strayTemps(dirs: string[]): string[] {
   );
 }
 
-test("bounded check: every filesystem step across switches, hooks, MCP, registered-harness restore, restores, and rollbacks exposes only independently specified old or new bytes", async (t) => {
+test("bounded check: every filesystem step across switches, hooks, MCP, restores, and rollbacks exposes only independently specified old or new bytes", async (t) => {
   const { root, homes, files, engine, v } = makeHomes(t, true);
   const watched = Object.values(files).map((file) => path.resolve(file));
   const dirs = [homes.claude, homes.codex, homes.gemini, homes.grok, homes.pi!];
@@ -476,9 +480,12 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
       assert.equal(fs.lstatSync(hm.files.codex).gid, secondaryGid);
     }
   }
+});
 
-  // Registered-harness switch and Restore publish atomically with independently specified bytes at every filesystem step.
-  {
+test(
+  "bounded check: every filesystem step across registered-harness switch and restore exposes only independently specified old or new bytes",
+  linuxX64WorkerOnly,
+  async (t) => {
     const made = harnessScratch(t);
     made.approve();
     const before = '{\n  "skills": {\n    "disabled": []\n  }\n}\n';
@@ -515,8 +522,8 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
       assert.equal(made.read(), expectedAfter, `${label}: final bytes mismatch`);
       for (const value of seen) assert.ok(value === start || value === expectedAfter, `${label}: unexpected bytes ${JSON.stringify(value)}`);
     }
-  }
-});
+  },
+);
 
 test("bounded check: ENOSPC across profile on, restore, and rollback leaves exact bytes intact, and deterministic SIGKILL mid-publication recovers cleanly", async (t) => {
   for (const op of ["on", "restore", "rollback"] as const) {
@@ -1145,21 +1152,6 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
       assert.equal(fs.lstatSync(def.files.claude).mode & 0o777, 0o600);
     }
 
-    // Registered-harness switch and Restore preserve secondary gid AND POSIX ACL.
-    {
-      const made = harnessScratch(t);
-      fs.chmodSync(made.file, 0o600);
-      if (secondaryGid !== undefined) fs.chownSync(made.file, -1, secondaryGid);
-      const expectedHarnessAcl = setNamedUserAcl(made.file);
-      made.approve();
-      await made.flip("alpha");
-      assert.equal(readLinuxAclRaw(made.file), expectedHarnessAcl);
-      if (secondaryGid !== undefined) assert.equal(fs.lstatSync(made.file).gid, secondaryGid);
-      assert.deepEqual(made.engine.restore(), []);
-      assert.equal(readLinuxAclRaw(made.file), expectedHarnessAcl);
-      if (secondaryGid !== undefined) assert.equal(fs.lstatSync(made.file).gid, secondaryGid);
-    }
-
     // Unpreservable ACL refuses untouched.
     {
       const refused = makeHomes(t, true);
@@ -1265,7 +1257,30 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
   }
 });
 
-test("bounded check: late chmod during final ACL probe, mid-journaling mutations, registered-harness stale mode, generic atomicWrite isolation, and owned temp/backup cleanup", async (t) => {
+test(
+  "bounded check: registered-harness switch and restore preserve secondary gid and Linux POSIX ACLs",
+  linuxX64WorkerOnly,
+  async (t) => {
+    const made = harnessScratch(t);
+    if (!linuxPosixAclAvailable(made.dir)) {
+      t.skip("needs Linux POSIX ACL support");
+      return;
+    }
+    const secondaryGid = assignableSecondaryGid(made.dir);
+    fs.chmodSync(made.file, 0o600);
+    if (secondaryGid !== undefined) fs.chownSync(made.file, -1, secondaryGid);
+    const expectedHarnessAcl = setNamedUserAcl(made.file);
+    made.approve();
+    await made.flip("alpha");
+    assert.equal(readLinuxAclRaw(made.file), expectedHarnessAcl);
+    if (secondaryGid !== undefined) assert.equal(fs.lstatSync(made.file).gid, secondaryGid);
+    assert.deepEqual(made.engine.restore(), []);
+    assert.equal(readLinuxAclRaw(made.file), expectedHarnessAcl);
+    if (secondaryGid !== undefined) assert.equal(fs.lstatSync(made.file).gid, secondaryGid);
+  },
+);
+
+test("bounded check: late chmod during final ACL probe, mid-journaling mutations, generic atomicWrite isolation, and owned temp/backup cleanup", async (t) => {
   const cases: Array<{
     name: string;
     skip?: boolean;
@@ -1438,29 +1453,6 @@ test("bounded check: late chmod during final ACL probe, mid-journaling mutations
     assert.deepEqual(strayTemps([homes.claude]), []);
   }
 
-  // Registered-harness Restore retains a chmod that lands between readSettings and atomicWriteSettings.
-  if (nonRootPosix) {
-    const made = harnessScratch(t);
-    fs.chmodSync(made.file, 0o644);
-    made.approve();
-    await made.flip("alpha");
-    assert.equal(fs.lstatSync(made.file).mode & 0o777, 0o644);
-    const origRead = fs.readFileSync;
-    let tightened = false;
-    t.mock.method(fs, "readFileSync", ((target: fs.PathOrFileDescriptor, options?: unknown) => {
-      const out = (origRead as (...args: unknown[]) => unknown)(target, options);
-      if (!tightened && typeof target === "string" && path.resolve(target) === path.resolve(made.file)) {
-        tightened = true;
-        fs.chmodSync(made.file, 0o600);
-      }
-      return out;
-    }) as typeof fs.readFileSync);
-    assert.deepEqual(made.engine.restore(), []);
-    t.mock.restoreAll();
-    assert.equal(tightened, true);
-    assert.equal(fs.lstatSync(made.file).mode & 0o777, 0o600);
-  }
-
   // Generic atomicWrite keeps main's behavior: confirm runs once, and read-only / hard-linked exports still replace cleanly.
   {
     const dir = plainFolder("packdeck-generic-atomic-");
@@ -1574,6 +1566,32 @@ test("bounded check: late chmod during final ACL probe, mid-journaling mutations
     assert.equal(fs.readFileSync(decoyPath, "utf8"), "decoy", `${label} deleted decoy after symlink retarget`);
   }
 });
+
+test(
+  "bounded check: registered-harness restore retains a chmod that lands between readSettings and atomicWriteSettings",
+  linuxX64NonRootOnly,
+  async (t) => {
+    const made = harnessScratch(t);
+    fs.chmodSync(made.file, 0o644);
+    made.approve();
+    await made.flip("alpha");
+    assert.equal(fs.lstatSync(made.file).mode & 0o777, 0o644);
+    const origRead = fs.readFileSync;
+    let tightened = false;
+    t.mock.method(fs, "readFileSync", ((target: fs.PathOrFileDescriptor, options?: unknown) => {
+      const out = (origRead as (...args: unknown[]) => unknown)(target, options);
+      if (!tightened && typeof target === "string" && path.resolve(target) === path.resolve(made.file)) {
+        tightened = true;
+        fs.chmodSync(made.file, 0o600);
+      }
+      return out;
+    }) as typeof fs.readFileSync);
+    assert.deepEqual(made.engine.restore(), []);
+    t.mock.restoreAll();
+    assert.equal(tightened, true);
+    assert.equal(fs.lstatSync(made.file).mode & 0o777, 0o600);
+  },
+);
 
 test("real two-process concurrent reads during switches observe independently specified exact complete byte versions and real publications", async (t) => {
   const { root, files, engine, v } = makeHomes(t, true);
