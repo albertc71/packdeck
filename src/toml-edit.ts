@@ -1742,8 +1742,11 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
       const last = lastGroups.get(event);
       const parentMatch = currentEventBlock && currentEventBlock.event === event ? currentEventBlock : null;
       const ownerBlock = parentMatch ?? last?.block ?? null;
-      // When another table parted this hook from its [[hooks.<Event>]] header, refuse splicing every hook of the group.
-      if (!parentMatch) markGroupParted(last?.block);
+      if (!parentMatch) {
+        markGroupParted(last?.block);
+        // This child also interrupts the other event if its next child follows here.
+        currentEventBlock = null;
+      }
       const matcher = typeof fields.matcher === "string" ? fields.matcher : (ownerBlock?.matcher ?? "");
       const groupIndex = ownerBlock ? ownerBlock.groupIndex : (eventGroupCounts.get(event) ?? 0);
       // Count every nested handler before skipping non-command/url entries so both group removal and legacy guardrail hookIndex stay aligned.

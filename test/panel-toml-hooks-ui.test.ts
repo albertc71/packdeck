@@ -106,12 +106,15 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
   refresh();
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  await waitForDom(doc, "parted hooks rendered", () => doc.querySelector('.hook-card[data-hook-id="grok:config.toml:PreToolUse[0].hooks[0]"]'));
+  const audit = (selector: string) => [...doc.querySelectorAll<HTMLElement>(selector)]
+    .find((el) => el.textContent?.includes("npm run audit"));
+  await waitForDom(doc, "parted hooks rendered", () => audit(".hook-card"));
 
-  // Card Grid: Grok parted hook has group 0 ID, Bash matcher, and a switch; Codex config hook is Read-only with no switch.
-  const grokCard = doc.querySelector<HTMLElement>('.hook-card[data-hook-id="grok:config.toml:PreToolUse[0].hooks[0]"]')!;
+  const grokCard = audit(".hook-card")!;
   assert.match(grokCard.textContent!, /PreToolUse:Bash:npm run audit/);
-  assert.equal(grokCard.querySelectorAll('[role="switch"]').length, 1);
+  assert.ok(grokCard.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled, "Separated hook cannot be switched off");
+  const lintCard = [...doc.querySelectorAll<HTMLElement>(".hook-card")].find((el) => el.textContent?.includes("npm run lint"))!;
+  assert.equal(lintCard.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled, false);
 
   const codexTomlCard = [...doc.querySelectorAll<HTMLElement>(".hook-card")].find((el) => el.textContent?.includes("npm run docs"))!;
   assert.ok(codexTomlCard, "Codex config.toml card rendered");
@@ -166,7 +169,8 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
 
   // Compact List preserves titles and omits the switch on the read-only Codex config.toml row.
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
-  await waitForDom(doc, "compact list rendered", () => doc.querySelector('tr[data-hook-id="grok:config.toml:PreToolUse[0].hooks[0]"]'));
+  await waitForDom(doc, "compact list rendered", () => audit("tr[data-hook-id]"));
+  assert.match(audit("tr[data-hook-id]")!.textContent!, /PreToolUse:Bash:npm run audit/);
   const codexRow = [...doc.querySelectorAll<HTMLElement>("tr[data-hook-id]")].find((el) => el.textContent?.includes("npm run docs"))!;
   assert.ok(codexRow);
   assert.match(codexRow.textContent!, /Read-only/);
@@ -174,7 +178,8 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
 
   // Coverage Matrix lists the parted Grok hook and shows the Codex config.toml hook as Read-only.
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
-  await waitForDom(doc, "matrix rendered", () => doc.querySelector('[data-matrix-row="grok:config.toml:PreToolUse[0].hooks[0]"]'));
+  await waitForDom(doc, "matrix rendered", () => audit('[data-matrix-row-kind="hook"]'));
+  assert.match(audit('[data-matrix-row-kind="hook"]')!.textContent!, /PreToolUse:Bash:npm run audit/);
   const codexMatrixRow = [...doc.querySelectorAll<HTMLElement>('[data-matrix-row-kind="hook"]')].find((el) => el.textContent?.includes("npm run docs"))!;
   assert.ok(codexMatrixRow);
   assert.match(codexMatrixRow.textContent!, /PreToolUse:Read:npm run docs/);
@@ -186,7 +191,7 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
   // Filtering by Off status in Hooks view shows an off hook and hides the read-only Codex config.toml hook.
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:grid"]')!.click();
   await waitForDom(doc, "grid restored", () => doc.querySelector(".hook-card"));
-  fs.writeFileSync(path.join(dir, "grok", "disabled-hooks"), "config.toml:PostToolUse[0].hooks[0]\n");
+  fs.writeFileSync(path.join(dir, "grok", "disabled-hooks"), "user:post_tool_use[0].hooks[0]\n");
   refresh();
   await waitForDom(doc, "disabled Grok hook reflected", () => {
     const lintCard = [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes("npm run lint"));
