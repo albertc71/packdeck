@@ -83,6 +83,14 @@ const skillFolders = (folder: string): string[] => {
   }
 };
 
+const holdsMarkdown = (folder: string): boolean => {
+  try {
+    return fs.readdirSync(folder, { recursive: true, encoding: "utf8" }).some((name) => name.endsWith(".md"));
+  } catch {
+    return false;
+  }
+};
+
 const off: EntityStateStatus[] = ["off-packdeck", "off-external", "quarantined"];
 const runs = (record: { harnesses?: HarnessId[]; states?: HarnessEntityState[]; sourceKind: string; quarantined?: boolean; stashed?: boolean }, agent: HarnessId) =>
   record.sourceKind !== "library" && !!record.harnesses?.includes(agent) && !record.quarantined && !record.stashed &&
@@ -139,10 +147,13 @@ export function profileWindow(home: string, options: ApplyOptions, request: Prof
   name("MCP servers", outsideParts(scanMcpServers(homes, home).filter((record) => record.enabled !== false && runs(record, agent)), "mcp"));
   name("Subagents", outsideParts(scanAgents(homes, home).filter((record) => runs(record, agent)), "agent"));
   const instructions = agent === "claude" ? ["CLAUDE.md", "CLAUDE.local.md", path.join(".claude", "CLAUDE.md")] : ["AGENTS.md", "AGENTS.override.md"];
-  name("Instructions", [
-    ...instructions.map((file) => path.join(agentHome, path.basename(file))),
-    ...upward(cwd).flatMap((folder) => instructions.map((file) => path.join(folder, file))),
-  ].filter((file) => fs.existsSync(file)));
+  const above = (files: string[]) => upward(cwd).flatMap((folder) => files.map((file) => path.join(folder, file)))
+    .filter((file) => path.dirname(file) !== agentHome && fs.existsSync(file));
+  let inFolders = above(instructions);
+  // Claude Code reads a folder's AGENTS.md only where no CLAUDE.md file applies to it.
+  if (agent === "claude" && inFolders.length === 0) inFolders = above(["AGENTS.md", path.join(".claude", "AGENTS.md")]);
+  const rules = agent === "claude" ? [path.join(agentHome, "rules"), ...above([path.join(".claude", "rules")])].filter(holdsMarkdown) : [];
+  name("Instructions", [...instructions.map((file) => path.join(agentHome, path.basename(file))).filter((file) => fs.existsSync(file)), ...inFolders, ...rules]);
   const folderSettings = agent === "claude"
     ? [path.join(".claude", "settings.json"), path.join(".claude", "settings.local.json"), ".mcp.json"]
     : [path.join(".codex", "config.toml"), path.join(".codex", "hooks.json")];
@@ -210,6 +221,6 @@ export function profileWindow(home: string, options: ApplyOptions, request: Prof
     const override = [...new Set(projectIds)].sort().map((id) => `${quoteToml(id)}={enabled=${enabled.get(id)}}`);
     argv = ["codex", "--profile", plugin.slug, ...(override.length > 0 ? ["-c", `plugins={${override.join(",")}}`] : [])];
   }
-  outside.push({ label: `${display(agent)}'s own`, names: agent === "claude" ? ["built-in skills", "claude.ai connectors", "anything your organization manages"] : ["built-in skills", "anything your organization manages"] });
+  outside.push({ label: `${display(agent)}'s own`, names: agent === "claude" ? ["built-in skills", "built-in plugins", "saved memory", "claude.ai connectors", "anything your organization manages"] : ["built-in skills", "anything your organization manages"] });
   return { profile: request.name, agent, argv, env, outside, blocked, notices: plugin.notices };
 }

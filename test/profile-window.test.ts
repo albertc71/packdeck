@@ -172,6 +172,27 @@ test("a command the profile holds stays on in Claude Code when a personal skill 
   assert.deepEqual(outsideNames(preview, "Skills that share a name with one in the profile"), ["mine"]);
 });
 
+// Seen with a signed-out Claude Code 2.1.358: it reads rules files, its built-in plugins and saved memory in every
+// session, and a folder's AGENTS.md where no CLAUDE.md file applies.
+test("a Claude Code window names the instructions and built-in parts it loads all the same", async (t) => {
+  const { home, write, project, open } = setup(t);
+  write("project/AGENTS.md", "Read this too.\n");
+  write(".claude/rules/style.md", "Write short sentences.\n");
+  const named = async () => {
+    const preview = JSON.parse((await open("claude")).stdout);
+    return { instructions: outsideNames(preview, "Instructions"), own: outsideNames(preview, "Claude Code's own") };
+  };
+  const rules = path.join(home, ".claude", "rules");
+
+  const beside = await named();
+  assert.ok(beside.instructions.includes(rules), beside.instructions.join("\n"));
+  assert.equal(beside.instructions.includes(path.join(project, "AGENTS.md")), false);
+  for (const part of ["built-in plugins", "saved memory"]) assert.ok(beside.own.includes(part), part);
+
+  fs.rmSync(path.join(project, "CLAUDE.md"));
+  assert.ok((await named()).instructions.includes(path.join(project, "AGENTS.md")));
+});
+
 test("a Claude Code window that cannot open writes none of the profile's plugin", (t) => {
   const { write, engine, project, homes, generated } = setup(t);
   write(".claude/settings.json", `${JSON.stringify({ extraKnownMarketplaces: { packdeck: { source: { source: "directory", path: project } } } })}\n`);
