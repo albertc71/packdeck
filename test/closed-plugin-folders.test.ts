@@ -255,13 +255,15 @@ test("a copy of a profile's plugin that closes while the duplicate fix runs stil
   }
 });
 
+const command = (home: string) => (...args: string[]) => {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../src/bin.js", import.meta.url)), ...args], { env: { PATH: process.env.PATH ?? "", HOME: home }, encoding: "utf8", timeout: 30_000 });
+  return { status, stdout, stderr };
+};
+const ids = (stdout: string) => (JSON.parse(stdout) as Array<{ id: string }>).map((hook) => hook.id).sort();
+
 test("packdeck dedupe and packdeck hooks name a closed plugins folder in plain words, and packdeck hooks still lists every hook", { skip }, (t) => {
   const { home, at, files } = daily(t, true);
-  const packdeck = (...args: string[]) => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../src/bin.js", import.meta.url)), ...args], { env: { PATH: process.env.PATH ?? "", HOME: home }, encoding: "utf8", timeout: 30_000 });
-    return { status, stdout, stderr };
-  };
-  const ids = (stdout: string) => (JSON.parse(stdout) as Array<{ id: string }>).map((hook) => hook.id).sort();
+  const packdeck = command(home);
   const everyHook = packdeck("hooks", "--json");
   assert.deepEqual({ status: everyHook.status, stderr: everyHook.stderr }, { status: 0, stderr: "" });
   assert.ok(ids(everyHook.stdout).length > 2);
@@ -552,4 +554,26 @@ test("a closed folder that is not Packdeck's, a link in its plugin's place, and 
     const mineElsewhere = [...tree(home, GROK).keys()].filter((file) => file.endsWith("/mine.txt"));
     assert.deepEqual(mineElsewhere, [], `Packdeck keeps no copy of ${what}`);
   }
+});
+
+// Intent: Antigravity runs its copy of a profile that is off too, so a closed folder can hide a plugin in use while nothing
+// in Packdeck is on or allowed.
+test("with its one profile off and no pack hook allowed, packdeck hooks names a closed folder that may hold the profile's plugin once, and not Antigravity's when Antigravity has that plugin off", { skip }, (t) => {
+  const { home, engine, write, snapshot } = agentFolders(t);
+  const at = (file: string) => path.join(home, file);
+  snapshot();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:claude", "code-review");
+  for (const folder of [ANTIGRAVITY, ".grok/plugins", ...ABOVE_CODEX]) fs.mkdirSync(at(folder), { recursive: true });
+  const packdeck = command(home);
+  const ways = [["hooks"], ["hooks", "list"], ["hooks", "--json"], ["hooks", "list", "--json"]];
+  const answers = () => ways.map((way) => packdeck(...way));
+  const open = answers();
+  assert.ok(ids(open[2].stdout).length > 0);
+  const says = (folder: string, stderr: string, label: string) => closed([at(folder)], () => assert.deepEqual(answers(), open.map((answer) => ({ ...answer, stderr })), `${folder}, ${label}`));
+  assert.deepEqual(open.map(({ status, stderr }) => ({ status, stderr })), ways.map(() => ({ status: 0, stderr: "" })));
+  for (const folder of [ABOVE_ANTIGRAVITY, ANTIGRAVITY, ".grok/plugins"]) says(folder, `Packdeck could not open ${at(folder)} (EACCES), so this list may not show which agents load a pack's hook from there.\n`, "Antigravity has the plugin on");
+  says(ABOVE_CODEX[0], "", "Codex runs no plugin of a profile that is off");
+  write(".gemini/config/config.json", JSON.stringify({ plugins: { "pd-daily": { enabled: false } } }));
+  for (const folder of [ABOVE_ANTIGRAVITY, ANTIGRAVITY]) says(folder, "", "Antigravity has the plugin off");
 });
