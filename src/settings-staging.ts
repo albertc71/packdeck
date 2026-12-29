@@ -34,7 +34,7 @@ function retire(record: string, saved: fs.BigIntStats): void {
   fs.unlinkSync(record);
 }
 
-// A missing folder can be a disconnected drive. Only absence inside the original folder retires the record.
+// A disconnected drive can hide the file even when its folder still looks like the same folder.
 export function recoverSettingsCopy(home: string, entry: fs.Dirent): string | undefined {
   if (!/^\.settings-write-[0-9a-f]{64}\.json$/.test(entry.name)) return;
   const record = path.join(home, entry.name);
@@ -44,10 +44,9 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent): string | un
     if (!saved.isFile() || saved.nlink !== 1n) throw new Error("the recovery record is not a plain file");
     const text = readPlain(record, record, saved, (fd) => fs.readFileSync(fd, "utf8"));
     if (recordName(text) !== entry.name) throw new Error("the recovery record changed");
-    const { copy, real, folder, file, size, digest: expected } = JSON.parse(text);
-    if (typeof copy !== "string" || typeof real !== "string" || path.resolve(copy) !== copy || !/^\..+\.[0-9a-f-]{36}\.tmp$/s.test(path.basename(copy))) {
-      throw new Error("the recovery record does not name a staged settings file");
-    }
+    const { copy, real, folder, file: stagedId, size, digest: expected } = JSON.parse(text);
+    const name = typeof copy === "string" && /^\.(.+)\.[0-9a-f-]{36}\.tmp$/s.exec(path.basename(copy));
+    if (!name || typeof real !== "string" || path.resolve(copy) !== copy) throw new Error("the recovery record does not name a staged settings file");
     place = copy;
     const parent = path.dirname(copy);
     const directory = fs.statSync(parent, { bigint: true });
@@ -58,12 +57,16 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent): string | un
     }
     if (found) {
       const changed = "the staged settings file changed";
-      if (!file || identity(found) !== file || !found.isFile() || found.nlink !== 1n) throw new Error(changed);
+      if (!stagedId || identity(found) !== stagedId || !found.isFile() || found.nlink !== 1n) throw new Error(changed);
       // A stop during the private access check leaves the recorded file empty.
       if (found.size !== 0n && Number(found.size) !== size) throw new Error(changed);
       const bytes = readPlain(copy, copy, found, (fd) => fs.readFileSync(fd));
       if (bytes.length !== 0 && digest(bytes) !== expected) throw new Error(changed);
-      cleanupOwnedFile(parent, copy, directory, real, found);
+      if (!cleanupOwnedFile(parent, copy, directory, real, found)) return;
+    } else {
+      // A crash after rename leaves a record but no copy beside the settings. Retire it only if the staged inode was published.
+      const published = fs.lstatSync(path.join(parent, name[1]), { bigint: true, throwIfNoEntry: false });
+      if (!stagedId || !published?.isFile() || published.nlink !== 1n || identity(published) !== stagedId) return;
     }
     place = record;
     retire(record, saved);

@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { settingsAclOps } from "../src/settings-access.ts";
 import { atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
 import { stripAgentEnv } from "./agent-env.ts";
 import { canLinkFiles } from "./link-swap.ts";
@@ -31,19 +32,30 @@ function setup(t: TestContext) {
   engine.addToProfile("Daily", "matt", "tdd");
   const move = () => fs.renameSync(folder, `${folder}.away`);
   const reopen = () => fs.renameSync(`${folder}.away`, folder);
-  const staged = (expected = pending) => {
-    const names = fs.readdirSync(folder).filter((name) => name.endsWith(".tmp"));
+  const staged = (expected = pending, otherName?: string) => {
+    const names = fs.readdirSync(folder).filter((name) => name.endsWith(".tmp") && name !== otherName);
     assert.equal(names.length, 1);
     const copy = path.join(folder, names[0]);
     assert.equal(fs.readFileSync(copy, "utf8"), expected);
     return copy;
+  };
+  const emptyFolder = () => {
+    const away = `${folder}.away`;
+    fs.mkdirSync(away);
+    const names = fs.readdirSync(folder);
+    for (const name of names) fs.renameSync(path.join(folder, name), path.join(away, name));
+    return () => {
+      assert.deepEqual(fs.readdirSync(folder), []);
+      for (const name of names) fs.renameSync(path.join(away, name), path.join(folder, name));
+      fs.rmdirSync(away);
+    };
   };
   const closeDuringWrite = () => {
     assert.throws(() => withWriteLock(home, () => atomicWriteSettings(file, pending, { confirm: move })), /was left beside settings.json/);
     reopen();
     return staged();
   };
-  return { root, home, folder, file, open, move, reopen, staged, closeDuringWrite };
+  return { root, home, folder, file, open, move, reopen, staged, emptyFolder, closeDuringWrite };
 }
 
 // Stop at a filesystem boundary, without unwinding the writer's cleanup or racing a polling loop.
@@ -106,6 +118,52 @@ test("a switch or Restore removes an unpublished settings copy even after a retr
     if (copy) assert.equal(fs.existsSync(copy), false, `${stop}, retry=${retry}, ${action}: left ${copy}`);
     assert.equal(fs.readFileSync(other, "utf8"), pending);
     assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-")), []);
+  }
+});
+
+test("the next switch or Restore removes an unpublished settings copy when the same folder gets its files back", (t) => {
+  for (const step of ["access", "publish"] as const) for (const retryWhileEmpty of [false, true]) for (const action of ["switch", "Restore"]) {
+    const label = `${step}, retry while empty: ${retryWhileEmpty}, ${action}`;
+    const { home, folder, file, open, emptyFolder, staged } = setup(t);
+    const other = path.join(folder, `.settings.json.${randomUUID()}.tmp`);
+    fs.writeFileSync(other, pending);
+    let putBack: (() => void) | undefined;
+    const emptyAt = (staging: string) => {
+      if (!putBack && path.dirname(staging) === folder) {
+        assert.equal(fs.readFileSync(staging, "utf8"), pending, label);
+        putBack = emptyFolder();
+      }
+    };
+    const { renameSync } = fs;
+    const { applyAcl } = settingsAclOps;
+    const hook = step === "access" ? t.mock.method(settingsAclOps, "applyAcl", (...args: Parameters<typeof applyAcl>) => {
+      emptyAt(args[1]);
+      applyAcl(...args);
+    }) : t.mock.method(fs, "renameSync", (...args: Parameters<typeof renameSync>) => {
+      if (args[1] === file) emptyAt(String(args[0]));
+      renameSync(...args);
+    });
+    try {
+      assert.throws(() => withWriteLock(home, () => atomicWriteSettings(file, pending)), label);
+    } finally {
+      hook.mock.restore();
+    }
+    assert.ok(putBack, label);
+    if (retryWhileEmpty) withWriteLock(home, () => {});
+    putBack();
+    const copy = staged(pending, path.basename(other));
+    assert.equal(fs.readFileSync(file, "utf8"), original, label);
+    const engine = open();
+    if (action === "switch") {
+      engine.on("Daily");
+      assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).enabledPlugins["pd-daily@packdeck"], true, label);
+    } else {
+      engine.restore();
+      assert.equal(fs.readFileSync(file, "utf8"), original, label);
+    }
+    assert.equal(fs.existsSync(copy), false, label);
+    assert.equal(fs.readFileSync(other, "utf8"), pending, label);
+    assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-")), [], label);
   }
 });
 

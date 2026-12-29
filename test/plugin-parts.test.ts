@@ -465,7 +465,7 @@ for (const change of ["edited", "removed", "edited, and the copy aside cannot be
   if (change === "removed") fs.writeFileSync(profilesFile, "[]\n");
   const edited = JSON.stringify([...loadProfiles(homes.packdeck), { name: "Edited meanwhile", on: false, members: [] }], null, 2) + "\n";
   const write = fs.writeFileSync;
-  const remove = fs.rmSync;
+  const remove = fs.unlinkSync;
   let aside: string | null = null;
   t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
     write(...args);
@@ -475,7 +475,7 @@ for (const change of ["edited", "removed", "edited, and the copy aside cannot be
       else write(profilesFile, edited);
     }
   });
-  t.mock.method(fs, "rmSync", (...args: Parameters<typeof fs.rmSync>) => {
+  t.mock.method(fs, "unlinkSync", (...args: Parameters<typeof fs.unlinkSync>) => {
     if (change === "edited, and the copy aside cannot be removed" && String(args[0]) === aside) throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
     return remove(...args);
   });

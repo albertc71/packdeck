@@ -85,17 +85,23 @@ export function cleanupOwnedFile(
   parentRealBefore: string | undefined,
   identity: fs.BigIntStats | undefined,
   checkFolder?: () => void,
-): void {
+): boolean {
   // Verify parent folder identity and owned inode before unlinking so a moved folder or external collision never removes an unowned path.
   checkFolder?.();
   if (!sameParentDirectory(parent, dirBefore, parentRealBefore)) throw new Error("parent folder changed");
   const now = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
-  if (!now) return;
+  if (!now) return false;
   if (!identity) throw new Error("temporary file ownership could not be verified");
   if (identity.ino !== 0n && (now.dev !== identity.dev || now.ino !== identity.ino)) throw new Error("temporary file was replaced");
   if (!now.isFile() || now.nlink !== 1n) throw new Error("temporary path is no longer an owned plain file");
   if (POSIX && process.getuid && Number(now.uid) !== process.getuid()) throw new Error("temporary file is no longer owned by this user");
-  fs.rmSync(targetPath, { force: true });
+  try {
+    fs.unlinkSync(targetPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
+  }
 }
 
 export function parseLinuxPosixAcl(stdout: string): { canonical: string; extended: boolean } | null {
@@ -468,8 +474,8 @@ export function createPrivateOwnedFile(
   const owned: OwnedFileHandle = {
     identity, parentStat, parentReal,
     cleanup(overrideCheckFolder) {
-      cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder);
-      owned.forget?.();
+      // The folder may still be there when its contents are not. Only a removal settles the record.
+      if (cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder)) owned.forget?.();
     },
   };
   try {
