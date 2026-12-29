@@ -8,20 +8,25 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { agentName } from "./harness-registry.ts";
-import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
+import { needsShellExecution, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
 import {
+  canonicalEventForDialect,
   configuredFailClosed,
   defaultFailPolicy,
   documentedBlocking,
   documentedEvent,
   emptyStdoutFailsClosed,
+  extractClaudeWorktreePath,
   failureFailsClosed,
+  failureSettingCanBlock,
   HOOK_DIALECTS,
   ignoredFailureSettingWarning,
   inferHookDialect,
   isCursorPermissionEvent,
   isHookDialect,
+  isPascalCaseEvent,
+  parseJsonObject,
   type HookDialect,
 } from "./hook-blocking.ts";
 import { isSensitiveEnvVar, publicHookRecord, REDACTED_HOOK_ENV_VALUE } from "./hook-env.ts";
@@ -388,23 +393,6 @@ const ANTIGRAVITY_TOOL_MAP = new Map<string, string>([
   ["Task", "invoke_subagent"],
 ]);
 
-const COPILOT_EVENTS: ReadonlyArray<readonly [camel: string, pascal?: string]> = [
-  ["preToolUse", "PreToolUse"],
-  ["permissionRequest", "PermissionRequest"],
-  ["postToolUse", "PostToolUse"],
-  ["postToolUseFailure", "PostToolUseFailure"],
-  ["userPromptSubmitted", "UserPromptSubmit"],
-  ["userPromptTransformed"],
-  ["sessionStart", "SessionStart"],
-  ["sessionEnd", "SessionEnd"],
-  ["agentStop", "Stop"],
-  ["subagentStart"],
-  ["subagentStop", "SubagentStop"],
-  ["preCompact", "PreCompact"],
-  ["notification"],
-  ["errorOccurred", "ErrorOccurred"],
-];
-
 const COPILOT_NOTIFICATION_TYPES = new Set([
   "shell_completed",
   "shell_detached_completed",
@@ -413,10 +401,6 @@ const COPILOT_NOTIFICATION_TYPES = new Set([
   "permission_prompt",
   "elicitation_dialog",
 ]);
-
-function isPascalCaseEvent(event: string): boolean {
-  return /^[A-Z][a-z]/.test(event);
-}
 
 function firstMatcherToken(matcher: string, allowMcpPrefix = false): string | undefined {
   // Cursor matches MCP tools as MCP:<tool_name>.
@@ -494,70 +478,6 @@ function toolInputFor(toolName: string, cwd: string, dialect: HookDialect): Reco
   if (lower === "read") return { file_path: path.join(cwd, "sample.txt") };
   if (lower === "apply_patch") return { command: "*** Begin Patch\n*** End Patch" };
   return { command: "echo hello" };
-}
-
-function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undefined): string {
-  const norm = normalizeHookEvent(rawEvent ?? "");
-  if (dialect === "cursor") {
-    if (!norm || norm === "pretooluse" || norm === "beforeshellexecution" || norm === "hookscript") return "beforeShellExecution";
-    if (norm === "posttooluse") return "postToolUse";
-    if (norm === "aftershellexecution") return "afterShellExecution";
-    if (norm === "beforereadfile") return "beforeReadFile";
-    if (norm === "afterfileedit") return "afterFileEdit";
-    if (norm === "beforemcpexecution") return "beforeMCPExecution";
-    if (norm === "userpromptsubmit" || norm === "beforesubmitprompt") return "beforeSubmitPrompt";
-    if (norm === "stop") return "stop";
-    if (norm === "sessionend") return "sessionEnd";
-    return rawEvent?.trim() || "beforeShellExecution";
-  }
-  if (dialect === "copilot") {
-    const trimmed = rawEvent?.trim() ?? "";
-    if (!norm || norm === "hookscript") return "preToolUse";
-    // Preserve Copilot's configured spelling: PascalCase names select VS Code compatible snake_case input,
-    // while camelCase names select Copilot's native camelCase input.
-    if (norm === "stop") return "Stop";
-    const pascalRequested = isPascalCaseEvent(trimmed);
-    for (const [camel, pascal] of COPILOT_EVENTS) {
-      if (normalizeHookEvent(camel) === norm || (pascal && normalizeHookEvent(pascal) === norm)) {
-        return pascal && pascalRequested ? pascal : camel;
-      }
-    }
-    return trimmed || "preToolUse";
-  }
-  if (dialect === "antigravity") {
-    if (!norm || norm === "pretooluse" || norm === "hookscript") return "PreToolUse";
-    if (norm === "posttooluse") return "PostToolUse";
-    if (norm === "sessionstart") return "SessionStart";
-    if (norm === "preinvocation" || norm === "userpromptsubmit") return "PreInvocation";
-    if (norm === "postinvocation") return "PostInvocation";
-    if (norm === "stop" || norm === "sessionend") return "Stop";
-    return rawEvent?.trim() || "PreToolUse";
-  }
-  if (dialect === "codex") {
-    const event = [...CODEX_EVENTS].find((name) => normalizeHookEvent(name) === norm);
-    if (event) return event;
-  }
-  const map = new Map<string, string>([
-    ["pretooluse", "PreToolUse"],
-    ["posttooluse", "PostToolUse"],
-    ["posttoolusefailure", "PostToolUseFailure"],
-    ["userpromptsubmit", "UserPromptSubmit"],
-    ["sessionstart", "SessionStart"],
-    ["sessionend", "SessionEnd"],
-    ["stop", "Stop"],
-    ["subagentstart", "SubagentStart"],
-    ["subagentstop", "SubagentStop"],
-    ["permissionrequest", "PermissionRequest"],
-    ["precompact", "PreCompact"],
-    ["postcompact", "PostCompact"],
-    ["notification", "Notification"],
-    ["beforeshellexecution", "PreToolUse"],
-    ["aftershellexecution", "PostToolUse"],
-    ["beforesubmitprompt", "UserPromptSubmit"],
-    ["userpromptsubmitted", "UserPromptSubmit"],
-    ["hookscript", "PreToolUse"],
-  ]);
-  return map.get(norm) ?? (documentedEvent(dialect, rawEvent?.trim() ?? "") || "PreToolUse");
 }
 
 export function buildHookStdinPreset(
@@ -1844,7 +1764,7 @@ function resolvePreviewInternal(
 
   const hookEnv = hook.env ?? (isRecord(part?.entry.env) ? parseStringRecord(part.entry.env) : undefined);
   const failConfig = { failClosed: hook.failClosed, onFailure: hook.onFailure, enforced: hook.enforced };
-  const ignoredFailWarning = ignoredFailureSettingWarning(dialect, failConfig);
+  const ignoredFailWarning = ignoredFailureSettingWarning(dialect, failConfig, event, hook.kind);
   if (ignoredFailWarning) warnings.push(ignoredFailWarning);
   const envScrubbed = scrubHookEnv(baseEnv, {
     envOptIn: options.envOptIn,
@@ -2498,9 +2418,9 @@ function readHookAnswer(params: HookOutcome): HookVerdict {
   // Exit code semantics differ by harness dialect:
   // - Antigravity treats every non-zero exit code as an execution error (fail-open / fail-closed).
   // - Claude Code, Grok Build, Codex, Cursor, and Copilot treat exit code 2 as a deny on the events it can block.
-  // - On other non-zero exit codes, Claude Code lets valid JSON fields decide (unless onFailure is "block" or the event
-  //   is WorktreeCreate/WorktreeRemove), and the Grok Build terminal honors a PreToolUse deny, UserPromptSubmit block or
-  //   Stop decision on stdout.
+  // - On other non-zero exit codes, Claude Code lets valid JSON fields decide (unless the event is WorktreeCreate or
+  //   WorktreeRemove, or onFailure is "block" on an event where hook failures can block), and the Grok Build terminal
+  //   honors a PreToolUse deny, UserPromptSubmit block or Stop decision (including additionalContext feedback) on stdout.
   if (exitCode !== 0 && exitCode !== null) {
     if (exitCode === 2 && dialect !== "antigravity") {
       return {
@@ -2511,30 +2431,23 @@ function readHookAnswer(params: HookOutcome): HookVerdict {
       };
     }
     if (params.httpStatus === undefined && (dialect === "claude" || dialect === "grok")) {
-      const trimmed = stdout.trim();
-      if (trimmed) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(trimmed);
-        } catch {
-          parsed = null;
-        }
-        if (isRecord(parsed)) {
-          const docEvent = documentedEvent(dialect, event);
-          const candidate = parseClaudeFamilyJson(parsed, ctx);
-          if (dialect === "claude") {
-            if (!configuredFailClosed("claude", params) && docEvent !== "WorktreeCreate" && docEvent !== "WorktreeRemove" && candidate.kind !== "invalid-json") {
-              return candidate;
-            }
-          } else if (docEvent === "Stop" || docEvent === "SubagentStop" || docEvent === "SubagentEnd") {
-            if (candidate.kind !== "invalid-json") return candidate;
-          } else if (
-            (docEvent === "PreToolUse" || docEvent === "UserPromptSubmit")
-            && candidate.kind === "deny"
-            && documentedBlocking(params, candidate).blocks
-          ) {
+      const parsed = parseJsonObject(stdout);
+      if (parsed) {
+        const docEvent = documentedEvent(dialect, event);
+        const candidate = parseClaudeFamilyJson(parsed, ctx);
+        if (dialect === "claude") {
+          const failBlocks = configuredFailClosed("claude", params) && failureSettingCanBlock("claude", event);
+          if (!failBlocks && docEvent !== "WorktreeCreate" && docEvent !== "WorktreeRemove" && candidate.kind !== "invalid-json") {
             return candidate;
           }
+        } else if (docEvent === "Stop" || docEvent === "SubagentStop" || docEvent === "SubagentEnd") {
+          if (candidate.kind !== "invalid-json") return candidate;
+        } else if (
+          (docEvent === "PreToolUse" || docEvent === "UserPromptSubmit")
+          && candidate.kind === "deny"
+          && documentedBlocking(params, candidate).blocks
+        ) {
+          return candidate;
         }
       }
     }
@@ -2542,6 +2455,26 @@ function readHookAnswer(params: HookOutcome): HookVerdict {
   }
   if (exitCode === null) {
     return { ...failed, reason: stderrTrim || `Hook terminated by signal (${effectiveFailPolicy}).` };
+  }
+
+  // Claude Code WorktreeCreate command hooks print the worktree path as the last ANSI-stripped non-empty stdout line
+  // instead of a JSON decision; no path makes worktree creation fail.
+  if (dialect === "claude" && documentedEvent("claude", event) === "WorktreeCreate" && params.httpStatus === undefined) {
+    const worktreePath = extractClaudeWorktreePath(stdout);
+    if (!worktreePath) {
+      return {
+        ...failed,
+        parsedJson: null,
+        reason: "WorktreeCreate hook returned no worktree path (fail-closed).",
+      };
+    }
+    return {
+      ...base,
+      kind: "allow",
+      blocksAction: false,
+      parsedJson: null,
+      reason: `WorktreeCreate returned path ${worktreePath}.`,
+    };
   }
 
   const trimmed = stdout.trim();
@@ -3035,16 +2968,61 @@ function parseClaudeFamilyJson(
   if (rawPerm === "deny" || rawPerm === "block") {
     return { ...base, kind: "deny", blocksAction: true, reason: reason ?? "Denied by hook.", parsedJson: obj };
   }
-  if (useDecisionObject && rawPerm === "allow") {
-    // Claude Code and Codex both require hookEventName on hookSpecificOutput before honoring a PermissionRequest allow.
-    if (hso?.hookEventName !== "PermissionRequest") {
+  const docEvent = documentedEvent(base.dialect, base.event);
+  // Claude Code and Codex require hookSpecificOutput.hookEventName to match the event (PreToolUse also matches
+  // PreSkillShellCommand in Claude Code).
+  if (hso !== null && (base.dialect === "claude" || base.dialect === "codex")) {
+    const hsoNamed = hso.hookEventName === docEvent
+      || (base.dialect === "claude" && docEvent === "PreSkillShellCommand" && hso.hookEventName === "PreToolUse");
+    if (!hsoNamed) {
       return {
         ...invalid,
         parsedJson: obj,
-        parseError: 'PermissionRequest hookSpecificOutput requires hookEventName "PermissionRequest"',
-        reason: 'PermissionRequest hookSpecificOutput requires hookEventName: "PermissionRequest".',
+        parseError: `${docEvent} hookSpecificOutput requires hookEventName "${docEvent}"`,
+        reason: `${docEvent} hookSpecificOutput requires hookEventName: "${docEvent}".`,
       };
     }
+  }
+  // Codex PreToolUse accepts permissionDecision: "allow" only beside updatedInput and rejects ask, lone
+  // decision: "approve", updatedInput without allow, and unsupported universal fields as failed hooks.
+  if (base.dialect === "codex" && docEvent === "PreToolUse") {
+    const hsoUpdatedInput = hso?.updatedInput !== undefined && hso.updatedInput !== null ? hso.updatedInput : undefined;
+    const useHookSpecificDecision = hso !== null && (
+      hso.permissionDecision !== undefined
+      || hso.permissionDecisionReason !== undefined
+      || hsoUpdatedInput !== undefined
+    );
+    const codexError = obj.stopReason != null
+      ? "Codex PreToolUse does not support stopReason"
+      : obj.suppressOutput === true
+        ? "Codex PreToolUse does not support suppressOutput"
+        : obj.permissionDecision !== undefined || obj.updatedInput !== undefined || obj.updated_input !== undefined
+          ? "Codex PreToolUse requires permissionDecision and updatedInput inside hookSpecificOutput"
+          : useHookSpecificDecision
+            ? (hsoUpdatedInput !== undefined && hso.permissionDecision !== "allow"
+                ? 'Codex PreToolUse hook returned updatedInput without permissionDecision: "allow"'
+                : hso.permissionDecision === "allow" && hsoUpdatedInput === undefined
+                  ? 'Codex PreToolUse hook returned unsupported permissionDecision: "allow" without updatedInput'
+                  : hso.permissionDecision !== undefined && hso.permissionDecision !== "allow"
+                    ? `Codex PreToolUse hook returned unsupported permissionDecision: "${String(hso.permissionDecision)}"`
+                    : hso.permissionDecision === undefined && hso.permissionDecisionReason != null
+                      ? "Codex PreToolUse hook returned permissionDecisionReason without permissionDecision"
+                      : null)
+            : (obj.decision !== undefined && obj.decision !== null
+                ? `Codex PreToolUse hook returned unsupported decision: "${String(obj.decision)}"`
+                : obj.reason != null
+                  ? "Codex PreToolUse hook returned reason without decision"
+                  : null);
+    if (codexError) {
+      return {
+        ...invalid,
+        parsedJson: obj,
+        parseError: codexError,
+        reason: `${codexError}; Codex treats this output as a failed hook.`,
+      };
+    }
+  }
+  if (useDecisionObject && rawPerm === "allow") {
     // Codex PermissionRequest rejects reserved decision fields and unsupported universal/decision fields as a failed hook.
     if (base.dialect === "codex") {
       const unsupported = hsoDecision.updatedInput != null
@@ -3102,10 +3080,13 @@ function parseClaudeFamilyJson(
     ?? asNonEmptyString(obj.additionalContext)
     ?? asNonEmptyString(obj.systemMessage);
   if (injected) {
+    const blocksStop = base.dialect === "grok"
+      && (docEvent === "Stop" || docEvent === "SubagentStop" || docEvent === "SubagentEnd")
+      && asNonEmptyString(hso?.additionalContext) !== undefined;
     return {
       ...base,
       kind: "inject",
-      blocksAction: false,
+      blocksAction: blocksStop,
       injectedContext: injected,
       reason: reason ?? "Hook injected additional context.",
       parsedJson: obj,

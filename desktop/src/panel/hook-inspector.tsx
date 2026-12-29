@@ -94,7 +94,7 @@ function verdictStyle({ kind, blocksAction }: HookTestResult["verdict"]): {
     case "deny": return blocksAction ? { variant: "destructive", label: "Deny · blocks action" } : { variant: "warning", label: "Deny · does not block" }
     case "ask": return { variant: "warning", label: "Ask" }
     case "rewrite": return { variant: "brand", label: "Rewrite" }
-    case "inject": return { variant: "brand", label: "Inject" }
+    case "inject": return blocksAction ? { variant: "destructive", label: "Inject · blocks action" } : { variant: "brand", label: "Inject" }
     case "dry-run": return { variant: "secondary", label: "Dry run" }
     case "fail-open": return { variant: "warning", label: "Fail open" }
     case "fail-closed": return blocksAction ? { variant: "destructive", label: "Fail closed · blocks action" } : { variant: "warning", label: "Fail closed · does not block" }

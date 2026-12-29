@@ -206,8 +206,111 @@ export function documentedEvent(dialect: HookDialect, event: string): string {
   return BLOCKING[dialect].get(normalizeHookEvent(event))?.event ?? event;
 }
 
+// Strips ANSI CSI, OSC and single-character ESC sequences before reading a WorktreeCreate command path.
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+
+export function extractClaudeWorktreePath(stdout: string): string | null {
+  const cleaned = stdout.replace(ANSI_ESCAPE_RE, "");
+  const lines = cleaned.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return lines.length > 0 ? lines[lines.length - 1] : null;
+}
+
 export function isCursorPermissionEvent(event: string): boolean {
   return Boolean(BLOCKING.cursor.get(normalizeHookEvent(event))?.rule.includes("permission: deny"));
+}
+
+export function failureSettingCanBlock(dialect: HookDialect, event: string, kind: HookKind = "command"): boolean {
+  const rule = BLOCKING[dialect].get(normalizeHookEvent(event))?.rule;
+  if (!rule || rule.includes(AFTER_TOOL) || rule.includes(AFTER_COMPACTING)) return false;
+  const execFailure: BlockingAnswer = kind === "http" ? "a failed HTTP hook" : "a failed hook";
+  return rule.includes(execFailure);
+}
+
+// Maps synthetic standalone HookScript names and cross-agent event aliases to the event Test Run and Overview use.
+const COPILOT_EVENTS: ReadonlyArray<readonly [camel: string, pascal?: string]> = [
+  ["preToolUse", "PreToolUse"],
+  ["permissionRequest", "PermissionRequest"],
+  ["postToolUse", "PostToolUse"],
+  ["postToolUseFailure", "PostToolUseFailure"],
+  ["userPromptSubmitted", "UserPromptSubmit"],
+  ["userPromptTransformed"],
+  ["sessionStart", "SessionStart"],
+  ["sessionEnd", "SessionEnd"],
+  ["agentStop", "Stop"],
+  ["subagentStart"],
+  ["subagentStop", "SubagentStop"],
+  ["preCompact", "PreCompact"],
+  ["notification"],
+  ["errorOccurred", "ErrorOccurred"],
+];
+
+export function isPascalCaseEvent(event: string): boolean {
+  return /^[A-Z][a-z]/.test(event);
+}
+
+const DEFAULT_CANONICAL_EVENTS = new Map<string, string>([
+  ["pretooluse", "PreToolUse"],
+  ["posttooluse", "PostToolUse"],
+  ["posttoolusefailure", "PostToolUseFailure"],
+  ["userpromptsubmit", "UserPromptSubmit"],
+  ["sessionstart", "SessionStart"],
+  ["sessionend", "SessionEnd"],
+  ["stop", "Stop"],
+  ["subagentstart", "SubagentStart"],
+  ["subagentstop", "SubagentStop"],
+  ["permissionrequest", "PermissionRequest"],
+  ["precompact", "PreCompact"],
+  ["postcompact", "PostCompact"],
+  ["notification", "Notification"],
+  ["beforeshellexecution", "PreToolUse"],
+  ["aftershellexecution", "PostToolUse"],
+  ["beforesubmitprompt", "UserPromptSubmit"],
+  ["userpromptsubmitted", "UserPromptSubmit"],
+  ["hookscript", "PreToolUse"],
+]);
+
+export function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undefined): string {
+  const norm = normalizeHookEvent(rawEvent ?? "");
+  if (dialect === "cursor") {
+    if (!norm || norm === "pretooluse" || norm === "beforeshellexecution" || norm === "hookscript") return "beforeShellExecution";
+    if (norm === "posttooluse") return "postToolUse";
+    if (norm === "aftershellexecution") return "afterShellExecution";
+    if (norm === "beforereadfile") return "beforeReadFile";
+    if (norm === "afterfileedit") return "afterFileEdit";
+    if (norm === "beforemcpexecution") return "beforeMCPExecution";
+    if (norm === "userpromptsubmit" || norm === "beforesubmitprompt") return "beforeSubmitPrompt";
+    if (norm === "stop") return "stop";
+    if (norm === "sessionend") return "sessionEnd";
+    return rawEvent?.trim() || "beforeShellExecution";
+  }
+  if (dialect === "copilot") {
+    const trimmed = rawEvent?.trim() ?? "";
+    if (!norm || norm === "hookscript") return "preToolUse";
+    // Preserve Copilot's configured spelling: PascalCase names select VS Code compatible snake_case input,
+    // while camelCase names select Copilot's native camelCase input.
+    if (norm === "stop") return "Stop";
+    const pascalRequested = isPascalCaseEvent(trimmed);
+    for (const [camel, pascal] of COPILOT_EVENTS) {
+      if (normalizeHookEvent(camel) === norm || (pascal && normalizeHookEvent(pascal) === norm)) {
+        return pascal && pascalRequested ? pascal : camel;
+      }
+    }
+    return trimmed || "preToolUse";
+  }
+  if (dialect === "antigravity") {
+    if (!norm || norm === "pretooluse" || norm === "hookscript") return "PreToolUse";
+    if (norm === "posttooluse") return "PostToolUse";
+    if (norm === "sessionstart") return "SessionStart";
+    if (norm === "preinvocation" || norm === "userpromptsubmit") return "PreInvocation";
+    if (norm === "postinvocation") return "PostInvocation";
+    if (norm === "stop" || norm === "sessionend") return "Stop";
+    return rawEvent?.trim() || "PreToolUse";
+  }
+  if (dialect === "codex") {
+    const event = BLOCKING.codex.get(norm)?.event;
+    if (event) return event;
+  }
+  return DEFAULT_CANONICAL_EVENTS.get(norm) ?? (documentedEvent(dialect, rawEvent?.trim() ?? "") || "PreToolUse");
 }
 
 // Baseline failure policy for non-failure verdicts and HTTP dry-runs.
@@ -229,13 +332,23 @@ export function emptyStdoutFailsClosed(dialect: HookDialect, event: string, conf
   return Boolean(rule?.includes("unusable output"));
 }
 
-export function ignoredFailureSettingWarning(dialect: HookDialect, config: HookFailureConfig): string | null {
+export function ignoredFailureSettingWarning(
+  dialect: HookDialect,
+  config: HookFailureConfig,
+  event?: string,
+  kind: HookKind = "command",
+): string | null {
   const agent = agentName(dialect);
+  const canBlock = event === undefined || failureSettingCanBlock(dialect, event, kind);
   if ((dialect === "claude" || dialect === "codex") && config.failClosed === true && config.onFailure === undefined) {
-    return `${agent} ignores failClosed; set onFailure to "block" to block when this hook fails.`;
+    return canBlock
+      ? `${agent} ignores failClosed; set onFailure to "block" to block when this hook fails.`
+      : `${agent} ignores failClosed.`;
   }
   if (dialect === "cursor" && config.onFailure === "block" && config.failClosed === undefined) {
-    return `${agent} ignores onFailure; set failClosed to true to block when this hook fails.`;
+    return canBlock
+      ? `${agent} ignores onFailure; set failClosed to true to block when this hook fails.`
+      : `${agent} ignores onFailure.`;
   }
   if (dialect === "copilot" && (config.failClosed === true || config.onFailure === "block")) {
     const field = config.failClosed === true && config.onFailure === "block"
@@ -256,13 +369,11 @@ export function hookFailPolicyLabel(
   hook: Pick<HookRecord, "rootId" | "harnesses" | "event" | "rawEvent" | "kind" | "failClosed" | "onFailure" | "enforced">,
 ): string {
   const dialect = inferHookDialect(hook);
-  const norm = normalizeHookEvent(hook.rawEvent ?? hook.event);
-  const rule = BLOCKING[dialect].get(norm)?.rule;
+  const event = canonicalEventForDialect(dialect, hook.rawEvent ?? hook.event);
+  const norm = normalizeHookEvent(event);
   const execFailure: BlockingAnswer = hook.kind === "http" ? "a failed HTTP hook" : "a failed hook";
   if (configuredFailClosed(dialect, hook)) {
-    const isAfterwards = Boolean(rule?.includes(AFTER_TOOL) || rule?.includes(AFTER_COMPACTING));
-    const supportsFailure = Boolean(rule && !isAfterwards && rule.includes(execFailure));
-    return supportsFailure ? "Fail-closed" : "Fail-closed (does not block)";
+    return failureSettingCanBlock(dialect, event, hook.kind) ? "Fail-closed" : "Fail-closed (does not block)";
   }
   const defaults = DEFAULT_FAIL_BLOCKING[dialect].get(norm);
   if (!defaults?.length) return "Fail-open";
@@ -278,7 +389,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function jsonObject(text: string): Record<string, unknown> | null {
+export function parseJsonObject(text: string): Record<string, unknown> | null {
   try {
     const value: unknown = JSON.parse(text);
     return isRecord(value) ? value : null;
@@ -352,7 +463,7 @@ function exitAnswers(outcome: HookOutcome, rule: Documented[]): BlockingAnswer[]
   // Codex reads only stderr here.
   if (dialect === "codex") return [stderr.trim() ? "exit code 2" : "exit code 2 without a reason on stderr"];
   const stopping = rule.includes(ENDS_TURN);
-  const json = jsonObject(stdout);
+  const json = parseJsonObject(stdout);
   if (dialect === "claude") {
     // Claude Code takes this for a missing script and goes on. It does so for a plugin's UserPromptSubmit hook too, but a
     // test's outcome does not say whether a plugin set the hook.
@@ -384,6 +495,9 @@ function failsOnDenial(outcome: HookOutcome, rule: Documented[], answers: Blocki
 function failureAnswer(outcome: HookOutcome, rule: Documented[]): BlockingAnswer {
   if (outcome.timedOut) return "a hook timeout";
   if (outcome.exitCode === 0 && !outcome.outputLimitExceeded) {
+    if (outcome.dialect === "claude" && outcome.httpStatus === undefined && normalizeHookEvent(outcome.event) === "worktreecreate") {
+      return extractClaudeWorktreePath(outcome.stdout) === null ? "unusable output" : "plain text on stdout";
+    }
     // Claude Code and Codex do not take a command's plain text for a failure, except that a Codex stop event wants JSON.
     const text = outcome.stdout.trim();
     const plain = text !== "" && (outcome.dialect === "codex"
@@ -404,10 +518,10 @@ export function failureFailsClosed(outcome: HookOutcome): boolean {
 }
 
 function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parsedJson }: HookVerdict): BlockingAnswer[] {
-  if (kind === "deny") {
+  if (kind === "deny" || kind === "inject") {
     const json = parsedJson ?? {};
     const answers = outcome.exitCode === 2 ? exitAnswers(outcome, rule) : jsonAnswers(outcome, rule, json);
-    return failsOnDenial(outcome, rule, answers, json) ? [...answers, "unusable output"] : answers;
+    return kind === "deny" && failsOnDenial(outcome, rule, answers, json) ? [...answers, "unusable output"] : answers;
   }
   return [failureAnswer(outcome, rule)];
 }
@@ -456,5 +570,8 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
     return { blocks: false, note: `A hook that returns continue: false cannot block ${event} in ${agent}.` };
   }
   if (!accepted.length) return { blocks: false, note: `${agent}'s documentation does not say that ${answers[0]} blocks ${event}.` };
+  if (dialect === "claude" && normalizeHookEvent(event) === "worktreeremove" && outcome.httpStatus === undefined && outcome.exitCode !== null && outcome.exitCode !== 0) {
+    return { blocks: true, note: `Claude Code fails ${event} on a non-zero exit if the directory still exists.` };
+  }
   return unusable ? { blocks: true, note: `${agent} blocks ${event} because it cannot use this answer.` } : { blocks: true };
 }

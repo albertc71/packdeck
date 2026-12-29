@@ -995,6 +995,7 @@ import fs from "node:fs";
 const payload = JSON.parse(fs.readFileSync(0, "utf8"));
 console.log(JSON.stringify({
   hookSpecificOutput: {
+    hookEventName: "PreToolUse",
     additionalContext: JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), payloadCwd: payload.cwd, envFlag: process.env.HOOK_LOCAL_FLAG ?? null }),
   },
 }));
@@ -1169,8 +1170,8 @@ hooks = [{ type = "http", url = "${baseUrl}/grok", failClosed = true, headers = 
               {
                 matcher: "Bash",
                 hooks: [
-                  { type: "command", command: 'printf "{\\"decision\\":\\"allow\\",\\"reason\\":\\"%s\\"}" foo\\ bar # ignored comment' },
-                  { type: "command", command: '(printf "{\\"decision\\":\\"allow\\",\\"reason\\":\\"subshell\\"}")' },
+                  { type: "command", command: 'printf "{\\"continue\\":true}" && printf "%s" foo\\ bar >&2 # ignored comment' },
+                  { type: "command", command: '(printf "{\\"continue\\":true}")' },
                 ],
               },
             ],

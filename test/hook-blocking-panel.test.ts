@@ -286,8 +286,10 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   const crash = path.join(dir, "crash.mjs");
   const badJson = path.join(dir, "bad-json.mjs");
+  const grokStopFb = path.join(dir, "grok-stop-fb.mjs");
   fs.writeFileSync(crash, 'process.stderr.write("Missing policy module");\nprocess.exit(1);\n');
   fs.writeFileSync(badJson, 'process.stdout.write("{broken json\\n");\n');
+  fs.writeFileSync(grokStopFb, 'console.log(JSON.stringify({ hookSpecificOutput: { additionalContext: "Run the tests first." } }));\nprocess.exit(1);\n');
   const cmd = (script: string, extra: Record<string, unknown> = {}) => ({
     type: "command",
     command: `"${process.execPath}" "${script}"`,
@@ -295,7 +297,8 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   });
 
   fs.mkdirSync(homes.claude, { recursive: true });
-  fs.mkdirSync(homes.copilot!, { recursive: true });
+  fs.mkdirSync(path.join(homes.grok, "hooks"), { recursive: true });
+  fs.mkdirSync(path.join(homes.copilot!, "hooks"), { recursive: true });
   fs.mkdirSync(homes.cursor!, { recursive: true });
   fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
     hooks: {
@@ -306,10 +309,14 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
       Stop: [{ hooks: [cmd(crash, { onFailure: "block" })] }],
     },
   }));
+  fs.writeFileSync(path.join(homes.grok, "hooks", "stop.json"), JSON.stringify({
+    hooks: { Stop: [{ hooks: [cmd(grokStopFb)] }] },
+  }));
   fs.writeFileSync(path.join(homes.copilot!, "hooks.json"), JSON.stringify({
     version: 1,
     hooks: { preToolUse: [cmd(crash)] },
   }));
+  fs.writeFileSync(path.join(homes.copilot!, "hooks", "stand.mjs"), `process.exit(1);\n`);
   fs.writeFileSync(path.join(homes.cursor!, "hooks.json"), JSON.stringify({
     version: 1,
     hooks: { beforeShellExecution: [cmd(badJson)] },
@@ -344,7 +351,9 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   const claudeBlock = allHooks.find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.onFailure === "block")!;
   const claudeIgnored = allHooks.find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.failClosed === true)!;
   const claudeStop = allHooks.find((h) => h.rootId === "claude" && h.event === "Stop")!;
+  const grokStop = allHooks.find((h) => h.rootId === "grok" && h.event === "Stop")!;
   const copilotPre = allHooks.find((h) => h.rootId === "copilot" && h.rawEvent === "preToolUse")!;
+  const copilotStand = allHooks.find((h) => h.rootId === "copilot" && h.storage === "standalone-file")!;
   const cursorShell = allHooks.find((h) => h.rootId === "cursor" && h.rawEvent === "beforeShellExecution")!;
 
   await press("Skills", at('#nav [data-focus-key="nav:skills"]'));
@@ -364,9 +373,19 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   assert.match(rClaudeStop.resultText, /Claude Code's documentation does not say that a failed hook blocks Stop\./);
   assert.match(rClaudeStop.overviewText, /Fail policy & timeoutFail-closed \(does not block\)/);
 
+  const rGrokStop = await inspectHook(grokStop.id);
+  assert.equal(rGrokStop.badge, "Inject · blocks action");
+  assert.match(rGrokStop.resultText, /Run the tests first\./);
+
   const rCopilot = await inspectHook(copilotPre.id);
   assert.equal(rCopilot.badge, "Fail closed · blocks action");
   assert.match(rCopilot.overviewText, /Fail policy & timeoutFail-closed on errors/);
+
+  await press(`open ${copilotStand.id}`, at(`[data-focus-key="hook-test-open:${copilotStand.id}"]`));
+  await press(`overview ${copilotStand.id}`, at('[data-focus-key="inspector-tab:overview"]'));
+  await waitForDom(doc, `overview body ${copilotStand.id}`, () => doc.querySelector('[data-testid="hook-overview"]'));
+  assert.match(doc.querySelector('[data-testid="hook-overview"]')!.textContent ?? "", /Fail policy & timeoutFail-closed on errors/);
+  await press(`close ${copilotStand.id}`, at('button[aria-label="Close inspector"]'));
 
   const rCursor = await inspectHook(cursorShell.id);
   assert.equal(rCursor.badge, "Invalid JSON · blocks action");

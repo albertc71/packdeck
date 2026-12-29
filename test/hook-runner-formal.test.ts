@@ -354,7 +354,7 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
     {
       name: "ask",
       stdout: JSON.stringify({ decision: "ask", permission: "ask", permissionDecision: "ask", reason: "confirm" }),
-      expectedByDialect: () => "ask",
+      expectedByDialect: (d) => (d === "codex" ? "invalid-json" : "ask"),
     },
     {
       name: "rewrite",
@@ -380,7 +380,7 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
         overwrite: null,
         modifiedArgs: null,
       }),
-      expectedByDialect: () => "allow",
+      expectedByDialect: (d) => (d === "codex" ? "invalid-json" : "allow"),
     },
     {
       name: "non-string-decision",
@@ -471,7 +471,15 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
                 ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: "extra context" } }] })
                 : dialect === "antigravity" && (p.name === "deny" || p.name === "ask")
                   ? JSON.stringify({ decision: p.name, reason: "test" })
-                  : p.stdout;
+                  : dialect === "codex" && p.name === "ask"
+                    ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "confirm" } })
+                    : dialect === "codex" && p.name === "rewrite"
+                      ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } } })
+                      : dialect === "codex" && p.name === "null-rewrite-is-allow"
+                        ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: null } })
+                        : dialect === "codex" && p.name === "inject"
+                          ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "extra context" } })
+                          : p.stdout;
         const v = parseHookVerdict({ dialect, event: caseEvent, exitCode: 0, stdout, stderr: "", ...config });
         const expectedKind = dialect === "cursor" && configuredClosed && p.name === "empty"
           ? "fail-closed"
