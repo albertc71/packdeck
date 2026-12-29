@@ -15,7 +15,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
-from output import checked
+from output import checked, parse_root_shard
 
 # A Linux round's length. The check hears it too, so it can stop and name a stage that runs out of time before this ends it.
 ROUND_SECONDS = 5400
@@ -45,6 +45,8 @@ def main():
     parser.add_argument('--upgrade-from-sha256',
                         help='expected lowercase SHA-256 digest of --upgrade-from')
     parser.add_argument('--root-failures-fd', type=int)
+    parser.add_argument('--root-shard', metavar='I/N',
+                        help='run only root test shard I/N in isolated Linux full mode; shard 1/N also runs desktop stages')
     guests = parser.add_mutually_exclusive_group()
     guests.add_argument('--windows-guest', type=Path, metavar='LAUNCHER',
                         help='run in the disposable Windows VM this launcher manages, instead of on this computer')
@@ -81,6 +83,13 @@ def main():
         parser.error('--upgrade-from is only for Windows guest broad rounds; installed takes upgradeFrom in its manifest')
     if (options.mode == 'root') != bool(options.tests):
         parser.error('root needs the test files to run, and no other mode takes any')
+    if options.root_shard is not None:
+        if options.mode != 'full' or options.windows_guest or options.unisolated_mac_host:
+            parser.error('--root-shard is only for isolated Linux full rounds')
+        try:
+            parse_root_shard(options.root_shard)
+        except ValueError as error:
+            parser.error(str(error))
     if not (options.cache / 'ready').is_file():
         parser.error('stage a clean cache first')
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
@@ -147,7 +156,8 @@ def main():
                 outside.accept()[0].close()
         if not guest:
             from linux import command
-            cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode)
+            cmd = command(work, node, 'AppImage' if options.mode == 'broad' else kind, options.mode,
+                          root_shard=options.root_shard)
         print(f'tree {revision} {target} {options.mode}', flush=True)
         print('CHECK content ' + fingerprint.hexdigest(), flush=True)
         lost = None
@@ -184,6 +194,9 @@ def main():
             raise lost
         if result.returncode or b'CHECK complete' not in [line.rstrip() for line in result.stdout.splitlines()]:
             raise RuntimeError('Missing completion evidence or failed check')
+        if (options.root_shard is not None
+                and f'CHECK root-shard {options.root_shard}'.encode('ascii') not in [line.rstrip() for line in result.stdout.splitlines()]):
+            raise RuntimeError('Missing root shard evidence')
         if guest:
             attempts = os.fdopen(options.attempts_fd, 'wb') if options.attempts_fd is not None and options.attempts_fd > 2 else None
             with attempts or contextlib.nullcontext():
