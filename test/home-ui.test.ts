@@ -708,7 +708,7 @@ test("Home is drawn before it looks for problems, then lists each with one next 
   assert.equal(count(), "4");
   const text = (kind: string) => doc.querySelector(`[data-need="${kind}"]`)!.textContent!;
   assert.match(text("unseen"), /^Codex cannot see 2 skills/);
-  assert.match(text("secret"), /^A password is saved in a file.*github tool server, Claude Code/);
+  assert.match(text("secret"), /^A password is saved in a file.*github MCP server, Claude Code/);
   assert.match(text("clipped"), /^A description is cut short.*test-first, in Claude Code/);
 
   await press("unseen", "Show");
@@ -726,7 +726,7 @@ test("Home is drawn before it looks for problems, then lists each with one next 
   assert.equal(rows().length, 4);
 
   await press("secret", "Open");
-  await waitForDom(doc, "the tool server's settings", () => doc.querySelector('[data-testid="mcp-config"] [role="alert"]'));
+  await waitForDom(doc, "the MCP server's settings", () => doc.querySelector('[data-testid="mcp-config"] [role="alert"]'));
   assert.match(doc.querySelector('[data-testid="mcp-config"] [role="alert"]')!.textContent!, /env\.PASSWORD is written out in ~\/\.claude\.json\. Put it in an environment variable/);
   assert.ok(!doc.documentElement.outerHTML.includes("offline-example-2386"));
   assert.equal(asked.filter((name) => name === "packdeck.doctor").length, 1, "opening rows asks nothing again");
@@ -795,7 +795,7 @@ test("the first screen lists every problem but skills an agent cannot see, a lis
 
   // The repaired file can be checked now, and it holds a key of its own.
   await press("secret", "Show");
-  assert.match(words("secret"), /github and search tool servers/);
+  assert.match(words("secret"), /github and search MCP servers/);
   assert.ok(buttons("secret").length > 1);
   settings('"--region", "eu"');
   fs.writeFileSync(path.join(dir, "home", ".copilot/mcp-config.json"), '{ "mcpServers": {} }');
