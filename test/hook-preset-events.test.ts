@@ -94,6 +94,7 @@ const CURSOR_TOOL_BY_MATCHER: Record<string, string> = {
   MultiEdit: "Write",
   "Read|Write": "Read",
   "MCP:search": "MCP:search",
+  "constructor|Shell": "constructor",
 };
 
 function assertPresetPayload(
@@ -153,8 +154,8 @@ function assertPresetPayload(
 // Rule: choosing or previewing Grok Build desktop postToolUse, sessionEnd, afterShellExecution, or stop, or GitHub
 // Copilot CLI postToolUseFailure or errorOccurred, in camelCase, snake_case, kebab-case, or lowercase with any matcher,
 // keeps that exact event name and emits its own payload fields instead of aliasing it to another event.
-test("bounded check: Grok Build desktop and Copilot preset events keep their own names and payloads (6 events, 4 spellings, 7 matchers)", (t) => {
-  const matchers: Array<string | undefined> = [undefined, "*", "Bash", "Edit", "MultiEdit", "Read|Write", "MCP:search"];
+test("bounded check: Grok Build desktop and Copilot preset events keep their own names and payloads (6 events, 4 spellings, 8 matchers)", (t) => {
+  const matchers: Array<string | undefined> = [undefined, "*", "Bash", "Edit", "MultiEdit", "Read|Write", "MCP:search", "constructor|Shell"];
   const { engine } = setupHooks(t, matchers);
 
   const cursorHooks = engine.hooks({ harness: "cursor" });
@@ -192,7 +193,21 @@ test("bounded check: Grok Build desktop and Copilot preset events keep their own
       }
     }
   }
-  assert.equal(checked, 168);
+  assert.equal(checked, 192);
+
+  // Scoped translation: beforeMCPExecution keeps literal Edit instead of remapping it to Write.
+  const editIdx = matchers.indexOf("Edit");
+  const mcpPreview = engine.previewHookTest(cursorIds[editIdx], { dialect: "cursor", event: "beforeMCPExecution" });
+  const mcpInput = JSON.parse(mcpPreview.stdinJson) as { tool_name: string; tool_input: Record<string, unknown> };
+  assert.equal(mcpPreview.event, "beforeMCPExecution");
+  assert.equal(mcpInput.tool_name, "Edit");
+  assert.ok("old_string" in mcpInput.tool_input && !("content" in mcpInput.tool_input));
+
+  // Own-key lookup on Antigravity as well: literal constructor does not hit Object.prototype.
+  const ctorIdx = matchers.indexOf("constructor|Shell");
+  const agyPreview = engine.previewHookTest(cursorIds[ctorIdx], { dialect: "antigravity", event: "PreToolUse" });
+  const agyInput = JSON.parse(agyPreview.stdinJson) as { toolCall: { name: string } };
+  assert.equal(agyInput.toolCall.name, "constructor");
 });
 
 test("packdeck hooks test keeps each hook's own event and payload for Grok Build desktop postToolUse, sessionEnd and Copilot postToolUseFailure", (t) => {
