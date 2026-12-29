@@ -749,10 +749,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.agents.list": ({ harness, sourceKind, agentKind }: { harness?: HarnessId; sourceKind?: "installed" | "library"; agentKind?: "agent" | "persona" } = {}) =>
       engine.agents({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(agentKind ? { agentKind } : {}) }),
     // A press that names an agent is for that agent alone until the person was told which others the switch reaches.
-    "packdeck.agents.toggle": ({ id, enabled, harness, told = harness && [harness] }: AgentSwitch) =>
+    "packdeck.agents.toggle": ({ id, enabled, harness, told = harness ? [harness] : undefined }: AgentSwitch) =>
       engine.toggleAgent(id, enabled, harness, undefined, told),
     "packdeck.agents.toggleMany": ({ items }: { items: AgentSwitch[] }) =>
-      engine.toggleAgentsMany(items.map(({ told, ...item }) => ({ ...item, told: told ?? (item.harness && [item.harness]) }))),
+      engine.toggleAgentsMany(items.map(({ told, ...item }) => ({ ...item, told: told ?? (item.harness ? [item.harness] : undefined) }))),
     "packdeck.agents.read": ({ id }: { id: string }) => whileShowing(() => engine.readAgent(id), engine.emptiedAgentFolders()),
     "packdeck.nativePlugins.list": () => engine.nativePlugins(),
     "packdeck.instructions.list": () => engine.instructions(),
