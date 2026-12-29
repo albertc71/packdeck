@@ -370,6 +370,53 @@ test("re-arms a stepping link when an intermediate link's missing folder appears
   assert.deepEqual(await watchEvent(events, () => fs.writeFileSync(target, '{"nowReadable":true}')), [direct, throughFolder, target].sort());
 });
 
+test("keeps watching ordinary edits alongside a ring of stepping links", { skip: posixLinkSkip }, async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-stepping-ring-")));
+  const listed = path.join(root, "listed");
+  const direct = path.join(listed, "settings.json");
+  const throughFolder = path.join(listed, "folder", "settings.json");
+  const plain = path.join(root, "settings.json");
+  const ring = Array.from({ length: 8 }, (_, i) => path.join(root, `ring-${i}`));
+  for (const [i, link] of ring.entries()) fs.symlinkSync(`ring-${(i + 1) % ring.length}/../settings.json`, link);
+  fs.mkdirSync(listed);
+  fs.writeFileSync(plain, "{}");
+  fs.mkdirSync(path.join(root, "fixed", "dots"), { recursive: true });
+  fs.symlinkSync("../ring-0/../settings.json", direct);
+  fs.symlinkSync("../ring-1/..", path.dirname(throughFolder));
+
+  const events = new EventEmitter();
+  const inspectionLimit = 1_000;
+  let inspections = 0;
+  const watcher = createLiveWatcher({
+    reads: () => ({ files: [direct, plain], scripts: [throughFolder], markers: [], folders: [], unfollowed: [], claudeJson: path.join(root, ".claude.json") }),
+    onChange: (event) => events.emit("change", event),
+    lstat: (file) => {
+      const stat = fs.lstatSync(file, { bigint: true });
+      if (ring.includes(file) && stat.isSymbolicLink()) {
+        // Cut off a failing traversal so the test can report the regression without stalling the suite.
+        stat.isSymbolicLink = () => ++inspections <= inspectionLimit;
+      }
+      return stat;
+    },
+  });
+  t.after(() => {
+    watcher.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  assert.throws(() => fs.statSync(direct), { code: "ELOOP" });
+  assert.throws(() => fs.statSync(throughFolder), { code: "ELOOP" });
+  watcher.start();
+  watcher.refresh();
+  t.diagnostic(`${inspections} ring inspections across start and re-arm`);
+  assert.ok(inspections > 0 && inspections <= inspectionLimit);
+  assert.deepEqual(await watchEvent(events, () => fs.writeFileSync(plain, '{"ordinary":true}')), [plain]);
+  assert.deepEqual(await watchEvent(events, () => {
+    const replacement = path.join(root, "replacement");
+    fs.symlinkSync("fixed/dots", replacement);
+    fs.renameSync(replacement, ring[0]!);
+  }), [direct, throughFolder].sort());
+});
+
 // Intent source: an item added before a refresh first watches its folder must show without Refresh, and each report makes
 // the panel read its list and refresh again, so a folder that cannot stay watched must not keep it reloading.
 test("a folder whose watch fails after every opening is reported once, and again only when it was replaced", async () => {

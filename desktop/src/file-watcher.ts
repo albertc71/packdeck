@@ -156,7 +156,10 @@ function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) =>
       try {
         const real = look.realpath(before);
         if (look.lstat(real).isDirectory()) return real;
-      } catch { /* A dangling link can open when its destination appears, without changing the link itself. */ }
+      } catch (error) {
+        // A cycle has no missing destination to follow. Its link entries above still report retargeting.
+        if ((error as NodeJS.ErrnoException)?.code === "ELOOP") return undefined;
+      }
       listNearest(before, report, "itself", step + 1);
       return undefined;
     });
