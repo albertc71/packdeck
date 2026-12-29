@@ -274,6 +274,21 @@ function isDedicatedHooksJson(sourceFile: string): boolean {
     path.basename(path.dirname(sourceFile)).toLowerCase() === "hooks";
 }
 
+export function readClaudeUserEnvValue(claudeHome: string, key: string): string | undefined {
+  const file = path.join(claudeHome, "settings.json");
+  const text = safeReadText(file, true);
+  if (!text?.trim()) return undefined;
+  const parsed = parseJsonOrJsonc(text);
+  if (!parsed) {
+    unreadSetting(file, new SyntaxError());
+    return undefined;
+  }
+  const settings = parsed.value;
+  if (!isRecord(settings) || !isRecord(settings.env) || !Object.hasOwn(settings.env, key)) return undefined;
+  const value = settings.env[key];
+  return typeof value === "string" ? value : undefined;
+}
+
 function readPiExtensionExclusions(piHome: string): string[] {
   const settingsFile = path.join(piHome, "settings.json");
   const text = safeReadText(settingsFile, true);

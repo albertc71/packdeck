@@ -87,10 +87,11 @@ export function installStandIns(...names: string[]): string | undefined {
 // outside the caller's scratch HOME. Matched case-insensitively because Windows variable names ignore case.
 const AGENT_OVERRIDE_ENV = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|GEMINI_CLI_HOME|XDG_(?:CONFIG|STATE|DATA|CACHE)_HOME|LOCALAPPDATA|APPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|PACKDECK_(?:HOME|.*_(?:HOME|SKILLS)|GROK_SYSTEM_DIR|CLI_SYSTEM_DIRS|WIN_PATH_FILE))$/i;
 
-// Drop variables that point Packdeck, an agent CLI, or Electron outside HOME while preserving unrelated and
-// test-control variables.
+const AGENT_HOOK_BUDGET_ENV = /^(?:CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS|GROK_SESSION_END_HOOKS_TIMEOUT_MS)$/i;
+
+// Tests that exercise native timeout overrides supply their own values after stripping inherited agent settings.
 export function stripAgentEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(base).filter(([name]) => !AGENT_OVERRIDE_ENV.test(name)));
+  return Object.fromEntries(Object.entries(base).filter(([name]) => !AGENT_OVERRIDE_ENV.test(name) && !AGENT_HOOK_BUDGET_ENV.test(name)));
 }
 
 // Settings-only switches still apply a whole profile, including marketplace registration by default.

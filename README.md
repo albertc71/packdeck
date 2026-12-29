@@ -684,18 +684,26 @@ To run the hook, pass `--run --preview-hash <sha256>` with the exact hash from t
 | --- | --- | --- | --- |
 | Codex | `Interrupt`, `SessionEnd` | 1s | 3s |
 | Codex | All other events | 600s | 600s (Packdeck cap) |
-| Claude Code | `SessionEnd` (settings) | 1.5s | 60s |
-| Claude Code | `SessionEnd` (pack / plugin) | 1.5s | 1.5s |
+| Claude Code | `SessionEnd` (settings) | 1.5s unless overridden | 60s unless overridden |
+| Claude Code | `SessionEnd` (pack / plugin) | 1.5s unless overridden | 1.5s unless overridden |
 | Claude Code | `MessageDisplay` | 10s | 600s (Packdeck cap) |
 | Claude Code | `UserPromptSubmit`, `Interrupt`, `PreModelSwitch`, `PostModelSwitch` | 30s | 600s (Packdeck cap) |
 | Claude Code | Other events (`command`/`http`, `agent`, `prompt`) | 600s / 60s / 30s | 600s (Packdeck cap) |
-| Grok Build terminal | `SessionEnd` | 1.5s | 60s |
+| Grok Build terminal | `SessionEnd` | 1.5s unless overridden | 60s |
 | Grok Build terminal | `UserPromptSubmit` | 30s | 600s (Packdeck cap) |
 | Grok Build terminal | `PostToolUse`, `Stop`, `SubagentStop` (`SubagentEnd`) | 600s | 600s (Packdeck cap) |
 | Grok Build terminal | All other events (including `PreToolUse`) | 5s | 600s (Packdeck cap) |
 | GitHub Copilot CLI | All events (`timeoutSec`, alias `timeout`) | 30s | 600s (Packdeck cap) |
 | Antigravity | All events | 30s | 600s (Packdeck cap) |
 | Grok Build desktop | All events (platform default fallback) | 30s | 600s (Packdeck cap) |
+
+Test Run, `packdeck hooks test`, and saved guardrails use these user-level overrides:
+
+- [Claude Code](https://code.claude.com/docs/en/hooks#sessionend): `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` sets the `SessionEnd` budget and the timeout for hooks without their own `timeout`. Set it as an environment variable before launching Packdeck, or as a string under `env` in Claude Code’s user `settings.json`. The settings value replaces the environment value; an empty string clears it. The budget also caps per-hook timeouts, including those from plugins, and `--timeout`. Packdeck still limits a test to 600 seconds.
+- [Grok Build terminal](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/10-hooks.md): `GROK_SESSION_END_HOOKS_TIMEOUT_MS` in Packdeck’s launch environment changes the `SessionEnd` default. A per-hook `timeout` or `--timeout` still takes precedence, and the 60-second maximum does not change.
+- [Codex](https://learn.chatgpt.com/docs/hooks), [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/hooks-reference), [Antigravity](https://antigravity.google/docs/hooks), and [Grok Build desktop](https://docs.grok.com/build/agents-window/hooks) document per-hook timeouts but no separate user override for the default or maximum.
+
+Packdeck reads the current user-level values for each preview and run. Project and managed settings are not part of this simulation, and a saved guardrail does not store a timeout.
 
 It keeps up to 256 KiB each of stdout and stderr, reads the verdict the way that harness would, and shows which files changed in the scratch folder before cleaning it up. HTTP hooks stay a dry run unless you pass `--allow-http`. Test runs never write `approvals.json`.
 

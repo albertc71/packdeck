@@ -12,7 +12,7 @@ import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedu
 import { quoteWindowsArgument } from "./engine.ts";
 import { documentedBlocking, documentedEvent } from "./hook-blocking.ts";
 import { isSensitiveEnvVar, publicHookRecord, REDACTED_HOOK_ENV_VALUE } from "./hook-env.ts";
-import { resolveTimeoutMs } from "./hook-timeouts.ts";
+import { readSessionEndTimeoutOverride, resolveTimeoutMs } from "./hook-timeouts.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
@@ -1623,6 +1623,7 @@ function resolvePreviewInternal(
     kind: hook.kind,
     agentHook: Boolean(hook.kind === "command" && hook.prompt),
     sourceKind: hook.sourceKind,
+    userSessionEndTimeoutMs: readSessionEndTimeoutOverride(homes, dialect, event, baseEnv),
   };
   const timeoutResolved = resolveTimeoutMs(hookTimeout, { ...options, ...timeoutContext });
   const baseTimeoutResolved = resolveTimeoutMs(hookTimeout, timeoutContext);
