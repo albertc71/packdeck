@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
 import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, preparePluginSettingsCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
-import { recoverSettingsCopy, rememberSettingsCopy } from "./settings-staging.ts";
+import { assertStagedSettings, createSettingsStage, recoverSettingsCopy, settingsStageRecord } from "./settings-staging.ts";
 import {
   applySettingsAccess,
   assertOwnedTemp,
@@ -337,7 +337,8 @@ export interface AtomicWriteSettingsOptions {
 // links, permissions, ownership, and custom access rules intact across direct writes and durable plugin-write recovery.
 export function atomicWriteSettings(file: string, contents: string | Buffer, options: AtomicWriteSettingsOptions = {}): SettingsAccess | undefined {
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
-  let staged: ReturnType<typeof createPrivateOwnedFile> | undefined;
+  let staged: Pick<ReturnType<typeof createPrivateOwnedFile>, "cleanup"> | undefined;
+  let stage: ReturnType<typeof createSettingsStage> | undefined;
   const refuse = (error: unknown): never => {
     if (staged) {
       try {
@@ -364,13 +365,16 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     }
     const targetAccess = priorAccess ?? options.restoreAccess;
     const home = writingHome.getStore();
-    staged = createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder,
-      inPluginWrite ? preparePluginSettingsCopy(temporary, contents, targetAccess?.uid, file)
-        : home === undefined ? undefined : (owned) => { owned.forget = rememberSettingsCopy(home, temporary, contents, owned, targetAccess?.uid); });
+    if (inPluginWrite || home !== undefined) {
+      stage = createSettingsStage(file, temporary, contents, "path", file, targetAccess?.uid,
+        (copy, created) => inPluginWrite ? preparePluginSettingsCopy(copy, created) : settingsStageRecord(home!, copy), options.checkFolder);
+    }
+    const prepared = staged = stage ?? createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder);
     if (targetAccess) applySettingsAccess(file, temporary, targetAccess);
     else if (POSIX) fs.chmodSync(temporary, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
     else settingsAclOps.resetNewFileAcl(file, temporary);
-    const stagedStat = assertOwnedTemp(temporary, staged.identity, `Packdeck's pending write for ${file} changed before publication`);
+    const changed = `Packdeck's pending write for ${file} changed before publication`;
+    const stagedStat = stage ? assertStagedSettings(stage, changed) : assertOwnedTemp(temporary, prepared.identity, changed);
     // Run slow external ACL probe first, then cheap in-process content and stat checks immediately before rename(2).
     const finalConfirm = () => {
       if (priorStat && priorAccess) {
@@ -384,7 +388,8 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       if (!priorStat && now) throw new Error(`${file} appeared while Packdeck was preparing to write it`);
       if (priorStat && !now) throw new Error(`${file} disappeared while Packdeck was preparing to write it`);
       if (priorStat && now && priorAccess) verifySettingsFastStat(file, priorAccess, priorStat, now);
-      assertOwnedTemp(temporary, stagedStat, `Packdeck's pending write for ${file} changed before publication`, { checkMetadata: true });
+      if (stage) assertStagedSettings(stage, changed, stagedStat);
+      else assertOwnedTemp(temporary, stagedStat, changed, { checkMetadata: true });
     };
     if (inPluginWrite) {
       options.confirm?.();
@@ -393,9 +398,10 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     replacePluginPath(file, temporary, {
       ...(options.expected !== undefined ? { expected: options.expected } : {}),
       confirm: finalConfirm,
+      stage,
       ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}),
     });
-    staged.forget?.();
+    stage?.finish();
     return priorAccess;
   } catch (error) { refuse(error); }
 }

@@ -155,7 +155,7 @@ function readMaybe(file: string): string | null {
 function strayTemps(dirs: string[]): string[] {
   return dirs.flatMap((dir) =>
     fs.existsSync(dir)
-      ? fs.readdirSync(dir).filter((name) => name.endsWith(".tmp") || name.startsWith(".plugin-backup-")).map((name) => path.join(dir, name))
+      ? fs.readdirSync(dir).filter((name) => name.endsWith(".tmp") || name.startsWith(".plugin-backup-") || name.startsWith(".packdeck-settings-")).map((name) => path.join(dir, name))
       : [],
   );
 }
@@ -885,10 +885,10 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     const { homes, files, engine, v } = makeHomes(t, true);
     const observations: Array<{ size: bigint; mode: number }> = [];
     const origEnsure = settingsAclOps.ensurePrivateStaging;
-    t.mock.method(settingsAclOps, "ensurePrivateStaging", (sourceFile: string, target: string, identity: fs.BigIntStats) => {
-      const st = fs.lstatSync(target, { bigint: true });
+    t.mock.method(settingsAclOps, "ensurePrivateStaging", (...args: Parameters<typeof origEnsure>) => {
+      const st = fs.lstatSync(args[1], { bigint: true });
       observations.push({ size: st.size, mode: Number(st.mode & 0o777n) });
-      return origEnsure(sourceFile, target, identity);
+      origEnsure(...args);
     });
     engine.on("Daily");
     t.mock.restoreAll();

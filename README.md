@@ -325,7 +325,7 @@ To see Infinitary crew badges, enable them in Plugins and choose a source in Set
 
 When Packdeck edits a settings file, it backs the file up before the first change, changes only its own entries and rereads the file just before writing. It keeps Windows line endings in Claude Code and Codex settings.
 
-If Packdeck stops or the agent's folder closes before a switch replaces the settings file, a hidden `.tmp` copy can remain beside it. The next switch or Restore removes that copy once the folder opens again. Packdeck keeps and names a recorded copy it cannot verify, and never removes a file by its name alone.
+If Packdeck stops or an agent's folder loses its files during a switch, a hidden settings copy or change-set backup can go with them. Packdeck records ownership before exposing either copy. The next switch or Restore removes the abandoned copy when it returns and still matches the record, even after Packdeck restarts. If someone edits a copy or another file takes its name, Packdeck keeps and names that file. A rollback that still needs an absent backup waits for it rather than treating another file as the backup.
 
 ### Restoring your settings
 

@@ -272,8 +272,7 @@ for (const { name: agent, folder, files } of [
   }
 });
 
-// Intent: the report that a switch which loses Antigravity's files says nothing of it. A new config.json is prepared beside the
-// old one and then moved over it. Files lost between those steps fail the write by whatever it asks for first.
+// Stop before private preparation and before publication: the diagnostic and Restore must handle both routes.
 test("Antigravity's folder emptied while its settings file is being replaced stops the switch, which names the folder, and Restore leaves nothing behind", { skip }, (t) => {
   for (const [name, at] of [["openSync", 0], ["renameSync", 1]] as const) {
     const world = prepared(t);
@@ -283,7 +282,10 @@ test("Antigravity's folder emptied while its settings file is being replaced sto
     const original = fs[name] as (...args: unknown[]) => unknown;
     const step = t.mock.method(fs, name, (...args: unknown[]) => {
       const file = String(args[at]);
-      if (!back && path.dirname(file) === folder && path.basename(file).includes("config.json")) back = emptied(folder);
+      const privateOpen = name === "openSync" && path.basename(file) === "owned" &&
+        path.dirname(path.dirname(file)) === folder && path.basename(path.dirname(file)).startsWith(".packdeck-settings-");
+      const publication = name === "renameSync" && file === path.join(folder, "config.json");
+      if (!back && (privateOpen || publication)) back = emptied(folder);
       return original(...args);
     });
     let said = "";

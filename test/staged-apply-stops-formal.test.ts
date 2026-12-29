@@ -47,7 +47,7 @@ const KINDS: Record<string, Kind> = {
 // How the disk fails from the chosen write on: that write alone, that write although it was done, or every write after it too,
 // so that putting back fails as well, or only those in an agent's folders, so that Packdeck's own record still works.
 const FAILURES = ["fails once", "is reported as failed though it was done", "fails, and every write after it", "fails, and every write after it in an agent's folders"] as const;
-const WRITES = ["writeFileSync", "renameSync", "mkdirSync", "mkdtempSync", "copyFileSync", "cpSync", "rmSync", "rmdirSync", "unlinkSync", "symlinkSync", "chmodSync", "appendFileSync", "utimesSync"] as const;
+const WRITES = ["writeFileSync", "renameSync", "mkdirSync", "mkdtempSync", "copyFileSync", "cpSync", "rmSync", "rmdirSync", "unlinkSync", "symlinkSync", "linkSync", "chmodSync", "appendFileSync", "utimesSync"] as const;
 
 // The card's own record and the write lock are left out: a disk that cannot take the record back either leaves the set closed.
 const NOT_THE_SET = /[\\/]staged-sets(?:[\\/]|$)|[\\/]\.write-lock|[\\/]\.retired-lock|[\\/]\.lock-/;
@@ -351,8 +351,8 @@ for (const [what, { at, change }] of Object.entries(RECORDS)) {
   });
 }
 
-for (const copyKind of ["replacement", "backup"]) for (const stop of ["intent", "inode"]) for (const didRename of [false, true]) {
-  test(`Apply is offered again after the ${copyKind} ${stop} save fails (rename done: ${didRename})`, async (t) => {
+for (const copyKind of ["replacement", "backup"]) for (const stop of ["preparation", "handoff"]) for (const didSave of [false, true]) {
+  test(`Apply is offered again after the ${copyKind} ${stop} save fails (save took effect: ${didSave})`, async (t) => {
     const root = plainFolder("packdeck-settings-stop-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const homes = defaultHomes(root);
@@ -368,30 +368,40 @@ for (const copyKind of ["replacement", "backup"]) for (const stop of ["intent", 
     assert.ok(ok);
     const before = filesIn(root);
     let interrupted = false;
-    let refuseRetirement = false;
-    const { renameSync } = fs;
-    const hook = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-      if (to === path.join(homes.packdeck, ".plugin-write.json")) {
-        if (refuseRetirement) {
-          refuseRetirement = false;
-          throw Object.assign(new Error("the recovery record is still full"), { code: "ENOSPC" });
-        }
-        const { prepared = [] } = JSON.parse(fs.readFileSync(from, "utf8")) as { prepared?: { path: string; settings?: { inode?: string | null } }[] };
-        const copy = prepared.find((item) => path.dirname(item.path) === homes.claude && item.settings && (copyKind === "backup") === path.basename(item.path).startsWith(".plugin-backup-"));
-        if (!interrupted && copy && (copy.settings?.inode === undefined) === (stop === "intent")) {
-          assert.equal(fs.existsSync(copy.path), stop === "inode");
-          if (stop === "inode") assert.equal(fs.statSync(copy.path).size, 0);
-          if (didRename) renameSync(from, to);
+    const { renameSync, writeFileSync } = fs;
+    const forThisCopy = (copy: string) => path.dirname(copy) === homes.claude && (copyKind === "backup") === path.basename(copy).startsWith(".plugin-backup-");
+    const full = () => Object.assign(new Error("the settings recovery record is full"), { code: "ENOSPC" });
+    t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof writeFileSync>) => {
+      const [file, bytes] = args;
+      if (!interrupted && stop === "preparation" && typeof file === "string" && path.dirname(file) === homes.packdeck && /^\.settings-write-plugin-.+\.json$/.test(path.basename(file))) {
+        const { stage } = JSON.parse(String(bytes));
+        if (forThisCopy(stage.copy)) {
+          assert.equal(fs.existsSync(stage.copy), false);
+          assert.equal(fs.statSync(stage.anchor).size, 0);
+          if (didSave) writeFileSync(...args);
           interrupted = true;
-          refuseRetirement = stop === "inode";
-          throw Object.assign(new Error("the settings recovery record is full"), { code: "ENOSPC" });
+          throw full();
+        }
+      }
+      writeFileSync(...args);
+    });
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (!interrupted && stop === "handoff" && to === path.join(homes.packdeck, ".plugin-write.json")) {
+        const { prepared = [] } = JSON.parse(fs.readFileSync(from, "utf8")) as { prepared?: { path: string; settings?: { stage?: { anchor: string } } }[] };
+        const copy = prepared.find((item) => item.settings?.stage && forThisCopy(item.path));
+        if (copy) {
+          assert.equal(fs.existsSync(copy.path), false);
+          assert.equal(fs.statSync(copy.settings!.stage!.anchor).size, 0);
+          if (didSave) renameSync(from, to);
+          interrupted = true;
+          throw full();
         }
       }
       renameSync(from, to);
     });
     try {
       assert.throws(() => engine.stagedSets.decide({ id, decision: "apply", digest, person: true }), /the settings recovery record is full/);
-    } finally { hook.mock.restore(); }
+    } finally { t.mock.restoreAll(); }
     assert.equal(interrupted, true);
     assert.equal(engine.stagedSets.list()[0].decision, undefined);
     assert.deepEqual(filesIn(root), before);

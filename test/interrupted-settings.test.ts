@@ -14,7 +14,7 @@ import { settingsAclOps } from "../src/settings-access.ts";
 import { atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
 import { stripAgentEnv } from "./agent-env.ts";
 import { canLinkFiles } from "./link-swap.ts";
-import { scratchFolder } from "./scratch-folder.ts";
+import { plainFolder, scratchFolder } from "./scratch-folder.ts";
 
 const original = '{"theme":"dark"}\n';
 const pending = '{"theme":"dark","skillOverrides":{"tdd":"off"}}\n';
@@ -118,11 +118,13 @@ test("a switch or Restore removes an unpublished settings copy even after a retr
     if (copy) assert.equal(fs.existsSync(copy), false, `${stop}, retry=${retry}, ${action}: left ${copy}`);
     assert.equal(fs.readFileSync(other, "utf8"), pending);
     assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-")), []);
+    assert.deepEqual(fs.readdirSync(folder).filter(isStageCell), []);
   }
 });
 
 const switchSet = (engine: ReturnType<typeof openEngine>) => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
 const isBackupName = (name: string) => name.startsWith(".plugin-backup-");
+const isStageCell = (name: string) => name.startsWith(".packdeck-settings-");
 
 function atCommittedBackup(t: TestContext, home: string, folder: string, run: (backup: string) => void) {
   const { lstatSync } = fs;
@@ -167,8 +169,8 @@ for (const [route, points] of Object.entries(interruptionPoints)) for (const ste
       let copies: string[] = [];
       const emptyAt = (staging: string) => {
         if (putBack) return;
-        copies = fs.readdirSync(folder).map((entry) => path.join(folder, entry)).filter((place) => place !== other && (place.endsWith(".tmp") || isBackup(place)));
-        assert.ok(copies.includes(staging), label);
+        copies = fs.readdirSync(folder).map((entry) => path.join(folder, entry)).filter((place) => place !== other && (place.endsWith(".tmp") || isBackup(place) || isStageCell(path.basename(place))));
+        assert.ok(copies.includes(staging) || copies.includes(path.dirname(staging)), label);
         assert.equal(fs.readFileSync(staging).length === 0, step.endsWith("empty"), label);
         putBack = emptyFolder();
       };
@@ -215,7 +217,7 @@ for (const [route, points] of Object.entries(interruptionPoints)) for (const ste
         fresh.restore();
         assert.equal(fs.readFileSync(file, "utf8"), original, label);
       }
-      assert.deepEqual(fs.readdirSync(folder).filter((name) => name.endsWith(".tmp") || isBackup(path.join(folder, name))), [path.basename(other)], label);
+      assert.deepEqual(fs.readdirSync(folder).filter((name) => name.endsWith(".tmp") || isBackup(path.join(folder, name)) || isStageCell(name)), [path.basename(other)], label);
       assert.equal(fs.readFileSync(other, "utf8"), pending, label);
       assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-") || name === ".plugin-waiting.json"), [], label);
     }
@@ -247,7 +249,7 @@ for (const phase of ["commit", "rollback"]) for (const firstBack of ["settings",
   else putBack((entry) => entry === path.basename(file));
   if (firstBack === "same-name lookalike") fs.writeFileSync(backup, original);
   withWriteLock(home, () => {});
-  if (firstBack === "backup") assert.equal(fs.existsSync(backup), phase === "rollback");
+  if (firstBack === "backup") assert.equal(fs.existsSync(backup), true, "the backup alone cannot prove who holds the other link");
   if (firstBack === "same-name lookalike") {
     assert.equal(fs.readFileSync(backup, "utf8"), original);
     fs.renameSync(backup, path.join(folder, "my-copy"));
@@ -295,6 +297,120 @@ test("rollback refuses a same-name backup substitution in a folder that reopened
   assert.equal(fs.readFileSync(file, "utf8"), original);
   assert.equal(fs.readFileSync(lookalike, "utf8"), original);
   assert.equal(fs.existsSync(backup), false);
+});
+
+for (const lateOriginal of [false, true]) test(`moving a substitute aside distinguishes a deleted backup from one still away (late original: ${lateOriginal})`, (t) => {
+  const { root, home, folder, file, open } = setup(t);
+  const { renameSync } = fs;
+  const away = path.join(root, "late-original");
+  const moved = path.join(root, "my-copy");
+  let backup = "";
+  const stop = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    renameSync(from, to);
+    if (to !== file || backup) return;
+    const name = fs.readdirSync(folder).find(isBackupName);
+    assert.ok(name);
+    backup = path.join(folder, name);
+    if (lateOriginal) renameSync(backup, away);
+    else fs.unlinkSync(backup);
+    fs.writeFileSync(backup, original, { flag: "wx" });
+    throw new Error("interrupted after publish");
+  });
+  try { assert.throws(() => switchSet(open()), /interrupted after publish/); }
+  finally { stop.mock.restore(); }
+  assert.ok(backup);
+  assert.equal(fs.readFileSync(backup, "utf8"), original);
+  renameSync(backup, moved);
+  withWriteLock(home, () => {});
+  if (lateOriginal) {
+    assert.notEqual(fs.readFileSync(file, "utf8"), original);
+    assert.ok(fs.existsSync(path.join(home, ".plugin-waiting.json")));
+    renameSync(away, backup);
+    withWriteLock(home, () => {});
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.equal(fs.lstatSync(file).nlink, 1);
+  assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+  assert.equal(fs.readFileSync(moved, "utf8"), original);
+  assert.ok(!fs.existsSync(path.join(home, ".plugin-waiting.json")));
+  assert.ok(!fs.existsSync(path.join(home, ".plugin-write.json")));
+});
+
+for (const route of ["direct", "replacement", "backup"]) test(`restart recovers a private ${route} after record and cleanup failures`, (t) => {
+  const root = scratchFolder(t, "packdeck-staging-restart-");
+  const home = path.join(root, "library");
+  const secondVolume = process.env.PACKDECK_TEST_SECOND_VOLUME;
+  const folder = secondVolume ? plainFolder("packdeck-agent-", secondVolume) : path.join(root, "agent");
+  if (secondVolume) t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  else fs.mkdirSync(folder);
+  fs.mkdirSync(home);
+  if (secondVolume) assert.notEqual(fs.statSync(folder).dev, fs.statSync(home).dev);
+  const file = path.join(folder, "settings.json");
+  const other = path.join(folder, `.settings.json.${randomUUID()}.tmp`);
+  fs.writeFileSync(file, original);
+  fs.writeFileSync(other, "", { flag: "wx" });
+  const script = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { withPluginWrites } from ${JSON.stringify(new URL("../src/plugin-writes.ts", import.meta.url).href)};
+    import { atomicWriteSettings, withWriteLock } from ${JSON.stringify(new URL("../src/transaction.ts", import.meta.url).href)};
+    const [home, file, route, bytes, phase] = process.argv.slice(1);
+    const { writeFileSync, renameSync, unlinkSync } = fs;
+    const failure = Object.assign(new Error('the library refused the settings record'), { code: 'ENOSPC' });
+    let failedCopy;
+    if (phase === 'fail') {
+      fs.writeFileSync = (target, ...args) => {
+        writeFileSync(target, ...args);
+        if (!failedCopy && route === 'direct' && /^\\.settings-write-.+\\.json$/.test(path.basename(String(target)))) {
+          failedCopy = JSON.parse(String(args[0])).stage.copy;
+          throw failure;
+        }
+      };
+      fs.renameSync = (from, to) => {
+        if (route !== 'direct' && to === path.join(home, '.plugin-write.json')) {
+          const journal = JSON.parse(fs.readFileSync(from, 'utf8'));
+          const candidate = journal.prepared?.find(copy => copy.settings?.inode && (route === 'backup') === path.basename(copy.path).startsWith('.plugin-backup-'));
+          if (failedCopy || candidate) {
+            failedCopy ??= candidate.path;
+            throw failure;
+          }
+        }
+        renameSync(from, to);
+      };
+      fs.unlinkSync = target => {
+        if (failedCopy && path.dirname(String(target)).startsWith(path.dirname(file))) throw Object.assign(new Error('the agent refused cleanup'), { code: 'EACCES' });
+        unlinkSync(target);
+      };
+    }
+    const action = () => atomicWriteSettings(file, bytes);
+    const attempt = () => withWriteLock(home, () => route === 'direct' ? action() : withPluginWrites(home, action));
+    if (phase === 'fail') {
+      assert.throws(attempt, /the library refused the settings record/);
+      assert.ok(failedCopy);
+      assert.equal(fs.existsSync(failedCopy), false, "the failed copy never reached the agent folder");
+      try { withWriteLock(home, () => {}); } catch (error) { assert.match(String(error), /refused/); }
+    } else {
+      withWriteLock(home, () => {});
+      attempt();
+    }
+  `;
+  const run = (phase: string) => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script, home, file, route, pending, phase],
+      { env: { ...stripAgentEnv(), HOME: root, USERPROFILE: root }, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  run("fail");
+  const entries = fs.readdirSync(folder);
+  assert.ok(entries.some(isStageCell), "the failed writer could not clean its private preparation");
+  assert.equal(fs.readFileSync(other, "utf8"), "");
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  run("recover");
+  assert.deepEqual(fs.readdirSync(folder).sort(), [path.basename(other), "settings.json"].sort());
+  assert.equal(fs.readFileSync(other, "utf8"), "");
+  assert.equal(fs.readFileSync(file, "utf8"), pending);
+  assert.equal(fs.lstatSync(file).nlink, 1);
+  assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-") || name.startsWith(".plugin-write")), []);
 });
 
 test("a settings copy changed by hand stops recovery only until it is moved aside", (t) => {
