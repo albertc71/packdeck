@@ -44,7 +44,7 @@ function treeDigest(baseDir: string): string {
   return hash.digest("hex");
 }
 
-function makeFixture(t: test.TestContext) {
+function makeFixture(t: test.TestContext, unpublished: readonly string[] = []) {
   const tmp = scratchFolder(t, "packdeck-loadout-test-");
 
   const packdeck = path.join(tmp, "packdeck");
@@ -222,7 +222,15 @@ function makeFixture(t: test.TestContext) {
   engine.createProfile("HookOnly");
   engine.addToProfile("HookOnly", addedAlpha.id, undefined, undefined, { kind: "hook", memberId: alphaHook.id, memberName: alphaHook.label });
 
-  for (const name of ["Alpha", "Beta", "SingleOnly"]) engine.on(name);
+  for (const name of ["Alpha", "Beta", "SingleOnly"]) {
+    if (!unpublished.includes(name)) engine.on(name);
+  }
+  if (unpublished.length) {
+    const profilesPath = path.join(packdeck, "profiles.json");
+    const profiles = JSON.parse(fs.readFileSync(profilesPath, "utf8")) as Array<{ name: string; on: boolean }>;
+    for (const p of profiles) if (unpublished.includes(p.name)) p.on = true;
+    fs.writeFileSync(profilesPath, JSON.stringify(profiles, null, 2) + "\n", "utf8");
+  }
 
   return { tmp, packdeck, homes, workspace, engine, addedAlpha, alphaHook };
 }
@@ -230,7 +238,7 @@ function makeFixture(t: test.TestContext) {
 // Intent: commit 9ec4b74 — Loadout is a read-only view of what each agent loads. It follows the rules a profile switch applies,
 // keeps prompt and config-only bytes apart, redacts secrets and previews one profile's switch.
 test("loadout matches apply/dedupe rules, redacts secrets including URL paths, moves hooks on profile flip, and never writes", (t) => {
-  const { tmp, packdeck, homes, workspace, engine } = makeFixture(t);
+  const { tmp, packdeck, homes, workspace, engine } = makeFixture(t, ["Alpha"]);
   // Commands need a publication, not just an on flag in the saved profile.
   assert.ok(!engine.loadout().agents.some((a) => a.entries.some((e) => e.name === "deploy-check")));
   engine.on("Alpha");
