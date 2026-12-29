@@ -1501,7 +1501,7 @@ function setPropertyInObjectJsonc(text: string, objectPath: string[], key: strin
   const existing = findPropertyInObjectJsonc(text, object, key);
   if (value === undefined) {
     if (!existing) return text;
-    return removeSpanForProperty(text, existing).afterText;
+    return removeSpanForProperty(text, object, existing).afterText;
   }
   const rendered = JSON.stringify(value);
   if (existing) {
@@ -1541,6 +1541,7 @@ function setPropertyInObjectJsonc(text: string, objectPath: string[], key: strin
 
 function removeSpanForProperty(
   text: string,
+  object: { open: number; close: number },
   prop: { keyStart: number; valueStart: number; valueEnd: number },
 ): { afterText: string; delta: { start: number; removed: string; replaced: string; valueOffset: number; valueLength: number } } {
   let start = prop.keyStart;
@@ -1563,44 +1564,44 @@ function removeSpanForProperty(
       if (start > 0 && text[start - 1] === "\r") start--;
     }
   } else {
-    // Scan backwards past whitespace AND comments to find a preceding comma without deleting comments!
-    let cursor = start;
-    while (cursor > 0) {
-      let back = cursor - 1;
-      while (back >= 0 && /\s/.test(text[back])) back--;
-      if (back >= 1 && text[back] === "/" && text[back - 1] === "*") {
-        const open = text.lastIndexOf("/*", back - 2);
-        if (open >= 0) {
-          cursor = open;
-          continue;
+    const props = listPropertiesInObjectJsonc(text, object);
+    const index = props.findIndex((item) => item.keyStart === prop.keyStart);
+    const prev = index > 0 ? props[index - 1] : null;
+    const commaAt = prev ? skipSpaceAndComments(text, prev.valueEnd) : -1;
+    if (commaAt >= 0 && text[commaAt] === ",") {
+      const keptBetween = text.slice(commaAt + 1, prop.keyStart);
+      if (keptBetween.includes("//") || keptBetween.includes("/*")) {
+        // Drop the preceding comma and the removed property's own line while keeping any intervening comment intact.
+        let kept = keptBetween;
+        let lineStart = prop.keyStart;
+        while (lineStart > commaAt + 1 && (text[lineStart - 1] === " " || text[lineStart - 1] === "\t")) lineStart--;
+        if (lineStart > commaAt + 1 && text[lineStart - 1] === "\n") {
+          let cutBefore = lineStart - 1;
+          if (cutBefore > commaAt + 1 && text[cutBefore - 1] === "\r") cutBefore--;
+          kept = text.slice(commaAt + 1, cutBefore);
         }
+        const removed = text.slice(commaAt, prop.valueEnd);
+        const afterText = text.slice(0, commaAt) + kept + text.slice(prop.valueEnd);
+        assertValidJsonc(afterText);
+        return {
+          afterText,
+          delta: {
+            start: commaAt,
+            removed,
+            replaced: kept,
+            valueOffset: prop.valueStart - commaAt,
+            valueLength: prop.valueEnd - prop.valueStart,
+          },
+        };
       }
-      if (back >= 0 && text[back] === ",") {
-        const keptBetween = text.slice(back + 1, prop.keyStart);
-        if (keptBetween.includes("//") || keptBetween.includes("/*")) {
-          const removed = text.slice(back, prop.valueEnd);
-          const afterText = text.slice(0, back) + keptBetween + text.slice(prop.valueEnd);
-          assertValidJsonc(afterText);
-          return { afterText, delta: { start: back, removed, replaced: keptBetween, valueOffset: prop.valueStart - back, valueLength: prop.valueEnd - prop.valueStart } };
-        }
-        start = back;
-        break;
-      }
-      // Check if a preceding line ends with a line comment after a comma.
-      const nlPos = text.lastIndexOf("\n", back);
-      const lineStart = nlPos < 0 ? 0 : nlPos + 1;
-      const line = text.slice(lineStart, back + 1);
-      if (line.trimStart().startsWith("//")) {
-        cursor = lineStart;
-        continue;
-      }
+      start = commaAt;
+    } else {
       let ls = prop.keyStart;
       while (ls > 0 && (text[ls - 1] === " " || text[ls - 1] === "\t")) ls--;
       if (ls > 0 && text[ls - 1] === "\n") {
         start = ls - 1;
         if (start > 0 && text[start - 1] === "\r") start--;
       }
-      break;
     }
   }
   const removed = text.slice(start, end);
@@ -1687,7 +1688,7 @@ export function removeMcpJson(text: string, container: string, name: string, add
     const next = text.slice(0, position) + text.slice(position + added.length);
     if (parseJsonOrJsonc(next) && dangling(next) === dangling(text)) return next;
   }
-  return removeSpanForProperty(text, whole ? outer : part).afterText;
+  return removeSpanForProperty(text, whole ? findObjectSpanJsonc(text, [])! : owner, whole ? outer : part).afterText;
 }
 
 function removeJsonPropertyWithDelta(
@@ -1701,7 +1702,7 @@ function removeJsonPropertyWithDelta(
   if (!prop) throw new PackdeckError(`MCP server "${key}" was not found in ${containerPath.join(".")}`);
   const parsedProp = parseJsonOrJsonc(text.slice(prop.valueStart, prop.valueEnd));
   if (!parsedProp) throw new PackdeckError(`MCP server "${key}" could not be parsed cleanly`);
-  const { afterText, delta } = removeSpanForProperty(text, prop);
+  const { afterText, delta } = removeSpanForProperty(text, object, prop);
   return { afterText, delta, entryValue: parsedProp.value };
 }
 

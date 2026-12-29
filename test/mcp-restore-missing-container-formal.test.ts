@@ -230,6 +230,96 @@ test("restoring beside another server inside mcpServers keeps end-of-line commen
   }
 });
 
+test("switching a server off after a line ending in a // comment leaves no trailing comma", (t) => {
+  const { homes, engine } = makeEngine(t);
+  const geminiCli = path.join(homes.geminiCli!, "settings.json");
+  const docsId = "gemini-cli:mcp:docs";
+  const searchId = "gemini-cli:mcp:search";
+  const docsJson = JSON.stringify(DOCS_ENTRY);
+  // Strip // comments only (not trailing commas), matching strict JSON readers such as Gemini CLI.
+  const parseWithoutLineComments = (raw: string) => JSON.parse(raw.replace(/\/\/[^\r\n]*/g, ""));
+
+  // Sequence without hand edits: docs off, search off, docs on (drifted insert after // comment), docs off again.
+  for (const [label, nl] of [["LF", "\n"], ["CRLF", "\r\n"]] as const) {
+    const start =
+      `{${nl}  "mcpServers": {${nl}` +
+      `    "docs": ${docsJson},${nl}` +
+      `    "search": ${JSON.stringify(SEARCH_ENTRY)},${nl}` +
+      `    "keep": { "command": "true" } // keep note${nl}` +
+      `  }${nl}}${nl}`;
+    const onlyKeep =
+      `{${nl}  "mcpServers": {${nl}` +
+      `    "keep": { "command": "true" } // keep note${nl}` +
+      `  }${nl}}${nl}`;
+    const keepAndDocs =
+      `{${nl}  "mcpServers": {${nl}` +
+      `    "keep": { "command": "true" }, // keep note${nl}` +
+      `  "docs": ${docsJson}${nl}` +
+      `  }${nl}}${nl}`;
+
+    writeFile(geminiCli, start);
+    assert.equal(engine.toggleMcpServer(docsId, false).changed, true, `${label}: docs off`);
+    assert.equal(engine.toggleMcpServer(searchId, false).changed, true, `${label}: search off`);
+    assert.equal(fs.readFileSync(geminiCli, "utf8"), onlyKeep, `${label}: only keep remains`);
+    assert.equal(engine.toggleMcpServer(docsId, true).changed, true, `${label}: docs on`);
+    assert.equal(fs.readFileSync(geminiCli, "utf8"), keepAndDocs, `${label}: docs inserted after comment`);
+    assert.equal(engine.toggleMcpServer(docsId, false).changed, true, `${label}: docs off again`);
+    const afterOffAgain = fs.readFileSync(geminiCli, "utf8");
+    assert.equal(afterOffAgain, onlyKeep, `${label}: no trailing comma left after docs off again`);
+    assert.deepEqual(parseWithoutLineComments(afterOffAgain), { mcpServers: { keep: { command: "true" } } }, `${label}: strict JSON after comment strip`);
+    // Switching docs on again puts back the exact pre-toggle bytes.
+    assert.equal(engine.toggleMcpServer(docsId, true).changed, true, `${label}: docs on second time`);
+    assert.equal(fs.readFileSync(geminiCli, "utf8"), keepAndDocs, `${label}: exact bytes on second docs on`);
+    assert.deepEqual(engine.restore(false), [], `${label}: restore search`);
+    fs.rmSync(geminiCli, { force: true });
+  }
+
+  // Hand-written file where the preceding server ends with a comma and a // comment on the same line.
+  const handWritten =
+    `{\n  "mcpServers": {\n` +
+    `    "keep": { "command": "true" }, // keep note\n` +
+    `    "docs": ${docsJson}\n` +
+    `  }\n}\n`;
+  const handAfterOff =
+    `{\n  "mcpServers": {\n` +
+    `    "keep": { "command": "true" } // keep note\n` +
+    `  }\n}\n`;
+  writeFile(geminiCli, handWritten);
+  assert.equal(engine.toggleMcpServer(docsId, false).changed, true, "hand-written off");
+  assert.equal(fs.readFileSync(geminiCli, "utf8"), handAfterOff, "hand-written off leaves no trailing comma");
+  assert.deepEqual(parseWithoutLineComments(fs.readFileSync(geminiCli, "utf8")), { mcpServers: { keep: { command: "true" } } });
+  assert.equal(engine.toggleMcpServer(docsId, true).changed, true, "hand-written on");
+  assert.equal(fs.readFileSync(geminiCli, "utf8"), handWritten, "hand-written on puts back exact bytes");
+
+  // OpenCode drifted enabled-flag removal after a property line ending in a // comment.
+  const ocFile = path.join(homes.opencode!, "opencode.jsonc");
+  const ocId = "opencode-jsonc:mcp:oc1";
+  const ocStart =
+    `{\n  "theme": "a",\n  "mcp": {\n` +
+    `    "oc1": {\n` +
+    `      "type": "local",\n` +
+    `      "command": ["echo", "oc1"] // run local\n` +
+    `    }\n` +
+    `  }\n}\n`;
+  writeFile(ocFile, ocStart);
+  assert.equal(engine.toggleMcpServer(ocId, false).changed, true, "opencode off");
+  const ocDrifted = fs.readFileSync(ocFile, "utf8").replace('"theme": "a"', '"theme": "b"');
+  writeFile(ocFile, ocDrifted);
+  assert.equal(engine.toggleMcpServer(ocId, true).changed, true, "opencode drifted on");
+  const ocExpected =
+    `{\n  "theme": "b",\n  "mcp": {\n` +
+    `    "oc1": {\n` +
+    `      "type": "local",\n` +
+    `      "command": ["echo", "oc1"] // run local\n` +
+    `    }\n` +
+    `  }\n}\n`;
+  assert.equal(fs.readFileSync(ocFile, "utf8"), ocExpected, "opencode drifted on leaves no trailing comma");
+  assert.deepEqual(parseWithoutLineComments(fs.readFileSync(ocFile, "utf8")), {
+    theme: "b",
+    mcp: { oc1: { type: "local", command: ["echo", "oc1"] } },
+  });
+});
+
 test("two stashed servers in one JSON file return together when mcpServers is absent, and toggle off/on cleanly afterward", (t) => {
   const { root, homes, engine } = makeEngine(t);
   const file = path.join(root, ".claude.json");
