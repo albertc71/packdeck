@@ -2,10 +2,15 @@
 // Grok Build was installed, so Grok Build lost the subagent although only Claude Code was named; the same happened for any
 // subagent whose file or folder several agents read. Given --harness, agents on and off must switch the subagent for that
 // agent only, or stop, say why and change nothing.
+// Intent: a report that the desktop app's switch for one agent did the same. There a press for one agent must switch the
+// subagent for that agent only, or name every agent it reaches and change nothing until the person confirms.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import type { AgentSwitch } from "../src/agents.ts";
+import type { HarnessId } from "../src/types.ts";
 import { commandHome } from "./command-home.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -211,10 +216,11 @@ const LAYOUTS: Record<string, Layout> = {
 
 interface Listed {
   id: string;
+  name: string;
   sourceFile: string;
   quarantineTarget?: string;
   quarantined: boolean;
-  states: Array<{ harness: string; status: string; mode: string }>;
+  states: Array<{ harness: HarnessId; status: string; mode: string }>;
 }
 
 const targetOf = (agent: Listed) => agent.quarantineTarget ?? agent.sourceFile;
@@ -311,35 +317,66 @@ function setup(t: TestContext, { files = {}, links = {}, grokAbsent, cursorCompa
   return { packdeck, agents, ok, arrive, emptyGrok, at, seen, plainParent };
 }
 
+const linksFiles = ({ links = {} }: Layout) => Object.entries(links).some(([from, to]) => Boolean(path.extname(from) || path.extname(to)));
+
+// A home with this layout, where what comes later has come.
+async function arrived(t: TestContext, layout: Layout) {
+  const world = setup(t, layout);
+  const { agents, ok, arrive, emptyGrok } = world;
+  if (layout.grokEmptied) {
+    await ok("off", "grok:agent:agents/helper.md", "--harness", "grok");
+    emptyGrok();
+  }
+  if (layout.later) {
+    // Switch every subagent off without --harness before the new agent or settings arrive.
+    for (;;) {
+      const on = (await agents()).find((item) => !item.quarantined && item.states[0].status === "on");
+      if (!on) break;
+      await ok("off", on.id);
+    }
+    arrive();
+  }
+  return world;
+}
+
+type World = Awaited<ReturnType<typeof arrived>>;
+
+const isOn = ({ status }: Listed["states"][number]) => status === "on";
+
+// A subagent that this agent alone can switch now, if the layout has one.
+const aloneFor = (listed: Listed[], layout: Layout, enabled: boolean, harness: string) => listed.find((item) => {
+  const state = item.states.find((s) => s.harness === harness);
+  if (!state || isOn(state) === enabled) return false;
+  return state.mode === "config" || !layout.readers[nameOf(item)];
+})?.id;
+
+// Without --harness each subagent still goes off for every agent that reads it. Plain entries in plain folders go
+// off so links pointing to them remain dangling when testing "on"; "far" goes off too so "via-far.md" stays dangling.
+async function offForEveryAgent({ agents, ok, plainParent }: World) {
+  for (;;) {
+    const on = (await agents()).find((item) => {
+      if (item.quarantined || item.states[0].status !== "on") return false;
+      const target = targetOf(item);
+      if (!plainParent(target)) return false;
+      if (path.basename(target) === "far") return true;
+      return !fs.lstatSync(target).isSymbolicLink() && !fs.lstatSync(item.sourceFile).isSymbolicLink();
+    });
+    if (!on) return;
+    await ok("off", on.id);
+  }
+}
+
 // Bounded check of the rule: every subagent of each layout, for each agent it is listed for and one it is not, off and on,
 // as the only id and in a list after a subagent that agent alone can switch.
 for (const [title, layout] of Object.entries(LAYOUTS)) {
-  const linksFiles = Object.entries(layout.links ?? {}).some(([from, to]) => Boolean(path.extname(from) || path.extname(to)));
   test(`--harness never switches a subagent for an agent it does not name: ${title}`, async (t) => {
-    if (linksFiles && !canLinkFiles(t, scratchFolder(t, "packdeck-agent-link-probe-"))) return;
-    const { packdeck, agents, ok, arrive, emptyGrok, at, seen, plainParent } = setup(t, layout);
+    if (linksFiles(layout) && !canLinkFiles(t, scratchFolder(t, "packdeck-agent-link-probe-"))) return;
+    const world = await arrived(t, layout);
+    const { packdeck, agents, ok, at, seen } = world;
     const counts = { refused: 0, switched: 0, notListed: 0 };
-    if (layout.grokEmptied) {
-      await ok("off", "grok:agent:agents/helper.md", "--harness", "grok");
-      emptyGrok();
-    }
-    if (layout.later) {
-      // Switch every subagent off without --harness before the new agent or settings arrive.
-      for (;;) {
-        const on = (await agents()).find((item) => !item.quarantined && item.states[0].status === "on");
-        if (!on) break;
-        await ok("off", on.id);
-      }
-      arrive();
-    }
     for (const action of layout.later ? ["on"] : ["off", "on"]) {
       const listed = (await agents()).filter((item) => item.states.some((s) => (s.status === "on") === (action === "off")));
       const readersOf = (item: Listed) => layout.readers[nameOf(item)];
-      const aloneFor = (harness: string) => listed.find((item) => {
-        const state = item.states.find((s) => s.harness === harness);
-        if (!state || (state.status === "on") !== (action === "off")) return false;
-        return state.mode === "config" || !readersOf(item);
-      })?.id;
       const start = seen();
       for (const item of listed) {
         const harnesses = item.states.map(({ harness }) => harness);
@@ -349,7 +386,7 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
         for (const harness of [ALL_AGENTS.find((other) => !harnesses.includes(other))!, ...harnesses.toReversed()]) {
           const state = item.states.find((s) => s.harness === harness);
           if (state && (state.status === "on") !== (action === "off")) continue;
-          const first = aloneFor(harness) ?? item.id;
+          const first = aloneFor(listed, layout, action === "on", harness) ?? item.id;
           for (const ids of harnesses.includes(harness) ? [[item.id], [first, item.id]] : [[item.id]]) {
             const words = [action, ...ids, "--harness", harness];
             const { status, stdout, stderr } = await packdeck("agents", ...words);
@@ -384,21 +421,80 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
           }
         }
       }
-      // Without --harness each subagent still goes off for every agent that reads it. Plain entries in plain folders go
-      // off so links pointing to them remain dangling when testing "on"; "far" goes off too so "via-far.md" stays dangling.
-      while (action === "off") {
-        const on = (await agents()).find((item) => {
-          if (item.quarantined || item.states[0].status !== "on") return false;
-          const target = targetOf(item);
-          if (!plainParent(target)) return false;
-          if (path.basename(target) === "far") return true;
-          return !fs.lstatSync(target).isSymbolicLink() && !fs.lstatSync(item.sourceFile).isSymbolicLink();
-        });
-        if (!on) break;
-        await ok("off", on.id);
-      }
+      if (action === "off") await offForEveryAgent(world);
     }
     if (layout.grokEmptied) assert.deepEqual(fs.readdirSync(at(".grok")), []);
     assert.deepEqual(counts, layout.cases);
+  });
+}
+
+// The same bound for the desktop app's requests: every subagent of each layout, for each agent it is listed for, off and
+// on, with its own switch and in a selection after a subagent that agent alone can switch. A shared one is pressed again
+// once for each agent that reads it, told of all the others, before it is confirmed. The layouts' counts are the command's,
+// since the app must ask exactly where the command refuses.
+for (const [title, layout] of Object.entries(LAYOUTS)) {
+  test(`the app's switch for one agent reaches no agent the person was not told of: ${title}`, async (t) => {
+    if (linksFiles(layout) && !canLinkFiles(t, scratchFolder(t, "packdeck-agent-link-probe-"))) return;
+    const world = await arrived(t, layout);
+    const { agents, at, seen, plainParent } = world;
+    const requests = createPanelRequests();
+    const counts = { asked: 0, switched: 0 };
+    for (const enabled of layout.later ? [true] : [false, true]) {
+      const listed = (await agents()).filter((item) => item.states.some((state) => isOn(state) !== enabled));
+      const start = seen();
+      for (const item of listed) {
+        const readers = layout.readers[nameOf(item)]?.split(/, | and /) as HarnessId[] | undefined;
+        // Last to first, since a switch that goes through rewrites the quarantined record with the current harnesses.
+        for (const { harness, mode } of item.states.filter((state) => isOn(state) !== enabled).toReversed()) {
+          const first = aloneFor(listed, layout, enabled, harness);
+          for (const selection of [true, false]) {
+            const ids = selection && first ? [...new Set([first, item.id])] : [item.id];
+            const context = `${nameOf(item)}: ${ids.join(" ")} ${enabled ? "on" : "off"} for ${harness}`;
+            const press = (items: AgentSwitch[]) => selection ? requests["packdeck.agents.toggleMany"]({ items }) : requests["packdeck.agents.toggle"](items[0]);
+            const pressed = (told?: HarnessId[]) => press(ids.map((id) => ({ id, enabled, harness, ...(told && id === item.id ? { told } : {}) })));
+            if (layout.grokEmptied && harness === "grok") {
+              assert.throws(() => pressed(), /does not apply to harness grok/, context);
+              assert.deepEqual(seen(), start, context);
+              continue;
+            }
+            const shared = mode === "quarantine" && readers !== undefined && readers.join() !== harness;
+            if (shared) {
+              for (const told of [undefined, ...readers.map((left) => readers.filter((reader) => reader !== left))]) {
+                const { changed, shared: asked } = pressed(told);
+                assert.deepEqual([changed, asked], [false, [{ id: item.id, name: item.name, target: targetOf(item), readers }]], `${context}, told of ${told}`);
+                assert.deepEqual(seen(), start, `${context}, told of ${told}`);
+              }
+              counts.asked += 1;
+              // Once this agent no longer reads the subagent, a confirmed switch takes the agent off its record.
+              if (selection && !readers.includes(harness)) continue;
+              // Packdeck never moves a file in or out through a linked folder, whoever was told, so the question's yes
+              // ends in that refusal.
+              if (!plainParent(targetOf(item))) {
+                assert.throws(() => pressed(readers), /is a link or not a plain directory/, context);
+                if (ids.length > 1) press([{ id: ids[0], enabled: !enabled, harness }]);
+                assert.deepEqual(seen(), start, context);
+                continue;
+              }
+            }
+            const { changed, shared: asked } = pressed(readers);
+            assert.deepEqual([changed, asked], [true, undefined], context);
+            const now = seen();
+            for (const other of ALL_AGENTS) if (other !== harness && !(shared && readers.includes(other as HarnessId))) assert.deepEqual(now[other], start[other], `${other} ${context}`);
+            if (shared) assert.equal(Boolean(fs.lstatSync(targetOf(item), { throwIfNoEntry: false })), enabled, context);
+            else {
+              assert.notDeepEqual(now[harness], start[harness], context);
+              counts.switched += 1;
+            }
+            // The subagent's main switch stands for every agent that reads it, so it never asks.
+            const back = press(ids.map((id) => ({ id, enabled: !enabled, ...(shared && id === item.id ? {} : { harness }) })));
+            assert.deepEqual([back.changed, back.shared], [true, undefined], context);
+            assert.deepEqual(seen(), start, context);
+          }
+        }
+      }
+      if (!enabled) await offForEveryAgent(world);
+    }
+    if (layout.grokEmptied) assert.deepEqual(fs.readdirSync(at(".grok")), []);
+    assert.deepEqual(counts, { asked: layout.cases.refused, switched: layout.cases.switched });
   });
 }

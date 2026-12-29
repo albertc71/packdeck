@@ -17,9 +17,10 @@ function Readers({ readers }: { readers: HarnessId[] }) {
 export function SharedSubagentSwitch({ asked }: { asked: SharedSwitch }) {
   const { state, set, actions, labels } = usePanel()
   const { items, shared } = asked
-  const [{ enabled, harness, told }] = items
+  const [{ enabled, harness }] = items
   const [{ name, target, readers }] = shared
   const only = items.length === 1
+  const asksAgain = items.some(({ told }) => told)
   const turn = enabled ? "on" : "off"
   const pressed = labels[harness!] ?? harness
   const cancel = () => set({ sharedSwitch: null })
@@ -39,7 +40,7 @@ export function SharedSubagentSwitch({ asked }: { asked: SharedSwitch }) {
             {only ? `Switch ${name} ${turn} for ${who}?` : `Switch ${items.length} subagents ${turn}?`}
           </DialogTitle>
           <DialogDescription className="[overflow-wrap:anywhere]">
-            {told ? "Which agents read it has just changed. " : ""}{why}
+            {asksAgain ? `Which agents read ${only ? "it" : "them"} has just changed. ` : ""}{why}
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-3 overflow-auto">
