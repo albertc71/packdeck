@@ -70,16 +70,17 @@ function setup(t: TestContext) {
 }
 
 // Stop at a filesystem boundary, without unwinding the writer's cleanup or racing a polling loop.
-function killWriter(world: ReturnType<typeof setup>, when: "empty" | "staged" | "published" | "finished") {
+function killWriter(world: ReturnType<typeof setup>, when: "empty" | "journal empty" | "staged" | "published" | "finished") {
   const script = `
     import fs from 'node:fs';
     import path from 'node:path';
     import { writtenPath } from ${JSON.stringify(new URL("./written-path.ts", import.meta.url).href)};
     import { settingsAclOps } from ${JSON.stringify(new URL("../src/settings-access.ts", import.meta.url).href)};
     import { atomicWriteSettings, withWriteLock } from ${JSON.stringify(new URL("../src/transaction.ts", import.meta.url).href)};
+    import { withPluginWrites } from ${JSON.stringify(new URL("../src/plugin-writes.ts", import.meta.url).href)};
     const [home, file, pending, when] = process.argv.slice(1);
     const stop = () => process.platform === 'win32' ? process.exit(87) : process.kill(process.pid, 'SIGKILL');
-    if (when === 'empty') settingsAclOps.ensurePrivateStaging = stop;
+    if (when === 'empty' || when === 'journal empty') settingsAclOps.ensurePrivateStaging = stop;
     const write = fs.writeFileSync;
     fs.writeFileSync = (target, ...args) => {
       write(target, ...args);
@@ -91,7 +92,9 @@ function killWriter(world: ReturnType<typeof setup>, when: "empty" | "staged" | 
       if (when === 'published' && to === file) stop();
     };
     withWriteLock(home, () => {
-      atomicWriteSettings(file, pending);
+      const replace = () => atomicWriteSettings(file, pending);
+      if (when === 'journal empty') withPluginWrites(home, replace);
+      else replace();
       if (when === 'finished') stop();
     });
   `;
@@ -102,12 +105,12 @@ function killWriter(world: ReturnType<typeof setup>, when: "empty" | "staged" | 
 }
 
 test("a switch or Restore removes an unpublished settings copy even after a retry while the folder is gone", (t) => {
-  const stops = ["close", "empty", "staged", "published", "finished"] as const;
+  const stops = ["close", "empty", "journal empty", "staged", "published", "finished"] as const;
   for (const stop of stops) for (const retry of ["none", "missing", "recreated"]) for (const action of ["switch", "Restore"]) {
     const world = setup(t);
     const { file, home, folder } = world;
     if (stop !== "close") killWriter(world, stop);
-    const copy = stop === "close" ? world.closeDuringWrite() : stop === "empty" ? world.staged("") : stop === "staged" ? world.staged() : undefined;
+    const copy = stop === "close" ? world.closeDuringWrite() : stop.endsWith("empty") ? world.staged("") : stop === "staged" ? world.staged() : undefined;
     const before = copy ? original : pending;
     assert.equal(fs.readFileSync(file, "utf8"), before);
     const other = path.join(folder, `.settings.json.${randomUUID()}.tmp`);

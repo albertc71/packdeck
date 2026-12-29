@@ -355,21 +355,20 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     pending.steps.pop();
     if (backupCopy) pending.prepared!.push(backupCopy);
     pending.tracked = pending.trackedBefore;
-    let saved = false;
-    try {
-      save(home, pending);
-      saved = true;
-    } catch { /* Recovery still has the step on disk if the journal could not be updated. */ }
+    try { save(home, pending); } catch (failure) {
+      // The on-disk step still owns the backup. Keep its path in the refusal even when recovery cannot save either.
+      throw new AggregateError([error, failure], `${String(error)}; ${String(failure)}`);
+    }
     if (old !== ABSENT && !parked) {
       if (stagedBackup) {
         try { stagedBackup.cleanup(); } catch (cleanup) {
-          if (saved && error instanceof Error) {
+          if (error instanceof Error) {
             error.message += cleanup instanceof ChangedOutside
               ? `; ${cleanup.message}`
               : `; Packdeck kept ${settingsConflictPath(cleanup, settingsStagePath(stagedBackup.stage) || backup)}: ${String(cleanup)}`;
           }
         }
-      } else if (saved) {
+      } else {
         dropUnused(step, () => removeTree(backup));
       }
     }

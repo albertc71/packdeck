@@ -403,7 +403,7 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
     const { observed } = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     assert.deepEqual(observed, copy === "backup" ? [["replacement", 0], ["backup", 0]] : [["replacement", 0]]);
     assert.equal(fs.readFileSync(source, "utf8"), original);
-    assert.deepEqual(fs.readdirSync(dir).filter((name) => name !== path.basename(target) && (name.endsWith(".tmp") || name.startsWith(".plugin-backup-"))), []);
+    assert.deepEqual(fs.readdirSync(dir).filter((name) => name !== path.basename(target) && (name.endsWith(".tmp") || name.startsWith(".plugin-backup-") || name.startsWith(".packdeck-settings-"))), []);
   }
 
   // A failed probe selects PowerShell, but a crash after selection must not replay a request on another backend.
@@ -519,7 +519,8 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
   const before = '{"theme":"dark"}\n', after = '{"theme":"light"}\n', edit = '{"theme":"auto"}\n';
   for (const route of ["direct", "journal", "rollback"]) {
     const events = ["released", "denied", "edit", "copy", "emptied", "permissions", "folder", "disk full"];
-    if (route === "journal") events.push("backup");
+    if (route !== "rollback") events.push("swap empty", "swap same", "truncate blocked");
+    if (route === "journal") events.push("backup", "swap backup blocked");
     for (const event of events) {
       const dir = scratchFolder(t, "packdeck-reader-");
       const file = path.join(dir, "settings.json");
@@ -528,10 +529,14 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
       const live = rollback ? after : before;
       let attempts = 0;
       let blocked = "", editedCopy = "", refusal = "";
-      const copyEdit = event === "emptied" ? "" : edit;
+      const swap = event.startsWith("swap");
+      const blockRecord = event.endsWith("blocked");
+      const copyEdit = event === "swap same" ? after : event === "swap backup blocked" ? before
+        : event === "copy" || event === "backup" ? edit : "";
       const rename = fs.renameSync;
       t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-        if (to !== file || path.basename(String(from)).startsWith(".plugin-backup-") !== rollback) return rename(from, to);
+        if (blockRecord && editedCopy && path.basename(String(to)) === ".plugin-write.json") throw new Error("journal save blocked");
+        if (to !== file || (fs.readFileSync(file, "utf8") === after) !== rollback) return rename(from, to);
         attempts++;
         if (attempts > 1 && event !== "denied") return rename(from, to);
         assert.ok(attempts < 50, "persistent denial must stop");
@@ -545,9 +550,17 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
       t.mock.method(Atomics, "wait", (signal: Int32Array, ...args: number[]) => {
         if (!blocked || signal.length !== 1) return Reflect.apply(wait, Atomics, [signal, ...args]);
         if (event === "edit") fs.writeFileSync(file, edit);
-        if (event === "copy" || event === "emptied") editedCopy = blocked;
-        if (event === "backup") editedCopy = path.join(dir, fs.readdirSync(dir).find((name) => name.startsWith(".plugin-backup-"))!);
+        if (event === "copy" || event === "emptied" || swap || blockRecord) editedCopy = blocked;
+        if (event.includes("backup")) editedCopy = path.join(dir, fs.readdirSync(dir).find((name) => name.startsWith(".plugin-backup-"))!);
+        if (swap) rename(editedCopy, path.join(dir, "aside"));
         if (editedCopy) fs.writeFileSync(editedCopy, copyEdit);
+        if (blockRecord && route === "direct") {
+          const unlink = fs.unlinkSync;
+          t.mock.method(fs, "unlinkSync", (name: fs.PathLike) => {
+            if (path.basename(String(name)).startsWith(".settings-write-")) throw new Error("record retirement blocked");
+            return unlink(name);
+          });
+        }
         if (event === "permissions") fs.chmodSync(file, 0o444);
         if (event === "folder") {
           const stat = fs.lstatSync;
@@ -572,7 +585,7 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
         else if (event === "released") assert.throws(run, /^Error: abort after publication$/);
         else assert.throws(run, (error: unknown) => {
           refusal = String(error);
-          return /EPERM|EACCES|ENOSPC|changed|edited|folder closed/.test(refusal);
+          return /EPERM|EACCES|ENOSPC|changed|edited|cannot show|folder closed/.test(refusal);
         });
       } finally {
         t.mock.restoreAll();
@@ -583,12 +596,25 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
       else assert.equal(attempts, event === "released" ? 2 : 1, label);
       const wanted = event === "edit" ? edit : event === "released" ? (rollback ? before : after) : live;
       assert.equal(fs.readFileSync(file, "utf8"), wanted, label);
-      if (event === "copy" || event === "emptied" || event === "backup") {
-        assert.ok(editedCopy && refusal.includes(path.basename(editedCopy)), `${label}: missing copy name in ${refusal}`);
+      if (event === "copy" || event === "emptied" || event === "backup" || swap || blockRecord) {
+        assert.ok(editedCopy && refusal.includes(editedCopy), `${label}: missing copy path in ${refusal}`);
         assert.equal(fs.readFileSync(editedCopy, "utf8"), copyEdit, label);
-        const recover = () => withWriteLock(dir, () => {});
-        if (route === "direct" || event === "backup") recover();
-        else assert.throws(recover, (error: unknown) => String(error).includes(path.basename(editedCopy)), label);
+        if (swap || blockRecord) {
+          // A new process can only rely on the record that actually reached disk before the wait.
+          const recovery = spawnSync(process.execPath, ["--input-type=module", "-e", `
+            import { withWriteLock } from ${JSON.stringify(new URL("../src/transaction.ts", import.meta.url).href)};
+            import { peekRecoveryNotes } from ${JSON.stringify(new URL("../src/plugin-writes.ts", import.meta.url).href)};
+            const home = process.argv[1];
+            try { withWriteLock(home, () => {}); } catch (error) { console.log(error.message); }
+            console.log(...peekRecoveryNotes(home));
+          `, dir], { encoding: "utf8", windowsHide: true, env: { HOME: dir, USERPROFILE: dir, SystemRoot: process.env.SystemRoot } });
+          assert.equal(recovery.status, 0, recovery.stderr);
+          assert.ok(recovery.stdout.includes(editedCopy), `${label}: missing copy path on recovery: ${recovery.stdout}`);
+        } else {
+          const recover = () => withWriteLock(dir, () => {});
+          if (route === "direct") recover();
+          else assert.throws(recover, (error: unknown) => String(error).includes(editedCopy), label);
+        }
         assert.equal(fs.readFileSync(editedCopy, "utf8"), copyEdit, label);
         assert.equal(fs.readFileSync(file, "utf8"), wanted, label);
       }
@@ -597,8 +623,15 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
         assert.equal(fs.readFileSync(file, "utf8"), before);
       }
       if ((!rollback && event !== "folder") || (rollback && ["released", "denied"].includes(event))) {
-        const copies = fs.readdirSync(dir).filter((name) => name.endsWith(".tmp") || name.startsWith(".plugin-backup-"));
-        assert.deepEqual(copies, editedCopy ? [path.basename(editedCopy)] : [], label);
+        const copies = fs.readdirSync(dir).filter((name) => name.endsWith(".tmp") || name.startsWith(".plugin-backup-") || name.startsWith(".packdeck-settings-"));
+        if (!editedCopy) {
+          assert.deepEqual(copies, [], label);
+        } else if (path.dirname(editedCopy) === dir) {
+          assert.deepEqual(copies.filter((name) => !name.startsWith(".packdeck-settings-")), [path.basename(editedCopy)], label);
+          assert.equal(copies.filter((name) => name.startsWith(".packdeck-settings-")).length, 1, label);
+        } else {
+          assert.deepEqual(copies, [path.basename(path.dirname(editedCopy))], label);
+        }
       }
     }
   }
