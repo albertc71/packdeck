@@ -55,6 +55,10 @@ function makePreview(overrides: Partial<HookTestPreview> = {}): HookTestPreview 
     cwd: "/tmp/scratch",
     cwdWarning: null,
     timeoutMs: 30_000,
+    timeoutBaseMs: 600_000,
+    timeoutFromHook: false,
+    timeoutMaxMs: 600_000,
+    timeoutMaxFromAgent: false,
     timeoutClamped: false,
     maxOutputBytes: 256 * 1024,
     httpRequest: null,
@@ -212,12 +216,25 @@ test("bounded check: Hook Test Run gate holds across all 384 state combinations 
     ["cwdMode", { ...baseInput, cwdMode: "scratch" }],
     ["customCwd", { ...baseInput, customCwd: "/tmp/other" }],
     ["timeoutSec", { ...baseInput, timeoutSec: 60 }],
+    ["timeoutSec cleared", { ...baseInput, timeoutSec: undefined }],
     ["allowHttp", { ...baseInput, allowHttp: true }],
   ];
   for (const [label, mutated] of invalidatingMutations) {
     assert.equal(canRunHookTest(baseGate(mutated)), false, `mutating ${label} must invalidate preview`);
     assert.equal(buildHookTestRequest(baseGate(mutated), "run-mut"), null, `mutating ${label} must block request`);
   }
+
+  // Omitting timeoutSec leaves timeoutSec out of the request so the engine applies the hook/agent default.
+  const defaultTimeoutInput: HookTestInputState = { ...baseInput, timeoutSec: undefined };
+  const defaultTimeoutReq = buildHookTestRequest({
+    input: defaultTimeoutInput,
+    preview: makePreview({ previewHash: VALID_HASH }),
+    previewInputKey: hookTestInputKey(defaultTimeoutInput),
+    previewLoading: false,
+    running: false,
+  }, "run-default-timeout");
+  assert.ok(defaultTimeoutReq);
+  assert.equal("timeoutSec" in defaultTimeoutReq, false, "default timeout must omit timeoutSec from test request");
 
   // Equivalence checks: reordering envOptIn, trimming customCwd whitespace, or ignoring always-blocked
   // PACKDECK_JOB_* vars keeps the input key stable; editing customCwd while in scratch mode does not invalidate.
