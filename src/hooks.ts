@@ -16,7 +16,7 @@ import {
   type NativeHook,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
-import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { closedBy, folderEntries, isLeftOut, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   antigravityPluginEnabled,
   antigravityRuns,
@@ -291,6 +291,7 @@ function readPiExtensionExclusions(piHome: string): string[] {
 function readAllowManagedHooksOnly(homes: Homes): boolean | null {
   let unknown = false;
   for (const file of grokPolicyFiles(homes)) {
+    if (isLeftOut(file)) continue;
     const text = safeReadText(file, true);
     if (text && settingsRead(file, () => managedHooksOnly(text), () => false)) return true;
     if (unreadInLibrary(file)) unknown = true;
@@ -2442,11 +2443,14 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const grokDisabledState = readGrokDisabledHooksState(homes.grok, homeScope);
   const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), undefined, homeScope);
   const allowManagedOnly = readAllowManagedHooksOnly(homes);
-  const grokExists = isOpenFolder(homes.grok);
+  // A left-out ~/.grok (emptied, lost or closed) stays off the scan so switches never act on it,
+  // but still counts as a reader of Claude Code and Cursor hooks because its files may return.
+  const grokLeftOut = !Array.isArray(records) && records.readBy !== undefined && isLeftOut(homes.grok);
+  const grokExists = grokLeftOut || isOpenFolder(homes.grok);
   // The live watcher needs neither the plugins nor who reads the shared folder.
   const wantsReaders = Array.isArray(records) || records.readBy !== undefined;
 
-  const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && allowManagedOnly === false
+  const claudeHarnesses: HarnessId[] = grokExists && (grokLeftOut || grokCompat.claude.hooks) && allowManagedOnly === false
     ? ["claude", "grok"]
     : ["claude"];
   for (const name of ["settings.json", "settings.local.json"]) {
@@ -2663,7 +2667,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   }
   if (wantsReaders) scanOpenCodePlugins(resolved.opencode, records, unopened);
 
-  const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && allowManagedOnly === false
+  const cursorHarnesses: HarnessId[] = grokExists && (grokLeftOut || grokCompat.cursor.hooks) && allowManagedOnly === false
     ? ["cursor", "grok"]
     : ["cursor"];
   scanStandardJsonHookFile(path.join(resolved.cursor, "hooks.json"), {

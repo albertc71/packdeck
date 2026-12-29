@@ -5,6 +5,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { leavingOut } from "../src/closed-folders.ts";
+import { openEngine } from "../src/engine.ts";
+import { homesFromEnv } from "../src/paths.ts";
 import { commandHome } from "./command-home.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -57,6 +60,8 @@ interface Layout {
   // Each link and what it leads to, made in place of anything there.
   links?: Record<string, string>;
   grokReadsOnlyItsOwn?: true;
+  // ~/.grok is emptied after Packdeck has written to it on record, so besideLost leaves it out during switches.
+  grokEmptied?: true;
   // What comes only once every hook is off, so no saved record knows of it: Grok Build and the links, or its settings.
   later?: "Grok Build" | "its settings";
   // Runs under macOS's rules for file names, which Windows shares.
@@ -75,6 +80,16 @@ const LAYOUTS: Record<string, Layout> = {
     files: { ".agents/hooks.json": bash("shared"), ".agents/hooks/every.sh": script("every") },
     readers: { "agents shared": EVERY, "agents every.sh": EVERY, ...GROK_TOO },
     cases: { refused: 96, switched: 48, notListed: 38 },
+  },
+  "Grok Build's folder is empty while Packdeck has it on record": {
+    files: {
+      ".cursor/hooks/extra.json": bash("extra"),
+      ".agents/hooks.json": bash("shared"),
+      ".agents/hooks/every.sh": script("every"),
+    },
+    grokEmptied: true,
+    readers: { "agents shared": EVERY, "agents every.sh": EVERY, ...GROK_TOO, "cursor extra": "cursor and grok" },
+    cases: { refused: 88, switched: 40, notListed: 48 },
   },
   "Grok Build is set to read only its own": {
     files: { ".grok/config.toml": "[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n" },
@@ -166,6 +181,9 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
     for (const [file, text] of all.filter(isGrok)) write(file, text);
     link();
   };
+  const emptyGrok = () => {
+    for (const entry of fs.readdirSync(at(".grok"))) fs.rmSync(path.join(at(".grok"), entry), { recursive: true, force: true });
+  };
   // What an agent finds where it looks, through every link. An empty list of hooks left out is as good as none.
   const look = (file: string): unknown => {
     const info = fs.statSync(file, { throwIfNoEntry: false });
@@ -181,7 +199,7 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
     const { status, stderr } = await packdeck("hooks", ...words);
     assert.equal(status, 0, `${words.join(" ")}: ${stderr}`);
   };
-  return { packdeck, hooks, ok, arrive, seen };
+  return { home, at, write, packdeck, hooks, ok, arrive, emptyGrok, seen };
 }
 
 // Bounded check of the rule: every hook of each layout, for each agent it is listed for and one it is not, off and on, as
@@ -190,8 +208,13 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
   const linksFiles = Object.keys(layout.links ?? {}).some((link) => path.extname(link));
   test(`--harness never switches a hook for an agent it does not name: ${title}`, async (t) => {
     if (linksFiles && !canLinkFiles(t, scratchFolder(t, "packdeck-link-probe-"))) return;
-    const { packdeck, hooks, ok, arrive, seen } = setup(t, layout);
+    const { at, packdeck, hooks, ok, arrive, emptyGrok, seen } = setup(t, layout);
     const counts = { refused: 0, switched: 0, notListed: 0 };
+    if (layout.grokEmptied) {
+      const lint = (await hooks()).find((hook) => nameOf(hook) === "grok lint")!;
+      await ok("off", lint.id, "--harness", "grok");
+      emptyGrok();
+    }
     if (layout.later) {
       await ok("off", ...(await hooks()).map(({ id }) => id));
       arrive();
@@ -217,6 +240,12 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
             const nothing = ids.length > 1 ? "nothing was switched" : "nothing was changed";
             if (!agents.includes(agent)) {
               assert.equal(stderr, `hook ${hook.id} does not apply to harness ${agent}`, context);
+              counts.notListed += 1;
+            } else if (layout.grokEmptied && agent === "grok" && !hook.id.startsWith("agents:")) {
+              const expected = ids.length > 1
+                ? `${[...new Set(ids)].map((id) => `${id} is not loaded by grok`).join("; ")}; nothing was switched`
+                : `hook ${hook.id} does not apply to harness grok`;
+              assert.equal(stderr, expected, context);
               counts.notListed += 1;
             } else if (typeof readers === "string" && readers !== agent) {
               assert.equal(stderr, `hook ${hook.id} comes from ${hook.sourceFile}, which ${readers} ${readers.includes(" ") ? "read" : "reads"}, so it cannot be switched for ${agent} alone; ${nothing}`, context);
@@ -245,6 +274,86 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
         await ok("off", on.id);
       }
     }
+    if (layout.grokEmptied) assert.deepEqual(fs.readdirSync(at(".grok")), []);
     assert.deepEqual(counts, layout.cases);
   });
 }
+
+test("hooks switched off before ~/.grok is emptied still refuse --harness on for Claude Code, Cursor and Grok Build", async (t) => {
+  const { at, packdeck, hooks, ok, emptyGrok, seen } = setup(t, {
+    files: { ".cursor/hooks/extra.json": bash("extra") },
+    readers: { ...GROK_TOO, "cursor extra": "cursor and grok" },
+    cases: { refused: 0, switched: 0, notListed: 0 },
+  });
+  const targets = (await hooks()).filter((hook) => hook.id.startsWith("claude:") || hook.id.startsWith("cursor:"));
+  assert.equal(targets.length, 6);
+  const lint = (await hooks()).find((hook) => nameOf(hook) === "grok lint")!;
+  await ok("off", lint.id, "--harness", "grok");
+  for (const hook of targets) await ok("off", hook.id);
+  emptyGrok();
+  const start = seen();
+  for (const hook of targets) {
+    const owner = hook.id.startsWith("claude:") ? "claude" : "cursor";
+    const readers = `${owner} and grok`;
+    for (const agent of [owner, "grok"]) {
+      for (const ids of [[hook.id], [hook.id, hook.id]]) {
+        const { status, stdout, stderr } = await packdeck("hooks", "on", ...ids, "--harness", agent);
+        const nothing = ids.length > 1 ? "nothing was switched" : "nothing was changed";
+        assert.equal(stderr, `hook ${hook.id} comes from ${hook.sourceFile}, which ${readers} read, so it cannot be switched for ${agent} alone; ${nothing}`);
+        assert.deepEqual([status, stdout, seen()], [1, "", start]);
+      }
+    }
+  }
+  assert.deepEqual(fs.readdirSync(at(".grok")), []);
+});
+
+test("system allow_managed_hooks_only still applies beside emptied ~/.grok, while a left-out stand-in ~/.grok cannot hide Grok Build", async (t) => {
+  const { home, at, write, hooks, ok, emptyGrok, seen } = setup(t, {
+    files: {
+      ".grok/managed_config.toml": '[[hooks.PreToolUse]]\nmatcher = "Bash"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo managed"\n',
+      ".cursor/hooks/extra.json": bash("extra"),
+    },
+    readers: {},
+    cases: { refused: 0, switched: 0, notListed: 0 },
+  });
+  process.env.PACKDECK_GROK_SYSTEM_DIR = at("etc-grok");
+  write("etc-grok/requirements.toml", "allow_managed_hooks_only = true\n");
+  const managed = (await hooks()).find((hook) => nameOf(hook) === "grok managed")!;
+  await ok("off", managed.id, "--harness", "grok");
+  emptyGrok();
+  const start = seen();
+  const targets = (await hooks()).filter((item) => item.id.startsWith("claude:") || item.id.startsWith("cursor:"));
+  assert.equal(targets.length, 6);
+  for (const hook of targets) {
+    const owner = hook.id.startsWith("claude:") ? "claude" : "cursor";
+    await ok("off", hook.id, "--harness", owner);
+    assert.notDeepEqual(seen()[owner], start[owner]);
+    await ok("on", hook.id, "--harness", owner);
+  }
+  assert.deepEqual(seen(), start);
+  assert.deepEqual(fs.readdirSync(at(".grok")), []);
+
+  // Without system policy, a left-out ~/.grok (e.g. replaced or closed) whose stand-in config disables compat or sets
+  // allow_managed_hooks_only still counts as a reader of Claude Code and Cursor hooks.
+  fs.rmSync(at("etc-grok"), { recursive: true, force: true });
+  write(".grok/config.toml", "allow_managed_hooks_only = true\n[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n");
+  const homes = homesFromEnv(process.env, home);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  const leftOut = [{ path: homes.grok, error: Object.assign(new Error("replaced"), { code: "ENOENT" }), record: "waiting" }];
+  const claudeHook = engine.hooks().find((item) => item.id.startsWith("claude:"))!;
+  const cursorHook = engine.hooks().find((item) => item.id.startsWith("cursor:"))!;
+  const beforeStandIn = seen();
+  for (const [hook, owner] of [[claudeHook, "claude"], [cursorHook, "cursor"]] as const) {
+    leavingOut(leftOut, () => {
+      assert.throws(
+        () => engine.toggleHook(hook.id, false, owner, undefined, "named"),
+        new RegExp(`which ${owner} and grok read, so it cannot be switched for ${owner} alone; nothing was changed$`),
+      );
+      assert.throws(
+        () => engine.switchNamedHooks([hook.id], false, owner),
+        new RegExp(`which ${owner} and grok read, so it cannot be switched for ${owner} alone; nothing was switched$`),
+      );
+    });
+  }
+  assert.deepEqual(seen(), beforeStandIn);
+});
