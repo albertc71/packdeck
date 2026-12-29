@@ -380,12 +380,80 @@ export function inferHookDialect(hook: HookRecord): HookDialect {
   return "claude";
 }
 
-function inferToolFromMatcher(matcher: string, dialect: HookDialect): { toolName: string; command: string } {
-  const cleaned = matcher.trim();
-  const firstToken = cleaned
+const COPILOT_RUNTIME_TO_CLAUDE_TOOL: Record<string, string> = {
+  bash: "Bash",
+  powershell: "Bash",
+  view: "Read",
+  create: "Write",
+  edit: "Edit",
+  str_replace_editor: "Edit",
+  apply_patch: "Edit",
+  grep: "Grep",
+  rg: "Grep",
+  glob: "Glob",
+  web_fetch: "WebFetch",
+  web_search: "WebSearch",
+  ask_user: "AskUserQuestion",
+  update_todo: "TodoWrite",
+  task: "Agent",
+};
+
+const COPILOT_CLAUDE_TO_RUNTIME_TOOL: Record<string, string> = {
+  Bash: "bash",
+  Read: "view",
+  Write: "create",
+  Edit: "edit",
+  MultiEdit: "edit",
+  Grep: "grep",
+  Glob: "glob",
+  WebFetch: "web_fetch",
+  WebSearch: "web_search",
+  AskUserQuestion: "ask_user",
+  TodoWrite: "update_todo",
+  Agent: "task",
+  Task: "task",
+};
+
+const COPILOT_EVENTS: ReadonlyArray<readonly [camel: string, pascal?: string]> = [
+  ["preToolUse", "PreToolUse"],
+  ["permissionRequest", "PermissionRequest"],
+  ["postToolUse", "PostToolUse"],
+  ["postToolUseFailure", "PostToolUseFailure"],
+  ["userPromptSubmitted", "UserPromptSubmit"],
+  ["userPromptTransformed"],
+  ["sessionStart", "SessionStart"],
+  ["sessionEnd", "SessionEnd"],
+  ["agentStop", "Stop"],
+  ["subagentStart", "SubagentStart"],
+  ["subagentStop", "SubagentStop"],
+  ["preCompact", "PreCompact"],
+  ["notification", "Notification"],
+  ["errorOccurred", "ErrorOccurred"],
+];
+
+const COPILOT_NOTIFICATION_TYPES = new Set([
+  "shell_completed",
+  "shell_detached_completed",
+  "agent_completed",
+  "agent_idle",
+  "permission_prompt",
+  "elicitation_dialog",
+]);
+
+function isPascalCaseEvent(event: string): boolean {
+  return /^[A-Z][a-z]/.test(event);
+}
+
+function firstMatcherToken(matcher: string): string | undefined {
+  return matcher
+    .trim()
     .split("|")
     .map((part) => part.trim())
     .find((part) => part && part !== "*" && /^[A-Za-z0-9_.-]+$/.test(part));
+}
+
+function inferToolFromMatcher(matcher: string, dialect: HookDialect, copilotPascal = false): { toolName: string; command: string } {
+  const firstToken = firstMatcherToken(matcher);
   if (dialect === "antigravity") {
     const map: Record<string, string> = {
       Bash: "run_command",
@@ -402,7 +470,10 @@ function inferToolFromMatcher(matcher: string, dialect: HookDialect): { toolName
     return { toolName, command: "echo hello" };
   }
   if (dialect === "copilot") {
-    const toolName = firstToken ? (firstToken.toLowerCase() === "bash" ? "shell" : firstToken) : "shell";
+    // GitHub Copilot sends Claude tool names for PascalCase (VS Code compatible) events and runtime tool names for camelCase events.
+    const toolName = copilotPascal
+      ? (firstToken ? (COPILOT_RUNTIME_TO_CLAUDE_TOOL[firstToken] ?? firstToken) : "Bash")
+      : (firstToken ? (COPILOT_CLAUDE_TO_RUNTIME_TOOL[firstToken] ?? firstToken) : "bash");
     return { toolName, command: "echo hello" };
   }
   return { toolName: firstToken ?? "Bash", command: "echo hello" };
@@ -423,11 +494,11 @@ function toolInputFor(toolName: string, cwd: string, dialect: HookDialect): Reco
     }
     return { CommandLine: "echo hello" };
   }
-  if (lower === "write") return { file_path: path.join(cwd, "sample.txt"), content: "hello\n" };
-  if (lower === "edit" || lower === "multiedit") {
+  if (lower === "write" || lower === "create") return { file_path: path.join(cwd, "sample.txt"), content: "hello\n" };
+  if (lower === "edit" || lower === "multiedit" || lower === "str_replace_editor") {
     return { file_path: path.join(cwd, "sample.txt"), old_string: "a", new_string: "b" };
   }
-  if (lower === "read") return { file_path: path.join(cwd, "sample.txt") };
+  if (lower === "read" || lower === "view") return { file_path: path.join(cwd, "sample.txt") };
   if (lower === "apply_patch") return { command: "*** Begin Patch\n*** End Patch" };
   return { command: "echo hello" };
 }
@@ -445,17 +516,21 @@ function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undef
     return rawEvent?.trim() || "beforeShellExecution";
   }
   if (dialect === "copilot") {
-    if (!norm || norm === "pretooluse" || norm === "hookscript") return "preToolUse";
-    if (norm === "permissionrequest") return "permissionRequest";
-    if (norm === "posttooluse") return "postToolUse";
-    if (norm === "userpromptsubmit" || norm === "userpromptsubmitted") return "userPromptSubmitted";
-    if (norm === "sessionstart") return "sessionStart";
-    if (norm === "sessionend") return "sessionEnd";
-    // Copilot sends its VS Code input to a hook configured as Stop and its own input to one configured as agentStop.
+    const trimmed = rawEvent?.trim() ?? "";
+    if (!norm || norm === "hookscript") return "preToolUse";
+    // Preserve Copilot's configured spelling: PascalCase names select VS Code compatible snake_case input,
+    // while camelCase names select Copilot's native camelCase input.
+    for (const [camel, pascal] of COPILOT_EVENTS) {
+      if (trimmed === camel || (pascal && trimmed === pascal)) return trimmed;
+    }
     if (norm === "stop") return "Stop";
-    if (norm === "agentstop") return "agentStop";
-    if (norm === "posttoolusefailure" || norm === "erroroccurred") return "errorOccurred";
-    return rawEvent?.trim() || "preToolUse";
+    const pascalRequested = isPascalCaseEvent(trimmed);
+    for (const [camel, pascal] of COPILOT_EVENTS) {
+      if (normalizeHookEvent(camel) === norm || (pascal && normalizeHookEvent(pascal) === norm)) {
+        return pascal && pascalRequested ? pascal : camel;
+      }
+    }
+    return trimmed || "preToolUse";
   }
   if (dialect === "antigravity") {
     if (!norm || norm === "pretooluse" || norm === "hookscript") return "PreToolUse";
@@ -500,7 +575,8 @@ export function buildHookStdinPreset(
   matcher = "",
 ): HookEventPreset {
   const canonicalEvent = canonicalEventForDialect(dialect, event);
-  const { toolName } = inferToolFromMatcher(matcher, dialect);
+  const copilotPascal = dialect === "copilot" && isPascalCaseEvent(canonicalEvent);
+  const { toolName } = inferToolFromMatcher(matcher, dialect, copilotPascal);
   const toolInput = toolInputFor(toolName, cwd, dialect);
 
   if (dialect === "antigravity") {
@@ -651,111 +727,344 @@ export function buildHookStdinPreset(
   }
 
   if (dialect === "copilot") {
-    const common = {
-      // Deterministic constant keeps previewHash stable across repeated previews of the same hook.
-      timestamp: 1700000000000,
-      cwd,
-      hookEventName: canonicalEvent,
-    };
-    if (canonicalEvent === "permissionRequest") {
-      return {
-        dialect,
-        event: canonicalEvent,
-        label: "Copilot permissionRequest",
-        description: "When GitHub Copilot CLI requests tool permission",
-        payload: { ...common, toolName, toolInput },
-      };
+    // Deterministic constant keeps previewHash stable across repeated previews of the same hook.
+    const timestampMs = 1700000000000;
+    const timestampIso = new Date(timestampMs).toISOString();
+    const sessionId = "packdeck-test-session";
+    const transcriptPath = path.join(cwd, ".copilot-transcript.jsonl");
+    const camelCommon = { sessionId, timestamp: timestampMs, cwd };
+    const pascalCommon = { hook_event_name: canonicalEvent, session_id: sessionId, timestamp: timestampIso, cwd };
+    const matcherToken = firstMatcherToken(matcher);
+    const trigger = matcherToken === "auto" ? "auto" : "manual";
+    const notificationType = matcherToken && COPILOT_NOTIFICATION_TYPES.has(matcherToken) ? matcherToken : "agent_completed";
+    const agentNameVal = matcherToken ?? "explore";
+    const agentDisplayVal = agentNameVal === "explore" ? "Explore" : agentNameVal;
+
+    switch (canonicalEvent) {
+      case "preToolUse":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot preToolUse",
+          description: "Before GitHub Copilot CLI executes a tool",
+          payload: { ...camelCommon, toolName, toolArgs: toolInput },
+        };
+      case "PreToolUse":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot PreToolUse",
+          description: "Before GitHub Copilot CLI executes a tool, with VS Code field names",
+          payload: { ...pascalCommon, tool_name: toolName, tool_input: toolInput },
+        };
+      case "permissionRequest":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot permissionRequest",
+          description: "When GitHub Copilot CLI requests tool permission",
+          payload: { ...camelCommon, toolName, toolInput },
+        };
+      case "PermissionRequest":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot PermissionRequest",
+          description: "When GitHub Copilot CLI requests tool permission, with VS Code field names",
+          payload: { ...pascalCommon, tool_name: toolName, tool_input: toolInput },
+        };
+      case "postToolUse":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot postToolUse",
+          description: "After GitHub Copilot CLI finishes a tool call",
+          payload: {
+            ...camelCommon,
+            toolName,
+            toolArgs: toolInput,
+            toolResult: { resultType: "success", textResultForLlm: "hello\n" },
+          },
+        };
+      case "PostToolUse":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot PostToolUse",
+          description: "After GitHub Copilot CLI finishes a tool call, with VS Code field names",
+          payload: {
+            ...pascalCommon,
+            tool_name: toolName,
+            tool_input: toolInput,
+            tool_result: { result_type: "success", text_result_for_llm: "hello\n" },
+          },
+        };
+      case "postToolUseFailure":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot postToolUseFailure",
+          description: "After a GitHub Copilot CLI tool call fails",
+          payload: {
+            ...camelCommon,
+            toolName,
+            toolArgs: toolInput,
+            error: "Command exited with status 1",
+          },
+        };
+      case "PostToolUseFailure":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot PostToolUseFailure",
+          description: "After a GitHub Copilot CLI tool call fails, with VS Code field names",
+          payload: {
+            ...pascalCommon,
+            tool_name: toolName,
+            tool_input: toolInput,
+            error: "Command exited with status 1",
+          },
+        };
+      case "userPromptSubmitted":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot userPromptSubmitted",
+          description: "When a user submits a prompt in Copilot CLI",
+          payload: { ...camelCommon, prompt: "Inspect the workspace." },
+        };
+      case "UserPromptSubmit":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot UserPromptSubmit",
+          description: "When a user submits a prompt in Copilot CLI, with VS Code field names",
+          payload: { ...pascalCommon, prompt: "Inspect the workspace." },
+        };
+      case "userPromptTransformed":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot userPromptTransformed",
+          description: "After Copilot CLI transforms a submitted prompt for the model",
+          payload: {
+            ...camelCommon,
+            prompt: "Inspect the workspace.",
+            transformedPrompt: "Inspect the workspace.",
+          },
+        };
+      case "sessionStart":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot sessionStart",
+          description: "When a Copilot CLI session starts",
+          payload: { ...camelCommon, source: "new", initialPrompt: "Inspect the workspace." },
+        };
+      case "SessionStart":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot SessionStart",
+          description: "When a Copilot CLI session starts, with VS Code field names",
+          payload: { ...pascalCommon, source: "new", initial_prompt: "Inspect the workspace." },
+        };
+      case "sessionEnd":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot sessionEnd",
+          description: "When a Copilot CLI session ends",
+          payload: { ...camelCommon, reason: "complete" },
+        };
+      case "SessionEnd":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot SessionEnd",
+          description: "When a Copilot CLI session ends, with VS Code field names",
+          payload: { ...pascalCommon, reason: "complete" },
+        };
+      case "agentStop":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot agentStop",
+          description: "When Copilot CLI finishes a turn",
+          payload: {
+            ...camelCommon,
+            transcriptPath,
+            stopReason: "end_turn",
+            stop_hook_active: false,
+          },
+        };
+      case "Stop":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot Stop",
+          description: "When Copilot CLI finishes a turn, with VS Code field names",
+          payload: {
+            ...pascalCommon,
+            transcript_path: transcriptPath,
+            stop_reason: "end_turn",
+            stop_hook_active: false,
+          },
+        };
+      case "subagentStart":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot subagentStart",
+          description: "When Copilot CLI spawns a subagent",
+          payload: {
+            ...camelCommon,
+            transcriptPath,
+            agentName: agentNameVal,
+            agentDisplayName: agentDisplayVal,
+            agentDescription: "Inspect the workspace.",
+          },
+        };
+      case "SubagentStart":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot SubagentStart",
+          description: "When Copilot CLI spawns a subagent, with VS Code field names",
+          payload: {
+            ...pascalCommon,
+            transcript_path: transcriptPath,
+            agent_name: agentNameVal,
+            agent_display_name: agentDisplayVal,
+            agent_description: "Inspect the workspace.",
+          },
+        };
+      case "subagentStop":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot subagentStop",
+          description: "When a Copilot CLI subagent finishes",
+          payload: {
+            ...camelCommon,
+            transcriptPath,
+            agentId: "agent-test-01",
+            agentType: "explore",
+            agentName: "explore",
+            agentDisplayName: "Explore",
+            response: "Inspected the workspace files.",
+            stopReason: "end_turn",
+          },
+        };
+      case "SubagentStop":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot SubagentStop",
+          description: "When a Copilot CLI subagent finishes, with VS Code field names",
+          payload: {
+            ...pascalCommon,
+            transcript_path: transcriptPath,
+            agent_id: "agent-test-01",
+            agent_type: "explore",
+            agent_name: "explore",
+            agent_display_name: "Explore",
+            last_assistant_message: "Inspected the workspace files.",
+            stop_reason: "end_turn",
+          },
+        };
+      case "preCompact":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot preCompact",
+          description: "Before Copilot CLI compacts context",
+          payload: {
+            ...camelCommon,
+            transcriptPath,
+            trigger,
+            customInstructions: "",
+          },
+        };
+      case "PreCompact":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot PreCompact",
+          description: "Before Copilot CLI compacts context, with VS Code field names",
+          payload: {
+            ...pascalCommon,
+            transcript_path: transcriptPath,
+            trigger,
+            custom_instructions: "",
+          },
+        };
+      case "notification":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot notification",
+          description: "When Copilot CLI emits a system notification",
+          payload: {
+            ...camelCommon,
+            hook_event_name: "Notification",
+            message: "Task finished",
+            title: "Agent completed",
+            notification_type: notificationType,
+          },
+        };
+      case "Notification":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot Notification",
+          description: "When Copilot CLI emits a system notification, with VS Code field names",
+          payload: {
+            ...pascalCommon,
+            message: "Task finished",
+            title: "Agent completed",
+            notification_type: notificationType,
+          },
+        };
+      case "errorOccurred":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot errorOccurred",
+          description: "When an error occurs during a Copilot CLI session",
+          payload: {
+            ...camelCommon,
+            error: { name: "Error", message: "Sample tool error" },
+            errorContext: "tool_execution",
+            recoverable: true,
+          },
+        };
+      case "ErrorOccurred":
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: "Copilot ErrorOccurred",
+          description: "When an error occurs during a Copilot CLI session, with VS Code field names",
+          payload: {
+            ...pascalCommon,
+            error: { name: "Error", message: "Sample tool error" },
+            error_context: "tool_execution",
+            recoverable: true,
+          },
+        };
+      default:
+        return {
+          dialect,
+          event: canonicalEvent,
+          label: `Copilot ${canonicalEvent}`,
+          description: copilotPascal
+            ? "Before GitHub Copilot CLI executes a tool, with VS Code field names"
+            : "Before GitHub Copilot CLI executes a tool",
+          payload: copilotPascal
+            ? { ...pascalCommon, tool_name: toolName, tool_input: toolInput }
+            : { ...camelCommon, toolName, toolArgs: toolInput },
+        };
     }
-    if (canonicalEvent === "postToolUse") {
-      return {
-        dialect,
-        event: canonicalEvent,
-        label: "Copilot postToolUse",
-        description: "After GitHub Copilot CLI finishes a tool call",
-        payload: {
-          ...common,
-          toolName,
-          toolArgs: toolInput,
-          toolResult: { resultType: "success", textResultForLlm: "hello\n" },
-        },
-      };
-    }
-    if (canonicalEvent === "userPromptSubmitted") {
-      return {
-        dialect,
-        event: canonicalEvent,
-        label: "Copilot userPromptSubmitted",
-        description: "When a user submits a prompt in Copilot CLI",
-        payload: { ...common, prompt: "Inspect the workspace." },
-      };
-    }
-    if (canonicalEvent === "sessionStart") {
-      return {
-        dialect,
-        event: canonicalEvent,
-        label: "Copilot sessionStart",
-        description: "When a Copilot CLI session starts",
-        payload: { ...common, source: "new", initialPrompt: "Inspect the workspace." },
-      };
-    }
-    if (canonicalEvent === "sessionEnd") {
-      return {
-        dialect,
-        event: canonicalEvent,
-        label: "Copilot sessionEnd",
-        description: "When a Copilot CLI session ends",
-        payload: { ...common, reason: "complete" },
-      };
-    }
-    if (canonicalEvent === "agentStop") {
-      return {
-        dialect,
-        event: canonicalEvent,
-        label: "Copilot agentStop",
-        description: "When Copilot CLI finishes a turn",
-        payload: {
-          sessionId: "packdeck-test-session",
-          timestamp: common.timestamp,
-          cwd,
-          transcriptPath: path.join(cwd, ".copilot-transcript.jsonl"),
-          stopReason: "end_turn",
-          stop_hook_active: false,
-        },
-      };
-    }
-    if (canonicalEvent === "Stop") {
-      return {
-        dialect,
-        event: canonicalEvent,
-        label: "Copilot Stop",
-        description: "When Copilot CLI finishes a turn, with VS Code field names",
-        payload: {
-          hook_event_name: "Stop",
-          session_id: "packdeck-test-session",
-          timestamp: new Date(common.timestamp).toISOString(),
-          cwd,
-          transcript_path: path.join(cwd, ".copilot-transcript.jsonl"),
-          stop_reason: "end_turn",
-          stop_hook_active: false,
-        },
-      };
-    }
-    if (canonicalEvent === "errorOccurred") {
-      return {
-        dialect,
-        event: canonicalEvent,
-        label: "Copilot errorOccurred",
-        description: "When an error occurs during a Copilot CLI session",
-        payload: { ...common, error: { name: "Error", message: "Sample tool error" } },
-      };
-    }
-    return {
-      dialect,
-      event: canonicalEvent,
-      label: `Copilot ${canonicalEvent}`,
-      description: "Before GitHub Copilot CLI executes a tool",
-      payload: { ...common, toolName, toolArgs: toolInput },
-    };
   }
 
   // Claude Code, Grok Build, and Codex share the snake_case Claude-style hook envelope with harness-specific fields.
@@ -992,14 +1301,30 @@ const DIALECT_PRESET_EVENTS: Record<HookDialect, string[]> = {
   ],
   copilot: [
     "preToolUse",
+    "PreToolUse",
     "permissionRequest",
+    "PermissionRequest",
     "postToolUse",
+    "PostToolUse",
+    "postToolUseFailure",
+    "PostToolUseFailure",
     "userPromptSubmitted",
+    "UserPromptSubmit",
+    "userPromptTransformed",
     "sessionStart",
+    "SessionStart",
     "sessionEnd",
+    "SessionEnd",
     "agentStop",
     "Stop",
+    "subagentStart",
+    "subagentStop",
+    "SubagentStop",
+    "preCompact",
+    "PreCompact",
+    "notification",
     "errorOccurred",
+    "ErrorOccurred",
   ],
 };
 

@@ -106,12 +106,13 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
     ["afterAgentResponse afterAgentThought stop sessionStart sessionEnd preCompact workspaceOpen"],
   ],
   // https://docs.github.com/en/copilot/reference/hooks-reference. A preToolUse command that fails denies the call, while
-  // a timeout, a failed HTTP request and output that is not JSON all let it through. Stop is agentStop's VS Code name.
+  // a timeout, a failed HTTP request and output that is not JSON all let it through. Stop is agentStop's VS Code name,
+  // and UserPromptSubmit is userPromptSubmitted's.
   copilot: [
     ["preToolUse", "exit code 2", "permissionDecision: deny", "a failed hook"],
     ["permissionRequest", "exit code 2", "behavior: deny"],
     ["agentStop Stop subagentStop", "decision: block"],
-    ["postToolUse postToolUseFailure userPromptSubmitted userPromptTransformed sessionStart sessionEnd errorOccurred notification preCompact subagentStart"],
+    ["postToolUse postToolUseFailure userPromptSubmitted UserPromptSubmit userPromptTransformed sessionStart sessionEnd errorOccurred notification preCompact subagentStart"],
   ],
 };
 

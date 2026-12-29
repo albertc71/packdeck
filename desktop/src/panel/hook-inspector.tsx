@@ -955,6 +955,9 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               setCustomStdin(null)
             }}
           >
+            {presets.length > 0 && activeEvent && !presets.some((p) => p.event === activeEvent) ? (
+              <NativeSelectOption value={activeEvent}>{activeEvent}</NativeSelectOption>
+            ) : null}
             {presets.length > 0
               ? presets.map((p) => (
                 <NativeSelectOption key={p.event} value={p.event}>{p.label}</NativeSelectOption>
