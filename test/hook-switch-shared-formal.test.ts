@@ -7,6 +7,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { leavingOut } from "../src/closed-folders.ts";
 import { openEngine } from "../src/engine.ts";
+import { loadStashedHooks } from "../src/hooks.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { commandHome } from "./command-home.ts";
 import { canLinkFiles } from "./link-swap.ts";
@@ -323,14 +324,22 @@ test("system allow_managed_hooks_only still applies beside emptied ~/.grok, whil
   assert.deepEqual(fs.readdirSync(at(".grok")), []);
 
   // Without system policy, a left-out ~/.grok (e.g. replaced or closed) whose stand-in config disables compat or sets
-  // allow_managed_hooks_only still counts as a reader of Claude Code and Cursor hooks.
+  // allow_managed_hooks_only still counts as a reader of Claude Code and Cursor hooks, while scanHooks keeps
+  // allow_managed_hooks_only in force for the replacement folder's own config.toml and hooks/*.json hooks.
   fs.rmSync(at("etc-grok"), { recursive: true, force: true });
-  write(".grok/config.toml", "allow_managed_hooks_only = true\n[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n");
+  const standInConfig = '[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n\n[[hooks]]\nevent = "PreToolUse"\ncommand = "echo own-toml"\n';
+  const standInJson = bash("own-json");
+  write(".grok/managed_config.toml", "allow_managed_hooks_only = true\n");
+  write(".grok/config.toml", standInConfig);
+  write(".grok/hooks/own.json", standInJson);
   const homes = homesFromEnv(process.env, home);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
   const leftOut = [{ path: homes.grok, error: Object.assign(new Error("replaced"), { code: "ENOENT" }), record: "waiting" }];
-  const claudeHook = engine.hooks().find((item) => item.id.startsWith("claude:"))!;
-  const cursorHook = engine.hooks().find((item) => item.id.startsWith("cursor:"))!;
+  const allHooks = engine.hooks();
+  const claudeHook = allHooks.find((item) => item.id.startsWith("claude:"))!;
+  const cursorHook = allHooks.find((item) => item.id.startsWith("cursor:"))!;
+  const suppressedOwn = allHooks.filter((item) => item.id.startsWith("grok:") && (item.command === "echo own-toml" || item.command === "echo own-json"));
+  assert.equal(suppressedOwn.length, 2);
   const beforeStandIn = seen();
   for (const [hook, owner] of [[claudeHook, "claude"], [cursorHook, "cursor"]] as const) {
     leavingOut(leftOut, () => {
@@ -344,5 +353,14 @@ test("system allow_managed_hooks_only still applies beside emptied ~/.grok, whil
       );
     });
   }
+  for (const hook of suppressedOwn) {
+    leavingOut(leftOut, () => {
+      assert.throws(() => engine.toggleHook(hook.id, false), /Suppressed by allow_managed_hooks_only/);
+      assert.equal(engine.switchNamedHooks([hook.id], false).changed, false);
+    });
+  }
+  assert.equal(fs.readFileSync(at(".grok/config.toml"), "utf8"), standInConfig);
+  assert.equal(fs.readFileSync(at(".grok/hooks/own.json"), "utf8"), standInJson);
+  assert.deepEqual(loadStashedHooks(homes.packdeck), []);
   assert.deepEqual(seen(), beforeStandIn);
 });
