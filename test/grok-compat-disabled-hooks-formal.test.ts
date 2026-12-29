@@ -12,6 +12,7 @@ import { openEngine } from "../src/engine.ts";
 import { loadStashedHooks } from "../src/hooks.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { settingsAclOps } from "../src/settings-access.ts";
+import { caseSensitive } from "./case-folders.ts";
 import { commandHome } from "./command-home.ts";
 import { independentGrokHooks, type GrokOracleHook } from "./grok-loader-oracle.ts";
 
@@ -1755,13 +1756,15 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         );
         assert.equal(fs.existsSync(cursorDir), false);
         assert.throws(
-          () => engine.switchNamedHooks([cursorId], true),
+          () => engine.switchNamedHooks([cursorId, codexId], true),
           (err: Error) =>
             err.message.includes(cursorId) &&
+            !err.message.includes(codexId) &&
             err.message.includes("global/settings:pre_tool_use[0].hooks[0]") &&
             err.message.endsWith("nothing was switched"),
         );
         assert.equal(fs.existsSync(cursorDir), false);
+        assert.equal(fs.existsSync(codexDir), false);
         const restoreNotices = engine.restore(true);
         assert.ok(
           restoreNotices.some((line) => line.includes("global/settings:pre_tool_use[0].hooks[0]") && line.includes("echo noisy")),
@@ -1831,6 +1834,96 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"], stage);
       }
 
+      // Batch undo after Step 1 creates ~/.cursor and Step 2 (Codex) hits a late redirecting link must remove
+      // ~/.cursor too; replacing a created directory must not delete the foreign directory and must report the failure;
+      // stash-save failure after mkdir must also roll back the created parent.
+      {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-restore-parent-undo-", (file) => { onWrite?.(file); });
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const codexDir = path.join(home, ".codex");
+        const codexPath = path.join(codexDir, "hooks.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo noisy"]));
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        write(".codex/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]));
+        write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[0]\n");
+        fs.mkdirSync(hooksDir, { recursive: true });
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        engine.toggleHook(cursorId, false);
+        engine.toggleHook(codexId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+        fs.rmSync(codexDir, { recursive: true });
+
+        let planted = false;
+        onWrite = (file) => {
+          if (file === codexPath && !planted) {
+            planted = true;
+            fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "linked.json"));
+          }
+        };
+        assert.throws(
+          () => engine.switchNamedHooks([cursorId, codexId], true),
+          /global\/settings:pre_tool_use\[0\]\.hooks\[0\].*shifting off echo noisy/,
+        );
+        assert.equal(planted, true);
+        assert.equal(fs.existsSync(cursorDir), false);
+        assert.equal(fs.existsSync(codexDir), false);
+        assert.equal(loadStashedHooks(homes.packdeck).length, 2);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+
+        onWrite = undefined;
+        fs.unlinkSync(path.join(hooksDir, "linked.json"));
+
+        // Replaced empty parent directory during staging must not be deleted and must be reported in the error.
+        const origEnsure = settingsAclOps.ensurePrivateStaging;
+        let replaced = false;
+        let replacementIno = 0n;
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          if (sourceFile === cursorPath && !replaced) {
+            replaced = true;
+            fs.rmSync(cursorDir, { recursive: true });
+            fs.mkdirSync(cursorDir);
+            replacementIno = fs.lstatSync(cursorDir, { bigint: true }).ino;
+            fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "linked.json"));
+          }
+          return origEnsure(sourceFile, target, identity);
+        };
+        try {
+          assert.throws(() => engine.toggleHook(cursorId, true), /was replaced after Packdeck created it/);
+        } finally {
+          settingsAclOps.ensurePrivateStaging = origEnsure;
+        }
+        assert.equal(replaced, true);
+        assert.equal(fs.existsSync(cursorDir), true);
+        assert.equal(fs.lstatSync(cursorDir, { bigint: true }).ino, replacementIno);
+        fs.rmSync(cursorDir, { recursive: true });
+        fs.unlinkSync(path.join(hooksDir, "linked.json"));
+
+        // Stash-save failure after creating ~/.cursor and writing hooks.json must roll back both file and folder.
+        const stashFile = path.join(homes.packdeck, "disabled-hooks.json");
+        const origRename = fs.renameSync;
+        let failedStashSave = false;
+        t.mock.method(fs, "renameSync", (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+          if (path.resolve(String(newPath)) === path.resolve(stashFile) && !failedStashSave) {
+            failedStashSave = true;
+            throw new Error("simulated stash save failure");
+          }
+          return origRename(oldPath, newPath);
+        });
+        try {
+          assert.throws(() => engine.toggleHook(cursorId, true), /simulated stash save failure/);
+        } finally {
+          t.mock.restoreAll();
+        }
+        assert.equal(failedStashSave, true);
+        assert.equal(fs.existsSync(cursorDir), false);
+        assert.equal(loadStashedHooks(homes.packdeck).length, 2);
+      }
+
       {
         const { home, write, engine } = openFixture(t, "packdeck-compat-restore-redirect-toml-");
         const cursorDir = path.join(home, ".cursor");
@@ -1878,7 +1971,6 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
           "..\\..\\.claude\\settings.json",
           "../../.claude\\settings.json",
           `${home}\\.claude\\settings.json`,
-          "../../.claude/Settings.json",
         ]) {
           fs.unlinkSync(linkedPath);
           fs.symlinkSync(badTarget, linkedPath);
@@ -1902,6 +1994,111 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
           );
           assert.equal(fs.existsSync(claudePath), false, badTarget);
         }
+
+        const isCaseSensitive = caseSensitive(home);
+        fs.unlinkSync(linkedPath);
+        fs.symlinkSync("../../.claude/Settings.json", linkedPath);
+        if (isCaseSensitive) {
+          // A differently cased symlink alias (.Claude -> .claude) in the parent must not fool case-sensitivity detection.
+          const aliasPath = path.join(home, ".Claude");
+          fs.symlinkSync(path.join(home, ".claude"), aliasPath);
+          try {
+            assert.throws(
+              () => engine.toggleHook(noisyId, true),
+              /global\/linked:pre_tool_use\[0\]\.hooks\[0\].*global\/settings:pre_tool_use\[0\]\.hooks\[0\]/,
+              "case-sensitive Settings.json with .Claude alias",
+            );
+            assert.equal(fs.existsSync(claudePath), false);
+          } finally {
+            fs.unlinkSync(aliasPath);
+          }
+        } else {
+          engine.toggleHook(noisyId, true);
+          assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["grok:linked.json|pre_tool_use|echo noisy"]);
+        }
+      }
+
+      // Multi-reader TOML restore: when both config.toml (user:) and unsigned requirements.toml (requirements/user:)
+      // link to plain ~/.kimi/config.toml and both disabled slot 0, restoring into group 1 where only user: covers it
+      // must refuse so the requirements/user: occurrence cannot start running.
+      {
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-toml-partial-coverage-");
+        const kimiCfg = path.join(home, ".kimi", "config.toml");
+        const shellGroup = [
+          "[[hooks.PreToolUse]]",
+          'matcher = "Shell"',
+          'hooks = [{ type = "command", command = "echo A" }]',
+          "",
+        ].join("\n");
+        write(".kimi/config.toml", shellGroup);
+        fs.mkdirSync(path.join(home, ".grok"), { recursive: true });
+        fs.symlinkSync(kimiCfg, path.join(home, ".grok", "config.toml"));
+        fs.symlinkSync(kimiCfg, path.join(home, ".grok", "requirements.toml"));
+        write(
+          ".grok/disabled-hooks",
+          [
+            "user:pre_tool_use[0].hooks[0]",
+            "requirements/user:pre_tool_use[0].hooks[0]",
+            "user:pre_tool_use[1].hooks[0]",
+          ].join("\n") + "\n",
+        );
+
+        const kimiId = engine.hooks().find((h) => h.sourceFile === kimiCfg && h.command === "echo A")!.id;
+        engine.toggleHook(kimiId, false);
+        const stashed = loadStashedHooks(homes.packdeck);
+        assert.equal(stashed.length, 1);
+        assert.deepEqual(stashed[0].grokDisabledLines, [
+          "user:pre_tool_use[0].hooks[0]",
+          "requirements/user:pre_tool_use[0].hooks[0]",
+        ]);
+
+        const emptyRead = '[[hooks.PreToolUse]]\nmatcher = "Read"\nhooks = []\n';
+        write(".kimi/config.toml", emptyRead);
+        assert.throws(
+          () => engine.toggleHook(kimiId, true),
+          /requirements\/user:pre_tool_use\[0\]\.hooks\[0\].*requirements\/user:pre_tool_use\[1\]\.hooks\[0\]/,
+        );
+        assert.throws(
+          () => engine.switchNamedHooks([kimiId], true),
+          (err: Error) =>
+            err.message.includes("requirements/user:pre_tool_use[0].hooks[0]") &&
+            err.message.includes("requirements/user:pre_tool_use[1].hooks[0]") &&
+            err.message.endsWith("nothing was switched"),
+        );
+        const notices = engine.restore(true);
+        assert.ok(
+          notices.some((line) => line.includes("requirements/user:pre_tool_use[0].hooks[0]") && line.includes("requirements/user:pre_tool_use[1].hooks[0]")),
+          notices.join(" | "),
+        );
+        assert.equal(fs.readFileSync(kimiCfg, "utf8"), emptyRead);
+        assert.equal(loadStashedHooks(homes.packdeck).length, 1);
+      }
+
+      // Appending a stashed grouped TOML hook after a hand-edited direct [[hooks.PreToolUse]] entry must use the
+      // parser's true groupIndex (1, not 0) so a disabled slot on the appended hook still refuses restore.
+      {
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-toml-append-direct-");
+        const cfgPath = path.join(home, ".grok", "config.toml");
+        const groupedToml = [
+          "[[hooks.PreToolUse]]",
+          'matcher = "Shell"',
+          'hooks = [{ type = "command", command = "echo grouped" }]',
+          "",
+        ].join("\n");
+        write(".grok/config.toml", groupedToml);
+        const id = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo grouped")!.id;
+        engine.toggleHook(id, false, "grok");
+
+        const directToml = '[[hooks.PreToolUse]]\nmatcher = "Shell"\ncommand = "echo flat"\n';
+        write(".grok/config.toml", directToml);
+        write(".grok/disabled-hooks", "user:pre_tool_use[0].hooks[0]\nuser:pre_tool_use[1].hooks[0]\n");
+
+        assert.throws(() => engine.toggleHook(id, true, "grok"), /keep the restored hook disabled/);
+        assert.throws(() => engine.switchNamedHooks([id], true, "grok"), /keep the restored hook disabled.*nothing was switched$/);
+        const notices = engine.restore(true);
+        assert.ok(notices.some((line) => line.includes("keep the restored hook disabled")), notices.join(" | "));
+        assert.equal(fs.readFileSync(cfgPath, "utf8"), directToml);
+        assert.equal(loadStashedHooks(homes.packdeck).length, 1);
       }
     }
 

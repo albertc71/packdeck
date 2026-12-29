@@ -2557,7 +2557,7 @@ function insertIntoInlineArrayTableForm(
     const { text, insertedAt } = insertTomlArrayElement(currentText, target.hooksArraySpan.start, target.hooksArraySpan.end, inlineItem, itemPos ?? Number.MAX_SAFE_INTEGER);
     return { text, mutation: { event: entry.event, groupIndex: target.groupIndex, hookIndex: insertedAt, groupChanged: false } };
   }
-  const existingGroups = layout.groups.filter((g) => g.kind !== "direct" && g.event === entry.event).length;
+  const existingGroups = layout.groups.filter((g) => g.event === entry.event).length;
   if (entry.tomlSplice === "inline-array" && entry.tomlBlock && entry.removedGroup) {
     return {
       text: appendTomlText(currentText, entry.tomlBlock),
@@ -2580,7 +2580,7 @@ export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlH
   const layout = parseTomlHookLayout(currentText);
   const hasTableArrayForEvent = layout.eventArrays.some((ea) => ea.event === entry.event);
   const hasEventTableForEvent = layout.groups.some((g) => g.kind !== "table-array" && g.event === entry.event);
-  const existingGroups = layout.groups.filter((g) => g.kind !== "direct" && g.event === entry.event).length;
+  const existingGroups = layout.groups.filter((g) => g.event === entry.event).length;
   const headerMatches = (g: TomlHookGroup) =>
     g.matcher === entry.matcher && (!entry.tomlGroupHeader || g.header.trim() === entry.tomlGroupHeader.trim());
 
