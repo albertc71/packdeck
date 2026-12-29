@@ -469,7 +469,7 @@ function collectRuleFiles(
       let realTarget: string;
       let targetStat: fs.Stats;
       try {
-        realTarget = fs.realpathSync(full);
+        realTarget = resolveLinks(full);
         targetStat = fs.statSync(realTarget);
       } catch (error) {
         if (isRuleExt) {

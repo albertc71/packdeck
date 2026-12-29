@@ -151,6 +151,15 @@ process.stdout.write(JSON.stringify({
   });
 }
 
+test("the instruction scan finds the same linked skill when the rules folder shares the skills folder", { skip }, (t) => {
+  const home = homeWithLint(t, "a-lint");
+  link(path.join(home, ".claude", "rules"), "skills");
+  const rules = inChild<string[]>(home, `
+const report = createPanelRequests(engineFromEnv(process.env))["packdeck.instructions.list"]();
+process.stdout.write(JSON.stringify(report.files.filter((file) => file.category === "modular-rule" && file.readable).map((file) => file.canonicalPath)));`);
+  assert.deepEqual(rules, [path.join(home, "other", "lint", "SKILL.md")]);
+});
+
 test("a skills folder that is itself such a link is scanned, listed and watched for changes", { skip }, (t) => {
   const home = homeIn(t);
   write(path.join(home, "other", "skills", "lint", "SKILL.md"), "lint");
