@@ -1372,8 +1372,12 @@ export function openEngine(options: EngineOptions) {
       const parsed = parseSource(source);
       assertOn(`link-source:${parsed.local === null ? "github" : "folder"}`, "Links from this kind of source");
       checkImportSlot(options.home, parsed.id, reservedRoots, "locked");
-      const { source: chosen, ignoredLinkPart } = sourceWithVersion(options.home, source);
-      const pack = addPackAtomic(options.home, chosen, skillFolders);
+      // Once classified as remote, stripping an ignored # fragment must not re-match a local folder of the bare name.
+      const sourceOptions = parsed.local === null ? { remoteOnly: true } : undefined;
+      const { source: chosen, ignoredLinkPart } = sourceOptions
+        ? sourceWithVersion(options.home, source, sourceOptions)
+        : { source, ignoredLinkPart: undefined };
+      const pack = addPackAtomic(options.home, chosen, skillFolders, sourceOptions);
       return ignoredLinkPart === undefined ? pack : { ...pack, ignoredLinkPart };
     },
     stageMix(name: string, profiles: string[]) {

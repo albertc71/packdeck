@@ -300,6 +300,36 @@ test("bare local github.com checkouts never collide with saved remote packs or b
   }
 });
 
+test("an ignored # part on a bare github.com link stays remote even when a local folder matches the stripped path", async (t) => {
+  const { root, commits, library } = await repository(t);
+  const bare = `github.com/${packId}`;
+  const tree = `${bare}/tree/main`;
+  for (const dir of [bare, tree]) {
+    const skill = path.join(root, dir, "local-only");
+    fs.mkdirSync(skill, { recursive: true });
+    fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: local-only\ndescription: Local decoy.\n---\n\nDo not import.\n");
+  }
+  const before = process.cwd();
+  process.chdir(root);
+  try {
+    for (const [source, expectedSource, expectedPart] of [
+      [`${bare}#readme`, bare, "readme"],
+      [`${tree}#usage`, tree, "usage"],
+    ] as const) {
+      const { engine, saved } = library();
+      const added = engine.add(source);
+      assert.equal(added.id, packId, source);
+      assert.equal(added.source, expectedSource, source);
+      assert.equal(added.commit, commits.head, source);
+      assert.equal(added.ignoredLinkPart, expectedPart, source);
+      assert.equal(saved().commit, commits.head, source);
+      assert.equal(saved().source, expectedSource, source);
+    }
+  } finally {
+    process.chdir(before);
+  }
+});
+
 test("packdeck add names an ignored # part on standard error and keeps its JSON as it was", async (t) => {
   const { root, env, library } = await repository(t);
   const run = (link: string) => {

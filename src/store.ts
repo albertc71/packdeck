@@ -782,8 +782,8 @@ function resolveRef(git: string, refpath: string): {
 // The source to add for a link that ends in a "#" part: GitHub's link to that version when the repository has it, and
 // otherwise the link without the part, which is named so the person can be told. A link that already names a version
 // keeps it. A source saved with its part was fetched without it, so giving that text again changes nothing.
-export function sourceWithVersion(home: string, source: string): { source: string; ignoredLinkPart?: string } {
-  const parsed = parseSource(source);
+export function sourceWithVersion(home: string, source: string, options?: ParseSourceOptions): { source: string; ignoredLinkPart?: string } {
+  const parsed = parseSource(source, options);
   const { link, part } = splitLinkPart(source);
   if (!parsed.git || part === undefined) return { source };
   if (loadPacks(home).some((pack) => pack.source === source)) return { source, ignoredLinkPart: part };
@@ -1433,26 +1433,31 @@ function discardAdded(home: string, id: string, error: unknown): unknown {
   return error;
 }
 
-export function addPackAtomic(home: string, source: string, skillFolders: string[] = []): PackRecord {
+export function addPackAtomic(
+  home: string,
+  source: string,
+  skillFolders: string[] = [],
+  options?: ParseSourceOptions,
+): PackRecord {
   // The library can be deleted while Packdeck is open, and the rename into it needs it there.
   ensureHome(home);
-  const parsed = parseSource(source);
+  const parsed = parseSource(source, options);
   const packs = loadPacks(home);
   if (packs.some((pack) => sameSourcePack(pack, source, parsed))) {
-    return addPack(home, source, skillFolders);
+    return addPack(home, source, skillFolders, undefined, options);
   }
   if (parsed.local && packs.some((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local!))) {
-    return addPack(home, source, skillFolders);
+    return addPack(home, source, skillFolders, undefined, options);
   }
-  const locatedSource = parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed);
-  if (packs.some((pack) => pack.id === locatedSource.id)) return addPack(home, source, skillFolders, locatedSource);
+  const locatedSource = parsed.git && ambiguousRef(parsed) ? located(source, options) : withoutLookup(parsed);
+  if (packs.some((pack) => pack.id === locatedSource.id)) return addPack(home, source, skillFolders, locatedSource, options);
   const staging = fs.mkdtempSync(path.join(home, ".import-"));
   try {
-    const candidate = addPack(staging, source, skillFolders, locatedSource);
+    const candidate = addPack(staging, source, skillFolders, locatedSource, options);
     const latestPacks = loadPacks(home);
     const existing = latestPacks.find((pack) => pack.id === candidate.id || sameSourcePack(pack, source, parsed)
       || (parsed.local !== null && packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local)));
-    if (existing) return addPack(home, source, skillFolders);
+    if (existing) return addPack(home, source, skillFolders, undefined, options);
     const from = packDir(staging, candidate.id);
     const to = packDir(home, candidate.id);
     const pack = { ...candidate, skills: candidate.skills.map((skill) => ({ ...skill, directory: path.join(to, path.relative(from, skill.directory)) })) };
