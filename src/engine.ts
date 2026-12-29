@@ -4013,17 +4013,17 @@ export function openEngine(options: EngineOptions) {
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
       const result = besideLost(() => engine.toggleHook(...args));
       const [id, on, harness] = args;
-      recordDirectReceipt(options.home, "hook", `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(options.home, `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
       const result = besideLost(() => engine.toggleHooksMany(...args));
-      recordDirectReceipt(options.home, "hook", `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(options.home, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     switchNamedHooks: (...args: Parameters<typeof engine.switchNamedHooks>) => locked(() => {
       const result = besideLost(() => engine.switchNamedHooks(...args));
-      recordDirectReceipt(options.home, "hook", `Switch ${args[0].length} hooks`, result.effects, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(options.home, `Switch ${args[0].length} hooks`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
@@ -4061,6 +4061,12 @@ export function openEngine(options: EngineOptions) {
       return result;
     }),
   };
+}
+
+function recordHookSwitchReceipt(home: string, action: string, result: Pick<HookToggleResult, "effects" | "notices">, recovery: string): void {
+  recordDirectReceipt(home, "hook", action, [...result.effects, ...result.notices], result.notices.length
+    ? "A restored shared hook is no longer listed. Only hooks still listed can be switched back."
+    : recovery);
 }
 
 function recordDirectReceipt(home: string, kind: SwitchReceiptKind, action: string, effects: readonly string[], recovery: string): void {

@@ -1505,9 +1505,7 @@ journey("shared hook files do not show as running or make a personal hook look d
   await page.locator("[data-agent-id]").getByText("researcher", { exact: true }).first().waitFor();
 });
 
-// Intent: a review of the journey above found that a closed folder of hooks or commands, such as ~/.grok/hooks or
-// ~/.claude/commands, left what it holds out of the lists with nothing saying so. The app must name that folder and still
-// show everything else.
+// A closed hook or command folder can hide entries, so the app must name the closed folder and still show the rest.
 journey("a hook or command folder the app cannot open is named on every tab while everything else shows and opens, and it is no longer named once it opens again", {
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 4 * SHOT_ROOM_MS,
 }, async (t) => {

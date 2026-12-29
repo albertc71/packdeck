@@ -2869,6 +2869,10 @@ export function toggleHook(...args: Parameters<typeof switchHook>): HookToggleRe
 // A pack's hook is switched by its yes, which writes the profiles itself.
 const ownHookSwitched = ({ changed, hook }: HookToggleResult) => changed && hook.sourceKind !== "library";
 
+const legacySharedRestore = (hook: HookRecord, enabled: boolean) => enabled && hook.rootId === "agents" && (hook.stashed || hook.quarantined);
+const sharedRestoreNotice = ({ name, sourceFile }: HookRecord) =>
+  `Restored ${name} to ${sourceFile}. It is not listed as an active hook.`;
+
 function withProfiles(home: string, options: ApplyOptions, effects: string[]): Pick<HookToggleResult, "effects" | "commands"> {
   const after = applyAfterHookSwitch(home, options);
   return { effects: [...new Set([...effects, ...after.effects])], commands: after.commands };
@@ -3030,8 +3034,17 @@ function switchHook(
     }
   }
 
-  const refreshed = scanHooks(options.homes, home).find((item) => item.id === id) ?? hook;
-  return { hook: refreshed, changed, effects, notices };
+  const refreshed = scanHooks(options.homes, home).find((item) => item.id === id);
+  if (!refreshed && changed && legacySharedRestore(hook, enabled)) {
+    const { stashed, quarantined, ...restored } = hook;
+    return {
+      hook: { ...restored, harnesses: [], states: [] },
+      changed,
+      effects: [],
+      notices: [sharedRestoreNotice(hook)],
+    };
+  }
+  return { hook: refreshed ?? hook, changed, effects, notices };
 }
 
 export function toggleHooksMany(
@@ -3218,7 +3231,8 @@ export function switchNamedHooks(
   const stash = [...inline].map(([place, { text, hooks }]) => stashSwitchOf(home, place, text, hooks, enabled, refuse, options.homes));
   if (reasons.length) throw new PackdeckError(nothingSwitched(reasons));
 
-  const effects = new Set(moved.flatMap((hook) => hook.harnesses.map(harnessReloadLine)).filter((line) => line !== null));
+  const restored = moved.filter((hook) => legacySharedRestore(hook, enabled));
+  const effects = new Set(moved.filter((hook) => !legacySharedRestore(hook, enabled)).flatMap((hook) => hook.harnesses.map(harnessReloadLine)).filter((line) => line !== null));
   const kept = approvals.filter((approval) => !withdrawn.has(approval.id));
   // The agents' own settings go last, since their own write undoes itself.
   runAllOrNone([
@@ -3243,7 +3257,7 @@ export function switchNamedHooks(
   return {
     hooks: scanHooks(options.homes, home).map(publicHookRecord),
     changed: own || withdrawn.size > 0,
-    notices: [],
+    notices: restored.map(sharedRestoreNotice),
     ...(own ? withProfiles(home, options, [...effects]) : { effects: [...effects] }),
   };
 }
