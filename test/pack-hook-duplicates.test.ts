@@ -2427,6 +2427,46 @@ test("bounded check: Codex profile omissions and switch reasons follow the pack'
   }
 });
 
+test("bounded check: an unusable PreToolUse spelling does not displace the approved hook in a profile's plugins, in either order", async (t) => {
+  for (const spelling of ["Pretooluse", "pre_tool_use"]) for (const events of [[spelling, "PreToolUse"], ["PreToolUse", spelling]]) {
+    await t.test(events.join(" then "), (t) => {
+      const { homes, panel, plugin, add, list } = open(t);
+      const command = "echo audit";
+      add("guard", [
+        ...events.map((event) => ({ event, matcher: "Bash", command })),
+        { matcher: "Read", command },
+        { matcher: "Read", command },
+      ]);
+      for (const hook of list("library")) {
+        const approve = () => panel["packdeck.part.allow"]({ id: hook.id, hash: hook.approvalHash! });
+        if (hook.rawEvent === "pre_tool_use") assert.throws(approve, /not a plain event name/);
+        else approve();
+      }
+      panel["packdeck.profile.create"]({ name: "Work" });
+      panel["packdeck.profile.add"]({ name: "Work", pack: "guard" });
+      const { effects } = panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+      const parts = new Map(list("library").map((hook) => [hook.id, [hook.rawEvent, hook.matcher]]));
+      const { omissions, activeDuplicates } = panel["packdeck.dedupe"]({});
+      const files = {
+        claude: path.join(plugin, "hooks", "hooks.json"),
+        grok: path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json"),
+        codex: path.join(plugin, "hooks", "codex-hooks.json"),
+      };
+      for (const [agent, file] of Object.entries(files)) {
+        const { hooks } = JSON.parse(fs.readFileSync(file, "utf8"));
+        assert.deepEqual(Object.keys(hooks), ["PreToolUse"], agent);
+        assert.deepEqual(hooks.PreToolUse.map((group: { matcher: string; hooks: unknown[] }) => [group.matcher, group.hooks.length]), [["Bash", 1], ["Read", 1]], agent);
+        assert.deepEqual(omissions.filter((item) => item.harness === agent).map((item) => parts.get(item.partId!)), [["PreToolUse", "Read"]], agent);
+        assert.equal(activeDuplicates.some((item) => item.harness === agent && item.kind === "hook"), false, agent);
+        assert.equal(effects.filter((line) => line.includes(`for ${agent} (${agent} already receives identical hook`)).length, 1, agent);
+      }
+      if (spelling === "Pretooluse") {
+        assert.ok(effects.some((line) => line.includes("Pretooluse") && line.includes("use PreToolUse")));
+      }
+    });
+  }
+});
+
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
   for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder", "~", "$HOME"])]) {
     const { root, home, bin, homes, panel, add, allowAll, profileOn, held, list, reported } = open(t);

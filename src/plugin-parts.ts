@@ -1774,6 +1774,10 @@ export type Written = { entry: Record<string, unknown>; matcher?: string } | { r
 export function targetEntry(part: ExecPart, target: Target, asks = false, platform: NodeJS.Platform = process.platform): Written {
   const place = `parts/${part.alias}`;
   if (part.inText && target !== "claude") return { reason: `${target === "codex" ? "Codex" : "Antigravity"} reads no hooks or tool servers from a command's, subagent's or skill's front matter` };
+  // Claude Code and Grok Build share this plugin format. Grok's PreToolUse aliases start lowercase, so none pass the pack event gate.
+  if (target === "claude" && part.kind === "hook" && !part.inText && part.event?.toLowerCase() === "pretooluse" && part.event !== "PreToolUse") {
+    return { reason: "event names are case-sensitive; use PreToolUse" };
+  }
   const name = target === "codex" ? "Codex" : "Antigravity";
   if (part.launch === null) {
     const field = URL_FIELDS.find((item) => part.entry[item] !== undefined)!;

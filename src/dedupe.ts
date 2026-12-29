@@ -2723,6 +2723,9 @@ export function buildProfileItems(
           if (seenHooks.has(hook.id)) continue;
           if ((hook.inText && !(skillHooks && isWhole)) || !approvedNow([...approvals], hook)) continue;
           seenHooks.add(hook.id);
+          const claudeResult = targetEntry(hook, "claude");
+          // A misspelling of PreToolUse that neither Claude Code nor Grok Build reads cannot cover the real event.
+          if ("reason" in claudeResult) continue;
           // Direct executables sit in entryPoints at launch[0]; interpreter-launched pack scripts leave
           // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
           let scriptBytes: Buffer | null = null;
@@ -2745,15 +2748,15 @@ export function buildProfileItems(
           const directArgv = pinned !== null && firstLineGives(pinned, startedBytes) ? qualifyPackHookWords(argv, hook.alias) : null;
           const addHookItem = (
             id: string,
-            entry: { entry: Record<string, unknown>; matcher?: string } | null,
+            entry: { entry: Record<string, unknown>; matcher?: string },
             matcher: string,
             targetHarnesses: HarnessId[],
             ask = false,
           ) => {
-            const hookType = typeof entry?.entry.type === "string" ? entry.entry.type : hook.host ? "http" : "command";
-            const target = typeof entry?.entry.command === "string"
+            const hookType = typeof entry.entry.type === "string" ? entry.entry.type : hook.host ? "http" : "command";
+            const target = typeof entry.entry.command === "string"
               ? entry.entry.command
-              : typeof entry?.entry.url === "string"
+              : typeof entry.entry.url === "string"
                 ? entry.entry.url
                 : hook.command;
             const identity = comparableHookIdentity(
@@ -2798,12 +2801,10 @@ export function buildProfileItems(
               } : {}),
             });
           };
-          const claudeResult = targetEntry(hook, "claude");
-          const claudeEntry = "reason" in claudeResult ? null : claudeResult;
           addHookItem(
             `profile:${slug}:hook:${hook.id}`,
-            claudeEntry,
-            claudeEntry?.matcher ?? "",
+            claudeResult,
+            claudeResult.matcher ?? "",
             // Check the pack's spelling before comparing normalized events: Pretooluse cannot cover PreToolUse in Codex.
             hook.inText ? ["claude"] : COPY_HARNESSES.filter((harness) => harness !== "antigravity" && (harness !== "codex" || codexRuns(hook.event ?? ""))),
             !hook.inText,
