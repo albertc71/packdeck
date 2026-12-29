@@ -11,6 +11,7 @@ import { agentName } from "./harness-registry.ts";
 import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
 import { documentedBlocking, documentedEvent } from "./hook-blocking.ts";
+import { isSensitiveEnvVar, publicHookRecord, REDACTED_HOOK_ENV_VALUE } from "./hook-env.ts";
 import { resolveTimeoutMs } from "./hook-timeouts.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
@@ -23,6 +24,8 @@ import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, 
 import { parseTomlHooks, stashedTomlHookText } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { Homes, HookKind, HookRecord } from "./types.ts";
+
+export { isSensitiveEnvVar } from "./hook-env.ts";
 
 const DESKTOP = agentName("cursor");
 
@@ -285,45 +288,6 @@ const INTERPRETER_NAMES = new Set([
   "ts-node",
 ]);
 
-// Case-insensitive rules matching secret/credential/cloud/provider/control env var names that must never
-// leak from the host environment into a hook test without explicit per-variable opt-in.
-const SENSITIVE_ENV_PATTERNS: RegExp[] = [
-  /KEY/i,
-  /TOKEN/i,
-  /SECRET/i,
-  /PASSW(?:OR)?D/i,
-  /PASSPHRASE/i,
-  /CREDENTIAL/i,
-  /PRIVATE/i,
-  /(?:^|_)AUTH(?:$|_)/i,
-  /AUTHORIZATION/i,
-  /COOKIE/i,
-  /^AWS_/i,
-  /^AZURE_/i,
-  /^GCP_/i,
-  /^GOOGLE_CLOUD_/i,
-  /^GOOGLE_APPLICATION_/i,
-  /^CLOUDSDK_/i,
-  /^GROK_AUTH/i,
-  /^XAI_/i,
-  /^OPENAI_/i,
-  /^ANTHROPIC_/i,
-  /^CLAUDE_/i,
-  /^GEMINI_/i,
-  /^GH_/i,
-  /^GITHUB_/i,
-  /^GITLAB_/i,
-  /^STRIPE_/i,
-  /^NPM_CONFIG_.*AUTH/i,
-  /^SSH_AUTH_SOCK$/i,
-  /^GPG_AGENT_INFO$/i,
-  /^INFINITARY_/i,
-  /^PACKDECK_JOB_/i,
-  /(?:^|_)(?:DATABASE|REDIS|MONGO|POSTGRES|MYSQL|AMQP)_(?:URL|URI)$/i,
-  /CONNECTION_STRING/i,
-  /(?:^|_)DSN$/i,
-];
-
 const ALWAYS_BLOCKED_ENV_PATTERNS: RegExp[] = [/^PACKDECK_JOB_/i];
 
 const SENSITIVE_HEADER_PATTERNS: RegExp[] = [
@@ -352,12 +316,6 @@ function sha256Buffer(bytes: Buffer): string {
 
 function isSensitiveHeader(name: string): boolean {
   return SENSITIVE_HEADER_PATTERNS.some((pattern) => pattern.test(name.trim()));
-}
-
-export function isSensitiveEnvVar(name: string): boolean {
-  const trimmed = name.trim();
-  if (!trimmed) return false;
-  return SENSITIVE_ENV_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
 function isAlwaysBlockedEnvVar(name: string): boolean {
@@ -1224,7 +1182,7 @@ export function scrubHookEnv(
       childEnv[key] = val;
       keptMap.set(key, {
         name: key,
-        value: sensitive ? "[redacted: hook-config env]" : val,
+        value: sensitive ? REDACTED_HOOK_ENV_VALUE : val,
         source: "hook-config",
         ...(sensitive ? { sensitive: true, redacted: true } : {}),
       });
@@ -1878,7 +1836,7 @@ function resolvePreviewInternal(
   const previewHash = sha256Text(hashPayload);
 
   const preview: HookTestPreview = {
-    hook,
+    hook: publicHookRecord(hook),
     runnable,
     refusedReason,
     kind: hook.kind,
