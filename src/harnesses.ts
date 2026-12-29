@@ -132,8 +132,8 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
 
 const SHARED_FOLDER_AGENTS: HarnessId[] = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
 
-// The agents a hook or subagent in ~/.agents is listed for. While showing, one whose own folder is closed is left out: the
-// settings that could keep it from loading are in there.
+// The agents a subagent in ~/.agents is listed for. The Hooks list takes these for a hook there too, but drops Antigravity.
+// While showing, one whose own folder is closed is left out: the settings that could keep it from loading are in there.
 export function sharedFolderAgents(homes: Homes): HarnessId[] {
   if (!isShowing()) return [...SHARED_FOLDER_AGENTS];
   const closed = new Set(harnessReports(homes).filter((report) => report.folderClosed).map((report) => report.id));

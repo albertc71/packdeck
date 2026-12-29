@@ -2689,7 +2689,10 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
-  const sharedHarnesses = wantsReaders ? sharedFolderAgents(homes) : [];
+  // agy 1.6.4 takes ~/.agents/hooks.json only as a project's own file, where the home folder is the workspace, one added with
+  // --add-dir or the root of its git repository, and never reads ~/.agents/hooks. Packdeck lists no project's hooks, so
+  // neither counts for Antigravity.
+  const sharedHarnesses = wantsReaders ? sharedFolderAgents(homes).filter((id) => id !== "antigravity") : [];
   scanStandardJsonHookFile(path.join(resolved.agents, "hooks.json"), {
     rootId: "agents",
     packId: "installed:agents",
