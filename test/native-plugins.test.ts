@@ -465,12 +465,21 @@ test("each agent lists MCP names and file warnings only from the sources it sele
       ["default", undefined, {}, [".mcp.json"]],
       ["inline", ".grok-plugin/plugin.json", { mcpServers: inline }, [".mcp.json", "inline"]],
       ["explicit", ".grok-plugin/plugin.json", { mcpServers: "./codex-mcp.json" }, ["codex-mcp.json"]],
+      ["rejected", ".grok-plugin/plugin.json", { name: "Not a slug", mcpServers: inline }, []],
+      ["rejected-convention", undefined, {}, []],
     ],
     // codex-cli mcp list and agy plugin validate select portable mcp.json instead of legacy sources.
     codex: [
       ["default", ".codex-plugin/plugin.json", {}, [".mcp.json"]],
       ["inline", ".codex-plugin/plugin.json", { mcpServers: inline }, ["inline"]],
       ["generated-layout", ".codex-plugin/plugin.json", { mcpServers: "./codex-mcp.json" }, ["codex-mcp.json"]],
+      ["bare-path", ".codex-plugin/plugin.json", { mcpServers: "codex-mcp.json" }, [".mcp.json"]],
+      ["empty-path", ".codex-plugin/plugin.json", { mcpServers: "" }, [".mcp.json"]],
+      ["root-path", ".codex-plugin/plugin.json", { mcpServers: "./" }, [".mcp.json"]],
+      ["rooted-path", ".codex-plugin/plugin.json", { mcpServers: ".//codex-mcp.json" }, [".mcp.json"]],
+      ["path-with-parent", ".codex-plugin/plugin.json", { mcpServers: "./subdir/../codex-mcp.json" }, [".mcp.json"]],
+      ["escaping-path", ".codex-plugin/plugin.json", { mcpServers: "./../codex-mcp.json" }, [".mcp.json"]],
+      ["claude-array", ".claude-plugin/plugin.json", { mcpServers: ["./codex-mcp.json", inline] }, [".mcp.json"]],
       ["explicit-portable-filename", ".codex-plugin/plugin.json", { mcpServers: "./mcp.json" }, ["mcp.json"]],
       ["portable", "plugin.json", { $schema: pluginSchema, mcpServers: "./codex-mcp.json" }, ["mcp.json"]],
       ["unsupported", "plugin.json", { $schema: pluginSchema.replace("1.0.0", "9.9.9") }, []],
@@ -490,7 +499,7 @@ test("each agent lists MCP names and file warnings only from the sources it sele
   for (const [agent, formats] of Object.entries(layouts)) {
     for (const [label, manifest, fields, sources] of formats) {
       for (const [index, states] of mixes.entries()) {
-        const name = `${label}-${index}`;
+        const name = `${label === "rejected-convention" ? "x".repeat(65) : label}-${index}`;
         const market = `${label}-market`;
         const folder = agent === "claude" ? path.join(homes.claude, "plugins", "cache", market, name, "1.0.0")
           : agent === "codex" ? path.join(homes.codex, "plugins", "cache", market, name, "1.0.0")
@@ -669,7 +678,7 @@ test("an Antigravity plugin is listed by the first manifest Antigravity finds, f
     const first = [0, 1, 2].find((at) => mix.own[at] === "sound" || mix.own[at] === "broken");
     if (first === undefined) return [folder, folder, undefined, undefined, [], []];
     if (mix.own[first] === "broken") return [folder, folder, undefined, undefined, [], [`Invalid JSON in ${places[first]}`]];
-    return [folder, `named-${first}`, `${first + 1}.0.0`, `desc-${first}`, [`server-${first}`], []];
+    return [folder, `named-${first}`, `${first + 1}.0.0`, `desc-${first}`, [], []];
   });
 
   const report = scanNativePlugins(homes, homes.packdeck);

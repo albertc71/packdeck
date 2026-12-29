@@ -920,7 +920,7 @@ function inspectPluginDirectory(
     initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
     modsFor?: string;
   } = {},
-): { mods?: NativeMod[]; manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
+): { mods?: NativeMod[]; manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus; grokConvention?: string | null } {
   const unseen = (problem: string) => (options.modsFor === undefined ? {} : { mods: [unseenCopy(options.modsFor, installPath, problem)] });
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
@@ -968,7 +968,9 @@ function inspectPluginDirectory(
   const { manifest, status } = reading;
   const mods = options.modsFor === undefined ? [] : claudeMods(installPath, realRoot, options.modsFor);
   const declared = mods.filter((mod) => !mod.unknown).length;
-  const parts = inspectPluginParts(installPath, realRoot, agent, reading, warnings, tracker, declared);
+  const grokConvention = agent === "grok" && !manifest && status === "checked"
+    ? grokConventionName(realRoot, path.basename(installPath)) : null;
+  const parts = inspectPluginParts(installPath, realRoot, agent, reading, warnings, tracker, declared, grokConvention);
 
   const finalized = tracker.finalize();
   for (const item of finalized) warnings.push(item.warning);
@@ -978,6 +980,7 @@ function inspectPluginDirectory(
     parts,
     realRoot,
     ...(status && { manifestStatus: status }),
+    grokConvention,
     unopenedFolders: finalized.map(({ folder, path: at, code }) => ({ folder, path: at, code })),
   };
 }
@@ -990,6 +993,7 @@ function inspectPluginParts(
   warnings: string[],
   tracker: ReturnType<typeof createUnopenedTracker>,
   declaredMods: number,
+  grokConvention: string | null | undefined,
 ): NativePluginParts {
   const parts = EMPTY_PARTS();
   const readPluginJson = (file: string, rel: string, seen?: Set<string>): Record<string, unknown> | null => {
@@ -1250,15 +1254,19 @@ function inspectPluginParts(
   } else if (acceptedAntigravity) {
     readDefaultMcp("mcp_config.json");
   } else if (agent === "codex" && manifest) {
-    // Either form of mcpServers replaces the default in a legacy Codex manifest.
-    if (manifest.mcpServers == null) readDefaultMcp(".mcp.json");
-    else readDeclaredMcp(manifest.mcpServers);
-  } else if (agent === "grok" && status === "checked") {
+    // An invalid legacy declaration falls back to .mcp.json; a valid path overrides it even if the file is missing.
+    const declared = manifest.mcpServers;
+    const relative = typeof declared === "string" && declared.startsWith("./") ? declared.slice(2) : "";
+    const validPath = relative !== "" && !path.win32.isAbsolute(relative) && !/^[A-Za-z]:/.test(relative)
+      && !relative.split(/[\\/]/).includes("..");
+    if (isRecord(declared) || validPath) readDeclaredMcp(declared);
+    else readDefaultMcp(".mcp.json");
+  } else if (agent === "grok" && status === "checked" && (manifest ? validGrokManifest(manifest) : grokConvention)) {
     // Grok replaces the default for a path, but merges it with inline servers.
     if (typeof manifest?.mcpServers !== "string") readDefaultMcp(".mcp.json");
     readDeclaredMcp(manifest?.mcpServers);
-  } else if (agent === "claude" && (status === "checked" || relativePath === "plugin.json")) {
-    readDefaultMcp(".mcp.json");
+  } else if (agent === "claude") {
+    if (status !== "rejected" || relativePath !== ".claude-plugin/plugin.json") readDefaultMcp(".mcp.json");
     // A root plugin.json can supply display metadata, but Claude only loads declarations from its own manifest.
     if (relativePath !== "plugin.json") {
       const declared = manifest?.mcpServers;
@@ -1958,7 +1966,7 @@ function scanGrokPlugins(
       const root = inspected.realRoot;
       const duplicate = root && roots.has(root);
       if (root) roots.add(root);
-      const convention = root && !manifest && inspected.manifestStatus === "checked" ? grokConventionName(root, pluginId) : null;
+      const convention = inspected.grokConvention;
       const uncertain = !root || inspected.manifestStatus === "unknown" || convention === undefined;
       if (pluginId.startsWith(".") && !manifest && !convention && !uncertain && !warnings.length) continue;
       name = safeString(manifest?.name, 100) ?? convention ?? pluginId;
