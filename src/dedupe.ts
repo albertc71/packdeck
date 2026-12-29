@@ -2177,24 +2177,40 @@ export function grokEventSpec(rawEvent: string): { canonical: string; bucket: st
   return { canonical, bucket: GROK_SUBAGENT_END_SPELLINGS.has(rawEvent) ? "subagent_end" : canonical };
 }
 
-// Grok Build 2.0.15 numbers hook groups per canonical event bucket in file key order,
-// keeping raw array indices inside each group's hooks array.
-export function grokJsonHookNames(hooksObj: Record<string, unknown>, stem: string): Map<string, string> {
-  const out = new Map<string, string>();
+// Grok Build 2.0.15 deserializes every object entry in a JSON event array as a hook group (even a flat entry
+// without a hooks array) and numbers groups per canonical event bucket in file key order.
+export function grokJsonGroupMap(hooksObj: Record<string, unknown>): Map<string, { canonical: string; bucket: string; mergedGi: number }> {
+  const out = new Map<string, { canonical: string; bucket: string; mergedGi: number }>();
   const mergedGroups = new Map<string, number>();
   for (const [rawEvent, groups] of Object.entries(hooksObj)) {
     if (!Array.isArray(groups)) continue;
     const spec = grokEventSpec(rawEvent);
+    if (!spec) continue;
     for (let gi = 0; gi < groups.length; gi += 1) {
       const group = groups[gi];
       if (!group || typeof group !== "object" || Array.isArray(group)) continue;
-      const rec = group as Record<string, unknown>;
+      const mergedGi = mergedGroups.get(spec.bucket) ?? 0;
+      mergedGroups.set(spec.bucket, mergedGi + 1);
+      out.set(`${rawEvent}\0${gi}`, { canonical: spec.canonical, bucket: spec.bucket, mergedGi });
+    }
+  }
+  return out;
+}
+
+// Grok Build 2.0.15 numbers hook groups per canonical event bucket in file key order,
+// keeping raw array indices inside each group's hooks array.
+export function grokJsonHookNames(hooksObj: Record<string, unknown>, stem: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const groupsMap = grokJsonGroupMap(hooksObj);
+  for (const [rawEvent, groups] of Object.entries(hooksObj)) {
+    if (!Array.isArray(groups)) continue;
+    for (let gi = 0; gi < groups.length; gi += 1) {
+      const meta = groupsMap.get(`${rawEvent}\0${gi}`);
+      if (!meta) continue;
+      const rec = groups[gi] as Record<string, unknown>;
       if (!Array.isArray(rec.hooks)) continue;
-      const mergedGi = spec ? (mergedGroups.get(spec.bucket) ?? 0) : -1;
-      if (spec) mergedGroups.set(spec.bucket, mergedGi + 1);
-      if (!spec) continue;
       for (let hi = 0; hi < rec.hooks.length; hi += 1) {
-        out.set(`${rawEvent}\0${gi}\0${hi}`, `global/${stem}:${spec.canonical}[${mergedGi}].hooks[${hi}]`);
+        out.set(`${rawEvent}\0${gi}\0${hi}`, `global/${stem}:${meta.canonical}[${meta.mergedGi}].hooks[${hi}]`);
       }
     }
   }

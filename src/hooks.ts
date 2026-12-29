@@ -26,6 +26,7 @@ import {
   codexRuns,
   comparableMatcher,
   enabledAntigravityGroup,
+  grokJsonGroupMap,
   grokJsonHookNames,
   grokPolicyFiles,
   grokTomlHookNames,
@@ -660,7 +661,14 @@ function removeInlineJsonHook(
   return { afterText, entryJson, groupConditions, removedGroup, removedEvent, removedHooksContainer };
 }
 
-function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): string {
+interface JsonHookMutation {
+  event: string;
+  groupIndex: number;
+  hookIndex: number;
+  groupChanged: boolean;
+}
+
+function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): { text: string; mutation: JsonHookMutation } {
   if (!entry.entryJson) {
     throw new PackdeckError(`stashed hook ${entry.id} is missing its saved JSON entry`);
   }
@@ -683,9 +691,11 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): s
   }
 
   const payload = structuredClone(entry.entryJson);
+  let mutation: JsonHookMutation;
   if (entry.flatEntry) {
     const idx = Math.max(0, Math.min(entry.groupIndex ?? eventList.length, eventList.length));
     eventList.splice(idx, 0, payload);
+    mutation = { event: entry.event, groupIndex: idx, hookIndex: 0, groupChanged: true };
   } else {
     const normalizedMatcher = entry.matcher ?? "";
     const groupIdx = entry.groupIndex ?? eventList.length;
@@ -695,17 +705,23 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): s
       ((typeof candidate.matcher === "string" ? candidate.matcher : "") === normalizedMatcher);
 
     let targetGroup: Record<string, unknown> | null = null;
+    let targetGroupIndex = -1;
     if (!entry.removedGroup && groupIdx >= 0 && groupIdx < eventList.length && matchesMatcher(eventList[groupIdx])) {
       targetGroup = eventList[groupIdx] as Record<string, unknown>;
+      targetGroupIndex = groupIdx;
     } else if (!entry.removedGroup) {
-      const found = eventList.find(matchesMatcher);
-      if (found) targetGroup = found;
+      const foundIdx = eventList.findIndex(matchesMatcher);
+      if (foundIdx >= 0) {
+        targetGroup = eventList[foundIdx] as Record<string, unknown>;
+        targetGroupIndex = foundIdx;
+      }
     }
 
     if (targetGroup) {
       const hooksArr = targetGroup.hooks as unknown[];
       const idx = Math.max(0, Math.min(entry.hookIndex ?? hooksArr.length, hooksArr.length));
       hooksArr.splice(idx, 0, payload);
+      mutation = { event: entry.event, groupIndex: targetGroupIndex, hookIndex: idx, groupChanged: false };
     } else {
       const newGroup: Record<string, unknown> = {
         ...(normalizedMatcher ? { matcher: normalizedMatcher } : {}),
@@ -713,10 +729,11 @@ function reinsertInlineJsonHook(currentText: string, entry: StashedHookEntry): s
       };
       const idx = Math.max(0, Math.min(groupIdx, eventList.length));
       eventList.splice(idx, 0, newGroup);
+      mutation = { event: entry.event, groupIndex: idx, hookIndex: 0, groupChanged: true };
     }
   }
 
-  return stringifyJsonMatching(doc, currentText || "{\n}\n");
+  return { text: stringifyJsonMatching(doc, currentText || "{\n}\n"), mutation };
 }
 
 function removeInlineTomlHook(beforeText: string, hook: HookRecord): RemovedTomlHook {
@@ -756,15 +773,24 @@ function reinsertInlineTomlHook(currentText: string, entry: StashedHookEntry): s
 }
 
 // The text of a settings file without one hook, and the record that can put it back. place is the file's resolved path.
-function takeHookOut(hook: HookRecord, place: string, beforeText: string): { text: string; entry: StashedHookEntry } {
+function takeHookOut(hook: HookRecord, place: string, beforeText: string): { text: string; entry: StashedHookEntry; mutation?: JsonHookMutation } {
   if (hook.storage !== "inline-json" && hook.storage !== "inline-toml") {
     throw new PackdeckError(`hook ${hook.id} is not an inline JSON or TOML hook`);
   }
   const json = hook.storage === "inline-json" ? removeInlineJsonHook(beforeText, place, hook) : null;
   const toml = json ? null : removeInlineTomlHook(beforeText, hook);
   const text = (json ?? toml!).afterText;
+  const mutation: JsonHookMutation | undefined = json
+    ? {
+        event: hook.rawEvent ?? hook.event,
+        groupIndex: hook.groupIndex ?? 0,
+        hookIndex: hook.hookIndex ?? 0,
+        groupChanged: json.removedGroup,
+      }
+    : undefined;
   return {
     text,
+    ...(mutation ? { mutation } : {}),
     entry: {
       id: hook.id,
       harness: hook.harnesses[0] ?? (json ? "claude" : "kimi"),
@@ -815,9 +841,24 @@ function takeHookOut(hook: HookRecord, place: string, beforeText: string): { tex
 }
 
 // The text of a settings file with one stashed hook back in it.
-function putHookBack(entry: StashedHookEntry, currentText: string | null): string {
-  if (currentText !== null && sha256Text(currentText) === entry.afterFileSha256 && entry.beforeFileText !== undefined) return entry.beforeFileText;
-  return (entry.format === "json" ? reinsertInlineJsonHook : reinsertInlineTomlHook)(currentText ?? "", entry);
+function putHookBack(entry: StashedHookEntry, currentText: string | null): { text: string; mutation?: JsonHookMutation } {
+  if (currentText !== null && sha256Text(currentText) === entry.afterFileSha256 && entry.beforeFileText !== undefined) {
+    return {
+      text: entry.beforeFileText,
+      ...(entry.format === "json"
+        ? {
+            mutation: {
+              event: entry.event,
+              groupIndex: entry.groupIndex ?? 0,
+              hookIndex: entry.hookIndex ?? 0,
+              groupChanged: Boolean(entry.removedGroup || entry.flatEntry),
+            },
+          }
+        : {}),
+    };
+  }
+  if (entry.format === "json") return reinsertInlineJsonHook(currentText ?? "", entry);
+  return { text: reinsertInlineTomlHook(currentText ?? "", entry) };
 }
 
 // The hooks one settings file is switched by, in one write however many they are. place is where sourceFile leads, and
@@ -928,25 +969,33 @@ function collidingGrokDisabledFile(
   return null;
 }
 
-// Editing ~/.grok/hooks/<stem>.json, ~/.grok/config.toml, or ~/.grok/requirements.toml shifts handler indices
-// after the edit. Refuse before writing if an existing entry in ~/.grok/disabled-hooks would move onto another
-// hook or keep a restored hook disabled.
+// Editing ~/.grok/hooks/<stem>.json, ~/.grok/config.toml, ~/.grok/requirements.toml, or a Claude Code / Cursor
+// compat hook file that Grok Build reads shifts positional handler indices after the edit. Refuse before writing
+// if an existing entry in ~/.grok/disabled-hooks would move off its hook, move onto another hook, or keep a
+// restored hook disabled.
 function assertGrokDisabledHooksUnshifted(
   homes: Homes | undefined,
   sourceFile: string,
   beforeText: string | null,
   afterText: string | null,
   enabled: boolean,
+  mutation?: JsonHookMutation,
   run?: RestoreRun,
 ): void {
   if (!homes) return;
+  const resolvedHomes = resolveHarnessHomes(homes);
   const ext = path.extname(sourceFile).toLowerCase();
   const grokDir = sameSpelling(linkPlaces(homes.grok).at(-1)!);
   const grokHooksDir = sameSpelling(linkPlaces(path.join(homes.grok, "hooks")).at(-1)!);
+  const claudeDir = sameSpelling(linkPlaces(homes.claude).at(-1)!);
+  const cursorDir = sameSpelling(linkPlaces(resolvedHomes.cursor).at(-1)!);
   const fileDir = sameSpelling(linkPlaces(path.dirname(sourceFile)).at(-1)!);
   const baseName = path.basename(sourceFile);
   const baseKey = process.platform === "win32" || process.platform === "darwin" ? baseName.toLowerCase() : baseName;
-  let target: { kind: "json"; stem: string; prefix: string } | { kind: "toml"; prefix: string } | null = null;
+  let target:
+    | { kind: "json"; stem: string; prefix: string; compat?: "claude" | "cursor" }
+    | { kind: "toml"; prefix: string; compat?: undefined }
+    | null = null;
   if (ext === ".json" && fileDir === grokHooksDir) {
     const stem = path.basename(sourceFile, path.extname(sourceFile));
     target = { kind: "json", stem, prefix: `global/${stem}:` };
@@ -954,8 +1003,18 @@ function assertGrokDisabledHooksUnshifted(
     target = { kind: "toml", prefix: "user:" };
   } else if (ext === ".toml" && fileDir === grokDir && baseKey === "requirements.toml") {
     target = { kind: "toml", prefix: "requirements/user:" };
+  } else if (fileDir === claudeDir && (baseKey === "settings.json" || baseKey === "settings.local.json")) {
+    const stem = baseKey.slice(0, -".json".length);
+    target = { kind: "json", stem, prefix: `global/${stem}:`, compat: "claude" };
+  } else if (fileDir === cursorDir && baseKey === "hooks.json") {
+    target = { kind: "json", stem: "hooks", prefix: "global/hooks:", compat: "cursor" };
   }
   if (!target) return;
+  if (target.compat) {
+    const grokConfig = path.join(homes.grok, "config.toml");
+    const grokCompat = readGrokCompatState(grokConfig, undefined, homes.userHome);
+    if (!grokCompat[target.compat].hooks && !unreadInLibrary(grokConfig)) return;
+  }
   const disabledFile = path.join(homes.grok, "disabled-hooks");
   const disabledHeld = run?.dry ? run.held(disabledFile) : undefined;
   const disabledState = disabledHeld === undefined
@@ -966,30 +1025,49 @@ function assertGrokDisabledHooksUnshifted(
   }
   if (![...disabledState.names].some((name) => name.startsWith(target.prefix))) return;
 
-  const hitsIn = (text: string | null): Array<{ grokName: string; sig: string }> => {
-    if (!text) return [];
-    const out: Array<{ grokName: string; sig: string }> = [];
+  interface DisabledHit {
+    grokName: string;
+    sig: string;
+    rawEvent?: string;
+    gi?: number;
+    mergedGi?: number;
+    hi?: number;
+    bucket?: string;
+  }
+  const hitsIn = (text: string | null): { hits: DisabledHit[]; groupsMap: ReturnType<typeof grokJsonGroupMap> | null } => {
+    if (!text) return { hits: [], groupsMap: null };
+    const hits: DisabledHit[] = [];
     if (target.kind === "json") {
       const parsed = parseJsonOrJsonc(text);
-      if (!parsed || !isRecord(parsed.value) || !isRecord(parsed.value.hooks)) return [];
-      const names = grokJsonHookNames(parsed.value.hooks, target.stem);
+      if (!parsed || !isRecord(parsed.value) || !isRecord(parsed.value.hooks)) return { hits: [], groupsMap: null };
+      const groupsMap = grokJsonGroupMap(parsed.value.hooks);
       for (const [rawEvent, groups] of Object.entries(parsed.value.hooks)) {
         if (!Array.isArray(groups)) continue;
         for (let gi = 0; gi < groups.length; gi += 1) {
+          const meta = groupsMap.get(`${rawEvent}\0${gi}`);
+          if (!meta) continue;
           const group = groups[gi];
           if (!isRecord(group) || !Array.isArray(group.hooks)) continue;
           const matcher = typeof group.matcher === "string" ? group.matcher : "";
           for (let hi = 0; hi < group.hooks.length; hi += 1) {
             const rec = group.hooks[hi];
             if (!isRecord(rec) || !extractHookDetails(rec)) continue;
-            const grokName = names.get(`${rawEvent}\0${gi}\0${hi}`);
-            if (grokName && disabledState.names.has(grokName)) {
-              out.push({ grokName, sig: JSON.stringify([rawEvent, matcher, rec]) });
+            const grokName = `global/${target.stem}:${meta.canonical}[${meta.mergedGi}].hooks[${hi}]`;
+            if (disabledState.names.has(grokName)) {
+              hits.push({
+                grokName,
+                sig: JSON.stringify([rawEvent, matcher, rec]),
+                rawEvent,
+                gi,
+                mergedGi: meta.mergedGi,
+                hi,
+                bucket: meta.bucket,
+              });
             }
           }
         }
       }
-      return out;
+      return { hits, groupsMap };
     }
     const layout = parseTomlHookLayout(text);
     const names = grokTomlHookNames(layout, target.prefix.slice(0, -1));
@@ -997,39 +1075,60 @@ function assertGrokDisabledHooksUnshifted(
       const item = layout.hooks[i];
       const grokName = names.get(i);
       if (grokName && disabledState.names.has(grokName)) {
-        out.push({
+        hits.push({
           grokName,
           sig: JSON.stringify([item.event, item.matcher, item.type, item.command, item.args, item.url]),
         });
       }
     }
-    return out;
+    return { hits, groupsMap: null };
   };
 
-  const beforeHits = hitsIn(beforeText);
-  const afterHits = hitsIn(afterText);
-  const countMap = (list: Array<{ sig: string }>) => {
+  const before = hitsIn(beforeText);
+  const after = hitsIn(afterText);
+  const countMap = (list: DisabledHit[]) => {
     const map = new Map<string, number>();
-    for (const { sig } of list) map.set(sig, (map.get(sig) ?? 0) + 1);
+    for (const { grokName, sig } of list) {
+      const key = JSON.stringify([grokName, sig]);
+      map.set(key, (map.get(key) ?? 0) + 1);
+    }
     return map;
   };
-  const beforeCounts = countMap(beforeHits);
-  const afterCounts = countMap(afterHits);
-  let same = beforeCounts.size === afterCounts.size;
-  if (same) {
-    for (const [sig, count] of beforeCounts) {
-      if (afterCounts.get(sig) !== count) {
-        same = false;
-        break;
+  const beforeCounts = countMap(before.hits);
+  const afterCounts = countMap(after.hits);
+  const beforeOnly = before.hits.filter((hit) => {
+    const key = JSON.stringify([hit.grokName, hit.sig]);
+    return (afterCounts.get(key) ?? 0) < (beforeCounts.get(key) ?? 0);
+  });
+  const afterOnly = after.hits.filter((hit) => {
+    const key = JSON.stringify([hit.grokName, hit.sig]);
+    return (beforeCounts.get(key) ?? 0) < (afterCounts.get(key) ?? 0);
+  });
+  // Identical duplicate hooks in one group or bucket can leave the same (grokName, sig) multiset even when a
+  // surviving hook moved into or out of the disabled slot, so also check index order against the edited position.
+  const shiftedByIndex: DisabledHit[] = [];
+  if (mutation && target.kind === "json") {
+    const ref = enabled ? after : before;
+    const beforeNames = enabled ? new Set(before.hits.map(({ grokName }) => grokName)) : null;
+    const mutMeta = ref.groupsMap?.get(`${mutation.event}\0${mutation.groupIndex}`);
+    if (mutMeta) {
+      for (const hit of ref.hits) {
+        if (beforeNames && !beforeNames.has(hit.grokName)) continue;
+        if (hit.bucket !== mutMeta.bucket) continue;
+        const groupShift = mutation.groupChanged && mutMeta.mergedGi <= hit.mergedGi!;
+        const hookShift = !mutation.groupChanged && hit.rawEvent === mutation.event && hit.gi === mutation.groupIndex && mutation.hookIndex <= hit.hi!;
+        if (groupShift || hookShift) shiftedByIndex.push(hit);
       }
     }
   }
-  if (same) return;
-  const affected = [...new Set([...beforeHits, ...afterHits].map(({ grokName }) => grokName))];
-  if (enabled && beforeHits.length === 0 && afterHits.length > 0) {
-    throw new PackdeckError(`${disabledFile} holds ${affected.join(", ")}, which would keep the restored hook disabled in ${sourceFile}; remove ${affected.length === 1 ? "it" : "them"} from ${disabledFile} first`);
+  if (beforeOnly.length === 0 && afterOnly.length === 0 && shiftedByIndex.length === 0) return;
+
+  if (enabled && beforeOnly.length === 0 && shiftedByIndex.length === 0 && afterOnly.length > 0) {
+    const newlyDisabled = [...new Set(afterOnly.map(({ grokName }) => grokName))];
+    throw new PackdeckError(`${disabledFile} holds ${newlyDisabled.join(", ")}, which would keep the restored hook disabled in ${sourceFile}; remove ${newlyDisabled.length === 1 ? "it" : "them"} from ${disabledFile} first`);
   }
-  throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would shift onto another hook; remove ${affected.length === 1 ? "it" : "them"} from ${disabledFile} first`);
+  const affected = [...new Set([...beforeOnly, ...afterOnly, ...shiftedByIndex].map(({ grokName }) => grokName))];
+  throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would shift onto or off a hook; remove ${affected.length === 1 ? "it" : "them"} from ${disabledFile} first`);
 }
 
 export function stashInlineHook(
@@ -1044,8 +1143,8 @@ export function stashInlineHook(
     throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`);
   }
   const beforeText = fs.readFileSync(place, "utf8");
-  const { text, entry } = takeHookOut(hook, place, beforeText);
-  assertGrokDisabledHooksUnshifted(homes, hook.sourceFile, beforeText, text, false);
+  const { text, entry, mutation } = takeHookOut(hook, place, beforeText);
+  assertGrokDisabledHooksUnshifted(homes, hook.sourceFile, beforeText, text, false, mutation);
   writeStashSwitch(home, { sourceFile: hook.sourceFile, place, text: [beforeText, text], entries: [entry], enabled: false }, allowRoots, beforeWrite);
   return entry;
 }
@@ -1065,8 +1164,8 @@ export function unstashInlineHook(
   const place = settingsPlace(entry.sourceFile, allowRoots);
   const existed = run?.exists(place) ?? fs.existsSync(place);
   const currentText = existed ? run?.held(place) ?? fs.readFileSync(place, "utf8") : null;
-  const nextText = putHookBack(entry, currentText);
-  assertGrokDisabledHooksUnshifted(homes, entry.sourceFile, currentText, nextText, true, run);
+  const { text: nextText, mutation } = putHookBack(entry, currentText);
+  assertGrokDisabledHooksUnshifted(homes, entry.sourceFile, currentText, nextText, true, mutation, run);
   if (run?.dry) {
     run.leftOut(place, nextText);
     return entry;
@@ -3176,7 +3275,9 @@ function stashSwitchOf(home: string, place: string, text: string | null, hooks: 
   if (enabled) {
     for (const entry of loadStashedHooks(home).filter(({ id }) => hooks.some((hook) => hook.id === id)).reverse()) {
       try {
-        next = putHookBack(entry, next);
+        const restored = putHookBack(entry, next);
+        assertGrokDisabledHooksUnshifted(homes, entry.sourceFile, next, restored.text, true, restored.mutation);
+        next = restored.text;
         entries.push(entry);
       } catch (error) {
         refuse(entry.id, error);
@@ -3193,18 +3294,12 @@ function stashSwitchOf(home: string, place: string, text: string | null, hooks: 
         if (same) throw new PackdeckError(`it is the same entry of ${place} as ${same}; name only one of them`);
         taken.set(at(hook), hook.id);
         const out = takeHookOut(hook, place, next ?? "");
+        assertGrokDisabledHooksUnshifted(homes, hook.sourceFile, next, out.text, false, out.mutation);
         next = out.text;
         entries.push(out.entry);
       } catch (error) {
         refuse(hook.id, error);
       }
-    }
-  }
-  if (entries.length > 0) {
-    try {
-      assertGrokDisabledHooksUnshifted(homes, hooks[0].sourceFile, text, next, enabled);
-    } catch (error) {
-      for (const entry of entries) refuse(entry.id, error);
     }
   }
   return { sourceFile: hooks[0].sourceFile, place, text: [text, next], entries, enabled };
