@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
-import { markAgentPluginDuplicates } from "./agents.ts";
+import { markAgentPluginDuplicates, type AgentSwitch } from "./agents.ts";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { liveText } from "./live-text.ts";
