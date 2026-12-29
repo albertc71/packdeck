@@ -320,6 +320,50 @@ test("switching a server off after a line ending in a // comment leaves no trail
   });
 });
 
+test("switching a server off below a // comment keeps trailing text on its own line", (t) => {
+  const { homes, engine } = makeEngine(t);
+  const cursorFile = path.join(homes.cursor!, "mcp.json");
+  const docsId = "cursor:mcp:docs";
+  const docsJson = JSON.stringify(DOCS_ENTRY);
+
+  const cases: Array<[string, string, string, Record<string, unknown>]> = [
+    [
+      "second server with closing brace on same line",
+      `{\n  "mcpServers": {\n    "keep": { "command": "true" },\n    // docs server\n    "docs": ${docsJson} }\n}\n`,
+      `{\n  "mcpServers": {\n    "keep": { "command": "true" }\n    // docs server\n     }\n}\n`,
+      { mcpServers: { keep: { command: "true" } } },
+    ],
+    [
+      "second server with trailing // note on same line",
+      `{\n  "mcpServers": {\n    "keep": { "command": "true" },\n    // docs server\n    "docs": ${docsJson} // docs note\n  }\n}\n`,
+      `{\n  "mcpServers": {\n    "keep": { "command": "true" }\n    // docs server\n     // docs note\n  }\n}\n`,
+      { mcpServers: { keep: { command: "true" } } },
+    ],
+    [
+      "two servers sharing a line below a // comment",
+      `{\n  "mcpServers": {\n    // servers\n    "docs": ${docsJson}, "keep": { "command": "true" }\n  }\n}\n`,
+      `{\n  "mcpServers": {\n    // servers\n     "keep": { "command": "true" }\n  }\n}\n`,
+      { mcpServers: { keep: { command: "true" } } },
+    ],
+    [
+      "only server below a // comment with closing brace on same line",
+      `{\n  "mcpServers": {\n    // docs server\n    "docs": ${docsJson} }\n}\n`,
+      `{\n  "mcpServers": {\n    // docs server\n     }\n}\n`,
+      { mcpServers: {} },
+    ],
+  ];
+
+  for (const [label, start, expectedOff, expectedParsed] of cases) {
+    writeFile(cursorFile, start);
+    assert.equal(engine.toggleMcpServer(docsId, false).changed, true, `${label}: off`);
+    const afterOff = fs.readFileSync(cursorFile, "utf8");
+    assert.equal(afterOff, expectedOff, `${label}: exact text after off`);
+    assert.deepEqual(JSON.parse(afterOff.replace(/\/\/[^\r\n]*/g, "")), expectedParsed, `${label}: parsed after off`);
+    assert.equal(engine.toggleMcpServer(docsId, true).changed, true, `${label}: on`);
+    assert.equal(fs.readFileSync(cursorFile, "utf8"), start, `${label}: exact bytes back after on`);
+  }
+});
+
 test("two stashed servers in one JSON file return together when mcpServers is absent, and toggle off/on cleanly afterward", (t) => {
   const { root, homes, engine } = makeEngine(t);
   const file = path.join(root, ".claude.json");

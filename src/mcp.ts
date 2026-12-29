@@ -1544,6 +1544,21 @@ function removeSpanForProperty(
   object: { open: number; close: number },
   prop: { keyStart: number; valueStart: number; valueEnd: number },
 ): { afterText: string; delta: { start: number; removed: string; replaced: string; valueOffset: number; valueLength: number } } {
+  // Cut the line ending before the property only when nothing but spaces follows the removed span on its line;
+  // otherwise trailing text (a closing brace, another property, or a note) would join a preceding // comment line.
+  const lineCutBefore = (from: number, floor: number, afterRemoved: number): number => {
+    let tail = afterRemoved;
+    while (tail < text.length && (text[tail] === " " || text[tail] === "\t")) tail++;
+    if (tail < text.length && text[tail] !== "\n" && text[tail] !== "\r") return from;
+    let lineStart = from;
+    while (lineStart > floor && (text[lineStart - 1] === " " || text[lineStart - 1] === "\t")) lineStart--;
+    if (lineStart > floor && text[lineStart - 1] === "\n") {
+      let cut = lineStart - 1;
+      if (cut > floor && text[cut - 1] === "\r") cut--;
+      return cut;
+    }
+    return from;
+  };
   let start = prop.keyStart;
   let end = prop.valueEnd;
   const after = skipSpaceAndComments(text, end);
@@ -1557,12 +1572,7 @@ function removeSpanForProperty(
       return { afterText, delta: { start, removed, replaced: keptComment, valueOffset: prop.valueStart - start, valueLength: prop.valueEnd - prop.valueStart } };
     }
     end = after + 1;
-    let lineStart = start;
-    while (lineStart > 0 && (text[lineStart - 1] === " " || text[lineStart - 1] === "\t")) lineStart--;
-    if (lineStart > 0 && text[lineStart - 1] === "\n") {
-      start = lineStart - 1;
-      if (start > 0 && text[start - 1] === "\r") start--;
-    }
+    start = lineCutBefore(start, 0, end);
   } else {
     const props = listPropertiesInObjectJsonc(text, object);
     const index = props.findIndex((item) => item.keyStart === prop.keyStart);
@@ -1571,15 +1581,7 @@ function removeSpanForProperty(
     if (commaAt >= 0 && text[commaAt] === ",") {
       const keptBetween = text.slice(commaAt + 1, prop.keyStart);
       if (keptBetween.includes("//") || keptBetween.includes("/*")) {
-        // Drop the preceding comma and the removed property's own line while keeping any intervening comment intact.
-        let kept = keptBetween;
-        let lineStart = prop.keyStart;
-        while (lineStart > commaAt + 1 && (text[lineStart - 1] === " " || text[lineStart - 1] === "\t")) lineStart--;
-        if (lineStart > commaAt + 1 && text[lineStart - 1] === "\n") {
-          let cutBefore = lineStart - 1;
-          if (cutBefore > commaAt + 1 && text[cutBefore - 1] === "\r") cutBefore--;
-          kept = text.slice(commaAt + 1, cutBefore);
-        }
+        const kept = text.slice(commaAt + 1, lineCutBefore(prop.keyStart, commaAt + 1, prop.valueEnd));
         const removed = text.slice(commaAt, prop.valueEnd);
         const afterText = text.slice(0, commaAt) + kept + text.slice(prop.valueEnd);
         assertValidJsonc(afterText);
@@ -1596,12 +1598,7 @@ function removeSpanForProperty(
       }
       start = commaAt;
     } else {
-      let ls = prop.keyStart;
-      while (ls > 0 && (text[ls - 1] === " " || text[ls - 1] === "\t")) ls--;
-      if (ls > 0 && text[ls - 1] === "\n") {
-        start = ls - 1;
-        if (start > 0 && text[start - 1] === "\r") start--;
-      }
+      start = lineCutBefore(prop.keyStart, 0, prop.valueEnd);
     }
   }
   const removed = text.slice(start, end);
