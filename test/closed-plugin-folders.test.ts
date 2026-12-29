@@ -287,7 +287,7 @@ test("packdeck dedupe and packdeck hooks name a closed plugins folder in plain w
     assert.ok(stdout.includes(`${at(folder)} could not be read (EACCES)`), `dedupe beside ${folder}`);
   });
   // Its manifest tells which hooks Codex runs from its copy, and which skills Claude Code reads hooks from.
-  for (const folder of [CODEX, `${CODEX}/0.0.0`, `${CODEX}/0.0.0/.codex-plugin`, `${OWN}/.claude-plugin`]) closed([at(folder)], () => {
+  for (const folder of [CODEX, `${CODEX}/0.0.0`, ...ABOVE_CODEX, ABOVE_ANTIGRAVITY, `${CODEX}/0.0.0/.codex-plugin`, `${OWN}/.claude-plugin`]) closed([at(folder)], () => {
     const list = packdeck("hooks", "--json");
     assert.deepEqual({ status: list.status, stderr: list.stderr, ids: ids(list.stdout) }, { status: 0, stderr: `Packdeck could not open ${at(folder)} (EACCES), so this list may not show which agents load a pack's hook from there.\n`, ids: ids(everyHook.stdout) }, `hooks --json beside ${folder}`);
   });
