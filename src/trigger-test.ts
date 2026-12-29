@@ -3,7 +3,7 @@ import { readHead } from "./blind-spots.ts";
 import { tokens } from "./doctor.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
-import { CODEX_OMITS_DESCRIPTIONS, readClaudeOverrides } from "./harness-state.ts";
+import { CODEX_OMITS_DESCRIPTIONS, codexPluginSkillName, readClaudeOverrides } from "./harness-state.ts";
 import { computeLoadout, entryTextFile, type LoadoutEntry } from "./loadout.ts";
 import { insideSource } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
@@ -13,7 +13,10 @@ import type { HarnessId, Homes } from "./types.ts";
 // skill metadata the agent shows its model (names and locations for Codex by default, unless its settings enable descriptions).
 
 export interface TriggerSkill {
+  // As the agent lists it, such as pd-release:changelog for a profile's skill in Codex.
   name: string;
+  // The part of the name that is compared, when not all of it says what the skill is for.
+  comparedName?: string;
   description: string;
   // Extra location words the agent shows its model beside the name (for Codex, the skill's folder path under its skill root).
   location?: string;
@@ -99,7 +102,7 @@ function calledAt(request: string, call: string | null): number {
 export function routeRequest(request: string, skills: readonly TriggerSkill[]): TriggerRoute {
   const automatic = skills.filter((skill) => skill.automatic);
   const wanted = stems(request);
-  const documents = automatic.map((skill) => ({ skill, words: stems(`${skill.name} ${skill.location ?? ""} ${skill.description}`) }));
+  const documents = automatic.map((skill) => ({ skill, words: stems(`${skill.comparedName ?? skill.name} ${skill.location ?? ""} ${skill.description}`) }));
   const frequency = new Map<string, number>();
   for (const { words } of documents) for (const word of words.keys()) frequency.set(word, (frequency.get(word) ?? 0) + 1);
   const weight = (word: string): number => Math.log(1 + documents.length / (frequency.get(word) ?? 1));
@@ -128,8 +131,8 @@ export function routeRequest(request: string, skills: readonly TriggerSkill[]): 
 export interface ExpectationInput {
   display: string;
   route: Pick<TriggerRoute, "outcome" | "skills">;
-  // Null when the agent has no skill of that name; otherwise whether it can pick it, and why not.
-  has: { loaded: boolean; automatic: boolean; call: string | null; detail?: string } | null;
+  // Null when the agent has no skill of that name; otherwise the names it lists it by, whether it can pick it, and why not.
+  has: { loaded: boolean; names: string[]; automatic: boolean; call: string | null; detail?: string } | null;
   // Skills or skill folders this agent reads that could not be read, or were found empty, so what it would pick is not known.
   unread: string[];
   emptied?: string[];
@@ -162,7 +165,7 @@ export function judgeExpectation(skill: string, agents: readonly ExpectationInpu
       continue;
     }
     loaded++;
-    if (route.outcome === "routed" && sameName(route.skills[0], skill)) continue;
+    if (route.outcome !== "none" && route.skills.every((picked) => has.names.some((name) => sameName(name, picked)))) continue;
     missed++;
     if (!has.automatic) reasons.push(`${display} may not pick ${skill} by itself${has.call ? `, only when you type ${has.call}` : ""}`);
     else if (route.outcome === "none") reasons.push(`${display} matches no skill`);
@@ -210,12 +213,19 @@ function codexSkillLocation(entry: LoadoutEntry, rootPaths: Map<string, string>)
   return rel && rel !== "." && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : "";
 }
 
+// Codex puts the profile's plugin name first. Every such name starts pd-, which tells no skill from another.
+function namesOf(harness: HarnessId, entry: LoadoutEntry): { name: string; comparedName?: string } {
+  if (harness !== "codex" || entry.profileName === undefined) return { name: entry.name };
+  const name = codexPluginSkillName(entry.profileName, entry.name);
+  return { name, comparedName: name.slice("pd-".length) };
+}
+
 function readSkill(
   harness: HarnessId,
   folder: string,
   file: string,
   name: string,
-  options: { override?: unknown; omitDescriptions?: boolean; location?: string } = {},
+  options: { override?: unknown; omitDescriptions?: boolean; location?: string; comparedName?: string } = {},
 ): (TriggerSkill & { undescribed: boolean }) | null {
   const text = readHead(file, SKILL_MD_BYTES);
   if (text === null) return null;
@@ -238,6 +248,7 @@ function readSkill(
   const omitDescriptions = options.override === "name-only" || Boolean(options.omitDescriptions);
   return {
     name,
+    ...(options.comparedName ? { comparedName: options.comparedName } : {}),
     description: omitDescriptions ? "" : described.filter(Boolean).join(" "),
     ...(options.location ? { location: options.location } : {}),
     automatic: !typedOnly && options.override !== "user-invocable-only",
@@ -265,6 +276,9 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     if (options.agent !== undefined && agent.harness !== options.agent) continue;
     const entries = agent.entries.filter((entry) => entry.kind === "skill");
     const skills: TriggerSkill[] = [];
+    // A person may ask for the skill by its own name or by the one the agent lists.
+    const isExpected = (entry: LoadoutEntry): boolean => options.expect !== undefined && [entry.name, namesOf(agent.harness, entry).name].some((name) => sameName(name, options.expect!));
+    const loaded: TriggerSkill[] = [];
     // A listed skill whose file failed is named by itself, also when it is not active: the name that decided so may be out of date.
     const listed = new Map(entries.map((entry) => [entryTextFile(entry), entry.sourceLabel]));
     const failed = agent.folderClosed
@@ -275,20 +289,23 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     if (agent.harness === "codex" && loadout.warnings.some(({ path: at }) => at === path.join(homes.codex, "config.toml"))) unread.add("config.toml");
     for (const entry of entries) {
       if (!entry.activeOnSession) continue;
-      const skill = readSkill(agent.harness, entry.sourcePath, entryTextFile(entry), entry.name, {
+      const { name, comparedName } = namesOf(agent.harness, entry);
+      const skill = readSkill(agent.harness, entry.sourcePath, entryTextFile(entry), name, {
+        comparedName,
         override: agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined,
         omitDescriptions: agent.descriptionsOmitted,
         location: agent.harness === "codex" ? codexSkillLocation(entry, rootPaths) : undefined,
       });
       if (skill) {
         skills.push(skill);
+        if (isExpected(entry)) loaded.push(skill);
         if (skill.undescribed) {
           const basis = skill.description ? "its other words" : skill.location ? "its name and location" : "its name";
-          warnings.add(`${entry.sourceLabel} has no description that reads as YAML text, so ${entry.name} was compared by ${basis} only`);
+          warnings.add(`${entry.sourceLabel} has no description that reads as YAML text, so ${name} was compared by ${basis} only`);
         }
       } else {
         unread.add(entry.sourceLabel);
-        warnings.add(`${entry.sourceLabel} could not be read, so ${entry.name} was not compared`);
+        warnings.add(`${entry.sourceLabel} could not be read, so ${name} was not compared`);
       }
     }
     const route = routeRequest(request, skills);
@@ -304,15 +321,14 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
       });
     }
     if (options.expect === undefined) continue;
-    const loaded = skills.filter((skill) => sameName(skill.name, options.expect!));
-    const away = entries.find((entry) => sameName(entry.name, options.expect!));
+    const away = entries.find(isExpected);
     expectation.push({
       display: agent.display,
       route,
       ...missing,
       has: loaded.length > 0
-        ? { loaded: true, automatic: loaded.some((skill) => skill.automatic), call: loaded.find((skill) => skill.call)?.call ?? null }
-        : away ? { loaded: false, automatic: false, call: null, detail: away.statusDetail ?? away.resolution } : null,
+        ? { loaded: true, names: loaded.map((skill) => skill.name), automatic: loaded.some((skill) => skill.automatic), call: loaded.find((skill) => skill.call)?.call ?? null }
+        : away ? { loaded: false, names: [], automatic: false, call: null, detail: away.statusDetail ?? away.resolution } : null,
     });
   }
   return {

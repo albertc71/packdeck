@@ -8,6 +8,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { agentName } from "../src/harness-registry.ts";
 import { computeTriggerTest, judgeExpectation, routeRequest, type ExpectationInput, type TriggerReport, type TriggerSkill } from "../src/trigger-test.ts";
+import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { agentFolders, emptied } from "./agent-folders.ts";
 
@@ -117,6 +118,50 @@ test("Codex compares names and relative locations by default, and includes descr
 
   const onJson = JSON.parse(run(home, ["test", "please draft the release notes", "--agent", "codex", "--json"]).stdout) as TriggerReport;
   assert.equal(onJson.agents[0].descriptionsOmitted, undefined);
+});
+
+// README, Testing which skill an agent picks: the names each agent shows its model. Codex lists a profile's skill as
+// pd-<profile>:<name>, and only $ with that whole name calls it.
+test("a profile's skill is compared, called and expected in Codex under the name Codex lists, and in Claude Code under its own", (t) => {
+  const home = scratch(t);
+  for (const dir of [".claude", ".codex"]) fs.mkdirSync(path.join(home, dir));
+  skill(home, "kit", "changelog", CHANGELOG);
+  skill(home, "kit", "notes", "Keep notes");
+  skill(home, ".codex", "code-review", CODE_REVIEW);
+  const homes = defaultHomes(home);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  const pack = engine.add(path.join(home, "kit"), []).id;
+  for (const name of ["Release", "Daily"]) {
+    engine.createProfile(name);
+    engine.addToProfile(name, pack);
+  }
+  engine.on("Release");
+  const route = (request: string, options: { agent?: string; expect?: string } = { agent: "codex" }) => {
+    const { agents, expected } = computeTriggerTest(homes, homes.packdeck, request, options);
+    return { ...Object.fromEntries(agents.map(({ harness, skills, named }) => [harness, [...skills, ...(named ? ["(named)"] : [])]])), ...(expected ? { passed: expected.passed, reasons: expected.reasons } : {}) };
+  };
+
+  assert.deepEqual(route("write the changelog"), { codex: ["pd-release:changelog"] });
+  assert.deepEqual(route("use $pd-release:changelog"), { codex: ["pd-release:changelog", "(named)"] });
+  assert.deepEqual(route("use $changelog"), { codex: ["pd-release:changelog"] });
+  assert.deepEqual(route("$notes then $changelog"), { codex: ["pd-release:changelog", "pd-release:notes"] });
+  assert.deepEqual(route("cut the release"), { codex: ["pd-release:changelog", "pd-release:notes"] }, "the profile's name counts");
+  assert.deepEqual(route("explain pd"), { codex: [] }, "what every profile's name starts with does not");
+  assert.deepEqual(route("review the code"), { codex: ["code-review"] });
+
+  for (const expect of ["changelog", "pd-release:changelog", "PD-Release:Changelog"]) {
+    assert.deepEqual(route("write the changelog", { agent: "codex", expect }), { codex: ["pd-release:changelog"], passed: true, reasons: [] });
+  }
+  assert.deepEqual(route("write the changelog", { expect: "changelog" }), { claude: ["changelog"], codex: ["pd-release:changelog"], passed: true, reasons: [] });
+  assert.deepEqual(route("write the changelog", { agent: "codex", expect: "notes" }), { codex: ["pd-release:changelog"], passed: false, reasons: ["Codex picks pd-release:changelog"] });
+  assert.deepEqual(route("write the changelog", { agent: "claude", expect: "pd-release:changelog" }), { claude: ["changelog"], passed: false, reasons: ["no agent checked has a skill named pd-release:changelog"] });
+
+  // Codex lists the skill once for each profile that is on. Either copy is the skill a bare name asks for.
+  engine.on("Daily");
+  const both = ["pd-daily:changelog", "pd-release:changelog"];
+  assert.deepEqual(route("write the changelog", { agent: "codex", expect: "changelog" }), { codex: both, passed: true, reasons: [] });
+  assert.deepEqual(route("write the changelog", { agent: "codex", expect: "pd-daily:changelog" }), { codex: both, passed: false, reasons: [`Codex cannot tell apart ${both.join(", ")}`] });
+  assert.deepEqual(route("write the daily changelog", { agent: "codex", expect: "pd-daily:changelog" }), { codex: ["pd-daily:changelog"], passed: true, reasons: [] });
 });
 
 test("Codex skips the unreadable-YAML description warning while descriptions are omitted, and warns once enabled", (t) => {
@@ -389,16 +434,21 @@ test("rule: the route is the same in whatever order the skills come", () => {
 // Rule: --expect passes exactly when at least one agent loads the skill and every agent that loads it routes the
 // request to it alone, with all its skills read. Bounded check: every mix of these states over one, two and three agents.
 test("rule: --expect passes only when every agent that loads the skill routes to it alone", () => {
-  const loads = { loaded: true, automatic: true, call: "/release-notes" };
+  const loads = { loaded: true, names: ["release-notes"], automatic: true, call: "/release-notes" };
+  const twice = { loaded: true, names: ["pd-daily:release-notes", "pd-work:release-notes"], automatic: true, call: "$pd-daily:release-notes" };
   const states: { counts: "ignored" | "right" | "wrong"; unread?: string[]; route: ExpectationInput["route"]; has: ExpectationInput["has"] }[] = [
     { counts: "ignored", route: { outcome: "routed", skills: ["code-review"] }, has: null },
-    { counts: "ignored", route: { outcome: "none", skills: [] }, has: { loaded: false, automatic: false, call: null, detail: "Switched off in Packdeck" } },
+    { counts: "ignored", route: { outcome: "none", skills: [] }, has: { loaded: false, names: [], automatic: false, call: null, detail: "Switched off in Packdeck" } },
     { counts: "right", route: { outcome: "routed", skills: ["Release-Notes"] }, has: loads },
-    { counts: "right", route: { outcome: "routed", skills: ["release-notes"] }, has: { loaded: true, automatic: false, call: "/release-notes" } },
+    { counts: "right", route: { outcome: "routed", skills: ["release-notes"] }, has: { ...loads, automatic: false } },
+    { counts: "right", route: { outcome: "routed", skills: ["pd-work:release-notes"] }, has: twice },
+    { counts: "right", route: { outcome: "tied", skills: ["pd-daily:release-notes", "pd-work:release-notes"] }, has: twice },
+    { counts: "wrong", route: { outcome: "tied", skills: ["pd-daily:release-notes", "ship"] }, has: twice },
+    { counts: "wrong", route: { outcome: "routed", skills: ["release-notes"] }, has: twice },
     { counts: "wrong", route: { outcome: "routed", skills: ["code-review"] }, has: loads },
     { counts: "wrong", route: { outcome: "tied", skills: ["release-notes", "ship"] }, has: loads },
     { counts: "wrong", route: { outcome: "none", skills: [] }, has: loads },
-    { counts: "wrong", route: { outcome: "none", skills: [] }, has: { loaded: true, automatic: false, call: "/release-notes" } },
+    { counts: "wrong", route: { outcome: "none", skills: [] }, has: { ...loads, automatic: false } },
     { counts: "wrong", route: { outcome: "none", skills: [] }, has: null, unread: ["the claude skill folder"] },
     { counts: "wrong", route: { outcome: "routed", skills: ["release-notes"] }, has: loads, unread: ["claude/ship"] },
   ];
@@ -414,5 +464,5 @@ test("rule: --expect passes only when every agent that loads the skill routes to
     if (agents.length < 3) for (const state of states) check([...agents, state]);
   };
   check([]);
-  assert.equal(checked, 10 + 100 + 1000);
+  assert.equal(checked, 14 + 14 ** 2 + 14 ** 3);
 });
