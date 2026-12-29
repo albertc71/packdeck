@@ -84,16 +84,18 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
   putSettings(true);
   writeJson(path.join(dir, "codex/hooks.json"), { hooks: { ...declared(commands), ...bash } });
   const run = group("echo review", "run_command");
-  writeJson(path.join(dir, ".agents/hooks.json"), { hooks: { PreToolUse: [run, run] } });
+  writeJson(path.join(dir, "gemini/hooks.json"), { hooks: { PreToolUse: [run, run] } });
   button("Refresh").click();
   const list = requests["packdeck.hooks.list"]({});
   const other = list.find((hook) => hook.packId === "other")!;
   await inspect(other.id, "warning", "Work omitted this hook but Home still loads it");
-  await inspect(list.find((hook) => hook.rootId === "agents")!.id, "warning", "only Antigravity reads run_command as Bash, not Codex");
+  const packBash = list.find((hook) => hook.matcher === "Bash" && hook.sourceKind === "library")!;
+  const personal = list.find((hook) => hook.rootId === "gemini" && hook.matcher === "run_command")!;
+  assert.ok(personal.duplicateStatus.hookIds?.includes(packBash.id));
+  await inspect(personal.id, "warning", "only Antigravity reads run_command as Bash, not Codex");
   await check("profile on");
   requests["packdeck.dedupe"]({ fix: true });
   button("Refresh").click();
-  const packBash = list.find((hook) => hook.matcher === "Bash" && hook.sourceKind === "library")!;
   await until("the pack no longer duplicates Bash in Codex", () => doc.querySelector(`.hook-card[data-hook-id="${packBash.id}"]`)?.textContent?.includes("Duplicate, not loaded"));
   await check("regenerated");
 
@@ -206,29 +208,51 @@ test("Deduplicate retries the old Codex copy beside both settings and profile du
   assert.deepEqual(before, roots.map((id) => [id, "active-duplicate", ["pd-work"], true]));
 });
 
-// A skill's approved front-matter hook stays in the plugin, even though the plan lists no separate start for it.
-test("Deduplicate cannot remove an approved skill hook beside a Claude Code setting", (t) => {
+// The README's skill hook rule: offer a rebuild only when it drops a repeat, even if another skill keeps the same hook.
+test("Deduplicate follows whether the next plugin keeps an approved skill hook", (t) => {
   const root = scratchFolder(t, "packdeck-hook-skill-");
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.claude, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   const pack = path.join(root, "release");
   writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "release", version: "1.0.0" });
-  const skill = path.join(pack, "skills/ship");
-  fs.mkdirSync(skill, { recursive: true });
-  fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: ship\ndescription: Ships a release.\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: echo audit\n---\nShip it.\n");
+  const skills = ["ship", "tag"];
+  for (const name of skills) {
+    const skill = path.join(pack, "skills", name);
+    fs.mkdirSync(skill, { recursive: true });
+    fs.writeFileSync(path.join(skill, "SKILL.md"), `---\nname: ${name}\ndescription: Ships a release.\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: echo audit\n---\nShip it.\n`);
+  }
   const { id } = engine.add(pack);
-  const hook = engine.hooks({ sourceKind: "library" })[0]!;
-  engine.allowPart(hook.id, hook.approvalHash!);
+  for (const hook of engine.hooks({ sourceKind: "library" })) engine.allowPart(hook.id, hook.approvalHash!);
   engine.createProfile("Work");
   engine.addToProfile("Work", id);
   engine.on("Work");
   edit(path.join(homes.claude, "settings.json"), (settings) => { settings.hooks = { Stop: [{ hooks: [{ type: "command", command: "echo audit" }] }] }; });
-  const rows = () => createPanelRequests(engine)["packdeck.snapshot"]().hooks.map((row) => [row.duplicateStatus.status, Boolean(row.canDeduplicate)]);
-  const retained = [["active-duplicate", false], ["active-duplicate", false]];
+  const panel = createPanelRequests(engine);
+  const rows = () => panel["packdeck.snapshot"]().hooks.filter((row) => row.duplicateStatus.status === "active-duplicate")
+    .map((row) => [row.relativePath, Boolean(row.canDeduplicate)]).sort();
+  const retained = [["settings.json", false], ["skills/ship/SKILL.md", false], ["skills/tag/SKILL.md", false]];
   assert.deepEqual(rows(), retained);
   engine.dedupe({ fix: true });
   assert.deepEqual(rows(), retained);
+
+  // A profile edited since the last switch can still deliver both skills but no longer their hooks.
+  const file = path.join(homes.packdeck, "profiles.json");
+  const [work] = JSON.parse(fs.readFileSync(file, "utf8"));
+  writeJson(file, [{ ...work, members: skills.map((skillName) => ({ packId: id, skillName })) }]);
+  assert.deepEqual(rows()[0], ["settings.json", true], "skills without the whole pack");
+  engine.dedupe({ fix: true });
+  assert.deepEqual(rows(), []);
+  writeJson(file, [work]);
+  engine.dedupe({ fix: true });
+  assert.deepEqual(rows(), retained);
+
+  for (const [i, name] of skills.entries()) {
+    fs.cpSync(path.join(pack, "skills", name), path.join(homes.claude, "skills", name), { recursive: true });
+    assert.deepEqual(rows()[0], ["settings.json", true], `personal skill: ${name}`);
+    engine.dedupe({ fix: true });
+    assert.deepEqual(rows(), i === 0 ? [["settings.json", false], ["skills/tag/SKILL.md", false]] : []);
+  }
 });
 
 // The README's Codex retry still helps when the replacement pack stands by beside a direct start.
