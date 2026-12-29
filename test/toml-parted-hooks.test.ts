@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
-import { hookReads } from "../src/hooks.ts";
+import { hookReads, loadStashedHooks } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import * as tomlEdit from "../src/toml-edit.ts";
@@ -57,6 +57,7 @@ function* interleavings<T>(streams: readonly (readonly T[])[]): Generator<T[]> {
 // For every TOML hook file interleaving two event group sequences (PreToolUse with two groups and sibling hooks,
 // PostToolUse with one group and hook) with an unrelated table, each nested hook keeps the matcher, enforced flag,
 // groupIndex, hookIndex, and group-key map of the most recent [[hooks.<Event>]] group for its event.
+// Only groups whose header and children form one uninterrupted run can be removed safely.
 test("bounded check: parseTomlHooks preserves group matcher, enforced, indices, and grouped keys across all 168 interleavings of two events and an unrelated table", () => {
   const preStream = [
     '[[hooks.PreToolUse]]\nmatcher = "Bash"\nenforced = true\n',
@@ -82,6 +83,11 @@ test("bounded check: parseTomlHooks preserves group matcher, enforced, indices, 
   for (const sequence of interleavings([preStream, postStream, unrelatedStream])) {
     count += 1;
     const text = sequence.join("\n");
+    const contiguous = new Map([
+      ["Bash", sequence.indexOf(preStream[2]) === sequence.indexOf(preStream[0]) + 2],
+      ["Edit", sequence.indexOf(preStream[4]) === sequence.indexOf(preStream[3]) + 1],
+      ["Write", sequence.indexOf(postStream[1]) === sequence.indexOf(postStream[0]) + 1],
+    ]);
     const parsed = parseTomlHooks(text);
     assert.equal(parsed.length, 4, `case #${count}`);
     for (const [cmd, want] of expected) {
@@ -98,6 +104,7 @@ test("bounded check: parseTomlHooks preserves group matcher, enforced, indices, 
         want,
         `${cmd} in case #${count}`,
       );
+      assert.equal(actual.canSpliceBlock, contiguous.get(want.matcher), `splice safety for ${cmd} in case #${count}`);
       assert.ok(actual.grouped, `grouped missing for ${cmd} in case #${count}`);
       assert.equal(actual.grouped.group.get("matcher"), want.matcher, `grouped.group matcher for ${cmd} in case #${count}`);
       assert.equal(actual.grouped.hook.get("command"), cmd, `grouped.hook command for ${cmd} in case #${count}`);
@@ -171,11 +178,11 @@ test("bounded check: subtables under hooks.<Event> and hooks.<Event>.hooks bind 
   assert.equal(cases, 9 + 7 + 7);
 });
 
-test("Grok Build parted config.toml hooks keep their IDs and toggle only their own disabled-hooks line", (t) => {
+test("Grok Build parted config.toml hooks keep their IDs but only a contiguous group can be stashed and restored", (t) => {
   const { homes, engine } = openEnv(t);
   const configFile = path.join(homes.grok, "config.toml");
   const disabledFile = path.join(homes.grok, "disabled-hooks");
-  const savedDisabled = "# personal choices\nconfig.toml:PreToolUse[0].hooks[1]\n";
+  const savedDisabled = "# personal choices\nuser:pre_tool_use[0].hooks[1]\n";
   write(disabledFile, savedDisabled);
 
   const a = '[[hooks.PreToolUse]]\nmatcher = "Bash"\n';
@@ -187,22 +194,15 @@ test("Grok Build parted config.toml hooks keep their IDs and toggle only their o
   const ph = '[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "npm run lint"\n';
 
   const adjacentText = [a, h1, h2, b, h3, pg, ph, "[ui]\n", "[tui]\n"].join("\n");
-  const apartText = [a, "[ui]\n", h1, pg, h2, b, ph, "[tui]\n", h3].join("\n");
+  const parted = [a, "[ui]\n", h1, pg, h2, ph, "[tui]\n", ""].join("\n");
+  const apartText = parted + [b, h3].join("\n");
 
-  const summary = () =>
-    engine
-      .hooks({ harness: "grok" })
-      .map(({ id, event, matcher, groupIndex, hookIndex, command, states, sha256 }) => ({
-        id,
-        event,
-        matcher,
-        groupIndex,
-        hookIndex,
-        command,
-        states,
-        sha256,
-      }))
-      .sort((x, y) => (x.command ?? "").localeCompare(y.command ?? ""));
+  // Moving tables changes whether a group can be spliced, not its identity or which command is off.
+  const summary = () => engine.hooks({ harness: "grok" })
+    .map(({ id, event, matcher, groupIndex, hookIndex, command, states, sha256 }) => ({
+      id, event, matcher, groupIndex, hookIndex, command, status: states[0].status, sha256,
+    }))
+    .sort((x, y) => (x.command ?? "").localeCompare(y.command ?? ""));
 
   write(configFile, adjacentText);
   const adjacent = summary();
@@ -211,30 +211,33 @@ test("Grok Build parted config.toml hooks keep their IDs and toggle only their o
   assert.deepEqual(apart, adjacent);
   assert.equal(new Set(apart.map((row) => row.id)).size, 4);
   assert.deepEqual(
-    apart.map((row) => [row.command, row.id, row.matcher, row.states[0].status]),
+    apart.map((row) => [row.command, row.matcher, row.groupIndex, row.hookIndex, row.status]),
     [
-      ["npm run audit", "grok:config.toml:PreToolUse[0].hooks[0]", "Bash", "on"],
-      ["npm run check", "grok:config.toml:PreToolUse[1].hooks[0]", "Edit", "on"],
-      ["npm run lint", "grok:config.toml:PostToolUse[0].hooks[0]", "Write", "on"],
-      ["npm run test", "grok:config.toml:PreToolUse[0].hooks[1]", "Bash", "off-external"],
+      ["npm run audit", "Bash", 0, 0, "on"],
+      ["npm run check", "Edit", 1, 0, "on"],
+      ["npm run lint", "Write", 0, 0, "on"],
+      ["npm run test", "Bash", 0, 1, "off-external"],
     ],
   );
 
-  engine.toggleHook("grok:config.toml:PreToolUse[0].hooks[0]", false);
-  assert.equal(fs.readFileSync(disabledFile, "utf8"), `${savedDisabled}config.toml:PreToolUse[0].hooks[0]\n`);
+  const [audit, check] = apart;
+  assert.equal(engine.readHook(audit.id).content, apartText);
+  assert.throws(() => engine.toggleHook(audit.id, false), /cannot splice safely/);
   assert.equal(fs.readFileSync(configFile, "utf8"), apartText);
-  const afterOff = summary();
-  assert.equal(afterOff.find((r) => r.id === "grok:config.toml:PreToolUse[0].hooks[0]")!.states[0].status, "off-packdeck");
-  assert.equal(afterOff.find((r) => r.id === "grok:config.toml:PreToolUse[0].hooks[1]")!.states[0].status, "off-external");
-  assert.equal(afterOff.find((r) => r.id === "grok:config.toml:PreToolUse[1].hooks[0]")!.states[0].status, "on");
-  assert.equal(afterOff.find((r) => r.id === "grok:config.toml:PostToolUse[0].hooks[0]")!.states[0].status, "on");
-
-  engine.toggleHook("grok:config.toml:PreToolUse[0].hooks[0]", true);
   assert.equal(fs.readFileSync(disabledFile, "utf8"), savedDisabled);
-  assert.equal(fs.readFileSync(configFile, "utf8"), apartText);
+  assert.deepEqual(loadStashedHooks(homes.packdeck), []);
   assert.deepEqual(summary(), apart);
-  // Grok Build readHook keeps returning the full config.toml; declaration slicing is scoped to Codex config.toml.
-  assert.equal(engine.readHook("grok:config.toml:PreToolUse[0].hooks[0]").content, apartText);
+
+  engine.toggleHook(check.id, false);
+  assert.equal(fs.readFileSync(configFile, "utf8"), parted);
+  assert.equal(fs.readFileSync(disabledFile, "utf8"), savedDisabled);
+  assert.deepEqual(loadStashedHooks(homes.packdeck).map((entry) => entry.id), [check.id]);
+  assert.deepEqual(summary().filter((row) => row.id !== check.id), apart.filter((row) => row.id !== check.id));
+  engine.toggleHook(check.id, true);
+  assert.equal(fs.readFileSync(configFile, "utf8"), apartText);
+  assert.equal(fs.readFileSync(disabledFile, "utf8"), savedDisabled);
+  assert.deepEqual(loadStashedHooks(homes.packdeck), []);
+  assert.deepEqual(summary(), apart);
 });
 
 test("Grok Build parted direct-script hook stands by for its true matcher and stays plain when its group has an env subtable", { skip: process.platform === "win32" && "direct shebang standby is POSIX-only" }, (t) => {
@@ -468,7 +471,7 @@ test("bounded check: Codex config.toml [[hooks.<Event>]] hooks stay read-only, i
   assert.equal(typeof tomlEdit.extractTomlHookDeclaration, "function");
   const stale = tomlEdit.extractTomlHookDeclaration(
     '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run different"\n',
-    { event: "PreToolUse", groupIndex: 0, hookIndex: 0, command: "npm run original", styles: ["grok-event-table"] },
+    { event: "PreToolUse", groupIndex: 0, hookIndex: 0, command: "npm run original" },
   );
   assert.equal(stale, null);
 });
