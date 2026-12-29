@@ -1432,7 +1432,7 @@ test("the sidebar counts no staged set while the library is unread", async (t) =
   dom.window.dispatchEvent(new dom.window.Event("focus"));
   await until("the staged set is read", () => reads > before);
   for (let turn = 0; turn < 5; turn++) await tick();
-  assert.equal(doc.querySelector('[data-testid="needs-count"]'), null);
+  assert.equal(doc.querySelector('[data-testid="needs-count"]')?.textContent, undefined, "an unread library does not show a Needs you count");
 
   unread = false;
   button("Try again").click();
