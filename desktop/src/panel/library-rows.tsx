@@ -157,7 +157,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const place = { [ITEM_ATTRIBUTE[entry.kind]]: entry.key, "data-item": entry.key, "aria-setsize": size, "aria-posinset": position }
   return tile ? (
     <div role="listitem" {...place} style={{ height: tileHeight(details, entry.kind) }}
-      className={`group/item relative flex min-w-0 flex-col rounded-xl bg-muted p-3.5 ${open || selected ? "ring-2 ring-brand-border" : "hover:ring-1 hover:ring-input"}`}>
+      className={`group/item relative flex min-w-0 flex-col rounded-xl bg-muted p-3.5 ${open || selected ? "ring-2 ring-brand-border ring-inset" : "hover:ring-1 hover:ring-input hover:ring-inset"}`}>
       {tick}
       {name}
       <span className="flex min-h-8 min-w-0 items-center gap-2">

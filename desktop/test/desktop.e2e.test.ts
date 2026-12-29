@@ -2882,6 +2882,27 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   await shot(page, "library-calm-panel");
   await panel.getByRole("button", { name: "Close panel" }).click();
   await panel.waitFor({ state: "detached" });
+  // The list cuts off whatever a tile draws past its edge, so the open tile's outline is read from the drawn picture:
+  // along a line across each side, 4 px out to 8 px in, its color must show.
+  await view(page, "Tiles");
+  await openItem(page, rows.first());
+  await page.getByRole("heading", { level: 1, name: "Library" }).hover();
+  await settled(page);
+  const tile = (await rows.first().boundingBox())!;
+  const picture = await page.screenshot({ clip: { x: tile.x - 4, y: tile.y - 4, width: tile.width + 8, height: tile.height + 8 }, scale: "css" });
+  const drawn = await page.evaluate(async (png) => {
+    const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(png), (letter) => letter.charCodeAt(0))]));
+    const { width, height } = bitmap, context = new OffscreenCanvas(width, height).getContext("2d")!;
+    context.drawImage(bitmap, 0, 0);
+    const line = (at: (step: number) => [number, number]) => Array.from({ length: 12 }, (_, step) => [...context.getImageData(...at(step), 1, 1).data].join(" "));
+    const [middle, side] = [Math.floor(width / 2), Math.floor(height / 2)];
+    return { left: line((step) => [step, side]), right: line((step) => [width - 1 - step, side]), top: line((step) => [middle, step]), bottom: line((step) => [middle, height - 1 - step]) };
+  }, picture.toString("base64"));
+  const outline = drawn.left.find((color) => color !== drawn.left[0] && color !== drawn.left.at(-1));
+  assert.ok(outline, `the open tile has an outline: ${drawn.left}`);
+  assert.deepEqual(Object.entries(drawn).filter(([, colors]) => !colors.includes(outline)).map(([name]) => name), [], "no side of the open tile's outline is cut off");
+  await closeInspector(page);
+  await view(page, "List");
   await page.setViewportSize({ width: 760, height: 760 });
   await limits("at 760 px");
   await view(page, "Filter by tag");
