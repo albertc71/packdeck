@@ -69,7 +69,7 @@ export function rebuildReads(
     path.join(homes.packdeck, "drafts"),
     path.join(homes.packdeck, "staged-sets"),
     ...homes.skillRoots.map((root) => root.path),
-    ...[at.codex, at.gemini, at.grok, at.copilot, at.kimi, at.kimiCode, at.cursor, at.agents, at.opencode].map((home) => path.join(home, "hooks")),
+    ...[at.codex, at.grok, at.copilot, at.kimi, at.kimiCode, at.cursor, at.agents, at.opencode].map((home) => path.join(home, "hooks")),
     ...[at.claude, at.codex, at.gemini, at.grok, at.pi, at.copilot, at.kimi, at.kimiCode, at.cursor, at.agents, at.opencode].map((home) => path.join(home, "agents")),
     path.join(at.opencode, "agent"),
     path.join(at.grok, "personas"),

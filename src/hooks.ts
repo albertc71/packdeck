@@ -2583,18 +2583,8 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
+  // Antigravity does not discover hooks in the sibling hooks/ directory.
   scanAntigravityHooksJson(path.join(homes.gemini, "hooks.json"), homes.gemini, state, seenIds, reservedIds, records);
-  scanStandaloneHookDirectory(path.join(homes.gemini, "hooks"), {
-    rootId: "gemini",
-    packId: "installed:gemini",
-    harnesses: ["antigravity"],
-    relativeBase: homes.gemini,
-    state,
-    seenIds,
-    reservedIds,
-    records,
-    unopened,
-  });
 
   if (wantsReaders) scanPiExtensions(resolved.pi, state, records, unopened);
 
