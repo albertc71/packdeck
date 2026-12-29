@@ -234,7 +234,7 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
 const MAX_COMMANDS_RECORD_BYTES = 8 * 1024 * 1024;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 // Every place a published command's skill can have, which says by its folder which agents load it.
-const COMMAND_SKILL_FILE_RE = /^(?:command|codex|antigravity)-skills\/[^/]+\/SKILL\.md$/;
+const COMMAND_SKILL_FILE_RE = /^(?:command|codex|antigravity)-skills\/[^/\\]+\/SKILL\.md$/;
 
 interface EmittedCommandRecord {
   id: string;
@@ -361,12 +361,13 @@ export interface CodexCommandSkill {
 
 // The skills Codex loads for the commands of the profiles that are on. Codex 0.180 lists two for most commands: the one
 // Packdeck publishes, and source-command-<name>, which Codex makes from the same command file when it installs the plugin.
-export function codexCommandSkills(homes: Homes, home: string, unread: LoadoutWarning[]): CodexCommandSkill[] {
-  const skills: CodexCommandSkill[] = [];
-  const add = (scope: LoadoutWarning["scope"], file: string, boundary: string, skill: Omit<CodexCommandSkill, "text">): void => {
+// Each file is read only when its skill is taken, so the texts of a long list are never all in memory.
+export function* codexCommandSkills(homes: Homes, home: string, unread: LoadoutWarning[]): IterableIterator<CodexCommandSkill> {
+  const read = (scope: LoadoutWarning["scope"], file: string, boundary: string, skill: Omit<CodexCommandSkill, "text">): CodexCommandSkill[] => {
     const bytes = safeReadPlainBytes(file, boundary, MAX_COMMAND_BYTES);
-    if (bytes) skills.push({ ...skill, text: bytes.toString("utf8") });
-    else unread.push({ path: file, scope, message: `Could not read SKILL.md, so ${skill.name} is not counted for Codex` });
+    if (bytes) return [{ ...skill, text: bytes.toString("utf8") }];
+    unread.push({ path: file, scope, message: `Could not read SKILL.md, so ${skill.name} is not counted for Codex` });
+    return [];
   };
   const profiles = loadProfiles(home).filter((profile) => profile.on);
   const index = buildEmittedCommandsIndex(home, profiles);
@@ -381,7 +382,7 @@ export function codexCommandSkills(homes: Homes, home: string, unread: LoadoutWa
     for (const { skillFile } of index.byProfile.get(profileName) ?? []) {
       if (!skillFile || skillFile.startsWith("antigravity-skills/")) continue;
       const name = skillFile.split("/")[1];
-      add("library", path.join(pluginDir, skillFile), pluginDir, {
+      yield* read("library", path.join(pluginDir, skillFile), pluginDir, {
         name: codexPluginSkillName(profileName, name),
         sourceLabel: `profile:${profileName} (command)`,
         location: codexPluginSkillFile(homes, home, profileName, name, "command-skills"),
@@ -399,10 +400,9 @@ export function codexCommandSkills(homes: Homes, home: string, unread: LoadoutWa
     for (const entry of folderEntries(made, unopened)) {
       if (!entry.isDirectory()) continue;
       const file = path.join(made, entry.name, "SKILL.md");
-      add("user", file, copy, { name: codexPluginSkillName(profileName, entry.name), sourceLabel: `profile:${profileName} (made by Codex from a command)`, location: file });
+      yield* read("user", file, copy, { name: codexPluginSkillName(profileName, entry.name), sourceLabel: `profile:${profileName} (made by Codex from a command)`, location: file });
     }
   }
-  return skills;
 }
 
 function mayExist(place: string): boolean {

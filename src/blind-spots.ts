@@ -188,16 +188,18 @@ function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillF
 type ListedSkill = Omit<CodexCommandSkill, "text"> & { text: string | null };
 
 // The skills as the agent lists them. Only Codex shows its model a location, and it lists the profiles' commands too.
-function listedSkills(agent: AgentLoadout, homes: Homes, home: string, warnings: LoadoutWarning[]): ListedSkill[] {
+// One text is held at a time, as with codexCommandSkills.
+function* listedSkills(agent: AgentLoadout, homes: Homes, home: string, warnings: LoadoutWarning[]): IterableIterator<ListedSkill> {
   const codex = agent.harness === "codex";
-  const skills = skillEntries(agent).filter((entry) => entry.activeOnSession).map((entry) => {
+  for (const entry of skillEntries(agent)) {
+    if (!entry.activeOnSession) continue;
     const { name, sourceLabel, profileName } = entry;
     const listed = !codex ? { name, location: "" }
       : profileName === undefined ? { name, location: path.join(entry.sourcePath, "SKILL.md") }
       : { name: codexPluginSkillName(profileName, name), location: codexPluginSkillFile(homes, home, profileName, name) };
-    return { ...listed, sourceLabel, text: readHead(entryTextFile(entry), SKILL_MD_BYTES) };
-  });
-  return codex ? [...skills, ...codexCommandSkills(homes, home, warnings)] : skills;
+    yield { ...listed, sourceLabel, text: readHead(entryTextFile(entry), SKILL_MD_BYTES) };
+  }
+  if (codex) yield* codexCommandSkills(homes, home, warnings);
 }
 
 function findClipping(

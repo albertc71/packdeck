@@ -270,7 +270,7 @@ function profileFixture(t: test.TestContext) {
     const audit = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 50 });
     return { audit, listing: audit.listingBudgets.find((item) => item.harness === "codex")! };
   };
-  return { homes, engine, whole, generated, cached, codex };
+  return { homes, tmp, engine, whole, generated, cached, codex };
 }
 
 test("blind-spots counts a profile's skills and commands under the names and paths Codex lists, and nothing of a profile that is off", (t) => {
@@ -313,6 +313,25 @@ test("blind-spots counts a profile's skills and commands under the names and pat
   }
 });
 
+// Each kind alone is larger than the memory the audit gets here, so it must let go of one text before it reads the next.
+test("blind-spots measures skills and commands that together do not fit in its memory", (t) => {
+  const { homes, tmp, engine, cached, codex } = profileFixture(t);
+  engine.on("Release");
+  const before = codex().listing.totalChars;
+  const large = (name: string, file: string, bytes: number) => {
+    writeFile(file, `---\ndescription: Large\n---\n`);
+    fs.truncateSync(file, bytes);
+    return name.length + Array.from(file).length;
+  };
+  let added = 0;
+  for (let n = 0; n < 360; n += 1) added += large(`large-${n}`, path.join(homes.codex, "skills", `large-${n}`, "SKILL.md"), SKILL_MD_BYTES);
+  for (let n = 0; n < 90; n += 1) added += large(`pd-release:source-command-${n}`, cached(".codex-plugin", "migrated-command-skills", `source-command-${n}`, "SKILL.md"), 1_000_000);
+  const result = spawnSync(process.execPath, ["--max-old-space-size=64", bin, "blind-spots", "--context-window", "50", "--json"], { env: fixtureEnv(homes, tmp), encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr.slice(0, 2000));
+  const listing = JSON.parse(result.stdout).listingBudgets.find((item: { harness: string }) => item.harness === "codex");
+  assert.equal(listing.totalChars, before + added);
+});
+
 // VISION.md, "Failures are named, never guessed": what the total may be missing is named, and only then.
 test("blind-spots names the commands it could not read for Codex, and only for a profile that published some", (t) => {
   const { homes, engine, whole, generated, cached, codex } = profileFixture(t);
@@ -327,7 +346,7 @@ test("blind-spots names the commands it could not read for Codex, and only for a
   assert.deepEqual(names(), []);
 
   const row = { id: "x", file: "commands/x.md", sha256: "0".repeat(64), skillSha256: "0".repeat(64) };
-  const misplaced = ["command-skills", "codex-skills/x", "skills/x/SKILL.md", "command-skills/x/y/SKILL.md", ""].map((skillFile) => ({ ...row, skillFile }));
+  const misplaced = ["command-skills", "codex-skills/x", "skills/x/SKILL.md", "command-skills/x/y/SKILL.md", "command-skills/x\\y/SKILL.md", ""].map((skillFile) => ({ ...row, skillFile }));
   for (const damaged of ["{", "{}", ...[{ ...row, file: "../x" }, ...misplaced].map((item) => JSON.stringify({ commands: [item] }))]) {
     fs.writeFileSync(record, damaged);
     assert.deepEqual(names(), [record], damaged);
