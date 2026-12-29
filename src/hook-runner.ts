@@ -2375,7 +2375,7 @@ export function parseHookVerdict(params: HookOutcome): HookVerdict {
   const answered = readHookAnswer(params);
   if (answered.kind === "cancelled") return answered;
   const { blocks, note, failedClosed, dropParsed } = documentedBlocking(params, answered);
-  const clean = dropParsed
+  const clean: HookVerdict = dropParsed
     ? (({ updatedInput: _u, ...rest }) => ({ ...rest, parsedJson: null }))(answered)
     : answered;
   if (failedClosed && !["deny", "invalid-json", "fail-closed"].includes(clean.kind)) {
