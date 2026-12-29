@@ -7531,7 +7531,13 @@ export function checkNativeHook(home: string, options: ApplyOptions, { agent, na
 
 // All of a file's hooks go in one write and all the files in one transaction, so a failure or a hand edit made meanwhile
 // refuses them together and cannot leave some switched.
-export function switchNativeHooks(home: string, options: ApplyOptions, hooks: NativeHook[], enabled: boolean): { changed: boolean; effects: string[] } {
+export function switchNativeHooks(
+  home: string,
+  options: ApplyOptions,
+  hooks: NativeHook[],
+  enabled: boolean,
+  confirmWrite?: (agent: NativeHook["agent"]) => void,
+): { changed: boolean; effects: string[] } {
   const agents = [...new Set(hooks.map(({ agent }) => agent))];
   assertGrokSettingsProtected(options, agents.map((agent) => NATIVE_HOOKS[agent].file(options.homes)));
   return settingsTransaction(home, options, (writeOptions) => {
@@ -7542,15 +7548,20 @@ export function switchNativeHooks(home: string, options: ApplyOptions, hooks: Na
       const { file, edit } = NATIVE_HOOKS[agent];
       let changed = false;
       let removed = false;
+      let committed = false;
       const place = editOwned(home, state, file(options.homes), writeOptions, (text, at) => {
         const next = hooks.filter((hook) => hook.agent === agent).reduce((so, { name }) => edit(state, so, at, name, enabled, options.homes), text);
         changed = next !== text;
         return next;
-      }, undefined, undefined, (next, at) => {
+      }, confirmWrite ? () => {
+        // Check only before the forward write; a rollback puts the removed line back and must not be blocked.
+        if (!committed && changed) confirmWrite(agent);
+      } : undefined, undefined, (next, at) => {
         const book = state.files[bookKey(at)];
         removed = agent === "grok" && changed && enabled && Boolean(book?.created) && book!.entries.length === 0 && !next.trim();
         return removed;
       });
+      committed = true;
       if (removed) {
         delete state.files[bookKey(place)];
         saveState(home, state);

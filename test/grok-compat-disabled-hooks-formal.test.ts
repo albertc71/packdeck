@@ -192,9 +192,9 @@ test("bounded check: single-group off and round-trip on across n=1..3 (distinct 
             }
             const stashed = loadStashedHooks(homes.packdeck);
             assert.equal(stashed.length, 1);
-            assert.equal(
-              stashed[0].grokDisabledLine,
-              disabledIndices.has(targetIdx) ? `global/${spec.stem}:pre_tool_use[0].hooks[${targetIdx}]` : undefined,
+            assert.deepEqual(
+              stashed[0].grokDisabledLines,
+              disabledIndices.has(targetIdx) ? [`global/${spec.stem}:pre_tool_use[0].hooks[${targetIdx}]`] : undefined,
             );
 
             const on = engine.toggleHook(target.id, true);
@@ -533,7 +533,7 @@ test("bounded check: all 12 two-entry multi-group layouts over {flat, empty, gro
   }
 });
 
-test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, late disabled-hooks/config.toml changes, TOML compat key boundaries, compat toggles, allow_managed_hooks_only, unreadable disabled-hooks, mixed spellings, ~/.grok/hooks flat entry, and CLI exit behavior", async (t) => {
+test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Grok batch restore, linked Grok readers, late disabled-hooks/config.toml changes, TOML compat key boundaries, compat toggles, allow_managed_hooks_only, unreadable disabled-hooks, mixed spellings, ~/.grok/hooks flat entry, and CLI exit behavior", async (t) => {
   const twoHooks = `${JSON.stringify({
     hooks: {
       PreToolUse: [{
@@ -888,5 +888,253 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, late disabled-ho
     assert.equal((await packdeck("hooks", "on", noisyId, guardId)).status, 0);
     assert.equal(fs.readFileSync(fullPath, "utf8"), threeHooks);
     assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+  }
+
+  // Restoring Claude A moves B back onto slot 1, so enabling native Grok Y (slot 1) in the same batch collides.
+  {
+    const claudeAB = makeGroupJson(COMPAT_FILES[0], ["echo claudeA", "echo claudeB"]);
+    const grokXY = makeGroupJson(COMPAT_FILES[0], ["echo grokX", "echo grokY"]);
+    const disBoth = "global/settings:pre_tool_use[0].hooks[0]\nglobal/settings:pre_tool_use[0].hooks[1]\n";
+    for (const order of ["claude-first", "grok-first"] as const) {
+      const { home, homes, write, engine } = openFixture(t, `packdeck-compat-mixed-native-${order}-`);
+      const claudePath = path.join(home, ".claude", "settings.json");
+      const grokPath = path.join(home, ".grok", "hooks", "settings.json");
+      const disabledPath = path.join(home, ".grok", "disabled-hooks");
+      write(".claude/settings.json", claudeAB);
+      write(".grok/hooks/settings.json", grokXY);
+      write(".grok/disabled-hooks", disBoth);
+
+      const all = engine.hooks();
+      const idA = all.find((h) => h.sourceFile === claudePath && h.command === "echo claudeA")!.id;
+      const idY = all.find((h) => h.sourceFile === grokPath && h.command === "echo grokY")!.id;
+      engine.toggleHook(idA, false);
+      const claudeMid = fs.readFileSync(claudePath, "utf8");
+      const stashMid = loadStashedHooks(homes.packdeck);
+      assert.equal(stashMid.length, 1);
+      const grokMid = independentGrokHooks(home);
+
+      const batchIds = order === "claude-first" ? [idA, idY] : [idY, idA];
+      assert.throws(
+        () => engine.switchNamedHooks(batchIds, true),
+        (err: Error) =>
+          err.message.includes(idY) &&
+          err.message.includes("global/settings:pre_tool_use[0].hooks[1]") &&
+          err.message.includes("also matches a hook in") &&
+          err.message.endsWith("nothing was switched"),
+        order,
+      );
+      assert.equal(fs.readFileSync(claudePath, "utf8"), claudeMid, order);
+      assert.equal(fs.readFileSync(grokPath, "utf8"), grokXY, order);
+      assert.equal(fs.readFileSync(disabledPath, "utf8"), disBoth, order);
+      assert.deepEqual(loadStashedHooks(homes.packdeck), stashMid, order);
+      assert.deepEqual(activeTargets(independentGrokHooks(home)), activeTargets(grokMid), order);
+      assert.deepEqual(disabledTargets(independentGrokHooks(home)), disabledTargets(grokMid), order);
+    }
+
+    for (const order of ["claude-first", "grok-first"] as const) {
+      const { home, homes, write, engine } = openFixture(t, `packdeck-compat-mixed-sole-${order}-`);
+      const claudePath = path.join(home, ".claude", "settings.json");
+      const grokPath = path.join(home, ".grok", "hooks", "settings.json");
+      const disabledPath = path.join(home, ".grok", "disabled-hooks");
+      const soleA = `${JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Shell", hooks: [{ type: "command", command: "echo soleA" }] }] } }, null, 2)}\n`;
+      const soleX = `${JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Shell", hooks: [{ type: "command", command: "echo soleX" }] }] } }, null, 2)}\n`;
+      const dis0 = "global/settings:pre_tool_use[0].hooks[0]\n";
+      write(".claude/other.txt", "keep\n");
+      write(".claude/settings.json", soleA);
+      write(".grok/hooks/settings.json", soleX);
+      write(".grok/disabled-hooks", dis0);
+
+      const all = engine.hooks();
+      const idA = all.find((h) => h.sourceFile === claudePath && h.command === "echo soleA")!.id;
+      const idX = all.find((h) => h.sourceFile === grokPath && h.command === "echo soleX")!.id;
+      engine.toggleHook(idA, false);
+      if (order === "grok-first") fs.rmSync(claudePath);
+      const claudeMid = fs.existsSync(claudePath) ? fs.readFileSync(claudePath, "utf8") : null;
+      const stashMid = loadStashedHooks(homes.packdeck);
+
+      assert.throws(
+        () => engine.switchNamedHooks(order === "claude-first" ? [idA, idX] : [idX, idA], true),
+        (err: Error) =>
+          err.message.includes(idX) &&
+          err.message.includes("global/settings:pre_tool_use[0].hooks[0]") &&
+          err.message.includes("also matches a hook in") &&
+          err.message.endsWith("nothing was switched"),
+        order,
+      );
+      assert.equal(fs.existsSync(claudePath) ? fs.readFileSync(claudePath, "utf8") : null, claudeMid, order);
+      assert.equal(fs.readFileSync(disabledPath, "utf8"), dis0, order);
+      assert.deepEqual(loadStashedHooks(homes.packdeck), stashMid, order);
+    }
+
+    {
+      let onWrite: ((file: string) => void) | undefined;
+      const { home, write, engine } = openFixture(t, "packdeck-compat-native-late-single-", (file) => { onWrite?.(file); });
+      const disabledPath = path.join(home, ".grok", "disabled-hooks");
+      write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claudeB"]));
+      write(".grok/hooks/settings.json", grokXY);
+      write(".grok/disabled-hooks", disBoth);
+      const idY = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo grokY")!.id;
+      onWrite = (file) => {
+        if (file === disabledPath) write(".claude/settings.json", claudeAB);
+      };
+      assert.throws(() => engine.toggleHook(idY, true, "grok"), /also matches a hook in/);
+      assert.equal(fs.readFileSync(disabledPath, "utf8"), disBoth);
+    }
+
+    {
+      let onWrite: ((file: string) => void) | undefined;
+      const { home, write, engine } = openFixture(t, "packdeck-compat-native-late-compat-", (file) => { onWrite?.(file); });
+      const disabledPath = path.join(home, ".grok", "disabled-hooks");
+      write(".claude/settings.json", claudeAB);
+      write(".grok/hooks/settings.json", grokXY);
+      write(".grok/config.toml", "[compat.claude]\nhooks = false\n");
+      write(".grok/disabled-hooks", disBoth);
+      const idY = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo grokY")!.id;
+      onWrite = (file) => {
+        if (file === disabledPath) write(".grok/config.toml", "[compat.claude]\nhooks = true\n");
+      };
+      assert.throws(() => engine.toggleHook(idY, true, "grok"), /also matches a hook in/);
+      assert.equal(fs.readFileSync(disabledPath, "utf8"), disBoth);
+    }
+
+    {
+      let onWrite: ((file: string) => void) | undefined;
+      const { home, homes, write, engine } = openFixture(t, "packdeck-compat-native-late-batch-", (file) => { onWrite?.(file); });
+      const disabledPath = path.join(home, ".grok", "disabled-hooks");
+      const codexPath = path.join(home, ".codex", "hooks.json");
+      const codexDoc = makeGroupJson(COMPAT_FILES[2], ["echo codex0", "echo codex1"]);
+      write(".codex/hooks.json", codexDoc);
+      write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claudeB"]));
+      write(".grok/hooks/settings.json", grokXY);
+      write(".grok/disabled-hooks", disBoth);
+      const codex0 = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex0")!.id;
+      engine.toggleHook(codex0, false);
+      const codexMid = fs.readFileSync(codexPath, "utf8");
+      const stashMid = loadStashedHooks(homes.packdeck);
+      const idY = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo grokY")!.id;
+      onWrite = (file) => {
+        if (file === disabledPath) write(".claude/settings.json", claudeAB);
+      };
+      assert.throws(() => engine.switchNamedHooks([codex0, idY], true), /also matches a hook in/);
+      assert.equal(fs.readFileSync(disabledPath, "utf8"), disBoth);
+      assert.equal(fs.readFileSync(codexPath, "utf8"), codexMid);
+      assert.deepEqual(loadStashedHooks(homes.packdeck), stashMid);
+    }
+  }
+
+  // Grok Build 2.0.15 follows symlinks from ~/.cursor/hooks.json, ~/.claude/settings*.json, and ~/.grok/hooks/*.json.
+  {
+    const threeHooks = makeGroupJson(COMPAT_FILES[0], ["echo log", "echo noisy", "echo guard"]);
+
+    {
+      const { home, homes, write, engine } = openFixture(t, "packdeck-compat-link-cursor-to-claude-");
+      const claudePath = path.join(home, ".claude", "settings.json");
+      write(".claude/settings.json", threeHooks);
+      fs.symlinkSync(claudePath, path.join(home, ".cursor", "hooks.json"));
+      write(".grok/disabled-hooks", "global/hooks:pre_tool_use[0].hooks[1]\n");
+
+      const claudeHooks = engine.hooks().filter((h) => h.sourceFile === claudePath);
+      const logId = claudeHooks.find((h) => h.command === "echo log")!.id;
+      const guardId = claudeHooks.find((h) => h.command === "echo guard")!.id;
+
+      assert.throws(
+        () => engine.toggleHook(logId, false),
+        /global\/hooks:pre_tool_use\[0\]\.hooks\[1\].*shift off echo noisy and onto echo guard/,
+      );
+      assert.throws(
+        () => engine.switchNamedHooks([logId, guardId], false),
+        (err: Error) =>
+          err.message.includes("global/hooks:pre_tool_use[0].hooks[1]") &&
+          err.message.includes(logId) &&
+          !err.message.includes(guardId) &&
+          err.message.endsWith("nothing was switched"),
+      );
+      assert.equal(fs.readFileSync(claudePath, "utf8"), threeHooks);
+      assert.equal(loadStashedHooks(homes.packdeck).length, 0);
+
+      // Grok Build 2.0.15 still loads ~/.cursor/hooks.json as global/hooks: when [compat.claude] hooks = false.
+      write(".grok/config.toml", "[compat.claude]\nhooks = false\n");
+      assert.throws(
+        () => engine.toggleHook(logId, false),
+        /global\/hooks:pre_tool_use\[0\]\.hooks\[1\].*shift off echo noisy and onto echo guard/,
+      );
+
+      fs.rmSync(path.join(home, ".grok", "disabled-hooks"));
+      engine.toggleHook(logId, false);
+      const midText = fs.readFileSync(claudePath, "utf8");
+      write(".grok/disabled-hooks", "global/hooks:pre_tool_use[0].hooks[2]\n");
+      assert.throws(() => engine.toggleHook(logId, true), /global\/hooks:pre_tool_use\[0\]\.hooks\[2\].*shift onto echo guard/);
+      assert.throws(() => engine.switchNamedHooks([logId], true), /global\/hooks:pre_tool_use\[0\]\.hooks\[2\].*nothing was switched$/);
+      const notices = engine.restore(true);
+      assert.ok(notices.some((line) => line.includes("global/hooks:pre_tool_use[0].hooks[2]") && line.includes("echo guard")), notices.join(" | "));
+      assert.equal(fs.readFileSync(claudePath, "utf8"), midText);
+      assert.equal(loadStashedHooks(homes.packdeck).length, 1);
+
+      write(".grok/config.toml", "[compat.claude]\nhooks = false\n[compat.cursor]\nhooks = false\n");
+      engine.toggleHook(logId, true);
+      assert.equal(fs.readFileSync(claudePath, "utf8"), threeHooks);
+
+      fs.rmSync(path.join(home, ".grok", "config.toml"));
+      const twoDoc = makeGroupJson(COMPAT_FILES[0], ["echo log", "echo noisy"]);
+      write(".claude/settings.json", twoDoc);
+      write(".grok/disabled-hooks", "global/hooks:pre_tool_use[0].hooks[1]\n");
+      const noisyId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo noisy")!.id;
+      engine.toggleHook(noisyId, false);
+      assert.deepEqual(loadStashedHooks(homes.packdeck)[0].grokDisabledLines, ["global/hooks:pre_tool_use[0].hooks[1]"]);
+      write(".claude/settings.json", `${JSON.stringify({ theme: "dark" }, null, 2)}\n`);
+      assert.throws(() => engine.toggleHook(noisyId, true), /global\/hooks:pre_tool_use\[0\]\.hooks\[1\].*global\/hooks:pre_tool_use\[0\]\.hooks\[0\]/);
+    }
+
+    for (const caseSpec of [
+      {
+        name: "claude-to-cursor",
+        plainRel: ".cursor/hooks.json",
+        linkRel: ".claude/settings.json",
+        disLine: "global/settings:pre_tool_use[0].hooks[1]",
+        configToml: undefined,
+      },
+      {
+        name: "cursor-to-codex",
+        plainRel: ".codex/hooks.json",
+        linkRel: ".cursor/hooks.json",
+        disLine: "global/hooks:pre_tool_use[0].hooks[1]",
+        configToml: undefined,
+      },
+      {
+        name: "grok-hooks-to-claude",
+        plainRel: ".claude/settings.json",
+        linkRel: ".grok/hooks/linked.json",
+        disLine: "global/linked:pre_tool_use[0].hooks[1]",
+        configToml: "[compat.claude]\nhooks = false\n",
+      },
+    ] as const) {
+      const { home, write, engine } = openFixture(t, `packdeck-compat-link-${caseSpec.name}-`);
+      const plainPath = path.join(home, caseSpec.plainRel);
+      const linkPath = path.join(home, caseSpec.linkRel);
+      write(caseSpec.plainRel, threeHooks);
+      fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+      fs.symlinkSync(plainPath, linkPath);
+      if (caseSpec.configToml) write(".grok/config.toml", caseSpec.configToml);
+      write(".grok/disabled-hooks", `${caseSpec.disLine}\n`);
+      const logId = engine.hooks().find((h) => h.sourceFile === plainPath && h.command === "echo log")!.id;
+      assert.throws(
+        () => engine.toggleHook(logId, false),
+        (err: Error) => err.message.includes(caseSpec.disLine) && err.message.includes("shift off echo noisy and onto echo guard"),
+        caseSpec.name,
+      );
+      assert.equal(fs.readFileSync(plainPath, "utf8"), threeHooks, caseSpec.name);
+    }
+
+    {
+      let hookMutate: (() => void) | undefined;
+      const { home, homes, write, engine } = openFixture(t, "packdeck-compat-link-late-", () => { hookMutate?.(); });
+      const claudePath = path.join(home, ".claude", "settings.json");
+      write(".claude/settings.json", threeHooks);
+      const logId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo log")!.id;
+      hookMutate = () => fs.symlinkSync(claudePath, path.join(home, ".cursor", "hooks.json"));
+      assert.throws(() => engine.toggleHook(logId, false), /readers changed while Packdeck was reading it/);
+      assert.equal(fs.readFileSync(claudePath, "utf8"), threeHooks);
+      assert.equal(loadStashedHooks(homes.packdeck).length, 0);
+    }
   }
 });
