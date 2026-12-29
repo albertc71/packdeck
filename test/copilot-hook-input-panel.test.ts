@@ -1,6 +1,7 @@
-// Intent (PACK-1511): Test Run in the built desktop panel gives Copilot hooks configured on PascalCase or camelCase
-// names the exact documented input, shows the configured preset, lets preset switches update the stdin format, and
-// verifies saved guardrails with the configured VS Code input.
+// Intent: Test Run in the built desktop panel gives Copilot hooks configured on PascalCase or camelCase
+// names the input documented at https://docs.github.com/en/copilot/reference/hooks-reference, keeps the
+// configured event selected in the preset dropdown, updates stdin when switching presets, and verifies
+// saved guardrails with the configured VS Code input.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -119,7 +120,6 @@ if (typeof input.sessionId === "string" && typeof input.timestamp === "number" &
   assert.equal(prePascal.stdin.tool_name, "Bash");
   assert.equal(prePascal.badge, "Deny · blocks action");
 
-  // Switching preset between PascalCase and camelCase updates editable stdin JSON immediately.
   const select = doc.querySelector<HTMLSelectElement>("#hook-preset-select")!;
   choose(select, "preToolUse");
   await waitForDom(doc, "switched to preToolUse", () => {
@@ -132,7 +132,6 @@ if (typeof input.sessionId === "string" && typeof input.timestamp === "number" &
     return val.includes('"tool_name": "Bash"');
   });
 
-  // Saved guardrail on PascalCase PreToolUse persists and passes verification.
   const guardrails = () => doc.querySelector('section[aria-label="Saved guardrails"]')!;
   const guardrailButton = (text: string) => () => [...guardrails().querySelectorAll("button")].find((b) => b.textContent === text);
   choose(guardrails().querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!, "Block Bash in VS Code format");
@@ -165,7 +164,7 @@ if (typeof input.sessionId === "string" && typeof input.timestamp === "number" &
   assert.equal(preCamel.badge, "Deny · blocks action");
   await closeInspector();
 
-  // An unlisted PascalCase Copilot event still displays its own name instead of falling back to preToolUse.
+  // Unlisted event names are absent from DIALECT_PRESET_EVENTS.copilot; keep the hook's own name selected instead of falling back to preToolUse.
   const customEvt = await openAndRun("CustomEvent");
   assert.equal(customEvt.presetValue, "CustomEvent");
   assert.equal(customEvt.stdin.hook_event_name, "CustomEvent");

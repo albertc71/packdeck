@@ -380,41 +380,53 @@ export function inferHookDialect(hook: HookRecord): HookDialect {
   return "claude";
 }
 
-const COPILOT_RUNTIME_TO_CLAUDE_TOOL: Record<string, string> = {
-  bash: "Bash",
-  powershell: "Bash",
-  view: "Read",
-  create: "Write",
-  edit: "Edit",
-  str_replace_editor: "Edit",
-  apply_patch: "Edit",
-  grep: "Grep",
-  rg: "Grep",
-  glob: "Glob",
-  web_fetch: "WebFetch",
-  web_search: "WebSearch",
-  ask_user: "AskUserQuestion",
-  update_todo: "TodoWrite",
-  task: "Agent",
+const COPILOT_RUNTIME_TO_CLAUDE_TOOL = new Map<string, string>([
+  ["bash", "Bash"],
+  ["powershell", "Bash"],
+  ["view", "Read"],
+  ["create", "Write"],
+  ["edit", "Edit"],
+  ["str_replace_editor", "Edit"],
+  ["apply_patch", "Edit"],
+  ["grep", "Grep"],
+  ["rg", "Grep"],
+  ["glob", "Glob"],
+  ["web_fetch", "WebFetch"],
+  ["web_search", "WebSearch"],
+  ["ask_user", "AskUserQuestion"],
+  ["update_todo", "TodoWrite"],
+  ["task", "Agent"],
   // GitHub's matcher table accepts literal Task as an alias, while Copilot reports Agent in tool_name.
-  Task: "Agent",
-};
+  ["Task", "Agent"],
+]);
 
-const COPILOT_CLAUDE_TO_RUNTIME_TOOL: Record<string, string> = {
-  Bash: "bash",
-  Read: "view",
-  Write: "create",
-  Edit: "edit",
-  MultiEdit: "edit",
-  Grep: "grep",
-  Glob: "glob",
-  WebFetch: "web_fetch",
-  WebSearch: "web_search",
-  AskUserQuestion: "ask_user",
-  TodoWrite: "update_todo",
-  Agent: "task",
-  Task: "task",
-};
+const COPILOT_CLAUDE_TO_RUNTIME_TOOL = new Map<string, string>([
+  ["Bash", "bash"],
+  ["Read", "view"],
+  ["Write", "create"],
+  ["Edit", "edit"],
+  ["MultiEdit", "edit"],
+  ["Grep", "grep"],
+  ["Glob", "glob"],
+  ["WebFetch", "web_fetch"],
+  ["WebSearch", "web_search"],
+  ["AskUserQuestion", "ask_user"],
+  ["TodoWrite", "update_todo"],
+  ["Agent", "task"],
+  ["Task", "task"],
+]);
+
+const ANTIGRAVITY_TOOL_MAP = new Map<string, string>([
+  ["Bash", "run_command"],
+  ["Edit", "edit_file"],
+  ["MultiEdit", "edit_file"],
+  ["Write", "write_file"],
+  ["Read", "read_file"],
+  ["Grep", "grep_search"],
+  ["Glob", "find_by_name"],
+  ["WebFetch", "read_url_content"],
+  ["Task", "invoke_subagent"],
+]);
 
 const COPILOT_EVENTS: ReadonlyArray<readonly [camel: string, pascal?: string]> = [
   ["preToolUse", "PreToolUse"],
@@ -454,31 +466,23 @@ function firstMatcherToken(matcher: string): string | undefined {
     .find((part) => part && part !== "*" && /^[A-Za-z0-9_.-]+$/.test(part));
 }
 
-function inferToolFromMatcher(matcher: string, dialect: HookDialect, copilotPascal = false): { toolName: string; command: string } {
+function inferToolFromMatcher(matcher: string, dialect: HookDialect, copilotPascal = false): { toolName: string; argsTool: string } {
   const firstToken = firstMatcherToken(matcher);
   if (dialect === "antigravity") {
-    const map: Record<string, string> = {
-      Bash: "run_command",
-      Edit: "edit_file",
-      MultiEdit: "edit_file",
-      Write: "write_file",
-      Read: "read_file",
-      Grep: "grep_search",
-      Glob: "find_by_name",
-      WebFetch: "read_url_content",
-      Task: "invoke_subagent",
-    };
-    const toolName = firstToken ? (map[firstToken] ?? firstToken) : "run_command";
-    return { toolName, command: "echo hello" };
+    const toolName = firstToken ? (ANTIGRAVITY_TOOL_MAP.get(firstToken) ?? firstToken) : "run_command";
+    return { toolName, argsTool: toolName };
   }
   if (dialect === "copilot") {
-    // GitHub Copilot sends Claude tool names for PascalCase (VS Code compatible) events and runtime tool names for camelCase events.
+    // GitHub Copilot sends Claude tool names for PascalCase events and runtime tool names for camelCase events,
+    // while forwarding the underlying runtime tool's own argument schema in both forms.
+    const runtimeTool = firstToken ? (COPILOT_CLAUDE_TO_RUNTIME_TOOL.get(firstToken) ?? firstToken) : "bash";
     const toolName = copilotPascal
-      ? (firstToken ? (COPILOT_RUNTIME_TO_CLAUDE_TOOL[firstToken] ?? firstToken) : "Bash")
-      : (firstToken ? (COPILOT_CLAUDE_TO_RUNTIME_TOOL[firstToken] ?? firstToken) : "bash");
-    return { toolName, command: "echo hello" };
+      ? (firstToken ? (COPILOT_RUNTIME_TO_CLAUDE_TOOL.get(firstToken) ?? firstToken) : "Bash")
+      : runtimeTool;
+    return { toolName, argsTool: runtimeTool };
   }
-  return { toolName: firstToken ?? "Bash", command: "echo hello" };
+  const toolName = firstToken ?? "Bash";
+  return { toolName, argsTool: toolName };
 }
 
 function toolInputFor(toolName: string, cwd: string, dialect: HookDialect): Record<string, unknown> {
@@ -497,11 +501,15 @@ function toolInputFor(toolName: string, cwd: string, dialect: HookDialect): Reco
     return { CommandLine: "echo hello" };
   }
   if (dialect === "copilot") {
-    // Copilot CLI uses path, file_text, old_str and new_str for its file tools and forwards those arguments unchanged in tool_input.
+    // Copilot CLI uses path/file_text/old_str/new_str for view/create/edit, command: "str_replace" for
+    // str_replace_editor, and patch text for apply_patch, and forwards those arguments unchanged in tool_input.
     if (lower === "write" || lower === "create") {
       return { path: path.join(cwd, "sample.txt"), file_text: "hello\n" };
     }
-    if (lower === "edit" || lower === "multiedit" || lower === "str_replace_editor") {
+    if (lower === "str_replace_editor") {
+      return { command: "str_replace", path: path.join(cwd, "sample.txt"), old_str: "a", new_str: "b" };
+    }
+    if (lower === "edit" || lower === "multiedit") {
       return { path: path.join(cwd, "sample.txt"), old_str: "a", new_str: "b" };
     }
     if (lower === "read" || lower === "view") return { path: path.join(cwd, "sample.txt") };
@@ -556,27 +564,27 @@ function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undef
     const event = [...CODEX_EVENTS].find((name) => normalizeHookEvent(name) === norm);
     if (event) return event;
   }
-  const map: Record<string, string> = {
-    pretooluse: "PreToolUse",
-    posttooluse: "PostToolUse",
-    posttoolusefailure: "PostToolUseFailure",
-    userpromptsubmit: "UserPromptSubmit",
-    sessionstart: "SessionStart",
-    sessionend: "SessionEnd",
-    stop: "Stop",
-    subagentstart: "SubagentStart",
-    subagentstop: "SubagentStop",
-    permissionrequest: "PermissionRequest",
-    precompact: "PreCompact",
-    postcompact: "PostCompact",
-    notification: "Notification",
-    beforeshellexecution: "PreToolUse",
-    aftershellexecution: "PostToolUse",
-    beforesubmitprompt: "UserPromptSubmit",
-    userpromptsubmitted: "UserPromptSubmit",
-    hookscript: "PreToolUse",
-  };
-  return map[norm] ?? (documentedEvent(dialect, rawEvent?.trim() ?? "") || "PreToolUse");
+  const map = new Map<string, string>([
+    ["pretooluse", "PreToolUse"],
+    ["posttooluse", "PostToolUse"],
+    ["posttoolusefailure", "PostToolUseFailure"],
+    ["userpromptsubmit", "UserPromptSubmit"],
+    ["sessionstart", "SessionStart"],
+    ["sessionend", "SessionEnd"],
+    ["stop", "Stop"],
+    ["subagentstart", "SubagentStart"],
+    ["subagentstop", "SubagentStop"],
+    ["permissionrequest", "PermissionRequest"],
+    ["precompact", "PreCompact"],
+    ["postcompact", "PostCompact"],
+    ["notification", "Notification"],
+    ["beforeshellexecution", "PreToolUse"],
+    ["aftershellexecution", "PostToolUse"],
+    ["beforesubmitprompt", "UserPromptSubmit"],
+    ["userpromptsubmitted", "UserPromptSubmit"],
+    ["hookscript", "PreToolUse"],
+  ]);
+  return map.get(norm) ?? (documentedEvent(dialect, rawEvent?.trim() ?? "") || "PreToolUse");
 }
 
 export function buildHookStdinPreset(
@@ -587,8 +595,8 @@ export function buildHookStdinPreset(
 ): HookEventPreset {
   const canonicalEvent = canonicalEventForDialect(dialect, event);
   const copilotPascal = dialect === "copilot" && isPascalCaseEvent(canonicalEvent);
-  const { toolName } = inferToolFromMatcher(matcher, dialect, copilotPascal);
-  const toolInput = toolInputFor(toolName, cwd, dialect);
+  const { toolName, argsTool } = inferToolFromMatcher(matcher, dialect, copilotPascal);
+  const toolInput = toolInputFor(argsTool, cwd, dialect);
 
   if (dialect === "antigravity") {
     const common = {
