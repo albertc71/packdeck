@@ -34,11 +34,6 @@ import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
 import {
-  formatHookTimeout,
-  MAX_HOOK_TIMEOUT_MS,
-  timeoutPresetOptions,
-} from "../../../src/hook-timeouts"
-import {
   CLAUDE_TOOL_EVENTS,
   evaluateClaudeHookTrigger,
   type ClaudeToolEvent,
@@ -53,6 +48,8 @@ import {
   DIALECT_LABELS,
   entityStateLabel,
   firstToggleableHookHarness,
+  formatTimeoutLabel,
+  HOOK_TIMEOUT_PRESETS,
   hookCanDirectToggle,
   hookIsOn,
   activeHookDuplicateLabel,
@@ -60,6 +57,7 @@ import {
   hookTagKey,
   hookTestInputKey,
   isAlwaysBlockedHookEnv,
+  timeoutPresetOptions,
   type HookTestInputState,
 } from "./hub-shared"
 import { hookSyntax } from "./hook-syntax"
@@ -370,7 +368,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                 </div>
                 <div>
                   <div className="text-[11px] text-muted-foreground">Fail policy &amp; timeout</div>
-                  <div>{hook.failClosed ? "Fail-closed" : "Fail-open"}{hook.timeout ? ` · ${formatHookTimeout(hook.timeout * 1000)}` : ""}</div>
+                  <div>{hook.failClosed ? "Fail-closed" : "Fail-open"}{hook.timeout ? ` · ${formatTimeoutLabel(hook.timeout * 1000)}` : ""}</div>
                 </div>
                 {hook.command ? (
                   <div className="col-span-full">
@@ -984,10 +982,10 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           >
             <NativeSelectOption value="">
               {preview
-                ? `${preview.timeoutBaseSource === "hook" ? "Hook" : "Default"} (${formatHookTimeout(preview.timeoutBaseMs)})`
+                ? `${preview.timeoutFromHook ? "Hook" : "Default"} (${formatTimeoutLabel(preview.timeoutBaseMs)})`
                 : "Default"}
             </NativeSelectOption>
-            {timeoutPresetOptions(preview?.timeoutMaxMs ?? MAX_HOOK_TIMEOUT_MS).map((sec) => (
+            {(preview ? timeoutPresetOptions(preview.timeoutMaxMs) : HOOK_TIMEOUT_PRESETS).map((sec) => (
               <NativeSelectOption key={sec} value={String(sec)}>
                 {sec === 1 ? "1 second" : `${sec} seconds`}
               </NativeSelectOption>
@@ -1243,9 +1241,9 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
               <span>Timeout:</span>
               <span data-testid="hook-preview-timeout" className="text-foreground">
-                {formatHookTimeout(preview.timeoutMs)} (
+                {formatTimeoutLabel(preview.timeoutMs)} (
                 {preview.timeoutMaxFromAgent ? `${DIALECT_LABELS[preview.dialect]} max ` : "max "}
-                {formatHookTimeout(preview.timeoutMaxMs)})
+                {formatTimeoutLabel(preview.timeoutMaxMs)})
               </span>
             </div>
 

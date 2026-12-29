@@ -1967,6 +1967,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
           ...(entry.entryJson ? collectHandlerHookConditions(entry.entryJson, Boolean(entry.flatEntry), false) : []),
         ])]
       : [];
+    // Older stashed Copilot entries saved only timeout in hookSnapshot, so re-read timeoutSec from entryJson when present.
     const stashedTimeout = entry.entryJson && entry.rootId === "copilot"
       ? extractHookTimeout(entry.entryJson, true)
       : entry.hookSnapshot.timeout;

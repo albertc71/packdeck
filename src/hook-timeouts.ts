@@ -1,130 +1,130 @@
-// Per-agent, per-event documented hook timeouts. Kept free of Node builtins so the desktop panel and engine share one source.
+// Per-agent, per-event documented hook timeouts.
+import { normalizeHookEvent } from "./dedupe.ts";
+import { agentName } from "./harness-registry.ts";
 import type { HookDialect } from "./hook-runner.ts";
-import type { HookKind } from "./types.ts";
+import { PackdeckError } from "./store.ts";
+import type { HookKind, HookRecord } from "./types.ts";
 
 export const DEFAULT_HOOK_TIMEOUT_MS = 30_000;
 export const MIN_HOOK_TIMEOUT_MS = 100;
 export const MAX_HOOK_TIMEOUT_MS = 600_000;
 
-export type HookTimeoutSource = "override" | "hook" | "agent-default" | "fallback";
+type TimeoutRule = readonly [events: string, defaultMs: number, maxMs?: number];
 
-export interface DocumentedHookTimeout {
-  defaultMs: number;
-  defaultDocumented: boolean;
+// One table per agent from each agent's official hooks page (and published source for Codex and Grok Build terminal).
+// Lookup normalizes spellings and includes Cursor post-tool aliases Grok Build loads that canonicalEventForDialect
+// leaves unmapped.
+const DOCUMENTED: Record<HookDialect, { defaultMs: number; rules?: readonly TimeoutRule[] }> = {
+  // https://learn.chatgpt.com/docs/hooks and openai/codex codex-rs/hooks/src/engine/discovery.rs
+  codex: {
+    defaultMs: 600_000,
+    rules: [["Interrupt SessionEnd", 1_000, 3_000]],
+  },
+  // https://code.claude.com/docs/en/hooks ("Timeouts" and "SessionEnd input")
+  claude: {
+    defaultMs: 600_000,
+    rules: [
+      ["SessionEnd", 1_500, 60_000],
+      ["MessageDisplay", 10_000],
+      ["UserPromptSubmit Interrupt PreModelSwitch PostModelSwitch", 30_000],
+    ],
+  },
+  // https://docs.x.ai/build/features/hooks and xai-org/grok-build xai-grok-hooks/src/{config,event}.rs
+  grok: {
+    defaultMs: 5_000,
+    rules: [
+      ["SessionEnd", 1_500, 60_000],
+      ["UserPromptSubmit beforeSubmitPrompt", 30_000],
+      ["PostToolUse Stop SubagentStop SubagentEnd afterShellExecution afterMCPExecution afterFileEdit afterAgentResponse afterAgentThought", 600_000],
+    ],
+  },
+  // https://docs.github.com/en/copilot/reference/hooks-reference
+  copilot: { defaultMs: 30_000 },
+  // https://antigravity.google/docs/hooks
+  antigravity: { defaultMs: 30_000 },
+  // https://cursor.com/docs/hooks ("platform default", no number documented -> Packdeck 30s fallback)
+  cursor: { defaultMs: DEFAULT_HOOK_TIMEOUT_MS },
+};
+
+const BY_EVENT = Object.fromEntries(Object.entries(DOCUMENTED).map(([dialect, spec]) => [
+  dialect,
+  new Map((spec.rules ?? []).flatMap(([events, defaultMs, maxMs]) =>
+    events.split(" ").map((event) => [normalizeHookEvent(event), { event, defaultMs, maxMs }] as const),
+  )),
+])) as Record<HookDialect, Map<string, { event: string; defaultMs: number; maxMs?: number }>>;
+
+export interface ResolvedHookTimeout {
+  timeoutMs: number;
   maxMs: number;
   maxFromAgent: boolean;
-  event: string;
-}
-
-const TIMEOUT_PRESET_SECONDS = [1, 3, 5, 15, 30, 60, 120, 300, 600] as const;
-
-function normEvent(event: string): string {
-  return event.trim().replace(/[_-]/g, "").toLowerCase();
-}
-
-// Claude Code (https://code.claude.com/docs/en/hooks, "Timeouts" and "SessionEnd input"):
-// Command/HTTP/MCP default 600s, prompt 30s, agent 60s. Event-specific defaults take precedence:
-// UserPromptSubmit, Interrupt, PreModelSwitch, PostModelSwitch -> 30s; MessageDisplay -> 10s;
-// SessionEnd -> 1.5s default, per-hook timeout raises budget up to 60s.
-const CLAUDE_30S_EVENTS = new Map<string, string>([
-  ["userpromptsubmit", "UserPromptSubmit"],
-  ["interrupt", "Interrupt"],
-  ["premodelswitch", "PreModelSwitch"],
-  ["postmodelswitch", "PostModelSwitch"],
-]);
-
-// Grok Build terminal (https://docs.x.ai/build/features/hooks and xai-org/grok-build xai-grok-hooks/src/{config,event}.rs):
-// PostToolUse (plus Cursor desktop post-tool aliases it loads), Stop, SubagentStop/SubagentEnd -> 600s;
-// UserPromptSubmit (plus beforeSubmitPrompt) -> 30s; SessionEnd -> 1.5s default, clipped to 60s;
-// everything else (including PreToolUse) -> 5s.
-const GROK_600S_EVENTS = new Map<string, string>([
-  ["posttooluse", "PostToolUse"],
-  ["stop", "Stop"],
-  ["subagentstop", "SubagentStop"],
-  ["subagentend", "SubagentEnd"],
-  ["aftershellexecution", "PostToolUse"],
-  ["aftermcpexecution", "PostToolUse"],
-  ["afterfileedit", "PostToolUse"],
-  ["afteragentresponse", "PostToolUse"],
-  ["afteragentthought", "PostToolUse"],
-]);
-
-const GROK_30S_EVENTS = new Map<string, string>([
-  ["userpromptsubmit", "UserPromptSubmit"],
-  ["beforesubmitprompt", "UserPromptSubmit"],
-]);
-
-// Codex (https://learn.chatgpt.com/docs/hooks and openai/codex codex-rs/hooks/src/engine/discovery.rs):
-// SessionEnd and Interrupt default to 1s and clamp to 3s; all other events default to 600s.
-const CODEX_SHORT_EVENTS = new Map<string, string>([
-  ["sessionend", "SessionEnd"],
-  ["interrupt", "Interrupt"],
-]);
-
-export function documentedHookTimeout(
-  dialect: HookDialect,
-  event: string,
-  kind: HookKind = "command",
-  agentHook = false,
-): DocumentedHookTimeout {
-  const key = normEvent(event);
-  const display = event.trim() || "hook";
-
-  if (dialect === "codex") {
-    const shortEvent = CODEX_SHORT_EVENTS.get(key);
-    if (shortEvent) {
-      return { defaultMs: 1_000, defaultDocumented: true, maxMs: 3_000, maxFromAgent: true, event: shortEvent };
-    }
-    return { defaultMs: 600_000, defaultDocumented: true, maxMs: MAX_HOOK_TIMEOUT_MS, maxFromAgent: false, event: display };
-  }
-
-  if (dialect === "claude") {
-    if (key === "sessionend") {
-      return { defaultMs: 1_500, defaultDocumented: true, maxMs: 60_000, maxFromAgent: true, event: "SessionEnd" };
-    }
-    if (key === "messagedisplay") {
-      return { defaultMs: 10_000, defaultDocumented: true, maxMs: MAX_HOOK_TIMEOUT_MS, maxFromAgent: false, event: "MessageDisplay" };
-    }
-    const mediumEvent = CLAUDE_30S_EVENTS.get(key);
-    if (mediumEvent) {
-      return { defaultMs: 30_000, defaultDocumented: true, maxMs: MAX_HOOK_TIMEOUT_MS, maxFromAgent: false, event: mediumEvent };
-    }
-    const defaultMs = kind === "prompt" ? 30_000 : agentHook ? 60_000 : 600_000;
-    return { defaultMs, defaultDocumented: true, maxMs: MAX_HOOK_TIMEOUT_MS, maxFromAgent: false, event: display };
-  }
-
-  if (dialect === "grok") {
-    if (key === "sessionend") {
-      return { defaultMs: 1_500, defaultDocumented: true, maxMs: 60_000, maxFromAgent: true, event: "SessionEnd" };
-    }
-    const longEvent = GROK_600S_EVENTS.get(key);
-    if (longEvent) {
-      return { defaultMs: 600_000, defaultDocumented: true, maxMs: MAX_HOOK_TIMEOUT_MS, maxFromAgent: false, event: longEvent };
-    }
-    const promptEvent = GROK_30S_EVENTS.get(key);
-    if (promptEvent) {
-      return { defaultMs: 30_000, defaultDocumented: true, maxMs: MAX_HOOK_TIMEOUT_MS, maxFromAgent: false, event: promptEvent };
-    }
-    return { defaultMs: 5_000, defaultDocumented: true, maxMs: MAX_HOOK_TIMEOUT_MS, maxFromAgent: false, event: display };
-  }
-
-  // Copilot (https://docs.github.com/en/copilot/reference/hooks-reference) and Antigravity
-  // (https://antigravity.google/docs/hooks) both document a 30s default and no upper cap.
-  if (dialect === "copilot" || dialect === "antigravity") {
-    return { defaultMs: 30_000, defaultDocumented: true, maxMs: MAX_HOOK_TIMEOUT_MS, maxFromAgent: false, event: display };
-  }
-
-  // Grok Build desktop / Cursor (https://cursor.com/docs/hooks) lists "platform default" without a number.
-  return { defaultMs: DEFAULT_HOOK_TIMEOUT_MS, defaultDocumented: false, maxMs: MAX_HOOK_TIMEOUT_MS, maxFromAgent: false, event: display };
+  fromHook: boolean;
+  warning?: string;
 }
 
 export function formatHookTimeout(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "0s";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const sec = ms / 1000;
-  return Number.isInteger(sec) ? `${sec}s` : `${Number(sec.toFixed(3))}s`;
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${Number((ms / 1000).toFixed(3))}s`;
 }
 
-export function timeoutPresetOptions(maxMs: number): number[] {
-  return TIMEOUT_PRESET_SECONDS.filter((sec) => sec * 1000 <= maxMs);
+export function resolveTimeoutMs(
+  hookTimeoutSec: number | undefined,
+  options: {
+    dialect: HookDialect;
+    event: string;
+    kind?: HookKind;
+    agentHook?: boolean;
+    sourceKind?: HookRecord["sourceKind"];
+    timeoutSec?: number;
+    timeoutMs?: number;
+  },
+): ResolvedHookTimeout {
+  const { dialect, event, kind = "command", agentHook = false, sourceKind } = options;
+  const matched = BY_EVENT[dialect].get(normalizeHookEvent(event));
+  // Claude Code documents that timeouts on plugin-provided SessionEnd hooks do not raise its 1.5s budget;
+  // Packdeck installs pack (library) hooks through a Claude Code plugin.
+  const pluginSessionEnd = dialect === "claude" && matched?.event === "SessionEnd" && sourceKind === "library";
+  const defaultMs = matched
+    ? matched.defaultMs
+    : dialect === "claude"
+      ? (kind === "prompt" ? 30_000 : agentHook ? 60_000 : 600_000)
+      : DOCUMENTED[dialect].defaultMs;
+  const maxMs = pluginSessionEnd ? 1_500 : (matched?.maxMs ?? MAX_HOOK_TIMEOUT_MS);
+  const maxFromAgent = pluginSessionEnd || matched?.maxMs !== undefined;
+
+  let requested: number;
+  let fromHook = false;
+  if (options.timeoutMs !== undefined) {
+    if (typeof options.timeoutMs !== "number" || !Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+      throw new PackdeckError("timeoutMs must be a positive finite number");
+    }
+    requested = Math.round(options.timeoutMs);
+  } else if (options.timeoutSec !== undefined) {
+    if (typeof options.timeoutSec !== "number" || !Number.isFinite(options.timeoutSec) || options.timeoutSec <= 0) {
+      throw new PackdeckError("timeout must be a positive number of seconds");
+    }
+    requested = Math.round(options.timeoutSec * 1000);
+  } else if (typeof hookTimeoutSec === "number" && Number.isFinite(hookTimeoutSec) && hookTimeoutSec > 0) {
+    requested = Math.round(hookTimeoutSec * 1000);
+    fromHook = true;
+  } else {
+    requested = defaultMs;
+  }
+
+  if (requested < MIN_HOOK_TIMEOUT_MS) {
+    return {
+      timeoutMs: MIN_HOOK_TIMEOUT_MS,
+      maxMs,
+      maxFromAgent,
+      fromHook,
+      warning: `Timeout ${requested}ms is below minimum; raised to ${MIN_HOOK_TIMEOUT_MS}ms.`,
+    };
+  }
+  if (requested > maxMs) {
+    const scope = pluginSessionEnd ? "plugin SessionEnd" : (matched?.event ?? event);
+    const warning = maxFromAgent
+      ? `Timeout ${formatHookTimeout(requested)} exceeds ${agentName(dialect)}'s ${formatHookTimeout(maxMs)} maximum for ${scope}; clamped to ${formatHookTimeout(maxMs)}.`
+      : `Timeout ${formatHookTimeout(requested)} exceeds Packdeck's ${formatHookTimeout(maxMs)} test maximum; clamped to ${formatHookTimeout(maxMs)}.`;
+    return { timeoutMs: maxMs, maxMs, maxFromAgent, fromHook, warning };
+  }
+  return { timeoutMs: requested, maxMs, maxFromAgent, fromHook };
 }
