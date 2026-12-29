@@ -7,6 +7,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { agents, edit, writeJson } from "./agent-commands.ts";
 import { installStandIns } from "./agent-env.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 
@@ -267,3 +268,54 @@ test("Deduplicate retries a stale Codex install when the replacement hook will s
   assert.equal(own().duplicateStatus.status, "unique");
   assert.equal(engine.hooks({ sourceKind: "library" })[0].duplicateStatus.status, "standby-duplicate");
 });
+
+// The README leaves a pack's named program beside a direct start. A changed pack, unlike an approved one,
+// no longer publishes that script, so rebuilding then clears the duplicate.
+for (const source of ["pack", "skill"]) for (const firstLine of ["env", "full path"]) {
+  test(`Deduplicate for a named program in a ${source} hook beside a direct start (${firstLine})`, {
+    skip: process.platform === "win32" && "direct starts use a POSIX script's first line",
+  }, (t) => {
+    const root = scratchFolder(t, "pd-hook-");
+    const bin = path.join(root, "bin");
+    const checker = writeExecutableStandIn(bin, "checker");
+    t.after(scopeExecutableSearch(bin));
+    const script = `#!${firstLine === "env" ? "/usr/bin/env checker" : checker}\nexit\n`;
+    const skill = source === "skill";
+    const homes = defaultHomes(path.join(root, "First Last"));
+    const folders = skill ? [homes.claude] : [homes.claude, homes.codex, homes.grok];
+    for (const folder of folders) fs.mkdirSync(folder, { recursive: true });
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    const pack = path.join(root, "guard");
+    const file = skill ? "skills/ship/check" : "check";
+    const command = `checker "\${CLAUDE_PLUGIN_ROOT}/${file}" --strict`;
+    const hooks = (command: string) => ({ PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] });
+    writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "guard", version: "1.0.0" });
+    if (skill) {
+      fs.mkdirSync(path.join(pack, "skills/ship"), { recursive: true });
+      fs.writeFileSync(path.join(pack, "skills/ship/SKILL.md"), `---\nname: ship\ndescription: Ships a release.\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: '${command}'\n---\nShip it.\n`);
+    } else writeJson(path.join(pack, "hooks/hooks.json"), { hooks: hooks(command) });
+    fs.writeFileSync(path.join(pack, file), script, { mode: 0o755 });
+    const { id } = engine.add(pack);
+    const part = engine.hooks({ sourceKind: "library" })[0]!;
+    engine.allowPart(part.id, part.approvalHash!);
+    engine.createProfile("Work");
+    engine.addToProfile("Work", id);
+    engine.on("Work");
+    fs.writeFileSync(path.join(homes.userHome!, "check"), script, { mode: 0o755 });
+    const own = hooks("~/check --strict");
+    edit(path.join(homes.claude, "settings.json"), (settings) => { settings.hooks = own; });
+    if (!skill) writeJson(path.join(homes.codex, "hooks.json"), { hooks: own });
+    const panel = createPanelRequests(engine);
+    const rows = () => panel["packdeck.snapshot"]().hooks.map(({ rootId, duplicateStatus, canDeduplicate }) =>
+      [rootId, duplicateStatus.status, Boolean(canDeduplicate)]).sort();
+    const personal = skill ? ["claude"] : ["claude", "codex"];
+    const retained = [...personal, "library:guard"].map((name) => [name, "active-duplicate", false]);
+    assert.deepEqual(rows(), retained);
+    engine.dedupe({ fix: true });
+    assert.deepEqual(rows(), retained);
+    fs.appendFileSync(path.join(part.pluginRoot!, file), "# changed\n");
+    assert.deepEqual(rows().filter(([name]) => name !== "library:guard"), personal.map((name) => [name, "active-duplicate", true]));
+    engine.dedupe({ fix: true });
+    assert.deepEqual(rows(), [...personal, "library:guard"].map((name) => [name, "unique", false]));
+  });
+}

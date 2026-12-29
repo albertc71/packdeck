@@ -393,7 +393,7 @@ function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeRead
   return writtenHookIdentity(
     { event: hook.rawEvent ?? hook.event, matcher, hookType: hook.kind, target, argv },
     part ? null : path.dirname(hook.sourceFile),
-    { anyLauncher: true, within: part && hook.pluginRoot, home },
+    { anyLauncher: true, within: part && hook.pluginRoot, pinnedProgram: part?.program, home },
   );
 }
 
