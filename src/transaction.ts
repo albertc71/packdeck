@@ -341,7 +341,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
   const refuse = (error: unknown): never => {
     if (staged) {
       try {
-        staged.cleanup(options.checkFolder, (priorAccess ?? options.restoreAccess)?.uid);
+        staged.cleanup(options.checkFolder);
       } catch (cleanup) {
         if (error instanceof Error) error.message += `; ${path.basename(temporary)} was left beside ${path.basename(file)}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
       }

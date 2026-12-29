@@ -29,7 +29,7 @@ export interface OwnedFileHandle {
   identity: fs.BigIntStats;
   parentStat: fs.BigIntStats;
   parentReal: string;
-  cleanup: (checkFolder?: () => void, preservedOwner?: number) => void;
+  cleanup: (checkFolder?: () => void) => void;
   forget?: () => void;
 }
 
@@ -471,9 +471,9 @@ export function createPrivateOwnedFile(
       const identity = fs.fstatSync(fd, { bigint: true });
       const handle: OwnedFileHandle = {
         identity, parentStat, parentReal,
-        cleanup(overrideCheckFolder, preservedOwner) {
-          // The folder may still be there when its contents are not. Only a removal settles the record.
-          if (cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder, settingsCopyOwners(Number(identity.uid), preservedOwner))) handle.forget?.();
+        cleanup(overrideCheckFolder) {
+          // A changed owner needs the deferred fingerprint check. A missing file may still return with its folder.
+          if (cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder, settingsCopyOwners(Number(identity.uid)))) handle.forget?.();
         },
       };
       owned = handle;

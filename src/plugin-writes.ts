@@ -287,7 +287,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
         backupStat = assertOwnedTemp(backup, stagedBackup.identity, backupChanged);
         backupNode = nodeId(stagedBackup.identity);
       } catch (error) {
-        try { stagedBackup.cleanup(undefined, settingsAccess?.uid); } catch { /* recovery still has the copy's own record */ }
+        try { stagedBackup.cleanup(); } catch { /* recovery still has the copy's own record */ }
         throw error;
       }
     } else {
@@ -336,7 +336,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     save(current.home, current.pending);
     if (old !== ABSENT && !parked) {
       if (stagedBackup) {
-        try { stagedBackup.cleanup(undefined, settingsAccess?.uid); } catch { /* recovery still has the copy's own record */ }
+        try { stagedBackup.cleanup(); } catch { /* recovery still has the copy's own record */ }
       } else {
         dropUnused(step, () => removeTree(backup));
       }

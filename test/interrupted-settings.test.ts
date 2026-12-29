@@ -374,9 +374,10 @@ for (const replaced of ["replacement", "backup"]) test(`a different inode at the
   assert.equal(fs.existsSync(other), true);
 });
 
-for (const copyKind of ["direct replacement", "change-set replacement", "change-set backup"]) for (const reowned of [false, true]) {
-  test(`${copyKind} recovery checks the preserved owner (later ownership change: ${reowned})`, { skip: process.platform !== "linux" }, (t) => {
-    const { home, folder, file, open, emptyFolder } = setup(t);
+for (const copyKind of ["direct replacement", "change-set replacement", "change-set backup"]) for (const scenario of ["preserved", "reowned", "edited"]) {
+  test(`${copyKind} recovery checks the preserved owner (${scenario})`, { skip: process.platform !== "linux" }, (t) => {
+    const { folder, file, open, emptyFolder } = setup(t);
+    const edited = '{"theme":"mine"}\n';
     const originalOwner = process.getuid!() + 12345;
     const { lstatSync, chownSync } = fs;
     const { applyAcl } = settingsAclOps;
@@ -397,22 +398,36 @@ for (const copyKind of ["direct replacement", "change-set replacement", "change-
     });
     const interrupt = t.mock.method(settingsAclOps, "applyAcl", (...args: Parameters<typeof applyAcl>) => {
       applyAcl(...args);
-      if (!putBack && args[0] === file && isBackupName(path.basename(args[1])) === (copyKind === "change-set backup")) {
+      if (!copy && args[0] === file && isBackupName(path.basename(args[1])) === (copyKind === "change-set backup")) {
         copy = args[1];
         assert.equal(fs.lstatSync(copy).uid, originalOwner);
-        putBack = emptyFolder();
+        if (scenario === "edited") {
+          fs.writeFileSync(copy, edited);
+          if (copyKind !== "change-set backup") throw new Error("stopped after the edit");
+        } else putBack = emptyFolder();
       }
     });
     try {
-      assert.throws(() => copyKind === "direct replacement" ? open().on("Daily") : switchSet(open()));
-      assert.ok(putBack);
+      assert.throws(() => copyKind === "direct replacement" ? open().on("Daily") : switchSet(open()), (error: unknown) => {
+        if (error instanceof assert.AssertionError) throw error;
+        return true;
+      });
       assert.ok(copy);
-      putBack();
-      if (reowned) owners.set(lstatSync(copy, { bigint: true }).ino, originalOwner + 1);
-      const next = open();
-      const notes = [...next.restore(), ...next.recoveryNotices()];
-      assert.equal(fs.existsSync(copy), reowned);
-      if (reowned) assert.ok(notes.some((note) => note.includes(path.basename(copy!))), notes.join("\n"));
+      if (scenario === "edited") {
+        assert.equal(fs.readFileSync(copy, "utf8"), edited);
+        const aside = path.join(folder, "my-edited-copy");
+        fs.renameSync(copy, aside);
+        open().restore();
+        assert.equal(fs.readFileSync(aside, "utf8"), edited);
+      } else {
+        assert.ok(putBack);
+        putBack();
+        if (scenario === "reowned") owners.set(lstatSync(copy, { bigint: true }).ino, originalOwner + 1);
+        const next = open();
+        const notes = [...next.restore(), ...next.recoveryNotices()];
+        assert.equal(fs.existsSync(copy), scenario === "reowned");
+        if (scenario === "reowned") assert.ok(notes.some((note) => note.includes(path.basename(copy!))), notes.join("\n"));
+      }
       assert.equal(fs.readFileSync(file, "utf8"), original);
     } finally {
       interrupt.mock.restore();
