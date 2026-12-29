@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
-import { loadStashedHooks } from "../src/hooks.ts";
+import { loadStashedHooks, restoreAllStashedHooks } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadSwitchReceipts } from "../src/store.ts";
@@ -273,7 +273,7 @@ function setup(
   const listHooks = () => app["packdeck.hooks.list"]();
   const receiptCount = () => loadSwitchReceipts(packdeckHome).receipts.length;
 
-  return { home, packdeckHome, at, service, app, listHooks, arrive, seen, receiptCount };
+  return { home, homes, packdeckHome, at, service, app, listHooks, arrive, seen, receiptCount };
 }
 
 for (const [title, layout] of Object.entries(LAYOUTS)) {
@@ -541,7 +541,6 @@ test("batch execution re-checks readers per item, preserves relative link on che
   const start = seen();
   const startReceipts = receiptCount();
 
-  // Step 1: initial preflight sees a.ts read by [opencode, pi] and b.ts read by [copilot, opencode] (Pi still shadows index.js).
   const first = app["packdeck.hooks.toggleMany"]({
     items: [
       { id: aHook.id, enabled: false, harness: "opencode" },
@@ -561,9 +560,6 @@ test("batch execution re-checks readers per item, preserves relative link on che
   fs.mkdirSync(path.dirname(bQuarantineSentinel), { recursive: true });
   fs.writeFileSync(bQuarantineSentinel, "sentinel", "utf8");
 
-  // Step 2: confirming [opencode, pi] for a.ts and [copilot, opencode] for b.ts moves a.ts, exposing Pi on b.ts;
-  // toggleHooksMany must stop before moving b.ts (sentinel untouched), restore a.ts as its exact relative symlink
-  // "../shared/a.ts", write no receipt, and return the renewed 3-agent list [copilot, opencode, pi] for b.ts.
   const midBatch = app["packdeck.hooks.toggleMany"]({
     items: [
       { id: aHook.id, enabled: false, harness: "opencode", confirmedReaders: ["opencode", "pi"] },
@@ -585,8 +581,6 @@ test("batch execution re-checks readers per item, preserves relative link on che
   assert.deepEqual(seen(), start);
   assert.equal(receiptCount(), startReceipts);
 
-  // Remove the sentinel before confirming the renewed 3-agent list with its disclosed initialReaders; preflight must
-  // accept the disclosed fallback readers rather than looping back to the 2-agent prompt, and exact write checks succeed.
   fs.rmSync(bQuarantineSentinel, { force: true });
   const confirmed = app["packdeck.hooks.toggleMany"]({
     items: [
@@ -599,6 +593,46 @@ test("batch execution re-checks readers per item, preserves relative link on che
   assert.equal(confirmed.needsConfirmation, undefined);
   assert.equal(fs.lstatSync(at(".config/opencode/plugins/a.ts"), { throwIfNoEntry: false }), undefined);
   assert.equal(fs.existsSync(at(".config/opencode/plugins/b.ts")), false);
+
+  // Re-enabling [a.ts, b.ts] reverses the shadowing: while both are absent Pi scans both links, so b.ts starts with
+  // [copilot, opencode, pi], then loses Pi once a.ts is restored and must re-prompt with observed [copilot, opencode]
+  // rather than unioning Pi back in forever.
+  const enableFirst = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: aHook.id, enabled: true, harness: "opencode" },
+      { id: bHook.id, enabled: true, harness: "opencode" },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(enableFirst.changed, false);
+  assert.deepEqual(sorted(enableFirst.needsConfirmation?.find((item) => item.id === aHook.id)?.readers ?? []), ["opencode", "pi"]);
+  assert.deepEqual(sorted(enableFirst.needsConfirmation?.find((item) => item.id === bHook.id)?.readers ?? []), ["copilot", "opencode", "pi"]);
+
+  const enableMid = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: aHook.id, enabled: true, harness: "opencode", confirmedReaders: ["opencode", "pi"] },
+      { id: bHook.id, enabled: true, harness: "opencode", confirmedReaders: ["copilot", "opencode", "pi"] },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(enableMid.changed, false);
+  const bEnablePrompt = enableMid.needsConfirmation?.find((item) => item.id === bHook.id);
+  assert.deepEqual(sorted(bEnablePrompt?.readers ?? []), ["copilot", "opencode"]);
+  assert.deepEqual(sorted(bEnablePrompt?.initialReaders ?? []), ["copilot", "opencode", "pi"]);
+  assert.equal(fs.lstatSync(at(".config/opencode/plugins/a.ts"), { throwIfNoEntry: false }), undefined);
+  assert.equal(fs.existsSync(at(".config/opencode/plugins/b.ts")), false);
+
+  const enableDone = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: aHook.id, enabled: true, harness: "opencode", confirmedReaders: ["opencode", "pi"] },
+      { id: bHook.id, enabled: true, harness: "opencode", confirmedReaders: ["copilot", "opencode"], confirmedInitialReaders: bEnablePrompt?.initialReaders },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(enableDone.changed, true);
+  assert.equal(enableDone.needsConfirmation, undefined);
+  assert.equal(fs.existsSync(at(".config/opencode/plugins/a.ts")), true);
+  assert.equal(fs.existsSync(at(".config/opencode/plugins/b.ts")), true);
 });
 
 test("batch mid-flight undo reverses stash switches cleanly and refuses to re-stash a re-enabled Grok disabled-hooks entry", (t) => {
@@ -708,7 +742,6 @@ test("failed stash undo preserves unreversed hook records and hand edits across 
   assert.deepEqual(keptAfterBatch.map((entry) => entry.id), [local.id], "unreversed local hook kept its only stash record");
   assert.deepEqual(keptAfterBatch[0]!.entryJson, { type: "command", command: "echo local" });
 
-  // Re-enabling local from the preserved stash record restores the hook while keeping the hand edit intact.
   const restoredLocal = app["packdeck.hooks.toggle"]({
     id: local.id,
     enabled: true,
@@ -722,8 +755,8 @@ test("failed stash undo preserves unreversed hook records and hand edits across 
   assert.match(JSON.stringify(localAfterRestore.hooks), /echo local/);
   assert.deepEqual(loadStashedHooks(packdeckHome), []);
 
-  // Part 2: sibling caller switchNamedHooks uses the same writeStashSwitch undo closure; when config.toml fails after
-  // settings.local.json is hand-edited, guard's rollback must still keep local's stash record and both hand edits.
+  // Fault injection for sibling caller switchNamedHooks: hand-edit both settings.local.json and config.toml during
+  // config.toml's write so rollback exercises the same writeStashSwitch undo closure.
   stage = "named";
   assert.throws(
     () => service.switchNamedHooks([guard.id, local.id, grokOk.id], false),
@@ -735,6 +768,92 @@ test("failed stash undo preserves unreversed hook records and hand edits across 
   const keptAfterNamed = loadStashedHooks(packdeckHome);
   assert.deepEqual(keptAfterNamed.map((entry) => entry.id), [local.id], "switchNamedHooks preserved local's stash record");
   assert.deepEqual(keptAfterNamed[0]!.entryJson, { type: "command", command: "echo local" });
+});
+
+test("enable undo preserves stash order for byte-exact restore across switchNamedHooks and toggleHooksMany, and refuses corrupt stash", (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-enable-order-probe-"))) return;
+  let stage: "off" | "named-fail" | "app-link" | "corrupt-stash" = "off";
+  const handEditGrok = '[skills]\ndisabled = ["manual"]\n\n[[hooks.pre_tool_use]]\nname = "grok-ok"\nmatcher = "Bash"\ncommand = "echo grok-ok"\n';
+  const { home, homes, packdeckHome, at, service, app, listHooks } = setup(t, {
+    files: {
+      ".grok/config.toml": '[skills]\ndisabled = []\n\n[[hooks.pre_tool_use]]\nname = "grok-ok"\nmatcher = "Bash"\ncommand = "echo grok-ok"\n',
+    },
+    readers: {},
+    beforeWrite: (file, pathAt) => {
+      if (stage === "named-fail" && file === pathAt(".grok/config.toml")) {
+        stage = "off";
+        fs.writeFileSync(pathAt(".grok/config.toml"), handEditGrok, "utf8");
+      } else if (stage === "app-link" && file === pathAt(".claude/settings.json")) {
+        stage = "off";
+        fs.mkdirSync(pathAt(".copilot/hooks"), { recursive: true });
+        fs.symlinkSync(pathAt(".grok/hooks/tidy.sh"), pathAt(".copilot/hooks/borrowed.sh"), "file");
+      } else if (stage === "corrupt-stash" && file === pathAt(".grok/config.toml")) {
+        stage = "off";
+        fs.writeFileSync(path.join(packdeckHome, "disabled-hooks.json"), "{corrupt", "utf8");
+        fs.writeFileSync(pathAt(".grok/config.toml"), handEditGrok, "utf8");
+      }
+    },
+  });
+  const guard = listHooks().find((h) => h.command === "echo guard")!;
+  const log = listHooks().find((h) => h.command === "echo log")!;
+  const grokOk = listHooks().find((h) => h.command === "echo grok-ok")!;
+  const tidy = listHooks().find((h) => h.sourceFile === at(".grok/hooks/tidy.sh"))!;
+  assert.ok(guard && log && grokOk && tidy);
+
+  const origClaude = fs.readFileSync(at(".claude/settings.json"), "utf8");
+  const origGrok = fs.readFileSync(at(".grok/config.toml"), "utf8");
+
+  // Stash guard then log from the same PreToolUse matcher group, followed by grok-ok, so LIFO Restore depends on
+  // disabled-hooks.json keeping guard before log.
+  app["packdeck.hooks.toggle"]({ id: guard.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] });
+  app["packdeck.hooks.toggle"]({ id: log.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] });
+  app["packdeck.hooks.toggle"]({ id: grokOk.id, enabled: false, harness: "grok", singleAgent: true });
+  assert.deepEqual(loadStashedHooks(packdeckHome).map((entry) => entry.id), [guard.id, log.id, grokOk.id]);
+
+  stage = "named-fail";
+  assert.throws(() => service.switchNamedHooks([guard.id, log.id, grokOk.id], true), /config\.toml changed/i);
+  assert.deepEqual(loadStashedHooks(packdeckHome).map((entry) => entry.id), [guard.id, log.id, grokOk.id]);
+  fs.writeFileSync(at(".grok/config.toml"), fs.readFileSync(at(".grok/config.toml"), "utf8").replace('["manual"]', "[]"), "utf8");
+  const afterNamedRestore = restoreAllStashedHooks(packdeckHome, homes, [home]);
+  assert.equal(afterNamedRestore.notices.length, 0);
+  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), origClaude, "Restore rebuilt original byte-exact single matcher group after switchNamedHooks undo");
+
+  // App enable undo of only the earlier entry (guard) while log stays stashed must put guard back before log.
+  fs.writeFileSync(at(".grok/config.toml"), origGrok, "utf8");
+  app["packdeck.hooks.toggle"]({ id: guard.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] });
+  app["packdeck.hooks.toggle"]({ id: log.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] });
+  app["packdeck.hooks.toggle"]({ id: tidy.id, enabled: false, harness: "grok", singleAgent: true });
+  assert.deepEqual(loadStashedHooks(packdeckHome).map((entry) => entry.id), [guard.id, log.id]);
+
+  stage = "app-link";
+  const mid = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: guard.id, enabled: true, harness: "grok", confirmedReaders: ["claude", "grok"] },
+      { id: tidy.id, enabled: true, harness: "grok" },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(mid.changed, false);
+  assert.deepEqual(loadStashedHooks(packdeckHome).map((entry) => entry.id), [guard.id, log.id]);
+  fs.rmSync(at(".copilot/hooks/borrowed.sh"), { force: true });
+  const afterAppRestore = restoreAllStashedHooks(packdeckHome, homes, [home]);
+  assert.equal(afterAppRestore.notices.length, 0);
+  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), origClaude, "Restore rebuilt original byte-exact single matcher group after toggleHooksMany undo");
+
+  // A corrupt disabled-hooks.json during undo must fail instead of being treated as empty and overwritten.
+  app["packdeck.hooks.toggle"]({ id: guard.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] });
+  app["packdeck.hooks.toggle"]({ id: grokOk.id, enabled: false, harness: "grok", singleAgent: true });
+  stage = "corrupt-stash";
+  assert.throws(
+    () => service.switchNamedHooks([guard.id, grokOk.id], true),
+    /config\.toml changed.*could not be put back.*disabled-hooks\.json could not be parsed/i,
+  );
+  assert.equal(fs.readFileSync(path.join(packdeckHome, "disabled-hooks.json"), "utf8"), "{corrupt");
+  assert.throws(
+    () => app["packdeck.hooks.toggle"]({ id: log.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] }),
+    /disabled-hooks\.json could not be parsed/i,
+  );
+  assert.equal(fs.readFileSync(path.join(packdeckHome, "disabled-hooks.json"), "utf8"), "{corrupt");
 });
 
 test("two independent Pi bundles retain earlier observed fallbacks across retries and finish on confirm", (t) => {
@@ -771,20 +890,17 @@ test("two independent Pi bundles retain earlier observed fallbacks across retrie
         : target;
     });
 
-  // Step 1: initial preflight names a and c.
   const r1 = app["packdeck.hooks.toggleMany"]({ items: baseTargets, singleAgent: true });
   assert.equal(r1.changed, false);
   assert.deepEqual(r1.needsConfirmation?.map((entry) => entry.id), [a.id, c.id]);
   assert.deepEqual(seen(), start);
 
-  // Step 2: confirming a and c moves a, hits b fallback, undoes a, and returns [a, b, c] with b's initialReaders.
   const r2 = app["packdeck.hooks.toggleMany"]({ items: confirmFrom(r1.needsConfirmation!), singleAgent: true });
   assert.equal(r2.changed, false);
   assert.deepEqual(r2.needsConfirmation?.map((entry) => entry.id), [a.id, b.id, c.id]);
   assert.deepEqual(r2.needsConfirmation?.find((entry) => entry.id === b.id)?.initialReaders, ["opencode"]);
   assert.deepEqual(seen(), start);
 
-  // Step 3: confirming [a, b, c] moves a, b, c, hits d fallback, undoes c/b/a, and retains b alongside d ([a, b, c, d]).
   const r3 = app["packdeck.hooks.toggleMany"]({ items: confirmFrom(r2.needsConfirmation!), singleAgent: true });
   assert.equal(r3.changed, false);
   assert.deepEqual(r3.needsConfirmation?.map((entry) => entry.id), [a.id, b.id, c.id, d.id]);
@@ -793,7 +909,6 @@ test("two independent Pi bundles retain earlier observed fallbacks across retrie
   assert.deepEqual(seen(), start);
   assert.equal(receiptCount(), startReceipts);
 
-  // Step 4: confirming [a, b, c, d] finishes cleanly and moves all four plugins.
   const r4 = app["packdeck.hooks.toggleMany"]({ items: confirmFrom(r3.needsConfirmation!), singleAgent: true });
   assert.equal(r4.changed, true);
   assert.equal(r4.needsConfirmation, undefined);
@@ -818,7 +933,7 @@ test("removed starting reader on a later batch item re-prompts before mutating a
   assert.ok(lint && guard);
   assert.equal(lint.states.find((s) => s.harness === "grok")?.status, "off-external");
 
-  // Stash guard first so enabling [lint, guard] exercises both Grok disabled-hooks and a shared stashed hook.
+  // Stash guard first so enabling [lint, guard] combines Grok disabled-hooks with a shared stashed hook.
   const stashed = app["packdeck.hooks.toggle"]({
     id: guard.id,
     enabled: false,
@@ -830,7 +945,6 @@ test("removed starting reader on a later batch item re-prompts before mutating a
   const origDisabledHooks = fs.readFileSync(at(".grok/disabled-hooks"), "utf8");
   const stashedClaude = fs.readFileSync(at(".claude/settings.json"), "utf8");
 
-  // Step 1: preflight asks about guard with [claude, copilot, grok] (not a fallback: no initialReaders).
   const first = app["packdeck.hooks.toggleMany"]({
     items: [
       { id: lint.id, enabled: true, harness: "grok" },
@@ -843,8 +957,7 @@ test("removed starting reader on a later batch item re-prompts before mutating a
   assert.deepEqual(sorted(first.needsConfirmation[0]!.readers), ["claude", "copilot", "grok"]);
   assert.equal(first.needsConfirmation[0]!.initialReaders, undefined);
 
-  // Remove the Copilot link before Confirm: preflight must reject the stale 3-agent starting set BEFORE touching
-  // .grok/disabled-hooks, re-prompting with [claude, grok] instead of enabling lint irreversibly.
+  // Drop Copilot before Confirm so the starting reader set is stale before the irreversible Grok entry runs.
   fs.rmSync(at(".copilot/hooks.json"), { force: true });
   const staleConfirm = app["packdeck.hooks.toggleMany"]({
     items: [
@@ -859,7 +972,6 @@ test("removed starting reader on a later batch item re-prompts before mutating a
   assert.equal(fs.readFileSync(at(".grok/disabled-hooks"), "utf8"), origDisabledHooks, "Grok disabled-hooks stayed untouched");
   assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), stashedClaude, "guard stayed stashed");
 
-  // Confirming the current [claude, grok] readers now enables both hooks cleanly.
   const confirmed = app["packdeck.hooks.toggleMany"]({
     items: [
       { id: lint.id, enabled: true, harness: "grok" },

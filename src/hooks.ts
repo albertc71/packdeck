@@ -534,6 +534,60 @@ function extractHookDetails(
   };
 }
 
+function readLiveStashedHooks(home: string): StashedHookEntry[] {
+  const file = path.join(home, STASH_FILE);
+  let rawText: string;
+  try {
+    rawText = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+    throw new PackdeckError(`${STASH_FILE} could not be read (${error instanceof Error ? error.message : String(error)}); leaving stash unchanged`, { cause: error });
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawText) as unknown;
+  } catch (error) {
+    throw new PackdeckError(`${STASH_FILE} could not be parsed (${error instanceof Error ? error.message : String(error)}); leaving stash unchanged`, { cause: error });
+  }
+  if (!Array.isArray(raw)) {
+    throw new PackdeckError(`${STASH_FILE} is not a valid hook stash list; leaving stash unchanged`);
+  }
+  return raw as StashedHookEntry[];
+}
+
+// Re-inserts entries removed by a switch back into the live stash at their original relative positions from `before`
+// so LIFO Restore hits each hook's byte-exact snapshot without dropping unrelated live records.
+function reinsertStashedEntries(
+  current: StashedHookEntry[],
+  before: StashedHookEntry[],
+  entryIds: Set<string>,
+): StashedHookEntry[] {
+  const beforeOrder = new Map(before.map((item, index) => [item.id, index]));
+  const toRestore = before.filter((item) => entryIds.has(item.id));
+  const result = [...current];
+  for (const entry of toRestore) {
+    const origIdx = beforeOrder.get(entry.id)!;
+    const afterIdx = result.findIndex((item) => {
+      const idx = beforeOrder.get(item.id);
+      return idx !== undefined && idx > origIdx;
+    });
+    if (afterIdx >= 0) {
+      result.splice(afterIdx, 0, entry);
+      continue;
+    }
+    let insertAt = 0;
+    for (let i = result.length - 1; i >= 0; i -= 1) {
+      const idx = beforeOrder.get(result[i]!.id);
+      if (idx !== undefined && idx < origIdx) {
+        insertAt = i + 1;
+        break;
+      }
+    }
+    result.splice(insertAt, 0, entry);
+  }
+  return result;
+}
+
 export function loadStashedHooks(home: string): StashedHookEntry[] {
   const file = path.join(home, STASH_FILE);
   if (!fs.existsSync(file)) return [];
@@ -842,21 +896,21 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     }
   };
   const entryIds = new Set(entries.map(({ id }) => id));
-  const before = loadStashedHooks(home);
+  const before = readLiveStashedHooks(home);
   const replaced = before.filter((item) => entryIds.has(item.id));
   const others = before.filter((item) => !entryIds.has(item.id));
   const after = enabled ? others : [...others, ...entries];
   beforeWrite?.(place);
   swap(!enabled, text, before, after);
   return () => {
-    // Reload the live stash instead of restoring an old snapshot, so undoing one hook never drops records left
-    // behind by another hook whose settings undo refused a hand edit.
-    const current = loadStashedHooks(home);
+    // Reload the live stash strictly instead of restoring a stale snapshot or treating a read error as empty, so
+    // undoing one hook preserves both original LIFO positions and records left by another hook's refused undo.
+    const current = readLiveStashedHooks(home);
     if (enabled) {
-      if (current.some((item) => entryIds.has(item.id))) {
+      if (current.some((item) => entryIds.has(item.id)) || replaced.length !== entries.length) {
         throw new PackdeckError(`${STASH_FILE} changed while Packdeck was switching hooks; cannot safely undo ${path.basename(place)}`);
       }
-      swap(true, [text[1], text[0]], current, [...current, ...entries]);
+      swap(true, [text[1], text[0]], current, reinsertStashedEntries(current, before, entryIds));
       return;
     }
     const matchesSaved = entries.every((entry) => {
@@ -866,7 +920,8 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     if (!matchesSaved) {
       throw new PackdeckError(`${STASH_FILE} changed while Packdeck was switching hooks; cannot safely undo ${path.basename(place)}`);
     }
-    const remaining = [...current.filter((item) => !entryIds.has(item.id)), ...replaced];
+    const withoutOurs = current.filter((item) => !entryIds.has(item.id));
+    const remaining = replaced.length ? reinsertStashedEntries(withoutOurs, before, new Set(replaced.map(({ id }) => id))) : withoutOurs;
     swap(false, [text[1], text[0]], current, remaining);
   };
 }
@@ -3168,37 +3223,19 @@ export function toggleHooksMany(
           );
         }
         const restored = scanHooks(options.homes, home);
-        const { shared: atRest } = collectShared(restored);
         const keyOf = (id: string, harness: HarnessId) => `${id}\0${harness}`;
-        const atRestByKey = new Map(atRest.map((entry) => [keyOf(entry.id, entry.requestedHarness), entry]));
-        const merged = new Map<string, HookSharedReaders>(atRest.map((entry) => [keyOf(entry.id, entry.requestedHarness), { ...entry }]));
-        // Retain every live fallback observed at earlier writes in this attempt alongside the newly blocked item,
-        // recording the restored-disk starting readers on initialReaders so the next preflight validates both.
+        const atRest = new Map(collectShared(restored).shared.map((entry) => [keyOf(entry.id, entry.requestedHarness), entry]));
+        const nextByKey = new Map(atRest);
+        // Keep the actual readers observed at each write in readers and the restored-disk starting readers in
+        // initialReaders so both newly exposed and shadowed mid-batch fallbacks complete without relaxing either check.
         for (const seen of [...observed, res.needsConfirmation]) {
           const key = keyOf(seen.id, seen.requestedHarness);
-          const base = atRestByKey.get(key);
-          const starting: HarnessId[] = base ? base.readers : [seen.requestedHarness];
-          if (sameReaders(starting, seen.readers)) {
-            merged.set(key, base ?? seen);
-          } else {
-            const existing = merged.get(key);
-            merged.set(key, {
-              ...seen,
-              readers: [...new Set([...(existing?.readers ?? starting), ...seen.readers])],
-              initialReaders: starting,
-            });
-          }
+          const starting: HarnessId[] = atRest.get(key)?.readers ?? [seen.requestedHarness];
+          nextByKey.set(key, sameReaders(starting, seen.readers) ? (atRest.get(key) ?? seen) : { ...seen, initialReaders: starting });
         }
-        const nextShared: HookSharedReaders[] = [];
-        const emitted = new Set<string>();
-        for (const batchItem of items) {
-          if (batchItem.harness === undefined) continue;
-          const key = keyOf(batchItem.id, batchItem.harness);
-          const entry = merged.get(key);
-          if (!entry || emitted.has(key)) continue;
-          emitted.add(key);
-          nextShared.push(entry);
-        }
+        const nextShared = [...new Set(items.flatMap((batchItem) => (batchItem.harness !== undefined ? [keyOf(batchItem.id, batchItem.harness)] : [])))]
+          .map((key) => nextByKey.get(key))
+          .filter((entry): entry is HookSharedReaders => entry !== undefined);
         return { hooks: restored, changed: false, effects: [], notices: [], needsConfirmation: nextShared };
       }
       done.push(res);
