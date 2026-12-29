@@ -66,7 +66,7 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent, pluginOnly =
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return;
-    return `Packdeck kept ${place}, which it could not verify or remove${code ? ` (${code})` : ""}. It will check again on the next write.`;
+    return `Packdeck kept ${settingsConflictPath(error, place)}, which it could not verify or remove${code ? ` (${code})` : ""}. It will check again on the next write.`;
   }
 }
 
@@ -125,7 +125,18 @@ export function transferSettingsStage(home: string, stage: SettingsStage): void 
 type StageEntry = { stage: SettingsStage; identity: fs.BigIntStats };
 
 const stageStat = (file: string) => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-const stageChanged = (stage: SettingsStage) => new ChangedOutside(`Packdeck cannot show that ${stage.copy} is the settings copy it prepared`);
+
+class SettingsStageChanged extends ChangedOutside {
+  readonly place: string;
+
+  constructor(place: string) {
+    super(`Packdeck cannot show that ${place} is the settings copy it prepared`);
+    this.place = place;
+  }
+}
+
+const stageChanged = (stage: SettingsStage, place = stage.copy) => new SettingsStageChanged(place);
+export const settingsConflictPath = (error: unknown, fallback: string): string => error instanceof SettingsStageChanged ? error.place : fallback;
 
 const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const stagingName = new RegExp(`^\\.(.+)\\.${uuid}\\.tmp$`, "s");
@@ -154,11 +165,11 @@ function stageEntries(stage: SettingsStage) {
     return;
   }
   const cellStat = stageStat(cell);
-  if (cellStat && (!cellStat.isDirectory() || identity(cellStat) !== stage.cell)) throw stageChanged(stage);
+  if (cellStat && (!cellStat.isDirectory() || identity(cellStat) !== stage.cell)) throw stageChanged(stage, cell);
   const copy = stageStat(stage.copy);
   const witness = cellStat && stageStat(stage.anchor);
   const anchor = witness?.isFile() && identity(witness) === stage.file ? witness : undefined;
-  if (witness && !anchor) throw stageChanged(stage);
+  if (witness && !anchor) throw stageChanged(stage, stage.anchor);
   const owned = copy?.isFile() && identity(copy) === stage.file ? copy : undefined;
   const published = !copy && stageStat(stage.publishTo);
   return { copy, owned, anchor, cell: cellStat, published: Boolean(published && published.isFile() && identity(published) === stage.file && published.nlink === 1n) };
@@ -190,11 +201,11 @@ export function assertStagedSettings({ stage, identity }: StageEntry, message: s
 }
 
 function checkStageBytes(stage: SettingsStage, file: string, info: fs.BigIntStats, creatorOnly: boolean, finished = stage.complete): void {
-  if (info.size !== 0n && Number(info.size) !== stage.size) throw stageChanged(stage);
+  if (info.size !== 0n && Number(info.size) !== stage.size) throw stageChanged(stage, file);
   const bytes = readPlain(file, file, info, (fd) => fs.readFileSync(fd));
   const exact = digest(bytes) === stage.expected;
   const owners = finished && !exact ? undefined : settingsOwnersForFingerprint(stage.owners, exact, bytes.length);
-  if (!owners || (process.getuid && !(creatorOnly ? owners.slice(0, 1) : owners).includes(Number(info.uid)))) throw stageChanged(stage);
+  if (!owners || (process.getuid && !(creatorOnly ? owners.slice(0, 1) : owners).includes(Number(info.uid)))) throw stageChanged(stage, file);
 }
 
 export function cleanSettingsStage(stage: SettingsStage, save: () => void, creatorOnly = false): boolean {
@@ -203,19 +214,22 @@ export function cleanSettingsStage(stage: SettingsStage, save: () => void, creat
     stage.retiring = true;
     try { save(); } catch (error) { delete stage.retiring; throw error; }
   };
-  let at = stageEntries(stage);
-  if (!at) return false;
-  if (at.copy && (stage.privateOnly || !at.owned)) throw stageChanged(stage);
-  if (at.owned) {
-    if (at.owned.nlink !== (at.anchor ? 2n : 1n)) throw stageChanged(stage);
-    try { checkStageBytes(stage, stage.copy, at.owned, creatorOnly); }
+  const checkOwnedBytes = (file: string, info: fs.BigIntStats) => {
+    try { checkStageBytes(stage, file, info, creatorOnly); }
     catch (error) {
-      if (!creatorOnly && error instanceof ChangedOutside && !stage.edited) {
+      if (!creatorOnly && error instanceof SettingsStageChanged && !stage.edited) {
         stage.edited = true;
         save();
       }
       throw error;
     }
+  };
+  let at = stageEntries(stage);
+  if (!at) return false;
+  if (at.copy && (stage.privateOnly || !at.owned)) throw stageChanged(stage);
+  if (at.owned) {
+    if (at.owned.nlink !== (at.anchor ? 2n : 1n)) throw stageChanged(stage);
+    checkOwnedBytes(stage.copy, at.owned);
     if (!at.anchor) retireStage();
     if (!sameEntry(at.owned, stageEntries(stage)?.owned ?? null)) throw stageChanged(stage);
     fs.unlinkSync(stage.copy);
@@ -223,12 +237,13 @@ export function cleanSettingsStage(stage: SettingsStage, save: () => void, creat
     if (!at) return false;
   }
   if (at.anchor) {
-    if (at.anchor.nlink !== 1n && !stage.edited) return false;
-    if (!stage.edited) checkStageBytes(stage, stage.anchor, at.anchor, creatorOnly);
+    // After an edit, a surviving external link lets us retire the witness, never the last copy of that edit.
+    if (at.anchor.nlink === 1n || !stage.edited || creatorOnly) checkOwnedBytes(stage.anchor, at.anchor);
+    if (at.anchor.nlink !== 1n && (!stage.edited || creatorOnly)) return false;
   } else if (!at.published && !stage.retiring && !stage.edited) return false;
   retireStage();
   if (at.anchor) {
-    if (!sameEntry(at.anchor, stageEntries(stage)?.anchor ?? null)) throw stageChanged(stage);
+    if (!sameEntry(at.anchor, stageEntries(stage)?.anchor ?? null)) throw stageChanged(stage, stage.anchor);
     fs.unlinkSync(stage.anchor);
   }
   if (at.cell) removeSettingsCell(stage.anchor, stage.cell);
@@ -251,7 +266,7 @@ export function prepareSettingsPublication(stage: SettingsStage, target: string)
   if (at.copy) fs.unlinkSync(stage.copy);
   const single = stageEntries(stage);
   if (!single?.anchor || single.anchor.nlink !== 1n || single.copy ||
-    single.anchor.mode !== at.anchor.mode || single.anchor.uid !== at.anchor.uid || single.anchor.gid !== at.anchor.gid) throw stageChanged(stage);
+    single.anchor.mode !== at.anchor.mode || single.anchor.uid !== at.anchor.uid || single.anchor.gid !== at.anchor.gid) throw stageChanged(stage, stage.anchor);
   checkStageBytes(stage, stage.anchor, single.anchor, false, true);
   return () => {
     fs.renameSync(stage.anchor, target);
@@ -339,7 +354,9 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
       try {
         if ((!record || record.unrecorded?.()) && sameParentDirectory(parent, before, real)) {
           const info = stageStat(cell);
-          if (created && info?.isDirectory() && identity(info) === cellId) cleanupOwnedFile(cell, anchor, info, cell, created, undefined, settingsCopyOwners(Number(created.uid)));
+          if (created && info?.isDirectory() && identity(info) === cellId) {
+            cleanupOwnedFile(cell, anchor, info, cell, created, undefined, settingsCopyOwners(Number(created.uid)), { expectEmpty: true });
+          }
           removeSettingsCell(anchor, cellId);
         }
       } catch (cleanup) {

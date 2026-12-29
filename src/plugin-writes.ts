@@ -14,7 +14,7 @@ import {
   verifySettingsFastStat,
   type SettingsAccess,
 } from "./settings-access.ts";
-import { assertSettingsStagePaths, assertStagedSettings, cleanSettingsStage, createSettingsStage, settingsStageRecord, prepareSettingsPublication, recoverSettingsCopy, settingsBackupSource, settingsStageAway, settingsStagingPath, transferSettingsStage, type SettingsStage } from "./settings-staging.ts";
+import { assertSettingsStagePaths, assertStagedSettings, cleanSettingsStage, createSettingsStage, settingsStageRecord, prepareSettingsPublication, recoverSettingsCopy, settingsBackupSource, settingsConflictPath, settingsStageAway, settingsStagingPath, transferSettingsStage, type SettingsStage } from "./settings-staging.ts";
 import { readPlain } from "./paths.ts";
 import { isGone } from "./skills.ts";
 import type { FileJournal } from "./types.ts";
@@ -223,13 +223,13 @@ function backupOf(home: string, file: string): string {
 // between its two renames doesn't lose the original tree, including the identities in its ownership records.
 export const writeNode = node;
 
-export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: () => void; confirmLive?: () => void; afterPark?: () => void; settingsAccess?: SettingsAccess; stage?: SettingsStage } = {}): void {
+export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: () => void; confirmStaging?: () => void; afterPark?: () => void; settingsAccess?: SettingsAccess; stage?: SettingsStage } = {}): void {
   refuseWaiting(file);
   if (options.stage && source !== undefined) assertSettingsStagePaths(options.stage, source, file);
   if (!current) {
-    options.confirm?.();
+    options.confirmStaging?.();
     const publish = options.stage && prepareSettingsPublication(options.stage, file);
-    options.confirmLive?.();
+    options.confirm?.();
     if (source === undefined) removeTree(file, true);
     else if (publish) publish();
     else fs.renameSync(source, file);
@@ -279,7 +279,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   let stagedBackup: ReturnType<typeof createSettingsStage> | undefined;
   let backupStat: fs.BigIntStats | undefined;
   const publishedNode = settingsAccess ? (sourceFile === undefined ? null : prepared?.settings ? prepared.settings.inode ?? null : fileNode(sourceFile)) : undefined;
-  const backupChanged = `the recovery copy for ${file} changed while Packdeck prepared it`;
+  const backupChanged = () => `the recovery copy for ${file} changed while Packdeck prepared it: ${stagedBackup ? settingsStagingPath(stagedBackup.stage) : backup}`;
   if (old !== ABSENT && !parked) {
     if (settingsAccess) {
       // Lock private access on an empty recovery copy before writing bytes, then apply and verify the original access rules.
@@ -288,8 +288,8 @@ export function replacePluginPath(file: string, source?: string, options: { expe
       try {
         const backupFile = settingsStagingPath(stagedBackup.stage);
         applySettingsAccess(file, backupFile, settingsAccess);
-        if (writeDigest(backupFile) !== old) throw new ChangedOutside(backupChanged);
-        backupStat = assertStagedSettings(stagedBackup, backupChanged);
+        if (writeDigest(backupFile) !== old) throw new ChangedOutside(backupChanged());
+        backupStat = assertStagedSettings(stagedBackup, backupChanged());
         backupNode = nodeId(stagedBackup.identity);
       } catch (error) {
         try { stagedBackup.cleanup(); } catch { /* recovery still has the copy's own record */ }
@@ -329,19 +329,19 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   if (prepared && !prepared.settings) prepared.made = nextNode;
   save(current.home, current.pending);
   let publish: (() => void) | undefined;
+  const sourceChanged = () => sourceFile !== undefined && (writeDigest(sourceFile) !== next || node(sourceFile) !== nextNode || (publishedNode && fileNode(sourceFile) !== publishedNode));
+  const checkChanged = () => new Error(`${file} or its replacement changed before it could be written`);
   try {
-    if (sourceFile !== undefined && (writeDigest(sourceFile) !== next || node(sourceFile) !== nextNode || (publishedNode && fileNode(sourceFile) !== publishedNode))) {
-      throw new Error(`${file} or its replacement changed before it could be written`);
+    if (options.stage) {
+      checkWriteRoute(file);
+      options.confirmStaging?.();
+      if (backupStat && stagedBackup) assertStagedSettings(stagedBackup, backupChanged(), backupStat);
+      if (sourceChanged()) throw checkChanged();
+      publish = prepareSettingsPublication(options.stage, file);
     }
     checkWriteRoute(file);
     options.confirm?.();
-    if (backupStat && stagedBackup) assertStagedSettings(stagedBackup, backupChanged, backupStat);
-    if (options.stage) {
-      publish = prepareSettingsPublication(options.stage, file);
-      checkWriteRoute(file);
-      options.confirmLive?.();
-    }
-    if (writeDigest(file) !== old || node(file) !== oldNode) throw new Error(`${file} or its replacement changed before it could be written`);
+    if (writeDigest(file) !== old || node(file) !== oldNode || (!options.stage && sourceChanged())) throw checkChanged();
   } catch (error) {
     current.pending.steps.pop();
     if (backupCopy) current.pending.prepared!.push(backupCopy);
@@ -538,7 +538,7 @@ function removePrepared(home: string, pending: Pending): { error: unknown } | un
     } catch (error) {
       if ((copy.settings && isGone(error)) || isShut(home, copy.path, error) || (pending.waited && couldNotCheck(error))) wait(home, pending, { copy });
       else if (pending.waited && error instanceof ChangedOutside) {
-        note(home, `Packdeck kept ${copy.path}, which it could not show is the copy it made there.`);
+        note(home, `Packdeck kept ${settingsConflictPath(error, copy.path)}, which it could not show is the copy it made there.`);
         if (copy.settings) wait(home, pending, { copy });
       }
       else {
@@ -849,8 +849,8 @@ class SettingsBackupChanged extends ChangedOutside {}
 
 function restore(step: Step, record: () => void): void {
   const { file, old, next, backup, parked } = step;
-  const backupChanged = () => {
-    const message = `the recovery copy for ${file} is missing or changed: ${backup}`;
+  const backupChanged = (place = backup) => {
+    const message = `the recovery copy for ${file} is missing or changed: ${place}`;
     return step.backupNode && !parked ? new SettingsBackupChanged(message) : new ChangedOutside(message);
   };
   checkWriteRoute(file);
@@ -867,14 +867,14 @@ function restore(step: Step, record: () => void): void {
       if (!checked) throw backupChanged();
       recoverySource = checked;
     } catch (error) {
-      if (error instanceof ChangedOutside) throw backupChanged();
+      if (error instanceof ChangedOutside) throw backupChanged(settingsConflictPath(error, backup));
       throw error;
     }
   }
   const sameBackup = old !== ABSENT && (!step.backupNode || fileNode(recoverySource) === step.backupNode) && writeDigest(recoverySource) === old && (!parked || savedNode === step.oldNode);
   const inTransit = now === ABSENT && parked && sameBackup && step.phase !== "applied";
   if ((now !== next || identity !== step.nextNode) && !inTransit) throw new ChangedOutside(`${file} changed outside Packdeck; its recovery copy was kept`);
-  if (old !== ABSENT && !sameBackup) throw backupChanged();
+  if (old !== ABSENT && !sameBackup) throw backupChanged(recoverySource);
   const accessChanged = `${file} changed permissions, owner, or access rules after Packdeck wrote it; its recovery copy was kept`;
   const verifyLiveSettings = (liveStat?: fs.BigIntStats) => {
     if (!step.settingsAccess || now === ABSENT) return;
@@ -889,17 +889,17 @@ function restore(step: Step, record: () => void): void {
     const access = step.settingsAccess;
     if (!access || old === ABSENT) return;
     // Run slow external ACL checks first (batched in one call on Windows), then cheap identity, metadata, and digest checks right before rename(2).
-    const aclChecks = [{ file: recoverySource, expected: access, errorMessage: `the recovery copy for ${file} is missing or changed` }];
+    const aclChecks = [{ file: recoverySource, expected: access, errorMessage: backupChanged(recoverySource).message }];
     if (now !== ABSENT) aclChecks.push({ file, expected: access, errorMessage: accessChanged });
     verifySettingsAclExternalMany(aclChecks);
     const curBackup = fs.lstatSync(recoverySource, { bigint: true, throwIfNoEntry: false });
     if (!curBackup?.isFile() || (step.backupNode && fileNode(recoverySource) !== step.backupNode)) {
-      throw backupChanged();
+      throw backupChanged(recoverySource);
     }
     const links = step.backupStage && recoverySource === backup ? 2 : 1;
-    if (step.backupStage && settingsBackupSource(step.backupStage) !== recoverySource) throw backupChanged();
+    if (step.backupStage && settingsBackupSource(step.backupStage) !== recoverySource) throw backupChanged(recoverySource);
     verifySettingsFastStat(recoverySource, access, backupStat, curBackup, links);
-    if (writeDigest(recoverySource) !== old) throw backupChanged();
+    if (writeDigest(recoverySource) !== old) throw backupChanged(recoverySource);
     return { curLive: verifyLiveSettings(liveStat), curBackup };
   };
   const checked = verifySettingsRecovery();
@@ -915,7 +915,12 @@ function restore(step: Step, record: () => void): void {
   }
   if (old !== ABSENT) {
     if (step.backupStage) {
-      const publish = prepareSettingsPublication(step.backupStage, file);
+      let publish: () => void;
+      try { publish = prepareSettingsPublication(step.backupStage, file); }
+      catch (error) {
+        if (error instanceof ChangedOutside) throw backupChanged(settingsConflictPath(error, recoverySource));
+        throw error;
+      }
       checkWriteRoute(file);
       verifyLiveSettings(checked?.curLive);
       publish();
@@ -963,7 +968,7 @@ function dispose(home: string, pending: Pending, step: Step, kind: "backup" | "d
       if (!removePreparedSettings(copy, parent, record)) wait(home, pending, { copy });
     } catch (error) {
       if (!(error instanceof ChangedOutside) && !isGone(error) && !isShut(home, place, error)) throw error;
-      if (error instanceof ChangedOutside) note(home, `Packdeck kept ${place}, which it could not show is the copy it made there.`);
+      if (error instanceof ChangedOutside) note(home, `Packdeck kept ${settingsConflictPath(error, place)}, which it could not show is the copy it made there.`);
       wait(home, pending, { copy });
     }
     return;

@@ -51,7 +51,18 @@ function setup(t: TestContext) {
     };
   };
   const closeDuringWrite = () => {
-    assert.throws(() => withWriteLock(home, () => atomicWriteSettings(file, pending, { confirm: move })), /was left beside settings.json/);
+    const { unlinkSync } = fs;
+    let closed = false;
+    const stop = t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+      if (!closed && path.dirname(String(target)) === folder && String(target).endsWith(".tmp")) {
+        closed = true;
+        move();
+        throw new Error("agent folder closed before detachment");
+      }
+      unlinkSync(target);
+    });
+    try { assert.throws(() => withWriteLock(home, () => atomicWriteSettings(file, pending)), /agent folder closed before detachment/); }
+    finally { stop.mock.restore(); }
     reopen();
     return staged();
   };
@@ -558,6 +569,103 @@ for (const route of ["direct", "change set", "rollback"]) test(`${route} keeps a
   }
 });
 
+for (const route of ["direct", "change set"]) test(`${route} refuses a linked agent home repointed during the staging unlink`, (t) => {
+  const { root, folder, open } = setup(t);
+  const first = path.join(root, "first-agent");
+  const second = path.join(root, "second-agent");
+  fs.renameSync(folder, first);
+  fs.mkdirSync(second);
+  fs.writeFileSync(path.join(second, "settings.json"), original);
+  fs.symlinkSync(first, folder, "junction");
+  const { unlinkSync } = fs;
+  let redirected = false;
+  const hook = t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+    unlinkSync(target);
+    if (!redirected && path.dirname(String(target)) === first && String(target).endsWith(".tmp")) {
+      redirected = true;
+      unlinkSync(folder);
+      fs.symlinkSync(second, folder, "junction");
+    }
+  });
+  try { assert.throws(() => route === "direct" ? open().on("Daily") : switchSet(open()), /moved|changed|no longer/); }
+  finally { hook.mock.restore(); }
+  assert.ok(redirected);
+  for (const agent of [first, second]) {
+    assert.equal(fs.readFileSync(path.join(agent, "settings.json"), "utf8"), original);
+    assert.deepEqual(fs.readdirSync(agent), ["settings.json"]);
+  }
+});
+
+for (const route of ["direct", "replacement", "backup"]) test(`${route} keeps an edit before the first claim is saved`, (t) => {
+  const { home, file } = setup(t);
+  const { renameSync } = fs;
+  const edited = '{"theme":"hand edit"}\n';
+  let anchor: string | undefined;
+  const hook = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (path.dirname(String(to)) === home && /^\.settings-write-.*\.json$/.test(path.basename(String(to)))) {
+      const { stage } = JSON.parse(fs.readFileSync(from, "utf8"));
+      if ((route === "backup") === isBackupName(stage.copy) && !anchor) {
+        const privateFile: string = stage.anchor;
+        assert.equal(fs.statSync(privateFile).size, 0);
+        fs.writeFileSync(privateFile, edited);
+        anchor = privateFile;
+        throw new Error("the first claim did not save");
+      }
+    }
+    renameSync(from, to);
+  });
+  const action = () => atomicWriteSettings(file, pending);
+  try {
+    assert.throws(() => withWriteLock(home, () => route === "direct" ? action() : withPluginWrites(home, action)), (error: Error) => {
+      assert.match(error.message, /the first claim did not save/);
+      assert.ok(anchor && error.message.includes(anchor), error.message);
+      return true;
+    });
+  } finally { hook.mock.restore(); }
+  assert.ok(anchor);
+  assert.equal(fs.readFileSync(anchor, "utf8"), edited);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+});
+
+for (const route of ["direct", "change set"]) test(`${route} names an edited private source and retires the claim once it is moved aside`, (t) => {
+  const { root, home, folder, file, open } = setup(t);
+  const { unlinkSync } = fs;
+  const edited = '{"theme":"edited private source"}\n';
+  let anchor: string | undefined;
+  const hook = t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+    if (!anchor && path.dirname(String(target)) === folder && String(target).endsWith(".tmp")) {
+      const copy = fs.statSync(target, { bigint: true });
+      const linked = fs.readdirSync(folder).filter(isStageCell).map((cell) => path.join(folder, cell, "owned"))
+        .find((place) => fs.lstatSync(place, { bigint: true, throwIfNoEntry: false })?.ino === copy.ino);
+      assert.ok(linked);
+      unlinkSync(target);
+      fs.writeFileSync(linked, edited);
+      anchor = linked;
+      return;
+    }
+    unlinkSync(target);
+  });
+  const action = () => atomicWriteSettings(file, pending);
+  try {
+    assert.throws(() => withWriteLock(home, () => route === "direct" ? action() : withPluginWrites(home, action)), (error: Error) => {
+      assert.ok(anchor && error.message.includes(anchor), error.message);
+      return true;
+    });
+  } finally { hook.mock.restore(); }
+  assert.ok(anchor);
+  const engine = open();
+  if (route === "change set") assert.throws(() => withWriteLock(home, () => {}), (error: Error) => error.message.includes(anchor!));
+  else assert.ok([...engine.restore(), ...engine.recoveryNotices()].some((note) => note.includes(anchor!)));
+  assert.equal(fs.readFileSync(anchor, "utf8"), edited);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  const aside = path.join(root, "edited-settings.json");
+  fs.renameSync(anchor, aside);
+  withWriteLock(home, () => {});
+  assert.equal(fs.readFileSync(aside, "utf8"), edited);
+  assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+  assert.deepEqual(fs.readdirSync(home).filter((name) => /^\.(?:settings-write|plugin-write|plugin-waiting)/.test(name)), []);
+});
+
 test("a settings copy changed by hand stops recovery only until it is moved aside", (t) => {
   const { home, folder, file, open } = setup(t);
   const { unlinkSync } = fs;
@@ -726,11 +834,18 @@ for (const copyKind of ["direct replacement", "change-set replacement", "change-
 }
 
 test("a change set keeps an identical file at its staging name until the actual copy returns", (t) => {
-  const { root, home, file, open, emptyFolder, staged } = setup(t);
+  const { root, home, folder, file, open, emptyFolder, staged } = setup(t);
   let putBack: (() => void) | undefined;
-  assert.throws(() => withWriteLock(home, () => withPluginWrites(home, () => atomicWriteSettings(file, pending, {
-    confirm: () => { putBack = emptyFolder(); },
-  }))));
+  const { unlinkSync } = fs;
+  const stop = t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+    if (!putBack && path.dirname(String(target)) === folder && String(target).endsWith(".tmp")) {
+      putBack = emptyFolder();
+      throw new Error("agent folder emptied before detachment");
+    }
+    unlinkSync(target);
+  });
+  try { assert.throws(() => withWriteLock(home, () => withPluginWrites(home, () => atomicWriteSettings(file, pending))), /agent folder emptied before detachment/); }
+  finally { stop.mock.restore(); }
   assert.ok(putBack);
   putBack();
   const copy = staged();

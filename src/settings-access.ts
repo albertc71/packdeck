@@ -93,6 +93,7 @@ export function cleanupOwnedFile(
   identity: fs.BigIntStats | undefined,
   checkFolder?: () => void,
   expectedOwners = settingsCopyOwners(),
+  { expectEmpty = false }: { expectEmpty?: boolean } = {},
 ): boolean {
   // Verify parent folder identity and owned inode before unlinking so a moved folder or external collision never removes an unowned path.
   checkFolder?.();
@@ -103,6 +104,7 @@ export function cleanupOwnedFile(
   if (identity.ino !== 0n && (now.dev !== identity.dev || now.ino !== identity.ino || now.birthtimeNs !== identity.birthtimeNs)) throw new Error("temporary file was replaced");
   if (!now.isFile() || now.nlink !== 1n) throw new Error("temporary path is no longer an owned plain file");
   if (POSIX && expectedOwners.length && !expectedOwners.includes(Number(now.uid))) throw new Error("temporary file is no longer owned by the expected user");
+  if (expectEmpty && now.size !== 0n) throw new ChangedOutside(`${targetPath} was edited before its settings claim was saved`);
   try {
     fs.unlinkSync(targetPath);
     return true;

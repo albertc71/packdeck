@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
 import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, preparePluginSettingsCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
-import { assertStagedSettings, createSettingsStage, recoverSettingsCopy, settingsStageRecord, settingsStagingPath } from "./settings-staging.ts";
+import { assertStagedSettings, createSettingsStage, recoverSettingsCopy, settingsConflictPath, settingsStageRecord, settingsStagingPath } from "./settings-staging.ts";
 import {
   applySettingsAccess,
   assertOwnedTemp,
@@ -344,7 +344,11 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       try {
         staged.cleanup(options.checkFolder);
       } catch (cleanup) {
-        if (error instanceof Error) error.message += `; ${path.basename(temporary)} was left beside ${path.basename(file)}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
+        if (error instanceof Error) {
+          const place = settingsConflictPath(cleanup, temporary);
+          const kept = place === temporary ? `${path.basename(temporary)} was left beside ${path.basename(file)}` : `Packdeck kept ${place}`;
+          error.message += `; ${kept}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
+        }
       }
     }
     throw error;
@@ -384,16 +388,23 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       if (priorStat && !now) throw new Error(`${file} disappeared while Packdeck was preparing to write it`);
       if (priorStat && now && priorAccess) verifySettingsFastStat(file, priorAccess, priorStat, now);
     };
-    // Probe ACLs before detaching the staged name; check the live inode and metadata again afterward.
-    const finalConfirm = () => {
+    const checkAcl = () => {
       if (priorStat && priorAccess) {
         assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
         verifySettingsAclExternal(file, priorAccess);
       }
+    };
+    // Slow ACL probes precede detachment, but the configured route and bytes are checked after it.
+    const ownedStage = stage;
+    const confirmStaging = ownedStage && (() => {
+      checkAcl();
+      assertStagedSettings(ownedStage, changed, stagedStat);
+    });
+    const finalConfirm = () => {
+      if (!stage) checkAcl();
       options.confirm?.();
       confirmLive();
-      if (stage) assertStagedSettings(stage, changed, stagedStat);
-      else assertOwnedTemp(temporary, stagedStat, changed, { checkMetadata: true });
+      if (!stage) assertOwnedTemp(temporary, stagedStat, changed, { checkMetadata: true });
     };
     if (inPluginWrite) {
       options.confirm?.();
@@ -403,7 +414,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       ...(options.expected !== undefined ? { expected: options.expected } : {}),
       confirm: finalConfirm,
       stage: stage?.stage,
-      confirmLive: stage && confirmLive,
+      confirmStaging,
       ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}),
     });
     stage?.finish();

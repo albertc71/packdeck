@@ -408,6 +408,22 @@ for (const copyKind of ["replacement", "backup"]) for (const stop of ["preparati
   });
 }
 
+test("a plugin replacement changed during confirmation is not installed", (t) => {
+  const root = plainFolder("packdeck-swap-source-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "library");
+  const target = path.join(root, "installed.txt");
+  const source = path.join(root, "replacement.txt");
+  fs.mkdirSync(home);
+  fs.writeFileSync(target, "installed\n");
+  fs.writeFileSync(source, "prepared\n");
+  assert.throws(() => withPluginWrites(home, () => replacePluginPath(target, source, {
+    confirm: () => fs.writeFileSync(source, "edited after preparation\n"),
+  })), /or its replacement changed/);
+  assert.equal(fs.readFileSync(target, "utf8"), "installed\n");
+  assert.equal(fs.readFileSync(source, "utf8"), "edited after preparation\n");
+});
+
 // Source: the review of what a stopped set leaves on Windows, where a skill that was a link comes back as a junction.
 test("a stopped set takes away a link it prepared, also where the system removes such a link only as a folder", (t) => {
   const root = plainFolder("packdeck-link-");
