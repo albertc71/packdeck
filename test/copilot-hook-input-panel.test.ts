@@ -11,7 +11,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { stripAgentEnv } from "./agent-env.ts";
 import { panelWindow, waitForDom } from "./panel-setup.ts";
 
-test("Test Run gives Copilot PreToolUse, SubagentStop, SubagentStart and preToolUse hooks their documented inputs and verifies saved guardrails", async (t) => {
+test("Test Run gives Copilot PreToolUse, SubagentStop, preToolUse and unlisted custom hooks their documented inputs and verifies saved guardrails", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   fs.mkdirSync(homes.copilot!, { recursive: true });
@@ -55,7 +55,7 @@ if (typeof input.sessionId === "string" && typeof input.timestamp === "number" &
 }
 `,
   );
-  const subagentStartPascal = writeScript("pascal-subagent-start.mjs", 'console.log("{}");\n');
+  const customEventPascal = writeScript("pascal-custom-event.mjs", 'console.log("{}");\n');
 
   fs.writeFileSync(
     path.join(homes.copilot!, "hooks.json"),
@@ -65,7 +65,7 @@ if (typeof input.sessionId === "string" && typeof input.timestamp === "number" &
         PreToolUse: [{ type: "command", command: preToolPascal }],
         SubagentStop: [{ type: "command", command: subagentStopPascal }],
         preToolUse: [{ type: "command", command: preToolCamel }],
-        SubagentStart: [{ type: "command", command: subagentStartPascal }],
+        CustomEvent: [{ type: "command", command: customEventPascal }],
       },
     }),
   );
@@ -165,9 +165,9 @@ if (typeof input.sessionId === "string" && typeof input.timestamp === "number" &
   assert.equal(preCamel.badge, "Deny · blocks action");
   await closeInspector();
 
-  // An unlisted PascalCase Copilot event such as SubagentStart still displays its own name instead of falling back to preToolUse.
-  const subStart = await openAndRun("SubagentStart");
-  assert.equal(subStart.presetValue, "SubagentStart");
-  assert.equal(subStart.stdin.hook_event_name, "SubagentStart");
-  assert.equal(typeof subStart.stdin.agent_name, "string");
+  // An unlisted PascalCase Copilot event still displays its own name instead of falling back to preToolUse.
+  const customEvt = await openAndRun("CustomEvent");
+  assert.equal(customEvt.presetValue, "CustomEvent");
+  assert.equal(customEvt.stdin.hook_event_name, "CustomEvent");
+  assert.equal(customEvt.stdin.tool_name, "Bash");
 });

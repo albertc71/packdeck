@@ -44,59 +44,73 @@ const EXPECTED_KEYS: Record<string, readonly string[]> = {
   SessionStart: ["hook_event_name", "session_id", "timestamp", "cwd", "source", "initial_prompt"],
   SessionEnd: ["hook_event_name", "session_id", "timestamp", "cwd", "reason"],
   Stop: ["hook_event_name", "session_id", "timestamp", "cwd", "transcript_path", "stop_reason", "stop_hook_active"],
-  SubagentStart: ["hook_event_name", "session_id", "timestamp", "cwd", "transcript_path", "agent_name", "agent_display_name", "agent_description"],
   SubagentStop: ["hook_event_name", "session_id", "timestamp", "cwd", "transcript_path", "agent_id", "agent_type", "agent_name", "agent_display_name", "last_assistant_message", "stop_reason"],
   PreCompact: ["hook_event_name", "session_id", "timestamp", "cwd", "transcript_path", "trigger", "custom_instructions"],
-  Notification: ["hook_event_name", "session_id", "timestamp", "cwd", "message", "title", "notification_type"],
   ErrorOccurred: ["hook_event_name", "session_id", "timestamp", "cwd", "error", "error_context", "recoverable"],
 };
 
-const MATCHER_TOOL_EXPECTATIONS: ReadonlyArray<{ matcher: string; pascalTool: string; camelTool: string }> = [
-  { matcher: "", pascalTool: "Bash", camelTool: "bash" },
-  { matcher: "*", pascalTool: "Bash", camelTool: "bash" },
-  { matcher: "**", pascalTool: "Bash", camelTool: "bash" },
-  { matcher: "bash", pascalTool: "Bash", camelTool: "bash" },
-  { matcher: "powershell", pascalTool: "Bash", camelTool: "powershell" },
-  { matcher: "view", pascalTool: "Read", camelTool: "view" },
-  { matcher: "create", pascalTool: "Write", camelTool: "create" },
-  { matcher: "edit", pascalTool: "Edit", camelTool: "edit" },
-  { matcher: "str_replace_editor", pascalTool: "Edit", camelTool: "str_replace_editor" },
-  { matcher: "apply_patch", pascalTool: "Edit", camelTool: "apply_patch" },
-  { matcher: "grep", pascalTool: "Grep", camelTool: "grep" },
-  { matcher: "rg", pascalTool: "Grep", camelTool: "rg" },
-  { matcher: "glob", pascalTool: "Glob", camelTool: "glob" },
-  { matcher: "web_fetch", pascalTool: "WebFetch", camelTool: "web_fetch" },
-  { matcher: "web_search", pascalTool: "WebSearch", camelTool: "web_search" },
-  { matcher: "ask_user", pascalTool: "AskUserQuestion", camelTool: "ask_user" },
-  { matcher: "update_todo", pascalTool: "TodoWrite", camelTool: "update_todo" },
-  { matcher: "task", pascalTool: "Agent", camelTool: "task" },
-  { matcher: "Bash", pascalTool: "Bash", camelTool: "bash" },
-  { matcher: "Read", pascalTool: "Read", camelTool: "view" },
-  { matcher: "Write", pascalTool: "Write", camelTool: "create" },
-  { matcher: "Edit", pascalTool: "Edit", camelTool: "edit" },
-  { matcher: "Grep", pascalTool: "Grep", camelTool: "grep" },
-  { matcher: "Glob", pascalTool: "Glob", camelTool: "glob" },
-  { matcher: "WebFetch", pascalTool: "WebFetch", camelTool: "web_fetch" },
-  { matcher: "WebSearch", pascalTool: "WebSearch", camelTool: "web_search" },
-  { matcher: "AskUserQuestion", pascalTool: "AskUserQuestion", camelTool: "ask_user" },
-  { matcher: "TodoWrite", pascalTool: "TodoWrite", camelTool: "update_todo" },
-  { matcher: "Agent", pascalTool: "Agent", camelTool: "task" },
-  { matcher: "Task", pascalTool: "Task", camelTool: "task" },
-  { matcher: "view|edit", pascalTool: "Read", camelTool: "view" },
-  { matcher: "Edit|Write", pascalTool: "Edit", camelTool: "edit" },
-  { matcher: "mcp__github__get_issue", pascalTool: "mcp__github__get_issue", camelTool: "mcp__github__get_issue" },
+type ToolArgsKind = "command" | "view" | "create" | "edit" | "apply_patch";
+
+const MATCHER_TOOL_EXPECTATIONS: ReadonlyArray<{
+  matcher: string;
+  pascalTool: string;
+  camelTool: string;
+  pascalArgs: ToolArgsKind;
+  camelArgs: ToolArgsKind;
+}> = [
+  { matcher: "", pascalTool: "Bash", camelTool: "bash", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "*", pascalTool: "Bash", camelTool: "bash", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "**", pascalTool: "Bash", camelTool: "bash", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "bash", pascalTool: "Bash", camelTool: "bash", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "powershell", pascalTool: "Bash", camelTool: "powershell", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "view", pascalTool: "Read", camelTool: "view", pascalArgs: "view", camelArgs: "view" },
+  { matcher: "create", pascalTool: "Write", camelTool: "create", pascalArgs: "create", camelArgs: "create" },
+  { matcher: "edit", pascalTool: "Edit", camelTool: "edit", pascalArgs: "edit", camelArgs: "edit" },
+  { matcher: "str_replace_editor", pascalTool: "Edit", camelTool: "str_replace_editor", pascalArgs: "edit", camelArgs: "edit" },
+  { matcher: "apply_patch", pascalTool: "Edit", camelTool: "apply_patch", pascalArgs: "edit", camelArgs: "apply_patch" },
+  { matcher: "grep", pascalTool: "Grep", camelTool: "grep", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "rg", pascalTool: "Grep", camelTool: "rg", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "glob", pascalTool: "Glob", camelTool: "glob", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "web_fetch", pascalTool: "WebFetch", camelTool: "web_fetch", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "web_search", pascalTool: "WebSearch", camelTool: "web_search", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "ask_user", pascalTool: "AskUserQuestion", camelTool: "ask_user", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "update_todo", pascalTool: "TodoWrite", camelTool: "update_todo", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "task", pascalTool: "Agent", camelTool: "task", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "Bash", pascalTool: "Bash", camelTool: "bash", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "Read", pascalTool: "Read", camelTool: "view", pascalArgs: "view", camelArgs: "view" },
+  { matcher: "Write", pascalTool: "Write", camelTool: "create", pascalArgs: "create", camelArgs: "create" },
+  { matcher: "Edit", pascalTool: "Edit", camelTool: "edit", pascalArgs: "edit", camelArgs: "edit" },
+  { matcher: "Grep", pascalTool: "Grep", camelTool: "grep", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "Glob", pascalTool: "Glob", camelTool: "glob", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "WebFetch", pascalTool: "WebFetch", camelTool: "web_fetch", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "WebSearch", pascalTool: "WebSearch", camelTool: "web_search", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "AskUserQuestion", pascalTool: "AskUserQuestion", camelTool: "ask_user", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "TodoWrite", pascalTool: "TodoWrite", camelTool: "update_todo", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "Agent", pascalTool: "Agent", camelTool: "task", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "Task", pascalTool: "Agent", camelTool: "task", pascalArgs: "command", camelArgs: "command" },
+  { matcher: "view|edit", pascalTool: "Read", camelTool: "view", pascalArgs: "view", camelArgs: "view" },
+  { matcher: "Edit|Write", pascalTool: "Edit", camelTool: "edit", pascalArgs: "edit", camelArgs: "edit" },
+  { matcher: "mcp__github__get_issue", pascalTool: "mcp__github__get_issue", camelTool: "mcp__github__get_issue", pascalArgs: "command", camelArgs: "command" },
 ];
 
+function expectedCopilotArgs(kind: ToolArgsKind, cwd: string): Record<string, unknown> {
+  if (kind === "view") return { path: path.join(cwd, "sample.txt") };
+  if (kind === "create") return { path: path.join(cwd, "sample.txt"), file_text: "hello\n" };
+  if (kind === "edit") return { path: path.join(cwd, "sample.txt"), old_str: "a", new_str: "b" };
+  if (kind === "apply_patch") return { command: "*** Begin Patch\n*** End Patch" };
+  return { command: "echo hello" };
+}
+
 // Rule: For every Copilot event documented on GitHub's hooks reference and every tool in Copilot's runtime/Claude tool
-// table, buildHookStdinPreset gives a Copilot hook the exact event name, field names, timestamp format and tool name
-// that Copilot documents for the configured spelling.
-test("bounded check: Copilot hook presets match GitHub's documented camelCase and PascalCase schemas across all 27 events and 33 matchers", (t) => {
+// table, buildHookStdinPreset gives a Copilot hook the exact event name, field names, timestamp format, tool name and
+// Copilot file-tool argument names that Copilot documents and sends for the configured spelling.
+test("bounded check: Copilot hook presets match GitHub's documented camelCase and PascalCase schemas across all 25 events and 33 matchers", (t) => {
   const cwd = "/tmp/packdeck-copilot-workspace";
   let checked = 0;
 
   for (const [event, keys] of Object.entries(EXPECTED_KEYS)) {
     const pascal = /^[A-Z]/.test(event);
-    for (const { matcher, pascalTool, camelTool } of MATCHER_TOOL_EXPECTATIONS) {
+    for (const { matcher, pascalTool, camelTool, pascalArgs, camelArgs } of MATCHER_TOOL_EXPECTATIONS) {
       const preset = buildHookStdinPreset("copilot", event, cwd, matcher);
       const payload = preset.payload;
       const label = `${event} (matcher=${JSON.stringify(matcher)})`;
@@ -126,7 +140,7 @@ test("bounded check: Copilot hook presets match GitHub's documented camelCase an
 
       if ((PASCAL_TOOL_EVENTS as readonly string[]).includes(event)) {
         assert.equal(payload.tool_name, pascalTool, `${label}: PascalCase tool_name`);
-        assert.equal(typeof payload.tool_input, "object", `${label}: tool_input object`);
+        assert.deepEqual(payload.tool_input, expectedCopilotArgs(pascalArgs, cwd), `${label}: PascalCase tool_input`);
         if (event === "PostToolUse") {
           assert.deepEqual(payload.tool_result, { result_type: "success", text_result_for_llm: "hello\n" }, `${label}: tool_result`);
         }
@@ -134,9 +148,9 @@ test("bounded check: Copilot hook presets match GitHub's documented camelCase an
       if ((CAMEL_TOOL_EVENTS as readonly string[]).includes(event)) {
         assert.equal(payload.toolName, camelTool, `${label}: camelCase toolName`);
         if (event === "permissionRequest") {
-          assert.equal(typeof payload.toolInput, "object", `${label}: permissionRequest toolInput`);
+          assert.deepEqual(payload.toolInput, expectedCopilotArgs(camelArgs, cwd), `${label}: permissionRequest toolInput`);
         } else {
-          assert.equal(typeof payload.toolArgs, "object", `${label}: toolArgs`);
+          assert.deepEqual(payload.toolArgs, expectedCopilotArgs(camelArgs, cwd), `${label}: camelCase toolArgs`);
         }
         if (event === "postToolUse") {
           assert.deepEqual(payload.toolResult, { resultType: "success", textResultForLlm: "hello\n" }, `${label}: toolResult`);
@@ -177,12 +191,16 @@ test("bounded check: Copilot hook presets match GitHub's documented camelCase an
     ["stop", "Stop"],
     ["agent_stop", "agentStop"],
     ["subagent_stop", "subagentStop"],
+    ["SubagentStart", "subagentStart"],
+    ["Notification", "notification"],
     ["pre_compact", "preCompact"],
     ["permission_request", "permissionRequest"],
     ["error_occurred", "errorOccurred"],
   ] as const) {
     const preset = buildHookStdinPreset("copilot", raw, cwd);
     assert.equal(preset.event, expectedEvent, `normalized ${raw}`);
+    assert.deepEqual(Object.keys(preset.payload).sort(), [...EXPECTED_KEYS[expectedEvent]].sort(), `normalized ${raw} keys`);
+    assert.equal(typeof preset.payload.timestamp, expectedEvent === "Stop" ? "string" : "number", `normalized ${raw} timestamp`);
     checked += 1;
   }
 
@@ -221,11 +239,21 @@ const numTs = typeof input.timestamp === "number" && Number.isFinite(input.times
 const sameKeys = (want) => JSON.stringify(Object.keys(input).sort()) === JSON.stringify([...want].sort());
 let ok = false;
 if (expectedEvent === "PreToolUse") {
+  const argsOk = expectedTool === "Read"
+    ? input.tool_input?.path === path.join(process.cwd(), "sample.txt") && !("file_path" in input.tool_input)
+    : expectedTool === "Write"
+      ? input.tool_input?.path === path.join(process.cwd(), "sample.txt") && input.tool_input?.file_text === "hello\\n" && !("file_path" in input.tool_input)
+      : expectedTool === "Edit"
+        ? input.tool_input?.path === path.join(process.cwd(), "sample.txt") && input.tool_input?.old_str === "a" && input.tool_input?.new_str === "b"
+        : input.tool_input?.command === "echo hello";
   ok = sameKeys(["hook_event_name", "session_id", "timestamp", "cwd", "tool_name", "tool_input"]) &&
-    input.hook_event_name === "PreToolUse" && iso && input.tool_name === expectedTool && input.cwd === process.cwd();
+    input.hook_event_name === "PreToolUse" && iso && input.tool_name === expectedTool && argsOk && input.cwd === process.cwd();
 } else if (expectedEvent === "preToolUse") {
+  const argsOk = expectedTool === "view"
+    ? input.toolArgs?.path === path.join(process.cwd(), "sample.txt") && !("file_path" in input.toolArgs)
+    : input.toolArgs?.command === "echo hello";
   ok = sameKeys(["sessionId", "timestamp", "cwd", "toolName", "toolArgs"]) &&
-    numTs && input.toolName === expectedTool && input.cwd === process.cwd();
+    numTs && input.toolName === expectedTool && argsOk && input.cwd === process.cwd();
 } else if (expectedEvent === "SubagentStop") {
   ok = sameKeys(["hook_event_name", "session_id", "timestamp", "cwd", "transcript_path", "agent_id", "agent_type", "agent_name", "agent_display_name", "last_assistant_message", "stop_reason"]) &&
     input.hook_event_name === "SubagentStop" && iso && input.stop_reason === "end_turn" && typeof input.last_assistant_message === "string" && input.transcript_path === path.join(process.cwd(), ".copilot-transcript.jsonl");
@@ -268,7 +296,13 @@ if (expectedEvent === "PreToolUse" || expectedEvent === "preToolUse") {
     JSON.stringify({
       version: 1,
       hooks: {
-        PreToolUse: [entry("PreToolUse", "Bash"), entry("PreToolUse", "Read", "view|edit")],
+        PreToolUse: [
+          entry("PreToolUse", "Bash"),
+          entry("PreToolUse", "Read", "view|edit"),
+          entry("PreToolUse", "Write", "create"),
+          entry("PreToolUse", "Edit", "Edit"),
+          entry("PreToolUse", "Agent", "Task"),
+        ],
         preToolUse: [entry("preToolUse", "bash"), entry("preToolUse", "view", "Read|Write")],
         PostToolUse: [entry("PostToolUse", "Bash")],
         SessionStart: [entry("SessionStart")],
@@ -309,6 +343,9 @@ if (expectedEvent === "PreToolUse" || expectedEvent === "preToolUse") {
 
   checkRun(find("PreToolUse"), "PreToolUse", "deny", true);
   checkRun(find("PreToolUse", "view|edit"), "PreToolUse", "deny", true);
+  checkRun(find("PreToolUse", "create"), "PreToolUse", "deny", true);
+  checkRun(find("PreToolUse", "Edit"), "PreToolUse", "deny", true);
+  checkRun(find("PreToolUse", "Task"), "PreToolUse", "deny", true);
   checkRun(find("preToolUse"), "preToolUse", "deny", true);
   checkRun(find("preToolUse", "Read|Write"), "preToolUse", "deny", true);
   checkRun(find("SubagentStop"), "SubagentStop", "deny", true);
