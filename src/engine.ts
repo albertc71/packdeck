@@ -30,7 +30,7 @@ import { computeSnapshotDrift } from "./doctor.ts";
 import { computeHealth, type HealthReport } from "./health.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, couldNotOpen, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -2896,6 +2896,9 @@ export function openEngine(options: EngineOptions) {
     closedAgentFolders() {
       return closedAgentFolders(registry().homes);
     },
+    emptiedAgentFolders() {
+      return emptiedAgentFolders(options.home, registry().homes, { showing: true });
+    },
     harnesses() {
       const { homes, all, specs } = registry(baseHomes, true);
       return harnessReports({ ...homes, skillRoots: all }, specs);
@@ -2904,7 +2907,7 @@ export function openEngine(options: EngineOptions) {
       const skills = scanInstalled(options.homes, options.home, { unopened });
       // Only a caller told which folders could not be opened goes on without them.
       let items = collectingSettingsErrors(library, () => {
-        const absent = unopened ? whileShowing(() => absentAgents(options.homes)) : absentAgents(options.homes);
+        const absent = unopened ? whileShowing(() => absentAgents(options.homes), library?.closed.filter((folder) => folder.emptied)) : absentAgents(options.homes);
         return buildInstalledInventory(options.homes, options.home, skills, absent);
       });
       if (filters?.harness && filters.harness !== "all") {

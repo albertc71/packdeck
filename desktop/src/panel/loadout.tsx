@@ -81,6 +81,7 @@ function reloadBadge(status: AgentLoadout["reloadStatus"]): { label: string; var
     case "pending": return { label: "Reload needed", variant: "warning" }
     case "paused": return { label: "Paused", variant: "secondary" }
     case "closed": return { label: "Can't open its folder", variant: "warning" }
+    case "emptied": return { label: "Its folder is empty", variant: "warning" }
     case "not-detected": return { label: "Not detected", variant: "outline" }
   }
 }
@@ -363,7 +364,7 @@ export function Loadout() {
                     <HarnessIcon harness={agent.harness} className="size-3.5 shrink-0" />
                     <span>{agent.display}</span>
                     <span className="rounded-full bg-background/80 px-1.5 py-px font-mono text-[10.5px] font-normal tabular-nums text-muted-foreground">
-                      {agent.folderClosed ? "Can't open" : `${agent.totals.loaded} · ~${agent.totals.descriptionTokens} tok`}
+                      {agent.folderClosed ? agent.folderEmptied ? "Folder empty" : "Can't open" : `${agent.totals.loaded} · ~${agent.totals.descriptionTokens} tok`}
                     </span>
                   </Button>
                 )
