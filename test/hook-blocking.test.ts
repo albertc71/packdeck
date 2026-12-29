@@ -32,6 +32,7 @@ const pages: Record<HookDialect, Page> = {
     blockedBy: {
       "exit code 2": "PreToolUse UserPromptSubmit UserPromptExpansion PreSkillShellCommand Stop SubagentStop TeammateIdle TaskCreated TaskCompleted ConfigChange PostToolBatch PreCompact PreModelSwitch Elicitation ElicitationResult WorktreeCreate WorktreeRemove",
       "permissionDecision: deny": "PreToolUse PreModelSwitch PreSkillShellCommand",
+      "decision.behavior: deny": "PermissionRequest",
       "decision: block": "PreToolUse UserPromptSubmit UserPromptExpansion PreSkillShellCommand Stop SubagentStop TeammateIdle TaskCreated TaskCompleted ConfigChange PostToolBatch PreCompact PreModelSwitch Elicitation ElicitationResult",
       "continue: false": "UserPromptSubmit UserPromptExpansion PreSkillShellCommand PostToolBatch",
       ...failing("PreToolUse PermissionRequest UserPromptSubmit UserPromptExpansion PreSkillShellCommand TaskCreated ConfigChange PostToolBatch PreCompact PreModelSwitch Elicitation ElicitationResult WorktreeCreate WorktreeRemove"),
@@ -71,6 +72,7 @@ const pages: Record<HookDialect, Page> = {
     blockedBy: {
       "exit code 2": "PreToolUse PermissionRequest UserPromptSubmit Stop SubagentStop",
       "permissionDecision: deny": "PreToolUse",
+      "decision.behavior: deny": "PermissionRequest",
       "decision: block": "PreToolUse UserPromptSubmit Stop SubagentStop",
       "continue: false": "SessionStart UserPromptSubmit PreCompact",
       ...failingCommand("PreToolUse PermissionRequest UserPromptSubmit Stop SubagentStop SessionStart SubagentStart PreCompact"),
@@ -105,6 +107,7 @@ const pages: Record<HookDialect, Page> = {
     blockedBy: {
       "exit code 2": "preToolUse permissionRequest",
       "permissionDecision: deny": "preToolUse",
+      "behavior: deny": "permissionRequest",
       "decision: block": "agentStop Stop subagentStop",
       "a failed hook": "preToolUse",
     },
@@ -134,11 +137,12 @@ function denials(dialect: HookDialect, event: string): Record<string, object> {
   const decisions = { "decision: block": { decision: "block", reason }, "decision: deny": { decision: "deny", reason } };
   if (dialect === "cursor") return { "permission: deny": { permission: "deny", user_message: reason }, ...decisions };
   const permission = { permissionDecision: "deny", permissionDecisionReason: reason };
-  if (dialect === "copilot") return { "permissionDecision: deny": permission, ...decisions };
+  if (dialect === "copilot") return { "permissionDecision: deny": permission, "behavior: deny": { behavior: "deny", message: reason }, ...decisions };
   return {
     "permissionDecision: deny": { hookSpecificOutput: { hookEventName: event, ...permission } },
     "permissionDecision: block": { hookSpecificOutput: { hookEventName: event, ...permission, permissionDecision: "block" } },
     "permissionDecision: deny outside hookSpecificOutput": permission,
+    "decision.behavior: deny": { hookSpecificOutput: { hookEventName: event, decision: { behavior: "deny", message: reason } } },
     ...decisions,
   };
 }
@@ -214,6 +218,7 @@ test("bounded check: a tested hook blocks only where its agent documents it (eve
         // Codex takes no decision beside continue: false but decision: block, and only where the event has a decision.
         checkDenial(`prints ${answer} and continue: false`, { ...json, continue: false }, dialect !== "codex" ? [answer, "continue: false"]
           : event === "PreToolUse" ? ["a denial sent with continue: false, stopReason, suppressOutput or updatedInput"]
+          : event === "PermissionRequest" ? ["a denial sent with continue: false, stopReason, suppressOutput, updatedInput, updatedPermissions or interrupt"]
           : answer === "decision: block" && has("UserPromptSubmit Stop SubagentStop PostToolUse", event) ? [answer, "continue: false"]
           : ["a denial sent with an unsupported decision"]);
       }
@@ -236,10 +241,14 @@ test("bounded check: a tested hook blocks only where its agent documents it (eve
 test("an answer blocks only in the form its agent accepts, and with whatever else the hook answered", () => {
   const goes = { continue: false, stopReason: "Enough for today." };
   const deny = (hookEventName?: string) => ({ hookSpecificOutput: { hookEventName, permissionDecision: "deny", permissionDecisionReason: reason } });
+  const permDeny = (hookEventName?: string, extra: Record<string, unknown> = {}) => ({
+    hookSpecificOutput: { ...(hookEventName !== undefined ? { hookEventName } : {}), decision: { behavior: "deny", message: reason, ...extra } },
+  });
   const exit2 = { exitCode: 2, stderr: reason };
   const closed = { failClosed: true };
   const feedback = { hookSpecificOutput: { additionalContext: "Run the tests first." } };
   const refused = (event: string) => `Codex's documentation does not say that a denial sent with an unsupported decision blocks ${event}.`;
+  const codexPermUnsupported = "Codex's documentation does not say that a denial sent with continue: false, stopReason, suppressOutput, updatedInput, updatedPermissions or interrupt blocks PermissionRequest.";
   const rows: [HookDialect, string, Run, string?][] = [
     // Claude Code: "On PreToolUse, the tool call stays blocked with or without the field."
     ["claude", "PreToolUse", prints(goes, exit2)],
@@ -301,6 +310,39 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     // Copilot: "exit 2 always denies", and an agentStop block needs a nonempty reason.
     ["copilot", "preToolUse", prints({ permissionDecision: "allow" }, exit2)],
     ["copilot", "agentStop", prints({ decision: "block" }), "GitHub Copilot CLI's documentation does not say that decision: block without a reason blocks agentStop."],
+    // PermissionRequest denials across Claude Code, Codex, and GitHub Copilot CLI.
+    ["claude", "PermissionRequest", prints(permDeny("PermissionRequest"))],
+    ["claude", "PermissionRequest", prints({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny" } } })],
+    ["claude", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true }))],
+    ["claude", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), ...goes })],
+    ["claude", "PermissionRequest", prints(permDeny()), "Claude Code's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
+    ["claude", "PermissionRequest", prints(permDeny("PreToolUse")), "Claude Code's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
+    ["claude", "PermissionRequest", prints(permDeny(), closed), "Claude Code blocks PermissionRequest because it cannot use this answer."],
+    ["claude", "PreToolUse", prints(permDeny("PreToolUse")), "Claude Code's documentation does not say that decision.behavior: deny blocks PreToolUse."],
+    ["claude", "PermissionRequest", prints({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "DENY" } } }), "Claude Code's documentation does not say that this decision blocks PermissionRequest."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest"))],
+    ["codex", "PermissionRequest", prints({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny" } } })],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: false, updatedInput: null, updatedPermissions: null }))],
+    ["codex", "permission_request", prints(permDeny("PermissionRequest"))],
+    ["codex", "PermissionRequest", prints(permDeny()), "Codex's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
+    ["codex", "PermissionRequest", prints(permDeny(), closed), "Codex blocks PermissionRequest because it cannot use this answer."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true })), codexPermUnsupported],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true }), closed), "Codex blocks PermissionRequest because it cannot use this answer."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { updatedInput: { command: "ls" } })), codexPermUnsupported],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { updatedPermissions: [] })), codexPermUnsupported],
+    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), stopReason: "Frozen" }), codexPermUnsupported],
+    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), suppressOutput: true }), codexPermUnsupported],
+    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), continue: false }), codexPermUnsupported],
+    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), decision: "approve" }), refused("PermissionRequest")],
+    ["codex", "PermissionRequest", prints({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: reason }, permissionDecision: "allow" } }), refused("PermissionRequest")],
+    ["codex", "PreToolUse", prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason, decision: { behavior: "allow" } } }), refused("PreToolUse")],
+    ["copilot", "permissionRequest", prints({ behavior: "deny", message: reason })],
+    ["copilot", "permissionRequest", prints({ behavior: "deny" })],
+    ["copilot", "permissionRequest", prints({ behavior: "deny", interrupt: true, message: reason })],
+    ["copilot", "PermissionRequest", prints({ behavior: "deny", message: reason })],
+    ["copilot", "permissionRequest", prints({ behavior: "allow" }, exit2)],
+    ["copilot", "preToolUse", prints({ behavior: "deny", message: reason }), "GitHub Copilot CLI's documentation does not say that behavior: deny blocks preToolUse."],
+    ["copilot", "permissionRequest", prints({ behavior: "DENY" }), "GitHub Copilot CLI's documentation does not say that this decision blocks permissionRequest."],
   ];
   for (const [dialect, event, run, note] of rows) {
     const { kind, blocksAction, blockNote } = parseHookVerdict({ dialect, event, ...run });
@@ -410,4 +452,172 @@ test("every event Test Run offers is one its agent documents, and a Copilot stop
   const typed = { dialect: "claude" as const, event: "pre_skill_shell_command" };
   const { event, verdict } = await engine.runHookTest(echo.id, { ...typed, confirmed: true, previewHash: engine.previewHookTest(echo.id, typed).previewHash });
   assert.deepEqual([event, verdict.blocksAction, verdict.blockNote], ["PreSkillShellCommand", true, undefined]);
+});
+
+// Permission-request hooks: allow, Claude rewrite vs Codex invalid-json on updatedInput, malformed behavior, and CLI flow.
+test("permission request hooks handle allow, Claude rewrite vs Codex invalid-json on updatedInput, malformed behavior, and CLI end-to-end denials and saved guardrails", (t) => {
+  for (const [dialect, event, stdout] of [
+    ["claude", "PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } })],
+    ["codex", "PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } })],
+    ["codex", "PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: null } })],
+    ["codex", "PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: null, updatedPermissions: null, interrupt: false } } })],
+    ["copilot", "permissionRequest", JSON.stringify({ behavior: "allow" })],
+  ] as const) {
+    const v = parseHookVerdict({ dialect, event, exitCode: 0, stdout, stderr: "" });
+    assert.deepEqual({ kind: v.kind, blocksAction: v.blocksAction, blockNote: v.blockNote }, { kind: "allow", blocksAction: false, blockNote: undefined }, `${dialect} ${event} ${stdout}`);
+  }
+
+  // Claude Code documents updatedInput on allow only; null is a no-op rather than a rewrite.
+  const claudeRewrite = parseHookVerdict({
+    dialect: "claude",
+    event: "PermissionRequest",
+    exitCode: 0,
+    stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: { command: "npm run lint" } } } }),
+    stderr: "",
+  });
+  assert.equal(claudeRewrite.kind, "rewrite");
+  assert.equal(claudeRewrite.blocksAction, false);
+  assert.deepEqual(claudeRewrite.updatedInput, { command: "npm run lint" });
+
+  const claudeNullRewrite = parseHookVerdict({
+    dialect: "claude",
+    event: "PermissionRequest",
+    exitCode: 0,
+    stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: null } } }),
+    stderr: "",
+  });
+  assert.equal(claudeNullRewrite.kind, "allow");
+  assert.equal(claudeNullRewrite.updatedInput, undefined);
+
+  const claudeDeny = parseHookVerdict({
+    dialect: "claude",
+    event: "PermissionRequest",
+    exitCode: 0,
+    stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: reason } } }),
+    stderr: "",
+  });
+  assert.equal(claudeDeny.reason, reason);
+
+  const copilotDeny = parseHookVerdict({
+    dialect: "copilot",
+    event: "permissionRequest",
+    exitCode: 0,
+    stdout: JSON.stringify({ behavior: "deny", message: reason }),
+    stderr: "",
+  });
+  assert.equal(copilotDeny.reason, reason);
+
+  // Codex marks reserved PermissionRequest fields and unsupported universal/decision fields as a failed hook,
+  // blocking only when fail-closed, rather than rewriting or allowing.
+  for (const [label, payload, expectedField] of [
+    ["updatedInput", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: { command: "npm run lint" } } } }, "updatedInput"],
+    ["updatedPermissions", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedPermissions: [{ type: "addRules" }] } } }, "updatedPermissions"],
+    ["interrupt: true", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", interrupt: true } } }, "interrupt: true"],
+    ["stopReason", { stopReason: "Stopped", hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } }, "stopReason"],
+    ["suppressOutput", { suppressOutput: true, hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } }, "suppressOutput"],
+    ["permissionDecision", { hookSpecificOutput: { hookEventName: "PermissionRequest", permissionDecision: "allow", decision: { behavior: "allow" } } }, "permissionDecision"],
+    ["top-level decision", { decision: "block", hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } }, "decision"],
+  ] as const) {
+    for (const event of ["PermissionRequest", "permission_request"]) {
+      const openV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout: JSON.stringify(payload), stderr: "" });
+      assert.equal(openV.kind, "invalid-json", `codex ${event} ${label} fail-open`);
+      assert.equal(openV.blocksAction, false, `codex ${event} ${label} fail-open`);
+      assert.equal(openV.updatedInput, undefined);
+      assert.match(openV.parseError ?? "", new RegExp(expectedField.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+      const closedV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout: JSON.stringify(payload), stderr: "", failClosed: true });
+      assert.equal(closedV.kind, "invalid-json", `codex ${event} ${label} fail-closed`);
+      assert.equal(closedV.blocksAction, true, `codex ${event} ${label} fail-closed`);
+    }
+  }
+
+  for (const [dialect, event, payload] of [
+    ["claude", "PermissionRequest", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: {} } }],
+    ["claude", "PermissionRequest", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: 123 } } }],
+    ["claude", "PermissionRequest", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "block" } } }],
+    ["claude", "PermissionRequest", { decision: { behavior: "deny" } }],
+    ["codex", "PermissionRequest", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "ask" } } }],
+    ["copilot", "permissionRequest", { behavior: 123 }],
+    ["copilot", "permissionRequest", { behavior: null }],
+    ["copilot", "permissionRequest", { behavior: "block" }],
+  ] as const) {
+    const v = parseHookVerdict({ dialect, event, exitCode: 0, stdout: JSON.stringify(payload), stderr: "" });
+    assert.equal(v.kind, "invalid-json", `${dialect} ${event} ${JSON.stringify(payload)}`);
+  }
+
+  const root = scratchFolder(t, "packdeck-perm-cli-");
+  const homes = { ...defaultHomes(root), grokSystem: path.join(root, "etc-grok") };
+  for (const dir of [homes.claude, homes.codex, homes.copilot!, homes.grokSystem]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const write = (name: string, src: string) => {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, src);
+    return `"${process.execPath}" "${file}"`;
+  };
+  const claudeDenyCmd = write("claude-perm.mjs", `import fs from "node:fs";
+const input = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
+console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_event_name || "PermissionRequest", decision: { behavior: "deny", message: ${JSON.stringify(reason)} } } }));
+`);
+  const codexDenyCmd = write("codex-perm.mjs", `console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: ${JSON.stringify(reason)} } } }));\n`);
+  const copilotDenyCmd = write("copilot-perm.mjs", `console.log(JSON.stringify({ behavior: "deny", message: ${JSON.stringify(reason)} }));\n`);
+
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
+    hooks: { PermissionRequest: [{ hooks: [{ type: "command", command: claudeDenyCmd }] }] },
+  }));
+  fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({
+    hooks: { PermissionRequest: [{ hooks: [{ type: "command", command: codexDenyCmd }] }] },
+  }));
+  fs.writeFileSync(path.join(homes.copilot!, "hooks.json"), JSON.stringify({
+    version: 1,
+    hooks: {
+      permissionRequest: [{ type: "command", command: copilotDenyCmd }],
+      PermissionRequest: [{ type: "command", command: copilotDenyCmd }],
+    },
+  }));
+
+  const env = { ...fileOnlyEnv(root), PACKDECK_GROK_SYSTEM_DIR: homes.grokSystem };
+  const packdeck = (...args: string[]) => {
+    const exec = spawnSync(process.execPath, [path.resolve("src/bin.js"), "hooks", ...args], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+    assert.ifError(exec.error);
+    assert.equal(exec.status, 0, exec.stderr || exec.stdout);
+    return exec.stdout;
+  };
+  const installed: { id: string; rootId: string; rawEvent?: string; event: string }[] = JSON.parse(packdeck("list", "--json"));
+  const find = (rootId: string, rawEvent: string) => installed.find((h) => h.rootId === rootId && (h.rawEvent ?? h.event) === rawEvent)!.id;
+
+  const copilotId = find("copilot", "permissionRequest");
+  const copilotPreview = JSON.parse(packdeck("test", copilotId, "--json"));
+  assert.equal(copilotPreview.event, "permissionRequest");
+  assert.ok(copilotPreview.availablePresets.some((p: { event: string }) => p.event === "permissionRequest"));
+  assert.ok("toolName" in JSON.parse(copilotPreview.stdinJson));
+  assert.ok("toolInput" in JSON.parse(copilotPreview.stdinJson));
+
+  for (const [label, id] of [
+    ["claude", find("claude", "PermissionRequest")],
+    ["codex", find("codex", "PermissionRequest")],
+    ["copilot camel", copilotId],
+    ["copilot Pascal", find("copilot", "PermissionRequest")],
+  ] as const) {
+    const prev = JSON.parse(packdeck("test", id, "--json"));
+    const out = packdeck("test", id, "--run", "--preview-hash", prev.previewHash);
+    const lines = out.split("\n").filter((line) => /^(Verdict|Blocking|Reason):/.test(line));
+    assert.deepEqual(lines, ["Verdict:  deny (blocks action)", `Reason:   ${reason}`], label);
+  }
+
+  // Saved guardrails pass without warning on PermissionRequest and show the warning only under PreToolUse.
+  const claudeId = find("claude", "PermissionRequest");
+  packdeck("test", claudeId, "--save-case", "Deny permission", "--expect", "deny");
+  packdeck("test", claudeId, "--event", "PreToolUse", "--save-case", "Wrong PreToolUse", "--expect", "deny");
+  const claudeVerifyPrev = JSON.parse(packdeck("test", claudeId, "--verify", "--json"));
+  assert.equal(packdeck("test", claudeId, "--verify", "--run", "--preview-hash", claudeVerifyPrev.previewHash), [
+    "PASS  Deny permission: expected deny, observed deny",
+    "PASS  Wrong PreToolUse: expected deny, observed deny",
+    "      Claude Code's documentation does not say that decision.behavior: deny blocks PreToolUse.",
+    "",
+  ].join("\n"));
+
+  packdeck("test", copilotId, "--save-case", "Deny Copilot permission", "--expect", "deny");
+  const copilotVerifyPrev = JSON.parse(packdeck("test", copilotId, "--verify", "--json"));
+  assert.equal(packdeck("test", copilotId, "--verify", "--run", "--preview-hash", copilotVerifyPrev.previewHash), "PASS  Deny Copilot permission: expected deny, observed deny\n");
 });
