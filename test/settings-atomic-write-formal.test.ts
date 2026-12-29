@@ -591,7 +591,7 @@ test("bounded check: ENOSPC across profile on, restore, and rollback leaves exac
     }
   }
 
-  // Deterministic real SIGKILL paused directly inside fs.renameSync while .write-lock and staged .tmp are live on disk.
+  // Stop after the exposed name is removed, but before the recorded private file can replace the live settings.
   {
     const live = makeHomes(t, true);
     const engineUrl = new URL("../src/engine.ts", import.meta.url).href;
@@ -603,7 +603,7 @@ test("bounded check: ENOSPC across profile on, restore, and rollback leaves exac
       const origRename = fs.renameSync;
       fs.renameSync = (from, to) => {
         if (path.resolve(String(to)) === path.resolve(claudeFile)) {
-          process.stdout.write("AT_PUBLISH\\n");
+          process.stdout.write("AT_PUBLISH " + JSON.stringify(String(from)) + "\\n");
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
         }
         return origRename(from, to);
@@ -619,28 +619,43 @@ test("bounded check: ENOSPC across profile on, restore, and rollback leaves exac
         env: { ...stripAgentEnv(), HOME: live.root, USERPROFILE: live.root },
       },
     );
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
     let out = "";
     let err = "";
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     child.stderr.on("data", (c) => { err += c; });
-    await new Promise<void>((resolve, reject) => {
-      child.stdout.on("data", (chunk) => {
-        out += chunk;
-        if (out.includes("AT_PUBLISH\n")) resolve();
+    try {
+      const source = await new Promise<string>((resolve, reject) => {
+        child.stdout.on("data", (chunk) => {
+          out += chunk;
+          const ready = /^AT_PUBLISH (.+)\n/m.exec(out);
+          if (ready) resolve(ready[1]);
+        });
+        child.once("error", reject);
+        void exited.then(({ code, signal }) => reject(new Error(`child exited before AT_PUBLISH (${code}/${signal}): ${err}`)));
+        deadline = setTimeout(() => reject(new Error(`child did not reach AT_PUBLISH: ${err}`)), 15_000);
       });
-      child.on("close", (code, sig) => {
-        if (!out.includes("AT_PUBLISH\n")) reject(new Error(`child exited before AT_PUBLISH (${code}/${sig}): ${err}`));
-      });
-    });
-
-    // Confirm publication is actively in progress before sending real SIGKILL.
-    assert.equal(fs.existsSync(path.join(live.homes.packdeck, ".write-lock")), true, "write-lock must be held at kill");
-    const stagedFiles = fs.readdirSync(live.homes.claude).filter((name) => name.startsWith(".settings.json.") && name.endsWith(".tmp"));
-    assert.equal(stagedFiles.length, 1, "staged temp file must be present at kill");
-
-    child.kill("SIGKILL");
-    const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-      child.on("close", (code, signal) => resolve({ code, signal }));
-    });
+      assert.equal(fs.existsSync(path.join(live.homes.packdeck, ".write-lock")), true, "write-lock must be held at kill");
+      const anchor = JSON.parse(source);
+      const claims = fs.readdirSync(live.homes.packdeck)
+        .filter((name) => /^\.settings-write-[0-9a-f]{64}\.json$/.test(name))
+        .map((name) => JSON.parse(fs.readFileSync(path.join(live.homes.packdeck, name), "utf8")).stage);
+      const claim = claims.find((stage) => stage?.publishTo === live.files.claude);
+      assert.ok(claim, "the in-flight rename must have a recovery claim");
+      assert.equal(anchor, claim.anchor);
+      assert.equal(fs.existsSync(claim.copy), false, "the exposed name must be gone at rename");
+      const staged = fs.lstatSync(anchor, { bigint: true });
+      assert.ok(staged.isFile());
+      assert.equal(staged.nlink, 1n, "only the private source can remain at rename");
+      assert.equal(`${staged.ino}:${staged.birthtimeNs}`, claim.file);
+    } finally {
+      clearTimeout(deadline);
+      child.kill("SIGKILL");
+      await exited;
+    }
+    const exitInfo = await exited;
     assert.equal(exitInfo.signal, "SIGKILL");
 
     assert.equal(fs.readFileSync(live.files.claude, "utf8"), live.v.claudeInit);
