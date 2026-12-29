@@ -6044,6 +6044,7 @@ function editOwned(
   removeIf?: (next: string, place: string) => boolean,
   // What the agent's folder held when the switch began, for a switch.
   held?: string[],
+  finalConfirm?: (place: string) => void,
 ): string {
   // mutate and confirm are given the place read here, so the journal it records to and the Antigravity copies it
   // checks belong to the file written, not to the home's spelling.
@@ -6064,7 +6065,7 @@ function editOwned(
   const first = existed ? fs.readFileSync(place, "utf8") : "";
   const next = settingsEdit(file, () => mutate(first, place));
   if (existed && removeIf?.(next, place)) {
-    commitRemove(file, place, options, first, confirm && (() => confirm(place)), checkPresent);
+    commitRemove(file, place, options, first, confirm && (() => confirm(place)), checkPresent, finalConfirm && (() => finalConfirm(place)));
     saveState(home, state);
     return place;
   }
@@ -6072,7 +6073,7 @@ function editOwned(
   // there before is marked created rather than backed up.
   if (existed) backupFirst(home, state, place, first, options);
   else markCreated(state, place);
-  const write = commitWrite(file, place, next, options, existed ? first : null, confirm && (() => confirm(place)), checkPresent, !hadDir);
+  const write = commitWrite(file, place, next, options, existed ? first : null, confirm && (() => confirm(place)), checkPresent, !hadDir, finalConfirm && (() => finalConfirm(place)));
   if (write) keepWithWrite(place, write.journal = structuredClone(journal(state, place)));
   saveState(home, state);
   return place;
@@ -6137,6 +6138,7 @@ function commitRemove(
   read: string,
   confirm?: () => void,
   checkPresent?: () => void,
+  finalConfirm?: () => void,
 ): void {
   options.beforeWrite?.(file);
   const checkRead = () => {
@@ -6147,6 +6149,7 @@ function commitRemove(
     checkPresent?.();
     const current = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
     if (current !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
+    finalConfirm?.();
   };
   const access = atomicRemoveSettings(place, { confirm: checkRead });
   options[writes]?.push({ file: place, before: read, after: null, confirm, access });
@@ -6165,6 +6168,7 @@ function commitWrite(
   confirm?: () => void,
   checkPresent?: () => void,
   allowCreateDir = true,
+  finalConfirm?: () => void,
 ): SettingsWrite | undefined {
   options.beforeWrite?.(file);
   refuseWaiting(place);
@@ -6182,7 +6186,9 @@ function commitWrite(
   checkRead();
   if (read === text) return undefined;
   if (allowCreateDir) ensurePluginDirectory(path.dirname(place));
-  const access = atomicWriteSettings(place, text, { confirm: checkRead });
+  // finalConfirm runs only inside the forward publication check after staging and ACL checks, never on rollback.
+  const checkFinal = finalConfirm ? () => { checkRead(); finalConfirm(); } : checkRead;
+  const access = atomicWriteSettings(place, text, { confirm: checkFinal });
   const write: SettingsWrite = { file: place, before: read, after: text, confirm, access };
   options[writes]?.push(write);
   return write;
@@ -7548,20 +7554,17 @@ export function switchNativeHooks(
       const { file, edit } = NATIVE_HOOKS[agent];
       let changed = false;
       let removed = false;
-      let committed = false;
       const place = editOwned(home, state, file(options.homes), writeOptions, (text, at) => {
         const next = hooks.filter((hook) => hook.agent === agent).reduce((so, { name }) => edit(state, so, at, name, enabled, options.homes), text);
         changed = next !== text;
         return next;
-      }, confirmWrite ? () => {
-        // Check only before the forward write; a rollback puts the removed line back and must not be blocked.
-        if (!committed && changed) confirmWrite(agent);
-      } : undefined, undefined, (next, at) => {
+      }, undefined, undefined, (next, at) => {
         const book = state.files[bookKey(at)];
         removed = agent === "grok" && changed && enabled && Boolean(book?.created) && book!.entries.length === 0 && !next.trim();
         return removed;
-      });
-      committed = true;
+      }, undefined, confirmWrite ? () => {
+        if (changed) confirmWrite(agent);
+      } : undefined);
       if (removed) {
         delete state.files[bookKey(place)];
         saveState(home, state);

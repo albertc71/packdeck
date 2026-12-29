@@ -90,8 +90,37 @@ export function independentGrokHooks(home: string): GrokOracleHook[] {
     }
   };
 
+  const readCompatEnabled = (): { claude: boolean; cursor: boolean } => {
+    const cfgPath = path.join(grokDir, "config.toml");
+    if (!fs.existsSync(cfgPath) || !fs.lstatSync(cfgPath).isFile()) return { claude: true, cursor: true };
+    const raw = fs.readFileSync(cfgPath, "utf8");
+    if (!raw.trim()) return { claude: true, cursor: true };
+    const parsed = parseToml(raw) as Record<string, unknown>;
+    const compat = parsed.compat && typeof parsed.compat === "object" && !Array.isArray(parsed.compat)
+      ? (parsed.compat as Record<string, unknown>)
+      : null;
+    const isOn = (section: unknown): boolean => {
+      if (!section || typeof section !== "object" || Array.isArray(section)) return true;
+      const rec = section as Record<string, unknown>;
+      return rec.enabled !== false && rec.hooks !== false;
+    };
+    return { claude: isOn(compat?.claude), cursor: isOn(compat?.cursor) };
+  };
+
+  // Grok Build 2.0.15 deduplicates JSON hook files by canonical path in load order:
+  // ~/.grok/hooks/*.json (sorted), ~/.claude/settings.json, ~/.claude/settings.local.json, ~/.cursor/hooks.json.
+  const seenJsonRealPaths = new Set<string>();
   const readJsonFile = (file: string, sourceLabel: string, stem: string): void => {
     if (!fs.existsSync(file)) return;
+    let real: string;
+    try {
+      real = fs.realpathSync(file);
+    } catch {
+      return;
+    }
+    const realKey = process.platform === "win32" || process.platform === "darwin" ? real.normalize("NFC").toLowerCase() : real;
+    if (seenJsonRealPaths.has(realKey)) return;
+    seenJsonRealPaths.add(realKey);
     const doc = JSON.parse(fs.readFileSync(file, "utf8")) as { hooks?: Record<string, unknown> };
     if (!doc.hooks || typeof doc.hooks !== "object" || Array.isArray(doc.hooks)) return;
     collectFromHooksMap(doc.hooks, sourceLabel, `global/${stem}`);
@@ -112,14 +141,20 @@ export function independentGrokHooks(home: string): GrokOracleHook[] {
 
   const hooksDir = path.join(grokDir, "hooks");
   if (fs.existsSync(hooksDir)) {
-    for (const name of fs.readdirSync(hooksDir).sort()) {
-      if (!name.endsWith(".json")) continue;
+    const names = fs.readdirSync(hooksDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const name of names) {
+      if (!name.toLowerCase().endsWith(".json")) continue;
       readJsonFile(path.join(hooksDir, name), `grok:${name}`, name.slice(0, -5));
     }
   }
-  readJsonFile(path.join(home, ".claude", "settings.json"), "claude:settings.json", "settings");
-  readJsonFile(path.join(home, ".claude", "settings.local.json"), "claude:settings.local.json", "settings.local");
-  readJsonFile(path.join(home, ".cursor", "hooks.json"), "cursor:hooks.json", "hooks");
+  const compat = readCompatEnabled();
+  if (compat.claude) {
+    readJsonFile(path.join(home, ".claude", "settings.json"), "claude:settings.json", "settings");
+    readJsonFile(path.join(home, ".claude", "settings.local.json"), "claude:settings.local.json", "settings.local");
+  }
+  if (compat.cursor) {
+    readJsonFile(path.join(home, ".cursor", "hooks.json"), "cursor:hooks.json", "hooks");
+  }
 
   return out;
 }

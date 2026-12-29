@@ -296,7 +296,7 @@ export interface StashedHookEntry {
   removedHooksContainer?: boolean;
   flatEntry?: boolean;
   grokHookName?: string;
-  grokDisabledLines?: string[];
+  grokDisabledLine?: string;
   tomlBlock?: string;
   tomlInlineItem?: string;
   tomlGroupHeader?: string;
