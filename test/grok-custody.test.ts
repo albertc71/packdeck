@@ -184,7 +184,7 @@ function events(t: TestContext, config: string): string[] {
   const renameSync = fs.renameSync;
   const rmSync = fs.rmSync;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-    if (String(from).includes(".packdeck-") || String(to).includes(".packdeck-")) seen.push(`move ${tag(from)} -> ${tag(to)}`);
+    if (path.basename(String(from)).includes(".packdeck-") || path.basename(String(to)).includes(".packdeck-")) seen.push(`move ${tag(from)} -> ${tag(to)}`);
     if (path.resolve(String(to)) === path.resolve(config)) seen.push("write Grok settings");
     return renameSync(from, to);
   });
