@@ -1837,7 +1837,7 @@ function firstLineGives(program: string, bytes: Buffer | undefined): boolean {
 export function writtenHookIdentity(
   hook: { event: string; matcher: string; hookType: string; target: string; argv: readonly string[] | null },
   baseDir: string | null,
-  options?: { within?: string; anyLauncher?: boolean; home?: HomeReading; plain?: boolean },
+  options?: { within?: string; pinnedProgram?: string | null; anyLauncher?: boolean; home?: HomeReading; plain?: boolean },
 ): CanonicalIdentity {
   if (hook.hookType === "command" && !hook.argv?.length && process.platform !== "win32" && hasUnclosedPosixQuote(hook.target)) {
     // Give an unclosed POSIX quote its own hook type so it never matches a valid hook and skips normalizeHookTarget's word split.
@@ -1863,9 +1863,13 @@ export function writtenHookIdentity(
     hook.argv,
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
-  if (options?.within && hook.hookType === "command" && !hook.argv && script?.launcher.length !== 0 && process.platform !== "win32") {
-    const written = quotedShellWords(target, { posixBlanks: true }), argv = written.slice(2).map((word) => markedShellWord(word));
-    const [program, file] = written.map(unquoteShellWord);
+  if (options?.within && hook.hookType === "command" && script?.launcher.length !== 0 && process.platform !== "win32") {
+    // A pack names the program its published copy pins by path. Only the first-line check needs that path;
+    // if it disagrees, the original command and argument boundaries still identify the hook.
+    const written = hook.argv ? null : quotedShellWords(target, { posixBlanks: true });
+    const [named, file] = hook.argv ?? written!.map(unquoteShellWord);
+    const argv = hook.argv ? hook.argv.slice(2) : written!.slice(2).map((word) => markedShellWord(word));
+    const program = options.pinnedProgram ?? named;
     // Only Antigravity's copy names its script from the plugin's folder, where its hooks.json stands. The others keep
     // theirs in hooks/ and run from the folder the agent works in, so a relative path there leads to no known file.
     const from = baseDir === options.within ? baseDir : null;
