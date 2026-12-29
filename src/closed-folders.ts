@@ -305,12 +305,15 @@ function lostAgentFolders(home: string, homes: Homes, showing = false): ClosedFo
 export const emptiedAgentFolders = (home: string, homes: Homes, { showing = false } = {}): ClosedFolder[] =>
   lostAgentFolders(home, homes, showing).filter((folder) => folder.emptied && !(showing && closedBy(folder.path)));
 
+export type FolderWork = "profile-switch" | "restore";
+
 // The folders a switch, a change set and Restore leave out: the closed ones, the emptied ones, and each agent's folder
 // where Packdeck still has to put back what a stopped change wrote but that is gone or another one now, such as the empty
-// one a drive was mounted on. A change made there would be lost, or undone, when the folder comes back. Restore, which
-// drops the records of what it is done with, leaves out the missing ones too. Any other change passes such an agent by with
-// its record as it is, and naming the folder each time would only trouble whoever removed the agent for good.
-export function foldersToLeaveOut(home: string, homes: Homes, restoring = false): ClosedFolder[] {
+// one a drive was mounted on. Restore also leaves out missing folders so it does not drop their records. A profile switch
+// leaves out a missing linked Grok folder (or a linked parent holding it) that has a record, so Grok's settings protection
+// can still check the other agents' files without trying to resolve the missing link. An unknown dangling settings link is
+// not evidence of a missing drive.
+export function foldersToLeaveOut(home: string, homes: Homes, work?: FolderWork): ClosedFolder[] {
   const found = closedAgentFolders(homes);
   for (const file of filesInLostFolders(home)) {
     if (insidePlaces(found.flatMap(placesOf), file)) continue;
@@ -319,7 +322,8 @@ export function foldersToLeaveOut(home: string, homes: Homes, restoring = false)
     const [own] = agentFolders(homes).map(lost).filter((folder) => insidePlaces(placesOf(folder), file)).sort((a, b) => b.path.length - a.path.length);
     found.push(own ?? lost(path.dirname(file)));
   }
-  const gone = restoring ? lostAgentFolders(home, homes) : emptiedAgentFolders(home, homes);
+  const gone = lostAgentFolders(home, homes).filter((folder) => folder.emptied || work === "restore"
+    || (work === "profile-switch" && insideSource(homes.grok, folder.path) && entryAt(folder.path)?.isSymbolicLink()));
   return [...found, ...gone.filter((folder) => !insidePlaces(found.flatMap(placesOf), folder.path))];
 }
 

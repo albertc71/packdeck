@@ -30,7 +30,7 @@ import { computeSnapshotDrift } from "./doctor.ts";
 import { computeHealth, type HealthReport } from "./health.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder, type FolderWork } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -305,8 +305,8 @@ export function openEngine(options: EngineOptions) {
   };
   refreshAgents();
   // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
-  const closedFolders = (homes: Homes = registry().homes, restoring = false) => {
-    const agents = foldersToLeaveOut(options.home, homes, restoring);
+  const closedFolders = (homes: Homes = registry().homes, work?: FolderWork) => {
+    const agents = foldersToLeaveOut(options.home, homes, work);
     return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
   };
   onWithdrawnRecovery(options.home, (withheld) => {
@@ -1018,8 +1018,8 @@ export function openEngine(options: EngineOptions) {
     }
   };
   // Skill and profile switches, All off, the duplicate fix, the Grok setting and Restore go on for everything else while
-  // an agent's own folder or one of its subagents' is closed or emptied, or missing for Restore, and say so for each folder
-  // they left out. The result a receipt keeps is this one, so it names the folders too.
+  // an agent's own folder or one of its subagents' is closed or emptied. Profile switches and Restore also skip the
+  // missing folders that their work can leave alone. The receipt keeps the same notice as the result.
   type Outcome = (once: string) => string;
   const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome: Outcome = (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again.`, subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
     const closed = [...agents, ...subagents];
@@ -1033,6 +1033,8 @@ export function openEngine(options: EngineOptions) {
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
+  const profileFolders = () => closedFolders(registry().homes, "profile-switch");
+  const switchingProfiles = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named, undefined, undefined, profileFolders());
   // A hook, subagent, command or tool server switch, and a yes given or taken back, leave out only a folder that is gone,
   // replaced or emptied: a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the
   // line says what refreshes a pack's part instead.
@@ -1048,11 +1050,11 @@ export function openEngine(options: EngineOptions) {
     const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary(), shownChecks);
     if (!onlySwitches(set)) return check();
     return leavingClosed(check, (checked, lines) => ({ ...checked, note: [checked.note, ...lines].filter(Boolean).join("\n") }),
-      (once) => `this changes nothing there and keeps its record of what it wrote there. ${once}, switch again.`);
+      (once) => `this changes nothing there and keeps its record of what it wrote there. ${once}, switch again.`, undefined, profileFolders());
   };
   const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
     const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest, shownChecks);
-    try { return watch(() => onlySwitches(set) ? switching(apply) : apply()); }
+    try { return watch(() => onlySwitches(set) ? switchingProfiles(apply) : apply()); }
     finally { refreshAgents(); }
   };
   // A switch asked for only inside a folder left out has nothing else to go on with.
@@ -3851,18 +3853,18 @@ export function openEngine(options: EngineOptions) {
     }
   };
   const switchOn = (name: string): ApplyReport => {
-    const report = switching(() => engine.on(name));
+    const report = switchingProfiles(() => engine.on(name));
     recordDirectReceipt(options.home, "profile", `Switch profile ${name} on`, report.effects, `Switch ${name} off to reverse, or use Restore agent settings (also clears approvals).`);
     return report;
   };
   const switchOff = (name: string): ApplyReport => {
-    const report = switching(() => engine.off(name));
+    const report = switchingProfiles(() => engine.off(name));
     recordDirectReceipt(options.home, "profile", `Switch profile ${name} off`, report.effects, `Switch ${name} back on, or use Restore agent settings.`);
     return report;
   };
   const use = (name: string, opts?: { exclusive?: boolean }) => {
     const exclusive = opts?.exclusive !== false;
-    const result = leavingClosed(() => engine.useProfile(name, opts), (used, lines) => ({ ...used, report: { ...used.report, effects: [...used.report.effects, ...lines] } }));
+    const result = leavingClosed(() => engine.useProfile(name, opts), (used, lines) => ({ ...used, report: { ...used.report, effects: [...used.report.effects, ...lines] } }), undefined, undefined, profileFolders());
     const action = exclusive ? `Use profile ${name}` : `Use profile ${name} (stacked)`;
     const recovery = result.deactivated.length
       ? `Turn ${result.deactivated.join(", ")} back on to restore the previous stack, or use Restore agent settings.`
@@ -3913,7 +3915,7 @@ export function openEngine(options: EngineOptions) {
     on: (name: string) => locked(() => switchOn(name)),
     off: (name: string) => locked(() => switchOff(name)),
     allProfilesOff: () => locked(() => {
-      const report = switching(() => engine.allProfilesOff());
+      const report = switchingProfiles(() => engine.allProfilesOff());
       recordDirectReceipt(options.home, "profile", "Turn off all profiles", report.effects, "Turn individual profiles back on, or use Restore agent settings.");
       return report;
     }),
@@ -3974,7 +3976,7 @@ export function openEngine(options: EngineOptions) {
           const result = leavingClosed(() => engine.restore(includeReloads), (notices, lines) => [...notices, ...lines],
             (once) => `it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${once}, run Restore again.`,
             (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`,
-            closedFolders(registry().homes, true));
+            closedFolders(registry().homes, "restore"));
           recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {
