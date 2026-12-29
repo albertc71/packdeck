@@ -13,13 +13,19 @@ function Readers({ readers }: { readers: HarnessId[] }) {
   ))
 }
 
+function Place({ file }: { file: string }) {
+  return <p className="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{file}</p>
+}
+
 // Asked when a switch for one agent would move a file or folder that other agents read, before anything is switched.
 export function SharedSubagentSwitch({ asked }: { asked: SharedSwitch }) {
-  const { state, set, actions, labels } = usePanel()
+  const { state, set, actions, labels, subagents } = usePanel()
   const { items, shared } = asked
   const [{ enabled, harness }] = items
   const [{ name, target, readers }] = shared
   const only = items.length === 1
+  const selected = subagents.filter(({ id }) => items.some((item) => item.id === id))
+  const sameName = (name: string) => selected.filter((item) => item.name === name).length > 1
   const asksAgain = items.some(({ told }) => told)
   const turn = enabled ? "on" : "off"
   const pressed = labels[harness!] ?? harness
@@ -34,24 +40,26 @@ export function SharedSubagentSwitch({ asked }: { asked: SharedSwitch }) {
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open) cancel() }}>
-      <DialogContent showCloseButton={false} className="max-h-[85vh] grid-rows-[auto_minmax(0,1fr)_auto]">
-        <DialogHeader>
-          <DialogTitle className="leading-snug font-semibold [overflow-wrap:anywhere]">
-            {only ? `Switch ${name} ${turn} for ${who}?` : `Switch ${items.length} subagents ${turn}?`}
-          </DialogTitle>
-          <DialogDescription className="[overflow-wrap:anywhere]">
-            {asksAgain ? `Which agents read ${only ? "it" : "them"} has just changed. ` : ""}{why}
-          </DialogDescription>
-        </DialogHeader>
+      <DialogContent showCloseButton={false} className="max-h-[85vh] grid-rows-[minmax(0,1fr)_auto]">
+        {/* The heading scrolls with the agents, so a long name cannot take the room they are read in. */}
         <div className="flex flex-col gap-3 overflow-auto">
+          <DialogHeader>
+            <DialogTitle className="leading-snug font-semibold [overflow-wrap:anywhere]">
+              {only ? `Switch ${name} ${turn} for ${who}?` : `Switch ${items.length} subagents ${turn}?`}
+            </DialogTitle>
+            <DialogDescription className="[overflow-wrap:anywhere]">
+              {asksAgain ? `Which agents read ${only ? "it" : "them"} has just changed. ` : ""}{why}
+            </DialogDescription>
+          </DialogHeader>
           {only ? (
             <>
               <ul aria-label="Agents that read it" className="flex flex-col gap-1.5"><Readers readers={readers} /></ul>
-              <p className="font-mono text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{target}</p>
+              <Place file={target} />
             </>
           ) : shared.map((item) => (
             <section key={item.id} aria-label={item.name}>
               <h3 className="font-medium [overflow-wrap:anywhere]">{item.name}</h3>
+              {sameName(item.name) ? <Place file={item.target} /> : null}
               <ul className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs"><Readers readers={item.readers} /></ul>
             </section>
           ))}

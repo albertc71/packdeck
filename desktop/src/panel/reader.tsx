@@ -634,6 +634,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
         <PanelMessage />
       </DialogContent>
       {typeof state.confirmOff === "object" && state.confirmOff ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
+      {state.sharedSwitch ? <SharedSubagentSwitch asked={state.sharedSwitch} /> : null}
       {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
     </Dialog>
   )

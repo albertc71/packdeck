@@ -21,9 +21,9 @@ const FILES = {
 };
 const CLAUDE = harnessSpec("claude")!.short, CODEX = harnessSpec("codex")!.short, COPILOT = harnessSpec("copilot")!.short, GROK = harnessSpec("grok")!.short;
 
-async function subagents(t: TestContext) {
+async function subagents(t: TestContext, more: Record<string, string> = {}) {
   const world = await setup(t, undefined, (dir) => {
-    for (const [file, text] of Object.entries(FILES)) {
+    for (const [file, text] of Object.entries({ ...FILES, ...more })) {
       fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
       fs.writeFileSync(path.join(dir, file), text);
     }
@@ -139,6 +139,25 @@ test("a selection filtered to one agent names each shared subagent and its agent
   assert.deepEqual(present(), { planner: false, reviewer: false, coder: true });
 });
 
+test("a selection says which file each of two subagents with one name comes from", async (t) => {
+  const copies = [".agents/agents/reviewer.md", ".claude/agents/reviewer.md", ".codex/agents/reviewer.md"];
+  const { doc, at, press, said, answer, batch } = await subagents(t, Object.fromEntries(copies.map((file) => [file, md("reviewer", "Reviews a pull request before it is merged")])));
+  const asks = async (agent: string, ids: string[], title: string) => {
+    await chooseFilter(doc, "Filter subagents by coding agent", agent);
+    await waitForDom(doc, `${agent}'s subagents`, () => ids.every((id) => doc.querySelector(`[data-focus-key="agent-select:${id}"]`)));
+    for (const id of ids) press(`[data-focus-key="agent-select:${id}"]`);
+    await batch("Disable");
+    const asked = await said(title);
+    const shown = [...asked.querySelectorAll("section")].map((item) => [item.querySelector("h3")!.textContent, item.querySelector("p")?.textContent ?? ""]).sort();
+    await answer("Cancel");
+    for (const id of ids) press(`[data-focus-key="agent-select:${id}"]`);
+    return shown;
+  };
+  const team = "agents:agent:agents/reviewer.md";
+  assert.deepEqual(await asks("claude", [REVIEWER, team, PLANNER], "Switch 3 subagents off?"), [["planner", ""], ["reviewer", at(copies[0])], ["reviewer", at(copies[1])]]);
+  assert.deepEqual(await asks("codex", ["codex:agent:agents/reviewer.md", team], "Switch 2 subagents off?"), [["reviewer", at(copies[0])]], `the other one is ${CODEX}'s alone`);
+});
+
 test("a selection with no agent filter is for every agent, so it goes at once", async (t) => {
   const { doc, press, idle, question, batch, present } = await subagents(t);
   for (const id of [REVIEWER, CODER]) press(`[data-focus-key="agent-select:${id}"]`);
@@ -148,6 +167,32 @@ test("a selection with no agent filter is for every agent, so it goes at once", 
     assert.ok(!question(), `${choice} asks nothing`);
     await idle();
     assert.deepEqual(present(), { planner: true, reviewer: on, coder: on });
+  }
+});
+
+test("the question is shown over a skill opened while the switch was under way", async (t) => {
+  const { doc, press, idle, said, answer, holdSnapshot, present } = await subagents(t, { ".claude/skills/deploy-check/SKILL.md": md("deploy-check", "Checks a release before it goes out") });
+  press('[data-focus-key="skills-layout:matrix"]');
+  const control = PLACES["the coverage matrix's cell"].control, skill = '[data-matrix-row="installed:claude:deploy-check"] button';
+  await waitForDom(doc, "the matrix", () => doc.querySelector(control));
+  press('[data-matrix-kind="all"]');
+  await waitForDom(doc, "its skills", () => doc.querySelector(skill));
+  const inspector = () => doc.querySelector('.inspector-drawer[aria-label="Inspect deploy-check"]');
+  for (const choice of ["Cancel", "Escape", "Switch off"] as const) {
+    const release = holdSnapshot();
+    press(control);
+    press(skill);
+    await waitForDom(doc, "the skill's inspector", inspector);
+    assert.ok(doc.querySelector("#app[aria-busy=true]"), "the switch is still under way");
+    release();
+    await said("Switch reviewer off for 2 agents?");
+    assert.deepEqual(present(), ALL_ON);
+    await answer(choice);
+    assert.ok(inspector(), `${choice} leaves the skill open`);
+    assert.deepEqual(present(), { ...ALL_ON, reviewer: choice !== "Switch off" }, choice);
+    press('[data-focus-key="close-inspector"]');
+    await waitForDom(doc, "the inspector to close", () => !inspector());
+    await idle();
   }
 });
 
