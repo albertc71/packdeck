@@ -81,6 +81,11 @@ export function assertOwnedTemp(
 export const settingsCopyOwners = (creator = process.getuid?.(), preserved?: number): number[] =>
   [creator, preserved].filter((uid): uid is number => uid !== undefined);
 
+export function settingsOwnersForFingerprint(owners: number[], exact: boolean, size: number): number[] | undefined {
+  // Only the creating owner can have a pre-write blank; access is restored after the bytes are written.
+  return exact ? owners : size === 0 ? owners.slice(0, 1) : undefined;
+}
+
 export function cleanupOwnedFile(
   parent: string,
   targetPath: string,

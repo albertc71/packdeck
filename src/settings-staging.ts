@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readPlain, sameEntry } from "./paths.ts";
-import { cleanupOwnedFile, sameParentDirectory, settingsCopyOwners, type OwnedFileHandle } from "./settings-access.ts";
+import { cleanupOwnedFile, sameParentDirectory, settingsCopyOwners, settingsOwnersForFingerprint, type OwnedFileHandle } from "./settings-access.ts";
 
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 // A drive may get a different device number when it reconnects. Only the checks within one run compare it.
@@ -61,8 +61,9 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent): string | un
       // A stop during the private access check leaves the recorded file empty.
       if (found.size !== 0n && Number(found.size) !== size) throw new Error(changed);
       const bytes = readPlain(copy, copy, found, (fd) => fs.readFileSync(fd));
-      if (bytes.length !== 0 && digest(bytes) !== expected) throw new Error(changed);
-      if (!cleanupOwnedFile(parent, copy, directory, real, found, undefined, owners)) return;
+      const allowed = settingsOwnersForFingerprint(owners ?? settingsCopyOwners(), digest(bytes) === expected, bytes.length);
+      if (!allowed) throw new Error(changed);
+      if (!cleanupOwnedFile(parent, copy, directory, real, found, undefined, allowed)) return;
     } else {
       // A crash after rename leaves a record but no copy beside the settings. Retire it only if the staged inode was published.
       const published = fs.lstatSync(path.join(parent, name[1]), { bigint: true, throwIfNoEntry: false });

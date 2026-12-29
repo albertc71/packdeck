@@ -10,6 +10,7 @@ import {
   ChangedOutside,
   cleanupOwnedFile,
   settingsCopyOwners,
+  settingsOwnersForFingerprint,
   createPrivateOwnedFile,
   verifySettingsAclExternalMany,
   verifySettingsFastStat,
@@ -407,7 +408,7 @@ export function preparePluginSettingsCopy(copy: string, contents: string | Buffe
   const { home, pending } = current!;
   const place = path.resolve(copy);
   const settings: NonNullable<Prepared["settings"]> = publishTo === undefined ? {} : { publishTo: path.resolve(publishTo) };
-  const item: Prepared = { path: place, parent: node(path.dirname(place)), holds: [heldFile(contents), heldFile("")], settings };
+  const item: Prepared = { path: place, parent: node(path.dirname(place)), holds: [heldFile(contents)], settings };
   (pending.prepared ??= []).push(item);
   save(home, pending);
   const key = settingsClaim(home, pending, item);
@@ -474,8 +475,8 @@ function removePreparedSettings(copy: Prepared, parent: string): boolean {
   const changed = () => new ChangedOutside(`Packdeck cannot show that ${copy.path} is the settings copy it prepared`);
   if (copy.left || !copy.parent || nodeId(directory) !== copy.parent || !copy.settings?.inode || nodeId(found) !== copy.settings.inode || !found.isFile() || found.nlink !== 1n) throw changed();
   const bytes = readPlain(copy.path, copy.path, found, (fd) => fs.readFileSync(fd));
-  const owners = copy.settings.owners ?? settingsCopyOwners();
-  if (!copy.holds.includes(heldFile(bytes)) || (process.getuid && !owners.includes(Number(found.uid)))) {
+  const owners = settingsOwnersForFingerprint(copy.settings.owners ?? settingsCopyOwners(), copy.holds[0] === heldFile(bytes), bytes.length);
+  if (!owners || (process.getuid && !owners.includes(Number(found.uid)))) {
     // Only an edit to the recorded inode can resolve cleanup once moved aside. A substitute tells us nothing about it.
     copy.left = true;
     throw changed();

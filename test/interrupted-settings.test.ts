@@ -374,10 +374,11 @@ for (const replaced of ["replacement", "backup"]) test(`a different inode at the
   assert.equal(fs.existsSync(other), true);
 });
 
-for (const copyKind of ["direct replacement", "change-set replacement", "change-set backup"]) for (const scenario of ["preserved", "reowned", "edited"]) {
+for (const copyKind of ["direct replacement", "change-set replacement", "change-set backup"]) for (const scenario of ["preserved", "reowned", "edited", "truncated"]) {
   test(`${copyKind} recovery checks the preserved owner (${scenario})`, { skip: process.platform !== "linux" }, (t) => {
     const { folder, file, open, emptyFolder } = setup(t);
-    const edited = '{"theme":"mine"}\n';
+    const handEdit = scenario === "truncated" ? "" : '{"theme":"mine"}\n';
+    const edited = scenario === "edited" || scenario === "truncated";
     const originalOwner = process.getuid!() + 12345;
     const { lstatSync, chownSync } = fs;
     const { applyAcl } = settingsAclOps;
@@ -401,8 +402,8 @@ for (const copyKind of ["direct replacement", "change-set replacement", "change-
       if (!copy && args[0] === file && isBackupName(path.basename(args[1])) === (copyKind === "change-set backup")) {
         copy = args[1];
         assert.equal(fs.lstatSync(copy).uid, originalOwner);
-        if (scenario === "edited") {
-          fs.writeFileSync(copy, edited);
+        if (edited) {
+          fs.writeFileSync(copy, handEdit);
           if (copyKind !== "change-set backup") throw new Error("stopped after the edit");
         } else putBack = emptyFolder();
       }
@@ -413,12 +414,17 @@ for (const copyKind of ["direct replacement", "change-set replacement", "change-
         return true;
       });
       assert.ok(copy);
-      if (scenario === "edited") {
-        assert.equal(fs.readFileSync(copy, "utf8"), edited);
+      if (edited) {
+        assert.equal(fs.readFileSync(copy, "utf8"), handEdit);
+        if (copyKind === "direct replacement") {
+          const next = open();
+          assert.ok([...next.restore(), ...next.recoveryNotices()].some((note) => note.includes(path.basename(copy!))));
+          assert.equal(fs.readFileSync(copy, "utf8"), handEdit);
+        }
         const aside = path.join(folder, "my-edited-copy");
         fs.renameSync(copy, aside);
         open().restore();
-        assert.equal(fs.readFileSync(aside, "utf8"), edited);
+        assert.equal(fs.readFileSync(aside, "utf8"), handEdit);
       } else {
         assert.ok(putBack);
         putBack();
