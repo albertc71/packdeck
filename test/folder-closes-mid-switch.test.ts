@@ -272,12 +272,14 @@ for (const { name: agent, folder, files } of [
   }
 });
 
-// Stop before private preparation and before publication: the diagnostic and Restore must handle both routes.
-test("Antigravity's folder emptied while its settings file is being replaced stops the switch, which names the folder, and Restore leaves nothing behind", { skip }, (t) => {
+// Before ownership is saved (openSync after mkdtempSync), an emptied folder can leave only the empty hidden staging
+// directory; once ownership is saved (renameSync), the refusal names the private copy and Restore removes everything.
+test("Antigravity's folder emptied while its settings file is being replaced stops the switch, names the folder and private copy, and Restore leaves no settings copy behind", { skip }, (t) => {
   for (const [name, at] of [["openSync", 0], ["renameSync", 1]] as const) {
     const world = prepared(t);
     const folder = path.join(world.home, antigravity);
     const before = { files: filesOf(world.home), profiles: world.profiles() };
+    const beforeEntries = fs.readdirSync(folder).sort();
     let back: (() => void) | undefined;
     const original = fs[name] as (...args: unknown[]) => unknown;
     const step = t.mock.method(fs, name, (...args: unknown[]) => {
@@ -297,17 +299,33 @@ test("Antigravity's folder emptied while its settings file is being replaced sto
       step.mock.restore();
     }
     const put = [...filesOf(world.home).keys()].filter((file) => inside(file, [antigravity]));
+    const putEntries = fs.readdirSync(folder);
     back!();
     const label = `emptied before ${name}: ${said || "the switch went through"}`;
     assert.ok(said.includes(`Check that Antigravity's folder ${folder} has its files again`), label);
     assert.deepEqual(put, [], label);
+    assert.deepEqual(putEntries, [], label);
     const copies = [...filesOf(world.home).keys()].filter((file) => !before.files.has(file));
     assert.equal(copies.length, name === "renameSync" ? 1 : 0, label);
-    for (const file of copies) assert.ok(said.includes(path.join(world.home, file)), label);
+    if (name === "renameSync") {
+      const privateCopy = path.join(world.home, copies[0]);
+      assert.match(copies[0], /^\.gemini\/config\/\.packdeck-settings-[a-zA-Z0-9]{6}\/owned$/, label);
+      assert.ok(said.includes(`Packdeck kept ${privateCopy}`), label);
+      assert.doesNotMatch(said, /\.config\.json\.[0-9a-f-]+\.tmp/, label);
+    }
     const others = (all: Map<string, string>) => new Map([...all].filter(([file]) => !copies.includes(file)));
     assert.deepEqual({ files: others(filesOf(world.home)), profiles: world.profiles() }, before, label);
     world.engine.restore();
     assert.deepEqual(agentFiles(world.home), world.original, `${label}, Restore`);
+    const afterEntries = fs.readdirSync(folder).sort();
+    if (name === "renameSync") {
+      assert.deepEqual(afterEntries, beforeEntries, `${label}, Restore entries`);
+    } else {
+      const extra = afterEntries.filter((entry) => !beforeEntries.includes(entry));
+      assert.equal(extra.length, 1, `${label}, pre-claim empty cell`);
+      assert.match(extra[0], /^\.packdeck-settings-[a-zA-Z0-9]{6}$/, label);
+      assert.deepEqual(fs.readdirSync(path.join(folder, extra[0])), [], `${label}, pre-claim cell is empty`);
+    }
   }
 });
 

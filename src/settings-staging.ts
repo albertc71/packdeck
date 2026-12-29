@@ -20,6 +20,7 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent, pluginOnly =
   if (!pattern.test(entry.name)) return;
   const record = path.join(home, entry.name);
   let place = record;
+  let activeStage: SettingsStage | undefined;
   try {
     const saved = fs.lstatSync(record, { bigint: true });
     if (!saved.isFile() || saved.nlink !== 1n) throw new Error("the recovery record is not a plain file");
@@ -29,7 +30,7 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent, pluginOnly =
       const stage = value.stage as SettingsStage;
       if (pluginOnly !== Boolean(stage.plugin)) return;
       if (stageRecordName(stage) !== entry.name) throw new Error("the recovery record changed");
-      place = stage.copy;
+      activeStage = stage;
       const stored = settingsStageRecord(home, stage, saved);
       if (cleanSettingsStage(stage, stored.save)) stored.forget();
       return;
@@ -66,7 +67,8 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent, pluginOnly =
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return;
-    return `Packdeck kept ${settingsConflictPath(error, place)}, which it could not verify or remove${code ? ` (${code})` : ""}. It will check again on the next write.`;
+    const fallback = activeStage ? settingsStagePath(activeStage) || place : place;
+    return `Packdeck kept ${settingsConflictPath(error, fallback)}, which it could not verify or remove${code ? ` (${code})` : ""}. It will check again on the next write.`;
   }
 }
 
@@ -125,17 +127,29 @@ export function transferSettingsStage(home: string, stage: SettingsStage): void 
 type StageEntry = { stage: SettingsStage; identity: fs.BigIntStats };
 
 const stageStat = (file: string) => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+const safeStageStat = (file: string) => {
+  try { return stageStat(file); } catch { return undefined; }
+};
+
+export function settingsStagePath(stage: SettingsStage): string {
+  const cell = typeof stage.anchor === "string" ? path.dirname(stage.anchor) : undefined;
+  if (!stage.privateOnly && typeof stage.copy === "string" && safeStageStat(stage.copy)) return stage.copy;
+  if (typeof stage.anchor === "string" && safeStageStat(stage.anchor)) return stage.anchor;
+  if (cell && safeStageStat(cell)) return cell;
+  if (stage.retiring && cell) return cell;
+  return stage.privateOnly && typeof stage.anchor === "string" ? stage.anchor : typeof stage.copy === "string" ? stage.copy : "";
+}
 
 class SettingsStageChanged extends ChangedOutside {
   readonly place: string;
 
-  constructor(place: string) {
-    super(`Packdeck cannot show that ${place} is the settings copy it prepared`);
+  constructor(place: string, message = `Packdeck cannot show that ${place} is the settings copy it prepared`) {
+    super(message);
     this.place = place;
   }
 }
 
-const stageChanged = (stage: SettingsStage, place = stage.copy) => new SettingsStageChanged(place);
+const stageChanged = (stage: SettingsStage, place = settingsStagePath(stage)) => new SettingsStageChanged(place);
 export const settingsConflictPath = (error: unknown, fallback: string): string => error instanceof SettingsStageChanged ? error.place : fallback;
 
 const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
@@ -143,16 +157,22 @@ const stagingName = new RegExp(`^\\.(.+)\\.${uuid}\\.tmp$`, "s");
 const backupName = new RegExp(`^\\.plugin-backup-${uuid}$`);
 
 export function assertSettingsStagePaths(stage: SettingsStage, copy = stage.copy, target = stage.publishTo): void {
-  const temporary = stagingName.exec(path.basename(stage.copy));
-  const backup = stage.plugin && backupName.test(path.basename(stage.copy));
-  const relative = path.relative(path.dirname(stage.copy), stage.publishTo);
-  const besideTarget = temporary?.[1] === path.basename(stage.publishTo) && relative === path.basename(stage.publishTo);
+  const temporary = typeof stage.copy === "string" ? stagingName.exec(path.basename(stage.copy)) : null;
+  const backup = Boolean(stage.plugin && typeof stage.copy === "string" && backupName.test(path.basename(stage.copy)));
+  const relative = typeof stage.copy === "string" && typeof stage.publishTo === "string" ? path.relative(path.dirname(stage.copy), stage.publishTo) : "";
+  const besideTarget = Boolean(temporary && typeof stage.publishTo === "string" && temporary[1] === path.basename(stage.publishTo) && relative === path.basename(stage.publishTo));
   const backupInside = backup && relative !== "" && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
-  const cell = path.dirname(stage.anchor);
-  if (stage.copy !== path.resolve(copy) || stage.publishTo !== path.resolve(target) || (!besideTarget && !backupInside) ||
-    stage.anchor !== path.resolve(stage.anchor) || path.dirname(cell) !== stage.real ||
-    !/^\.packdeck-settings-[a-zA-Z0-9]{6}$/.test(path.basename(cell)) || path.basename(stage.anchor) !== "owned" ||
-    !stage.file || !stage.folder || !stage.cell) throw stageChanged(stage);
+  const cell = typeof stage.anchor === "string" ? path.dirname(stage.anchor) : "";
+  const badCopy = typeof stage.copy !== "string" || stage.copy !== path.resolve(copy) || (!besideTarget && !backupInside);
+  const badAnchor = typeof stage.anchor !== "string" || stage.anchor !== path.resolve(stage.anchor) || path.dirname(cell) !== stage.real ||
+    !/^\.packdeck-settings-[a-zA-Z0-9]{6}$/.test(path.basename(cell)) || path.basename(stage.anchor) !== "owned";
+  if (badCopy || typeof stage.publishTo !== "string" || stage.publishTo !== path.resolve(target) || badAnchor ||
+    !stage.file || !stage.folder || !stage.cell) {
+    const conflict = badCopy && typeof stage.copy === "string" ? stage.copy
+      : badAnchor && typeof stage.anchor === "string" ? stage.anchor
+      : settingsStagePath(stage);
+    throw stageChanged(stage, conflict);
+  }
 }
 
 function stageEntries(stage: SettingsStage) {
@@ -161,7 +181,13 @@ function stageEntries(stage: SettingsStage) {
   const cell = path.dirname(stage.anchor);
   const folderStat = fs.statSync(parent, { bigint: true, throwIfNoEntry: false });
   if (!folderStat || identity(folderStat) !== stage.folder || !sameParentDirectory(parent, folderStat, stage.real)) {
-    if (stageStat(stage.copy)) throw stageChanged(stage);
+    if (stageStat(stage.copy)) throw stageChanged(stage, stage.copy);
+    const relocatedCell = path.join(parent, path.basename(cell));
+    const foundCell = stageStat(relocatedCell);
+    if (foundCell) {
+      const relocatedAnchor = path.join(relocatedCell, path.basename(stage.anchor));
+      throw stageChanged(stage, foundCell.isDirectory() && stageStat(relocatedAnchor) ? relocatedAnchor : relocatedCell);
+    }
     return;
   }
   const cellStat = stageStat(cell);
@@ -185,7 +211,7 @@ export function settingsBackupSource(stage: SettingsStage): string | undefined {
   const at = stageEntries(stage);
   if (!at) return;
   if (at.copy) {
-    if (stage.privateOnly || !at.owned || !at.anchor || at.owned.nlink !== 2n) throw stageChanged(stage);
+    if (stage.privateOnly || !at.owned || !at.anchor || at.owned.nlink !== 2n) throw stageChanged(stage, stage.copy);
     return stage.copy;
   }
   if (at.anchor?.nlink === 1n) return stage.anchor;
@@ -226,13 +252,14 @@ export function cleanSettingsStage(stage: SettingsStage, save: () => void, creat
   };
   let at = stageEntries(stage);
   if (!at) return false;
-  if (at.copy && (stage.privateOnly || !at.owned)) throw stageChanged(stage);
+  if (at.copy && (stage.privateOnly || !at.owned)) throw stageChanged(stage, stage.copy);
   if (at.owned) {
-    if (at.owned.nlink !== (at.anchor ? 2n : 1n)) throw stageChanged(stage);
+    if (at.owned.nlink !== (at.anchor ? 2n : 1n)) throw stageChanged(stage, stage.copy);
     checkOwnedBytes(stage.copy, at.owned);
     if (!at.anchor) retireStage();
-    if (!sameEntry(at.owned, stageEntries(stage)?.owned ?? null)) throw stageChanged(stage);
+    if (!sameEntry(at.owned, stageEntries(stage)?.owned ?? null)) throw stageChanged(stage, stage.copy);
     fs.unlinkSync(stage.copy);
+    stage.privateOnly = true;
     at = stageEntries(stage);
     if (!at) return false;
   }
@@ -254,19 +281,36 @@ function removeSettingsCell(anchor: string, cell: string): void {
   const folder = path.dirname(anchor);
   const current = stageStat(folder);
   if (!current) return;
-  if (!current.isDirectory() || identity(current) !== cell) throw new ChangedOutside(`Packdeck kept ${folder}, which is no longer its staging folder`);
-  fs.rmdirSync(folder);
+  if (!current.isDirectory() || identity(current) !== cell) {
+    throw new SettingsStageChanged(folder, `Packdeck kept ${folder}, which is no longer its staging folder`);
+  }
+  try {
+    fs.rmdirSync(folder);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOTEMPTY" || code === "EEXIST") {
+      throw new SettingsStageChanged(folder, `Packdeck kept ${folder}, which holds another file`);
+    }
+    throw error;
+  }
 }
 
 // Preserve access inheritance at the exposed name, but publish from the private name so a live
 // settings file never has two links, even if the process stops during rename.
 export function prepareSettingsPublication(stage: SettingsStage, target: string): () => void {
   const at = stageEntries(stage);
-  if (path.resolve(target) !== stage.publishTo || !at?.anchor || (at.copy && (stage.privateOnly || !at.owned || at.anchor.nlink !== 2n)) || (!at.copy && at.anchor.nlink !== 1n)) throw stageChanged(stage);
-  if (at.copy) fs.unlinkSync(stage.copy);
+  if (path.resolve(target) !== stage.publishTo || !at?.anchor || (at.copy && (stage.privateOnly || !at.owned || at.anchor.nlink !== 2n)) || (!at.copy && at.anchor.nlink !== 1n)) {
+    throw stageChanged(stage, at?.copy ? stage.copy : settingsStagePath(stage));
+  }
+  if (at.copy) {
+    fs.unlinkSync(stage.copy);
+    stage.privateOnly = true;
+  }
   const single = stageEntries(stage);
   if (!single?.anchor || single.anchor.nlink !== 1n || single.copy ||
-    single.anchor.mode !== at.anchor.mode || single.anchor.uid !== at.anchor.uid || single.anchor.gid !== at.anchor.gid) throw stageChanged(stage, stage.anchor);
+    single.anchor.mode !== at.anchor.mode || single.anchor.uid !== at.anchor.uid || single.anchor.gid !== at.anchor.gid) {
+    throw stageChanged(stage, single?.copy ? stage.copy : stage.anchor);
+  }
   checkStageBytes(stage, stage.anchor, single.anchor, false, true);
   return () => {
     fs.renameSync(stage.anchor, target);
@@ -302,6 +346,7 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
     createPrivateOwnedFile(source, copy, bytes, writeVia, checkFolder, {
       anchor,
       cleanup: clean,
+      conflictPath: (cleanupError) => settingsConflictPath(cleanupError, stage ? settingsStagePath(stage) : anchor),
       expose(owned) {
         created = owned.identity;
         const file = identity(created);
@@ -311,14 +356,17 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
         record.save();
         armed = true;
         const exposed = stageEntries(stage);
-        if (!exposed?.anchor || exposed.copy) throw stageChanged(stage);
+        if (!exposed?.anchor || exposed.copy) throw stageChanged(stage, exposed?.copy ? stage.copy : stage.anchor);
         assertOwnedTemp(anchor, owned.identity, `Packdeck's private staging file for ${source} changed before exposure`, { expectZero: true });
         try {
           fs.linkSync(anchor, copy);
           return true;
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
-          if ((code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "ENOSYS" && code !== "EPERM") || stageStat(copy)) throw error;
+          if ((code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "ENOSYS" && code !== "EPERM") || stageStat(copy)) {
+            if (!safeStageStat(copy)) stage.privateOnly = true;
+            throw error;
+          }
           // Keep the single verified inode in its private folder when the volume cannot link it.
           stage.privateOnly = true;
           return false;
@@ -332,7 +380,7 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
     try { saved.save(); }
     catch (error) {
       try { clean(checkFolder); } catch (cleanup) {
-        if (error instanceof Error) error.message += `; Packdeck kept ${copy}: ${String(cleanup)}`;
+        if (error instanceof Error) error.message += `; Packdeck kept ${settingsConflictPath(cleanup, settingsStagePath(ready))}: ${String(cleanup)}`;
       }
       throw error;
     }
@@ -360,7 +408,8 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
           removeSettingsCell(anchor, cellId);
         }
       } catch (cleanup) {
-        if (error instanceof Error) error.message += `; Packdeck could not remove its private preparation at ${anchor}: ${String(cleanup)}`;
+        const kept = settingsConflictPath(cleanup, created && safeStageStat(anchor) ? anchor : cell);
+        if (error instanceof Error) error.message += `; Packdeck could not remove its private preparation at ${kept}: ${String(cleanup)}`;
       }
     }
     throw error;

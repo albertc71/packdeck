@@ -465,7 +465,7 @@ export function createPrivateOwnedFile(
   contents: string | Buffer,
   writeVia: "path" | "fd",
   checkFolder?: () => void,
-  stage?: { anchor: string; expose: (owned: OwnedFileHandle) => boolean; cleanup: (checkFolder?: () => void) => void },
+  stage?: { anchor: string; expose: (owned: OwnedFileHandle) => boolean; cleanup: (checkFolder?: () => void) => void; conflictPath?: (error: unknown) => string },
 ): OwnedFileHandle {
   const parent = path.dirname(targetPath);
   const parentStat = fs.statSync(parent, { bigint: true });
@@ -516,7 +516,9 @@ export function createPrivateOwnedFile(
   } catch (error) {
     try { owned?.cleanup(); } catch (cleanupError) {
       if (error instanceof Error) {
-        error.message += `; ${path.basename(targetPath)} was left beside ${path.basename(sourceFile)}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
+        const place = stage?.conflictPath?.(cleanupError) ?? (stage && !linked ? stage.anchor : targetPath);
+        const kept = place === targetPath ? `${path.basename(targetPath)} was left beside ${path.basename(sourceFile)}` : `Packdeck kept ${place}`;
+        error.message += `; ${kept}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
       }
     }
     throw error;
@@ -567,20 +569,20 @@ export function verifySettingsAclExternal(file: string, expected: SettingsAccess
 
 // Durable recovery can run in a fresh process after a crash without a prior ctimeNs baseline, so Windows verifies
 // both owner and DACL together in one batched Get-Acl call.
-export function verifySettingsAclExternalMany(items: Array<{ file: string; expected: SettingsAccess; errorMessage: string }>): void {
+export function verifySettingsAclExternalMany(items: Array<{ file: string; expected: SettingsAccess; errorMessage: string; createError?: () => Error }>): void {
   if (items.length === 0) return;
   if (HOST_PLATFORM === "win32") {
     const results = settingsAclOps.readWindowsSecurity(items.map((item) => item.file));
     for (let i = 0; i < items.length; i++) {
-      const { expected, errorMessage } = items[i];
+      const { expected, errorMessage, createError } = items[i];
       if (results[i].dacl !== expected.acl || (expected.winOwner !== undefined && !sameWindowsPrincipal(results[i].owner, expected.winOwner))) {
-        throw new ChangedOutside(errorMessage);
+        throw createError ? createError() : new ChangedOutside(errorMessage);
       }
     }
     return;
   }
-  for (const { file, expected, errorMessage } of items) {
-    if (settingsAclOps.readAcl(file) !== expected.acl) throw new ChangedOutside(errorMessage);
+  for (const { file, expected, errorMessage, createError } of items) {
+    if (settingsAclOps.readAcl(file) !== expected.acl) throw createError ? createError() : new ChangedOutside(errorMessage);
   }
 }
 

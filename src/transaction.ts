@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
 import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, preparePluginSettingsCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
-import { assertStagedSettings, createSettingsStage, recoverSettingsCopy, settingsConflictPath, settingsStageRecord, settingsStagingPath } from "./settings-staging.ts";
+import { assertStagedSettings, createSettingsStage, recoverSettingsCopy, settingsConflictPath, settingsStagePath, settingsStageRecord, settingsStagingPath } from "./settings-staging.ts";
 import {
   applySettingsAccess,
   assertOwnedTemp,
@@ -345,7 +345,8 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
         staged.cleanup(options.checkFolder);
       } catch (cleanup) {
         if (error instanceof Error) {
-          const place = settingsConflictPath(cleanup, temporary);
+          const fallback = stage ? settingsStagePath(stage.stage) || temporary : temporary;
+          const place = settingsConflictPath(cleanup, fallback);
           const kept = place === temporary ? `${path.basename(temporary)} was left beside ${path.basename(file)}` : `Packdeck kept ${place}`;
           error.message += `; ${kept}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
         }

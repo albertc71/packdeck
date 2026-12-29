@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { filesInLostFolders, foldersAwaitingCleanup, withPluginWrites } from "../src/plugin-writes.ts";
+import { filesInLostFolders, foldersAwaitingCleanup, takeRecoveryNotes, withPluginWrites } from "../src/plugin-writes.ts";
 import { settingsAclOps } from "../src/settings-access.ts";
 import { atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
 import { stripAgentEnv } from "./agent-env.ts";
@@ -908,4 +908,355 @@ test("recovery names and keeps an edited, replaced, linked or relocated settings
     assert.equal(fs.readFileSync(copy, "utf8"), change === "edit" ? pending.replace("dark", "auto") : pending, change);
     assert.ok(notices.some((line) => line.includes(path.basename(copy))), `${change}: ${notices}`);
   }
+});
+
+for (const change of ["mode", "acl"] as const) test(`waited rollback keeps rollback owed when backup ${change} changes`, { skip: process.platform === "win32" }, (t) => {
+  const { home, folder, file, open, emptyFolder } = setup(t);
+  fs.chmodSync(file, 0o600);
+  let putBack: ReturnType<typeof emptyFolder> | undefined;
+  const { renameSync } = fs;
+  const hook = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    renameSync(from, to);
+    if (to === file && !putBack) {
+      putBack = emptyFolder();
+      throw new Error("settings left after publication");
+    }
+  });
+  try { assert.throws(() => switchSet(open()), /settings left after publication/); }
+  finally { hook.mock.restore(); }
+  assert.ok(putBack);
+  assert.deepEqual(filesInLostFolders(home), [file]);
+  putBack();
+  const backupName = fs.readdirSync(folder).find(isBackupName);
+  assert.ok(backupName);
+  const backup = path.join(folder, backupName);
+  const installed = fs.readFileSync(file, "utf8");
+  assert.notEqual(installed, original);
+  const origReadAcl = settingsAclOps.readAcl;
+  const aclMock = change === "acl" ? t.mock.method(settingsAclOps, "readAcl", (target: string) =>
+    path.resolve(target) === path.resolve(backup) ? "user::rw-\nuser:12345:r--\ngroup::---\nmask::r--\nother::---" : origReadAcl(target),
+  ) : undefined;
+  if (change === "mode") fs.chmodSync(backup, 0o644);
+  try {
+    assert.throws(() => open().on("Daily"), (error: Error) => error.message.includes(backup));
+    assert.equal(fs.readFileSync(file, "utf8"), installed);
+    assert.equal(fs.existsSync(path.join(home, ".plugin-write.json")), true);
+    assert.deepEqual(open().recoveryNotices(), []);
+  } finally {
+    aclMock?.mock.restore();
+    if (change === "mode") fs.chmodSync(backup, 0o600);
+  }
+  open().restore();
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+  assert.equal(fs.existsSync(path.join(home, ".plugin-write.json")), false);
+  assert.equal(fs.existsSync(path.join(home, ".plugin-waiting.json")), false);
+});
+
+for (const change of ["mode", "acl"] as const) test(`waited rollback still leaves a live settings file whose ${change} changed`, { skip: process.platform === "win32" }, (t) => {
+  const { home, folder, file, open, emptyFolder } = setup(t);
+  fs.chmodSync(file, 0o600);
+  let putBack: ReturnType<typeof emptyFolder> | undefined;
+  const { renameSync } = fs;
+  const hook = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    renameSync(from, to);
+    if (to === file && !putBack) {
+      putBack = emptyFolder();
+      throw new Error("settings left after publication");
+    }
+  });
+  try { assert.throws(() => switchSet(open()), /settings left after publication/); }
+  finally { hook.mock.restore(); }
+  assert.ok(putBack);
+  putBack();
+  const installed = fs.readFileSync(file, "utf8");
+  const origReadAcl = settingsAclOps.readAcl;
+  const aclMock = change === "acl" ? t.mock.method(settingsAclOps, "readAcl", (target: string) =>
+    path.resolve(target) === path.resolve(file) ? "user::rw-\nuser:12345:r--\ngroup::---\nmask::r--\nother::---" : origReadAcl(target),
+  ) : undefined;
+  if (change === "mode") fs.chmodSync(file, 0o644);
+  try {
+    withWriteLock(home, () => {});
+    assert.equal(fs.readFileSync(file, "utf8"), installed);
+    assert.equal(fs.existsSync(path.join(home, ".plugin-write.json")), false);
+    assert.ok(open().recoveryNotices().some((notice) => notice.includes(file)));
+  } finally {
+    aclMock?.mock.restore();
+  }
+});
+
+test("private-stage notices name the actual private anchor or staging cell on rename-only, post-detachment and replaced-cell conflicts", (t) => {
+  const tmpPattern = /\.settings\.json\.[0-9a-f-]+\.tmp/;
+  const backupPattern = /\.plugin-backup-[0-9a-f-]+/;
+  const refuseLinks = (folder: string) => {
+    const { linkSync } = fs;
+    return t.mock.method(fs, "linkSync", (source: fs.PathLike, target: fs.PathLike) => {
+      if (isStageCell(path.basename(path.dirname(String(source)))) && path.dirname(String(target)) === folder) {
+        throw Object.assign(new Error("volume cannot make hard links"), { code: "ENOTSUP" });
+      }
+      linkSync(source, target);
+    });
+  };
+
+  // Rename-only: createPrivateOwnedFile, saved.save and atomicWriteSettings refuse name the private anchor.
+  {
+    const { home, folder, file } = setup(t);
+    const links = refuseLinks(folder);
+    const { renameSync, unlinkSync } = fs;
+    let anchor = "";
+    const edited = '{"theme":"edited private"}\n';
+    const saveFail = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (path.dirname(String(to)) === home && /^\.settings-write-.*\.json$/.test(path.basename(String(to)))) {
+        const parsed = JSON.parse(fs.readFileSync(from, "utf8"));
+        if (parsed.stage?.complete && !anchor) {
+          anchor = parsed.stage.anchor;
+          fs.writeFileSync(anchor, edited);
+          throw new Error("complete claim save refused");
+        }
+      }
+      renameSync(from, to);
+    });
+    try {
+      assert.throws(() => withWriteLock(home, () => atomicWriteSettings(file, pending)), (error: Error) => {
+        assert.ok(anchor && error.message.includes(anchor), error.message);
+        assert.doesNotMatch(error.message, tmpPattern);
+        return true;
+      });
+    } finally { saveFail.mock.restore(); }
+    assert.equal(fs.readFileSync(anchor, "utf8"), edited);
+    // Direct recovery on a rename-only volume names the anchor on EACCES and on relocated folder conflicts.
+    const cell = path.dirname(anchor);
+    fs.writeFileSync(anchor, pending);
+    const denyUnlink = t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+      if (String(target) === anchor) throw Object.assign(new Error("cannot unlink private anchor"), { code: "EACCES" });
+      unlinkSync(target);
+    });
+    try {
+      takeRecoveryNotes(home);
+      withWriteLock(home, () => {});
+      const eaccesNotes = takeRecoveryNotes(home);
+      assert.ok(eaccesNotes.some((line) => line.includes(anchor) && !tmpPattern.test(line)), eaccesNotes.join("\n"));
+    } finally { denyUnlink.mock.restore(); }
+    const saved = `${folder}.saved`;
+    fs.renameSync(folder, saved);
+    fs.mkdirSync(folder);
+    fs.renameSync(path.join(saved, path.basename(cell)), cell);
+    withWriteLock(home, () => {});
+    const relocatedAnchorNotes = takeRecoveryNotes(home);
+    assert.ok(relocatedAnchorNotes.some((line) => line.includes(anchor) && !tmpPattern.test(line)), relocatedAnchorNotes.join("\n"));
+    fs.unlinkSync(anchor);
+    withWriteLock(home, () => {});
+    const relocatedCellNotes = takeRecoveryNotes(home);
+    assert.ok(relocatedCellNotes.some((line) => line.includes(cell) && !line.includes(anchor) && !tmpPattern.test(line)), relocatedCellNotes.join("\n"));
+    fs.rmdirSync(cell);
+    fs.rmdirSync(folder);
+    fs.renameSync(saved, folder);
+    // createPrivateOwnedFile catch on rename-only volume names the private anchor, not the absent .tmp.
+    const world2 = setup(t);
+    links.mock.restore();
+    const links2 = refuseLinks(world2.folder);
+    let anchor2 = "";
+    const { writeFileSync } = fs;
+    const failWrite = t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+      if (typeof target === "string" && path.basename(target) === "owned" && path.dirname(path.dirname(target)) === world2.folder) {
+        anchor2 = target;
+        writeFileSync(target, '{"theme":"partial"}\n', options);
+        throw new Error("write failed on rename-only anchor");
+      }
+      return writeFileSync(target, data, options);
+    });
+    try {
+      assert.throws(() => withWriteLock(world2.home, () => atomicWriteSettings(world2.file, pending)), (error: Error) => {
+        assert.ok(anchor2 && error.message.includes(`Packdeck kept ${anchor2}`), error.message);
+        assert.doesNotMatch(error.message, tmpPattern);
+        return true;
+      });
+    } finally {
+      failWrite.mock.restore();
+      links2.mock.restore();
+    }
+  }
+
+  // Rename-only rollback: missing or replaced private backup names the private cell or anchor, never .plugin-backup-*.
+  for (const fault of ["missing", "replaced"] as const) {
+    const { folder, file, open } = setup(t);
+    const links = refuseLinks(folder);
+    const { renameSync } = fs;
+    let expectedPlace = "";
+    const stop = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      renameSync(from, to);
+      if (to === file && !expectedPlace) {
+        const cells = fs.readdirSync(folder).filter(isStageCell).map((name) => path.join(folder, name));
+        const backupCell = cells.find((dir) => fs.existsSync(path.join(dir, "owned")));
+        assert.ok(backupCell);
+        const backupAnchor = path.join(backupCell, "owned");
+        if (fault === "missing") {
+          expectedPlace = backupCell;
+          fs.unlinkSync(backupAnchor);
+          // Edit live file too so stepAway is false and restore() hits settingsBackupSource returning undefined.
+          fs.writeFileSync(file, '{"theme":"edited"}\n');
+        } else {
+          expectedPlace = backupAnchor;
+          fs.unlinkSync(backupAnchor);
+          fs.writeFileSync(backupAnchor, original, { flag: "wx" });
+        }
+        throw new Error("stop after rename-only publication");
+      }
+    });
+    try {
+      assert.throws(() => switchSet(open()), (error: Error) => {
+        assert.ok(expectedPlace && error.message.includes(expectedPlace), `${fault}: ${error.message}`);
+        assert.doesNotMatch(error.message, backupPattern, `${fault}: ${error.message}`);
+        return true;
+      });
+    } finally {
+      stop.mock.restore();
+      links.mock.restore();
+    }
+  }
+
+  // Post-detachment: emptying the folder after prepareSettingsPublication detached .tmp names the private anchor.
+  {
+    const { home, folder, file, emptyFolder } = setup(t);
+    const { renameSync } = fs;
+    let putBack: ReturnType<typeof emptyFolder> | undefined;
+    let anchor = "";
+    const stop = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === file && !putBack && isStageCell(path.basename(path.dirname(String(from))))) {
+        anchor = String(from);
+        putBack = emptyFolder();
+      }
+      renameSync(from, to);
+    });
+    try {
+      assert.throws(() => withWriteLock(home, () => atomicWriteSettings(file, pending)), (error: Error) => {
+        assert.ok(anchor && error.message.includes(`Packdeck kept ${anchor}`), error.message);
+        assert.doesNotMatch(error.message, tmpPattern);
+        return true;
+      });
+    } finally { stop.mock.restore(); }
+    assert.ok(putBack);
+    putBack();
+    withWriteLock(home, () => {});
+    assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+  }
+
+  // Replaced cell and unexpected file inside cell during removeSettingsCell both name the cell, not .tmp.
+  for (const mode of ["replaced", "nonempty"] as const) {
+    const { home, folder, closeDuringWrite } = setup(t);
+    const copy = closeDuringWrite();
+    const cellName = fs.readdirSync(folder).find(isStageCell);
+    assert.ok(cellName);
+    const cell = path.join(folder, cellName);
+    const anchor = path.join(cell, "owned");
+    const { unlinkSync } = fs;
+    let tripped = false;
+    const swap = t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+      unlinkSync(target);
+      if (!tripped && String(target) === anchor) {
+        tripped = true;
+        if (mode === "replaced") {
+          fs.rmdirSync(cell);
+          fs.mkdirSync(cell);
+        } else {
+          fs.writeFileSync(path.join(cell, "extra.txt"), "kept\n");
+        }
+      }
+    });
+    takeRecoveryNotes(home);
+    try {
+      withWriteLock(home, () => {});
+    } finally { swap.mock.restore(); }
+    assert.equal(tripped, true);
+    const notes = takeRecoveryNotes(home);
+    assert.ok(notes.some((line) => line.includes(cell) && !line.includes(anchor) && !line.includes(path.basename(copy))), `${mode}: ${notes.join("\n")}`);
+    if (mode === "nonempty") assert.equal(fs.readFileSync(path.join(cell, "extra.txt"), "utf8"), "kept\n");
+    else assert.equal(fs.statSync(cell).isDirectory(), true);
+  }
+});
+
+for (const route of ["direct", "replacement", "backup"]) for (const substitute of [false, true]) test(`unrecorded empty private entry from a failed first claim and refused cleanup stays untouched across restart (${route}, substitute: ${substitute})`, (t) => {
+  const root = scratchFolder(t, "packdeck-unrecorded-blank-");
+  const home = path.join(root, "library");
+  const secondVolume = process.env.PACKDECK_TEST_SECOND_VOLUME;
+  const folder = secondVolume ? plainFolder("packdeck-agent-", secondVolume) : path.join(root, "agent");
+  if (secondVolume) t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  else fs.mkdirSync(folder);
+  fs.mkdirSync(home);
+  if (secondVolume) assert.notEqual(fs.statSync(folder).dev, fs.statSync(home).dev);
+  const file = path.join(folder, "settings.json");
+  const other = path.join(folder, `.settings.json.${randomUUID()}.tmp`);
+  fs.writeFileSync(file, original);
+  fs.writeFileSync(other, "", { flag: "wx" });
+  const script = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { withPluginWrites } from ${JSON.stringify(new URL("../src/plugin-writes.ts", import.meta.url).href)};
+    import { atomicWriteSettings, withWriteLock } from ${JSON.stringify(new URL("../src/transaction.ts", import.meta.url).href)};
+    const [home, file, route, bytes, phase] = process.argv.slice(1);
+    const { unlinkSync, writeFileSync } = fs;
+    const failure = Object.assign(new Error('the library refused the settings record'), { code: 'ENOSPC' });
+    let failedCopy;
+    let anchor;
+    fs.linkSync = () => { throw Object.assign(new Error('rename-only agent volume'), { code: 'ENOTSUP' }); };
+    if (phase === 'fail') {
+      fs.unlinkSync = target => {
+        if (String(target) === anchor) throw Object.assign(new Error('the agent refused cleanup'), { code: 'EACCES' });
+        unlinkSync(target);
+      };
+      fs.writeFileSync = (target, data, options) => {
+        if (!failedCopy && /^\\.settings-write-.*\\.json(?:\\..*\\.next)?$/.test(path.basename(String(target)))) {
+          const claim = JSON.parse(String(data)).stage;
+          if ((route === 'backup') === path.basename(claim.copy).startsWith('.plugin-backup-')) {
+            failedCopy = claim.copy;
+            anchor = claim.anchor;
+            writeFileSync(target, String(data).slice(0, 16), options);
+            throw failure;
+          }
+        }
+        return writeFileSync(target, data, options);
+      };
+    }
+    const action = () => atomicWriteSettings(file, bytes);
+    const attempt = () => withWriteLock(home, () => route === 'direct' ? action() : withPluginWrites(home, action));
+    if (phase === 'fail') {
+      assert.throws(attempt, /the library refused the settings record/);
+      assert.ok(failedCopy);
+      assert.equal(fs.existsSync(failedCopy), false, "the failed copy never reached the agent folder");
+    } else {
+      withWriteLock(home, () => {});
+      attempt();
+    }
+  `;
+  const run = (phase: string) => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script, home, file, route, pending, phase],
+      { env: { ...stripAgentEnv(), HOME: root, USERPROFILE: root }, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  run("fail");
+  const cells = fs.readdirSync(folder).filter(isStageCell);
+  assert.equal(cells.length, 1);
+  const anchor = path.join(folder, cells[0], "owned");
+  assert.equal(fs.statSync(anchor).size, 0);
+  assert.deepEqual(fs.readdirSync(home).filter((name) => /^\.settings-write-|^\.plugin-write/.test(name)), []);
+  const putAside = path.join(folder, "put-aside");
+  if (substitute) {
+    fs.renameSync(anchor, putAside);
+    fs.writeFileSync(anchor, "", { flag: "wx", mode: 0o600 });
+    assert.notEqual(fs.statSync(anchor).ino, fs.statSync(putAside).ino);
+  }
+  const found = fs.statSync(anchor, { bigint: true });
+  assert.equal(fs.readFileSync(other, "utf8"), "");
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  run("recover");
+  const after = fs.statSync(anchor, { bigint: true });
+  assert.equal(after.ino, found.ino);
+  assert.equal(after.size, 0n);
+  if (substitute) assert.equal(fs.statSync(putAside).size, 0);
+  assert.deepEqual(fs.readdirSync(folder).sort(), [cells[0], path.basename(other), "settings.json", ...(substitute ? ["put-aside"] : [])].sort());
+  assert.equal(fs.readFileSync(other, "utf8"), "");
+  assert.equal(fs.readFileSync(file, "utf8"), pending);
+  assert.equal(fs.lstatSync(file).nlink, 1);
+  assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-") || name.startsWith(".plugin-write")), []);
 });
