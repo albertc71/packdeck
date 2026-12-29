@@ -726,7 +726,7 @@ type PromptCost = Pick<SkillCostInfo, "descriptionBytes" | "descriptionTokens" |
 // What Codex lists for a skill, and where, in place of the name and description other agents list.
 interface CodexListing {
   inFolder(skill: ListedSkill, folder: string): PromptCost;
-  inProfile(skill: ListedSkill, profileName: string, sharedFolder: "skills" | "command-skills"): PromptCost;
+  inProfile(skill: ListedSkill, profileName: string, commandFolder?: string): PromptCost;
 }
 type ListedSkill = Pick<SkillCostInfo, "name" | "description" | "unreadable">;
 
@@ -742,8 +742,8 @@ function codexListing(homes: Homes, home: string, showDescriptions: boolean): Co
   };
   return {
     inFolder: (skill, folder) => cost(skill, path.join(folder, "SKILL.md")),
-    inProfile: (skill, profileName, sharedFolder) =>
-      cost({ ...skill, name: codexPluginSkillName(profileName, skill.name) }, codexPluginSkillFile(homes, home, profileName, skill.name, sharedFolder)),
+    inProfile: (skill, profileName, commandFolder) =>
+      cost({ ...skill, name: codexPluginSkillName(profileName, skill.name) }, codexPluginSkillFile(homes, home, profileName, skill.name, commandFolder)),
   };
 }
 
@@ -1583,7 +1583,7 @@ function buildProfileEntriesForHarness(
         totalFileBytes: costs.totalFileBytes,
         totalFileTokens: costs.totalFileTokens,
         costSource: costs.costSource,
-        ...(harness === "codex" ? codex.inProfile(costs, profile.name, "skills") : {}),
+        ...(harness === "codex" ? codex.inProfile(costs, profile.name) : {}),
         reloadStatus: reloadText,
       });
     }
@@ -1805,7 +1805,7 @@ function profileCommandEntry(cmd: ProfileCommand, harness: HarnessId, profileNam
     totalFileBytes: costs.totalFileBytes,
     totalFileTokens: costs.totalFileTokens,
     costSource: costs.costSource,
-    ...(harness === "codex" ? codex.inProfile(costs, profileName, "command-skills") : {}),
+    ...(harness === "codex" ? codex.inProfile(costs, profileName, cmd.file.split("/")[0]) : {}),
   };
 }
 
