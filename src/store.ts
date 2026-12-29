@@ -5,7 +5,7 @@ import { insideClosed, isLeftOut, type ClosedFolder } from "./closed-folders.ts"
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
-import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
+import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, isDirectory, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { returnPlace, withSkillsBack } from "./returned-skills.ts";
@@ -667,7 +667,8 @@ export function parseSource(source: string): {
 } {
   const trimmed = source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "");
   const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/]+)(?:\/(tree|blob)\/(.+))?$/);
-  if (github) {
+  // A checkout path can contain the GitHub suffix, but an explicit URL or SSH address isn't a path lookup.
+  if (github && (/^(?:[a-z][a-z\d+.-]+:\/\/|[^/\\]+@github\.com:)/i.test(trimmed) || !isDirectory(source))) {
     const repo = github[2].replace(/\.git$/, "");
     const kind = github[3] === "blob" ? "blob" : github[3] === "tree" ? "tree" : null;
     const refpath = github[4] ? decodeURIComponent(github[4]).replace(/\/+$/, "") : null;

@@ -189,6 +189,43 @@ test("packdeck add reads a relative folder as that folder when its name also rea
   }
 });
 
+test("packdeck add uses a local checkout beneath github.com and still accepts GitHub links", async (t) => {
+  const { root, env, commits, library } = await repository(t);
+  const bare = `github.com/${packId}`;
+  const local = path.join(root, bare);
+  const skill = path.join("release-notes", "SKILL.md");
+  const text = "---\nname: release-notes\ndescription: Write release notes.\n---\n\nList local changes first.\n";
+  fs.mkdirSync(path.join(local, path.dirname(skill)), { recursive: true });
+  fs.writeFileSync(path.join(local, skill), text);
+  if (process.platform !== "win32") {
+    // On POSIX the filesystem can resolve https:// as a folder named https: followed by separators.
+    fs.mkdirSync(path.join(root, "https:", bare), { recursive: true });
+  }
+  const remoteOnly = path.join(root, "remote-only");
+  fs.mkdirSync(remoteOnly);
+
+  const add = (source: string, cwd = root) => {
+    const { home, saved } = library();
+    const result = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../src/bin.js"), "add", source], {
+      cwd, encoding: "utf8",
+      env: { ...fixtureGitEnv, ...env, HOME: root, USERPROFILE: root, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0" },
+    });
+    assert.equal(result.status, 0, `${source}: ${result.stderr}`);
+    return { home, saved, shown: JSON.parse(result.stdout) };
+  };
+  for (const source of [local, `./${bare}`, bare]) {
+    const { home, shown } = add(source);
+    assert.equal(shown.id, "skills", source);
+    const directory = packDir(home, shown.id);
+    const pack: PackRecord = JSON.parse(fs.readFileSync(path.join(directory, "pack.json"), "utf8"));
+    assert.equal(pack.source, local, source);
+    assert.equal(pack.commit, null, source);
+    assert.equal(fs.readFileSync(path.join(directory, "files", skill), "utf8"), text, source);
+  }
+  assert.equal(add(repoLink).saved().commit, commits.head);
+  assert.equal(add(`${bare}#v1.2`, remoteOnly).saved().commit, commits.tagged);
+});
+
 test("packdeck add names an ignored # part on standard error and keeps its JSON as it was", async (t) => {
   const { root, env, library } = await repository(t);
   const run = (link: string) => {

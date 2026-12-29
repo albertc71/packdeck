@@ -765,7 +765,7 @@ When you add or update a pack, Packdeck skips a `plugin.json` that is a link or 
 
 | Link | What `add` reads |
 | --- | --- |
-| A folder, including a relative one with `#` in its name, such as `dir/my#folder` | That folder |
+| An existing folder, including `dir/my#folder` or `~/src/github.com/owner/repo` | That folder, not the GitHub repository |
 | A skill file | The folder that holds it |
 | A commit or a branch | That version |
 | `owner/repo#version`, or a GitHub repository link ending in `#version` | That branch, tag or full commit. Any other part after `#`, such as `#readme`, is ignored, and Packdeck says so ([details](docs/importing-skills.md#a-version-at-the-end-of-a-link)) |
