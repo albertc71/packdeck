@@ -112,8 +112,8 @@ const LAYOUTS: Record<string, Layout> = {
       ".pi/agent/extensions/far.ts": ".config/opencode/plugins/far/index.ts",
       ".config/opencode/plugins/alias/index.js": ".codex/hooks/gate.js",
     },
-    readers: { ...GROK_TOO, "kimi kimi": "grok and kimi", "opencode notify.ts": "pi and opencode", "opencode kit": "pi and opencode", "opencode pack": "pi and opencode", "opencode far": "pi and opencode", "codex gate.js": "codex and opencode" },
-    cases: { refused: 62, switched: 52, notListed: 47 },
+    readers: { ...GROK_TOO, "grok kimi": / is a link, and Packdeck writes no agent settings through a link/, "kimi kimi": "grok and kimi", "opencode notify.ts": "pi and opencode", "opencode kit": "pi and opencode", "opencode pack": "pi and opencode", "opencode far": "pi and opencode", "codex gate.js": "codex and opencode" },
+    cases: { refused: 64, switched: 50, notListed: 47 },
   },
   "a link spells a switched-off hook's name in other letters": {
     links: { ".copilot/hooks/borrowed.sh": ".codex/hooks/CHECK.sh" },

@@ -182,7 +182,7 @@ test("a hand edit before any write survives, and every hook and yes is put back 
       assert.deepEqual([status(), settings(), loadApprovals(homes.packdeck)], [start, untouched, yeses], context);
       edited.push(path.basename(edit));
     }
-    assert.deepEqual(edited.sort(), ["config.toml", "disabled-hooks", "hooks.json", "hooks.json", "settings.json", "settings.json"]);
+    assert.deepEqual(edited.sort(), ["config.toml", "hooks.json", "hooks.json", "lint.json", "settings.json", "settings.json"]);
     if (!enabled) allow();
   }
 });
@@ -194,7 +194,6 @@ test("a hook is not taken as on while the file that would switch it off cannot b
   assert.equal((await packdeck("hooks", "off", ids.codex, ids.check)).status, 0);
   const cases: Array<[string, string, () => void]> = [
     [ids.lint, ".grok/disabled-hooks", () => fs.mkdirSync(path.join(home, ".grok/disabled-hooks"))],
-    [ids.lint, ".grok/disabled-hooks", () => write(".grok/disabled-hooks", `global/lint\n${ids.lint.slice("grok:".length)}\n`)],
     [ids.notify, ".pi/agent/settings.json", () => write(".pi/agent/settings.json", '{ "extensions": ["-extensions/notify.ts"')],
   ];
   for (const [id, file, block] of cases) {
@@ -212,10 +211,9 @@ test("a hook is not taken as on while the file that would switch it off cannot b
 // README.md: an id already as asked does not stop the others, also where Packdeck could not have switched it itself.
 test("a hook switched off by hand where Packdeck cannot switch it counts as off, and is named with the reason when asked on", async (t) => {
   const { engine, packdeck, files, ids, status, write } = setup(t);
-  write(".grok/hooks/format.json", json({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [command("format")] }] } }));
-  write(".grok/disabled-hooks", "global/format\n");
+  write(".grok/hooks/settings.json", json({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [command("format")] }] } }));
+  write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[0]\n");
   write(".gemini/config/hooks.json", `// By hand\n${json({ style: { enabled: false, PreToolUse: [{ matcher: "*", hooks: [command("style")] }] } })}`);
-  write(".kimi/config.toml", '[[hooks.PreToolUse]]\nhooks = [{ command = "echo left" }, { command = "echo right" }]\n');
   const id = (word: string) => engine.hooks().find((hook) => hook.command === `echo ${word}`)!.id;
   const byHand = [id("format"), id("style")];
   for (const item of byHand) assert.equal(status().get(item), "off-external", item);
@@ -223,8 +221,8 @@ test("a hook switched off by hand where Packdeck cannot switch it counts as off,
   assert.equal((await packdeck("hooks", "off", byHand[0], ids.codex, byHand[1])).status, 0);
   assert.equal(status().get(ids.codex), "stashed");
   const reasons: Array<[string, string[], Array<[string, string]>]> = [
-    ["on", [byHand[0], ids.codex, byHand[1]], [[byHand[0], "file-level entry global/format"], [byHand[1], "comments"]]],
-    ["off", [ids.guard, id("left")], [[id("left"), "several hooks in one inline TOML array"]]],
+    ["on", [byHand[0], ids.codex, byHand[1]], [[byHand[0], "also matches a hook in"], [byHand[1], "comments"]]],
+    ["off", [ids.guard, ids.commented], [[ids.commented, "comments"]]],
   ];
   for (const [action, named, why] of reasons) {
     const before = files();
@@ -241,8 +239,7 @@ test("every file that cannot be written is found before the first write, in eith
   const { home, packdeck, files, ids, write } = setup(t);
   const { commented, policy, pack, ...own } = ids;
   // A second hard link stops the writer on every platform, since replacing the file would part the two.
-  const linked = { [ids.kimi]: ".kimi/config.toml", [ids.lint]: ".grok/disabled-hooks", [ids.style]: ".gemini/config/hooks.json", [ids.notify]: ".pi/agent/settings.json" };
-  write(".grok/disabled-hooks", "# Mine\n");
+  const linked = { [ids.kimi]: ".kimi/config.toml", [ids.lint]: ".grok/hooks/lint.json", [ids.style]: ".gemini/config/hooks.json", [ids.notify]: ".pi/agent/settings.json" };
   write(".pi/agent/settings.json", "{}\n");
   for (const action of ["off", "on"]) {
     if (action === "on") {
