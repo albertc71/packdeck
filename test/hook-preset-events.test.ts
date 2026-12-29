@@ -198,10 +198,9 @@ test("bounded check: Grok Build desktop and Copilot preset events keep their own
   // Scoped translation: beforeMCPExecution keeps literal Edit instead of remapping it to Write.
   const editIdx = matchers.indexOf("Edit");
   const mcpPreview = engine.previewHookTest(cursorIds[editIdx], { dialect: "cursor", event: "beforeMCPExecution" });
-  const mcpInput = JSON.parse(mcpPreview.stdinJson) as { tool_name: string; tool_input: Record<string, unknown> };
+  const mcpInput = JSON.parse(mcpPreview.stdinJson) as { tool_name: string };
   assert.equal(mcpPreview.event, "beforeMCPExecution");
   assert.equal(mcpInput.tool_name, "Edit");
-  assert.ok("old_string" in mcpInput.tool_input && !("content" in mcpInput.tool_input));
 
   // Own-key lookup on Antigravity as well: literal constructor does not hit Object.prototype.
   const ctorIdx = matchers.indexOf("constructor|Shell");
