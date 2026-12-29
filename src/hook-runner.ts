@@ -12,6 +12,7 @@ import { needsShellExecution, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
 import {
   canonicalEventForDialect,
+  codexPreToolUseUsesNested,
   codexRejectsResponse,
   configuredFailClosed,
   defaultFailPolicy,
@@ -2938,15 +2939,18 @@ function parseClaudeFamilyJson(
   const hsoPerm = codexNull && docEvent === "PreToolUse" && hso?.permissionDecision === null ? undefined : hso?.permissionDecision;
   const hsoDec = codexNull && isPermReq && hso?.decision === null ? undefined : hso?.decision;
   const topDec = codexNull && obj.decision === null ? undefined : obj.decision;
+  const codexPreNested = codexNull && docEvent === "PreToolUse" && hso !== null && codexPreToolUseUsesNested(hso);
   const rawPermVal = useDecisionObject
     ? hsoDecision.behavior
     : hsoPerm !== undefined
       ? hsoPerm
-      : obj.permissionDecision !== undefined
-        ? obj.permissionDecision
-        : hsoDec !== undefined
-          ? hsoDec
-          : topDec;
+      : codexPreNested
+        ? undefined
+        : obj.permissionDecision !== undefined
+          ? obj.permissionDecision
+          : hsoDec !== undefined
+            ? hsoDec
+            : topDec;
   if ((useDecisionObject || rawPermVal !== undefined) && typeof rawPermVal !== "string") {
     const field = useDecisionObject ? "decision.behavior" : "permissionDecision/decision";
     return {
@@ -3025,29 +3029,28 @@ function parseClaudeFamilyJson(
   // decision: "approve", updatedInput without allow, and unsupported universal fields as failed hooks.
   if (base.dialect === "codex" && docEvent === "PreToolUse") {
     const hsoUpdatedInput = hso?.updatedInput !== undefined && hso.updatedInput !== null ? hso.updatedInput : undefined;
-    const useHookSpecificDecision = hso !== null && (
-      hsoPerm !== undefined
-      || hso.permissionDecisionReason != null
-      || hsoUpdatedInput !== undefined
-    );
     const codexError = obj.stopReason != null
       ? "Codex PreToolUse does not support stopReason"
       : obj.suppressOutput === true
         ? "Codex PreToolUse does not support suppressOutput"
         : obj.permissionDecision !== undefined || obj.updatedInput !== undefined || obj.updated_input !== undefined
           ? "Codex PreToolUse requires permissionDecision and updatedInput inside hookSpecificOutput"
-          : useHookSpecificDecision
+          : codexPreNested
             ? (hsoUpdatedInput !== undefined && hsoPerm !== "allow"
                 ? 'Codex PreToolUse hook returned updatedInput without permissionDecision: "allow"'
                 : hsoPerm === "allow" && hsoUpdatedInput === undefined
                   ? 'Codex PreToolUse hook returned unsupported permissionDecision: "allow" without updatedInput'
                   : hsoPerm !== undefined && hsoPerm !== "allow"
-                    ? `Codex PreToolUse hook returned unsupported permissionDecision: "${String(hsoPerm)}"`
-                    : hsoPerm === undefined && hso.permissionDecisionReason != null
+                    ? (typeof hsoPerm === "string"
+                        ? `Codex PreToolUse hook returned unsupported permissionDecision: "${hsoPerm}"`
+                        : "Codex PreToolUse hook returned unsupported permissionDecision")
+                    : hsoPerm === undefined && hso?.permissionDecisionReason != null
                       ? "Codex PreToolUse hook returned permissionDecisionReason without permissionDecision"
                       : null)
             : (topDec !== undefined
-                ? `Codex PreToolUse hook returned unsupported decision: "${String(topDec)}"`
+                ? (typeof topDec === "string"
+                    ? `Codex PreToolUse hook returned unsupported decision: "${topDec}"`
+                    : "Codex PreToolUse hook returned unsupported decision")
                 : obj.reason != null
                   ? "Codex PreToolUse hook returned reason without decision"
                   : null);

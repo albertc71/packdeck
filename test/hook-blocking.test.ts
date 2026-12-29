@@ -156,6 +156,7 @@ const failureConfigs: ReadonlyArray<{
   failClosedAgents: readonly HookDialect[];
   httpFailClosedAgents?: readonly HookDialect[];
   backgroundAgents?: readonly HookDialect[];
+  skippedAgents?: readonly HookDialect[];
 }> = [
   { name: "unset", config: {}, failClosedAgents: [] },
   { name: "failClosed: false", config: { failClosed: false }, failClosedAgents: [] },
@@ -165,10 +166,11 @@ const failureConfigs: ReadonlyArray<{
   { name: "failClosed: false and onFailure: block", config: { failClosed: false, onFailure: "block" }, failClosedAgents: ["claude", "codex"] },
   { name: "failClosed: true and onFailure: continue", config: { failClosed: true, onFailure: "continue" }, failClosedAgents: ["grok", "cursor"] },
   { name: "enforced: true", config: { enforced: true }, failClosedAgents: ["antigravity"] },
-  { name: "async: true and onFailure: block", config: { async: true, onFailure: "block" }, failClosedAgents: ["grok"], httpFailClosedAgents: ["claude", "grok", "codex"], backgroundAgents: ["claude", "codex"] },
+  { name: "async: true and onFailure: block", config: { async: true, onFailure: "block" }, failClosedAgents: ["grok"], httpFailClosedAgents: ["claude", "grok", "codex"], backgroundAgents: ["claude", "codex"], skippedAgents: ["codex"] },
   { name: "asyncRewake: true and onFailure: block", config: { asyncRewake: true, onFailure: "block" }, failClosedAgents: ["grok", "codex"], httpFailClosedAgents: ["claude", "grok", "codex"], backgroundAgents: ["claude"] },
 ];
-const configFailsClosed = (entry: (typeof failureConfigs)[number], dialect: HookDialect, http = false) =>
+type FailureConfigEntry = (typeof failureConfigs)[number];
+const configFailsClosed = (entry: FailureConfigEntry, dialect: HookDialect, http = false) =>
   (http && entry.httpFailClosedAgents ? entry.httpFailClosedAgents : entry.failClosedAgents).includes(dialect);
 
 const reason = "Deploys are frozen until Monday.";
@@ -217,11 +219,11 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
     const { agent, blockedBy, defaultFailed, unblockable, endsTurn, afterwards } = pages[dialect];
     const known = blockableEvents(dialect);
     for (const event of [...known, ...otherEvents(dialect), "SomeFutureEvent"]) {
-      const expected = (kind: string, answers: string[], spelled: string, run: Run): { blocks: boolean; note?: string } => {
+      const expected = (kind: string, answers: string[], spelled: string, run: Run, configEntry?: FailureConfigEntry): { blocks: boolean; note?: string } => {
         const cannot = `A hook cannot block ${spelled} in ${agent}`;
         if (has(unblockable, event)) return { blocks: false, note: `${cannot}.` };
-        if (run.httpStatus === undefined && ((dialect === "claude" && (run.async || run.asyncRewake)) || (dialect === "codex" && run.async))) {
-          if (dialect === "codex" && run.onFailure === "block") {
+        if (run.httpStatus === undefined && configEntry?.backgroundAgents?.includes(dialect)) {
+          if (configEntry.skippedAgents?.includes(dialect)) {
             return { blocks: false, note: 'Codex skips async command hooks configured with onFailure: "block".' };
           }
           return {
@@ -249,12 +251,12 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
         }
         return { blocks: true, note: kind === "deny" && blocking === "unusable output" ? `${agent} blocks ${spelled} because it cannot use this answer.` : undefined };
       };
-      const check = (how: string, run: Run, kind: string, answers: string[], expectedFailPolicy?: "fail-open" | "fail-closed") => {
+      const check = (how: string, run: Run, kind: string, answers: string[], expectedFailPolicy?: "fail-open" | "fail-closed", configEntry?: FailureConfigEntry) => {
         for (const spelled of new Set([event, event === "SomeFutureEvent" ? event : snakeCase(event)])) {
           const verdict = parseHookVerdict({ dialect, event: spelled, ...run });
           assert.deepEqual(
             { kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote },
-            { kind, ...expected(kind, answers, spelled, run) },
+            { kind, ...expected(kind, answers, spelled, run, configEntry) },
             `${agent} ${spelled}: the hook ${how}`,
           );
           if (expectedFailPolicy) {
@@ -264,19 +266,20 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
         }
       };
       const checkDenial = (how: string, json: object, answers: string[]) => {
-        for (const { name, config, failClosedAgents } of failureConfigs) {
+        for (const entry of failureConfigs) {
+          const { name, config } = entry;
           if (dialect === "claude" && event === "WorktreeCreate") {
             // Claude Code WorktreeCreate command hooks read stdout as a path, never as a JSON decision.
-            check(`${how} (${name})`, prints(json, config), "allow", []);
+            check(`${how} (${name})`, prints(json, config), "allow", [], undefined, entry);
             continue;
           }
-          const closed = failClosedAgents.includes(dialect);
+          const closed = configFailsClosed(entry, dialect);
           // "For permission hooks", "a response that doesn't match the hook's schema blocks the action", so one without a
           // permission does even when failClosed is false.
           const unusable = dialect === "cursor" && has(blockedBy["permission: deny"], event) && !("permission" in json);
           // Codex fails a hook whose answer the event does not take when onFailure is block; SubagentStart accepts continue: false.
           const unusableClosed = unusable || (closed && dialect === "codex" && (event !== "SubagentStart" || answers[0] !== "continue: false"));
-          check(`${how} (${name})`, prints(json, config), "deny", unusableClosed ? [...answers, "unusable output"] : answers);
+          check(`${how} (${name})`, prints(json, config), "deny", unusableClosed ? [...answers, "unusable output"] : answers, undefined, entry);
         }
       };
 
@@ -294,6 +297,8 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
           ran(config),
           emptyKind,
           emptyBlocks ? ["unusable output"] : [],
+          undefined,
+          entry,
         );
         if (dialect === "claude" && event === "WorktreeCreate") {
           check(
@@ -302,8 +307,9 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             isBg ? "fail-open" : "fail-closed",
             isBg ? [] : ["unusable output"],
             isBg ? "fail-open" : "fail-closed",
+            entry,
           );
-          check(`returns HTTP 200 {} (${name})`, prints({}, { httpStatus: 200, ...config }), "invalid-json", ["unusable output"], "fail-closed");
+          check(`returns HTTP 200 {} (${name})`, prints({}, { httpStatus: 200, ...config }), "invalid-json", ["unusable output"], "fail-closed", entry);
         }
         const emptyObjBlocks = dialect === "cursor" && has(blockedBy["permission: deny"], event);
         check(
@@ -312,46 +318,59 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
           emptyObjBlocks ? "invalid-json" : "allow",
           emptyObjBlocks ? ["unusable output"] : [],
           emptyObjBlocks ? "fail-closed" : undefined,
+          entry,
         );
       }
       if (dialect === "grok" && has("Stop SubagentStop SubagentEnd", event)) {
         for (const exitCode of [0, 1]) {
-          for (const { name, config } of failureConfigs) {
+          for (const entry of failureConfigs) {
+            const { name, config } = entry;
             check(
               `exits ${exitCode} with stop additionalContext (${name})`,
               prints({ hookSpecificOutput: { additionalContext: "Run the tests first." } }, { exitCode, ...config }),
               "inject",
               ["additionalContext"],
+              undefined,
+              entry,
             );
             check(
               `exits ${exitCode} with approve and stop additionalContext (${name})`,
               prints({ decision: "approve", hookSpecificOutput: { additionalContext: "Run the tests first." } }, { exitCode, ...config }),
               "inject",
               ["additionalContext"],
+              undefined,
+              entry,
             );
             check(
               `exits ${exitCode} with continue: false and stop additionalContext (${name})`,
               prints({ continue: false, hookSpecificOutput: { additionalContext: "Run the tests first." } }, { exitCode, ...config }),
               "deny",
               ["continue: false", "additionalContext"],
+              undefined,
+              entry,
             );
           }
         }
       }
       if (dialect === "claude" && has("Stop SubagentStop", event)) {
         for (const exitCode of [0, 1]) {
-          for (const { name, config } of failureConfigs) {
+          for (const entry of failureConfigs) {
+            const { name, config } = entry;
             check(
               `exits ${exitCode} with named stop additionalContext (${name})`,
               prints({ hookSpecificOutput: { hookEventName: event, additionalContext: "Run the tests first." } }, { exitCode, ...config }),
               "inject",
               ["additionalContext"],
+              undefined,
+              entry,
             );
             check(
               `exits ${exitCode} with continue: false and named stop additionalContext (${name})`,
               prints({ continue: false, hookSpecificOutput: { hookEventName: event, additionalContext: "Run the tests first." } }, { exitCode, ...config }),
               "deny",
               ["continue: false", "additionalContext"],
+              undefined,
+              entry,
             );
           }
         }
@@ -367,6 +386,7 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             "invalid-json",
             closed ? ["unusable output"] : [],
             policy,
+            entry,
           );
           check(
             `prints continue: false with nested allow without hookEventName (${name})`,
@@ -374,12 +394,15 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             "invalid-json",
             closed ? ["unusable output"] : [],
             policy,
+            entry,
           );
           check(
             `prints continue: false with named nested allow (${name})`,
             prints({ continue: false, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }, config),
             "deny",
             ["continue: false"],
+            undefined,
+            entry,
           );
         }
       }
@@ -388,14 +411,23 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
           const { name, config } = entry;
           const closed = configFailsClosed(entry, dialect);
           const policy = closed ? "fail-closed" : "fail-open";
-          check(`prints decision: null (${name})`, prints({ decision: null }, config), "allow", [], policy);
+          check(`prints decision: null (${name})`, prints({ decision: null }, config), "allow", [], policy, entry);
+          check(
+            `prints decision: block with nested permissionDecision: null (${name})`,
+            prints({ decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null } }, config),
+            "deny",
+            ["decision: block"],
+            policy,
+            entry,
+          );
           for (const [label, body] of [
             ["permissionDecision: ask", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Confirm" } }],
             ["permissionDecision: allow without updatedInput", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }],
             ["updatedInput without permissionDecision: allow", { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { command: "ls" } } }],
             ["lone decision: approve", { decision: "approve" }],
+            ["decision: block with lone nested permissionDecisionReason", { decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecisionReason: "Only a reason" } }],
           ] as const) {
-            check(`prints ${label} (${name})`, prints(body, config), "invalid-json", closed ? ["unusable output"] : [], policy);
+            check(`prints ${label} (${name})`, prints(body, config), "invalid-json", closed ? ["unusable output"] : [], policy, entry);
           }
         }
       }
@@ -404,7 +436,7 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
           const { name, config } = entry;
           const closed = configFailsClosed(entry, dialect);
           const policy = closed ? "fail-closed" : "fail-open";
-          check(`prints decision: approve (${name})`, prints({ decision: "approve" }, config), "invalid-json", closed ? ["unusable output"] : [], policy);
+          check(`prints decision: approve (${name})`, prints({ decision: "approve" }, config), "invalid-json", closed ? ["unusable output"] : [], policy, entry);
         }
       }
       if (dialect === "codex" && event === "PermissionRequest") {
@@ -418,6 +450,7 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             "invalid-json",
             closed ? ["unusable output"] : [],
             policy,
+            entry,
           );
         }
       }
@@ -437,11 +470,11 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
               ? has("Stop SubagentStop SubagentEnd", event) || (has("PreToolUse UserPromptSubmit", event) && has(blockedBy[answer], event))
               : false;
           if (honorsJson) {
-            check(`exits 1 and prints ${answer} (${name})`, prints(json, { exitCode: 1, ...config }), "deny", [answer]);
+            check(`exits 1 and prints ${answer} (${name})`, prints(json, { exitCode: 1, ...config }), "deny", [answer], undefined, entry);
           } else {
             const failsClosed = !isBg && (closed || has(defaultFailed["a failed hook"], event));
             const policy = failsClosed ? "fail-closed" : "fail-open";
-            check(`exits 1 and prints ${answer} (${name})`, prints(json, { exitCode: 1, ...config }), policy, failsClosed ? ["a failed hook"] : [], policy);
+            check(`exits 1 and prints ${answer} (${name})`, prints(json, { exitCode: 1, ...config }), policy, failsClosed ? ["a failed hook"] : [], policy, entry);
           }
         }
         if (dialect === "antigravity") continue;
@@ -463,15 +496,16 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             const isBg = !isHttp && (entry.backgroundAgents ?? []).includes(dialect);
             const failsClosed = !isBg && (configFailsClosed(entry, dialect, isHttp) || has(defaultFailed[answer], event));
             const policy = failsClosed ? "fail-closed" : "fail-open";
-            check(`${how} (${name})`, { ...effectiveRun, ...config }, kind ?? policy, failsClosed ? [answer] : [], policy);
+            check(`${how} (${name})`, { ...effectiveRun, ...config }, kind ?? policy, failsClosed ? [answer] : [], policy, entry);
           }
         }
       }
       if (dialect === "antigravity") {
-        for (const { name, config, failClosedAgents } of failureConfigs) {
-          const failsClosed = failClosedAgents.includes(dialect);
+        for (const entry of failureConfigs) {
+          const { name, config } = entry;
+          const failsClosed = configFailsClosed(entry, dialect);
           const policy = failsClosed ? "fail-closed" : "fail-open";
-          check(`exits 2 (${name})`, ran({ exitCode: 2, stderr: reason, ...config }), policy, failsClosed ? ["a failed hook"] : [], policy);
+          check(`exits 2 (${name})`, ran({ exitCode: 2, stderr: reason, ...config }), policy, failsClosed ? ["a failed hook"] : [], policy, entry);
         }
       }
     }
@@ -720,6 +754,9 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["codex allow without updatedInput", "codex", "PreToolUse", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }],
     ["codex updatedInput without allow", "codex", "PreToolUse", { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { command: "ls" } } }],
     ["codex lone decision approve", "codex", "PreToolUse", { decision: "approve" }],
+    ["codex PreToolUse block with lone nested permissionDecisionReason", "codex", "PreToolUse", { decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecisionReason: "Only a reason" } }],
+    ["codex PreToolUse block with lone nested updatedInput", "codex", "PreToolUse", { decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { command: "ls" } } }],
+    ["codex PreToolUse rewrite with non-callable decision.toString", "codex", "PreToolUse", { decision: { toString: null }, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } } }],
     ["codex Stop decision approve", "codex", "Stop", { decision: "approve" }],
     ["codex SubagentStop decision approve", "codex", "SubagentStop", { decision: "approve" }],
     ["codex UserPromptSubmit decision approve", "codex", "UserPromptSubmit", { decision: "approve" }],
@@ -741,10 +778,21 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     { kind: claudeContinueNamedAllow.kind, blocksAction: claudeContinueNamedAllow.blocksAction, blockNote: claudeContinueNamedAllow.blockNote },
     { kind: "deny", blocksAction: false, blockNote: "Claude Code's documentation does not say that continue: false blocks PreToolUse." },
   );
-  // Codex optional null decision on PreToolUse allows under both failure policies, and nested PreToolUse rewrite wins over top-level decision: approve.
+  // Codex optional null decision and nested permissionDecision: null allow top-level decision: block; nested PreToolUse
+  // rewrite wins over top-level decision: approve; non-callable decision.toString beside a nested denial does not throw.
   for (const extra of [{}, onFailureBlock]) {
     const codexNullDecision = parseHookVerdict({ dialect: "codex", event: "PreToolUse", ...prints({ decision: null }, extra) });
     assert.deepEqual({ kind: codexNullDecision.kind, blocksAction: codexNullDecision.blocksAction }, { kind: "allow", blocksAction: false }, `codex PreToolUse decision:null ${JSON.stringify(extra)}`);
+    const codexNullNestedBlock = parseHookVerdict({
+      dialect: "codex",
+      event: "PreToolUse",
+      ...prints({ decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null } }, extra),
+    });
+    assert.deepEqual(
+      { kind: codexNullNestedBlock.kind, blocksAction: codexNullNestedBlock.blocksAction, blockNote: codexNullNestedBlock.blockNote },
+      { kind: "deny", blocksAction: true, blockNote: undefined },
+      `codex PreToolUse decision:block with nested permissionDecision:null ${JSON.stringify(extra)}`,
+    );
     const codexNestedPrecedence = parseHookVerdict({
       dialect: "codex",
       event: "PreToolUse",
@@ -756,6 +804,24 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
       `codex PreToolUse nested precedence ${JSON.stringify(extra)}`,
     );
   }
+  const codexBadObjDenyOpen = parseHookVerdict({
+    dialect: "codex",
+    event: "PreToolUse",
+    ...prints({ decision: { toString: null }, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }),
+  });
+  assert.deepEqual(
+    { kind: codexBadObjDenyOpen.kind, blocksAction: codexBadObjDenyOpen.blocksAction, blockNote: codexBadObjDenyOpen.blockNote },
+    { kind: "deny", blocksAction: false, blockNote: refused("PreToolUse") },
+  );
+  const codexBadObjDenyClosed = parseHookVerdict({
+    dialect: "codex",
+    event: "PreToolUse",
+    ...prints({ decision: { toString: null }, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }, onFailureBlock),
+  });
+  assert.deepEqual(
+    { kind: codexBadObjDenyClosed.kind, blocksAction: codexBadObjDenyClosed.blocksAction, blockNote: codexBadObjDenyClosed.blockNote },
+    { kind: "deny", blocksAction: true, blockNote: "Codex blocks PreToolUse because it cannot use this answer." },
+  );
   // Background command hooks never promise failure blocking in Claude Code (async/asyncRewake) or Codex (async), while
   // synchronous controls block on failure.
   for (const bg of [{ async: true }, { asyncRewake: true }] as const) {

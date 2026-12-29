@@ -463,6 +463,11 @@ export function parseJsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
+// Codex PreToolUse switches from top-level decision to hookSpecificOutput whenever any of these three fields is non-null.
+export function codexPreToolUseUsesNested(nested: Record<string, unknown>): boolean {
+  return nested.permissionDecision != null || nested.permissionDecisionReason != null || nested.updatedInput != null;
+}
+
 // Codex refuses a whole answer over one decision field or value that the event does not take, even when the rest of the
 // answer would block.
 function codexRefusedField(event: string, rule: Documented[], json: Record<string, unknown>, nested: Record<string, unknown>): string | null {
@@ -472,7 +477,10 @@ function codexRefusedField(event: string, rule: Documented[], json: Record<strin
   if (event !== "PermissionRequest" && nested.decision != null) return "hookSpecificOutput.decision";
   if (json.permission != null) return "permission";
   if (json.terminationBehavior != null) return "terminationBehavior";
-  if (!decisions.includes(json.decision)) return `decision: "${String(json.decision)}"`;
+  if (isRecord(json.hookSpecificOutput) && nested.hookEventName !== event) return "hookEventName";
+  if (!decisions.includes(json.decision)) {
+    return typeof json.decision === "string" ? `decision: "${json.decision}"` : "decision";
+  }
   return null;
 }
 
@@ -514,7 +522,11 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
   if (dialect === "copilot" && json.behavior === "deny") answers.push("behavior: deny");
   if (json.permission === "deny") answers.push("permission: deny");
   // The nested permissionDecision wins over a top-level decision wherever an agent accepts both.
-  if (nested.permissionDecision === undefined || !rule.includes("permissionDecision: deny")) {
+  // On Codex PreToolUse, any non-null nested decision, reason or updatedInput takes precedence over top-level decision.
+  const nestedTakesPrecedence = dialect === "codex" && event === "PreToolUse"
+    ? codexPreToolUseUsesNested(nested)
+    : nested.permissionDecision !== undefined && rule.includes("permissionDecision: deny");
+  if (!nestedTakesPrecedence) {
     if (json.decision === "block") answers.push(explained(json.reason) ? "decision: block" : "decision: block without a reason");
     if (json.decision === "deny") answers.push("decision: deny");
     if (json.decision === "continue") answers.push("decision: continue");
@@ -622,7 +634,7 @@ function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parse
 }
 
 // Whether the agent documents that this hook's answer blocks the event, and the sentence to show when the badge alone
-// would mislead. A hook that did not try to block has a sentence only on an event nothing can block or for a background
+// would mislead. A hook that did not try to block has a sentence only on an unblockable event or for a background
 // command hook in Claude Code or Codex.
 export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string } {
   const { dialect, event } = outcome;
