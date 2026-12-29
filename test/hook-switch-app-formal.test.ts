@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { loadStashedHooks } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadSwitchReceipts } from "../src/store.ts";
@@ -272,7 +273,7 @@ function setup(
   const listHooks = () => app["packdeck.hooks.list"]();
   const receiptCount = () => loadSwitchReceipts(packdeckHome).receipts.length;
 
-  return { home, packdeckHome, at, app, listHooks, arrive, seen, receiptCount };
+  return { home, packdeckHome, at, service, app, listHooks, arrive, seen, receiptCount };
 }
 
 for (const [title, layout] of Object.entries(LAYOUTS)) {
@@ -573,20 +574,24 @@ test("batch execution re-checks readers per item, preserves relative link on che
   assert.equal(midBatch.changed, false);
   assert.deepEqual(midBatch.effects, []);
   assert.deepEqual(midBatch.needsConfirmation?.map((item) => item.id).sort(), [aHook.id, bHook.id].sort());
-  assert.deepEqual(sorted(midBatch.needsConfirmation?.find((item) => item.id === aHook.id)?.readers ?? []), ["opencode", "pi"]);
-  assert.deepEqual(sorted(midBatch.needsConfirmation?.find((item) => item.id === bHook.id)?.readers ?? []), ["copilot", "opencode", "pi"]);
+  const aPrompt = midBatch.needsConfirmation?.find((item) => item.id === aHook.id);
+  const bPrompt = midBatch.needsConfirmation?.find((item) => item.id === bHook.id);
+  assert.deepEqual(sorted(aPrompt?.readers ?? []), ["opencode", "pi"]);
+  assert.equal(aPrompt?.initialReaders, undefined);
+  assert.deepEqual(sorted(bPrompt?.readers ?? []), ["copilot", "opencode", "pi"]);
+  assert.deepEqual(sorted(bPrompt?.initialReaders ?? []), ["copilot", "opencode"]);
   assert.equal(fs.readlinkSync(at(".config/opencode/plugins/a.ts")), "../shared/a.ts", "relative link spelling preserved on undo");
   assert.equal(fs.readFileSync(bQuarantineSentinel, "utf8"), "sentinel", "b.ts quarantine destination was never touched");
   assert.deepEqual(seen(), start);
   assert.equal(receiptCount(), startReceipts);
 
-  // Remove the sentinel before confirming the renewed 3-agent list; preflight must accept the disclosed fallback
-  // readers rather than looping back to the 2-agent prompt, and exact write checks succeed on both hooks.
+  // Remove the sentinel before confirming the renewed 3-agent list with its disclosed initialReaders; preflight must
+  // accept the disclosed fallback readers rather than looping back to the 2-agent prompt, and exact write checks succeed.
   fs.rmSync(bQuarantineSentinel, { force: true });
   const confirmed = app["packdeck.hooks.toggleMany"]({
     items: [
       { id: aHook.id, enabled: false, harness: "opencode", confirmedReaders: ["opencode", "pi"] },
-      { id: bHook.id, enabled: false, harness: "opencode", confirmedReaders: ["copilot", "opencode", "pi"] },
+      { id: bHook.id, enabled: false, harness: "opencode", confirmedReaders: ["copilot", "opencode", "pi"], confirmedInitialReaders: bPrompt?.initialReaders },
     ],
     singleAgent: true,
   });
@@ -647,4 +652,223 @@ test("batch mid-flight undo reverses stash switches cleanly and refuses to re-st
   assert.equal(fs.readFileSync(at(".grok/hooks/lint.json"), "utf8"), origLintJson, "re-enabled Grok disabled-hooks entry was not stashed");
   assert.equal(fs.readFileSync(at(".grok/config.toml"), "utf8"), stashedConfig, "earlier stash switch rolled back cleanly");
   assert.equal(fs.existsSync(at(".grok/hooks/tidy.sh")), false, "unconfirmed tidy.sh was not restored");
+});
+
+test("failed stash undo preserves unreversed hook records and hand edits across toggleHooksMany and switchNamedHooks", (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-stash-undo-probe-"))) return;
+  let stage: "toggleMany" | "named" | "off" = "toggleMany";
+  const handEditLocal = `${JSON.stringify({ hooks: {}, userNote: "keep-hand-edit" }, null, 2)}\n`;
+  const handEditGrok = '[skills]\ndisabled = ["manual"]\n\n[[hooks.pre_tool_use]]\nname = "grok-ok"\nmatcher = "Bash"\ncommand = "echo grok-ok"\n';
+  const { at, packdeckHome, service, app, listHooks } = setup(t, {
+    files: {
+      ".grok/config.toml": '[skills]\ndisabled = []\n\n[[hooks.pre_tool_use]]\nname = "grok-ok"\nmatcher = "Bash"\ncommand = "echo grok-ok"\n',
+    },
+    readers: {},
+    beforeWrite: (file, pathAt) => {
+      if (stage === "toggleMany" && file === pathAt(".grok/config.toml")) {
+        stage = "off";
+        fs.writeFileSync(pathAt(".claude/settings.local.json"), handEditLocal, "utf8");
+        fs.mkdirSync(pathAt(".copilot/hooks"), { recursive: true });
+        fs.symlinkSync(pathAt(".grok/hooks/tidy.sh"), pathAt(".copilot/hooks/borrowed.sh"), "file");
+      } else if (stage === "named" && file === pathAt(".grok/config.toml")) {
+        stage = "off";
+        fs.writeFileSync(pathAt(".claude/settings.local.json"), handEditLocal, "utf8");
+        fs.writeFileSync(pathAt(".grok/config.toml"), handEditGrok, "utf8");
+      }
+    },
+  });
+  const guard = listHooks().find((h) => h.command === "echo guard")!;
+  const local = listHooks().find((h) => h.command === "echo local")!;
+  const grokOk = listHooks().find((h) => h.command === "echo grok-ok")!;
+  const tidy = listHooks().find((h) => h.sourceFile === at(".grok/hooks/tidy.sh"))!;
+  assert.ok(guard && local && grokOk && tidy);
+
+  const origClaude = fs.readFileSync(at(".claude/settings.json"), "utf8");
+  const origGrok = fs.readFileSync(at(".grok/config.toml"), "utf8");
+
+  // Part 1: toggleHooksMany stops on tidy.sh; grok-ok undoes cleanly, local refuses due to hand edit, and guard's undo
+  // must reload live disabled-hooks.json so it removes only guard and keeps local's restore record intact.
+  assert.throws(
+    () => app["packdeck.hooks.toggleMany"]({
+      items: [
+        { id: guard.id, enabled: false, harness: "grok", confirmedReaders: ["claude", "grok"] },
+        { id: local.id, enabled: false, harness: "grok", confirmedReaders: ["claude", "grok"] },
+        { id: grokOk.id, enabled: false, harness: "grok" },
+        { id: tidy.id, enabled: false, harness: "grok" },
+      ],
+      singleAgent: true,
+    }),
+    /Stopped before switching.*tidy\.sh.*could not safely undo earlier switch.*settings\.local\.json changed/i,
+  );
+  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), origClaude, "guard rolled back cleanly");
+  assert.equal(fs.readFileSync(at(".grok/config.toml"), "utf8"), origGrok, "grok-ok rolled back cleanly");
+  assert.equal(fs.readFileSync(at(".claude/settings.local.json"), "utf8"), handEditLocal, "hand edit in settings.local.json survived");
+  assert.equal(fs.existsSync(at(".grok/hooks/tidy.sh")), true, "tidy.sh was not moved");
+  const keptAfterBatch = loadStashedHooks(packdeckHome);
+  assert.deepEqual(keptAfterBatch.map((entry) => entry.id), [local.id], "unreversed local hook kept its only stash record");
+  assert.deepEqual(keptAfterBatch[0]!.entryJson, { type: "command", command: "echo local" });
+
+  // Re-enabling local from the preserved stash record restores the hook while keeping the hand edit intact.
+  const restoredLocal = app["packdeck.hooks.toggle"]({
+    id: local.id,
+    enabled: true,
+    harness: "grok",
+    singleAgent: true,
+    confirmedReaders: ["claude", "grok"],
+  });
+  assert.equal(restoredLocal.changed, true);
+  const localAfterRestore = JSON.parse(fs.readFileSync(at(".claude/settings.local.json"), "utf8")) as { userNote?: string; hooks?: unknown };
+  assert.equal(localAfterRestore.userNote, "keep-hand-edit");
+  assert.match(JSON.stringify(localAfterRestore.hooks), /echo local/);
+  assert.deepEqual(loadStashedHooks(packdeckHome), []);
+
+  // Part 2: sibling caller switchNamedHooks uses the same writeStashSwitch undo closure; when config.toml fails after
+  // settings.local.json is hand-edited, guard's rollback must still keep local's stash record and both hand edits.
+  stage = "named";
+  assert.throws(
+    () => service.switchNamedHooks([guard.id, local.id, grokOk.id], false),
+    /config\.toml changed.*could not be put back/i,
+  );
+  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), origClaude, "switchNamedHooks rolled back guard");
+  assert.equal(fs.readFileSync(at(".claude/settings.local.json"), "utf8"), handEditLocal, "switchNamedHooks preserved local hand edit");
+  assert.equal(fs.readFileSync(at(".grok/config.toml"), "utf8"), handEditGrok, "switchNamedHooks preserved grok hand edit");
+  const keptAfterNamed = loadStashedHooks(packdeckHome);
+  assert.deepEqual(keptAfterNamed.map((entry) => entry.id), [local.id], "switchNamedHooks preserved local's stash record");
+  assert.deepEqual(keptAfterNamed[0]!.entryJson, { type: "command", command: "echo local" });
+});
+
+test("two independent Pi bundles retain earlier observed fallbacks across retries and finish on confirm", (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-two-bundle-probe-"))) return;
+  const { at, app, listHooks, seen, receiptCount } = setup(t, {
+    files: {
+      ".config/opencode/plugins/a.ts": "export default function a() {}\n",
+      ".config/opencode/plugins/b.ts": "export default function b() {}\n",
+      ".config/opencode/plugins/c.ts": "export default function c() {}\n",
+      ".config/opencode/plugins/d.ts": "export default function d() {}\n",
+    },
+    links: {
+      ".pi/agent/extensions/bundle1/index.ts": ".config/opencode/plugins/a.ts",
+      ".pi/agent/extensions/bundle1/index.js": ".config/opencode/plugins/b.ts",
+      ".pi/agent/extensions/bundle2/index.ts": ".config/opencode/plugins/c.ts",
+      ".pi/agent/extensions/bundle2/index.js": ".config/opencode/plugins/d.ts",
+    },
+    readers: {},
+  });
+  const byName = (name: string) => listHooks().find((h) => h.sourceFile === at(`.config/opencode/plugins/${name}`))!;
+  const a = byName("a.ts");
+  const b = byName("b.ts");
+  const c = byName("c.ts");
+  const d = byName("d.ts");
+  assert.ok(a && b && c && d);
+  const start = seen();
+  const startReceipts = receiptCount();
+  const baseTargets = [a, b, c, d].map((h) => ({ id: h.id, enabled: false, harness: "opencode" as const }));
+  const confirmFrom = (prompted: NonNullable<ReturnType<typeof app["packdeck.hooks.toggleMany"]>["needsConfirmation"]>) =>
+    baseTargets.map((target) => {
+      const matched = prompted.find((entry) => entry.id === target.id && entry.requestedHarness === target.harness);
+      return matched
+        ? { ...target, confirmedReaders: matched.readers, ...(matched.initialReaders ? { confirmedInitialReaders: matched.initialReaders } : {}) }
+        : target;
+    });
+
+  // Step 1: initial preflight names a and c.
+  const r1 = app["packdeck.hooks.toggleMany"]({ items: baseTargets, singleAgent: true });
+  assert.equal(r1.changed, false);
+  assert.deepEqual(r1.needsConfirmation?.map((entry) => entry.id), [a.id, c.id]);
+  assert.deepEqual(seen(), start);
+
+  // Step 2: confirming a and c moves a, hits b fallback, undoes a, and returns [a, b, c] with b's initialReaders.
+  const r2 = app["packdeck.hooks.toggleMany"]({ items: confirmFrom(r1.needsConfirmation!), singleAgent: true });
+  assert.equal(r2.changed, false);
+  assert.deepEqual(r2.needsConfirmation?.map((entry) => entry.id), [a.id, b.id, c.id]);
+  assert.deepEqual(r2.needsConfirmation?.find((entry) => entry.id === b.id)?.initialReaders, ["opencode"]);
+  assert.deepEqual(seen(), start);
+
+  // Step 3: confirming [a, b, c] moves a, b, c, hits d fallback, undoes c/b/a, and retains b alongside d ([a, b, c, d]).
+  const r3 = app["packdeck.hooks.toggleMany"]({ items: confirmFrom(r2.needsConfirmation!), singleAgent: true });
+  assert.equal(r3.changed, false);
+  assert.deepEqual(r3.needsConfirmation?.map((entry) => entry.id), [a.id, b.id, c.id, d.id]);
+  assert.deepEqual(r3.needsConfirmation?.find((entry) => entry.id === b.id)?.initialReaders, ["opencode"]);
+  assert.deepEqual(r3.needsConfirmation?.find((entry) => entry.id === d.id)?.initialReaders, ["opencode"]);
+  assert.deepEqual(seen(), start);
+  assert.equal(receiptCount(), startReceipts);
+
+  // Step 4: confirming [a, b, c, d] finishes cleanly and moves all four plugins.
+  const r4 = app["packdeck.hooks.toggleMany"]({ items: confirmFrom(r3.needsConfirmation!), singleAgent: true });
+  assert.equal(r4.changed, true);
+  assert.equal(r4.needsConfirmation, undefined);
+  for (const name of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
+    assert.equal(fs.existsSync(at(`.config/opencode/plugins/${name}`)), false, `${name} moved`);
+  }
+});
+
+test("removed starting reader on a later batch item re-prompts before mutating an irreversible Grok disabled-hooks entry", (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-removed-reader-probe-"))) return;
+  const { at, app, listHooks } = setup(t, {
+    files: {
+      ".grok/disabled-hooks": "global/lint:pre_tool_use[0].hooks[0]\n",
+    },
+    links: {
+      ".copilot/hooks.json": ".claude/settings.json",
+    },
+    readers: {},
+  });
+  const lint = listHooks().find((h) => h.command === "echo lint")!;
+  const guard = listHooks().find((h) => h.command === "echo guard")!;
+  assert.ok(lint && guard);
+  assert.equal(lint.states.find((s) => s.harness === "grok")?.status, "off-external");
+
+  // Stash guard first so enabling [lint, guard] exercises both Grok disabled-hooks and a shared stashed hook.
+  const stashed = app["packdeck.hooks.toggle"]({
+    id: guard.id,
+    enabled: false,
+    harness: "grok",
+    singleAgent: true,
+    confirmedReaders: ["claude", "copilot", "grok"],
+  });
+  assert.equal(stashed.changed, true);
+  const origDisabledHooks = fs.readFileSync(at(".grok/disabled-hooks"), "utf8");
+  const stashedClaude = fs.readFileSync(at(".claude/settings.json"), "utf8");
+
+  // Step 1: preflight asks about guard with [claude, copilot, grok] (not a fallback: no initialReaders).
+  const first = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: lint.id, enabled: true, harness: "grok" },
+      { id: guard.id, enabled: true, harness: "grok" },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(first.changed, false);
+  assert.equal(first.needsConfirmation?.length, 1);
+  assert.deepEqual(sorted(first.needsConfirmation[0]!.readers), ["claude", "copilot", "grok"]);
+  assert.equal(first.needsConfirmation[0]!.initialReaders, undefined);
+
+  // Remove the Copilot link before Confirm: preflight must reject the stale 3-agent starting set BEFORE touching
+  // .grok/disabled-hooks, re-prompting with [claude, grok] instead of enabling lint irreversibly.
+  fs.rmSync(at(".copilot/hooks.json"), { force: true });
+  const staleConfirm = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: lint.id, enabled: true, harness: "grok" },
+      { id: guard.id, enabled: true, harness: "grok", confirmedReaders: ["claude", "copilot", "grok"] },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(staleConfirm.changed, false);
+  assert.equal(staleConfirm.needsConfirmation?.length, 1);
+  assert.deepEqual(sorted(staleConfirm.needsConfirmation[0]!.readers), ["claude", "grok"]);
+  assert.equal(fs.readFileSync(at(".grok/disabled-hooks"), "utf8"), origDisabledHooks, "Grok disabled-hooks stayed untouched");
+  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), stashedClaude, "guard stayed stashed");
+
+  // Confirming the current [claude, grok] readers now enables both hooks cleanly.
+  const confirmed = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: lint.id, enabled: true, harness: "grok" },
+      { id: guard.id, enabled: true, harness: "grok", confirmedReaders: ["claude", "grok"] },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(confirmed.changed, true);
+  assert.equal(confirmed.needsConfirmation, undefined);
+  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"), true);
+  assert.equal(listHooks().find((h) => h.id === lint.id)?.states.find((s) => s.harness === "grok")?.status, "on");
 });
