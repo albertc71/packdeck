@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fixtures, openItem, setup, waitForDom } from "./panel-setup.ts";
 
-for (const [page, tab, label] of [["hook", "hooks", "hook on PostToolUse matching Edit|Write"], ["mcp", "mcp", "tool server notes"]] as const) test(`the ${page} panel says it is off until a yes and names Claude Code's old copy`, async (t) => {
+for (const [page, tab, label] of [["hook", "hooks", "hook on PostToolUse matching Edit|Write"], ["mcp", "mcp", "MCP server notes"]] as const) test(`the ${page} panel says it is off until a yes and names Claude Code's old copy`, async (t) => {
   const { dir, service, doc, nav, refresh } = await setup(t);
   const pack = service.add(path.join(fixtures, "toolkit"));
   service.createProfile("Work");
