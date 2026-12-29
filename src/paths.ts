@@ -676,3 +676,49 @@ export function insideSource(target: string, source: string): boolean {
   const within = base.slice(baseRoot.length);
   return within === "" || rest === within || rest.startsWith(within + path.sep);
 }
+
+// The places opening a file or folder goes through: every folder on the way and the target itself, and the same for
+// where each link leads. A link that leads nowhere is followed too, since switching an item on can put back what it
+// leads to. asFolder is true when more path segments remain after that place, so opening it enters it as a folder.
+export function linkSteps(file: string): Array<{ place: string; asFolder: boolean }> {
+  const steps: Array<{ place: string; asFolder: boolean }> = [];
+  let folder = "";
+  let rest: string[] = [];
+  const goTo = (target: string) => {
+    folder = path.parse(target).root;
+    rest = [...target.slice(folder.length).split(path.sep), ...rest];
+  };
+  goTo(path.resolve(file));
+  for (let links = 0; rest.length > 0;) {
+    const place = path.join(folder, rest.shift()!);
+    const asFolder = rest.length > 0;
+    let link: string | null = null;
+    try {
+      link = fs.readlinkSync(place);
+    } catch {
+      // Not a link, or not there.
+    }
+    if (link !== null && links++ < 40) {
+      steps.push({ place, asFolder });
+      goTo(path.resolve(folder, link));
+    } else {
+      try {
+        folder = fs.realpathSync.native(place);
+      } catch {
+        folder = place;
+      }
+      steps.push({ place: folder, asFolder });
+    }
+  }
+  return steps;
+}
+
+export function linkPlaces(file: string): string[] {
+  return linkSteps(file).map(({ place }) => place);
+}
+
+// Windows and macOS open one file under any letter case, and the file system cannot give the real name of an item that
+// is switched off. On a volume there that does tell cases apart, the worst this does is refuse a switch.
+export function sameSpelling(place: string): string {
+  return process.platform === "win32" || process.platform === "darwin" ? place.normalize("NFC").toLowerCase() : place;
+}
