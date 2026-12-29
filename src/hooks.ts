@@ -46,7 +46,7 @@ import {
 } from "./dedupe.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-state.ts";
-import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
+import { isOpenFolder } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
@@ -2599,7 +2599,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   // Grok policy files during scanHooks.
   const grokLeftOut = forReaders && isLeftOut(homes.grok);
   const grokExists = grokLeftOut || isOpenFolder(homes.grok);
-  // The live watcher needs neither the plugins nor who reads the shared folder.
+  // The live watcher doesn't need plugin records.
   const wantsReaders = Array.isArray(records) || records.readBy !== undefined;
 
   const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && allowManagedOnly === false
@@ -2828,33 +2828,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     packId: "installed:cursor",
     harnesses: cursorHarnesses,
     relativeBase: resolved.cursor,
-    state,
-    seenIds,
-    reservedIds,
-    records,
-    unopened,
-  });
-
-  // agy 1.6.4 takes ~/.agents/hooks.json only as a project's own file, where the home folder is the workspace, one added with
-  // --add-dir or the root of its git repository, and never reads ~/.agents/hooks. Packdeck lists no project's hooks, so
-  // neither counts for Antigravity.
-  const sharedHarnesses = wantsReaders ? sharedFolderAgents(homes).filter((id) => id !== "antigravity") : [];
-  scanStandardJsonHookFile(path.join(resolved.agents, "hooks.json"), {
-    rootId: "agents",
-    packId: "installed:agents",
-    harnesses: sharedHarnesses,
-    storage: "inline-json",
-    state,
-    relativeBase: resolved.agents,
-    seenIds,
-    reservedIds,
-    records,
-  });
-  scanStandaloneHookDirectory(path.join(resolved.agents, "hooks"), {
-    rootId: "agents",
-    packId: "installed:agents",
-    harnesses: sharedHarnesses,
-    relativeBase: resolved.agents,
     state,
     seenIds,
     reservedIds,

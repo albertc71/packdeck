@@ -117,7 +117,7 @@ function createLibraryHookPack(root: string, name = "hook-pack"): string {
   return dir;
 }
 
-test("scans hooks across all supported harnesses, shared roots, policies, and library packs", () => {
+test("scans hooks across supported harnesses, policies and library packs, but not loose shared hooks", () => {
   const { root, homes, cleanup } = makeTempEnv();
   try {
     // 1. Claude settings.json + settings.local.json
@@ -216,11 +216,12 @@ test("scans hooks across all supported harnesses, shared roots, policies, and li
       JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Shell", hooks: [{ type: "command", command: "echo cursor-hook" }] }] } }, null, 2),
     );
 
-    // 10. Shared ~/.agents/hooks.json
     fs.writeFileSync(
       path.join(homes.agents!, "hooks.json"),
       JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo shared-agent-hook" }] }] } }, null, 2),
     );
+    fs.mkdirSync(path.join(homes.agents!, "hooks"));
+    fs.writeFileSync(path.join(homes.agents!, "hooks", "guard.sh"), "#!/bin/sh\nexit 0\n");
 
     const engine = openTestEngine(homes);
     const packDir = createLibraryHookPack(root);
@@ -240,10 +241,10 @@ test("scans hooks across all supported harnesses, shared roots, policies, and li
       "kimi-code",
       "opencode",
       "cursor",
-      "agents",
     ]) {
       assert.ok(roots.has(expected), `expected hooks from rootId=${expected}, got ${[...roots].join(", ")}`);
     }
+    assert.ok(!roots.has("agents"));
     assert.ok(hooks.some((h) => h.sourceKind === "library" && h.approvalStatus === "needs-yes"));
     assert.ok(hooks.some((h) => h.sourceKind === "policy" && h.enforced === true));
     assert.ok(hooks.some((h) => h.rootId === "pi" && h.kind === "extension" && h.name === "guard.ts"));
@@ -739,9 +740,8 @@ test("multi-harness hooks retain all harnesses when stashed or quarantined and d
     ].join("\n");
     fs.writeFileSync(kimiFile, kimiOriginal);
 
-    // Shared ~/.agents/hooks standalone script
-    fs.mkdirSync(path.join(homes.agents!, "hooks"), { recursive: true });
-    const sharedScript = path.join(homes.agents!, "hooks", "shared-guard.sh");
+    fs.mkdirSync(path.join(homes.cursor!, "hooks"), { recursive: true });
+    const sharedScript = path.join(homes.cursor!, "hooks", "shared-guard.sh");
     fs.writeFileSync(sharedScript, "#!/bin/sh\necho shared\n");
 
     const engine = openTestEngine(homes);
@@ -778,13 +778,13 @@ test("multi-harness hooks retain all harnesses when stashed or quarantined and d
 
     // Shared quarantined script retains multiple harnesses across filters and restore reloads
     const sharedHook = engine.hooks().find((h) => h.sourceFile === sharedScript)!;
-    assert.ok(sharedHook.harnesses.includes("codex") && sharedHook.harnesses.includes("claude"));
+    assert.deepEqual(sharedHook.harnesses, ["cursor", "grok"]);
     engine.toggleHook(sharedHook.id, false);
-    const quarantinedForCodex = engine.hooks({ harness: "codex" }).find((h) => h.id === sharedHook.id);
-    assert.equal(quarantinedForCodex?.quarantined, true);
+    const quarantinedForGrok = engine.hooks({ harness: "grok" }).find((h) => h.id === sharedHook.id);
+    assert.equal(quarantinedForGrok?.quarantined, true);
     const notices = engine.restore(true);
-    assert.equal(fs.existsSync(sharedScript), true);
-    assert.ok(notices.some((line) => /Codex/i.test(line)));
+    assert.equal(fs.readFileSync(sharedScript, "utf8"), "#!/bin/sh\necho shared\n");
+    assert.ok(notices.some((line) => /Grok/i.test(line)));
   } finally {
     cleanup();
   }

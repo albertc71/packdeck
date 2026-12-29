@@ -163,8 +163,7 @@ function leavesOutAgents(t: TestContext, empty: boolean): void {
     antigravity: [".gemini/config"], claude: [".claude"], codex: [".codex"], copilot: [".copilot"], cursor: [".cursor"], "gemini-cli": [".gemini"],
     grok: [".grok"], kimi: [".kimi", ".kimi-code", ".config/agents"], opencode: [".config/opencode"], pi: [".pi/agent"],
   };
-  // Two reviews found hooks and subagents of Claude Code and Cursor shown as on in Grok Build, those in ~/.agents as on in
-  // every agent, and skills in ~/.agents as loaded in Codex, while the settings that decide it could not be read.
+  // A closed settings folder can hide an agent's choice not to load another agent's hooks or shared subagents and skills.
   const rootFolders = new Map(Object.entries(skills).map(([folder, key]) => [key.split(":")[0], folder]));
   const sets = [[], ...folders.map((folder) => [folder]), ...folders.flatMap((one, index) => folders.slice(index + 1).map((two) => [one, two])), folders];
 
@@ -192,11 +191,9 @@ function leavesOutAgents(t: TestContext, empty: boolean): void {
       assert.deepEqual(app.installed.map((item) => item.key).filter((key) => !key.endsWith(":glossary")).sort(), Object.entries(skills).filter(([folder]) => !within(folder)).map(([, key]) => `installed:${key}`).sort(), `the app's skills, ${label}`);
       assert.deepEqual(app.installed.flatMap((item) => item.states).filter((state) => !open.includes(state.harness)), [], `no skill is shown for an agent left out, ${label}`);
       const sharedReaders = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
-      // Antigravity has no personal hooks file or folder in ~/.agents.
-      const sharedHookReaders = sharedReaders.filter((id) => id !== "antigravity");
+      assert.ok(app.hooks.every(({ rootId }) => rootId !== "agents"), `shared hooks are not listed, ${label}`);
       for (const [records, name, folder, readers] of [
         [app.hooks, "npm run lint", ".claude", ["claude", "grok"]], [app.hooks, "npm run format", ".cursor", ["cursor", "grok"]],
-        [app.hooks, "npm run check-command", ".agents", sharedHookReaders], [app.hooks, "notify.sh", ".agents", sharedHookReaders],
         [app.subagents, "reviewer", ".claude", ["claude", "grok"]], [app.subagents, "planner", ".cursor", ["cursor", "grok"]],
         [app.subagents, "researcher", ".agents", sharedReaders],
       ] as const) {
@@ -443,7 +440,7 @@ const HOOK_AND_COMMAND_FOLDERS: Array<{ folder: string; file: string; inside?: s
   { folder: ".claude/hooks", file: "format.sh", unlisted: true }, { folder: ".config/opencode/hooks", file: "format.json", unlisted: true },
   { folder: ".grok/hooks", file: "deploy.json" }, { folder: ".codex/hooks", file: "notify.sh" },
   { folder: ".copilot/hooks", file: "label.sh" }, { folder: ".kimi/hooks", file: "translate.sh" }, { folder: ".kimi-code/hooks", file: "benchmark.sh" },
-  { folder: ".cursor/hooks", file: "lint.sh" }, { folder: ".agents/hooks", file: "notify.sh" },
+  { folder: ".cursor/hooks", file: "lint.sh" },
   { folder: ".pi/agent/extensions", file: "status.ts", inside: "review/index.ts" }, { folder: ".config/opencode/plugins", file: "notify.js", inside: "guard/index.ts" },
   { folder: ".claude/commands", file: "release.md", inside: "git/commit.md" }, { folder: ".grok/commands", file: "triage.md", inside: "logs/tail.md" },
   { folder: ".cursor/commands", file: "explain.md", inside: "docs/outline.md" }, { folder: ".pi/agent/prompts", file: "summarize.md", inside: "issues/label.md" },
@@ -486,7 +483,7 @@ const saysOf = (folders: string[]) => ({
 // folder and still show everything else.
 // Bounded check of one rule on the real scans: whichever folders of hooks or commands, or folders inside them, cannot be
 // opened, the app and packdeck blind-spots both name exactly those, one inside another only by the outer, and show
-// everything outside them. Each of the twenty-three folders is tried alone, every two of the seven inner ones, each inner one
+// everything outside them. Each of the twenty-two folders is tried alone, every two of the seven inner ones, each inner one
 // with the one around it, and all at once.
 test("whichever hook or command folders, or folders inside them, cannot be opened, the app and packdeck blind-spots name exactly those and show everything else", { skip: readsEverything || passesThrough }, (t) => {
   const { home, at, names } = hookAndCommandFolders(t);
@@ -494,9 +491,8 @@ test("whichever hook or command folders, or folders inside them, cannot be opene
   const inner = nested.map(([, folder]) => folder);
   const folders = [...HOOK_AND_COMMAND_FOLDERS.map(({ folder }) => folder), ...inner];
   const sets = [[], ...folders.map((folder) => [folder]), ...inner.flatMap((one, index) => inner.slice(index + 1).map((two) => [one, two])), ...nested, folders];
-  assert.equal(sets.length, 53);
-  // Each listed file, with the hooks that agents' settings hold outside these folders.
-  const files = [".agents/hooks.json", ".claude/settings.json", ".cursor/hooks.json", ...HOOK_AND_COMMAND_FOLDERS.flatMap(({ folder, file, inside, unlisted }) => unlisted ? [] : [file, ...(inside ? [inside] : [])].map((name) => `${folder}/${name}`))].sort();
+  assert.equal(sets.length, 52);
+  const files = [".claude/settings.json", ".cursor/hooks.json", ...HOOK_AND_COMMAND_FOLDERS.flatMap(({ folder, file, inside, unlisted }) => unlisted ? [] : [file, ...(inside ? [inside] : [])].map((name) => `${folder}/${name}`))].sort();
   const others = ({ app, findings }: ReturnType<typeof names>) => ({
     skills: app.installed.map((item) => item.key), subagents: app.subagents.map((agent) => [agent.id, agent.harnesses]), servers: app.mcpServers.map((server) => [server.name, server.harnesses]), agents: app.agents, findings,
   });
@@ -898,7 +894,7 @@ test("with an agent's own folder or a folder inside its agents folder closed, ev
   ask["packdeck.hook.guardrail.save"]({ id: guarded.id, input: { name: "Block force push", expect: "deny", stdinJson: '{"tool_name":"Bash","tool_input":{"command":"git push --force"}}' } });
 
   const files = [
-    ".agents/agents/researcher.md", ".agents/hooks.json", ".agents/hooks/notify.sh", ".claude/agents/reviewer.md", ".claude/settings.json",
+    ".agents/agents/researcher.md", ".claude/agents/reviewer.md", ".claude/settings.json",
     ".codex/hooks.json", ".codex/hooks/guard.mjs", ".cursor/agents/planner.md", ".cursor/hooks.json",
   ];
   const texts = files.map((file) => [file, fs.readFileSync(at(file), "utf8")]);

@@ -54,7 +54,6 @@ const OPENS: Record<string, string[]> = {
   pi: [".pi/agent/extensions", ".pi/agent/settings.json"],
   cursor: [".cursor/hooks.json", ".cursor/hooks"],
 };
-const SHARED_FOLDER = [".agents/hooks.json", ".agents/hooks"];
 const GROK_ALSO = [...OPENS.claude, ...OPENS.cursor];
 
 interface Layout {
@@ -73,15 +72,14 @@ interface Layout {
   cases: { refused: number; switched: number; notListed: number };
 }
 
-const EVERY = "claude, codex, grok, cursor, copilot, kimi and opencode";
 const GROK_TOO = { "claude guard": "claude and grok", "claude log": "claude and grok", "claude local": "claude and grok", "cursor desktop": "cursor and grok", "cursor audit.sh": "cursor and grok" };
 const CODEX_FOLDER = { "codex codex": "codex and copilot", "codex check.sh": "codex and copilot" };
 const FOLDER_LINKS = { ".copilot": ".codex", ".pi/agent/extensions": ".config/opencode/plugins" };
 const LAYOUTS: Record<string, Layout> = {
-  "Grok Build reads other agents' settings, and most agents the shared folder": {
+  "Grok Build reads other agents' settings": {
     files: { ".agents/hooks.json": bash("shared"), ".agents/hooks/every.sh": script("every") },
-    readers: { "agents shared": EVERY, "agents every.sh": EVERY, ...GROK_TOO },
-    cases: { refused: 96, switched: 48, notListed: 38 },
+    readers: GROK_TOO,
+    cases: { refused: 40, switched: 48, notListed: 34 },
   },
   "Grok Build's folder is empty while Packdeck has it on record": {
     files: {
@@ -196,7 +194,7 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
     return info ? fs.readFileSync(file, "utf8").trim() || null : null;
   };
   const seen = () => Object.fromEntries(Object.entries(OPENS).map(([agent, own]) => {
-    const places = [...own, ...(["pi", "antigravity"].includes(agent) ? [] : SHARED_FOLDER), ...(agent === "grok" && !grokReadsOnlyItsOwn ? GROK_ALSO : [])];
+    const places = [...own, ...(agent === "grok" && !grokReadsOnlyItsOwn ? GROK_ALSO : [])];
     return [agent, places.map((file) => look(at(file)))];
   }));
   const hooks = async (): Promise<Listed[]> => JSON.parse((await packdeck("hooks", "--json")).stdout);

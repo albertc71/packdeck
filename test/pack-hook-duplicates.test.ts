@@ -1789,7 +1789,7 @@ test("bounded check: a pack's hook is written and marked as a duplicate in Codex
   const places: Record<string, { files: string[]; others: Agent[] }> = {
     "Codex's hooks.json": { files: [codex], others: [] },
     "Codex's hooks.json and Claude Code's settings": { files: [claude, codex], others: ["claude", "grok"] },
-    "the shared ~/.agents/hooks.json": { files: [shared], others: ["claude", "grok"] },
+    "the shared ~/.agents/hooks.json": { files: [shared], others: [] },
   };
   let checked = 0;
   for (const profileEnabled of [true, false]) {
@@ -1797,10 +1797,10 @@ test("bounded check: a pack's hook is written and marked as a duplicate in Codex
     for (const [place, { files, others }] of Object.entries(places)) {
       for (const file of files) write(file, settings);
       const packs = list("library"), own = list("installed");
-      assert.equal(own.length, files.length * events.length, place);
+      assert.equal(own.length, files.filter((file) => file !== shared).length * events.length, place);
       for (const event of events) {
         const where = `${event}, ${place}, profile ${profileEnabled ? "on" : "off"}`;
-        const has = codexSupported.has(event);
+        const has = files.includes(codex) && codexSupported.has(event);
         const agents = (["claude", "codex", "grok"] as Agent[]).filter((agent) => (agent === "codex" ? has : others.includes(agent)));
         const { status, harnesses, hookIds, detail } = packs.find((hook) => hook.rawEvent === event)!.duplicateStatus;
         const same = own.filter((hook) => hook.command === `echo on-${event}`);
@@ -2003,17 +2003,14 @@ test("bounded check: dedupe and the Hooks list never count a hook in ~/.agents f
     const found = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ harness }) => harness === "antigravity").map(({ name }) => name.split(" ").at(-1)).sort();
     assert.deepEqual(found, antigravitySpellings.filter(({ ran }) => ran && inOwn === 2).map(({ word }) => word).sort(), `dedupe: ${mix}`);
     const rows = list("installed");
+    assert.ok(rows.every(({ rootId }) => rootId === "gemini"), mix);
     for (const item of antigravitySpellings) {
       const where = `the Hooks list: ${JSON.stringify(item.spelling)}, ${mix}`;
-      const [mine, theirs] = ["gemini", "agents"].map((root) => rowsOf(rows, item).filter(({ rootId }) => rootId === root));
-      assert.deepEqual([mine.length, theirs.length], [inOwn, inShared + inFolder], where);
+      const mine = rowsOf(rows, item);
+      assert.equal(mine.length, inOwn, where);
       for (const { id, duplicateStatus: { status, harnesses, hookIds } } of mine) {
         const twin = mine.filter((other) => other.id !== id).map((other) => other.id);
         assert.deepEqual([status, harnesses, hookIds], item.ran && inOwn === 2 ? ["active-duplicate", ["antigravity"], twin] : ["unique", undefined, undefined], where);
-      }
-      // The other agents keep their mark, whatever Antigravity makes of the name.
-      for (const { harnesses, duplicateStatus } of theirs) {
-        assert.deepEqual([harnesses.includes("antigravity"), duplicateStatus.harnesses?.includes("antigravity") ?? false, duplicateStatus.harnesses?.includes("claude") ?? false], [false, false, theirs.length > 1], where);
       }
     }
     mixes++;
@@ -2070,11 +2067,11 @@ const codexSpellings = [...codexSupported, "PostToolUseFailure", "Notification",
   return [...new Set(names)].map((spelling) => ({ event, spelling }));
 }).map((item, index) => ({ ...item, word: `case-${index}.`, command: `echo case-${index}.` }));
 
-test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.json as running twice exactly on the names Codex takes, and other agents keep their marks (145 names, 3 files)", (t) => {
+test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.json as running twice exactly on the names Codex takes (145 names)", (t) => {
   assert.equal(codexSpellings.length, 145);
   const { homes, panel, list } = open(t);
   const spelled = codexSpellings.map(({ spelling, command }) => ({ event: spelling, command })), exact = codexSpellings.map(({ event, command }) => ({ event, command }));
-  const codex = path.join(homes.codex, "hooks.json"), shared = path.join(homes.agents, "hooks.json");
+  const codex = path.join(homes.codex, "hooks.json");
   const taken = codexSpellings.filter(({ spelling }) => codexSupported.has(spelling)).map(({ command }) => command).sort();
   const files = { "the name twice": [...spelled, ...spelled], "the name and the event's own": [...spelled, ...exact] };
   for (const [what, hooks] of Object.entries(files)) {
@@ -2084,13 +2081,30 @@ test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.
     const marked = list("installed").filter(({ duplicateStatus }) => duplicateStatus.status !== "unique").map(({ command, duplicateStatus: { status, harnesses } }) => `${command} ${status} ${harnesses}`);
     assert.deepEqual(marked.sort(), taken.flatMap((command) => Array(2).fill(`${command} active-duplicate codex`)), `the Hooks list: ${what}`);
   }
-  fs.rmSync(codex);
+});
 
-  write(shared, declared([...spelled, ...spelled]));
-  const rows = list("installed");
-  for (const { spelling, command } of codexSpellings) {
-    const marks = rows.filter((hook) => hook.command === command).map(({ duplicateStatus: { harnesses = [] } }) => [harnesses.includes("claude"), harnesses.includes("codex")]);
-    assert.deepEqual(marks, Array(2).fill([true, codexSupported.has(spelling)]), `~/.agents/hooks.json, Claude Code then Codex: ${JSON.stringify(spelling)}`);
+test("neither shared hook path alters the native hook list or duplicate count", (t) => {
+  const { homes, panel, list } = open(t);
+  const hook = { event: "Stop", command: "echo same-check" };
+  const claude = path.join(homes.claude, "settings.json");
+  const shared = [path.join(homes.agents, "hooks.json"), path.join(homes.agents, "hooks", "extra.json")];
+  const compat = path.join(homes.grok, "config.toml");
+  for (const grokReadsClaude of [false, true]) {
+    write(compat, `[compat.claude]\nhooks = ${grokReadsClaude}\n`);
+    const readers = grokReadsClaude ? ["claude", "grok"] : ["claude"];
+    for (const nativeCopies of [0, 1, 2]) for (const inFile of [0, 1, 2]) for (const inDirectory of [0, 1, 2]) {
+      const label = `${nativeCopies} native, ${inFile} in shared file, ${inDirectory} in shared directory, Grok compatibility ${grokReadsClaude}`;
+      for (const [file, copies] of [[claude, nativeCopies], [shared[0], inFile], [shared[1], inDirectory]] as const) {
+        if (copies) write(file, declared(Array(copies).fill(hook)));
+        else fs.rmSync(file, { force: true });
+      }
+      const rows = list("installed");
+      assert.deepEqual(rows.map(({ sourceFile, harnesses }) => [sourceFile, harnesses]), Array(nativeCopies).fill([claude, readers]), label);
+      const duplicates = nativeCopies === 2 ? readers : [];
+      for (const { duplicateStatus } of rows) assert.deepEqual(duplicateStatus.harnesses ?? [], duplicates, label);
+      const reported = panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness }) => harness).sort();
+      assert.deepEqual(reported, duplicates, label);
+    }
   }
 });
 

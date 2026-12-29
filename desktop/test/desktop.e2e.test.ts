@@ -1474,6 +1474,37 @@ journey("a subagent folder the app cannot open is named on every tab while every
   }
 });
 
+journey("shared hook files do not show as running or make a personal hook look duplicated", { timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const shared = path.join(root, ".agents");
+  const hook = { type: "command", command: "echo same-check" };
+  const definition = JSON.stringify({ hooks: { Stop: [{ hooks: [hook] }] } });
+  const settings = path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json");
+  fs.mkdirSync(path.join(shared, "hooks"), { recursive: true });
+  fs.mkdirSync(path.join(shared, "agents"), { recursive: true });
+  fs.writeFileSync(settings, definition);
+  fs.writeFileSync(path.join(shared, "hooks.json"), definition);
+  fs.writeFileSync(path.join(shared, "hooks", "extra.json"), definition);
+  fs.writeFileSync(path.join(shared, "hooks", "extra.sh"), "#!/bin/sh\nexit 0\n");
+  fs.writeFileSync(path.join(shared, "agents", "researcher.md"), "---\nname: researcher\ndescription: Looks up facts\n---\nReport what you find.\n");
+
+  const { page } = await launch(root, env);
+  await tab(page, "Installed");
+  await hubTab(page, "hooks").click();
+  const cards = page.locator("[data-hook-id]");
+  await cards.first().waitFor();
+  assert.equal(await cards.count(), 1);
+  const own = await cards.first().innerText();
+  assert.match(own, /echo same-check/);
+  assert.match(own, /Claude/);
+  assert.match(own, /Grok Build terminal/);
+  assert.doesNotMatch(own, /Duplicate load/);
+
+  await hubTab(page, "agents").click();
+  await page.locator("[data-agent-id]").getByText("researcher", { exact: true }).first().waitFor();
+});
+
 // Intent: a review of the journey above found that a closed folder of hooks or commands, such as ~/.grok/hooks or
 // ~/.claude/commands, left what it holds out of the lists with nothing saying so. The app must name that folder and still
 // show everything else.
