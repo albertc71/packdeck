@@ -867,8 +867,15 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   assert.match(await locked.innerText(), /Can't be read/);
   assert.equal(await locked.getByRole("switch", { name: "Toggle release-notes" }).isDisabled(), true);
   assert.equal(await skills.filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).isEnabled(), true);
-  assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the file a second time as a duplicate check's warning");
   await shot(page, "unreadable-skill-skills");
+
+  // The duplicate check comes with the Library snapshot. A separate health check can add an unread notice to Home later.
+  const noDuplicateWarning = async (what: string) => {
+    await tab(page, "Home");
+    await page.getByTestId("first-open").waitFor();
+    assert.equal(await page.locator('[data-need="duplicates"]').count(), 0, `Home's duplicate check does not name the ${what} a second time`);
+  };
+  await noDuplicateWarning("file");
 
   // A whole agent's skills folder, because the duplicate check warns about that one too.
   const closed = env.PACKDECK_CODEX_SKILLS!;
@@ -882,8 +889,8 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
     assert.match(await folderNotice.innerText(), /1 skill folder could not be opened/);
     assert.ok((await folderNotice.innerText()).includes(closed), "the notice names the folder");
     assert.deepEqual(await skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).sort()), ["installed:claude:release-notes", "installed:claude:ub-mode"]);
-    assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "the folder is not named a second time as a duplicate check's warning");
     await shot(page, "unopened-folder-skills");
+    await noDuplicateWarning("folder");
   } finally {
     reopen();
   }
