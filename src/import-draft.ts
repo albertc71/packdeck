@@ -22,6 +22,7 @@ import { ARCHIVE_MAX_BYTES, ARCHIVE_MAX_FILES, countFile, inTime, SOURCE_LIMIT_M
 import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEntries, marketplaceRepository, marketplaceSource, parseLink, rawGithubFile, skillsShRepository, splitLinkPart, versionLink, type GitSource, type LinkSource } from "./link-source.ts";
 import { frontmatter, frontmatterBlock } from "./skills.ts";
 import { MANIFESTS, PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
+import { MOD_WARNING, modWords, treeMods, type PackMod } from "./mods.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -47,6 +48,9 @@ export interface ImportDraft {
   // what Save keeps beside the chosen skills and what it only lists.
   ignored: string[];
   pluginParts?: { kept: string[]; listedOnly: string[] };
+  // The Claude Code mods the files declare, and whether Save keeps each one.
+  mods?: DraftMod[];
+  modWarning?: string;
   manifests: string[];
   links: string[];
   hash: string;
@@ -202,7 +206,32 @@ function retainedOf(home: string, draft: ImportDraft, step?: () => void): Retain
 function withRetention(home: string, draft: ImportDraft, step?: () => void): Retained {
   const retained = retainedOf(home, draft, step);
   draft.pluginParts = { kept: retained.kinds, listedOnly: draft.ignored.filter((kind) => !retained.kinds.includes(kind)) };
+  withMods(home, draft, retained.files);
   return retained;
+}
+
+export interface DraftMod extends PackMod {
+  words: string;
+  saved: boolean;
+}
+
+// Save keeps a mod only when it keeps both the file declaring it and its module: as a part's file, inside a chosen
+// skill's folder, or, for a build, as every file.
+export function withMods(home: string, draft: ImportDraft, retained: readonly string[] = []): void {
+  const files = path.join(directory(home, draft.id), draft.filesFolder ?? "files");
+  const selection = draft.selection ?? draft.choices.map((choice) => choice.code);
+  const chosen = draft.choices.filter((choice) => selection.includes(choice.code)).map((choice) => choice.folder.replaceAll("\\", "/"));
+  const unchosen = leftOut(draft, selection).map((folder) => folder.replaceAll("\\", "/"));
+  const within = (file: string, folder: string) => !folder || file === folder || file.startsWith(`${folder}/`);
+  const keeps = (file: string) => draft.keepsAll === true || retained.includes(file)
+    || chosen.some((folder) => within(file, folder) && !unchosen.some((left) => left !== folder && within(left, folder) && within(file, left)));
+  const mods = treeMods(files, draft.packId).map((mod) => ({
+    ...mod,
+    words: modWords(mod),
+    saved: !mod.problem && [mod.declaredIn, mod.file!].every((file) => keeps(path.posix.join(mod.root, file))),
+  }));
+  draft.mods = mods.length > 0 ? mods : undefined;
+  draft.modWarning = mods.length > 0 ? MOD_WARNING : undefined;
 }
 
 // The part kinds Save can keep; language servers are listed only.

@@ -67,6 +67,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
+import { MOD_LEFT_OUT, modsBesideParts, packMods, type ListedMod } from "./mods.ts";
 import { gateFrontMatter, packParts, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
@@ -3504,6 +3505,20 @@ export function openEngine(options: EngineOptions) {
         ...(input.terminalId !== undefined ? { terminalId: input.terminalId } : {}),
       });
     },
+    // The Claude Code mods of one library pack, or with no id those of every library pack and installed plugin.
+    // unseen says where one may be that Packdeck does not look.
+    mods(filters: { packId?: string; harness?: HarnessId; sourceKind?: HookRecord["sourceKind"] } = {}): { mods: ListedMod[]; unseen: string[] } {
+      if (filters.harness && filters.harness !== "claude") return { mods: [], unseen: [] };
+      const { packId, sourceKind } = filters;
+      const library: ListedMod[] = sourceKind && sourceKind !== "library" ? [] : loadPacks(options.home)
+        .filter((pack) => packId === undefined || pack.id === packId)
+        // One pack is asked for after an add or update, whose answer names nothing else that could not be read.
+        .flatMap((pack) => (packId === undefined ? modsBesideParts : packMods)(packFilesRoot(options.home, pack.id), pack));
+      if (packId !== undefined || (sourceKind && sourceKind !== "installed")) return { mods: library, unseen: [] };
+      const report = scanNativePlugins(options.homes, options.home);
+      const installed = report.plugins.flatMap((plugin) => (plugin.mods ?? []).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })));
+      return { mods: [...installed, ...library], unseen: report.unseenMods ?? [] };
+    },
     // Every plugin part of the library's packs, or of the packs and individual hooks or agents one profile holds, with what each needs to run.
     parts(profileName?: string, opts?: { summary?: boolean }) {
       const packs = loadPacks(options.home);
@@ -3616,7 +3631,13 @@ export function openEngine(options: EngineOptions) {
       // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the
       // profile whose plugin that name is for.
       const kept = audited.filter((item) => item.kept && (slug === null || item.slug === slug));
-      return [...rows, ...unknown, ...kept.map(({ id, where, unchecked }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where], ...(unchecked ? { unchecked: true } : {}) }))];
+      // A skill picked alone brings its pack's mod no more than the whole pack does, so every pack the profile takes from counts.
+      // The app's summary has no rows for mods, matching the part summaries its snapshot carries.
+      const mods = (opts?.summary ? [] : packs)
+        .filter((pack) => !profileFilter || profileFilter.members.some((member) => member.packId === pack.id))
+        .flatMap((pack) => modsBesideParts(packFilesRoot(options.home, pack.id), pack))
+        .map((mod) => ({ kind: "mod" as const, ...mod, leftOut: MOD_LEFT_OUT }));
+      return [...rows, ...mods, ...unknown, ...kept.map(({ id, where, unchecked }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where], ...(unchecked ? { unchecked: true } : {}) }))];
     },
     // Records a person's yes to one hook or tool server, for the exact hash they were shown.
     allowPart(id: string, hash: string): ApplyReport | { effects: string[] } {
