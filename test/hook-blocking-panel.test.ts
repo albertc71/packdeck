@@ -8,9 +8,9 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { stripAgentEnv } from "./agent-env.ts";
-import { panelWindow, waitForDom } from "./panel-setup.ts";
+import { closePanel, openItem, openPart, panelWindow, waitForDom } from "./panel-setup.ts";
 
-test("Test Run says that a hook cannot block Codex Interrupt, also beside a saved guardrail that passes, and still says that PreToolUse is blocked", async (t) => {
+test("Try it says that a hook cannot block Codex Interrupt, also beside a saved guardrail that passes, and still says that PreToolUse is blocked", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   const script = path.join(dir, "freeze.mjs");
@@ -30,7 +30,10 @@ test("Test Run says that a hook cannot block Codex Interrupt, also beside a save
   const guardrails = () => doc.querySelector('section[aria-label="Saved guardrails"]');
   const guardrailButton = (text: string) => () => [...(guardrails()?.querySelectorAll("button") ?? [])].find((button) => button.textContent === text);
   const testRun = async (event: string) => {
-    await press(`the ${event} hook`, at(`[data-focus-key^="hook-test-open:"][data-focus-key*="${event}"]`));
+    const row = () => doc.querySelector(`[data-hook-id*="${event}"]`);
+    await waitForDom(doc, `the ${event} hook`, row);
+    await openItem(doc, row());
+    await openPart(doc, "try");
     await press("Run", at('[data-focus-key="hook-test-run"]'));
     await waitForDom(doc, `the ${event} result`, () => doc.querySelector('[data-testid="hook-test-result"]'));
     return {
@@ -39,7 +42,7 @@ test("Test Run says that a hook cannot block Codex Interrupt, also beside a save
     };
   };
 
-  await press("Skills", at('#nav [data-focus-key="nav:skills"]'));
+  await press("Library", at('#nav [data-focus-key="nav:skills"]'));
   await press("Hooks", at('[data-focus-key="hub-tab:hooks"]'));
   assert.deepEqual(await testRun("Interrupt"), { badge: "Deny · does not block", cannotBlock: "A hook cannot block Interrupt in Codex." });
 
@@ -67,7 +70,7 @@ test("Test Run says that a hook cannot block Codex Interrupt, also beside a save
     "PassFreeze commands · Expected deny, observed deny",
   ]);
 
-  await press("Close inspector", at('button[aria-label="Close inspector"]'));
+  await closePanel(doc);
   assert.deepEqual(await testRun("PreToolUse"), { badge: "Deny · blocks action", cannotBlock: undefined });
 });
 
