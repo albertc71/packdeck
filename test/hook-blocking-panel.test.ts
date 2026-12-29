@@ -74,7 +74,7 @@ test("Try it says that a hook cannot block Codex Interrupt, also beside a saved 
   assert.deepEqual(await testRun("PreToolUse"), { badge: "Deny · blocks action", cannotBlock: undefined });
 });
 
-test("Test Run reads documented PermissionRequest denials as blocking across Claude Code, Codex, and Copilot and handles updatedInput and Saved guardrails", async (t) => {
+test("Try it reads documented PermissionRequest denials as blocking across Claude Code, Codex, and Copilot and handles updatedInput and Saved guardrails", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   for (const folder of [homes.claude, homes.codex, homes.copilot!, homes.grokSystem]) {
@@ -114,25 +114,27 @@ console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_eve
     find()!.click();
   };
   const at = (selector: string) => () => doc.querySelector<HTMLButtonElement>(selector);
-  const openByScript = async (scriptName: string) => {
-    const findBtn = () => [...doc.querySelectorAll(".hook-card")]
-      .find((card) => card.textContent?.includes(scriptName))
-      ?.querySelector<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]');
-    await press(`open ${scriptName}`, findBtn);
+  const hooks = engine.hooks({ sourceKind: "installed" });
+  const runHook = async (command: string) => {
+    const hook = hooks.find((item) => item.command === command);
+    assert.ok(hook, `installed hook for ${command}`);
+    const row = () => doc.querySelector(`[data-hook-id="${hook.id}"]`);
+    await waitForDom(doc, `the row for ${command}`, row);
+    await openItem(doc, row());
+    await openPart(doc, "try");
     await press("Run", at('[data-focus-key="hook-test-run"]'));
-    await waitForDom(doc, `result for ${scriptName}`, () => doc.querySelector('[data-testid="hook-test-result"]'));
+    await waitForDom(doc, `result for ${command}`, () => doc.querySelector('[data-testid="hook-test-result"]'));
     return {
       badge: doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent,
       text: doc.querySelector('[data-testid="hook-test-result"]')!.textContent!,
       presets: [...doc.querySelectorAll('[aria-label="Event preset"] option')].map((o) => o.textContent),
     };
   };
-  const close = () => press("Close inspector", at('button[aria-label="Close inspector"]'));
 
-  await press("Skills", at('#nav [data-focus-key="nav:skills"]'));
+  await press("Library", at('#nav [data-focus-key="nav:skills"]'));
   await press("Hooks", at('[data-focus-key="hub-tab:hooks"]'));
 
-  const cDeny = await openByScript("claude-perm-deny.mjs");
+  const cDeny = await runHook(claudeDeny);
   assert.equal(cDeny.badge, "Deny · blocks action");
   assert.match(cDeny.text, /Reason:\s*Deploy freeze\./);
   assert.doesNotMatch(cDeny.text, /does not say|cannot block/);
@@ -160,26 +162,26 @@ console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_eve
     "PassDeny permission · Expected deny, observed deny",
     "PassWrong PreToolUse · Expected deny, observed denyClaude Code's documentation does not say that decision.behavior: deny blocks PreToolUse.",
   ]);
-  await close();
+  await closePanel(doc);
 
-  const cRewrite = await openByScript("claude-perm-rewrite.mjs");
+  const cRewrite = await runHook(claudeRewrite);
   assert.equal(cRewrite.badge, "Rewrite");
   assert.match(cRewrite.text, /npm run lint/);
-  await close();
+  await closePanel(doc);
 
-  const xDeny = await openByScript("codex-perm-deny.mjs");
+  const xDeny = await runHook(codexDeny);
   assert.equal(xDeny.badge, "Deny · blocks action");
   assert.match(xDeny.text, /Reason:\s*Policy deny\./);
-  await close();
+  await closePanel(doc);
 
-  const xUpd = await openByScript("codex-perm-updated.mjs");
+  const xUpd = await runHook(codexAllowUpdated);
   assert.equal(xUpd.badge, "Invalid JSON");
   assert.match(xUpd.text, /Codex PermissionRequest does not support updatedInput/);
-  await close();
+  await closePanel(doc);
 
-  const gDeny = await openByScript("copilot-perm-deny.mjs");
+  const gDeny = await runHook(copilotDeny);
   assert.equal(gDeny.badge, "Deny · blocks action");
   assert.match(gDeny.text, /Reason:\s*CI deny\./);
   assert.ok(gDeny.presets.includes("Copilot permissionRequest"));
-  await close();
+  await closePanel(doc);
 });
