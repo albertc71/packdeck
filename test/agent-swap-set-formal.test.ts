@@ -410,3 +410,97 @@ test("a swap reviews a skill switched on again inside an off folder where Apply 
     checkSwap([{ name: "deploy-checks", folder: deploy }, { name: "rollback", folder: inner }], `${relative ? "relative" : "absolute"} link in ${at || "the folder"} to ${to}`);
   }
 });
+
+// A follow-up to those: the review scanned each moved folder on its own, so a link from outside into a folder that is only
+// partly there showed it only that part. The other part was listed elsewhere, and under another name Apply refused.
+test("a swap reads a link into a folder that is only partly there as the new agent will", (t) => {
+  for (const state of ["one skill inside switched on again", "nothing switched on again", "the folder itself stays off"]) for (const target of ["the folder", "a plain folder in it"]) for (const linkName of ["a-link", "z-link"]) for (const named of [false, true]) for (const relative of [false, true]) {
+    const { root, homes, engine, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+    if (relative && process.platform === "win32" && !canLinkFiles(t, root)) continue;
+    const deploy = path.join(skills, "deploy-checks");
+    const tools = path.join(deploy, "tools");
+    write(deploy, "deploy-checks");
+    if (!named) fs.writeFileSync(path.join(deploy, "SKILL.md"), "Check the deploy.\n");
+    const rollback = path.join(tools, "rollback");
+    const checklist = path.join(tools, "checklist");
+    write(rollback, "rollback");
+    switchOff("deploy-checks/tools/rollback", "kimi");
+    // Made once rollback is away, or the link would keep it from being switched off.
+    write(checklist, "checklist");
+    if (relative) fs.symlinkSync(path.relative(checklist, rollback), path.join(checklist, "before"), "dir");
+    else linkTo(rollback, path.join(checklist, "before"));
+    switchOff("deploy-checks/tools/checklist", "kimi", true);
+    const staysOff = state === "the folder itself stays off";
+    switchOff("deploy-checks", staysOff ? "comet" : "kimi");
+    if (state === "one skill inside switched on again") {
+      engine.scan();
+      engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "deploy-checks/tools/rollback", harness: "kimi", enabled: true });
+    }
+    const link = path.join(skills, linkName);
+    const leadsTo = target === "the folder" ? deploy : tools;
+    if (relative) fs.symlinkSync(path.relative(skills, leadsTo), link, "dir");
+    else linkTo(leadsTo, link);
+    // The new agent meets names in order, and lists a folder under the first one that leads to it.
+    const first = linkName === "a-link";
+    const readsTools = !first ? tools : target === "the folder" ? path.join(link, "tools") : link;
+    const readsDeploy = first && target === "the folder" ? link : deploy;
+    const apart = path.join(homes.packdeck, "disabled", ".nested", "claude");
+    checkSwap([
+      { name: "checklist", folder: path.join(readsTools, "checklist") },
+      staysOff ? { name: "deploy-checks", folder: path.join(apart, fs.readdirSync(apart)[0]) }
+        : { name: named ? "deploy-checks" : path.basename(readsDeploy), folder: readsDeploy },
+      { name: "rollback", folder: path.join(readsTools, "checklist", "before") },
+    ].sort((left, right) => left.name.localeCompare(right.name)), `${relative ? "relative" : "absolute"} ${linkName} to ${target}, ${named ? "named" : "unnamed"}, ${state}`);
+  }
+});
+
+// Intent: a review found that a link was read by its spelling when its target steps back (..) through another link or a file,
+// or ends in a separator, so Apply refused links that agents open. What the disk says before the switch is the expected answer.
+test("a swap reads a link whose target steps back through another link or a file as the disk does", (t) => {
+  const targets = ["team/../lint", "deploy-checks/shared/../lint", "gone/../deploy-checks", "deploy-checks/SKILL.md/../../deploy-checks", "deploy-checks/shared/../../.claude/skills/deploy-checks", "./deploy-checks//"];
+  for (const target of targets) {
+    const { root, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+    if (process.platform === "win32" && !canLinkFiles(t, root)) return;
+    const deploy = path.join(skills, "deploy-checks");
+    const lint = path.join(root, "other", "lint");
+    fs.mkdirSync(path.join(root, "other", "team"), { recursive: true });
+    write(lint, "lint");
+    linkTo(path.join(root, "other", "team"), path.join(skills, "team"));
+    write(deploy, "deploy-checks");
+    linkTo(path.join(root, "other", "team"), path.join(deploy, "shared"));
+    const link = path.join(skills, "a-link");
+    fs.symlinkSync(target, link, "dir");
+    let leadsTo: string | undefined;
+    try { leadsTo = fs.statSync(link).isDirectory() ? fs.realpathSync(link) : undefined; } catch { /* It leads nowhere. */ }
+    fs.unlinkSync(link);
+    switchOff("deploy-checks", "kimi");
+    fs.symlinkSync(target, link, "dir");
+    if (process.platform !== "win32") {
+      // No file opens by a path that ends in a separator, so this is no skill.
+      fs.mkdirSync(path.join(skills, "release-notes"));
+      fs.symlinkSync("../deploy-checks/SKILL.md/", path.join(skills, "release-notes", "SKILL.md"), "file");
+    }
+    checkSwap([
+      { name: "deploy-checks", folder: leadsTo === deploy ? link : deploy },
+      ...leadsTo === lint ? [{ name: "lint", folder: link }] : [],
+    ], target);
+  }
+});
+
+// Intent: a review found that a folder in parts was read with its names in another order than the disk gives them, so an
+// unnamed skill that two names lead to took a different one than after Apply. Windows and Linux each order one pair so.
+test("a swap lists an unnamed skill under the same one of two names whatever order the disk gives them in", (t) => {
+  for (const [linkName, folderName] of [["a-link", "Deploy-checks"], ["\uFF83\uFF9E\uFF8C\uFF9F\uFF9B\uFF72", "\u{1F680}-deploy"]]) {
+    const { engine, skills, switchOff, checkSwap } = setup(t, FOLDERS["Claude Code's"]);
+    const deploy = path.join(skills, folderName);
+    write(deploy, "deploy-checks");
+    fs.writeFileSync(path.join(deploy, "SKILL.md"), "Check the deploy.\n");
+    write(path.join(deploy, "rollback"), "rollback");
+    switchOff(`${folderName}/rollback`, "kimi");
+    switchOff(folderName, "kimi");
+    engine.scan();
+    engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: `${folderName}/rollback`, harness: "kimi", enabled: true });
+    linkTo(deploy, path.join(skills, linkName));
+    checkSwap([{ name: folderName, folder: deploy }, { name: "rollback", folder: path.join(deploy, "rollback") }], `${linkName} beside ${folderName}`);
+  }
+});
