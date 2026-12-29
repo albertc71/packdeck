@@ -5,7 +5,6 @@ import { loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import {
   activeCopies,
   applyAfterHookSwitch,
-  PARTS_RECORD,
   placesOf,
   checkNativeHook,
   piExtensionMatches,
@@ -50,7 +49,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, PARTS_RECORD, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
@@ -1789,7 +1788,6 @@ function loadedPackHooks(
 ): LoadedPackHooks {
   const loaded: LoadedPackHooks["loaded"] = new Map();
   const held: LoadedPackHooks["held"] = new Map();
-  const profiles = loadProfiles(home);
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   const readPlainJson = (file: string): { state: "missing" } | { state: "invalid" } | { state: "ok"; value: Record<string, unknown> } => {
     try {
@@ -1824,9 +1822,8 @@ function loadedPackHooks(
     if (!isRecord(declared.value.hooks)) return undefined;
     return { file: hooksFile, config: declared.value };
   };
-  // Antigravity can load an installed copy even when every profile is off.
-  if (profiles.length === 0) return { loaded, held };
-  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
+  // Antigravity can load an installed copy even when every profile is off or deleted.
+  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home)).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const installed = installedInCodex ? codexHooks(folder, slug) : undefined;

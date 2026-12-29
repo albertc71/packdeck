@@ -13,7 +13,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
-import { antigravityMatcher } from "../src/plugin-parts.ts";
+import { antigravityMatcher, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { closed } from "./agent-folders.ts";
 import { readsEverything } from "./deny-read.ts";
@@ -740,6 +740,73 @@ test("one held hook shared by two packs in a profile counts for one pack only af
     [],
     "changing both packs' sibling files must not count the single still-active plugin hook for both packs",
   );
+});
+
+// Intent: a renamed or deleted profile hid a hook that ran twice, since its copy was looked for only under the names of
+// saved profiles. Antigravity's plugin setting and each hook's own switch still decide what runs (README, Hooks and duplicate loads).
+for (const change of ["renamed", "deleted"]) {
+  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (16 states)`, (t) => {
+    const { home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
+    const script = "process.exit(0);\n", own = path.join(home, "guard.mjs");
+    write(own, script);
+    add("guard", [{ matcher: "Bash", command: `node "${ROOT}/guard.mjs"` }], { "guard.mjs": script });
+    allowAll();
+    profileOn();
+    const [part] = list("library");
+    const copy = path.join(homes.gemini, "plugins", "pd-work"), hooksFile = path.join(copy, "hooks.json");
+    fs.cpSync(plugin, copy, { recursive: true });
+    const installed = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    if (change === "renamed") panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+    else panel["packdeck.profile.delete"]({ name: "Work" });
+    let checked = 0;
+    for (const pack of ["approved", "removed"]) {
+      if (pack === "removed") {
+        if (change === "renamed") panel["packdeck.profile.remove"]({ name: "Daily", pack: part.packId! });
+        panel["packdeck.pack.remove"]({ pack: part.packId! });
+        assert.equal(fs.existsSync(plugin), false, "nothing outside the copy names the old profile any more");
+      }
+      const both = pack === "approved" ? ["installed antigravity", "library antigravity"] : ["installed antigravity"];
+      for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
+        write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": false } }));
+        write(hooksFile, JSON.stringify({ [part.id]: { ...installed[part.id], enabled: hookOn } }));
+        write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled: personalOn, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: `node "${own}"` }] }] } }));
+        const marks = panel["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate")
+          .map(({ sourceKind, duplicateStatus }) => `${sourceKind} ${duplicateStatus.harnesses}`).sort();
+        const twice = pluginOn && hookOn && personalOn;
+        assert.deepEqual([marks, reported()], twice ? [both, ["antigravity"]] : [[], []], JSON.stringify({ pack, pluginOn, hookOn, personalOn }));
+        checked++;
+      }
+    }
+    assert.equal(checked, 16);
+  });
+}
+
+// Intent: Packdeck names only what it can match to its own record (VISION.md), so a name that starts with pd- is not enough.
+// The home is reached through a link, as a dotfiles folder makes it, while the record keeps the place it leads to.
+test("a deleted profile's copy without its list of parts counts by the plugin Packdeck generated or by its install record, and another plugin named like one does not", (t) => {
+  const { root, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
+  const dotfiles = path.join(root, "dotfiles");
+  fs.renameSync(homes.gemini, dotfiles);
+  fs.symlinkSync(dotfiles, homes.gemini, "junction");
+  add("guard", [{ command: "echo checked" }]);
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  fs.rmSync(path.join(copy, PARTS_RECORD));
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+  panel["packdeck.profile.delete"]({ name: "Work" });
+  write(path.join(homes.gemini, "hooks.json"), declared([{ command: "echo checked" }]));
+  const seen = () => [list("installed")[0].duplicateStatus.status, reported()];
+  assert.deepEqual(seen(), ["active-duplicate", ["antigravity"]], "the plugin Packdeck generated is still there");
+  panel["packdeck.pack.remove"]({ pack: "guard" });
+  assert.equal(fs.existsSync(plugin), false);
+  assert.deepEqual(seen(), ["unique", []], "nothing ties pd-work to Packdeck");
+  const { key, custody } = grokCustodyOf(homes.packdeck, copy);
+  assert.ok(custody);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+  assert.deepEqual(seen(), ["active-duplicate", ["antigravity"]], "Packdeck recorded the copy");
 });
 
 test("a plugin that holds the hook is not counted once its profile or its agent is switched off, nor for Grok Build once its config disables it", (t) => {

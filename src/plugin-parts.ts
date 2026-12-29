@@ -2364,6 +2364,9 @@ export function holdsParts(parts: PluginParts[]): boolean {
   return parts.some((item) => item.commands.length + item.agents.length + item.hooks.length + item.servers.length > 0);
 }
 
+// Lists each hook and tool server written into a generated plugin, so an agent's copy of it can be checked later.
+export const PARTS_RECORD = ".packdeck-parts.json";
+
 // Lists each command written into a generated plugin, with the file of the skill that offers it to Codex and Antigravity.
 export const COMMANDS_RECORD = ".packdeck-commands.json";
 
