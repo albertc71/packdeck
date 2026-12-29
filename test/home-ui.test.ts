@@ -700,20 +700,23 @@ test("Home is drawn before it looks for problems, then lists each with one next 
   assert.deepEqual(tree(path.join(dir, "home")), before, "no file of the person's agents changed");
 });
 
-// Home's one-row rule: the health check can finish after the Library already named the closed plugins folder.
-test("Home does not count the closed Grok Build plugins folder already named in the Library", { skip: readsEverything || passesThrough }, async (t) => {
-  const { dir, doc, refresh, rows } = await withProblems(t);
-  const plugins = path.join(dir, "home", ".grok", "plugins");
-  fs.mkdirSync(plugins, { recursive: true });
-  const reopen = denyRead(plugins);
-  try {
-    refresh();
-    await waitForDom(doc, "the health check with Daily saved", () => rows().includes("secret"));
-    assert.ok(!rows().includes("unread"), doc.querySelector('[data-need="unread"]')?.textContent ?? "");
-  } finally {
-    reopen();
-  }
-});
+// Home's one-row rule: the health check can finish after the Library already named the closed folder.
+for (const [what, folder] of [["Grok Build plugins folder", ".grok/plugins"], ["copy of a profile's plugin", ".gemini/config/plugins/pd-daily"]]) {
+  test(`Home does not count the closed ${what} already named in the Library`, { skip: readsEverything || passesThrough }, async (t) => {
+    const { dir, doc, requests, refresh, rows } = await withProblems(t);
+    const closed = path.join(dir, "home", folder);
+    fs.mkdirSync(closed, { recursive: true });
+    const reopen = denyRead(closed);
+    try {
+      assert.deepEqual(requests["packdeck.snapshot"]().unopenedFolders?.map((item) => item.path), [closed]);
+      refresh();
+      await waitForDom(doc, "the health check with Daily saved", () => rows().includes("secret"));
+      assert.ok(!rows().includes("unread"), doc.querySelector('[data-need="unread"]')?.textContent ?? "");
+    } finally {
+      reopen();
+    }
+  });
+}
 
 test("a failed look for problems says so, and Check again asks once more", async (t) => {
   let failing = true;

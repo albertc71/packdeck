@@ -77,7 +77,7 @@ export const UNDO_MS = 6000
 export const HEALTH_SETTLE_MS = 1000
 // Home leaves out folders named across the Library tabs, unlike skill folders named only on Skills.
 const namedFolders = (unopened: Snapshot["unopenedFolders"] = []) =>
-  unopened.filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder || folder.pluginFolder).map((folder) => folder.path)
+  unopened.filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder || folder.pluginFolder || folder.profilePlugin).map((folder) => folder.path)
 // The opposite switch goes through the same actions as any switch, so it meets the same preview and refusals.
 // until is set once the switch is done, so the time runs on when the message moves in or out of an open skill panel.
 export type Undo = { text: string; until?: number; back?: { profiles: ProfileSwitch[] } | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean } }
