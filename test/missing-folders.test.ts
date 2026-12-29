@@ -205,9 +205,10 @@ test("Restore names an agent's folder that was removed for good until it is made
   }
 });
 
-// Between the profile switch actions and Restore, a linked Grok Build folder onto a missing drive is never changed and
-// stays on record. The bound includes direct engine switches and the checked profile change set used by the app, across
-// all three link layouts, plus a linked parent holding Grok Build's folder and the negative settings-guard checks.
+// Between profile switches, sibling switches, Undo and Restore, a linked Grok Build folder onto a missing drive is never
+// changed and stays on record. The bound includes direct engine switches, the checked profile change set used by the app,
+// sibling switches (allPacksOff, toggleHook, dedupe --fix), Undo, all three link layouts, a linked parent holding Grok
+// Build's folder, and the negative settings-guard checks.
 const linkedGrokSwitches: { name: string; run: (engine: Engine, grok: string) => string[]; on: string[] }[] = [
   { name: "switch on", run: (engine) => engine.on("Release").effects, on: ["Daily", "Release"] },
   { name: "switch off", run: (engine) => engine.off("Daily").effects, on: [] },
@@ -353,4 +354,49 @@ test("profile switches stay silent for a plain missing .grok and linked missing 
     takeAway(t, inHome(home, "media/disk"));
     assert.deepEqual(named(engine.on("Release").effects), [], folder);
   }
+});
+
+test("Grok Build: sibling switches and Undo work while its folder links onto a missing drive", (t) => {
+  const { home, engine, original, snapshot } = prepared(t, (at) => {
+    fs.mkdirSync(path.join(at, "media/disk"), { recursive: true });
+    fs.writeFileSync(inHome(at, "media/readme.txt"), "Where drives go\n");
+    ways["one link"].link(at, ".grok");
+  }, false);
+  const grok = inHome(home, ".grok");
+  const drive = inHome(home, "media/disk");
+  const lintHook = snapshot().hooks.find((hook) => hook.command === "npm run lint")!.id;
+  const applied = agentFiles(drive);
+  const putBack = takeAway(t, drive);
+
+  assert.deepEqual(named(engine.allPacksOff().effects), [switched(grok, "missing")]);
+  assert.deepEqual(named(engine.toggleHook(lintHook, false).effects), [
+    `Packdeck found ${grok} missing, so it changed nothing there and kept its record of what it wrote there. Once that folder is back, switch again or, for a pack's hook or tool server, switch its profile off and on. If you removed it yourself, make it again with any file in it first.`,
+  ]);
+  const claudeAfterHook = JSON.parse(fs.readFileSync(inHome(home, ".claude/settings.json"), "utf8"));
+  assert.equal(claudeAfterHook.hooks?.PostToolUse, undefined, "Claude Code hook was switched off");
+
+  assert.deepEqual(named(engine.dedupe({ fix: true }).applied?.effects ?? []), [
+    `Packdeck found ${grok} missing, so it changed nothing there and kept its record of what it wrote there. Once that folder is back, run packdeck dedupe --fix again. If you removed it yourself, make it again with any file in it first.`,
+  ]);
+
+  const set = { operations: [{ op: "switch" as const, id: "profile:Release", enabled: true }] };
+  const check = engine.plugins.check(set);
+  assert.equal(check.ok, true, JSON.stringify(check.refusals));
+  const done = engine.plugins.apply(set, check.digest);
+  assert.deepEqual(named(done.effects), [switched(grok, "missing")]);
+  const undone = engine.plugins.undo(done.id);
+  assert.deepEqual(undone.effects.filter((line) => line.includes(grok) || line.includes("Grok")), []);
+  assert.deepEqual(engine.status().profiles.filter((profile) => profile.on).map((profile) => profile.name), ["Daily"]);
+
+  assert.deepEqual(named(engine.restore()), [restored(grok, "missing")]);
+  putBack();
+  assert.deepEqual(agentFiles(drive), applied, "the absent folder stayed untouched");
+  assert.deepEqual(named(engine.restore()), []);
+  // Restoring a stashed inline hook pretty-prints the originally minified JSON written by agentFolders.
+  const afterRestore = agentFiles(home);
+  assert.deepEqual(JSON.parse(afterRestore.get(".claude/settings.json")!), JSON.parse(original.get(".claude/settings.json")!));
+  afterRestore.delete(".claude/settings.json");
+  const expectedRestore = new Map(original);
+  expectedRestore.delete(".claude/settings.json");
+  assert.deepEqual(afterRestore, expectedRestore);
 });
