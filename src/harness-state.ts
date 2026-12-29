@@ -4,6 +4,7 @@ import path from "node:path";
 import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { pluginSlug, readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, readingLibrary, readSwitches, settingsRead, settingsText, unreadInLibrary, unreadSetting } from "./store.ts";
 import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
@@ -277,7 +278,7 @@ function evaluateHarnessState(ctx: {
       // Resolving a real path costs a filesystem walk. Only an entry in an array table can name one.
       if (ctx.codexHasArrayTables) {
         try {
-          const real = fs.realpathSync(skillMd);
+          const real = resolveLinks(skillMd);
           if (real !== skillMd) candidates.push(real);
         } catch {
           // A link into a folder that is closed now is followed as it was last recorded.

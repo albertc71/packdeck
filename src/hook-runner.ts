@@ -20,6 +20,7 @@ import { expandV6 } from "./net-guard.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from "./paths.ts";
 import { CODEX_EVENTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { removeTree } from "./remove-tree.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, StopNotConfirmed } from "./store.ts";
 import { parseTomlHooks, stashedTomlHookText } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -1360,7 +1361,7 @@ function expandAllowRoots(roots: string[]): string[] {
     const resolved = path.resolve(root);
     out.add(resolved);
     try {
-      out.add(fs.realpathSync(resolved));
+      out.add(resolveLinks(resolved));
     } catch {
       // Root may not exist yet; keep the resolved path.
     }
@@ -1433,7 +1434,7 @@ function readHttpHeadersFromSource(homes: Homes, home: string, hook: HookRecord)
   ]);
   let text: string;
   try {
-    const real = fs.realpathSync(hook.sourceFile);
+    const real = resolveLinks(hook.sourceFile);
     if (!insideRoot(real, allowRoots)) return {};
     const stat = fs.statSync(real);
     if (!stat.isFile() || stat.size > MAX_HOOK_CONFIG_BYTES) return {};
@@ -1721,7 +1722,7 @@ function resolvePreviewInternal(
       const allowRoots = expandAllowRoots([...entityAllowRoots(homes), path.join(home, "disabled")]);
       let real: string | null = null;
       try {
-        real = fs.realpathSync(actualFile);
+        real = resolveLinks(actualFile);
       } catch {
         real = null;
       }

@@ -23,6 +23,7 @@ import { archivePackId, fileFolderPackId, githubRepo, isSkillName, marketplaceEn
 import { frontmatter, frontmatterBlock } from "./skills.ts";
 import { MANIFESTS, PackReader, pluginRootOf, readPluginParts } from "./plugin-parts.ts";
 import { MOD_WARNING, modWords, treeMods, type PackMod } from "./mods.ts";
+import { resolveLinks } from "./resolve-links.ts";
 
 export interface ImportDraft {
   kind: "import";
@@ -1171,7 +1172,7 @@ export function stageFolder(home: string, source: string, started?: (id: string)
   cleanExpiredDrafts(home);
   const original = fs.realpathSync.native(source);
   if (!fs.statSync(original).isDirectory()) throw new PackdeckError("choose a folder");
-  const homePath = fs.realpathSync(home);
+  const homePath = resolveLinks(home);
   if (insideSource(homePath, original)) throw new PackdeckError("the library cannot be inside the source folder");
   const packs = loadPacks(home);
   const rawResolved = path.resolve(source);

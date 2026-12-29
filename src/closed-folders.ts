@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { insideSource, resolveHarnessHomes } from "./paths.ts";
 import { filesInLostFolders, waitingPath } from "./plugin-writes.ts";
+import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import type { Homes, StateFile } from "./types.ts";
 
@@ -60,7 +61,7 @@ export function leavingOut<T>(closed: ClosedFolder[], work: () => T): T {
 // Packdeck's record names the resolved place of a file, so a folder behind a link is left out under every name it has there.
 function placesOf({ path: folder, recordedAt = [] }: ClosedFolder): string[] {
   try {
-    return [folder, fs.realpathSync(folder), ...recordedAt];
+    return [folder, resolveLinks(folder), ...recordedAt];
   } catch {
     return [folder, follow(folder).place, ...recordedAt];
   }
@@ -71,11 +72,10 @@ const insidePlaces = (places: string[], target: string): boolean => places.some(
 // Where target leads, by every link on the way, as far as that way can be followed when its end is not there. there is the
 // deepest folder on it that is, or the root of a drive that is out, unless the way is closed, ends at a file or leads in a
 // circle.
-function follow(target: string): { place: string; there?: string } {
+function follow(target: string, lookingForGap = false): { place: string; there?: string } {
   let place = path.resolve(target);
   try {
-    // No more links are followed than Linux itself follows. A target such as gone/../link can lead back to its own link
-    // though the system finds only a missing folder.
+    // No more links are followed than Linux itself follows, even if a link changes during the lookup.
     for (let links = 0; links <= 40; links++) {
       let there = place;
       let entry = entryAt(there);
@@ -86,7 +86,16 @@ function follow(target: string): { place: string; there?: string } {
         return { place: path.join(real, rest), ...(entry && !entry.isDirectory() ? {} : { there: real }) };
       }
       // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
-      place = path.resolve(fs.realpathSync.native(path.dirname(there)), fs.readlinkSync(there), rest);
+      const led = spellOut(fs.realpathSync.native(path.dirname(there)), fs.readlinkSync(there));
+      if (stepsBack(led)) {
+        // A missing step before .. can still tell Restore which drive is out, but never which folder the link led to.
+        const missing = lookingForGap && missingFrom(led);
+        // ENOTDIR can leave .. just after a link to a file. Joining that suffix would invent a reachable folder.
+        if (!missing || stepsBack(missing)) return { place };
+        place = missing;
+      } else {
+        place = path.join(led, rest);
+      }
     }
   } catch {
     // Closed on the way, so place is as far as it could be followed.
@@ -261,7 +270,7 @@ function holdsNothing(folder: string): boolean {
 function gapsAt(folder: string): { path: string; within: string; empty?: string; link?: boolean }[] {
   const missing = missingFrom(folder);
   if (!missing) return [{ path: folder, within: folder, empty: folder }];
-  const { place, there } = follow(missing);
+  const { place, there } = follow(missing, true);
   if (!there) return [];
   const link = entryAt(missing) !== undefined;
   // On Windows a drive that is out takes its root with it, so nothing on it is there, whichever folder a link leads to.
