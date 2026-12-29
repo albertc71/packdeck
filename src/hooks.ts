@@ -477,6 +477,8 @@ function extractHookDetails(record: Record<string, unknown>): {
   url?: string;
   timeout?: number;
   failClosed?: boolean;
+  async?: boolean;
+  asyncRewake?: boolean;
   env?: Record<string, string>;
 } | null {
   const rawType = typeof record.type === "string" ? record.type.toLowerCase() : "";
@@ -504,6 +506,8 @@ function extractHookDetails(record: Record<string, unknown>): {
     : typeof record.fail_closed === "boolean"
       ? record.fail_closed
       : undefined;
+  const asyncHook = record.async === true ? true : undefined;
+  const asyncRewake = record.asyncRewake === true ? true : undefined;
   const env = parseEnvRecord(record.env);
   return {
     kind,
@@ -514,6 +518,8 @@ function extractHookDetails(record: Record<string, unknown>): {
     ...(url !== undefined ? { url } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
     ...(failClosed !== undefined ? { failClosed } : {}),
+    ...(asyncHook ? { async: true } : {}),
+    ...(asyncRewake ? { asyncRewake: true } : {}),
     ...(env ? { env } : {}),
   };
 }
@@ -758,6 +764,8 @@ function takeHookOut(hook: HookRecord, place: string, beforeText: string): { tex
         ...(hook.url !== undefined ? { url: hook.url } : {}),
         ...(hook.timeout !== undefined ? { timeout: hook.timeout } : {}),
         ...(hook.failClosed !== undefined ? { failClosed: hook.failClosed } : {}),
+        ...(hook.async ? { async: true } : {}),
+        ...(hook.asyncRewake ? { asyncRewake: true } : {}),
         ...(hook.env !== undefined ? { env: hook.env } : {}),
         // Persist only group-level facts entryJson cannot recover; handler conditions are re-derived on scan.
         ...(json?.groupConditions.length ? { groupConditions: json.groupConditions } : {}),
@@ -1214,6 +1222,8 @@ function scanStandardJsonHookFile(
           ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
           ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
           ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
+          ...(details.async ? { async: true } : {}),
+          ...(details.asyncRewake ? { asyncRewake: true } : {}),
           ...(details.env ? { env: details.env } : {}),
           ...(grokHookName ? { grokHookName } : {}),
           groupIndex,
@@ -1486,6 +1496,7 @@ function scanTomlHookFile(
       ...(item.url !== undefined ? { url: item.url, host: parseHost(item.url) } : {}),
       ...(item.timeout !== undefined ? { timeout: item.timeout } : {}),
       ...(item.failClosed !== undefined ? { failClosed: item.failClosed } : {}),
+      ...(item.async ? { async: true } : {}),
       ...(item.env ? { env: item.env } : {}),
       ...(grokHookName ? { grokHookName } : {}),
       groupIndex: item.groupIndex,
@@ -2128,6 +2139,8 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(entry.hookSnapshot.url !== undefined ? { url: entry.hookSnapshot.url, host: parseHost(entry.hookSnapshot.url) } : {}),
       ...(entry.hookSnapshot.timeout !== undefined ? { timeout: entry.hookSnapshot.timeout } : {}),
       ...(entry.hookSnapshot.failClosed !== undefined ? { failClosed: entry.hookSnapshot.failClosed } : {}),
+      ...(entry.hookSnapshot.async === true || entry.entryJson?.async === true ? { async: true } : {}),
+      ...(entry.hookSnapshot.asyncRewake === true || entry.entryJson?.asyncRewake === true ? { asyncRewake: true } : {}),
       ...(entry.hookSnapshot.env !== undefined ? { env: entry.hookSnapshot.env } : {}),
       ...(entry.groupIndex !== undefined ? { groupIndex: entry.groupIndex } : {}),
       ...(entry.hookIndex !== undefined ? { hookIndex: entry.hookIndex } : {}),
