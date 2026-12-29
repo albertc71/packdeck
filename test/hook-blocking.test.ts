@@ -266,7 +266,32 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
           checked += 1;
         }
       };
-      const checkDenial = (how: string, json: object, answers: string[]) => {
+      const codexRefusalDetail = (answer: string, spelled: string): string | undefined => {
+        if (dialect !== "codex" || has(unblockable, event) || event === "SomeFutureEvent") return undefined;
+        const hasHso = has("PreToolUse PostToolUse PermissionRequest SessionStart SubagentStart UserPromptSubmit", event);
+        const hasDecision = has("PreToolUse PostToolUse UserPromptSubmit Stop SubagentStop", event);
+        if (answer === "permissionDecision: deny") {
+          return event === "PreToolUse" ? undefined : hasHso ? "hookSpecificOutput.permissionDecision is not an accepted field" : "hookSpecificOutput is not an accepted field";
+        }
+        if (answer === "permissionDecision: block") {
+          return event === "PreToolUse" ? 'hookSpecificOutput.permissionDecision must be "allow", "deny", "ask" or null'
+            : hasHso ? "hookSpecificOutput.permissionDecision is not an accepted field" : "hookSpecificOutput is not an accepted field";
+        }
+        if (answer === "permissionDecision: deny outside hookSpecificOutput") return "permissionDecision is not an accepted field";
+        if (answer === "decision.behavior: deny") {
+          return event === "PermissionRequest" ? undefined : hasHso ? "hookSpecificOutput.decision is not an accepted field" : "hookSpecificOutput is not an accepted field";
+        }
+        if (answer === "decision: block") return hasDecision ? undefined : "decision is not an accepted field";
+        if (answer === "decision: deny") {
+          return event === "PreToolUse" ? 'decision must be "approve", "block" or null'
+            : hasDecision ? 'decision must be "block" or null' : "decision is not an accepted field";
+        }
+        if (answer === "continue: false") {
+          return has("PreToolUse PermissionRequest", event) ? `continue: false is not supported on ${spelled}` : undefined;
+        }
+        return undefined;
+      };
+      const checkDenial = (how: string, json: object, answers: string[], withContinue = false) => {
         for (const entry of failureConfigs) {
           const { name, config } = entry;
           if (dialect === "claude" && event === "WorktreeCreate") {
@@ -275,12 +300,37 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             continue;
           }
           const closed = configFailsClosed(entry, dialect);
+          const isBg = (entry.backgroundAgents ?? []).includes(dialect);
           // "For permission hooks", "a response that doesn't match the hook's schema blocks the action", so one without a
           // permission does even when failClosed is false.
           const unusable = dialect === "cursor" && has(blockedBy["permission: deny"], event) && !("permission" in json);
-          // Codex fails a hook whose answer the event does not take when onFailure is block; SubagentStart accepts continue: false.
-          const unusableClosed = unusable || (closed && dialect === "codex" && (event !== "SubagentStart" || answers[0] !== "continue: false"));
-          check(`${how} (${name})`, prints(json, config), "deny", unusableClosed ? [...answers, "unusable output"] : answers, undefined, entry);
+          for (const spelled of new Set([event, event === "SomeFutureEvent" ? event : snakeCase(event)])) {
+            const detail = codexRefusalDetail(answers[0], spelled)
+              ?? (withContinue ? codexRefusalDetail("continue: false", spelled) : undefined);
+            const verdict = parseHookVerdict({ dialect, event: spelled, ...prints(json, config) });
+            if (detail && !isBg) {
+              const after = afterwards?.[event];
+              const note = after
+                ? `A hook cannot block ${spelled} in ${agent}, ${after.still}, ${closed ? "as Codex does here because it refuses this answer" : "but Codex refuses this answer"}: ${detail}.`
+                : closed
+                  ? `Codex blocks ${spelled} because it refuses this answer: ${detail}.`
+                  : `Codex refuses this ${spelled} answer: ${detail}.`;
+              assert.deepEqual(
+                { kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote },
+                { kind: "deny", blocks: !after && closed, note },
+                `${agent} ${spelled}: the hook ${how} (${name})`,
+              );
+            } else {
+              // Codex fails a hook whose answer the event does not take when onFailure is block; SubagentStart accepts continue: false.
+              const unusableClosed = unusable || (closed && dialect === "codex" && (event !== "SubagentStart" || answers[0] !== "continue: false"));
+              assert.deepEqual(
+                { kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote },
+                { kind: "deny", ...expected("deny", unusableClosed ? [...answers, "unusable output"] : answers, spelled, prints(json, config), entry) },
+                `${agent} ${spelled}: the hook ${how} (${name})`,
+              );
+            }
+            checked += 1;
+          }
         }
       };
 
@@ -479,12 +529,7 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
           }
         }
         if (dialect === "antigravity") continue;
-        // Codex takes no decision beside continue: false but decision: block, and only where the event has a decision.
-        checkDenial(`prints ${answer} and continue: false`, { ...json, continue: false }, dialect !== "codex" ? [answer, "continue: false"]
-          : event === "PreToolUse" ? ["a denial sent with continue: false, stopReason, suppressOutput or updatedInput"]
-          : event === "PermissionRequest" ? ["a denial sent with continue: false, stopReason, suppressOutput, updatedInput, updatedPermissions or interrupt"]
-          : answer === "decision: block" && has("UserPromptSubmit Stop SubagentStop PostToolUse", event) ? [answer, "continue: false"]
-          : ["a denial sent with an unsupported decision"]);
+        checkDenial(`prints ${answer} and continue: false`, { ...json, continue: false }, [answer, "continue: false"], true);
       }
       for (const [answer, runs] of Object.entries(failures)) {
         for (const { how, run, kind } of runs) {
@@ -526,8 +571,6 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
   const onFailureBlock = { onFailure: "block" as const };
   const ignoredFailClosed = { failClosed: true };
   const feedback = { hookSpecificOutput: { additionalContext: "Run the tests first." } };
-  const refused = (event: string) => `Codex's documentation does not say that a denial sent with an unsupported decision blocks ${event}.`;
-  const codexPermUnsupported = "Codex's documentation does not say that a denial sent with continue: false, stopReason, suppressOutput, updatedInput, updatedPermissions or interrupt blocks PermissionRequest.";
   const rows: [HookDialect, string, Run, string?][] = [
     // Claude Code: "On PreToolUse, the tool call stays blocked with or without the field."
     ["claude", "PreToolUse", prints(goes, exit2)],
@@ -568,25 +611,27 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["codex", "PermissionRequest", ran({ exitCode: 2, stderr: " \n" }), "Codex's documentation does not say that exit code 2 without a reason on stderr blocks PermissionRequest."],
     ["codex", "Stop", ran({ exitCode: 2, stdout: "Run the tests first." }), "Codex's documentation does not say that exit code 2 without a reason on stderr blocks Stop."],
     ["codex", "Stop", prints(goes, exit2)],
-    ["codex", "Stop", prints({ decision: "block" }), "Codex's documentation does not say that decision: block without a reason blocks Stop."],
-    ["codex", "UserPromptSubmit", prints({ decision: "block", reason: " " }), "Codex's documentation does not say that decision: block without a reason blocks UserPromptSubmit."],
-    ["codex", "PreToolUse", prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny" } }), "Codex's documentation does not say that permissionDecision: deny without a reason blocks PreToolUse."],
-    ["codex", "PreToolUse", prints({ ...deny("PreToolUse"), stopReason: "Frozen" }), "Codex's documentation does not say that a denial sent with continue: false, stopReason, suppressOutput or updatedInput blocks PreToolUse."],
-    // Codex's published schemas take decision: block or approve on PreToolUse, decision: block on four other events, and
-    // a nested permissionDecision on PreToolUse alone. One field out of place fails the whole answer.
-    ["codex", "PreToolUse", prints({ ...deny("PreToolUse"), decision: "deny" }), refused("PreToolUse")],
+    ["codex", "Stop", prints({ decision: "block" }), 'Codex refuses this Stop answer: reason must be a non-empty string when decision is "block".'],
+    ["codex", "UserPromptSubmit", prints({ decision: "block", reason: " " }), 'Codex refuses this UserPromptSubmit answer: reason must be a non-empty string when decision is "block".'],
+    ["codex", "PreToolUse", prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny" } }), 'Codex refuses this PreToolUse answer: hookSpecificOutput.permissionDecisionReason must be a non-empty string when permissionDecision is "deny".'],
+    ["codex", "PreToolUse", prints({ ...deny("PreToolUse"), stopReason: "Frozen" }), "Codex refuses this PreToolUse answer: stopReason is not supported on PreToolUse."],
+    // Codex's published wire structs use #[serde(deny_unknown_fields)] and reject wrong types or unknown fields on the
+    // whole answer. Decision fields are Option<...> so null is absent only where that event actually has the field.
+    ["codex", "PreToolUse", prints({ ...deny("PreToolUse"), decision: "deny" }), 'Codex refuses this PreToolUse answer: decision must be "approve", "block" or null.'],
     ["codex", "PreToolUse", prints({ ...deny("PreToolUse"), decision: "approve" })],
-    ["codex", "UserPromptSubmit", prints({ ...deny("UserPromptSubmit"), decision: "block", reason }), refused("UserPromptSubmit")],
-    ["codex", "UserPromptSubmit", prints({ decision: "block", reason, permission: "allow" }), refused("UserPromptSubmit")],
-    ["codex", "Stop", prints({ decision: "approve", ...goes }), refused("Stop")],
-    ["codex", "SessionStart", prints({ decision: null, ...goes })],
+    ["codex", "PreToolUse", prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null }, decision: "block", reason })],
+    ["codex", "UserPromptSubmit", prints({ ...deny("UserPromptSubmit"), decision: "block", reason }), "Codex refuses this UserPromptSubmit answer: hookSpecificOutput.permissionDecision is not an accepted field."],
+    ["codex", "UserPromptSubmit", prints({ decision: "block", reason, permission: "allow" }), "Codex refuses this UserPromptSubmit answer: permission is not an accepted field."],
+    ["codex", "UserPromptSubmit", prints({ decision: null, ...goes })],
+    ["codex", "Stop", prints({ decision: "approve", ...goes }), 'Codex refuses this Stop answer: decision must be "block" or null.'],
+    ["codex", "SessionStart", prints({ decision: null, ...goes }), "Codex refuses this SessionStart answer: decision is not an accepted field."],
     // A failed hook blocks when it is set to onFailure: block, while failClosed is ignored in Codex.
-    ["codex", "SessionStart", prints({ decision: "block", ...goes }, onFailureBlock), "Codex blocks SessionStart because it cannot use this answer."],
-    ["codex", "SessionStart", prints({ decision: "block", ...goes }, ignoredFailClosed), refused("SessionStart")],
+    ["codex", "SessionStart", prints({ decision: "block", ...goes }, onFailureBlock), "Codex blocks SessionStart because it refuses this answer: decision is not an accepted field."],
+    ["codex", "SessionStart", prints({ decision: "block", ...goes }, ignoredFailClosed), "Codex refuses this SessionStart answer: decision is not an accepted field."],
     ["codex", "PermissionRequest", ran({ exitCode: 2, ...onFailureBlock }), "Codex blocks PermissionRequest because it cannot use this answer."],
     ["codex", "PermissionRequest", ran({ exitCode: 2, ...ignoredFailClosed }), "Codex's documentation does not say that exit code 2 without a reason on stderr blocks PermissionRequest."],
     // Codex "replaces the tool result" with the hook's feedback, unless the answer has a field this event does not support.
-    ["codex", "PostToolUse", prints({ decision: "block", reason, suppressOutput: true }), "A hook cannot block PostToolUse in Codex, because the tool already ran. It can still withhold the tool's result from the model, but Codex's documentation does not say that a denial sent with suppressOutput or updatedMCPToolOutput does."],
+    ["codex", "PostToolUse", prints({ decision: "block", reason, suppressOutput: true }), "A hook cannot block PostToolUse in Codex, because the tool already ran. It can still withhold the tool's result from the model, but Codex refuses this answer: suppressOutput is not supported on PostToolUse."],
     ["codex", "PostToolUse", ran({ exitCode: 2, ...onFailureBlock }), "A hook cannot block PostToolUse in Codex, because the tool already ran. It can still withhold the tool's result from the model, as Codex does here because it cannot use this answer."],
     ["codex", "PostCompact", ran({ ...exit2, ...onFailureBlock }), "A hook cannot block PostCompact in Codex, because the chat is already compacted. It can still make Codex stop there, as Codex does here because it cannot use this answer."],
     // Copilot: "exit 2 always denies", and an agentStop block needs a nonempty reason.
@@ -607,20 +652,20 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["codex", "PermissionRequest", prints({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny" } } })],
     ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: false, updatedInput: null, updatedPermissions: null }))],
     ["codex", "permission_request", prints(permDeny("PermissionRequest"))],
-    ["codex", "PermissionRequest", prints(permDeny()), "Codex's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
-    ["codex", "PermissionRequest", prints(permDeny(), onFailureBlock), "Codex blocks PermissionRequest because it cannot use this answer."],
-    ["codex", "PermissionRequest", prints(permDeny(), ignoredFailClosed), "Codex's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
-    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true })), codexPermUnsupported],
-    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true }), onFailureBlock), "Codex blocks PermissionRequest because it cannot use this answer."],
-    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true }), ignoredFailClosed), codexPermUnsupported],
-    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { updatedInput: { command: "ls" } })), codexPermUnsupported],
-    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { updatedPermissions: [] })), codexPermUnsupported],
-    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), stopReason: "Frozen" }), codexPermUnsupported],
-    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), suppressOutput: true }), codexPermUnsupported],
-    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), continue: false }), codexPermUnsupported],
-    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), decision: "approve" }), refused("PermissionRequest")],
-    ["codex", "PermissionRequest", prints({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: reason }, permissionDecision: "allow" } }), refused("PermissionRequest")],
-    ["codex", "PreToolUse", prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason, decision: { behavior: "allow" } } }), refused("PreToolUse")],
+    ["codex", "PermissionRequest", prints(permDeny()), "Codex refuses this PermissionRequest answer: hookSpecificOutput.hookEventName is required."],
+    ["codex", "PermissionRequest", prints(permDeny(), onFailureBlock), "Codex blocks PermissionRequest because it refuses this answer: hookSpecificOutput.hookEventName is required."],
+    ["codex", "PermissionRequest", prints(permDeny(), ignoredFailClosed), "Codex refuses this PermissionRequest answer: hookSpecificOutput.hookEventName is required."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true })), "Codex refuses this PermissionRequest answer: hookSpecificOutput.decision.interrupt: true is not supported on PermissionRequest."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true }), onFailureBlock), "Codex blocks PermissionRequest because it refuses this answer: hookSpecificOutput.decision.interrupt: true is not supported on PermissionRequest."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true }), ignoredFailClosed), "Codex refuses this PermissionRequest answer: hookSpecificOutput.decision.interrupt: true is not supported on PermissionRequest."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { updatedInput: { command: "ls" } })), "Codex refuses this PermissionRequest answer: hookSpecificOutput.decision.updatedInput is not supported on PermissionRequest."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { updatedPermissions: [] })), "Codex refuses this PermissionRequest answer: hookSpecificOutput.decision.updatedPermissions is not supported on PermissionRequest."],
+    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), stopReason: "Frozen" }), "Codex refuses this PermissionRequest answer: stopReason is not supported on PermissionRequest."],
+    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), suppressOutput: true }), "Codex refuses this PermissionRequest answer: suppressOutput is not supported on PermissionRequest."],
+    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), continue: false }), "Codex refuses this PermissionRequest answer: continue: false is not supported on PermissionRequest."],
+    ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), decision: "approve" }), "Codex refuses this PermissionRequest answer: decision is not an accepted field."],
+    ["codex", "PermissionRequest", prints({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: reason }, permissionDecision: "allow" } }), "Codex refuses this PermissionRequest answer: hookSpecificOutput.permissionDecision is not an accepted field."],
+    ["codex", "PreToolUse", prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason, decision: { behavior: "allow" } } }), "Codex refuses this PreToolUse answer: hookSpecificOutput.decision is not an accepted field."],
     ["copilot", "permissionRequest", prints({ behavior: "deny", message: reason })],
     ["copilot", "permissionRequest", prints({ behavior: "deny" })],
     ["copilot", "permissionRequest", prints({ behavior: "deny", interrupt: true, message: reason })],
@@ -651,7 +696,7 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
   ];
   for (const [dialect, event, run, note] of rows) {
     const { kind, blocksAction, blockNote } = parseHookVerdict({ dialect, event, ...run });
-    const blocks = !note || / blocks \w+ because it cannot use this answer\.$/.test(note);
+    const blocks = !note || / blocks \w+ because it (?:cannot use|refuses) this answer/.test(note);
     assert.deepEqual({ kind, blocksAction, blockNote }, { kind: "deny", blocksAction: blocks, blockNote: note }, `${dialect} ${event} exits ${run.exitCode} and prints ${run.stdout}`);
   }
   // Grok Build stop additionalContext keeps the agent working on exit 0 and exit 1 while preserving injectedContext.
@@ -2091,4 +2136,532 @@ test("packdeck hooks test and engine read each agent's failure settings, default
   } finally {
     server.close();
   }
+});
+
+// Follow-up from the hook-blocking audit: Codex's hook output structs in codex-rs/hooks/src/schema.rs use
+// #[serde(deny_unknown_fields)] and strict field types, and codex-rs/hooks/src/engine/output_parser.rs rejects
+// unsupported fields on each event.
+// Rule: Test Run and packdeck hooks test read a Codex hook's JSON answer as blocking only when Codex's output schema
+// and rules for that event accept the whole answer (or when a fail-closed hook fails on an event where Codex blocks on
+// failure), and name the offending field whenever a field makes Codex refuse it.
+test("bounded check: Codex exit-0 JSON output schema acceptance across all 14 Codex events, unknown/nested fields, wrong types, required keys, semantic rules, and both failure policies", (t) => {
+  let checked = 0;
+  type CodexSpec = {
+    afterwards?: string;
+    hasDecision?: "pre" | "block";
+    hasHso?: boolean;
+    hsoExtras?: string[];
+    validBlock?: Record<string, unknown>;
+    validAllow: Record<string, unknown>;
+    allNulls: Record<string, unknown>;
+    blocksOnValidBlock: boolean;
+  };
+  const specs: Record<string, CodexSpec> = {
+    PreToolUse: {
+      hasDecision: "pre",
+      hasHso: true,
+      hsoExtras: ["permissionDecision", "permissionDecisionReason", "updatedInput", "additionalContext"],
+      validBlock: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: false,
+        systemMessage: "Heads up",
+        decision: "approve",
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: reason,
+          updatedInput: null,
+          additionalContext: "Audit note",
+        },
+      },
+      validAllow: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: false,
+        systemMessage: "Heads up",
+        hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "Audit note" },
+      },
+      allNulls: { stopReason: null, systemMessage: null, decision: null, reason: null, hookSpecificOutput: null },
+      blocksOnValidBlock: true,
+    },
+    PostToolUse: {
+      afterwards: pages.codex.afterwards!.PostToolUse.still,
+      hasDecision: "block",
+      hasHso: true,
+      hsoExtras: ["additionalContext", "updatedMCPToolOutput"],
+      validBlock: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: false,
+        systemMessage: "Heads up",
+        decision: "block",
+        reason,
+        hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Audit note", updatedMCPToolOutput: null },
+      },
+      validAllow: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: false,
+        systemMessage: null,
+        decision: null,
+        reason: null,
+        hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: null, updatedMCPToolOutput: null },
+      },
+      allNulls: { stopReason: null, systemMessage: null, decision: null, reason: null, hookSpecificOutput: null },
+      blocksOnValidBlock: false,
+    },
+    PermissionRequest: {
+      hasHso: true,
+      hsoExtras: ["decision"],
+      validBlock: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: false,
+        systemMessage: "Heads up",
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: { behavior: "deny", message: reason, interrupt: false, updatedInput: null, updatedPermissions: null },
+        },
+      },
+      validAllow: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: false,
+        systemMessage: "Heads up",
+        hookSpecificOutput: { hookEventName: "PermissionRequest", decision: null },
+      },
+      allNulls: { stopReason: null, systemMessage: null, hookSpecificOutput: null },
+      blocksOnValidBlock: true,
+    },
+    PreCompact: {
+      validBlock: { continue: false, stopReason: "Compaction paused", suppressOutput: true, systemMessage: "Heads up" },
+      validAllow: { continue: true, stopReason: null, suppressOutput: false, systemMessage: "Heads up" },
+      allNulls: { stopReason: null, systemMessage: null },
+      blocksOnValidBlock: true,
+    },
+    PostCompact: {
+      afterwards: pages.codex.afterwards!.PostCompact.still,
+      validBlock: { continue: false, stopReason: "Done after compact", suppressOutput: true, systemMessage: "Heads up" },
+      validAllow: { continue: true, stopReason: null, suppressOutput: false, systemMessage: "Heads up" },
+      allNulls: { stopReason: null, systemMessage: null },
+      blocksOnValidBlock: false,
+    },
+    SessionStart: {
+      hasHso: true,
+      hsoExtras: ["additionalContext"],
+      validBlock: {
+        continue: false,
+        stopReason: "Blocked at startup",
+        suppressOutput: true,
+        systemMessage: "Heads up",
+        hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Welcome" },
+      },
+      validAllow: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: false,
+        systemMessage: "Heads up",
+        hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Welcome" },
+      },
+      allNulls: { stopReason: null, systemMessage: null, hookSpecificOutput: null },
+      blocksOnValidBlock: true,
+    },
+    SubagentStart: {
+      hasHso: true,
+      hsoExtras: ["additionalContext"],
+      validAllow: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: false,
+        systemMessage: "Heads up",
+        hookSpecificOutput: { hookEventName: "SubagentStart", additionalContext: "Child note" },
+      },
+      allNulls: { stopReason: null, systemMessage: null, hookSpecificOutput: null },
+      blocksOnValidBlock: false,
+    },
+    UserPromptSubmit: {
+      hasDecision: "block",
+      hasHso: true,
+      hsoExtras: ["additionalContext"],
+      validBlock: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: true,
+        systemMessage: "Heads up",
+        decision: "block",
+        reason,
+        hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Policy" },
+      },
+      validAllow: {
+        continue: true,
+        stopReason: null,
+        suppressOutput: false,
+        systemMessage: "Heads up",
+        decision: null,
+        reason: "Allowed note",
+        hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Policy" },
+      },
+      allNulls: { stopReason: null, systemMessage: null, decision: null, reason: null, hookSpecificOutput: null },
+      blocksOnValidBlock: true,
+    },
+    Stop: {
+      hasDecision: "block",
+      validBlock: { continue: true, stopReason: null, suppressOutput: true, systemMessage: "Heads up", decision: "block", reason },
+      validAllow: { continue: true, stopReason: null, suppressOutput: false, systemMessage: "Heads up", decision: null, reason: "Finished" },
+      allNulls: { stopReason: null, systemMessage: null, decision: null, reason: null },
+      blocksOnValidBlock: true,
+    },
+    SubagentStop: {
+      hasDecision: "block",
+      validBlock: { continue: true, stopReason: null, suppressOutput: true, systemMessage: "Heads up", decision: "block", reason },
+      validAllow: { continue: true, stopReason: null, suppressOutput: false, systemMessage: "Heads up", decision: null, reason: "Finished" },
+      allNulls: { stopReason: null, systemMessage: null, decision: null, reason: null },
+      blocksOnValidBlock: true,
+    },
+  };
+
+  const expectRefusal = (
+    event: string,
+    stdout: string,
+    detail: (spelled: string) => string,
+    opts: { failOpenHasNote?: boolean; expectedKind?: string } = {},
+  ) => {
+    const failOpenHasNote = opts.failOpenHasNote ?? true;
+    const after = specs[event]?.afterwards;
+    for (const spelled of new Set([event, snakeCase(event)])) {
+      const d = detail(spelled);
+      for (const failClosed of [false, true]) {
+        const verdict = parseHookVerdict({ dialect: "codex", event: spelled, ...ran({ stdout, failClosed }) });
+        if (opts.expectedKind) {
+          assert.equal(verdict.kind, opts.expectedKind, `${spelled} failClosed=${failClosed} ${stdout}`);
+        }
+        let expectedBlocks = false;
+        let expectedNote: string | undefined;
+        if (after) {
+          expectedBlocks = false;
+          if (failClosed) {
+            expectedNote = `A hook cannot block ${spelled} in Codex, ${after}, as Codex does here because it refuses this answer: ${d}.`;
+          } else if (failOpenHasNote) {
+            expectedNote = `A hook cannot block ${spelled} in Codex, ${after}, but Codex refuses this answer: ${d}.`;
+          } else {
+            expectedNote = `A hook cannot block ${spelled} in Codex, ${after}.`;
+          }
+        } else if (failClosed) {
+          expectedBlocks = true;
+          expectedNote = `Codex blocks ${spelled} because it refuses this answer: ${d}.`;
+        } else if (failOpenHasNote) {
+          expectedBlocks = false;
+          expectedNote = `Codex refuses this ${spelled} answer: ${d}.`;
+        } else {
+          expectedBlocks = false;
+          expectedNote = undefined;
+        }
+        assert.deepEqual(
+          { blocks: verdict.blocksAction, note: verdict.blockNote },
+          { blocks: expectedBlocks, note: expectedNote },
+          `Codex ${spelled} (failClosed=${failClosed}): ${stdout}`,
+        );
+        checked += 1;
+      }
+    }
+  };
+
+  for (const [event, spec] of Object.entries(specs)) {
+    for (const spelled of new Set([event, snakeCase(event)])) {
+      for (const failClosed of [false, true]) {
+        if (spec.validBlock) {
+          const v = parseHookVerdict({ dialect: "codex", event: spelled, ...prints(spec.validBlock, { failClosed }) });
+          assert.equal(v.kind, "deny", `${spelled} validBlock`);
+          assert.equal(v.blocksAction, spec.blocksOnValidBlock, `${spelled} validBlock failClosed=${failClosed}`);
+          assert.equal(v.blockNote, spec.afterwards ? `A hook cannot block ${spelled} in Codex, ${spec.afterwards}, as this answer does.` : undefined);
+          checked += 1;
+        }
+        for (const allowObj of [spec.validAllow, spec.allNulls, {}]) {
+          const v = parseHookVerdict({ dialect: "codex", event: spelled, ...prints(allowObj, { failClosed }) });
+          assert.equal(v.blocksAction, false, `${spelled} allow ${JSON.stringify(allowObj)} failClosed=${failClosed}`);
+          assert.equal(v.blockNote, spec.afterwards ? `A hook cannot block ${spelled} in Codex, ${spec.afterwards}.` : undefined);
+          checked += 1;
+        }
+      }
+    }
+
+    const base = spec.validBlock ?? { continue: true };
+    const baseBlocks = Boolean(spec.validBlock);
+    for (const [raw, field] of [
+      [JSON.stringify({ ...base, extra: true }), "extra"],
+      [JSON.stringify({ ...base, toString: 1 }), "toString"],
+      [JSON.stringify({ ...base, constructor: "x" }), "constructor"],
+      [baseBlocks ? `{"__proto__":1,${JSON.stringify(base).slice(1)}` : '{"__proto__":1}', "__proto__"],
+    ] as const) {
+      expectRefusal(event, raw, () => `${field} is not an accepted field`, { failOpenHasNote: baseBlocks });
+    }
+    if (!spec.hasDecision) {
+      expectRefusal(event, JSON.stringify({ ...base, decision: null }), () => "decision is not an accepted field", { failOpenHasNote: baseBlocks });
+      expectRefusal(event, JSON.stringify({ ...base, reason: null }), () => "reason is not an accepted field", { failOpenHasNote: baseBlocks });
+    }
+    if (!spec.hasHso) {
+      expectRefusal(event, JSON.stringify({ ...base, hookSpecificOutput: null }), () => "hookSpecificOutput is not an accepted field", { failOpenHasNote: baseBlocks });
+    }
+
+    const continueBaseHasDenial = Boolean(spec.hasDecision || event === "PermissionRequest");
+    for (const bad of [null, "true", 1, [], {}]) {
+      expectRefusal(event, JSON.stringify({ ...base, continue: bad }), () => "continue must be true or false", { failOpenHasNote: continueBaseHasDenial });
+      expectRefusal(event, JSON.stringify({ ...base, suppressOutput: bad }), () => "suppressOutput must be true or false", { failOpenHasNote: baseBlocks });
+    }
+    for (const bad of [123, true, [], {}]) {
+      expectRefusal(event, JSON.stringify({ ...base, systemMessage: bad }), () => "systemMessage must be a string or null", { failOpenHasNote: baseBlocks });
+      expectRefusal(event, JSON.stringify({ ...base, stopReason: bad }), () => "stopReason must be a string or null", { failOpenHasNote: baseBlocks });
+    }
+    // Non-deny wrong-type JSON blocks under fail-closed while keeping kind "allow".
+    expectRefusal(event, JSON.stringify({ systemMessage: 123 }), () => "systemMessage must be a string or null", { failOpenHasNote: false, expectedKind: "allow" });
+    if (spec.hasDecision) {
+      const decDetail = spec.hasDecision === "pre" ? 'decision must be "approve", "block" or null' : 'decision must be "block" or null';
+      for (const bad of ["BLOCK", "deny", 123, true, {}, ...(spec.hasDecision === "block" ? ["approve"] : [])]) {
+        const failOpenNote = bad === "approve" ? false : (typeof bad === "string" || !spec.afterwards);
+        expectRefusal(event, JSON.stringify({ decision: bad, reason }), () => decDetail, { failOpenHasNote: failOpenNote });
+      }
+      for (const bad of [123, true, [], {}]) {
+        expectRefusal(event, JSON.stringify({ decision: "block", reason: bad }), () => "reason must be a string or null", { failOpenHasNote: true });
+      }
+    }
+
+    if (spec.hasHso) {
+      const hsoBase = event === "PreToolUse" ? { decision: "block", reason } : base;
+      const hsoBlocks = event === "PermissionRequest" ? false : baseBlocks;
+      for (const bad of ["text", 123, true, []]) {
+        expectRefusal(event, JSON.stringify({ ...hsoBase, hookSpecificOutput: bad }), () => "hookSpecificOutput must be an object or null", { failOpenHasNote: hsoBlocks });
+      }
+      expectRefusal(event, JSON.stringify({ ...hsoBase, hookSpecificOutput: {} }), () => "hookSpecificOutput.hookEventName is required", { failOpenHasNote: hsoBlocks });
+      for (const bad of [null, 123, "BogusEvent", "preToolUse"]) {
+        expectRefusal(
+          event,
+          JSON.stringify({ ...hsoBase, hookSpecificOutput: { hookEventName: bad } }),
+          () => `hookSpecificOutput.hookEventName must be "${event}"`,
+          { failOpenHasNote: hsoBlocks },
+        );
+      }
+      const otherEvent = event === "PreToolUse" ? "PostToolUse" : "PreToolUse";
+      const crossPayload = spec.validBlock
+        ? { ...spec.validBlock, hookSpecificOutput: { ...(spec.validBlock.hookSpecificOutput as object ?? {}), hookEventName: otherEvent } }
+        : { hookSpecificOutput: { hookEventName: otherEvent } };
+      expectRefusal(
+        event,
+        JSON.stringify(crossPayload),
+        () => `hookSpecificOutput.hookEventName must be "${event}"`,
+        { failOpenHasNote: Boolean(spec.validBlock) },
+      );
+      for (const unknownSub of ["extra", "constructor", ...(spec.hsoExtras!.includes("updatedInput") ? [] : ["updatedInput"]), ...(spec.hsoExtras!.includes("additionalContext") ? [] : ["additionalContext"])]) {
+        expectRefusal(
+          event,
+          JSON.stringify({ ...hsoBase, hookSpecificOutput: { hookEventName: event, [unknownSub]: "x" } }),
+          () => `hookSpecificOutput.${unknownSub} is not an accepted field`,
+          { failOpenHasNote: hsoBlocks },
+        );
+      }
+      if (spec.hsoExtras!.includes("additionalContext")) {
+        expectRefusal(
+          event,
+          JSON.stringify({ ...hsoBase, hookSpecificOutput: { hookEventName: event, additionalContext: 123 } }),
+          () => "hookSpecificOutput.additionalContext must be a string or null",
+          { failOpenHasNote: hsoBlocks },
+        );
+      }
+    }
+  }
+
+  // Event-specific semantic rules from codex-rs/hooks/src/engine/output_parser.rs.
+  expectRefusal("PreToolUse", JSON.stringify({ continue: false }), (s) => `continue: false is not supported on ${s}`);
+  expectRefusal("PreToolUse", JSON.stringify({ decision: "block", reason, stopReason: "" }), (s) => `stopReason is not supported on ${s}`);
+  expectRefusal("PreToolUse", JSON.stringify({ decision: "block", reason, suppressOutput: true }), (s) => `suppressOutput is not supported on ${s}`);
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "DENY", permissionDecisionReason: reason } }), () => 'hookSpecificOutput.permissionDecision must be "allow", "deny", "ask" or null');
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: 1 } }), () => 'hookSpecificOutput.permissionDecision must be "allow", "deny", "ask" or null');
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: 42 } }), () => "hookSpecificOutput.permissionDecisionReason must be a string or null");
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason, updatedInput: { command: "ls" } } }), () => 'hookSpecificOutput.updatedInput requires hookSpecificOutput.permissionDecision to be "allow"');
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null, updatedInput: { command: "ls" } }, decision: "block", reason }), () => 'hookSpecificOutput.updatedInput requires hookSpecificOutput.permissionDecision to be "allow"');
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }), () => 'hookSpecificOutput.permissionDecision "allow" requires hookSpecificOutput.updatedInput', { failOpenHasNote: false, expectedKind: "allow" });
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: null } }), () => 'hookSpecificOutput.permissionDecision "allow" requires hookSpecificOutput.updatedInput', { failOpenHasNote: false, expectedKind: "allow" });
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }), (s) => `hookSpecificOutput.permissionDecision "ask" is not supported on ${s}`, { failOpenHasNote: false, expectedKind: "ask" });
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "  " } }), () => 'hookSpecificOutput.permissionDecisionReason must be a non-empty string when permissionDecision is "deny"');
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecisionReason: "" }, decision: "block", reason }), () => "hookSpecificOutput.permissionDecisionReason requires hookSpecificOutput.permissionDecision");
+  expectRefusal("PreToolUse", JSON.stringify({ decision: "approve" }), (s) => `decision "approve" is not supported on ${s}`, { failOpenHasNote: false, expectedKind: "allow" });
+  expectRefusal("PreToolUse", JSON.stringify({ decision: "block" }), () => 'reason must be a non-empty string when decision is "block"');
+  expectRefusal("PreToolUse", JSON.stringify({ reason: "" }), () => "reason requires decision", { failOpenHasNote: false, expectedKind: "allow" });
+  // Accepted PreToolUse overrides: nested decision switches off legacy decision/reason checks.
+  for (const failClosed of [false, true]) {
+    const rewriteOverridesLegacy = parseHookVerdict({
+      dialect: "codex",
+      event: "PreToolUse",
+      ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } }, decision: "block", reason }, { failClosed }),
+    });
+    assert.deepEqual({ kind: rewriteOverridesLegacy.kind, blocks: rewriteOverridesLegacy.blocksAction, note: rewriteOverridesLegacy.blockNote }, { kind: "rewrite", blocks: false, note: undefined });
+    const denyIgnoresLegacy = parseHookVerdict({
+      dialect: "codex",
+      event: "PreToolUse",
+      ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason }, decision: "block" }, { failClosed }),
+    });
+    assert.deepEqual({ kind: denyIgnoresLegacy.kind, blocks: denyIgnoresLegacy.blocksAction, note: denyIgnoresLegacy.blockNote }, { kind: "deny", blocks: true, note: undefined });
+    checked += 2;
+  }
+
+  // PermissionRequest schema & reserved field rules (asserting blocksAction/blockNote only on decision objects for sibling compatibility).
+  expectRefusal("PermissionRequest", JSON.stringify({ continue: false }), (s) => `continue: false is not supported on ${s}`);
+  expectRefusal("PermissionRequest", JSON.stringify({ stopReason: "" }), (s) => `stopReason is not supported on ${s}`, { failOpenHasNote: false });
+  expectRefusal("PermissionRequest", JSON.stringify({ suppressOutput: true }), (s) => `suppressOutput is not supported on ${s}`, { failOpenHasNote: false });
+  expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: "deny" } }), () => "hookSpecificOutput.decision must be an object or null");
+  expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: {} } }), () => "hookSpecificOutput.decision.behavior is required");
+  expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "maybe" } } }), () => 'hookSpecificOutput.decision.behavior must be "allow" or "deny"');
+  expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: 123 } } }), () => "hookSpecificOutput.decision.message must be a string or null");
+  expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", interrupt: null } } }), () => "hookSpecificOutput.decision.interrupt must be true or false");
+  expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", extra: 1 } } }), () => "hookSpecificOutput.decision.extra is not an accepted field");
+  expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", updatedInput: {} } } }), (s) => `hookSpecificOutput.decision.updatedInput is not supported on ${s}`);
+  expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", updatedPermissions: {} } } }), (s) => `hookSpecificOutput.decision.updatedPermissions is not supported on ${s}`);
+  expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", interrupt: true } } }), (s) => `hookSpecificOutput.decision.interrupt: true is not supported on ${s}`);
+
+  // PostToolUse semantic rules and continue: false precedence.
+  expectRefusal("PostToolUse", JSON.stringify({ decision: "block", reason, suppressOutput: true }), (s) => `suppressOutput is not supported on ${s}`);
+  expectRefusal("PostToolUse", JSON.stringify({ decision: "block", reason, hookSpecificOutput: { hookEventName: "PostToolUse", updatedMCPToolOutput: {} } }), (s) => `hookSpecificOutput.updatedMCPToolOutput is not supported on ${s}`);
+  expectRefusal("PostToolUse", JSON.stringify({ decision: "block" }), () => 'reason must be a non-empty string when decision is "block"');
+  expectRefusal("PostToolUse", JSON.stringify({ reason: "orphan" }), () => "reason requires decision", { failOpenHasNote: false });
+  for (const failClosed of [false, true]) {
+    const postStop = parseHookVerdict({
+      dialect: "codex",
+      event: "PostToolUse",
+      ...prints({ continue: false, suppressOutput: true, decision: "block", hookSpecificOutput: { hookEventName: "PostToolUse", updatedMCPToolOutput: {} } }, { failClosed }),
+    });
+    assert.deepEqual(
+      { kind: postStop.kind, blocks: postStop.blocksAction, note: postStop.blockNote },
+      { kind: "deny", blocks: false, note: `A hook cannot block PostToolUse in Codex, ${pages.codex.afterwards!.PostToolUse.still}, as this answer does.` },
+    );
+    checked += 1;
+  }
+
+  // UserPromptSubmit, Stop, SubagentStop: continue: false beats missing block reason, while serde unknown fields run first.
+  for (const event of ["UserPromptSubmit", "Stop", "SubagentStop"] as const) {
+    expectRefusal(event, JSON.stringify({ decision: "block" }), () => 'reason must be a non-empty string when decision is "block"');
+    expectRefusal(event, JSON.stringify({ continue: false, extra: 1 }), () => "extra is not an accepted field");
+    for (const failClosed of [false, true]) {
+      const stopWins = parseHookVerdict({ dialect: "codex", event, ...prints({ continue: false, decision: "block" }, { failClosed }) });
+      assert.deepEqual(
+        { kind: stopWins.kind, blocks: stopWins.blocksAction, note: stopWins.blockNote },
+        event === "UserPromptSubmit"
+          ? { kind: "deny", blocks: true, note: undefined }
+          : { kind: "deny", blocks: false, note: `A hook that returns continue: false cannot block ${event} in Codex.` },
+      );
+      checked += 1;
+    }
+  }
+
+  // SubagentStart accepts continue: false without failing, but serde still fails on an extra field beside it.
+  for (const failClosed of [false, true]) {
+    const ignored = parseHookVerdict({ dialect: "codex", event: "SubagentStart", ...prints({ continue: false }, { failClosed }) });
+    assert.deepEqual(
+      { kind: ignored.kind, blocks: ignored.blocksAction, note: ignored.blockNote },
+      { kind: "deny", blocks: false, note: "Codex's documentation does not say that continue: false blocks SubagentStart." },
+    );
+    checked += 1;
+  }
+  expectRefusal("SubagentStart", JSON.stringify({ continue: false, extra: 1 }), () => "extra is not an accepted field");
+
+  // Unblockable Codex events and unknown events never block even with invalid fields and failClosed: true.
+  for (const event of ["Interrupt", "SessionEnd", "PreModelRequest", "PostModelRequest"]) {
+    for (const failClosed of [false, true]) {
+      const v = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason, extra: 1 }, { failClosed }) });
+      assert.deepEqual({ blocks: v.blocksAction, note: v.blockNote }, { blocks: false, note: `A hook cannot block ${event} in Codex.` });
+      checked += 1;
+    }
+  }
+  for (const failClosed of [false, true]) {
+    const v = parseHookVerdict({ dialect: "codex", event: "SomeFutureEvent", ...prints({ decision: "block", reason, extra: 1 }, { failClosed }) });
+    assert.deepEqual({ blocks: v.blocksAction, note: v.blockNote }, { blocks: false, note: "Codex's documentation does not say that a hook can block SomeFutureEvent." });
+    checked += 1;
+  }
+
+  t.diagnostic(`${checked} Codex schema cases`);
+});
+
+test("packdeck hooks test refuses Codex JSON answers with bad fields, names the field, and shows it under a failing guardrail case", (t) => {
+  const root = scratchFolder(t, "packdeck-codex-schema-cli-");
+  const homes = { ...defaultHomes(root), grokSystem: path.join(root, "etc-grok") };
+  const writeHook = (name: string, source: string, extra: Record<string, unknown> = {}) => {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, source);
+    return { hooks: [{ type: "command", command: `"${process.execPath}" "${file}"`, ...extra }] };
+  };
+  const jsonHook = (name: string, payload: object, extra: Record<string, unknown> = {}) =>
+    writeHook(name, `console.log(${JSON.stringify(JSON.stringify(payload))});\n`, extra);
+
+  const guardByCmd = writeHook(
+    "guard-by-cmd.mjs",
+    `import fs from "node:fs";
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const cmd = input?.tool_input?.command ?? "";
+console.log(JSON.stringify(cmd.includes("typo")
+  ? { decision: "block", reason: "Force push is frozen.", extraField: true }
+  : { decision: "block", reason: "Force push is frozen." }));
+`,
+  );
+
+  fs.mkdirSync(homes.codex, { recursive: true });
+  fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [
+        { matcher: "Bash", ...jsonHook("unknown-top.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason }, extra: true }) },
+        { matcher: "Bash", ...jsonHook("unknown-nested.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason, note: "bad" } }) },
+        { matcher: "Bash", ...jsonHook("wrong-type.mjs", { decision: "block", reason, systemMessage: 123 }) },
+        { matcher: "Bash", ...jsonHook("fail-closed-wrong-type.mjs", { systemMessage: 123 }, { failClosed: true }) },
+        { matcher: "Bash", ...jsonHook("valid-deny.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }) },
+        { matcher: "Bash", ...guardByCmd },
+      ],
+      SessionStart: [
+        jsonHook("session-decision-null.mjs", { decision: null, continue: false, stopReason: "Blocked." }),
+      ],
+    },
+  }));
+
+  const env = { ...fileOnlyEnv(root), PACKDECK_GROK_SYSTEM_DIR: path.join(root, "etc-grok") };
+  const packdeck = (...args: string[]) => {
+    const exec = spawnSync(process.execPath, [path.resolve("src/bin.js"), "hooks", ...args], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+    assert.ifError(exec.error);
+    assert.equal(exec.status, 0, exec.stderr || exec.stdout);
+    return exec.stdout;
+  };
+  const installed: { id: string; command: string }[] = JSON.parse(packdeck("list", "--json"));
+  const hook = (script: string) => installed.find((each) => each.command.includes(script))!.id;
+  const run = (id: string, ...args: string[]) => packdeck("test", id, ...args, "--run", "--preview-hash", JSON.parse(packdeck("test", id, ...args, "--json")).previewHash);
+  const lines = (output: string) => output.split("\n").filter((line) => /^(Verdict|Blocking):/.test(line));
+
+  assert.deepEqual(lines(run(hook("unknown-top.mjs"))), [
+    "Verdict:  deny (does not block)",
+    "Blocking: Codex refuses this PreToolUse answer: extra is not an accepted field.",
+  ]);
+  assert.deepEqual(lines(run(hook("unknown-nested.mjs"))), [
+    "Verdict:  deny (does not block)",
+    "Blocking: Codex refuses this PreToolUse answer: hookSpecificOutput.note is not an accepted field.",
+  ]);
+  assert.deepEqual(lines(run(hook("wrong-type.mjs"))), [
+    "Verdict:  deny (does not block)",
+    "Blocking: Codex refuses this PreToolUse answer: systemMessage must be a string or null.",
+  ]);
+  assert.deepEqual(lines(run(hook("fail-closed-wrong-type.mjs"))), [
+    "Verdict:  allow (blocks action)",
+    "Blocking: Codex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null.",
+  ]);
+  assert.deepEqual(lines(run(hook("valid-deny.mjs"))), [
+    "Verdict:  deny (blocks action)",
+  ]);
+  assert.deepEqual(lines(run(hook("session-decision-null.mjs"))), [
+    "Verdict:  deny (does not block)",
+    "Blocking: Codex refuses this SessionStart answer: decision is not an accepted field.",
+  ]);
+
+  const guardId = hook("guard-by-cmd.mjs");
+  packdeck("test", guardId, "--stdin", JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git push --force" } }), "--save-case", "Clean denial", "--expect", "deny");
+  packdeck("test", guardId, "--stdin", JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git push --force --typo" } }), "--save-case", "Unknown-field denial", "--expect", "deny");
+  assert.equal(run(guardId, "--verify"), [
+    "PASS  Clean denial: expected deny, observed deny",
+    "PASS  Unknown-field denial: expected deny, observed deny",
+    "      Codex refuses this PreToolUse answer: extraField is not an accepted field.",
+    "",
+  ].join("\n"));
 });

@@ -90,10 +90,10 @@ function verdictStyle({ kind, blocksAction }: HookTestResult["verdict"]): {
   label: string
 } {
   switch (kind) {
-    case "allow": return { variant: "success", label: "Allow" }
+    case "allow": return blocksAction ? { variant: "destructive", label: "Allow · blocks action" } : { variant: "success", label: "Allow" }
     case "deny": return blocksAction ? { variant: "destructive", label: "Deny · blocks action" } : { variant: "warning", label: "Deny · does not block" }
-    case "ask": return { variant: "warning", label: "Ask" }
-    case "rewrite": return { variant: "brand", label: "Rewrite" }
+    case "ask": return blocksAction ? { variant: "destructive", label: "Ask · blocks action" } : { variant: "warning", label: "Ask" }
+    case "rewrite": return blocksAction ? { variant: "destructive", label: "Rewrite · blocks action" } : { variant: "brand", label: "Rewrite" }
     case "inject": return blocksAction ? { variant: "destructive", label: "Inject · blocks action" } : { variant: "brand", label: "Inject" }
     case "dry-run": return { variant: "secondary", label: "Dry run" }
     case "fail-open": return { variant: "warning", label: "Fail open" }

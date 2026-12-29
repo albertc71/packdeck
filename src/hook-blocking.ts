@@ -110,10 +110,6 @@ type BlockingAnswer =
   | "permissionDecision: deny outside hookSpecificOutput"
   | "decision.behavior: deny without a matching hookEventName"
   | "decision: block without a reason"
-  | "a denial sent with an unsupported decision"
-  | "a denial sent with continue: false, stopReason, suppressOutput or updatedInput"
-  | "a denial sent with continue: false, stopReason, suppressOutput, updatedInput, updatedPermissions or interrupt"
-  | "a denial sent with suppressOutput or updatedMCPToolOutput"
   | "this decision";
 
 // Failures an agent lets block when configured to fail closed, or by default on events listed in DEFAULT_FAILED.
@@ -468,36 +464,175 @@ export function codexPreToolUseUsesNested(nested: Record<string, unknown>): bool
   return nested.permissionDecision != null || nested.permissionDecisionReason != null || nested.updatedInput != null;
 }
 
-// Codex refuses a whole answer over one decision field or value that the event does not take, even when the rest of the
-// answer would block.
-function codexRefusedField(event: string, rule: Documented[], json: Record<string, unknown>, nested: Record<string, unknown>): string | null {
-  const decisions: unknown[] = [null, undefined, ...(rule.includes("decision: block") ? ["block"] : []), ...(event === "PreToolUse" ? ["approve"] : [])];
-  if (json.permissionDecision != null) return "permissionDecision";
-  if (event !== "PreToolUse" && nested.permissionDecision != null) return "permissionDecision";
-  if (event !== "PermissionRequest" && nested.decision != null) return "hookSpecificOutput.decision";
-  if (json.permission != null) return "permission";
-  if (json.terminationBehavior != null) return "terminationBehavior";
-  if (isRecord(json.hookSpecificOutput) && nested.hookEventName !== event) return "hookEventName";
-  if (!decisions.includes(json.decision)) {
-    return typeof json.decision === "string" ? `decision: "${json.decision}"` : "decision";
-  }
-  return null;
+type CodexTopField = "bool" | "string?" | "hso" | "pre-decision" | "block-decision";
+type CodexHsoField = "string?" | "any" | "pre-perm" | "perm-decision";
+interface CodexEventSchema {
+  top: Record<string, CodexTopField>;
+  hso?: Record<string, CodexHsoField>;
 }
 
-function codexRefuses(event: string, rule: Documented[], json: Record<string, unknown>, nested: Record<string, unknown>): boolean {
-  return codexRefusedField(event, rule, json, nested) !== null;
+// Flattened into every Codex output wire struct in codex-rs/hooks/src/schema.rs except Interrupt.
+// continue and suppressOutput are plain Rust bools with #[serde(default)], so serde rejects JSON null.
+const CODEX_UNIVERSAL: Record<string, CodexTopField> = {
+  continue: "bool",
+  stopReason: "string?",
+  suppressOutput: "bool",
+  systemMessage: "string?",
+};
+
+// Every Codex output struct in codex-rs/hooks/src/schema.rs that uses #[serde(deny_unknown_fields)] and can block or
+// act after an event. Interrupt, SessionEnd, PreModelRequest and PostModelRequest are already unblockable.
+const CODEX_OUTPUT_SCHEMA: Record<string, CodexEventSchema> = {
+  PreToolUse: {
+    top: { ...CODEX_UNIVERSAL, decision: "pre-decision", reason: "string?", hookSpecificOutput: "hso" },
+    hso: { permissionDecision: "pre-perm", permissionDecisionReason: "string?", updatedInput: "any", additionalContext: "string?" },
+  },
+  PostToolUse: {
+    top: { ...CODEX_UNIVERSAL, decision: "block-decision", reason: "string?", hookSpecificOutput: "hso" },
+    hso: { additionalContext: "string?", updatedMCPToolOutput: "any" },
+  },
+  PermissionRequest: {
+    top: { ...CODEX_UNIVERSAL, hookSpecificOutput: "hso" },
+    hso: { decision: "perm-decision" },
+  },
+  PreCompact: { top: CODEX_UNIVERSAL },
+  PostCompact: { top: CODEX_UNIVERSAL },
+  SessionStart: {
+    top: { ...CODEX_UNIVERSAL, hookSpecificOutput: "hso" },
+    hso: { additionalContext: "string?" },
+  },
+  SubagentStart: {
+    top: { ...CODEX_UNIVERSAL, hookSpecificOutput: "hso" },
+    hso: { additionalContext: "string?" },
+  },
+  UserPromptSubmit: {
+    top: { ...CODEX_UNIVERSAL, decision: "block-decision", reason: "string?", hookSpecificOutput: "hso" },
+    hso: { additionalContext: "string?" },
+  },
+  Stop: { top: { ...CODEX_UNIVERSAL, decision: "block-decision", reason: "string?" } },
+  SubagentStop: { top: { ...CODEX_UNIVERSAL, decision: "block-decision", reason: "string?" } },
+};
+
+const isNullableString = (value: unknown) => value === null || typeof value === "string";
+const isNonBlankString = (value: unknown) => typeof value === "string" && value.trim() !== "";
+
+// Checks a Codex hook's exit-0 JSON object in Codex's own order: serde wire deserialization and published per-event
+// output schemas (schema.rs / generated/*.command.output.schema.json) before event-specific semantic checks
+// (output_parser.rs), naming the field that makes Codex refuse the answer.
+function codexJsonRefusal(event: string, spelled: string, json: Record<string, unknown>): string | null {
+  const schema = CODEX_OUTPUT_SCHEMA[event];
+  if (!schema) return null;
+
+  for (const key of Object.keys(json)) {
+    if (!Object.hasOwn(schema.top, key)) return `${key} is not an accepted field`;
+    const value = json[key];
+    const kind = schema.top[key];
+    if (kind === "bool" && typeof value !== "boolean") return `${key} must be true or false`;
+    if (kind === "string?" && !isNullableString(value)) return `${key} must be a string or null`;
+    if (kind === "pre-decision" && value !== null && value !== "approve" && value !== "block") {
+      return `${key} must be "approve", "block" or null`;
+    }
+    if (kind === "block-decision" && value !== null && value !== "block") {
+      return `${key} must be "block" or null`;
+    }
+    if (kind === "hso" && value !== null) {
+      if (!isRecord(value)) return "hookSpecificOutput must be an object or null";
+      const hsoFields = schema.hso!;
+      for (const sub of Object.keys(value)) {
+        const subVal = value[sub];
+        if (sub === "hookEventName") {
+          if (subVal !== event) return `hookSpecificOutput.hookEventName must be "${event}"`;
+          continue;
+        }
+        if (!Object.hasOwn(hsoFields, sub)) return `hookSpecificOutput.${sub} is not an accepted field`;
+        const subKind = hsoFields[sub];
+        if (subKind === "string?" && !isNullableString(subVal)) return `hookSpecificOutput.${sub} must be a string or null`;
+        if (subKind === "pre-perm" && subVal !== null && subVal !== "allow" && subVal !== "deny" && subVal !== "ask") {
+          return 'hookSpecificOutput.permissionDecision must be "allow", "deny", "ask" or null';
+        }
+        if (subKind === "perm-decision" && subVal !== null) {
+          if (!isRecord(subVal)) return "hookSpecificOutput.decision must be an object or null";
+          for (const dk of Object.keys(subVal)) {
+            const dv = subVal[dk];
+            if (dk === "behavior") {
+              if (dv !== "allow" && dv !== "deny") return 'hookSpecificOutput.decision.behavior must be "allow" or "deny"';
+            } else if (dk === "message") {
+              if (!isNullableString(dv)) return "hookSpecificOutput.decision.message must be a string or null";
+            } else if (dk === "interrupt") {
+              if (typeof dv !== "boolean") return "hookSpecificOutput.decision.interrupt must be true or false";
+            } else if (dk !== "updatedInput" && dk !== "updatedPermissions") {
+              return `hookSpecificOutput.decision.${dk} is not an accepted field`;
+            }
+          }
+          if (!Object.hasOwn(subVal, "behavior")) return "hookSpecificOutput.decision.behavior is required";
+        }
+      }
+      if (!Object.hasOwn(value, "hookEventName")) return "hookSpecificOutput.hookEventName is required";
+    }
+  }
+
+  const hso = isRecord(json.hookSpecificOutput) ? json.hookSpecificOutput : null;
+  if (event === "PreToolUse") {
+    if (json.continue === false) return `continue: false is not supported on ${spelled}`;
+    if (json.stopReason != null) return `stopReason is not supported on ${spelled}`;
+    if (json.suppressOutput === true) return `suppressOutput is not supported on ${spelled}`;
+    // Mirrors output_parser::parse_pre_tool_use: any non-null hookSpecificOutput decision field switches off legacy
+    // decision/reason validation and evaluates only hookSpecificOutput.
+    const useHso = Boolean(hso && codexPreToolUseUsesNested(hso));
+    if (useHso) {
+      if (hso!.updatedInput != null && hso!.permissionDecision !== "allow") {
+        return 'hookSpecificOutput.updatedInput requires hookSpecificOutput.permissionDecision to be "allow"';
+      }
+      if (hso!.permissionDecision === "allow" && hso!.updatedInput == null) {
+        return 'hookSpecificOutput.permissionDecision "allow" requires hookSpecificOutput.updatedInput';
+      }
+      if (hso!.permissionDecision === "ask") {
+        return `hookSpecificOutput.permissionDecision "ask" is not supported on ${spelled}`;
+      }
+      if (hso!.permissionDecision === "deny" && !isNonBlankString(hso!.permissionDecisionReason)) {
+        return 'hookSpecificOutput.permissionDecisionReason must be a non-empty string when permissionDecision is "deny"';
+      }
+      if (hso!.permissionDecision == null && hso!.permissionDecisionReason != null) {
+        return "hookSpecificOutput.permissionDecisionReason requires hookSpecificOutput.permissionDecision";
+      }
+    } else {
+      if (json.decision === "approve") return `decision "approve" is not supported on ${spelled}`;
+      if (json.decision === "block" && !isNonBlankString(json.reason)) {
+        return 'reason must be a non-empty string when decision is "block"';
+      }
+      if (json.decision == null && json.reason != null) return "reason requires decision";
+    }
+  } else if (event === "PermissionRequest") {
+    if (json.continue === false) return `continue: false is not supported on ${spelled}`;
+    if (json.stopReason != null) return `stopReason is not supported on ${spelled}`;
+    if (json.suppressOutput === true) return `suppressOutput is not supported on ${spelled}`;
+    const dec = hso && isRecord(hso.decision) ? hso.decision : null;
+    if (dec) {
+      if (dec.updatedInput != null) return `hookSpecificOutput.decision.updatedInput is not supported on ${spelled}`;
+      if (dec.updatedPermissions != null) return `hookSpecificOutput.decision.updatedPermissions is not supported on ${spelled}`;
+      if (dec.interrupt === true) return `hookSpecificOutput.decision.interrupt: true is not supported on ${spelled}`;
+    }
+  } else if (event === "PostToolUse") {
+    // PostToolUse checks continue: false before suppressOutput, updatedMCPToolOutput and block-reason errors.
+    if (json.continue !== false) {
+      if (json.suppressOutput === true) return `suppressOutput is not supported on ${spelled}`;
+      if (hso && hso.updatedMCPToolOutput != null) return `hookSpecificOutput.updatedMCPToolOutput is not supported on ${spelled}`;
+      if (json.decision === "block" && !isNonBlankString(json.reason)) {
+        return 'reason must be a non-empty string when decision is "block"';
+      }
+      if (json.decision == null && json.reason != null) return "reason requires decision";
+    }
+  } else if (event === "UserPromptSubmit" || event === "Stop" || event === "SubagentStop") {
+    if (json.continue !== false && json.decision === "block" && !isNonBlankString(json.reason)) {
+      return 'reason must be a non-empty string when decision is "block"';
+    }
+  }
+
+  return null;
 }
 
 export function codexRejectsResponse(event: string, json: Record<string, unknown>): string | null {
-  const docEvent = documentedEvent("codex", event);
-  const rule = BLOCKING.codex.get(normalizeHookEvent(event))?.rule ?? [];
-  const nested = isRecord(json.hookSpecificOutput) ? json.hookSpecificOutput : {};
-  const refused = codexRefusedField(docEvent, rule, json, nested);
-  if (refused) return `Codex ${docEvent} does not support ${refused}`;
-  if (docEvent !== "PreToolUse" && (nested.updatedInput != null || json.updatedInput != null || json.updated_input != null)) {
-    return `Codex ${docEvent} does not support updatedInput`;
-  }
-  return null;
+  return codexJsonRefusal(documentedEvent("codex", event), event, json);
 }
 
 // Every answer in the JSON a hook printed, matched exactly as the agents spell them.
@@ -532,19 +667,6 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
     if (json.decision === "continue") answers.push("decision: continue");
   }
   if (json.terminationBehavior === "terminate") answers.push("terminationBehavior: terminate");
-  if (dialect === "codex" && answers.length) {
-    // Codex fails a hook that sends one of these, and goes on as if it had not answered.
-    if (event === "PreToolUse" && (json.continue === false || json.stopReason != null || json.suppressOutput === true || nested.updatedInput != null)) {
-      return ["a denial sent with continue: false, stopReason, suppressOutput or updatedInput"];
-    }
-    if (event === "PermissionRequest" && (json.continue === false || json.stopReason != null || json.suppressOutput === true
-      || nestedDecision?.updatedInput != null || nestedDecision?.updatedPermissions != null || nestedDecision?.interrupt === true)) {
-      return ["a denial sent with continue: false, stopReason, suppressOutput, updatedInput, updatedPermissions or interrupt"];
-    }
-    if (event === "PostToolUse" && json.continue !== false && (json.suppressOutput === true || nested.updatedMCPToolOutput != null)) {
-      return ["a denial sent with suppressOutput or updatedMCPToolOutput"];
-    }
-  }
   if (dialect === "claude" && (
     answers.includes("permissionDecision: deny without a matching hookEventName")
     || answers.includes("decision.behavior: deny without a matching hookEventName")
@@ -556,9 +678,6 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
     (dialect === "grok" && [undefined, null, "approve", "block"].includes(json.decision as string))
     || (dialect === "claude" && (event === "Stop" || event === "SubagentStop") && named && [undefined, null, "block"].includes(json.decision as string))
   )) answers.push("additionalContext");
-  // A lone answer that the event does not take is named itself.
-  const sibling = answers.length > 1 || answers[0] === "continue: false" || rule.includes(answers[0]);
-  if (dialect === "codex" && sibling && codexRefuses(event, rule, json, nested)) return ["a denial sent with an unsupported decision"];
   return answers.length ? answers : ["this decision"];
 }
 
@@ -655,10 +774,25 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
         : `${note}.`,
     };
   }
-  const answers = verdict.blocksAction ? blockingAnswers({ ...outcome, event: documentedEvent(dialect, event) }, rule ?? [], verdict) : [];
+  const documented = documentedEvent(dialect, event);
+  const afterwards = rule?.find((answer) => answer === AFTER_TOOL || answer === AFTER_COMPACTING);
+  if (dialect === "codex" && rule && outcome.exitCode === 0 && !outcome.timedOut && !outcome.outputLimitExceeded && !outcome.startError && verdict.parsedJson) {
+    const detail = codexJsonRefusal(documented, event, verdict.parsedJson);
+    if (detail) {
+      const failBlocks = Boolean(outcome.failClosed && rule.includes("unusable output"));
+      if (afterwards) {
+        if (failBlocks) return { blocks: false, note: `${cannot}, ${afterwards}, as ${agent} does here because it refuses this answer: ${detail}.` };
+        if (verdict.blocksAction) return { blocks: false, note: `${cannot}, ${afterwards}, but ${agent} refuses this answer: ${detail}.` };
+        return { blocks: false, note: `${cannot}, ${afterwards}.` };
+      }
+      if (failBlocks) return { blocks: true, note: `${agent} blocks ${event} because it refuses this answer: ${detail}.` };
+      if (verdict.blocksAction || verdict.kind === "invalid-json") return { blocks: false, note: `${agent} refuses this ${event} answer: ${detail}.` };
+      return { blocks: false };
+    }
+  }
+  const answers = verdict.blocksAction ? blockingAnswers({ ...outcome, event: documented }, rule ?? [], verdict) : [];
   const accepted = answers.filter((answer) => rule?.includes(answer));
   const unusable = verdict.kind === "deny" && accepted.length > 0 && accepted.every((answer) => answer === "unusable output");
-  const afterwards = rule?.find((answer) => answer === AFTER_TOOL || answer === AFTER_COMPACTING);
   if (afterwards) {
     const does = !answers.length ? "" : unusable ? `, as ${agent} does here because it cannot use this answer`
       : accepted.length ? ", as this answer does" : `, but ${agent}'s documentation does not say that ${answers[0]} does`;
