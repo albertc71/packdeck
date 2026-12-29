@@ -521,35 +521,60 @@ const CODEX_OUTPUT_SCHEMA: Record<string, CodexEventSchema> = {
   Interrupt: { top: { systemMessage: "string?" } },
 };
 
-// JS JSON.parse accepts lone UTF-16 surrogates (such as \ud800), which Rust serde_json::from_str rejects as invalid UTF-8.
-function hasLoneSurrogate(text: string): boolean {
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
-      else return true;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function valueHasLoneSurrogate(value: unknown): boolean {
-  if (typeof value === "string") return hasLoneSurrogate(value);
-  if (Array.isArray(value)) return value.some(valueHasLoneSurrogate);
-  if (isRecord(value)) {
-    return Object.entries(value).some(([k, v]) => hasLoneSurrogate(k) || valueHasLoneSurrogate(v));
-  }
-  return false;
-}
+// serde_json::from_str rejects lone UTF-16 surrogates as invalid UTF-8 and enforces a 128-level container recursion
+// limit (root object = depth 1, so up to 127 nested JSON containers succeed and depth 128 fails).
+const CODEX_MAX_JSON_DEPTH = 127;
 
 function nullableStringRefusal(field: string, value: unknown): string | null {
   if (value === null) return null;
   if (typeof value !== "string") return `${field} must be a string or null`;
-  if (hasLoneSurrogate(value)) return `${field} must be valid Unicode`;
+  if (!value.isWellFormed()) return `${field} must be valid Unicode`;
   return null;
+}
+
+// Iterative bounded walk over arbitrary JSON values so deeply nested subtrees never overflow the JS call stack and fail
+// at Codex's serde_json nesting limit with the containing field name.
+function codexValueRefusal(field: string, root: unknown, parentDepth: number): string | null {
+  const stack: Array<[unknown, number]> = [[root, parentDepth]];
+  while (stack.length > 0) {
+    const [value, depth] = stack.pop()!;
+    if (typeof value === "string") {
+      if (!value.isWellFormed()) return `${field} must be valid Unicode`;
+      continue;
+    }
+    if (Array.isArray(value)) {
+      const nextDepth = depth + 1;
+      if (nextDepth > CODEX_MAX_JSON_DEPTH) return `${field} exceeds Codex's JSON nesting limit`;
+      for (let i = value.length - 1; i >= 0; i -= 1) stack.push([value[i], nextDepth]);
+      continue;
+    }
+    if (isRecord(value)) {
+      const nextDepth = depth + 1;
+      if (nextDepth > CODEX_MAX_JSON_DEPTH) return `${field} exceeds Codex's JSON nesting limit`;
+      for (const [k, v] of Object.entries(value)) {
+        if (!k.isWellFormed()) return `${field} must be valid Unicode`;
+        stack.push([v, nextDepth]);
+      }
+    }
+  }
+  return null;
+}
+
+function exceedsJsonDepth(root: unknown, maxDepth: number): boolean {
+  const stack: Array<[unknown, number]> = [[root, 0]];
+  while (stack.length > 0) {
+    const [value, depth] = stack.pop()!;
+    if (Array.isArray(value)) {
+      const nextDepth = depth + 1;
+      if (nextDepth > maxDepth) return true;
+      for (let i = value.length - 1; i >= 0; i -= 1) stack.push([value[i], nextDepth]);
+    } else if (isRecord(value)) {
+      const nextDepth = depth + 1;
+      if (nextDepth > maxDepth) return true;
+      for (const v of Object.values(value)) stack.push([v, nextDepth]);
+    }
+  }
+  return false;
 }
 
 // Rust str::trim uses Unicode White_Space (so U+0085 NEL is blank and U+FEFF BOM is not, opposite to JS String.trim).
@@ -566,7 +591,7 @@ const formatFieldSegment = (key: string) =>
 // Checks a Codex hook's exit-0 JSON object in Codex's own order: serde wire deserialization (schema.rs) before
 // event-specific semantic checks (output_parser.rs), naming the field that makes Codex refuse the answer.
 export function codexJsonRefusal(event: string, spelled: string, json: Record<string, unknown>): string | null {
-  const schema = CODEX_OUTPUT_SCHEMA[event];
+  const schema = Object.hasOwn(CODEX_OUTPUT_SCHEMA, event) ? CODEX_OUTPUT_SCHEMA[event] : undefined;
   if (!schema) return null;
 
   for (const key of Object.keys(json)) {
@@ -601,7 +626,10 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
           const err = nullableStringRefusal(`hookSpecificOutput.${sub}`, subVal);
           if (err) return err;
         }
-        if (subKind === "any" && valueHasLoneSurrogate(subVal)) return `hookSpecificOutput.${sub} must be valid Unicode`;
+        if (subKind === "any") {
+          const err = codexValueRefusal(`hookSpecificOutput.${sub}`, subVal, 2);
+          if (err) return err;
+        }
         if (subKind === "pre-perm" && subVal !== null && subVal !== "allow" && subVal !== "deny" && subVal !== "ask") {
           return 'hookSpecificOutput.permissionDecision must be "allow", "deny", "ask" or null';
         }
@@ -617,7 +645,8 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
             } else if (dk === "interrupt") {
               if (typeof dv !== "boolean") return "hookSpecificOutput.decision.interrupt must be true or false";
             } else if (dk === "updatedInput" || dk === "updatedPermissions") {
-              if (valueHasLoneSurrogate(dv)) return `hookSpecificOutput.decision.${dk} must be valid Unicode`;
+              const err = codexValueRefusal(`hookSpecificOutput.decision.${dk}`, dv, 3);
+              if (err) return err;
             } else {
               return `hookSpecificOutput.decision.${formatFieldSegment(dk)} is not an accepted field`;
             }
@@ -819,7 +848,7 @@ function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parse
 // Whether the agent documents that this hook's answer blocks the event, and the sentence to show when the badge alone
 // would mislead: an unblockable, background command, or post-action event, a non-blocking denial, a refused Codex
 // answer, or a fail-closed hook that blocks only because the agent cannot use its answer.
-export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string; failedClosed?: boolean } {
+export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string; failedClosed?: boolean; dropParsed?: boolean } {
   const { dialect, event } = outcome;
   const agent = agentName(dialect);
   const cannot = `A hook cannot block ${event} in ${agent}`;
@@ -830,7 +859,10 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
   if (rule?.length === 0) {
     if (codexExitZero) {
       const detail = codexJsonRefusal(documented, event, verdict.parsedJson!);
-      if (detail) return { blocks: false, note: `${cannot}. ${agent} refuses this answer: ${detail}.` };
+      if (detail) {
+        const dropParsed = exceedsJsonDepth(verdict.parsedJson!, CODEX_MAX_JSON_DEPTH);
+        return { blocks: false, note: `${cannot}. ${agent} refuses this answer: ${detail}.`, ...(dropParsed ? { dropParsed } : {}) };
+      }
     }
     return { blocks: false, note: `${cannot}.` };
   }
@@ -852,13 +884,15 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
     const detail = codexJsonRefusal(documented, event, verdict.parsedJson!);
     if (detail) {
       const failBlocks = Boolean(outcome.failClosed && rule.includes("unusable output"));
+      const dropParsed = exceedsJsonDepth(verdict.parsedJson!, CODEX_MAX_JSON_DEPTH);
+      const drop = dropParsed ? { dropParsed } : {};
       if (afterwards) {
-        if (failBlocks) return { blocks: false, failedClosed: true, note: `${cannot}, ${afterwards}, as ${agent} does here because it refuses this answer: ${detail}.` };
-        if (verdict.blocksAction) return { blocks: false, note: `${cannot}, ${afterwards}, but ${agent} refuses this answer: ${detail}.` };
-        return { blocks: false, note: `${cannot}, ${afterwards}. ${agent} refuses this answer: ${detail}.` };
+        if (failBlocks) return { blocks: false, failedClosed: true, ...drop, note: `${cannot}, ${afterwards}, as ${agent} does here because it refuses this answer: ${detail}.` };
+        if (verdict.blocksAction) return { blocks: false, ...drop, note: `${cannot}, ${afterwards}, but ${agent} refuses this answer: ${detail}.` };
+        return { blocks: false, ...drop, note: `${cannot}, ${afterwards}. ${agent} refuses this answer: ${detail}.` };
       }
-      if (failBlocks) return { blocks: true, failedClosed: true, note: `${agent} blocks ${event} because it refuses this answer: ${detail}.` };
-      return { blocks: false, note: `${agent} refuses this ${event} answer: ${detail}.` };
+      if (failBlocks) return { blocks: true, failedClosed: true, ...drop, note: `${agent} blocks ${event} because it refuses this answer: ${detail}.` };
+      return { blocks: false, ...drop, note: `${agent} refuses this ${event} answer: ${detail}.` };
     }
   }
   const answers = verdict.blocksAction ? blockingAnswers({ ...outcome, event: documented }, rule ?? [], verdict) : [];

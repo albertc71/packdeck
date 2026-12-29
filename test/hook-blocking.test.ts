@@ -2164,7 +2164,7 @@ test("packdeck hooks test and engine read each agent's failure settings, default
 // Rule: Test Run and packdeck hooks test read a Codex hook's JSON answer as blocking only when Codex's output schema
 // and rules for that event accept the whole answer (or when a fail-closed hook fails on an event where Codex blocks on
 // failure), and name the offending field whenever a field makes Codex refuse it.
-test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-modeled Codex events in canonical and snake_case under both failure policies varying one field at a time across fixed wrong-value lists per type plus required-key, lone-surrogate, Unicode White_Space, quoted unknown-key, and output_parser.rs rules; 11-name HookEventNameWire sweep on PreToolUse and PermissionRequest under both policies; 1 canonical invalid example on each of 3 unmodeled unblockable events and 1 unknown event)", (t) => {
+test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-modeled Codex events in canonical and snake_case under both failure policies varying one field at a time across fixed wrong-value lists per type plus required-key, lone-surrogate, Unicode White_Space, quoted unknown-key, deep-nesting boundary, and output_parser.rs rules; 11-name HookEventNameWire sweep on PreToolUse and PermissionRequest under both policies; 1 canonical invalid example on each of 3 unmodeled unblockable events and 4 unknown or inherited-name events; plus 2 exit-code-2 stderr checks)", (t) => {
   let checked = 0;
   const BAD_BOOLS: unknown[] = [null, "true", 1, [], {}];
   const BAD_NULLABLE_STRINGS: unknown[] = [123, true, [], {}];
@@ -2776,7 +2776,128 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
   }
   expectRefusal("SubagentStart", JSON.stringify({ continue: false, extra: 1 }), () => "extra is not an accepted field", "deny");
 
-  // Unmodeled unblockable Codex events and unknown events never block even with invalid fields and failClosed: true.
+  // Deeply nested JSON values (Codex serde_json recursion limit = 127 containers) never overflow the call stack or
+  // forward unserializable subtrees through structuredClone.
+  const nestedArrays = (depth: number) => `${"[".repeat(depth)}${"]".repeat(depth)}`;
+  for (const failClosed of [false, true]) {
+    // PermissionRequest depth boundary: 124 arrays (total depth 127) passes JSON nesting and hits the semantic
+    // unsupported-field rule; 125 and 20,000 arrays fail at Codex's nesting limit without forwarding parsedJson.
+    const permDepthOk = parseHookVerdict({
+      dialect: "codex",
+      event: "PermissionRequest",
+      ...ran({
+        stdout: `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","updatedPermissions":${nestedArrays(124)}}}}`,
+        failClosed,
+      }),
+    });
+    assert.match(permDepthOk.blockNote ?? "", /hookSpecificOutput\.decision\.updatedPermissions is not supported on PermissionRequest/);
+    assert.notEqual(permDepthOk.parsedJson, null);
+
+    for (const badDepth of [125, 20_000]) {
+      const deepPerm = parseHookVerdict({
+        dialect: "codex",
+        event: "PermissionRequest",
+        ...ran({
+          stdout: `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","updatedPermissions":${nestedArrays(badDepth)}}}}`,
+          failClosed,
+        }),
+      });
+      assert.deepEqual(
+        { kind: deepPerm.kind, blocks: deepPerm.blocksAction, note: deepPerm.blockNote, parsedJson: deepPerm.parsedJson },
+        {
+          kind: "deny",
+          blocks: failClosed,
+          note: failClosed
+            ? "Codex blocks PermissionRequest because it refuses this answer: hookSpecificOutput.decision.updatedPermissions exceeds Codex's JSON nesting limit."
+            : "Codex refuses this PermissionRequest answer: hookSpecificOutput.decision.updatedPermissions exceeds Codex's JSON nesting limit.",
+          parsedJson: null,
+        },
+      );
+      assert.deepEqual(structuredClone(deepPerm), deepPerm);
+    }
+
+    // PermissionRequest allow with 20,000 nested arrays in decision.updatedInput keeps invalid-json and drops subtree.
+    const deepPermAllow = parseHookVerdict({
+      dialect: "codex",
+      event: "PermissionRequest",
+      ...ran({
+        stdout: `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":${nestedArrays(20_000)}}}}`,
+        failClosed,
+      }),
+    });
+    assert.deepEqual(
+      { kind: deepPermAllow.kind, blocks: deepPermAllow.blocksAction, parseError: deepPermAllow.parseError, reason: deepPermAllow.reason, parsedJson: deepPermAllow.parsedJson },
+      {
+        kind: "invalid-json",
+        blocks: failClosed,
+        parseError: "hookSpecificOutput.decision.updatedInput exceeds Codex's JSON nesting limit",
+        reason: undefined,
+        parsedJson: null,
+      },
+    );
+    assert.deepEqual(structuredClone(deepPermAllow), deepPermAllow);
+
+    // PreToolUse updatedInput boundary: 125 arrays (total depth 127) succeeds; 126 and 20,000 arrays fail without
+    // forwarding updatedInput or parsedJson.
+    const maxAccepted = parseHookVerdict({
+      dialect: "codex",
+      event: "PreToolUse",
+      ...ran({
+        stdout: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":${nestedArrays(125)}}}`,
+        failClosed,
+      }),
+    });
+    assert.deepEqual({ kind: maxAccepted.kind, blocks: maxAccepted.blocksAction, note: maxAccepted.blockNote }, { kind: "rewrite", blocks: false, note: undefined });
+    assert.notEqual(maxAccepted.updatedInput, undefined);
+
+    for (const badDepth of [126, 20_000]) {
+      const deepRewrite = parseHookVerdict({
+        dialect: "codex",
+        event: "PreToolUse",
+        ...ran({
+          stdout: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":${nestedArrays(badDepth)}}}`,
+          failClosed,
+        }),
+      });
+      assert.deepEqual(
+        { kind: deepRewrite.kind, blocks: deepRewrite.blocksAction, updatedInput: deepRewrite.updatedInput, parsedJson: deepRewrite.parsedJson },
+        { kind: failClosed ? "fail-closed" : "rewrite", blocks: failClosed, updatedInput: undefined, parsedJson: null },
+      );
+      assert.match(deepRewrite.blockNote ?? "", /hookSpecificOutput\.updatedInput exceeds Codex's JSON nesting limit/);
+      assert.deepEqual(structuredClone(deepRewrite), deepRewrite);
+    }
+
+    // PostToolUse updatedMCPToolOutput at depth 128 refuses and drops parsedJson; unknown field with 20,000 nested
+    // arrays also drops parsedJson so structuredClone succeeds.
+    const deepMcp = parseHookVerdict({
+      dialect: "codex",
+      event: "PostToolUse",
+      ...ran({
+        stdout: `{"continue":false,"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedMCPToolOutput":${nestedArrays(126)}}}`,
+        failClosed,
+      }),
+    });
+    assert.equal(deepMcp.parsedJson, null);
+    assert.match(deepMcp.blockNote ?? "", /hookSpecificOutput\.updatedMCPToolOutput exceeds Codex's JSON nesting limit/);
+    assert.deepEqual(structuredClone(deepMcp), deepMcp);
+
+    const deepExtra = parseHookVerdict({
+      dialect: "codex",
+      event: "PreToolUse",
+      ...ran({
+        stdout: `{"decision":"block","reason":${JSON.stringify(reason)},"extra":${nestedArrays(20_000)}}`,
+        failClosed,
+      }),
+    });
+    assert.equal(deepExtra.blocksAction, failClosed);
+    assert.equal(deepExtra.parsedJson, null);
+    assert.match(deepExtra.blockNote ?? "", /extra is not an accepted field/);
+    assert.deepEqual(structuredClone(deepExtra), deepExtra);
+    checked += 9;
+  }
+
+  // Unmodeled unblockable Codex events and unknown events (including inherited Object.prototype property names with
+  // malformed decisions) never throw or block even with invalid fields and failClosed: true.
   for (const event of ["SessionEnd", "PreModelRequest", "PostModelRequest"]) {
     for (const failClosed of [false, true]) {
       const v = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason, extra: 1 }, { failClosed }) });
@@ -2784,13 +2905,20 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
       checked += 1;
     }
   }
-  for (const failClosed of [false, true]) {
-    const v = parseHookVerdict({ dialect: "codex", event: "SomeFutureEvent", ...prints({ decision: "block", reason, extra: 1 }, { failClosed }) });
-    assert.deepEqual({ blocks: v.blocksAction, note: v.blockNote }, { blocks: false, note: "Codex's documentation does not say that a hook can block SomeFutureEvent." });
-    checked += 1;
+  for (const event of ["SomeFutureEvent", "toString", "__proto__", "constructor"]) {
+    for (const failClosed of [false, true]) {
+      const v = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason, extra: 1 }, { failClosed }) });
+      assert.deepEqual({ blocks: v.blocksAction, note: v.blockNote }, { blocks: false, note: `Codex's documentation does not say that a hook can block ${event}.` });
+      const malformed = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: 123 }, { failClosed }) });
+      assert.deepEqual(
+        { kind: malformed.kind, blocks: malformed.blocksAction, note: malformed.blockNote },
+        { kind: "invalid-json", blocks: false, note: failClosed ? `Codex's documentation does not say that a hook can block ${event}.` : undefined },
+      );
+      checked += 2;
+    }
   }
 
-  t.diagnostic(`${checked} Codex schema cases`);
+  t.diagnostic(`${checked} Codex schema cases (including 2 exit-code-2 stderr checks)`);
 });
 
 test("packdeck hooks test refuses Codex JSON answers with bad fields, names the field, and shows it under a failing guardrail case", (t) => {
