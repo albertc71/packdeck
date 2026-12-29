@@ -661,10 +661,15 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const harness = flag(rest, "--harness") as HarnessId | undefined;
       const sourceKind = flag(rest, "--source") as "installed" | "library" | "policy" | undefined;
       const event = flag(rest, "--event");
+      let rejection = "";
       const list = engine.hooks({
         ...(harness ? { harness } : {}),
         ...(sourceKind ? { sourceKind } : {}),
         ...(event ? { event } : {}),
+      }, undefined, ({ file, reason }) => {
+        if ((!harness || harness === "antigravity") && (!sourceKind || sourceKind === "installed")) {
+          rejection = `Antigravity did not load any hooks from ${file}: ${reason}`;
+        }
       });
       const unread = engine.unreadPackFiles({
         kind: "hook",
@@ -677,7 +682,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        if (unread.length === 0 && mods.length === 0 && unseen.length === 0) console.log("No hooks found.");
+        if (unread.length === 0 && mods.length === 0 && unseen.length === 0 && !rejection) console.log("No hooks found.");
       } else {
         for (const hook of list) {
           const summary = hook.states.map((s) => `${s.harness}:${s.status}`).join(", ");
@@ -689,6 +694,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           console.log(`${hook.id}  [${summary}]  ${hook.event}${hook.matcher ? `(${hook.matcher})` : ""}  ${hook.sourceKind}${flagsText ? `  ${flagsText}` : ""}`);
         }
       }
+      if (rejection) console.error(visible(`warning: ${rejection}`));
       printUnreadPackFiles(unread, "hook");
       // The JSON answer stays the list of hooks, so beside it mods go to the error output.
       if (asJson) {

@@ -1022,6 +1022,53 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
 });
 
+journey("Hooks names a rejected Antigravity file and shows its hooks on only after the file is corrected", { timeout: 90_000 }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const own = path.join(env.PACKDECK_GEMINI_HOME!, "hooks.json");
+  const nativeStop = { type: "command", command: "echo finish-check" };
+  const write = (stop: unknown) => fs.writeFileSync(own, JSON.stringify({
+    finish: { Stop: [stop] },
+    guard: { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "echo guard" }] }] },
+  }));
+  write({ hooks: [nativeStop] });
+  fs.writeFileSync(path.join(env.PACKDECK_CODEX_HOME!, "hooks.json"), JSON.stringify({
+    hooks: { Stop: [{ hooks: [{ type: "command", command: "echo codex-control" }] }] },
+  }));
+
+  const { page } = await launch(root, env);
+  await click(page, "Hooks and approvals");
+  const alert = page.getByRole("alert").filter({ hasText: "Antigravity" });
+  await alert.waitFor();
+  assert.equal(await alert.count(), 1);
+  const warning = await alert.innerText();
+  assert.ok(warning.includes(own), warning);
+  assert.match(warning, /Stop\[0\].*command/i);
+  const rows = page.locator(".hook-card");
+  const inRejectedFile = rows.filter({ hasText: /echo (finish-check|guard)/ });
+  for (const command of ["echo finish-check", "echo guard"]) {
+    await inRejectedFile.filter({ hasText: command }).getByText("Not loaded", { exact: true }).first().waitFor();
+  }
+  assert.equal(await inRejectedFile.getByRole("switch").count(), 0);
+  const codex = rows.filter({ hasText: "echo codex-control" }).getByRole("switch", { checked: true });
+  await codex.waitFor();
+
+  write(nativeStop);
+  await click(page, "Refresh");
+  await alert.waitFor({ state: "hidden" });
+  await inRejectedFile.getByRole("switch", { checked: true }).nth(1).waitFor();
+  assert.equal(await inRejectedFile.getByRole("switch", { checked: true }).count(), 2);
+  await codex.waitFor();
+
+  fs.writeFileSync(own, "{");
+  fs.unlinkSync(path.join(env.PACKDECK_CODEX_HOME!, "hooks.json"));
+  await page.getByRole("tab", { name: /^Skills/ }).click();
+  await click(page, "Refresh");
+  await page.getByRole("tab", { name: /^Hooks\b/ }).click();
+  await alert.getByText(/invalid JSON/).waitFor();
+  assert.equal(await rows.count(), 0);
+});
+
 // Intent: the Library's long hook command showed part of a third line below the ellipsis at both window widths.
 journey("a library hook command preview shows two complete lines and no part of a third", { timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);

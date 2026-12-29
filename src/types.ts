@@ -185,6 +185,7 @@ export type EntityStateStatus =
   | "changed"
   | "refused"
   | "still-active"
+  | "not-loaded"
   | "read-only";
 
 export interface HarnessEntityState {
@@ -213,6 +214,11 @@ export interface DuplicateStatus {
 
 export type HookKind = "command" | "http" | "extension" | "prompt";
 export type HookStorageKind = "inline-json" | "inline-toml" | "standalone-file" | "extension" | "library-part" | "policy";
+
+export interface AntigravityHookFileRejection {
+  file: string;
+  reason: string;
+}
 
 export interface HookRecord {
   id: string;

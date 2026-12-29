@@ -438,9 +438,9 @@ function HookHarnessPills({ hook }: { hook: HookRecord }) {
           return (
             <Badge key={st.harness} variant="secondary" title={st.detail ?? text} className="max-w-full gap-1 px-1 text-[11px] font-normal text-muted-foreground">
               <HarnessIcon harness={st.harness} className="size-3" />
-              {hook.enforced || !st.canToggle ? <LockIcon className="size-2.5" /> : null}
+              {st.status !== "not-loaded" && (hook.enforced || !st.canToggle) ? <LockIcon className="size-2.5" /> : null}
               <span className="truncate">{name}</span>
-              <span className="opacity-80">{entityStateLabel(st.status)}</span>
+              {st.status !== "not-loaded" ? <span className="opacity-80">{entityStateLabel(st.status)}</span> : null}
             </Badge>
           )
         }
@@ -477,6 +477,10 @@ function HookSwitchControl({ hook }: { hook: HookRecord }) {
   const isOn = hookIsOn(hook)
   const canToggle = hookCanDirectToggle(hook)
   const statusText = hookStatusLabel(hook)
+
+  if (hook.states.some((s) => s.status === "not-loaded")) {
+    return <span className="ml-auto shrink-0 text-xs font-medium text-warning-foreground">{statusText}</span>
+  }
 
   if (hook.sourceKind === "library" && !hook.refused && hook.approvalStatus !== "allowed") {
     return (
