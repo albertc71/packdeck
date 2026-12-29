@@ -41,6 +41,13 @@ const COMMANDS: Array<{ hook: Record<string, unknown>; key: string | string[] }>
   { hook: { type: "command", command: "/opt/team tools/guard.sh", args: ["a.js"] }, key: ["/opt/team tools/guard.sh", "a.js"] },
   { hook: { type: "command", command: "/opt/team tools/guard.sh", args: ["b.js"] }, key: ["/opt/team tools/guard.sh", "b.js"] },
   { hook: { type: "command", command: "/opt/team", args: ["tools/guard.sh", "a.js"] }, key: ["/opt/team", "tools/guard.sh", "a.js"] },
+  // sh gives the script the names that match a pattern without quotes. A line that holds the script in a variable names no
+  // file Packdeck can open, so its words are all there is to compare. sh removes a backslash outside quotes and one of two in
+  // double quotes, and keeps those in single quotes. On Windows Packdeck does not know the project's shell.
+  ...(process.platform === "win32" ? [] : ([["'*.ts'", "'*.ts'"], ['"*.ts"', "'*.ts'"], ["*.ts", "*.ts"], ["'~lee/a'", "'~lee/a'"], ["~lee/a", "~lee/a"], ["'{a,b}'", "'{a,b}'"], ["{a,b}", "{a,b}"],
+    ["\\*.ts", "'*.ts'"], ["\\.ts", ".ts"], ["'\\.ts'", "\\.ts"], ['"\\\\.ts"', "\\.ts"], ["'\\\\.ts'", "\\\\.ts"]] as const).map(([words, given]) => (
+    { hook: { type: "command", command: `"$CLAUDE_PROJECT_DIR"/check.sh ${words}` }, key: `shell:"$CLAUDE_PROJECT_DIR"/check.sh ${given}` }))),
+  ...(process.platform === "win32" ? [] : ["grep '\\.ts'", 'grep "\\\\.ts"', "grep \\\\.ts"].map((command) => ({ hook: { type: "command", command }, key: ["grep", "\\.ts"] }))),
 ];
 
 const PAIRS = COMMANDS.flatMap((left, i) =>
