@@ -150,5 +150,89 @@ class RootRounds(unittest.TestCase):
             self.assertLessEqual(programs('root'), programs('smoke'))
 
 
+class RootShardRounds(unittest.TestCase):
+    """Intent: full Linux rounds can split the root suite with --root-shard while failing closed on invalid shards,
+    other modes/targets, or missing/mismatched CHECK root-shard evidence.
+    """
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name).resolve()
+        source, self.cache = self.scratch / 'source', self.scratch / 'cache'
+        source.mkdir()
+        self.cache.mkdir()
+        (self.cache / 'ready').touch()
+        (source / 'file.txt').write_text('x')
+        for args in (['init', '-q'], ['add', '.'],
+                     ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'file']):
+            subprocess.run(['git', *args], cwd=source, check=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(source)
+
+    def test_linux_command_forwards_root_shard(self):
+        (self.scratch / 'cache' / 'rust' / 'lib' / 'rustlib').mkdir(parents=True, exist_ok=True)
+        (self.scratch / 'cache' / 'strace').touch()
+        with patch.object(linux, 'gnu_timeout', return_value=('/usr/bin/gnutimeout', False)):
+            args = linux.command(self.scratch, Path('/opt/node/bin/node'), None, 'full', root_shard='2/4')
+            pairs = [(args[i + 1], args[i + 2]) for i in range(len(args) - 2) if args[i] == '--setenv']
+            self.assertIn(('PACKDECK_ROOT_SHARD', '2/4'), pairs)
+
+            plain = linux.command(self.scratch, Path('/opt/node/bin/node'), None, 'full')
+            self.assertNotIn('PACKDECK_ROOT_SHARD', plain)
+
+    def test_check_py_passes_root_shard_and_requires_matching_record(self):
+        for shard, script, expected_error in (
+            ('1/4', 'echo "CHECK root-shard 1/4"; echo "CHECK complete"', None),
+            ('4/4', 'echo "CHECK root-shard 4/4"; echo "CHECK complete"', None),
+            ('1/4', 'echo "CHECK complete"', 'Missing root shard evidence'),
+            ('1/4', 'echo "CHECK root-shard 2/4"; echo "CHECK complete"', 'Missing root shard evidence'),
+        ):
+            with self.subTest(shard=shard, script=script):
+                seen = []
+                def fake_command(work, node, kind, mode, root_shard=None):
+                    seen.append((mode, root_shard))
+                    return ['/bin/sh', '-c', script, 'sandbox']
+                out, err = StringIO(), StringIO()
+                with patch.object(check.sys, 'platform', 'linux'), \
+                     patch.object(check.platform, 'machine', return_value='x86_64'), \
+                     patch.object(check.shutil, 'which', return_value='/usr/bin/node'), \
+                     patch.object(check.sys, 'argv', ['check.py', str(self.cache), 'full', '--root-shard', shard]), \
+                     patch.object(linux, 'command', side_effect=fake_command), \
+                     redirect_stdout(out), redirect_stderr(err):
+                    if expected_error:
+                        with self.assertRaisesRegex(RuntimeError, expected_error):
+                            check.main()
+                    else:
+                        check.main()
+                self.assertEqual(seen, [('full', shard)])
+
+    def test_check_py_refuses_invalid_or_misplaced_root_shard(self):
+        refused = [
+            (['guards', '--root-shard', '1/4'], 'only for isolated Linux full rounds'),
+            (['cli', '--root-shard', '1/4'], 'only for isolated Linux full rounds'),
+            (['smoke', '--root-shard', '1/4'], 'only for isolated Linux full rounds'),
+            (['broad', '--root-shard', '1/4'], 'only for isolated Linux full rounds'),
+            (['unpacked', '--root-shard', '1/4'], 'only for isolated Linux full rounds'),
+            (['full', '--root-shard', '1/4', '--windows-guest', 'vm'], 'only for isolated Linux full rounds'),
+            (['full', '--root-shard', '0/4'], 'whole numbers from 1 to 999'),
+            (['full', '--root-shard', '5/4'], 'must not exceed total'),
+            (['full', '--root-shard', '01/4'], 'whole numbers from 1 to 999'),
+            (['full', '--root-shard', '1/1000'], 'whole numbers from 1 to 999'),
+            (['full', '--root-shard', ''], 'whole numbers from 1 to 999'),
+        ]
+        for args, why in refused:
+            with self.subTest(args=args), \
+                 patch.object(check.sys, 'platform', 'linux'), \
+                 patch.object(check.platform, 'machine', return_value='x86_64'), \
+                 patch.object(check.sys, 'argv', ['check.py', str(self.cache), *args]), \
+                 patch.object(linux, 'command', side_effect=AssertionError('should not start sandbox')), \
+                 redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+                with self.assertRaises(SystemExit) as ctx:
+                    check.main()
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn(why, err.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()

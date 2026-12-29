@@ -323,6 +323,45 @@ test('portable-release requires passing tests and rejects any skip', () => {
   assert.throws(() => report('# tests 0\n# pass 0\n# skipped 0', 'portable-release', undefined, undefined, 'win32'), assert.AssertionError);
 });
 
+// Intent (PACK-1500): test/run-tests.mjs with --test-shard partitions every discovered test file into exactly one shard.
+test('run-tests.mjs with --test-shard runs every fixture file in exactly one shard with valid TAP counts', async t => {
+  const { spawnSync } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'packdeck-shard-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'test'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'desktop', 'platform'), { recursive: true });
+  const runner = path.join(root, 'test', 'run-tests.mjs');
+  fs.copyFileSync(path.resolve(import.meta.dirname, '../../test/run-tests.mjs'), runner);
+  fs.copyFileSync(path.resolve(import.meta.dirname, '../../test/agent-env.ts'), path.join(root, 'test', 'agent-env.ts'));
+  fs.copyFileSync(path.resolve(import.meta.dirname, 'boundary.mjs'), path.join(root, 'desktop', 'platform', 'boundary.mjs'));
+  // Mix regular files and one early-prioritized file so Node sorts absolute and relative paths just as in CI.
+  const names = [
+    'alpha.test.ts', 'beta.test.ts', 'command-timeout.test.ts', 'delta.test.ts',
+    'epsilon.test.ts', 'gamma.test.ts', 'theta.test.ts', 'zeta.test.ts',
+  ];
+  for (const name of names) {
+    fs.writeFileSync(path.join(root, 'test', name),
+      `import test from 'node:test';\ntest(${JSON.stringify(name)}, () => { console.log('SHARD_FILE ' + ${JSON.stringify(name)}); });\n`);
+  }
+  const reporter = `--test-reporter=${new URL('./reporter.mjs', import.meta.url).href}`;
+  for (let total = 1; total <= 4; total++) {
+    const counts = new Map();
+    for (let index = 1; index <= total; index++) {
+      const env = { PATH: process.env.PATH, TMPDIR: root, HOME: root, NODE_OPTIONS: reporter, PACKDECK_TEST_CONCURRENCY: '2' };
+      const result = spawnSync(process.execPath, ['--experimental-strip-types', runner, `--test-shard=${index}/${total}`],
+        { cwd: root, env, encoding: 'utf8', timeout: 30_000 });
+      assert.equal(result.status, 0, `${index}/${total}\n${result.stdout}\n${result.stderr}`);
+      assert.doesNotThrow(() => report(result.stdout, 'root', undefined, undefined, 'linux'));
+      for (const match of result.stdout.matchAll(/SHARD_FILE ([a-z-]+\.test\.ts)/g)) {
+        counts.set(match[1], (counts.get(match[1]) || 0) + 1);
+      }
+    }
+    assert.deepEqual(Object.fromEntries([...counts.entries()].sort()),
+      Object.fromEntries(names.map(name => [name, 1]).sort()), `total=${total}`);
+  }
+});
+
 // A numbered X display alone no longer identifies the private launcher used by the clipboard check.
 test('both Linux desktop runs require clipboard evidence on a private display socket', () => {
   for (const { suite, pass, exe } of suites.filter(item => item.suite === 'e2e')) {
