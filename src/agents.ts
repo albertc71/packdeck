@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, settingsPlace, type ApplyOptions } from "./apply.ts";
-import { folderEntries, reportClosedEntry } from "./closed-folders.ts";
+import { folderEntries, isLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
@@ -13,7 +13,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
-import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHarnessHomes } from "./paths.ts";
+import { entityAllowRoots, insideRoot, linkPlaces, linkSteps, packFilesRoot, readBoundedFile, resolveHarnessHomes, sameSpelling } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
@@ -43,6 +43,127 @@ function safeRealPath(target: string): string | null {
   } catch {
     return null;
   }
+}
+
+interface AgentDirSpec {
+  dir: string;
+  rootId: string;
+  packId: string;
+  agentKind: AgentKind;
+  relativeBase: string;
+  harnesses: HarnessId[];
+  allowNestedAgentMd?: boolean;
+  acceptToml?: boolean;
+}
+
+// What an agent reads in a subagent folder: either a scanned folder itself (alongside the file shapes it accepts, since
+// a quarantined subagent is no longer an entry in it), or the file path the agent opens through a link or nested
+// agent.md.
+interface AgentReaders {
+  agents: HarnessId[];
+  steps: Array<{ place: string; asFolder: boolean }>;
+  folder?: string;
+  acceptToml?: boolean;
+  allowNestedAgentMd?: boolean;
+}
+
+function installedAgentDirs(homes: Homes, { includeLeftOut = false } = {}): { dirs: AgentDirSpec[]; grokConfigFile: string; homeScope: string } {
+  const resolved = resolveHarnessHomes(homes);
+  const grokConfigFile = path.join(homes.grok, "config.toml");
+  const homeScope = homes.userHome ?? "";
+  // A left-out ~/.grok (emptied, lost or closed) stays off the scan so switches never write there,
+  // but still counts as a reader of Claude Code and Cursor subagents because its files may return.
+  const grokLeftOut = includeLeftOut && isLeftOut(homes.grok);
+  const grokExists = grokLeftOut || isOpenFolder(homes.grok);
+  // Grok 2.0.15 still discovers ~/.claude/agents even when compat.claude.agents is false.
+  const claudeHarnesses: HarnessId[] = grokExists ? ["claude", "grok"] : ["claude"];
+  const cursorHarnesses: HarnessId[] = grokExists && (grokLeftOut || readGrokCompatState(grokConfigFile, undefined, homeScope).cursor.agents)
+    ? ["cursor", "grok"]
+    : ["cursor"];
+  const sharedHarnesses = sharedFolderAgents(homes);
+  const dirs: AgentDirSpec[] = [
+    { dir: path.join(homes.claude, "agents"), rootId: "claude", packId: "installed:claude", agentKind: "agent", relativeBase: homes.claude, harnesses: claudeHarnesses },
+    { dir: path.join(homes.grok, "agents"), rootId: "grok", packId: "installed:grok", agentKind: "agent", relativeBase: homes.grok, harnesses: ["grok"] },
+    { dir: path.join(homes.grok, "personas"), rootId: "grok", packId: "installed:grok", agentKind: "persona", relativeBase: homes.grok, harnesses: ["grok"], acceptToml: true },
+    { dir: path.join(homes.codex, "agents"), rootId: "codex", packId: "installed:codex", agentKind: "agent", relativeBase: homes.codex, harnesses: ["codex"], acceptToml: true },
+    { dir: path.join(homes.gemini, "agents"), rootId: "gemini", packId: "installed:gemini", agentKind: "agent", relativeBase: homes.gemini, harnesses: ["antigravity"], allowNestedAgentMd: true },
+    { dir: path.join(resolved.pi, "agents"), rootId: "pi", packId: "installed:pi", agentKind: "agent", relativeBase: resolved.pi, harnesses: ["pi"] },
+    { dir: path.join(resolved.copilot, "agents"), rootId: "copilot", packId: "installed:copilot", agentKind: "agent", relativeBase: resolved.copilot, harnesses: ["copilot"] },
+    { dir: path.join(resolved.kimi, "agents"), rootId: "kimi", packId: "installed:kimi", agentKind: "agent", relativeBase: resolved.kimi, harnesses: ["kimi"] },
+    { dir: path.join(resolved.kimiCode, "agents"), rootId: "kimi-code", packId: "installed:kimi-code", agentKind: "agent", relativeBase: resolved.kimiCode, harnesses: ["kimi"] },
+    { dir: path.join(resolved.opencode, "agents"), rootId: "opencode", packId: "installed:opencode", agentKind: "agent", relativeBase: resolved.opencode, harnesses: ["opencode"] },
+    { dir: path.join(resolved.opencode, "agent"), rootId: "opencode", packId: "installed:opencode", agentKind: "agent", relativeBase: resolved.opencode, harnesses: ["opencode"] },
+    { dir: path.join(resolved.cursor, "agents"), rootId: "cursor", packId: "installed:cursor", agentKind: "agent", relativeBase: resolved.cursor, harnesses: cursorHarnesses },
+    { dir: path.join(resolved.agents, "agents"), rootId: "agents", packId: "installed:agents", agentKind: "agent", relativeBase: resolved.agents, harnesses: sharedHarnesses, allowNestedAgentMd: true },
+  ];
+  return { dirs, grokConfigFile, homeScope };
+}
+
+function noteDirReaders(
+  readBy: AgentReaders[],
+  dir: string,
+  agents: HarnessId[],
+  { acceptToml = false, allowNestedAgentMd = false }: { acceptToml?: boolean; allowNestedAgentMd?: boolean },
+): void {
+  const dirSteps = linkSteps(dir);
+  readBy.push({ agents, steps: dirSteps, folder: dirSteps.at(-1)?.place, acceptToml, allowNestedAgentMd });
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    const lower = entry.name.toLowerCase();
+    const acceptedFile = lower.endsWith(".md") || (acceptToml && lower.endsWith(".toml"));
+    if (entry.isSymbolicLink() && acceptedFile) {
+      readBy.push({ agents, steps: linkSteps(full) });
+    }
+    if (allowNestedAgentMd && (entry.isDirectory() || entry.isSymbolicLink())) {
+      readBy.push({ agents, steps: linkSteps(path.join(full, "agent.md")) });
+    }
+  }
+}
+
+function agentReaders(homes: Homes): AgentReaders[] {
+  const readBy: AgentReaders[] = [];
+  for (const spec of installedAgentDirs(homes, { includeLeftOut: true }).dirs) {
+    noteDirReaders(readBy, spec.dir, spec.harnesses, spec);
+  }
+  return readBy;
+}
+
+const agentHarnessList = new Intl.ListFormat("en-GB");
+
+// Why this switch cannot be for one agent alone, or null when it can or changes nothing. The readers are looked up now:
+// a quarantined record names only those of when it was switched off, and a link can lead another agent to the same file
+// or folder. Grok Build's [subagents.toggle] edits only its own config, so mode "config" never affects another agent.
+function sharedAgentHarness(readBy: AgentReaders[], agent: AgentRecord, enabled: boolean, harness: HarnessId): string | null {
+  const { mode } = agent.states.find((state) => state.harness === harness)!;
+  if (mode !== "quarantine") return null;
+  if (enabled !== Boolean(agent.quarantined)) return null;
+  const target = agent.quarantineTarget ?? agent.sourceFile;
+  const isDir = path.resolve(agent.sourceFile) !== path.resolve(target);
+  const name = path.basename(target);
+  const lower = name.toLowerCase();
+  const targetParent = sameSpelling(linkPlaces(path.dirname(target)).at(-1)!);
+  const place = path.join(targetParent, sameSpelling(name));
+  const readers = new Set(readBy.filter((reader) => {
+    if (reader.folder !== undefined) {
+      if (sameSpelling(reader.folder) === targetParent) {
+        return isDir ? Boolean(reader.allowNestedAgentMd) : (lower.endsWith(".md") || (Boolean(reader.acceptToml) && lower.endsWith(".toml")));
+      }
+      return isDir && reader.steps.some(({ place: at }) => insideRoot(sameSpelling(at), [place]));
+    }
+    return reader.steps.some(({ place: at, asFolder }) => {
+      const spelled = sameSpelling(at);
+      return isDir ? (asFolder && insideRoot(spelled, [place])) : (!asFolder && spelled === place);
+    });
+  }).flatMap(({ agents }) => agents));
+  if ([...readers].every((reader) => reader === harness)) return null;
+  return `agent ${agent.id} comes from ${target}, which ${agentHarnessList.format(readers)} read${readers.size === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
 }
 
 function harnessReloadLine(harness: HarnessId): string | null {
@@ -478,172 +599,30 @@ function annotateAgentDuplicates(records: AgentRecord[]): void {
 // unopened hears of each folder of subagents, or folder inside one, that Packdeck cannot look inside.
 export function scanAgents(homes: Homes, home: string, { unopened }: Pick<DiscoverOptions, "unopened"> = {}): AgentRecord[] {
   const records: AgentRecord[] = [];
-  const resolved = resolveHarnessHomes(homes);
   const state = loadState(home);
-  const grokConfigFile = path.join(homes.grok, "config.toml");
-  const homeScope = homes.userHome ?? "";
+  const { dirs, grokConfigFile, homeScope } = installedAgentDirs(homes);
   const grokToggles = readGrokSubagentTogglesFromFile(grokConfigFile, undefined, homeScope);
-  const grokCompat = readGrokCompatState(grokConfigFile, undefined, homeScope);
-  const grokExists = isOpenFolder(homes.grok);
-
-  // Grok 2.0.15 still discovers ~/.claude/agents even when compat.claude.agents is false.
-  const claudeHarnesses: HarnessId[] = grokExists ? ["claude", "grok"] : ["claude"];
-  scanAgentDir(path.join(homes.claude, "agents"), {
-    rootId: "claude",
-    packId: "installed:claude",
-    agentKind: "agent",
-    relativeBase: homes.claude,
-    harnesses: claudeHarnesses,
-    grokConfigFile,
-    grokToggles,
-    state,
-    records,
-    unopened,
-  });
-
-  scanAgentDir(path.join(homes.grok, "agents"), {
-    rootId: "grok",
-    packId: "installed:grok",
-    agentKind: "agent",
-    relativeBase: homes.grok,
-    harnesses: ["grok"],
-    grokConfigFile,
-    grokToggles,
-    state,
-    records,
-    unopened,
-  });
-  scanAgentDir(path.join(homes.grok, "personas"), {
-    rootId: "grok",
-    packId: "installed:grok",
-    agentKind: "persona",
-    relativeBase: homes.grok,
-    harnesses: ["grok"],
-    grokConfigFile,
-    grokToggles,
-    state,
-    acceptToml: true,
-    records,
-    unopened,
-  });
-
-  scanAgentDir(path.join(homes.codex, "agents"), {
-    rootId: "codex",
-    packId: "installed:codex",
-    agentKind: "agent",
-    relativeBase: homes.codex,
-    harnesses: ["codex"],
-    grokConfigFile,
-    grokToggles,
-    state,
-    acceptToml: true,
-    records,
-    unopened,
-  });
   const codexConfig = path.join(homes.codex, "config.toml");
-  settingsRead(codexConfig, () => scanCodexInlineAgents(codexConfig, records), () => undefined);
 
-  scanAgentDir(path.join(homes.gemini, "agents"), {
-    rootId: "gemini",
-    packId: "installed:gemini",
-    agentKind: "agent",
-    relativeBase: homes.gemini,
-    harnesses: ["antigravity"],
-    grokConfigFile,
-    grokToggles,
-    state,
-    allowNestedAgentMd: true,
-    records,
-    unopened,
-  });
-
-  scanAgentDir(path.join(resolved.pi, "agents"), {
-    rootId: "pi",
-    packId: "installed:pi",
-    agentKind: "agent",
-    relativeBase: resolved.pi,
-    harnesses: ["pi"],
-    grokConfigFile,
-    grokToggles,
-    state,
-    records,
-    unopened,
-  });
-
-  scanAgentDir(path.join(resolved.copilot, "agents"), {
-    rootId: "copilot",
-    packId: "installed:copilot",
-    agentKind: "agent",
-    relativeBase: resolved.copilot,
-    harnesses: ["copilot"],
-    grokConfigFile,
-    grokToggles,
-    state,
-    records,
-    unopened,
-  });
-
-  for (const [rootId, dir] of [
-    ["kimi", resolved.kimi],
-    ["kimi-code", resolved.kimiCode],
-  ] as const) {
-    scanAgentDir(path.join(dir, "agents"), {
-      rootId,
-      packId: `installed:${rootId}`,
-      agentKind: "agent",
-      relativeBase: dir,
-      harnesses: ["kimi"],
+  for (const spec of dirs) {
+    scanAgentDir(spec.dir, {
+      rootId: spec.rootId,
+      packId: spec.packId,
+      agentKind: spec.agentKind,
+      relativeBase: spec.relativeBase,
+      harnesses: spec.harnesses,
       grokConfigFile,
       grokToggles,
       state,
+      allowNestedAgentMd: spec.allowNestedAgentMd,
+      acceptToml: spec.acceptToml,
       records,
       unopened,
     });
+    if (spec.rootId === "codex") {
+      settingsRead(codexConfig, () => scanCodexInlineAgents(codexConfig, records), () => undefined);
+    }
   }
-
-  for (const sub of ["agents", "agent"]) {
-    scanAgentDir(path.join(resolved.opencode, sub), {
-      rootId: "opencode",
-      packId: "installed:opencode",
-      agentKind: "agent",
-      relativeBase: resolved.opencode,
-      harnesses: ["opencode"],
-      grokConfigFile,
-      grokToggles,
-      state,
-      records,
-      unopened,
-    });
-  }
-
-  const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.agents ? ["cursor", "grok"] : ["cursor"];
-  scanAgentDir(path.join(resolved.cursor, "agents"), {
-    rootId: "cursor",
-    packId: "installed:cursor",
-    agentKind: "agent",
-    relativeBase: resolved.cursor,
-    harnesses: cursorHarnesses,
-    grokConfigFile,
-    grokToggles,
-    state,
-    records,
-    unopened,
-  });
-
-  const sharedHarnesses = sharedFolderAgents(homes);
-  scanAgentDir(path.join(resolved.agents, "agents"), {
-    rootId: "agents",
-    packId: "installed:agents",
-    agentKind: "agent",
-    relativeBase: resolved.agents,
-    harnesses: sharedHarnesses,
-    grokConfigFile,
-    grokToggles,
-    state,
-    allowNestedAgentMd: true,
-    records,
-    unopened,
-  });
 
   scanLibraryAgents(home, records);
   appendQuarantinedAgents(home, records);
@@ -667,8 +646,9 @@ export function toggleAgent(
   id: string,
   enabled: boolean,
   harness?: HarnessId,
+  mode?: "named",
 ): AgentToggleResult {
-  const { moved, ...result } = switchAgent(home, options, id, enabled, harness);
+  const { moved, ...result } = switchAgent(home, options, id, enabled, harness, mode);
   const { effects, commands } = withProfiles(home, options, result.effects, moved ? [result.agent] : []);
   return { ...result, effects, commands };
 }
@@ -728,10 +708,17 @@ function switchAgent(
   id: string,
   enabled: boolean,
   harness?: HarnessId,
+  // For a command, which must not switch a subagent for an agent it did not name. The app's main switch for a subagent
+  // names its first agent and means all of them.
+  mode?: "named",
 ): Omit<AgentToggleResult, "commands"> & { moved: boolean } {
   const agent = scanAgents(options.homes, home).find((item) => item.id === id);
   if (!agent) throw new PackdeckError(`no agent found with id ${id}`);
   const targetState = agentTarget(agent, harness);
+  if (harness && mode === "named") {
+    const shared = sharedAgentHarness(agentReaders(options.homes), agent, enabled, harness);
+    if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
+  }
   const allowRoots = options.allowRoots;
   let changed = false;
   let moved = false;
@@ -778,6 +765,7 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
   const native: Array<{ agent: AgentRecord; enabled: boolean }> = [];
   const reasons: string[] = [];
   const { allowRoots } = options;
+  const readBy = items.some((item) => item.harness) ? agentReaders(options.homes) : [];
   const grokConfig = grokConfigFile(options);
   let grokText: string | undefined;
   for (const { id, enabled, harness } of new Map(items.map((item) => [item.id, item])).values()) {
@@ -792,6 +780,11 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
     }
     try {
       const targetState = agentTarget(agent, harness, { enabled });
+      const shared = harness && sharedAgentHarness(readBy, agent, enabled, harness);
+      if (shared) {
+        reasons.push(shared);
+        continue;
+      }
       if (targetState.mode === "quarantine") {
         const run = checkedMove(home, agentMove(agent), { enabled, quarantined: agent.quarantined }, allowRoots);
         if (run) moves.push({ agent, enabled, run });

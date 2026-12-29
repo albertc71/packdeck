@@ -3373,8 +3373,8 @@ export function openEngine(options: EngineOptions) {
     readAgent(id: string): AgentSourceRead {
       return readAgentSource(options.homes, options.home, id);
     },
-    toggleAgent(id: string, enabled: boolean, harness?: HarnessId): AgentToggleResult {
-      return toggleAgent(options.home, options, id, enabled, harness);
+    toggleAgent(id: string, enabled: boolean, harness?: HarnessId, mode?: "named"): AgentToggleResult {
+      return toggleAgent(options.home, options, id, enabled, harness, mode);
     },
     toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, mode?: "named") {
       return toggleAgentsMany(options.home, options, items, mode);
