@@ -16,6 +16,7 @@ export interface ClosedFolder {
 }
 
 let showing = false;
+let shownEmptied: ClosedFolder[] = [];
 let leftOut: ClosedFolder[] = [];
 
 // For work that only shows what is on this computer: an agent's own folder, or a folder inside its agents folder, that
@@ -23,13 +24,17 @@ let leftOut: ClosedFolder[] = [];
 // names closedAgentFolders and each folder a scan reports through unopened. Every write runs outside it, because
 // taking any unreadable folder for empty could drop Packdeck's record of what it wrote there. work is synchronous, so no
 // write in this process runs meanwhile.
-export function whileShowing<T>(work: () => T): T {
-  const outer = showing;
+// An agent whose folder is among emptied is shown like one whose folder is closed: what Packdeck wrote there and the
+// settings that decide what the agent loads are out of sight, not gone. Work inside that names none keeps those named
+// around it.
+export function whileShowing<T>(work: () => T, emptied: ClosedFolder[] = shownEmptied): T {
+  const outer = { showing, shownEmptied };
   showing = true;
+  shownEmptied = emptied;
   try {
     return work();
   } finally {
-    showing = outer;
+    ({ showing, shownEmptied } = outer);
   }
 }
 
@@ -81,7 +86,10 @@ export function refuseLeftOut(target: string): void {
   if (folder) throw new Error(couldNotOpen(folder));
 }
 
-export const closedWhileShowing = (folder: string): boolean => showing && closedBy(folder) !== undefined;
+// The folder found empty that keeps what is in folder out of sight, if one does.
+export const emptiedWhileShowing = (folder: string): string | undefined => showing ? shownEmptied.find((empty) => insideClosed([empty], folder))?.path : undefined;
+
+export const closedWhileShowing = (folder: string): boolean => showing && (closedBy(folder) !== undefined || emptiedWhileShowing(folder) !== undefined);
 
 // The error that keeps Packdeck from looking inside folder, if one does. Asking about a name inside is what tells: a
 // folder without search permission can still be found, and even listed. A folder that is not there is not closed.
@@ -128,7 +136,8 @@ export function reportClosedEntry(folder: string, entry: fs.Dirent, file: RegExp
   if (error && error.code !== "ELOOP") unopened(full, error);
 }
 
-function agentFolders(homes: Homes): string[] {
+// The agents' own folders, each by the name its agent uses; one can hold another's.
+export function agentFolders(homes: Homes): string[] {
   const { userHome: _user, grokSystem: _system, ...agentHomes } = resolveHarnessHomes(homes);
   return [...Object.values(agentHomes), ...homes.skillRoots.filter((root) => !root.custom).map((root) => path.dirname(root.path)), ...(homes.unresolvedParents ?? [])];
 }
@@ -173,30 +182,64 @@ function recordedPlaces(home: string): string[] {
   ];
 }
 
-// The empty folder that stands where folder should be: itself, or the nearest one above it that is there, such as the one a
-// drive is mounted on. A link into a drive that is out is named as the link, since that is the name its agent uses.
-function emptyAt(folder: string): string | undefined {
-  for (let at = folder; ; at = path.dirname(at)) {
+// Whether folder, which is there, holds nothing. Only its first entry is asked for, because a folder of an agent's can be
+// large and a refresh follows none of the names in it.
+function holdsNothing(folder: string): boolean {
+  try {
+    const entries = fs.opendirSync(folder);
     try {
-      return fs.readdirSync(at).length === 0 ? at : undefined;
-    } catch (error) {
-      if (!isGone(error) || path.dirname(at) === at) return undefined;
+      return entries.readSync() === null;
+    } finally {
+      entries.closeSync();
     }
+  } catch {
+    return false;
+  }
+}
+
+// The empty folder that stands where folder should be: itself, or the nearest one above it that is there, such as the one a
+// drive is mounted on. A link into a drive that is out is named as the link, since that is the name its agent uses. asks
+// says whether a folder is worth looking into. followed holds the links on the way: a target such as gone/../link can lead
+// back to its own link though the system finds only a missing folder.
+function emptyAt(folder: string, asks: { onRecord: (at: string) => boolean; holdsKnown: (at: string) => boolean }, followed: string[] = []): string | undefined {
+  for (let at = folder; ; at = path.dirname(at)) {
     let target: string;
-    try { target = fs.readlinkSync(at); } catch { continue; }
-    return emptyAt(path.resolve(path.dirname(at), target)) && at;
+    try {
+      if (fs.statSync(at, { throwIfNoEntry: false })) return asks.onRecord(at) && !asks.holdsKnown(at) && holdsNothing(at) ? at : undefined;
+      target = fs.readlinkSync(at);
+    } catch (error) {
+      // Only a folder that is gone is looked for further up. One that is closed, or a link that leads back to itself, is not.
+      if (!isGone(error) || path.dirname(at) === at) return undefined;
+      continue;
+    }
+    if (followed.includes(at)) return undefined;
+    // Packdeck's record can name what was there by the link alone, so where it leads is not held against the record too.
+    return asks.onRecord(at) && emptyAt(path.resolve(path.dirname(at), target), { ...asks, onRecord: () => true }, [...followed, at]) ? at : undefined;
   }
 }
 
 // Each agent's folder that holds nothing although Packdeck has something in it on record. A drive that drops out leaves it
 // so, and so does someone who clears it; nothing tells the two apart. Taken for a folder never written in, it would be set
 // up afresh and the record of what is in the real one dropped, so it is left out until it holds something again.
-export function emptiedAgentFolders(home: string, homes: Homes): ClosedFolder[] {
-  const empty = [...new Set(agentFolders(homes).flatMap((folder) => emptyAt(folder) ?? []))];
-  if (empty.length === 0) return [];
-  const recorded = recordedPlaces(home);
-  return empty.map((at): ClosedFolder => ({ path: at, error: Object.assign(new Error(`${at} is empty`), { code: "ENOENT" }), emptied: true }))
-    .filter((folder) => recorded.some((file) => insideClosed([folder, ...resolvedPlace(folder)], file)));
+// showing also counts what a stopped change still has to put back, which a switch names by that record instead, and leaves
+// one that lists no names but refuses to look at any to closedAgentFolders, so that it is not named twice.
+// Every refresh asks this, so it looks only into folders the record names, and never into one that Packdeck's folder or
+// another agent's shows to hold something: above an agent that is not here, that is the person's whole home folder.
+export function emptiedAgentFolders(home: string, homes: Homes, { showing = false } = {}): ClosedFolder[] {
+  const recorded = [...new Set([...recordedPlaces(home), ...(showing ? filesInLostFolders(home) : [])].map((file) => path.dirname(file)))];
+  if (recorded.length === 0) return [];
+  const folders = agentFolders(homes);
+  const named = (at: string): ClosedFolder => ({ path: at, error: Object.assign(new Error(`${at} is empty`), { code: "ENOENT" }), emptied: true });
+  const asks = {
+    onRecord: (at: string) => {
+      const folder = named(at);
+      const places = [folder, ...resolvedPlace(folder)];
+      return recorded.some((place) => insideClosed(places, place));
+    },
+    holdsKnown: (at: string) => [home, ...folders].some((known) => known !== at && insideSource(known, at) && fs.existsSync(known)),
+  };
+  const empty = [...new Set(folders.flatMap((folder) => emptyAt(folder, asks) ?? []))];
+  return empty.filter((at) => !showing || !closedBy(at)).map(named);
 }
 
 // The folders a switch, a change set and Restore leave out: the closed ones, the emptied ones, and each agent's folder

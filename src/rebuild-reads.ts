@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { agentFolders } from "./closed-folders.ts";
 import { MAX_SCAN_FILE_BYTES, RAW_MCP_FILE_BYTES } from "./mcp.ts";
 import { installedCommandRoots, libraryRoot, resolveHarnessHomes } from "./paths.ts";
 import type { Homes } from "./types.ts";
@@ -18,14 +19,15 @@ export interface RebuildReads {
   // Followed by what is directly in them. What lies deeper, such as a skill's own files, needs Refresh.
   folders: string[];
   // Read, but never followed. Each says why. itself: only whether the file or folder is there is read, and nothing in it.
-  unfollowed: Array<{ path: string; why: string; itself?: true }>;
+  // emptiness: also whether the folder holds anything at all, and when it is gone the same of the nearest folder above it.
+  unfollowed: Array<{ path: string; why: string; itself?: true; emptiness?: true }>;
   // Claude Code rewrites this file all day. Only the tool servers in it count.
   claudeJson: string;
 }
 
 const PACKDECK_FILES = [
   "approvals.json", "bindings.json", "disabled-hooks.json", "disabled-mcp.json", "held-names.json", "plugin-history.json", "plugins.json",
-  "profiles.json", "settings.json", "state.json", "switch-receipts.json", "switches.json", "tags.json",
+  "profiles.json", "settings.json", "state.json", "switch-receipts.json", "switches.json", "tags.json", "translated-mcp.json",
   path.join("disabled", "entities.json"), path.join("disabled", "manifest.json"),
 ];
 
@@ -89,7 +91,7 @@ export function rebuildReads(
     { path: path.join(homes.packdeck, "agents"), why: "plugins.json names each agent logo by its digest" },
     { path: path.join(homes.packdeck, "disabled"), why: "entities.json and manifest.json, both followed, name everything moved here" },
     ...checked.map((folder) => ({ path: folder, why: "only checked to be a plain folder, and nothing in it is shown" })),
-    ...[...new Set(homeFolders)].map((home) => ({ path: home, why: "an agent whose folder is missing is found at the next refresh; following it would take in the person's whole home folder", itself: true as const })),
+    ...[...new Set(agentFolders(homes))].map((home) => ({ path: home, why: "an agent whose folder is missing or holds nothing is found at the next refresh; following it would take in the person's whole home folder", itself: true as const, emptiness: true as const })),
     ...[...new Set([...homeFolders, path.join(at.claude, "hooks"), ...homes.skillRoots.filter((root) => !root.custom).map((root) => path.dirname(root.path))])].map((home) => ({ path: path.join(home, "skills"), why: "looked up by name only to learn whether the folder it is in can be opened", itself: true as const })),
     // The top folder of a disk is left out: it is never a link, so no refresh looks at it.
     ...[...new Set(homes.skillRoots.filter((root) => root.custom).map((root) => path.dirname(root.path)))].filter((folder) => folder !== path.dirname(folder)).map((folder) => ({ path: folder, why: "only looked at to learn whether a skills folder the person added lies in a linked folder", itself: true as const })),

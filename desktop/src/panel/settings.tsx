@@ -424,7 +424,7 @@ export function Settings() {
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
                         <span className="inline-flex items-center gap-1">
                           <i className={`size-1.5 rounded-full ${cap.detected ? "bg-success" : cap.closed ? "bg-warning" : "bg-muted-foreground/40"}`} />
-                          {cap.detected ? "Detected" : cap.closed ? "Can't open its folder" : "Not detected"}
+                          {cap.detected ? "Detected" : cap.emptied ? "Its folder is empty" : cap.closed ? "Can't open its folder" : "Not detected"}
                         </span>
                         {formerly ? <span>Formerly {formerly}</span> : null}
                         {agent.command ? <span className="font-mono">· {agent.command}</span> : null}
