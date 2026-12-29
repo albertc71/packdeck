@@ -5,6 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import type { StateFile } from "../src/types.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -339,7 +340,7 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
     const grokPlugin = path.join(homes.grok, "plugins/pd-work");
     const grokSettings = path.join(homes.grok, "hooks/mine.json");
     const stateFile = path.join(homes.packdeck, "state.json");
-    return { root, bin, engine, first, second, third, ownA, ownB, grokPlugin, grokSettings, stateFile, write };
+    return { root, bin, engine, first, second, third, ownA, ownB, grokPlugin, grokSettings, stateFile, guardId: guard.id, write };
   };
 
   const flow = setupCodexJournal(t);
@@ -372,8 +373,8 @@ test("Undo refreshes an unchanged Grok Build folder and rebases unchanged journa
   assert.equal(fs.existsSync(flow.grokPlugin), false, "first Undo removes Work Grok plugin after unchanged-journal refreshes");
 
   const tampered = setupCodexJournal(t);
-  const state = JSON.parse(fs.readFileSync(tampered.stateFile, "utf8")) as { takeovers: unknown[] };
-  state.takeovers.push({ harness: "grok", path: "outside-edit" });
+  const state = JSON.parse(fs.readFileSync(tampered.stateFile, "utf8")) as StateFile;
+  state.takeovers.push({ agent: "claude", pluginId: "guard@team", packId: tampered.guardId });
   fs.writeFileSync(tampered.stateFile, JSON.stringify(state, null, 2) + "\n");
   const beforeHooks = fs.readFileSync(path.join(tampered.grokPlugin, "hooks/hooks.json"), "utf8");
   tampered.write(tampered.grokSettings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${tampered.ownA}"` }] }] } }));
