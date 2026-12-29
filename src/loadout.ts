@@ -8,7 +8,7 @@ import { givenHarnesses } from "./copy-switches.ts";
 import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
-import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
+import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
@@ -729,9 +729,8 @@ function codexListing(homes: Homes, home: string, showDescriptions: boolean): Co
   };
   return {
     inFolder: (skill, folder) => cost(skill, path.join(folder, "SKILL.md")),
-    // Codex puts the plugin's name before the name of each of its skills.
     inProfile: (skill, profileName, sharedFolder) =>
-      cost({ ...skill, name: `${pluginSlug(profileName)}:${skill.name}` }, codexPluginSkillFile(homes, home, profileName, skill.name, sharedFolder)),
+      cost({ ...skill, name: codexPluginSkillName(profileName, skill.name) }, codexPluginSkillFile(homes, home, profileName, skill.name, sharedFolder)),
   };
 }
 

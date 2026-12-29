@@ -20,7 +20,7 @@ export function HealthDetails({ need }: { need: HealthRow }) {
   if (need.kind === "clipped") return (
     <>
       <List>{need.skills.map((item, index) => <SheetRow key={index} title={item.skill} detail={`${item.chars.toLocaleString("en")} characters`} />)}</List>
-      <Next>{need.skills[0].display} reads the first {need.skills[0].capChars.toLocaleString("en")}. Shorten the description in the skill's SKILL.md, or put what matters most first.</Next>
+      <Next>{need.skills[0].display} reads the first {need.skills[0].capChars.toLocaleString("en")}. Shorten the description in its SKILL.md or command file, or put what matters most first.</Next>
     </>
   )
   if (need.kind === "unread") return <Unread files={need.files} />
