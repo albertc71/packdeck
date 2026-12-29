@@ -666,6 +666,8 @@ test("bounded check: ENOSPC across profile on, restore, and rollback leaves exac
     assert.equal(fs.readFileSync(live.files.claude, "utf8"), live.v.claudeOn);
     recovered.restore();
     assert.equal(fs.readFileSync(live.files.claude, "utf8"), live.v.claudeInit);
+    assert.deepEqual(strayTemps([live.homes.claude]), []);
+    assert.deepEqual(fs.readdirSync(live.homes.packdeck).filter((name) => name.startsWith(".settings-write-")), []);
   }
 });
 

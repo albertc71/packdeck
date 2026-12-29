@@ -881,8 +881,8 @@ test("recovery does not unlink an ordinary name in a settings claim", (t) => {
   fs.writeFileSync(path.join(home, `.settings-write-${hash}.json`), JSON.stringify({ stage: { ...stage, copy: renamed } }), { flag: "wx" });
   const engine = open();
   const notes = [...engine.restore(), ...engine.recoveryNotices()];
-  assert.ok(notes.some((notice) => notice.includes(renamed)), notes.join("\n"));
   assert.equal(fs.readFileSync(renamed, "utf8"), pending);
+  assert.ok(notes.some((notice) => notice.includes(renamed)), notes.join("\n"));
 });
 
 test("recovery names and keeps an edited, replaced, linked or relocated settings copy", (t) => {
