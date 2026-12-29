@@ -1720,6 +1720,326 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         engine.toggleHook(idA, true, "grok");
         assert.equal(fs.readFileSync(reqPath, "utf8"), reqToml);
       }
+
+      // Restoring a stashed hook into an absent folder (such as ~/.cursor or ~/.codex) must not create that folder
+      // if doing so would make another symlinked Grok reader reachable and flip a disabled hook in another file.
+      {
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-restore-redirects-other-");
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const codexDir = path.join(home, ".codex");
+        const codexPath = path.join(codexDir, "hooks.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        const soleNoisy = makeGroupJson(COMPAT_FILES[0], ["echo noisy"]);
+        const soleCursor = makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]);
+        const soleCodex = makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]);
+        write(".claude/settings.json", soleNoisy);
+        write(".cursor/hooks.json", soleCursor);
+        write(".codex/hooks.json", soleCodex);
+        write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[0]\n");
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        engine.toggleHook(cursorId, false);
+        engine.toggleHook(codexId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+        fs.rmSync(codexDir, { recursive: true });
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "linked.json"));
+
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+        assert.throws(
+          () => engine.toggleHook(cursorId, true),
+          /global\/settings:pre_tool_use\[0\]\.hooks\[0\].*shifting off echo noisy/,
+        );
+        assert.equal(fs.existsSync(cursorDir), false);
+        assert.throws(
+          () => engine.switchNamedHooks([cursorId], true),
+          (err: Error) =>
+            err.message.includes(cursorId) &&
+            err.message.includes("global/settings:pre_tool_use[0].hooks[0]") &&
+            err.message.endsWith("nothing was switched"),
+        );
+        assert.equal(fs.existsSync(cursorDir), false);
+        const restoreNotices = engine.restore(true);
+        assert.ok(
+          restoreNotices.some((line) => line.includes("global/settings:pre_tool_use[0].hooks[0]") && line.includes("echo noisy")),
+          restoreNotices.join(" | "),
+        );
+        assert.equal(fs.existsSync(cursorDir), false);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+
+        if (fs.existsSync(codexPath)) {
+          const codexBack = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+          engine.toggleHook(codexBack, false);
+          fs.rmSync(codexDir, { recursive: true });
+        }
+        const codexStashedId = loadStashedHooks(homes.packdeck).find((e) => e.sourceFile === codexPath)!.id;
+        fs.unlinkSync(path.join(hooksDir, "linked.json"));
+        fs.symlinkSync("../../.codex/../.claude/settings.json", path.join(hooksDir, "linked.json"));
+        assert.throws(
+          () => engine.toggleHook(codexStashedId, true),
+          /global\/settings:pre_tool_use\[0\]\.hooks\[0\].*shifting off echo noisy/,
+        );
+        assert.equal(fs.existsSync(codexDir), false);
+        assert.equal(fs.readFileSync(claudePath, "utf8"), soleNoisy);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+      }
+
+      for (const stage of ["beforeWrite", "ensurePrivateStaging"] as const) {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, write, engine } = openFixture(t, `packdeck-compat-restore-redirect-late-${stage}-`, (file) => { onWrite?.(file); });
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo noisy"]));
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[0]\n");
+        fs.mkdirSync(hooksDir, { recursive: true });
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        engine.toggleHook(cursorId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+
+        const origEnsure = settingsAclOps.ensurePrivateStaging;
+        let injected = false;
+        const plantLink = () => {
+          if (injected) return;
+          injected = true;
+          fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "linked.json"));
+        };
+        if (stage === "beforeWrite") {
+          onWrite = (file) => { if (file === cursorPath) plantLink(); };
+        } else {
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+            if (sourceFile === cursorPath) plantLink();
+            return origEnsure(sourceFile, target, identity);
+          };
+        }
+        try {
+          assert.throws(
+            () => engine.toggleHook(cursorId, true),
+            /global\/settings:pre_tool_use\[0\]\.hooks\[0\].*shifting off echo noisy/,
+            stage,
+          );
+        } finally {
+          settingsAclOps.ensurePrivateStaging = origEnsure;
+        }
+        assert.equal(injected, true, stage);
+        assert.equal(fs.existsSync(cursorDir), false, `${stage}: parent dir cleaned up / never left behind`);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"], stage);
+      }
+
+      {
+        const { home, write, engine } = openFixture(t, "packdeck-compat-restore-redirect-toml-");
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        write(".grok/requirements.toml", [
+          "[[hooks.PreToolUse]]",
+          'matcher = "Shell"',
+          'hooks = [{ type = "command", command = "echo req-noisy" }]',
+          "",
+        ].join("\n"));
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        write(".grok/disabled-hooks", "user:pre_tool_use[0].hooks[0]\n");
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        engine.toggleHook(cursorId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+        fs.symlinkSync("../.cursor/../.grok/requirements.toml", path.join(home, ".grok", "config.toml"));
+
+        assert.throws(
+          () => engine.toggleHook(cursorId, true),
+          /user:pre_tool_use\[0\]\.hooks\[0\].*echo req-noisy/,
+        );
+        assert.equal(fs.existsSync(cursorDir), false);
+      }
+
+      // On POSIX, backslashes are literal filename bytes (never separators) and case-sensitive names must not collapse.
+      {
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-restore-backslash-");
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        const linkedPath = path.join(hooksDir, "linked.json");
+        const soleNoisy = makeGroupJson(COMPAT_FILES[0], ["echo noisy"]);
+        write(".claude/other.txt", "keep\n");
+        write(".claude/settings.json", soleNoisy);
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.symlinkSync("../../.claude/settings.json", linkedPath);
+        write(".grok/disabled-hooks", "global/linked:pre_tool_use[0].hooks[0]\n");
+
+        const noisyId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo noisy")!.id;
+        engine.toggleHook(noisyId, false);
+        assert.equal(loadStashedHooks(homes.packdeck)[0].grokDisabledLine, "global/linked:pre_tool_use[0].hooks[0]");
+        fs.rmSync(claudePath);
+
+        for (const badTarget of [
+          "..\\..\\.claude\\settings.json",
+          "../../.claude\\settings.json",
+          `${home}\\.claude\\settings.json`,
+          "../../.claude/Settings.json",
+        ]) {
+          fs.unlinkSync(linkedPath);
+          fs.symlinkSync(badTarget, linkedPath);
+          assert.throws(
+            () => engine.toggleHook(noisyId, true),
+            /global\/linked:pre_tool_use\[0\]\.hooks\[0\].*global\/settings:pre_tool_use\[0\]\.hooks\[0\]/,
+            badTarget,
+          );
+          assert.throws(
+            () => engine.switchNamedHooks([noisyId], true),
+            (err: Error) =>
+              err.message.includes("global/linked:pre_tool_use[0].hooks[0]") &&
+              err.message.includes("global/settings:pre_tool_use[0].hooks[0]") &&
+              err.message.endsWith("nothing was switched"),
+            badTarget,
+          );
+          const notices = engine.restore(true);
+          assert.ok(
+            notices.some((line) => line.includes("global/linked:pre_tool_use[0].hooks[0]") && line.includes("global/settings:pre_tool_use[0].hooks[0]")),
+            `${badTarget}: ${notices.join(" | ")}`,
+          );
+          assert.equal(fs.existsSync(claudePath), false, badTarget);
+        }
+      }
+    }
+
+    // Per-occurrence TOML checks: restoring A into [X, B, C] where X, B, C share a command (with different env or
+    // identical fields) must refuse shifting disabled slots [1] and [2] and must refuse native slot mismatches.
+    for (const variant of ["fast-path", "hand-edited"] as const) {
+      for (const order of ["stash-first", "native-first"] as const) {
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-toml-occ-${variant}-${order}-`);
+        const cfgPath = path.join(home, ".grok", "config.toml");
+        const disabledPath = path.join(home, ".grok", "disabled-hooks");
+        const tomlDoc = [
+          "[[hooks.PreToolUse]]",
+          'matcher = "Shell"',
+          "hooks = [",
+          '  { type = "command", command = "echo A" },',
+          '  { type = "command", command = "echo same", env = { SLOT = "X" } },',
+          '  { type = "command", command = "echo same", env = { SLOT = "B" } },',
+          '  { type = "command", command = "echo same", env = { SLOT = "C" } },',
+          "]",
+          "",
+        ].join("\n");
+        write(".grok/config.toml", tomlDoc);
+
+        const idA = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo A")!.id;
+        engine.toggleHook(idA, false, "grok");
+        if (variant === "hand-edited") {
+          fs.appendFileSync(cfgPath, "\n# hand edit forcing structural TOML reinsert\n");
+        }
+        const cfgMid = fs.readFileSync(cfgPath, "utf8");
+        const stashMid = loadStashedHooks(homes.packdeck);
+        const disBC = "user:pre_tool_use[0].hooks[1]\nuser:pre_tool_use[0].hooks[2]\n";
+        write(".grok/disabled-hooks", disBC);
+
+        const grokNow = engine.hooks({ harness: "grok" }).filter((h) => h.sourceFile === cfgPath && !h.stashed);
+        const idC = grokNow.find((h) => h.grokHookName === "user:pre_tool_use[0].hooks[2]")!.id;
+        assert.deepEqual(
+          independentGrokHooks(home).map((h) => [h.grokName, h.disabled]),
+          [
+            ["user:pre_tool_use[0].hooks[0]", false],
+            ["user:pre_tool_use[0].hooks[1]", true],
+            ["user:pre_tool_use[0].hooks[2]", true],
+          ],
+          `${variant}-${order}`,
+        );
+
+        assert.throws(
+          () => engine.switchNamedHooks(order === "stash-first" ? [idA, idC] : [idC, idA], true, "grok"),
+          (err: Error) =>
+            err.message.includes("user:pre_tool_use[0].hooks[1]") &&
+            err.message.includes("user:pre_tool_use[0].hooks[2]") &&
+            err.message.endsWith("nothing was switched"),
+          `${variant}-${order}`,
+        );
+        assert.equal(fs.readFileSync(cfgPath, "utf8"), cfgMid, `${variant}-${order}`);
+        assert.equal(fs.readFileSync(disabledPath, "utf8"), disBC, `${variant}-${order}`);
+        assert.deepEqual(loadStashedHooks(homes.packdeck), stashMid, `${variant}-${order}`);
+      }
+    }
+
+    // Native TOML planned-mutation check when stash restore is allowed (config.toml -> requirements.toml with all
+    // user: slots [0..3] disabled so stashing A through requirements.toml saves user:pre_tool_use[0].hooks[0] and
+    // permits restoring A while shifting native C) plus late env-only replacement check at publication.
+    if (process.platform !== "win32") {
+      const tomlDoc = [
+        "[[hooks.PreToolUse]]",
+        'matcher = "Shell"',
+        "hooks = [",
+        '  { type = "command", command = "echo A" },',
+        '  { type = "command", command = "echo same", env = { SLOT = "X" } },',
+        '  { type = "command", command = "echo same", env = { SLOT = "B" } },',
+        '  { type = "command", command = "echo same", env = { SLOT = "C" } },',
+        "]",
+        "",
+      ].join("\n");
+      const tomlIdentical = [
+        "[[hooks.PreToolUse]]",
+        'matcher = "Shell"',
+        "hooks = [",
+        '  { type = "command", command = "echo A" },',
+        '  { type = "command", command = "echo dup" },',
+        '  { type = "command", command = "echo dup" },',
+        '  { type = "command", command = "echo dup" },',
+        "]",
+        "",
+      ].join("\n");
+      const disAll = [
+        "user:pre_tool_use[0].hooks[0]",
+        "user:pre_tool_use[0].hooks[1]",
+        "user:pre_tool_use[0].hooks[2]",
+        "user:pre_tool_use[0].hooks[3]",
+      ].join("\n") + "\n";
+      for (const [label, doc] of [["distinct-env", tomlDoc], ["identical-dup", tomlIdentical]] as const) {
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-toml-planned-dup-${label}-`);
+        const reqPath = path.join(home, ".grok", "requirements.toml");
+        const cfgPath = path.join(home, ".grok", "config.toml");
+        const disabledPath = path.join(home, ".grok", "disabled-hooks");
+        write(".grok/requirements.toml", doc);
+        fs.symlinkSync(reqPath, cfgPath);
+        write(".grok/disabled-hooks", disAll);
+
+        const idA = engine.hooks({ harness: "grok" }).find((h) => h.sourceFile === reqPath && h.command === "echo A")!.id;
+        engine.toggleHook(idA, false, "grok");
+        assert.equal(loadStashedHooks(homes.packdeck)[0].grokDisabledLine, "user:pre_tool_use[0].hooks[0]", label);
+        const reqMid = fs.readFileSync(reqPath, "utf8");
+        const idC = engine.hooks({ harness: "grok" }).find((h) => h.sourceFile === cfgPath && h.grokHookName === "user:pre_tool_use[0].hooks[2]")!.id;
+
+        for (const order of [[idA, idC], [idC, idA]]) {
+          assert.throws(
+            () => engine.switchNamedHooks(order, true, "grok"),
+            (err: Error) =>
+              err.message.includes(idC) &&
+              err.message.includes("user:pre_tool_use[0].hooks[2]") &&
+              err.message.endsWith("nothing was switched"),
+            label,
+          );
+          assert.equal(fs.readFileSync(reqPath, "utf8"), reqMid, label);
+          assert.equal(fs.readFileSync(disabledPath, "utf8"), disAll, label);
+        }
+
+        if (label === "distinct-env") {
+          const origEnsure = settingsAclOps.ensurePrivateStaging;
+          let mutated = false;
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+            if (sourceFile === disabledPath && !mutated) {
+              mutated = true;
+              write(".grok/requirements.toml", reqMid.replace('SLOT = "C"', 'SLOT = "B"'));
+            }
+            return origEnsure(sourceFile, target, identity);
+          };
+          try {
+            assert.throws(() => engine.toggleHook(idC, true, "grok"), /changed while Packdeck was preparing|now matches/);
+          } finally {
+            settingsAclOps.ensurePrivateStaging = origEnsure;
+          }
+          assert.equal(mutated, true);
+          assert.equal(fs.readFileSync(disabledPath, "utf8"), disAll);
+        }
+      }
     }
   }
 });

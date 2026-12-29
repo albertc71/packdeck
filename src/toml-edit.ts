@@ -2301,10 +2301,12 @@ function removeTomlArrayElement(text: string, arrayStart: number, arrayEnd: numb
   return { afterText: text.slice(0, arrayStart) + nextRaw + text.slice(arrayEnd), removedItem };
 }
 
-function insertTomlArrayElement(text: string, arrayStart: number, arrayEnd: number, itemText: string, index: number): string {
+function insertTomlArrayElement(text: string, arrayStart: number, arrayEnd: number, itemText: string, index: number): { text: string; insertedAt: number } {
   const raw = text.slice(arrayStart, arrayEnd);
-  const nextRaw = insertArraySpan(raw, tomlArrayElementSpans(raw), itemText, index, lineEnding(text));
-  return text.slice(0, arrayStart) + nextRaw + text.slice(arrayEnd);
+  const items = tomlArrayElementSpans(raw);
+  const insertedAt = items.length === 0 || index >= items.length ? items.length : Math.max(0, index);
+  const nextRaw = insertArraySpan(raw, items, itemText, index, lineEnding(text));
+  return { text: text.slice(0, arrayStart) + nextRaw + text.slice(arrayEnd), insertedAt };
 }
 
 function spliceOutRange(text: string, start: number, end: number): string {
@@ -2339,6 +2341,13 @@ function insertTomlBlockAt(text: string, pos: number, blockText: string, nl: str
   return `${head}${block}${tail}`;
 }
 
+export interface TomlHookMutation {
+  event: string;
+  groupIndex: number;
+  hookIndex: number;
+  groupChanged: boolean;
+}
+
 export interface RemovedTomlHook {
   afterText: string;
   tomlBlock?: string;
@@ -2348,6 +2357,7 @@ export interface RemovedTomlHook {
   tomlSplice: "block" | "inline-array" | "nested-table" | "table-array";
   removedGroup?: boolean;
   removedEvent?: boolean;
+  mutation: TomlHookMutation;
 }
 
 function isValidTomlDocument(text: string): boolean {
@@ -2372,9 +2382,17 @@ function validateTomlResult(text: string, event: string): string {
 
 export function removeParsedTomlHook(beforeText: string, target: ParsedTomlHook): RemovedTomlHook {
   const beforeValid = isValidTomlDocument(beforeText);
-  const check = (out: RemovedTomlHook): RemovedTomlHook => {
+  const check = (out: Omit<RemovedTomlHook, "mutation">): RemovedTomlHook => {
     if (beforeValid) validateTomlResult(out.afterText, target.event);
-    return out;
+    return {
+      ...out,
+      mutation: {
+        event: target.event,
+        groupIndex: target.groupIndex,
+        hookIndex: target.rawHookIndex ?? target.hookIndex,
+        groupChanged: Boolean(out.removedGroup || out.tomlSplice === "block"),
+      },
+    };
   };
   const splice = target.splice;
   const rawIndex = target.rawHookIndex;
@@ -2465,34 +2483,44 @@ export interface StashedTomlHookReinsert {
   removedGroup?: boolean;
 }
 
+export interface ReinsertedTomlHook {
+  text: string;
+  mutation: TomlHookMutation;
+}
+
 function insertIntoTableArrayForm(
   currentText: string,
   layout: TomlHookLayout,
   entry: StashedTomlHookReinsert,
   itemPos: number | undefined,
   nl: string,
-): string {
+): ReinsertedTomlHook {
   const inlineItem = entry.tomlInlineItem!;
   const candidates = layout.groups.filter((g) => g.kind === "table-array" && g.event === entry.event && g.hooksArraySpan);
   const matchingGroup =
     candidates.find((g) => g.groupIndex === entry.groupIndex && g.matcher === entry.matcher) ??
     candidates.find((g) => g.matcher === entry.matcher);
   if (matchingGroup?.hooksArraySpan) {
-    return insertTomlArrayElement(currentText, matchingGroup.hooksArraySpan.start, matchingGroup.hooksArraySpan.end, inlineItem, itemPos ?? Number.MAX_SAFE_INTEGER);
+    const { text, insertedAt } = insertTomlArrayElement(currentText, matchingGroup.hooksArraySpan.start, matchingGroup.hooksArraySpan.end, inlineItem, itemPos ?? Number.MAX_SAFE_INTEGER);
+    return { text, mutation: { event: entry.event, groupIndex: matchingGroup.groupIndex, hookIndex: insertedAt, groupChanged: false } };
   }
   const groupLiteral = entry.tomlSplice === "table-array" && entry.removedGroup && entry.tomlBlock
     ? entry.tomlBlock
     : `{ ${entry.matcher ? `matcher = ${quoteToml(entry.matcher, false)}, ` : ""}hooks = [${inlineItem}] }`;
   const eventArr = layout.eventArrays.find((ea) => ea.event === entry.event);
   if (eventArr) {
-    return insertTomlArrayElement(currentText, eventArr.arrStart, eventArr.arrEnd, groupLiteral, entry.groupIndex ?? Number.MAX_SAFE_INTEGER);
+    const { text, insertedAt } = insertTomlArrayElement(currentText, eventArr.arrStart, eventArr.arrEnd, groupLiteral, entry.groupIndex ?? Number.MAX_SAFE_INTEGER);
+    return { text, mutation: { event: entry.event, groupIndex: insertedAt, hookIndex: 0, groupChanged: true } };
   }
   const hooksTable = findTable(currentText, "[hooks]");
   if (hooksTable) {
     const insertAt = blockContentEnd(currentText, hooksTable.headerEnd, hooksTable.end);
     const before = currentText.slice(0, insertAt);
     const sep = before.length > 0 && !before.endsWith("\n") ? nl : "";
-    return `${before}${sep}${formatTomlKey(entry.event)} = [${groupLiteral}]${nl}${currentText.slice(insertAt)}`;
+    return {
+      text: `${before}${sep}${formatTomlKey(entry.event)} = [${groupLiteral}]${nl}${currentText.slice(insertAt)}`,
+      mutation: { event: entry.event, groupIndex: 0, hookIndex: 0, groupChanged: true },
+    };
   }
   if (declaresAsKey(currentText, "hooks")) {
     const blocks = [...tableBlocks(currentText)];
@@ -2500,9 +2528,15 @@ function insertIntoTableArrayForm(
     const insertAt = blockContentEnd(currentText, 0, firstTable);
     const before = currentText.slice(0, insertAt);
     const sep = before.length > 0 && !before.endsWith("\n") ? nl : "";
-    return `${before}${sep}hooks.${formatTomlKey(entry.event)} = [${groupLiteral}]${nl}${currentText.slice(insertAt)}`;
+    return {
+      text: `${before}${sep}hooks.${formatTomlKey(entry.event)} = [${groupLiteral}]${nl}${currentText.slice(insertAt)}`,
+      mutation: { event: entry.event, groupIndex: 0, hookIndex: 0, groupChanged: true },
+    };
   }
-  return appendTomlText(currentText, `[hooks]${nl}${formatTomlKey(entry.event)} = [${groupLiteral}]`);
+  return {
+    text: appendTomlText(currentText, `[hooks]${nl}${formatTomlKey(entry.event)} = [${groupLiteral}]`),
+    mutation: { event: entry.event, groupIndex: 0, hookIndex: 0, groupChanged: true },
+  };
 }
 
 function insertIntoInlineArrayTableForm(
@@ -2511,7 +2545,7 @@ function insertIntoInlineArrayTableForm(
   entry: StashedTomlHookReinsert,
   itemPos: number | undefined,
   nl: string,
-): string {
+): ReinsertedTomlHook {
   const inlineItem = entry.tomlInlineItem!;
   const headerMatches = (g: TomlHookGroup) =>
     g.matcher === entry.matcher && (!entry.tomlGroupHeader || g.header.trim() === entry.tomlGroupHeader.trim());
@@ -2520,36 +2554,45 @@ function insertIntoInlineArrayTableForm(
     candidates.find((g) => g.groupIndex === entry.groupIndex && headerMatches(g)) ??
     candidates.find(headerMatches);
   if (target?.hooksArraySpan) {
-    return insertTomlArrayElement(currentText, target.hooksArraySpan.start, target.hooksArraySpan.end, inlineItem, itemPos ?? Number.MAX_SAFE_INTEGER);
+    const { text, insertedAt } = insertTomlArrayElement(currentText, target.hooksArraySpan.start, target.hooksArraySpan.end, inlineItem, itemPos ?? Number.MAX_SAFE_INTEGER);
+    return { text, mutation: { event: entry.event, groupIndex: target.groupIndex, hookIndex: insertedAt, groupChanged: false } };
   }
+  const existingGroups = layout.groups.filter((g) => g.kind !== "direct" && g.event === entry.event).length;
   if (entry.tomlSplice === "inline-array" && entry.tomlBlock && entry.removedGroup) {
-    return appendTomlText(currentText, entry.tomlBlock);
+    return {
+      text: appendTomlText(currentText, entry.tomlBlock),
+      mutation: { event: entry.event, groupIndex: existingGroups, hookIndex: 0, groupChanged: true },
+    };
   }
   const header =
     entry.tomlGroupHeader ??
     `[[hooks.${formatTomlKey(entry.event)}]]${entry.matcher ? `${nl}matcher = ${quoteToml(entry.matcher, false)}` : ""}`;
-  return appendTomlText(currentText, `${header}${nl}hooks = [${inlineItem}]`);
+  return {
+    text: appendTomlText(currentText, `${header}${nl}hooks = [${inlineItem}]`),
+    mutation: { event: entry.event, groupIndex: existingGroups, hookIndex: 0, groupChanged: true },
+  };
 }
 
-export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlHookReinsert): string {
+export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlHookReinsert): ReinsertedTomlHook {
   const nl = lineEnding(currentText || entry.tomlBlock || entry.tomlGroupHeader || "\n");
   const mode = entry.tomlSplice ?? "block";
   const itemPos = entry.tomlItemIndex ?? entry.hookIndex;
   const layout = parseTomlHookLayout(currentText);
   const hasTableArrayForEvent = layout.eventArrays.some((ea) => ea.event === entry.event);
   const hasEventTableForEvent = layout.groups.some((g) => g.kind !== "table-array" && g.event === entry.event);
+  const existingGroups = layout.groups.filter((g) => g.kind !== "direct" && g.event === entry.event).length;
   const headerMatches = (g: TomlHookGroup) =>
     g.matcher === entry.matcher && (!entry.tomlGroupHeader || g.header.trim() === entry.tomlGroupHeader.trim());
 
-  let nextText: string;
+  let result: ReinsertedTomlHook;
   if (mode === "inline-array" && entry.tomlInlineItem) {
     // Follow the file's current form when a hand edit switched this event to [hooks] / hooks.<event> = [...].
-    nextText = hasTableArrayForEvent
+    result = hasTableArrayForEvent
       ? insertIntoTableArrayForm(currentText, layout, entry, itemPos, nl)
       : insertIntoInlineArrayTableForm(currentText, layout, entry, itemPos, nl);
   } else if (mode === "table-array" && entry.tomlInlineItem) {
     // Follow the file's current form when a hand edit switched this event to [[hooks.<event>]].
-    nextText = hasEventTableForEvent
+    result = hasEventTableForEvent
       ? insertIntoInlineArrayTableForm(currentText, layout, entry, itemPos, nl)
       : insertIntoTableArrayForm(currentText, layout, entry, itemPos, nl);
   } else if (mode === "nested-table" && entry.tomlBlock) {
@@ -2564,16 +2607,25 @@ export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlH
       const children = target.children ?? [];
       const idx = itemPos ?? children.length;
       if (idx >= 0 && idx < children.length) {
-        nextText = insertTomlBlockAt(currentText, children[idx].start, entry.tomlBlock, nl);
+        result = {
+          text: insertTomlBlockAt(currentText, children[idx].start, entry.tomlBlock, nl),
+          mutation: { event: entry.event, groupIndex: target.groupIndex, hookIndex: idx, groupChanged: false },
+        };
       } else {
         const pos = children.length > 0 ? children[children.length - 1].end : target.contentEnd;
-        nextText = insertTomlBlockAt(currentText, pos, entry.tomlBlock, nl);
+        result = {
+          text: insertTomlBlockAt(currentText, pos, entry.tomlBlock, nl),
+          mutation: { event: entry.event, groupIndex: target.groupIndex, hookIndex: children.length, groupChanged: false },
+        };
       }
     } else {
       const header =
         entry.tomlGroupHeader ??
         `[[hooks.${formatTomlKey(entry.event)}]]${entry.matcher ? `${nl}matcher = ${quoteToml(entry.matcher, false)}` : ""}`;
-      nextText = appendTomlText(currentText, `${header}${nl}${nl}${entry.tomlBlock.trimEnd()}`);
+      result = {
+        text: appendTomlText(currentText, `${header}${nl}${nl}${entry.tomlBlock.trimEnd()}`),
+        mutation: { event: entry.event, groupIndex: existingGroups, hookIndex: 0, groupChanged: true },
+      };
     }
   } else {
     if (!entry.tomlBlock) {
@@ -2582,10 +2634,13 @@ export function reinsertStashedTomlHook(currentText: string, entry: StashedTomlH
     if (hasTableArrayForEvent) {
       throw new Error(`cannot restore [[hooks.${entry.event}]] because ${entry.event} is now declared as an inline array under [hooks]; edit the file by hand`);
     }
-    nextText = appendTomlText(currentText, entry.tomlBlock);
+    result = {
+      text: appendTomlText(currentText, entry.tomlBlock),
+      mutation: { event: entry.event, groupIndex: existingGroups, hookIndex: 0, groupChanged: true },
+    };
   }
 
-  return validateTomlResult(nextText, entry.event);
+  return { text: validateTomlResult(result.text, entry.event), mutation: result.mutation };
 }
 
 // Standalone parseable TOML text for a stashed TOML hook, used when reading its source or HTTP headers.
