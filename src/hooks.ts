@@ -4859,7 +4859,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
     }
     for (const word of Object.values(shownScriptWords(hook, shownHome))) {
-      const file = path.isAbsolute(word) ? word : path.resolve(shownScriptBase(hook, realOf, around), word);
+      const file = path.isAbsolute(word) ? path.resolve(word) : path.resolve(shownScriptBase(hook, realOf, around), word);
       // The screen refuses a file outside the agents' folders, such as the installed node a command names by its path.
       if (!fs.existsSync(file) || insideRoot(realOf(file), roots)) scripts.add(file);
       if (!path.isAbsolute(word) && process.platform !== "win32") for (const manifest of around(hook.sourceFile).lookedFor) markers.add(manifest);
