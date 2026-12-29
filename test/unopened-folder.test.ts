@@ -631,9 +631,9 @@ test("whichever agents' plugins folders cannot be opened and wherever a profile'
         // Grok Build also loads what Claude Code has installed, so one of a profile that is off shows as a leak.
         const leaks = !grokShut && known.some((way) => way === "catalog" || way === "settings");
         assert.deepEqual(claims, leaks ? ["claude-fallback-plugin"] : [], `claimed of Grok Build, ${label}`);
-        // The loadout looks for profile plugins whenever any profile exists, even when all are off.
+        // The loadout looks for profile plugins even with no profile saved, so a renamed or deleted profile's Antigravity copy is checked.
         const warned = computeBlindSpots(homes, homes.packdeck).warnings.filter(({ path: folder, message }) => folder === at(".grok/plugins") || /scan hooks/.test(message));
-        assert.deepEqual(warned.map(({ message }) => message), grokShut && (ways.includes("profile off") || ways.includes("profile on")) ? ["Could not open a plugins folder: EACCES: permission denied"] : [], `blind-spots, ${label}`);
+        assert.deepEqual(warned.map(({ message }) => message), grokShut && known.length ? ["Could not open a plugins folder: EACCES: permission denied"] : [], `blind-spots, ${label}`);
       });
       tried += 1;
     }
