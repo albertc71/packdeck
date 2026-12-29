@@ -1558,11 +1558,6 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
     ...scan,
     ...(returning ? { view: returning.view, knownName: (relativePath) => returning.names.get(relativePath) ?? scan?.knownName?.(relativePath) } : {}),
   });
-  // Apply compares real folders, and a link realpathSync cannot follow has none here. The disk tells it only once the skills are back.
-  if (returning) for (const skill of onDisk) {
-    if (!skill.isSymlink || skill.symlinkTarget) continue;
-    try { skill.symlinkTarget = returning.view.opened(skill.directory); } catch { /* Gone since the scan. */ }
-  }
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
   const ledTo = linksBefore(quarantine);
   const quarantinedForRoot: SkillRecord[] = quarantine
