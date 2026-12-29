@@ -279,7 +279,12 @@ export interface StashedHookEntry {
   removedEvent?: boolean;
   removedHooksContainer?: boolean;
   flatEntry?: boolean;
+  grokHookName?: string;
   tomlBlock?: string;
+  tomlInlineItem?: string;
+  tomlGroupHeader?: string;
+  tomlItemIndex?: number;
+  tomlSplice?: "block" | "inline-array" | "nested-table" | "table-array";
   beforeFileSha256: string;
   afterFileSha256: string;
   beforeFileText?: string;

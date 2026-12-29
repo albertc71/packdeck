@@ -119,7 +119,8 @@ test("formal rule 1: enforced Grok policy hooks never disable and unapproved/sta
         } else {
           const off = engine.toggleHook(hook.id, false);
           assert.equal(off.changed, true);
-          assert.equal(off.hook.states[0].status, "off-packdeck");
+          assert.equal(off.hook.states[0].status, "stashed");
+          assert.equal(fs.existsSync(disabledFile), false, `layer=${layer} must stash cleanly without writing disabled-hooks`);
           const on = engine.toggleHook(hook.id, true);
           assert.equal(on.changed, true);
           assert.equal(on.hook.states[0].status, "on");

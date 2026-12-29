@@ -18,7 +18,7 @@ import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
 import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
-import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
+import { assignmentValue, parseTomlHookLayout, readTomlTableBooleans, tomlStatements, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 
 export type DedupeKind = "skill" | "hook" | "agent";
@@ -2062,27 +2062,157 @@ function checkExecutableExtensions(dir: string, harness: HarnessId, warnings: De
   }
 }
 
-export function readGrokDisabledHookNames(grokHome: string, within?: string): Set<string> {
-  const file = path.join(grokHome, "disabled-hooks");
-  const out = new Set<string>();
-  try {
-    const stat = lstatOrAbsent(file, within);
-    if (!stat || !stat.isFile()) return out;
-    for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
-      const trimmed = raw.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      out.add(trimmed);
+// Grok Build 2.0.15 maps these 54 event spellings to 15 canonical snake_case names in disabled-hooks.
+const GROK_EVENT_CANONICAL: Record<string, string> = {
+  session_start: "session_start",
+  SessionStart: "session_start",
+  sessionStart: "session_start",
+  user_prompt_submit: "user_prompt_submit",
+  UserPromptSubmit: "user_prompt_submit",
+  beforeSubmitPrompt: "user_prompt_submit",
+  pre_tool_use: "pre_tool_use",
+  PreToolUse: "pre_tool_use",
+  preToolUse: "pre_tool_use",
+  beforeShellExecution: "pre_tool_use",
+  beforeMCPExecution: "pre_tool_use",
+  beforeReadFile: "pre_tool_use",
+  post_tool_use: "post_tool_use",
+  PostToolUse: "post_tool_use",
+  postToolUse: "post_tool_use",
+  afterShellExecution: "post_tool_use",
+  afterMCPExecution: "post_tool_use",
+  afterFileEdit: "post_tool_use",
+  afterAgentResponse: "post_tool_use",
+  afterAgentThought: "post_tool_use",
+  post_tool_use_failure: "post_tool_use_failure",
+  PostToolUseFailure: "post_tool_use_failure",
+  postToolUseFailure: "post_tool_use_failure",
+  stop: "stop",
+  Stop: "stop",
+  stop_failure: "stop_failure",
+  StopFailure: "stop_failure",
+  stopFailure: "stop_failure",
+  stop_cancelled: "stop_cancelled",
+  StopCancelled: "stop_cancelled",
+  stopCancelled: "stop_cancelled",
+  notification: "notification",
+  Notification: "notification",
+  permission_denied: "permission_denied",
+  PermissionDenied: "permission_denied",
+  permissionDenied: "permission_denied",
+  subagent_start: "subagent_start",
+  SubagentStart: "subagent_start",
+  subagentStart: "subagent_start",
+  subagent_stop: "subagent_stop",
+  SubagentStop: "subagent_stop",
+  subagentStop: "subagent_stop",
+  subagent_end: "subagent_stop",
+  SubagentEnd: "subagent_stop",
+  subagentEnd: "subagent_stop",
+  pre_compact: "pre_compact",
+  PreCompact: "pre_compact",
+  preCompact: "pre_compact",
+  post_compact: "post_compact",
+  PostCompact: "post_compact",
+  postCompact: "post_compact",
+  session_end: "session_end",
+  SessionEnd: "session_end",
+  sessionEnd: "session_end",
+};
+
+// Grok Build numbers SubagentEnd groups apart from SubagentStop groups although both print subagent_stop.
+const GROK_SUBAGENT_END_SPELLINGS = new Set(["subagent_end", "SubagentEnd", "subagentEnd"]);
+
+export function grokEventSpec(rawEvent: string): { canonical: string; bucket: string } | null {
+  if (!Object.hasOwn(GROK_EVENT_CANONICAL, rawEvent)) return null;
+  const canonical = GROK_EVENT_CANONICAL[rawEvent];
+  return { canonical, bucket: GROK_SUBAGENT_END_SPELLINGS.has(rawEvent) ? "subagent_end" : canonical };
+}
+
+// Grok Build 2.0.15 numbers hook groups per canonical event bucket in file key order,
+// keeping raw array indices inside each group's hooks array.
+export function grokJsonHookNames(hooksObj: Record<string, unknown>, stem: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const mergedGroups = new Map<string, number>();
+  for (const [rawEvent, groups] of Object.entries(hooksObj)) {
+    if (!Array.isArray(groups)) continue;
+    const spec = grokEventSpec(rawEvent);
+    for (let gi = 0; gi < groups.length; gi += 1) {
+      const group = groups[gi];
+      if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+      const rec = group as Record<string, unknown>;
+      if (!Array.isArray(rec.hooks)) continue;
+      const mergedGi = spec ? (mergedGroups.get(spec.bucket) ?? 0) : -1;
+      if (spec) mergedGroups.set(spec.bucket, mergedGi + 1);
+      if (!spec) continue;
+      for (let hi = 0; hi < rec.hooks.length; hi += 1) {
+        out.set(`${rawEvent}\0${gi}\0${hi}`, `global/${stem}:${spec.canonical}[${mergedGi}].hooks[${hi}]`);
+      }
     }
-  } catch {
-    // Unreadable disabled-hooks leaves no guessed names.
   }
   return out;
 }
 
-export function isGrokHookDisabled(disabledSet: ReadonlySet<string>, grokHookName: string, stem?: string): boolean {
-  if (disabledSet.has(grokHookName)) return true;
-  if (stem && (disabledSet.has(`global/${stem}`) || disabledSet.has(stem))) return true;
-  return false;
+// Canonical disabled-hooks names (indexed by position in layout.hooks) for Grok Build TOML hook files
+// (user: for config.toml, managed: for managed_config.toml, requirements/user: for unsigned requirements.toml).
+// TOML collects every [[hooks.<Event>]] under its key in first-seen key order; mirror that before assigning bucket indices.
+export function grokTomlHookNames(layout: TomlHookLayout, prefix: string): Map<number, string> {
+  const out = new Map<number, string>();
+  const mergedGroups = new Map<string, number>();
+  const groupAssigned = new Map<number, { canonical: string; mergedGi: number }>();
+  const byEvent = new Map<string, number[]>();
+  for (let i = 0; i < layout.groups.length; i += 1) {
+    const g = layout.groups[i];
+    if (g.kind === "direct") continue;
+    const list = byEvent.get(g.event) ?? [];
+    list.push(i);
+    byEvent.set(g.event, list);
+  }
+  for (const [rawEvent, groupIndices] of byEvent) {
+    const spec = grokEventSpec(rawEvent);
+    if (!spec) continue;
+    for (const gi of groupIndices) {
+      const mergedGi = mergedGroups.get(spec.bucket) ?? 0;
+      mergedGroups.set(spec.bucket, mergedGi + 1);
+      groupAssigned.set(gi, { canonical: spec.canonical, mergedGi });
+    }
+  }
+  for (let i = 0; i < layout.hooks.length; i += 1) {
+    const h = layout.hooks[i];
+    if (h.groupOrderIndex === undefined) continue;
+    const assigned = groupAssigned.get(h.groupOrderIndex);
+    if (!assigned) continue;
+    const hi = h.rawHookIndex ?? h.hookIndex;
+    out.set(i, `${prefix}:${assigned.canonical}[${assigned.mergedGi}].hooks[${hi}]`);
+  }
+  return out;
+}
+
+export function readGrokDisabledHooksState(grokHome: string, within?: string): { names: Set<string>; unreadable?: string } {
+  const file = path.join(grokHome, "disabled-hooks");
+  const names = new Set<string>();
+  try {
+    const stat = lstatOrAbsent(file, within);
+    if (!stat) return { names };
+    if (!stat.isFile()) return { names, unreadable: "not a plain file" };
+    for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      names.add(trimmed);
+    }
+    return { names };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return { names, unreadable: code ?? (error instanceof Error ? error.message : String(error)) };
+  }
+}
+
+export function readGrokDisabledHookNames(grokHome: string, within?: string): Set<string> {
+  return readGrokDisabledHooksState(grokHome, within).names;
+}
+
+export function isGrokHookDisabled(disabledSet: ReadonlySet<string>, grokHookName: string): boolean {
+  return disabledSet.has(grokHookName);
 }
 
 export function readGrokSubagentTogglesFromFile(grokConfigPath: string, warnings?: DedupeWarning[], within?: string): Record<string, boolean> {
@@ -2128,9 +2258,12 @@ function extractTomlHooks(
   disabledGrokNames?: ReadonlySet<string>,
   grokPrefix?: string,
 ): void {
+  const layout = settingsRead(filePath, () => parseTomlHookLayout(text), () => ({ hooks: [], groups: [], eventArrays: [] }));
+  const grokNames = disabledGrokNames && grokPrefix ? grokTomlHookNames(layout, grokPrefix) : null;
   let idx = 0;
-  for (const parsed of settingsRead(filePath, () => parseTomlHooks(text), () => [])) {
-    const grokName = grokPrefix ? `${grokPrefix}:${parsed.event}[${parsed.groupIndex}].hooks[${parsed.hookIndex}]` : undefined;
+  for (let i = 0; i < layout.hooks.length; i += 1) {
+    const parsed = layout.hooks[i];
+    const grokName = grokNames?.get(i);
     if (disabledGrokNames && grokName && isGrokHookDisabled(disabledGrokNames, grokName)) continue;
     const rawTarget = parsed.command
       ? (parsed.args?.length ? `${parsed.command} ${parsed.args.join(" ")}` : parsed.command)
@@ -2320,11 +2453,11 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         const parsed = readJsonSafe(full, warnings, "grok");
         if (!parsed) continue;
         const stem = entry.name.replace(/\.json$/i, "");
-        if (grokDisabledHooks.has(`global/${stem}`) || grokDisabledHooks.has(stem)) continue;
         const before = items.length;
         extractHooksFromObject(parsed, "grok", full, items, grokHooksDir, hookHome);
-        // Filter out individual handlers disabled in ~/.grok/disabled-hooks.
+        // Filter out individual handlers disabled in ~/.grok/disabled-hooks using Grok Build's canonical event names.
         if (grokDisabledHooks.size > 0 && parsed.hooks && typeof parsed.hooks === "object" && !Array.isArray(parsed.hooks)) {
+          const grokNames = grokJsonHookNames(parsed.hooks as Record<string, unknown>, stem);
           const disabledIndices = new Set<number>();
           let cursor = 0;
           for (const [ev, val] of Object.entries(parsed.hooks as Record<string, unknown>)) {
@@ -2340,8 +2473,8 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
                 const hr = h as Record<string, unknown>;
                 const rawTarget = typeof hr.command === "string" ? hr.command : typeof hr.url === "string" ? hr.url : "";
                 if (!rawTarget) continue;
-                const grokName = `global/${stem}:${ev}[${gi}].hooks[${hi}]`;
-                if (isGrokHookDisabled(grokDisabledHooks, grokName, stem)) disabledIndices.add(cursor);
+                const grokName = Array.isArray(rec.hooks) ? grokNames.get(`${ev}\0${gi}\0${hi}`) : undefined;
+                if (grokName && isGrokHookDisabled(grokDisabledHooks, grokName)) disabledIndices.add(cursor);
                 cursor += 1;
               }
             }
@@ -2357,7 +2490,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     }
   }
   const grokConfigText = readGrokConfigText(grokConfig, undefined, homeScope);
-  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, hookHome, grokDisabledHooks, "config.toml");
+  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, hookHome, grokDisabledHooks, "user");
 
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
     const parsed = readJsonSafe(file, warnings, "claude", homeScope);

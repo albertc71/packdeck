@@ -2,7 +2,7 @@
 
 Packdeck's own code is under the MIT License in [LICENSE](LICENSE). This file lists the parts of Packdeck that come from other people, each under its own license, and the trademarks Packdeck shows.
 
-The `packdeck` command uses saxes and xmlchars to parse SVG logos and smol-toml to read Grok Build plugin settings. The desktop app's installers bundle the parts below. Packages used only to build or test Packdeck are not bundled into the installers, so they are not listed.
+The `packdeck` command uses saxes and xmlchars to parse SVG logos and smol-toml to read Grok Build plugin settings and validate TOML settings files after editing hooks. The desktop app's installers bundle the parts below. Packages used only to build or test Packdeck are not bundled into the installers, so they are not listed.
 
 ## Copied source code
 

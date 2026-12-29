@@ -19,7 +19,7 @@ import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from 
 import { CODEX_EVENTS, packParts, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { removeTree } from "./remove-tree.ts";
 import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, StopNotConfirmed } from "./store.ts";
-import { parseTomlHooks } from "./toml-edit.ts";
+import { parseTomlHooks, stashedTomlHookText } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { Homes, HookKind, HookRecord } from "./types.ts";
 
@@ -1304,8 +1304,9 @@ function readHttpHeadersFromSource(homes: Homes, home: string, hook: HookRecord)
   if (hook.stashed) {
     const entry = loadStashedHooks(home).find((item) => item.id === hook.id);
     if (isRecord(entry?.entryJson)) return extractStringHeaders(entry.entryJson);
-    if (typeof entry?.tomlBlock === "string") {
-      const parsedToml = parseTomlHooks(entry.tomlBlock);
+    const tomlText = entry ? stashedTomlHookText(entry) : null;
+    if (tomlText) {
+      const parsedToml = parseTomlHooks(tomlText);
       const match = parsedToml.find((item) => item.url === hook.url) ?? parsedToml[0];
       return match?.headers ? { ...match.headers } : {};
     }
@@ -1925,12 +1926,42 @@ function writeGuardrails(home: string, cases: HookGuardrail[]): void {
   atomicWrite(path.join(home, STORE_NAME), contents, undefined, undefined, 0o600);
 }
 
+// Keep saved guardrails reachable for Grok hooks that previously stored positional grokHookName keys (with raw event
+// spelling and config.toml/global/<stem> prefixes) before Grok hooks switched to hash-based stable ids.
+function guardrailGrokName(hook: HookRecord): string | undefined {
+  if (hook.rootId !== "grok" && hook.rootId !== "grok-system") return hook.grokHookName;
+  const rawEvent = hook.rawEvent ?? hook.event;
+  const gi = hook.groupIndex ?? 0;
+  const hi = hook.hookIndex ?? 0;
+  const base = path.basename(hook.sourceFile);
+  if (hook.rootId === "grok-system") {
+    const src = base === "managed_config.toml" ? "system_managed" : "requirements/system";
+    return `${src}:${rawEvent}[${gi}].hooks[${hi}]`;
+  }
+  if (hook.storage === "inline-json") {
+    const stem = path.basename(hook.sourceFile, path.extname(hook.sourceFile));
+    return `global/${stem}:${rawEvent}[${gi}].hooks[${hi}]`;
+  }
+  if (hook.storage === "inline-toml" || hook.storage === "policy") {
+    const src =
+      base === "config.toml"
+        ? "config.toml"
+        : base === "managed_config.toml"
+          ? "managed_config.toml"
+          : hook.enforced
+            ? "requirements/signed"
+            : "requirements/user";
+    return `${src}:${rawEvent}[${gi}].hooks[${hi}]`;
+  }
+  return hook.grokHookName;
+}
+
 function guardrailHookKey(hook: HookRecord): string {
   // A runner ID can change with the script bytes. Keep the case tied to the same declaration, not the old bytes or a different command at that position.
   // Antigravity numbers hooks within each named group, so the group name tells two groups' hooks apart.
   return sha256Text(JSON.stringify([
     hook.rootId, hook.sourceFile, hook.groupName, hook.partId, hook.rawEvent ?? hook.event, hook.matcher,
-    hook.groupIndex, hook.hookIndex, hook.grokHookName, hook.kind, hook.command, hook.argv,
+    hook.groupIndex, hook.hookIndex, guardrailGrokName(hook), hook.kind, hook.command, hook.argv,
   ]));
 }
 
