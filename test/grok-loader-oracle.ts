@@ -42,15 +42,11 @@ export interface GrokOracleHook extends GrokLoadedHook {
   disabled: boolean;
 }
 
-export interface GrokOracleOptions {
-  compat?: { claude?: boolean; cursor?: boolean };
-}
-
 // Independent oracle derived from Grok Build 2.0.15's observed loader (never calling src/toml-edit.ts, src/dedupe.ts,
 // or src/hooks.ts): every plain-object entry in a JSON or TOML event array occupies a group index (including flat
 // entries without a hooks array and empty groups), raw hook array indices are preserved across invalid entries, and
 // ~/.grok/disabled-hooks matches exact canonical names.
-export function independentGrokHooks(home: string, options: GrokOracleOptions = {}): GrokOracleHook[] {
+export function independentGrokHooks(home: string): GrokOracleHook[] {
   const grokDir = path.join(home, ".grok");
   const disabledFile = path.join(grokDir, "disabled-hooks");
   const disabled = new Set<string>();
@@ -60,8 +56,6 @@ export function independentGrokHooks(home: string, options: GrokOracleOptions = 
       if (trimmed && !trimmed.startsWith("#")) disabled.add(trimmed);
     }
   }
-  const compatClaude = options.compat?.claude ?? true;
-  const compatCursor = options.compat?.cursor ?? true;
   const out: GrokOracleHook[] = [];
 
   const collectFromHooksMap = (hooksObj: Record<string, unknown>, sourceLabel: string, disabledPrefix: string): void => {
@@ -123,19 +117,15 @@ export function independentGrokHooks(home: string, options: GrokOracleOptions = 
       readJsonFile(path.join(hooksDir, name), `grok:${name}`, name.slice(0, -5));
     }
   }
-  if (compatClaude) {
-    readJsonFile(path.join(home, ".claude", "settings.json"), "claude:settings.json", "settings");
-    readJsonFile(path.join(home, ".claude", "settings.local.json"), "claude:settings.local.json", "settings.local");
-  }
-  if (compatCursor) {
-    readJsonFile(path.join(home, ".cursor", "hooks.json"), "cursor:hooks.json", "hooks");
-  }
+  readJsonFile(path.join(home, ".claude", "settings.json"), "claude:settings.json", "settings");
+  readJsonFile(path.join(home, ".claude", "settings.local.json"), "claude:settings.local.json", "settings.local");
+  readJsonFile(path.join(home, ".cursor", "hooks.json"), "cursor:hooks.json", "hooks");
 
   return out;
 }
 
-export function independentGrokLoad(home: string, options: GrokOracleOptions = {}): GrokLoadedHook[] {
-  return independentGrokHooks(home, options)
+export function independentGrokLoad(home: string): GrokLoadedHook[] {
+  return independentGrokHooks(home)
     .filter((hook) => !hook.disabled)
     .map(({ source, event, matcher, command }) => ({ source, event, matcher, command }));
 }

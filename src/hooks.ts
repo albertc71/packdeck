@@ -871,12 +871,13 @@ interface StashSwitch {
   text: [before: string | null, after: string | null];
   entries: StashedHookEntry[];
   enabled: boolean;
+  grokGuard?: GrokGuardSnapshot;
 }
 
 // Writes the file and the records of its stashed hooks, and gives what puts both back. A record is saved before its hook
 // leaves the file and dropped only once the hook is back, so a crash never loses it.
-function writeStashSwitch(home: string, { sourceFile, place, text, entries, enabled }: StashSwitch, allowRoots: string[], beforeWrite?: (file: string) => void): () => void {
-  const write = ([before, after]: StashSwitch["text"]) => {
+function writeStashSwitch(home: string, { sourceFile, place, text, entries, enabled, grokGuard }: StashSwitch, allowRoots: string[], beforeWrite?: (file: string) => void): () => void {
+  const write = ([before, after]: StashSwitch["text"], checkGrok: boolean) => {
     const checkUnchanged = () => {
       if (settingsPlace(sourceFile, allowRoots) !== place) {
         throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
@@ -885,6 +886,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       if (now !== before) {
         throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`);
       }
+      if (checkGrok && grokGuard) confirmGrokGuardUnchanged(grokGuard);
     };
     if (after === null) {
       checkUnchanged();
@@ -900,10 +902,10 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     if (recorded || records.length) saveStashedHooks(home, records);
     else fs.rmSync(file, { force: true });
   };
-  const swap = (off: boolean, text: StashSwitch["text"], before: StashedHookEntry[], after: StashedHookEntry[]) => {
+  const swap = (off: boolean, text: StashSwitch["text"], before: StashedHookEntry[], after: StashedHookEntry[], checkGrok: boolean) => {
     if (off) save(after);
     try {
-      write(text);
+      write(text, checkGrok);
     } catch (error) {
       if (off) save(before);
       throw error;
@@ -912,7 +914,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     try {
       save(after);
     } catch (error) {
-      write([text[1], text[0]]);
+      write([text[1], text[0]], false);
       throw error;
     }
   };
@@ -920,8 +922,17 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
   const others = before.filter((item) => !entries.some(({ id }) => id === item.id));
   const after = enabled ? others : [...others, ...entries];
   beforeWrite?.(place);
-  swap(!enabled, text, before, after);
-  return () => swap(enabled, [text[1], text[0]], after, before);
+  swap(!enabled, text, before, after, true);
+  return () => swap(enabled, [text[1], text[0]], after, before, false);
+}
+
+// Grok Build 2.0.15 reads ~/.claude and ~/.cursor under the user's home regardless of CLAUDE_CONFIG_DIR.
+function grokCompatHookDirs(homes: Homes): { claude: string; cursor: string } {
+  const { userHome } = resolveHarnessHomes(homes);
+  return {
+    claude: path.join(userHome, ".claude"),
+    cursor: path.join(userHome, ".cursor"),
+  };
 }
 
 // Grok Build assigns global/settings, global/settings.local, and global/hooks to both its own hooks folder and
@@ -933,14 +944,14 @@ function collidingGrokDisabledFile(
   grokHookName: string,
 ): string | null {
   const key = process.platform === "win32" || process.platform === "darwin" ? stem.toLowerCase() : stem;
-  const resolved = resolveHarnessHomes(homes);
+  const compatDirs = grokCompatHookDirs(homes);
   const otherFile =
     key === "settings" && grokCompat.claude.hooks
-      ? path.join(homes.claude, "settings.json")
+      ? path.join(compatDirs.claude, "settings.json")
       : key === "settings.local" && grokCompat.claude.hooks
-        ? path.join(homes.claude, "settings.local.json")
+        ? path.join(compatDirs.claude, "settings.local.json")
         : key === "hooks" && grokCompat.cursor.hooks
-          ? path.join(resolved.cursor, "hooks.json")
+          ? path.join(compatDirs.cursor, "hooks.json")
           : null;
   if (!otherFile) return null;
   let info: fs.Stats | undefined;
@@ -971,64 +982,108 @@ function collidingGrokDisabledFile(
   return null;
 }
 
+type GrokGuardTarget =
+  | { kind: "json"; stem: string; prefix: string; compat?: "claude" | "cursor" }
+  | { kind: "toml"; prefix: string; compat?: undefined };
+
+interface GrokGuardSnapshot {
+  homes: Homes;
+  sourceFile: string;
+  target: GrokGuardTarget;
+  compatHooks: boolean | null;
+  disabledFile: string;
+  disabledNames: Set<string>;
+  disabledLines: string[];
+}
+
+function resolveGrokGuardTarget(homes: Homes, sourceFile: string): GrokGuardTarget | null {
+  const ext = path.extname(sourceFile).toLowerCase();
+  const grokDir = sameSpelling(linkPlaces(homes.grok).at(-1)!);
+  const grokHooksDir = sameSpelling(linkPlaces(path.join(homes.grok, "hooks")).at(-1)!);
+  const compatDirs = grokCompatHookDirs(homes);
+  const claudeDir = sameSpelling(linkPlaces(compatDirs.claude).at(-1)!);
+  const cursorDir = sameSpelling(linkPlaces(compatDirs.cursor).at(-1)!);
+  const fileDir = sameSpelling(linkPlaces(path.dirname(sourceFile)).at(-1)!);
+  const baseName = path.basename(sourceFile);
+  const baseKey = process.platform === "win32" || process.platform === "darwin" ? baseName.toLowerCase() : baseName;
+  if (ext === ".json" && fileDir === grokHooksDir) {
+    const stem = path.basename(sourceFile, path.extname(sourceFile));
+    return { kind: "json", stem, prefix: `global/${stem}:` };
+  }
+  if (ext === ".toml" && fileDir === grokDir && baseKey === "config.toml") {
+    return { kind: "toml", prefix: "user:" };
+  }
+  if (ext === ".toml" && fileDir === grokDir && baseKey === "requirements.toml") {
+    return { kind: "toml", prefix: "requirements/user:" };
+  }
+  if (fileDir === claudeDir && (baseKey === "settings.json" || baseKey === "settings.local.json")) {
+    const stem = baseKey.slice(0, -".json".length);
+    return { kind: "json", stem, prefix: `global/${stem}:`, compat: "claude" };
+  }
+  if (fileDir === cursorDir && baseKey === "hooks.json") {
+    return { kind: "json", stem: "hooks", prefix: "global/hooks:", compat: "cursor" };
+  }
+  return null;
+}
+
+function readGrokCompatHooksEnabled(homes: Homes, compat: "claude" | "cursor"): boolean {
+  const grokConfig = path.join(homes.grok, "config.toml");
+  const grokCompat = readGrokCompatState(grokConfig, undefined, homes.userHome);
+  return grokCompat[compat].hooks || unreadInLibrary(grokConfig);
+}
+
+// Captures the compat setting and relevant ~/.grok/disabled-hooks entries once before editing so preflight and
+// write-time confirmation compare against the same state.
+function captureGrokGuardSnapshot(homes: Homes | undefined, sourceFile: string): GrokGuardSnapshot | undefined {
+  if (!homes) return undefined;
+  const target = resolveGrokGuardTarget(homes, sourceFile);
+  if (!target) return undefined;
+  const compatHooks = target.compat ? readGrokCompatHooksEnabled(homes, target.compat) : null;
+  const disabledFile = path.join(homes.grok, "disabled-hooks");
+  if (compatHooks === false) {
+    return { homes, sourceFile, target, compatHooks, disabledFile, disabledNames: new Set(), disabledLines: [] };
+  }
+  const disabledState = readGrokDisabledHooksState(homes.grok, homes.userHome);
+  if (disabledState.unreadable) {
+    throw new PackdeckError(`${disabledFile} could not be read (${disabledState.unreadable}), so Packdeck cannot check whether editing ${sourceFile} would shift a disabled hook`);
+  }
+  const disabledLines = [...disabledState.names].filter((name) => name.startsWith(target.prefix)).sort();
+  return { homes, sourceFile, target, compatHooks, disabledFile, disabledNames: disabledState.names, disabledLines };
+}
+
+function confirmGrokGuardUnchanged(snapshot: GrokGuardSnapshot): void {
+  if (snapshot.target.compat) {
+    const compatNow = readGrokCompatHooksEnabled(snapshot.homes, snapshot.target.compat);
+    if (compatNow !== snapshot.compatHooks) {
+      throw new PackdeckError(`config.toml changed while Packdeck was reading it; nothing was written`);
+    }
+    if (!compatNow) return;
+  }
+  const disabledStateNow = readGrokDisabledHooksState(snapshot.homes.grok, snapshot.homes.userHome);
+  if (disabledStateNow.unreadable) {
+    throw new PackdeckError(`${snapshot.disabledFile} could not be read (${disabledStateNow.unreadable}); nothing was written`);
+  }
+  const linesNow = [...disabledStateNow.names].filter((name) => name.startsWith(snapshot.target.prefix)).sort();
+  if (linesNow.length !== snapshot.disabledLines.length || linesNow.some((line, index) => line !== snapshot.disabledLines[index])) {
+    throw new PackdeckError(`${path.basename(snapshot.disabledFile)} changed while Packdeck was reading it; nothing was written`);
+  }
+}
+
 // Editing ~/.grok/hooks/<stem>.json, ~/.grok/config.toml, ~/.grok/requirements.toml, or a Claude Code / Cursor
 // compat hook file that Grok Build reads shifts positional handler indices after the edit. Refuse before writing
 // if an existing entry in ~/.grok/disabled-hooks would change which hooks are off in Grok Build or keep a newly
 // restored hook disabled; when switching off a hook already covered by a line with no shifted neighbors, return
 // that line so restoring it later refuses if it would land uncovered while the line still stands.
 function assertGrokDisabledHooksUnshifted(
-  homes: Homes | undefined,
-  sourceFile: string,
+  snapshot: GrokGuardSnapshot | undefined,
   beforeText: string | null,
   afterText: string | null,
   enabled: boolean,
   mutation?: JsonHookMutation,
   savedDisabledLine?: string,
-  run?: RestoreRun,
 ): { grokDisabledLine?: string } {
-  if (!homes) return {};
-  const resolvedHomes = resolveHarnessHomes(homes);
-  const ext = path.extname(sourceFile).toLowerCase();
-  const grokDir = sameSpelling(linkPlaces(homes.grok).at(-1)!);
-  const grokHooksDir = sameSpelling(linkPlaces(path.join(homes.grok, "hooks")).at(-1)!);
-  // Grok Build 2.0.15 reads ~/.claude and ~/.cursor under the user's home regardless of CLAUDE_CONFIG_DIR.
-  const claudeDir = sameSpelling(linkPlaces(path.join(resolvedHomes.userHome, ".claude")).at(-1)!);
-  const cursorDir = sameSpelling(linkPlaces(path.join(resolvedHomes.userHome, ".cursor")).at(-1)!);
-  const fileDir = sameSpelling(linkPlaces(path.dirname(sourceFile)).at(-1)!);
-  const baseName = path.basename(sourceFile);
-  const baseKey = process.platform === "win32" || process.platform === "darwin" ? baseName.toLowerCase() : baseName;
-  let target:
-    | { kind: "json"; stem: string; prefix: string; compat?: "claude" | "cursor" }
-    | { kind: "toml"; prefix: string; compat?: undefined }
-    | null = null;
-  if (ext === ".json" && fileDir === grokHooksDir) {
-    const stem = path.basename(sourceFile, path.extname(sourceFile));
-    target = { kind: "json", stem, prefix: `global/${stem}:` };
-  } else if (ext === ".toml" && fileDir === grokDir && baseKey === "config.toml") {
-    target = { kind: "toml", prefix: "user:" };
-  } else if (ext === ".toml" && fileDir === grokDir && baseKey === "requirements.toml") {
-    target = { kind: "toml", prefix: "requirements/user:" };
-  } else if (fileDir === claudeDir && (baseKey === "settings.json" || baseKey === "settings.local.json")) {
-    const stem = baseKey.slice(0, -".json".length);
-    target = { kind: "json", stem, prefix: `global/${stem}:`, compat: "claude" };
-  } else if (fileDir === cursorDir && baseKey === "hooks.json") {
-    target = { kind: "json", stem: "hooks", prefix: "global/hooks:", compat: "cursor" };
-  }
-  if (!target) return {};
-  if (target.compat) {
-    const grokConfig = path.join(homes.grok, "config.toml");
-    const grokCompat = readGrokCompatState(grokConfig, undefined, homes.userHome);
-    if (!grokCompat[target.compat].hooks && !unreadInLibrary(grokConfig)) return {};
-  }
-  const disabledFile = path.join(homes.grok, "disabled-hooks");
-  const disabledHeld = run?.dry ? run.held(disabledFile) : undefined;
-  const disabledState = disabledHeld === undefined
-    ? readGrokDisabledHooksState(homes.grok, homes.userHome)
-    : readGrokDisabledHooksState(homes.grok, homes.userHome, run!.exists(disabledFile) ? disabledHeld : null);
-  if (disabledState.unreadable) {
-    throw new PackdeckError(`${disabledFile} could not be read (${disabledState.unreadable}), so Packdeck cannot check whether editing ${sourceFile} would shift a disabled hook`);
-  }
-  if (![...disabledState.names].some((name) => name.startsWith(target.prefix))) return {};
+  if (!snapshot || snapshot.compatHooks === false || snapshot.disabledLines.length === 0) return {};
+  const { target, sourceFile, disabledFile, disabledNames } = snapshot;
 
   if (target.kind === "json" && mutation) {
     const hooksObjOf = (text: string | null): Record<string, unknown> | null => {
@@ -1057,7 +1112,7 @@ function assertGrokDisabledHooksUnshifted(
             if (!details) continue;
             const beforeName = beforeNames.get(`${rawEvent}\0${gi}\0${hi}`);
             if (!enabled && !mutation.flatEntry && rawEvent === mutation.event && gi === mutation.groupIndex && hi === mutation.hookIndex) {
-              if (beforeName && disabledState.names.has(beforeName)) editedBeforeLine = beforeName;
+              if (beforeName && disabledNames.has(beforeName)) editedBeforeLine = beforeName;
               continue;
             }
             let afterGi = gi;
@@ -1076,8 +1131,8 @@ function assertGrokDisabledHooksUnshifted(
               }
             }
             const afterName = afterNames.get(`${rawEvent}\0${afterGi}\0${afterHi}`);
-            const wasOff = beforeName !== undefined && disabledState.names.has(beforeName);
-            const nowOff = afterName !== undefined && disabledState.names.has(afterName);
+            const wasOff = beforeName !== undefined && disabledNames.has(beforeName);
+            const nowOff = afterName !== undefined && disabledNames.has(afterName);
             if (wasOff === nowOff) continue;
             const label = details.command ?? details.url ?? "another hook";
             if (wasOff && beforeName) unmasked.push({ grokName: beforeName, label });
@@ -1097,18 +1152,19 @@ function assertGrokDisabledHooksUnshifted(
           : unmaskedLabels.length > 0
             ? `shift off ${unmaskedLabels.join(", ")}`
             : `shift onto ${neighborLabels.join(", ")}`;
-      throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would ${shiftDetail}; remove ${affected.length === 1 ? "it" : "them"} from ${disabledFile} first`);
+      const pronoun = affected.length === 1 ? "it" : "them";
+      throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would ${shiftDetail}; leave ${pronoun} in ${disabledFile} to keep the disabled hook off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`);
     }
 
     if (enabled && !mutation.flatEntry) {
       const restoredName = afterNames.get(`${mutation.event}\0${mutation.groupIndex}\0${mutation.hookIndex}`);
-      const restoredNowOff = restoredName !== undefined && disabledState.names.has(restoredName);
-      if (savedDisabledLine && disabledState.names.has(savedDisabledLine)) {
+      const restoredNowOff = restoredName !== undefined && disabledNames.has(restoredName);
+      if (savedDisabledLine && disabledNames.has(savedDisabledLine)) {
         if (!restoredNowOff) {
-          throw new PackdeckError(`${disabledFile} still holds ${savedDisabledLine}, which kept this hook off in Grok Build, but restoring it to ${sourceFile} would place it at ${restoredName ?? "another position"} where Grok Build would run it; remove ${savedDisabledLine} from ${disabledFile} first`);
+          throw new PackdeckError(`${disabledFile} still holds ${savedDisabledLine}, which kept this hook off in Grok Build, but restoring it to ${sourceFile} would place it at ${restoredName ?? "another position"} where Grok Build would run it; leave it stashed and keep ${savedDisabledLine} in ${disabledFile} to keep it off in Grok Build, or remove ${savedDisabledLine} first only if you want any hook covered by it enabled in Grok Build`);
         }
       } else if (restoredNowOff && restoredName) {
-        throw new PackdeckError(`${disabledFile} holds ${restoredName}, which would keep the restored hook disabled in ${sourceFile}; remove it from ${disabledFile} first`);
+        throw new PackdeckError(`${disabledFile} holds ${restoredName}, which would keep the restored hook disabled in ${sourceFile}; leave ${restoredName} in ${disabledFile} to keep anything sharing that line off in Grok Build, or remove it first only if you want any hook covered by it enabled in Grok Build`);
       }
     }
 
@@ -1123,7 +1179,7 @@ function assertGrokDisabledHooksUnshifted(
     for (let i = 0; i < layout.hooks.length; i += 1) {
       const item = layout.hooks[i];
       const grokName = names.get(i);
-      if (grokName && disabledState.names.has(grokName)) {
+      if (grokName && disabledNames.has(grokName)) {
         out.push({
           grokName,
           sig: JSON.stringify([item.event, item.matcher, item.type, item.command, item.args, item.url]),
@@ -1153,10 +1209,11 @@ function assertGrokDisabledHooksUnshifted(
   }
   if (same) return {};
   const affected = [...new Set([...beforeHits, ...afterHits].map(({ grokName }) => grokName))];
+  const pronoun = affected.length === 1 ? "it" : "them";
   if (enabled && beforeHits.length === 0 && afterHits.length > 0) {
-    throw new PackdeckError(`${disabledFile} holds ${affected.join(", ")}, which would keep the restored hook disabled in ${sourceFile}; remove ${affected.length === 1 ? "it" : "them"} from ${disabledFile} first`);
+    throw new PackdeckError(`${disabledFile} holds ${affected.join(", ")}, which would keep the restored hook disabled in ${sourceFile}; leave ${pronoun} in ${disabledFile} to keep anything sharing that line off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`);
   }
-  throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would shift onto another hook; remove ${affected.length === 1 ? "it" : "them"} from ${disabledFile} first`);
+  throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would shift onto another hook; leave ${pronoun} in ${disabledFile} to keep the disabled hook off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`);
 }
 
 export function stashInlineHook(
@@ -1171,10 +1228,11 @@ export function stashInlineHook(
     throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`);
   }
   const beforeText = fs.readFileSync(place, "utf8");
+  const grokGuard = captureGrokGuardSnapshot(homes, hook.sourceFile);
   const { text, entry, mutation } = takeHookOut(hook, place, beforeText);
-  const { grokDisabledLine } = assertGrokDisabledHooksUnshifted(homes, hook.sourceFile, beforeText, text, false, mutation);
+  const { grokDisabledLine } = assertGrokDisabledHooksUnshifted(grokGuard, beforeText, text, false, mutation);
   if (grokDisabledLine) entry.grokDisabledLine = grokDisabledLine;
-  writeStashSwitch(home, { sourceFile: hook.sourceFile, place, text: [beforeText, text], entries: [entry], enabled: false }, allowRoots, beforeWrite);
+  writeStashSwitch(home, { sourceFile: hook.sourceFile, place, text: [beforeText, text], entries: [entry], enabled: false, grokGuard }, allowRoots, beforeWrite);
   return entry;
 }
 
@@ -1193,13 +1251,14 @@ export function unstashInlineHook(
   const place = settingsPlace(entry.sourceFile, allowRoots);
   const existed = run?.exists(place) ?? fs.existsSync(place);
   const currentText = existed ? run?.held(place) ?? fs.readFileSync(place, "utf8") : null;
+  const grokGuard = captureGrokGuardSnapshot(homes, entry.sourceFile);
   const { text: nextText, mutation } = putHookBack(entry, currentText);
-  assertGrokDisabledHooksUnshifted(homes, entry.sourceFile, currentText, nextText, true, mutation, entry.grokDisabledLine, run);
+  assertGrokDisabledHooksUnshifted(grokGuard, currentText, nextText, true, mutation, entry.grokDisabledLine);
   if (run?.dry) {
     run.leftOut(place, nextText);
     return entry;
   }
-  writeStashSwitch(home, { sourceFile: entry.sourceFile, place, text: [currentText, nextText], entries: [entry], enabled: true }, allowRoots, beforeWrite);
+  writeStashSwitch(home, { sourceFile: entry.sourceFile, place, text: [currentText, nextText], entries: [entry], enabled: true, grokGuard }, allowRoots, beforeWrite);
   return entry;
 }
 
@@ -3301,11 +3360,19 @@ export function toggleHooksMany(
 function stashSwitchOf(home: string, place: string, text: string | null, hooks: HookRecord[], enabled: boolean, refuse: (id: string, error: unknown) => void, homes?: Homes): StashSwitch {
   const entries: StashedHookEntry[] = [];
   let next = text;
+  let grokGuard: GrokGuardSnapshot | undefined;
+  let guardError: unknown;
+  try {
+    grokGuard = captureGrokGuardSnapshot(homes, hooks[0].sourceFile);
+  } catch (error) {
+    guardError = error;
+  }
   if (enabled) {
     for (const entry of loadStashedHooks(home).filter(({ id }) => hooks.some((hook) => hook.id === id)).reverse()) {
       try {
+        if (guardError) throw guardError;
         const restored = putHookBack(entry, next);
-        assertGrokDisabledHooksUnshifted(homes, entry.sourceFile, next, restored.text, true, restored.mutation, entry.grokDisabledLine);
+        assertGrokDisabledHooksUnshifted(grokGuard, next, restored.text, true, restored.mutation, entry.grokDisabledLine);
         next = restored.text;
         entries.push(entry);
       } catch (error) {
@@ -3331,8 +3398,9 @@ function stashSwitchOf(home: string, place: string, text: string | null, hooks: 
         const same = taken.get(at(hook));
         if (same) throw new PackdeckError(`it is the same entry of ${place} as ${same}; name only one of them`);
         taken.set(at(hook), hook.id);
+        if (guardError) throw guardError;
         const out = takeHookOut(hook, place, next ?? "");
-        const { grokDisabledLine } = assertGrokDisabledHooksUnshifted(homes, hook.sourceFile, next, out.text, false, out.mutation);
+        const { grokDisabledLine } = assertGrokDisabledHooksUnshifted(grokGuard, next, out.text, false, out.mutation);
         if (grokDisabledLine) out.entry.grokDisabledLine = grokDisabledLine;
         next = out.text;
         entries.push(out.entry);
@@ -3341,7 +3409,7 @@ function stashSwitchOf(home: string, place: string, text: string | null, hooks: 
       }
     }
   }
-  return { sourceFile: hooks[0].sourceFile, place, text: [text, next], entries, enabled };
+  return { sourceFile: hooks[0].sourceFile, place, text: [text, next], entries, enabled, grokGuard };
 }
 
 // Throws when the list shows a hook as on only because the file that would switch it off could not be read.

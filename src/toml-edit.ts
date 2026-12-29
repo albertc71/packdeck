@@ -723,7 +723,6 @@ export function formatTomlKey(key: string): string {
 // array-of-tables, or duplicate table header so editing [a.b] could produce invalid or conflicting TOML.
 export function hasDottedTableConflict(text: string, tablePath: readonly string[]): boolean {
   if (tablePath.length === 0) return false;
-  const target = tablePath.join(".");
   let current: string[] = [];
   let seenExact = 0;
   for (const statement of tomlStatements(text)) {
@@ -734,7 +733,7 @@ export function hasDottedTableConflict(text: string, tablePath: readonly string[
       if (isArray && current.length <= tablePath.length && current.every((part, i) => part === tablePath[i])) {
         return true;
       }
-      if (!isArray && current.length === tablePath.length && current.join(".") === target) {
+      if (!isArray && current.length === tablePath.length && current.every((part, i) => part === tablePath[i])) {
         seenExact += 1;
         if (seenExact > 1) return true;
       }
@@ -767,7 +766,7 @@ export function readCodexOmitSkillDescriptions(text: string): boolean | undefine
 }
 
 // Reads boolean assignments inside a table header such as "[subagents.toggle]" (also honoring dotted or inline definitions).
-export function readTomlTableBooleans(text: string, tablePath: readonly string[], strict = false): Record<string, boolean> {
+export function readTomlTableBooleans(text: string, tablePath: readonly string[], strict = false, allowDottedInline = false): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   if (!text.trim() || tablePath.length === 0) return out;
   let current: string[] = [];
@@ -813,7 +812,7 @@ export function readTomlTableBooleans(text: string, tablePath: readonly string[]
     } else if (full.length < tablePath.length && full.every((part, i) => tablePath[i] === part)) {
       const inline = sliceTomlBalanced(text, statement.valueStart, "{", "}");
       if (inline) {
-        let cursor: unknown = parseTomlScalar(inline);
+        let cursor: unknown = parseTomlScalar(inline, allowDottedInline);
         for (const seg of tablePath.slice(full.length)) {
           if (cursor && typeof cursor === "object" && !Array.isArray(cursor)) {
             cursor = Object.hasOwn(cursor, seg) ? (cursor as Record<string, unknown>)[seg] : undefined;
