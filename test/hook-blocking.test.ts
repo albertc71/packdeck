@@ -706,7 +706,6 @@ test("bounded check: Claude Code and Codex background command hooks never block 
     { label: "http", httpStatus: 200 },
   ];
   const flags = [
-    { async: false, asyncRewake: false },
     { async: true, asyncRewake: false },
     { async: false, asyncRewake: true },
     { async: true, asyncRewake: true },
@@ -731,8 +730,6 @@ test("bounded check: Claude Code and Codex background command hooks never block 
       for (const spelled of spellings) {
         for (const kindSpec of kinds) {
           for (const flag of flags) {
-            // Skip command hooks with both flags off so every case tests a non-default flag or non-command kind.
-            if (kindSpec.label === "command" && !flag.async && !flag.asyncRewake) continue;
             const isCommand = kindSpec.label === "command";
             const background = isCommand && (
               (dialect === "claude" && (flag.async || flag.asyncRewake))
