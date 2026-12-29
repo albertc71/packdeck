@@ -65,7 +65,7 @@ import {
   type HookTestResult,
   type Profile,
 } from "./model"
-import { AgentsPart, Approval, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Approval, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
@@ -96,11 +96,7 @@ const sourceColors = {
 }
 
 const HookCode = React.memo(function HookCode({ source, path }: { source: string; path: string }) {
-  return (
-    <pre className="max-h-72 overflow-auto rounded-lg bg-secondary px-3 py-2.5 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">
-      {hookSyntax(source, path).map(({ text, tone }, index) => tone === "plain" ? text : <span key={index} className={sourceColors[tone]}>{text}</span>)}
-    </pre>
-  )
+  return <Code>{hookSyntax(source, path).map(({ text, tone }, index) => tone === "plain" ? text : <span key={index} className={sourceColors[tone]}>{text}</span>)}</Code>
 })
 
 export function HookInspector({ hookId }: { hookId: string }) {

@@ -120,7 +120,7 @@ export function CopyButton({ text, label = "Copy", disabled }: { text: string | 
   )
 }
 
-export function Code({ children, testId, tall }: { children: string; testId?: string; tall?: boolean }) {
+export function Code({ children, testId, tall }: { children: React.ReactNode; testId?: string; tall?: boolean }) {
   return <pre data-testid={testId} className={`rounded-lg bg-background px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground ${tall ? "break-all" : "max-h-72 overflow-auto [overflow-wrap:anywhere]"}`}>{children}</pre>
 }
 
