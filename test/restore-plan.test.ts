@@ -9,6 +9,7 @@ import { codeViews } from "../src/code-views.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import type { RestoreChange, RestorePlan } from "../src/restore-plan.ts";
+import { saveState } from "../src/store.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { codexStandIn } from "./codex-stand-in.ts";
 import { id as viewId, localPackage } from "./local-view-fixture.ts";
@@ -483,6 +484,76 @@ test("for every combination of library state and later edit, the list and Restor
       assert.deepEqual(done?.changes, plan.changes, `${label}: Restore did other than it listed`);
       assertListTrue(made, before, tree(made.root), plan.changes, label);
     }
+  }
+});
+
+test("a stashed Grok hook is listed as kept when disabled-hooks blocks it, and as returned when Restore clears disabled-hooks first", (t) => {
+  const grokLine = "global/audit:pre_tool_use[0].hooks[0]";
+  const setupGrok = () => {
+    const root = fs.realpathSync.native(scratchFolder(t, "packdeck-restore-plan-grok-"));
+    const homes = defaultHomes(root);
+    const hooksDir = path.join(homes.grok, "hooks");
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const auditFile = path.join(hooksDir, "audit.json");
+    const disabledFile = path.join(homes.grok, "disabled-hooks");
+    const originalAudit = JSON.stringify({
+      hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo grok-audit" }] }] },
+    }, null, 2) + "\n";
+    fs.writeFileSync(auditFile, originalAudit);
+    const open = () => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    const hook = open().hooks({ harness: "grok" }).find((item) => item.sourceFile === auditFile)!;
+    open().toggleHook(hook.id, false, "grok");
+    return { root, homes, auditFile, disabledFile, originalAudit, open };
+  };
+
+  // Without a journaled restore of disabled-hooks, both the list and real Restore leave the stashed hook out.
+  const blocked = setupGrok();
+  fs.writeFileSync(blocked.disabledFile, `${grokLine}\n`);
+  const blockedStart = tree(blocked.root);
+  const blockedPlan = blocked.open().restorePlan();
+  assert.deepEqual(differences(blockedStart, tree(blocked.root)), []);
+  const kept = blockedPlan.changes.find((change) => change.group === "kept" && change.file === blocked.auditFile);
+  assert.ok(kept, `expected kept Grok hook: ${JSON.stringify(blockedPlan.changes)}`);
+  assert.match(kept.reason ?? "", /would keep the restored hook disabled/);
+  assert.equal(blockedPlan.changes.some((change) => change.group === "returned" && change.file === blocked.auditFile), false);
+  let blockedDone: RestorePlan | undefined;
+  blocked.open().restore(false, { expect: blockedPlan.sha256, done: (told) => { blockedDone = told; } });
+  assert.deepEqual(blockedDone?.changes, blockedPlan.changes);
+  assert.deepEqual(JSON.parse(fs.readFileSync(blocked.auditFile, "utf8")).hooks, {});
+  assert.equal(fs.readFileSync(blocked.disabledFile, "utf8"), `${grokLine}\n`);
+
+  // With a journaled disabled-hooks entry, Restore clears the line before unstashing: test both removing the file (created)
+  // and keeping a user's own line (edited), so the listing exercises both null and string RestoreRun entries.
+  for (const keepNote of [false, true]) {
+    const label = keepNote ? "edited disabled-hooks" : "removed disabled-hooks";
+    const cleared = setupGrok();
+    const disabledText = keepNote ? `# own note\n${grokLine}\n` : `${grokLine}\n`;
+    fs.writeFileSync(cleared.disabledFile, disabledText);
+    saveState(cleared.homes.packdeck, {
+      version: 1,
+      files: {
+        [cleared.disabledFile]: {
+          path: cleared.disabledFile,
+          backup: null,
+          created: !keepNote,
+          entries: [{ pointer: `line:${encodeURIComponent(grokLine)}`, before: "absent", wrote: "present" }],
+        },
+      },
+      takeovers: [],
+    });
+    const start = tree(cleared.root);
+    const plan = cleared.open().restorePlan();
+    assert.deepEqual(differences(start, tree(cleared.root)), [], `${label}: listing changed files`);
+    assert.equal(plan.changes.some((change) => change.group === "kept" && change.file === cleared.auditFile), false, `${label}: ${JSON.stringify(plan.changes)}`);
+    assert.equal(plan.changes.some((change) => change.group === "returned" && change.file === cleared.auditFile), true, `${label}: ${JSON.stringify(plan.changes)}`);
+    assert.equal(plan.changes.some((change) => change.group === "removed" && change.name === grokLine && change.file === cleared.disabledFile), true, `${label}: ${JSON.stringify(plan.changes)}`);
+    assert.equal(plan.changes.some((change) => change.group === "removed" && change.name === "the whole file, which Packdeck created" && change.file === cleared.disabledFile), !keepNote, `${label}: ${JSON.stringify(plan.changes)}`);
+    let done: RestorePlan | undefined;
+    cleared.open().restore(false, { expect: plan.sha256, done: (told) => { done = told; } });
+    assert.deepEqual(done?.changes, plan.changes, label);
+    assert.equal(fs.readFileSync(cleared.auditFile, "utf8"), cleared.originalAudit, label);
+    assert.equal(fs.existsSync(cleared.disabledFile), keepNote, label);
+    if (keepNote) assert.equal(fs.readFileSync(cleared.disabledFile, "utf8"), "# own note\n", label);
   }
 });
 

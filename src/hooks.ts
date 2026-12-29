@@ -890,6 +890,7 @@ function assertGrokDisabledHooksUnshifted(
   beforeText: string | null,
   afterText: string | null,
   enabled: boolean,
+  run?: RestoreRun,
 ): void {
   if (!homes) return;
   const ext = path.extname(sourceFile).toLowerCase();
@@ -909,7 +910,10 @@ function assertGrokDisabledHooksUnshifted(
   }
   if (!target) return;
   const disabledFile = path.join(homes.grok, "disabled-hooks");
-  const disabledState = readGrokDisabledHooksState(homes.grok, homes.userHome);
+  const disabledHeld = run?.dry ? run.held(disabledFile) : undefined;
+  const disabledState = disabledHeld === undefined
+    ? readGrokDisabledHooksState(homes.grok, homes.userHome)
+    : readGrokDisabledHooksState(homes.grok, homes.userHome, run!.exists(disabledFile) ? disabledHeld : null);
   if (disabledState.unreadable) {
     throw new PackdeckError(`${disabledFile} could not be read (${disabledState.unreadable}), so Packdeck cannot check whether editing ${sourceFile} would shift a disabled hook`);
   }
@@ -1015,7 +1019,7 @@ export function unstashInlineHook(
   const existed = run?.exists(place) ?? fs.existsSync(place);
   const currentText = existed ? run?.held(place) ?? fs.readFileSync(place, "utf8") : null;
   const nextText = putHookBack(entry, currentText);
-  assertGrokDisabledHooksUnshifted(homes, entry.sourceFile, currentText, nextText, true);
+  assertGrokDisabledHooksUnshifted(homes, entry.sourceFile, currentText, nextText, true, run);
   if (run?.dry) {
     run.leftOut(place, nextText);
     return entry;
