@@ -2269,8 +2269,8 @@ test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.
   fs.rmSync(claude);
 
   write(shared, JSON.stringify({ hooks: { PreToolUse: [flat("echo shared-flat"), flat("echo shared-flat")] } }));
-  const sharedMarks = list("installed").map(({ duplicateStatus: { harnesses = [] } }) => [harnesses.includes("claude"), harnesses.includes("codex")]);
-  assert.deepEqual(sharedMarks, [[true, false], [true, false]], "~/.agents/hooks.json flat entries: Claude Code kept, Codex dropped");
+  assert.deepEqual(list("installed"), [], "~/.agents/hooks.json flat entries are not listed");
+  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook"), [], "dedupe ignores ~/.agents/hooks.json flat entries");
 });
 
 // Intent: an approved pack hook beside a flat entry in Codex's hooks.json must still reach the generated Codex plugin

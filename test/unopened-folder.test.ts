@@ -610,7 +610,7 @@ test("whichever agents' plugins folders cannot be opened and wherever a profile'
     });
     const everything = {
       skills: ["benchmarks", "changelog", "code-review", "deploy-checks", "house-style", "issue-triage", "migrations", "onboarding", "refactor", "release-notes", "screenshots", "translate"],
-      hooks: [at(".agents/hooks/notify.sh"), "npm run check-command", "npm run format", "npm run lint"], subagents: ["planner", "researcher", "reviewer"], servers: ["docs", "tracker"], commands: ["changes"],
+      hooks: ["npm run format", "npm run lint"], subagents: ["planner", "researcher", "reviewer"], servers: ["docs", "tracker"], commands: ["changes"],
       profiles: ways.includes("profile on") ? [["Daily", true]] : ways.includes("profile off") ? [["Daily", false]] : [],
     };
     for (let step = 2 ** PLUGIN_FOLDERS.length - 1; step >= 0; step -= 1) {
