@@ -70,6 +70,7 @@ function resolutionBadge(resolution: LoadoutResolution): { label: string; varian
     case "duplicate": return { label: "Duplicate", variant: "destructive" }
     case "comparison": return { label: "Comparison", variant: "outline" }
     case "shadowed": return { label: "Shadowed", variant: "warning" }
+    case "left-out": return { label: "Left out", variant: "secondary" }
     case "needs-approval": return { label: "Needs approval", variant: "warning" }
     case "refused": return { label: "Refused", variant: "destructive" }
     case "disabled": return { label: "Disabled", variant: "secondary" }
@@ -92,7 +93,7 @@ function matchesStatusFilter(entry: LoadoutEntry, filter: StatusFilter): boolean
   if (filter === "loaded") return entry.activeOnSession
   if (filter === "overlaps") return entry.resolution === "shadowed" || entry.resolution === "duplicate"
   if (filter === "blocked") return entry.resolution === "needs-approval" || entry.resolution === "refused"
-  return entry.resolution === "disabled"
+  return entry.resolution === "disabled" || entry.resolution === "left-out"
 }
 
 export function Loadout() {
@@ -437,7 +438,7 @@ export function Loadout() {
               {ALL_KINDS.map((kind) => {
                 const bucket = activeAgent.totals.byKind[kind]
                 const { label, Icon } = KIND_META[kind]
-                const totalKnown = bucket.loaded + bucket.comparison + bucket.shadowed + bucket.disabled + bucket.needsApproval + bucket.refused
+                const totalKnown = bucket.loaded + bucket.comparison + bucket.shadowed + bucket.leftOut + bucket.disabled + bucket.needsApproval + bucket.refused
                 return (
                   <Button
                     key={kind}
@@ -544,7 +545,9 @@ export function Loadout() {
                   ["loaded", `Loaded (${activeAgent.totals.loaded})`],
                   ["overlaps", `Shadow / Dup (${activeAgent.totals.shadowed + activeAgent.totals.duplicate})`],
                   ["blocked", `Blocked (${activeAgent.totals.needsApproval + activeAgent.totals.refused})`],
-                  ["disabled", `Disabled (${activeAgent.totals.disabled})`],
+                  ["disabled", activeAgent.totals.leftOut
+                    ? `Off / left out (${activeAgent.totals.disabled + activeAgent.totals.leftOut})`
+                    : `Disabled (${activeAgent.totals.disabled})`],
                 ] as Array<[StatusFilter, string]>).map(([id, label]) => (
                   <Button
                     key={id}

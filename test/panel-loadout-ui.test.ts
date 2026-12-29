@@ -339,9 +339,7 @@ test("Loadout view Antigravity tab matches a pack's Bash hook with run_command i
   assert.equal(installedBashRow.getAttribute("data-resolution"), "active");
 });
 
-// Intent: Loadout view marks a hook repeated with ~/ and its full home path as Duplicate and counts it in
-// the duplicate filter, while keeping a quoted tilde separate.
-test("Loadout view marks matching ~/ and full-path hooks Duplicate, counts them in Shadow / Dup, and leaves quoted tilde Active", { skip: process.platform === "win32" && "tests POSIX ~/ expansion" }, async (t) => {
+test("Loadout view marks matching ~/ and full-path hooks Duplicate until Apply leaves the pack copy out", { skip: process.platform === "win32" && "tests POSIX ~/ expansion" }, async (t) => {
   const { dir, doc, nav, requests } = await setup(t, undefined, (root) => {
     const homes = defaultHomes(root);
     fs.mkdirSync(homes.claude, { recursive: true });
@@ -357,13 +355,13 @@ test("Loadout view marks matching ~/ and full-path hooks Duplicate, counts them 
   });
 
   const claudeDir = path.join(dir, ".claude");
+  const claudeSettings = path.join(claudeDir, "settings.json");
   fs.writeFileSync(
-    path.join(claudeDir, "settings.json"),
+    claudeSettings,
     JSON.stringify({
       hooks: {
         PreToolUse: [
           { matcher: "Bash", hooks: [{ type: "command", command: "sh ~/hooks/check.sh --strict" }] },
-          { matcher: "Write", hooks: [{ type: "command", command: `echo "${dir}/notes.txt"` }] },
           { matcher: "Glob", hooks: [{ type: "command", command: "echo '~/literal'" }, { type: "command", command: `echo "${dir}/literal"` }] },
         ],
       },
@@ -402,6 +400,10 @@ test("Loadout view marks matching ~/ and full-path hooks Duplicate, counts them 
   requests["packdeck.profile.create"]({ name: "Work" });
   requests["packdeck.profile.add"]({ name: "Work", pack: added.id });
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  // Add the settings copy after Apply so both copies really still load on the first read.
+  const settings = JSON.parse(fs.readFileSync(claudeSettings, "utf8"));
+  settings.hooks.PreToolUse.push({ matcher: "Write", hooks: [{ type: "command", command: `echo "${dir}/notes.txt"` }] });
+  fs.writeFileSync(claudeSettings, JSON.stringify(settings), "utf8");
 
   nav("settings");
   await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
@@ -437,6 +439,17 @@ test("Loadout view marks matching ~/ and full-path hooks Duplicate, counts them 
   dupFilter.click();
   await waitForDom(doc, "Shadow / Dup filter shows only the 2 duplicate rows", () => hookRows().length === 2);
   assert.deepEqual(hookRows().map((r) => r.getAttribute("data-resolution")), ["duplicate", "duplicate"]);
+
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  doc.querySelector<HTMLButtonElement>('[aria-label="Reload loadout preview"]')!.click();
+  const off = () => [...doc.querySelectorAll("button")].find((btn) => btn.textContent?.trim() === "Off / left out (1)");
+  await waitForDom(doc, "Apply leaves one copy out", off);
+  off()!.click();
+  await waitForDom(doc, "the left-out filter shows the pack's copy", () => hookRows().some((row) => row.getAttribute("data-resolution") === "left-out"));
+  assert.equal(hookRows().length, 1);
+  assert.match(hookRows()[0].textContent!, /Left out/);
+  assert.doesNotMatch(hookRows()[0].textContent!, /runs twice/);
+  assert.ok([...doc.querySelectorAll("button")].some((btn) => btn.textContent?.trim() === "Loaded (5)"));
 });
 
 test("Loadout view lists and counts hooks in a renamed or deleted profile's Antigravity copy and omits unrelated pd-* plugins", async (t) => {
