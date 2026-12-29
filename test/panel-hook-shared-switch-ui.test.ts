@@ -16,7 +16,7 @@ import { scratchFolder } from "./scratch-folder.ts";
 const command = (name: string) => ({ type: "command", command: `echo ${name}` });
 const bash = (...names: string[]) => `${JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: names.map(command) }] } }, null, 2)}\n`;
 
-async function setupHookPanel(t: import("node:test").TestContext, opts: { withSymlink?: boolean } = {}) {
+async function setupHookPanel(t: import("node:test").TestContext, opts: { withSymlink?: boolean; withCodexPair?: boolean } = {}) {
   const { dir, dom, mount } = panelWindow(t);
   const at = (...parts: string[]) => path.join(dir, ...parts);
   for (const folder of [
@@ -55,6 +55,13 @@ async function setupHookPanel(t: import("node:test").TestContext, opts: { withSy
   fs.writeFileSync(at(".config/opencode/plugins/notify.ts"), "export default function () {}\n", "utf8");
   if (opts.withSymlink) {
     fs.symlinkSync(at(".config/opencode/plugins/notify.ts"), at(".pi/agent/extensions/bundle/index.ts"), "file");
+  }
+  if (opts.withCodexPair) {
+    fs.mkdirSync(at(".codex/hooks"), { recursive: true });
+    fs.mkdirSync(at(".copilot/hooks"), { recursive: true });
+    fs.writeFileSync(at(".codex/hooks/alpha.sh"), "#!/bin/sh\necho alpha\n", "utf8");
+    fs.writeFileSync(at(".codex/hooks/beta.sh"), "#!/bin/sh\necho beta\n", "utf8");
+    fs.symlinkSync(at(".codex/hooks/alpha.sh"), at(".copilot/hooks/linked.sh"), "file");
   }
 
   const packdeckHome = at(".packdeck");
@@ -127,13 +134,15 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
   const guardCard = findCard("echo guard");
   const grokPill = guardCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!;
   assert.ok(grokPill);
-  assert.match(grokPill.getAttribute("title") ?? "", /shared/i);
+  assert.match(grokPill.getAttribute("title") ?? "", /asks if another agent is affected/i);
   assert.doesNotMatch(grokPill.getAttribute("title") ?? "", /\(stash\)/);
   grokPill.click();
   const dlg = await waitDialog();
   assert.match(dlg.textContent!, /Claude Code/);
   assert.match(dlg.textContent!, /Grok Build terminal/);
   assert.match(dlg.textContent!, /settings\.json/);
+  assert.doesNotMatch(dlg.querySelector('[data-slot="dialog-header"]')!.textContent!, /echo guard/, "full hook name stays out of non-shrinking header");
+  assert.match(dlg.querySelector('[data-testid="shared-hook-name"]')!.textContent!, /echo guard/, "full hook name appears in scrollable body");
   assert.equal(dlg.querySelectorAll("[data-shared-reader] svg").length, 2, "each reader shows its logo");
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig, "disk untouched while dialog open");
   assert.equal(loadSwitchReceipts(packdeckHome).receipts.length, 0, "no receipt written before confirmation");
@@ -208,6 +217,7 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 8-agent .a
   findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
   await waitForDom(doc, "hook overview", () => doc.querySelector('[data-testid="hook-overview"]'));
   assert.equal(doc.querySelectorAll('[data-testid="hook-shared-agents-note"]').length, 1, "one concise shared note under Per-agent status");
+  assert.match(doc.querySelector('[data-testid="hook-shared-agents-note"]')!.textContent!, /checks current readers and asks if another agent is affected/);
 
   const inspGrokSwitch = () =>
     [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button[role="switch"]')].find((node) =>
@@ -258,7 +268,7 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 8-agent .a
       row.textContent?.includes("echo guard"),
     )!;
   const grokCellBtn = () => guardMatrixRow().querySelector<HTMLButtonElement>('td[data-matrix-cell$="::grok"] button')!;
-  assert.match(grokCellBtn().getAttribute("aria-label") ?? "", /Shared file read by/);
+  assert.match(grokCellBtn().getAttribute("aria-label") ?? "", /Listed for .*asks if another agent is affected/);
   grokCellBtn().click();
   const matDlg = await waitDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
@@ -383,4 +393,58 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
   (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
   await waitNoDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+});
+
+test("Batch reprompt drops approvals from earlier prompts when a symlink moves A -> B -> A", async (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-ui-reprompt-probe-"))) return;
+  const { at, doc, dom, idle, findCard, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withCodexPair: true });
+  const alphaFile = at(".codex/hooks/alpha.sh");
+  const betaFile = at(".codex/hooks/beta.sh");
+  const copilotLink = at(".copilot/hooks/linked.sh");
+
+  doc.querySelector<HTMLButtonElement>("button[data-filters-trigger]")!.click();
+  await waitForDom(doc, "hook harness filter", () => doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]'));
+  const harnessSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]')!;
+  harnessSelect.value = "codex";
+  harnessSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await idle();
+
+  findCard("alpha.sh").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findCard("beta.sh").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  await waitForDom(doc, "batch toolbar", () => doc.querySelector<HTMLElement>(".batch-toolbar"));
+  const batchBar = doc.querySelector<HTMLElement>(".batch-toolbar")!;
+
+  clickButton(batchBar, "Disable");
+  const dlg1 = await waitDialog();
+  assert.match(dlg1.textContent!, /alpha\.sh/);
+  assert.doesNotMatch(dlg1.textContent!, /beta\.sh/);
+
+  fs.rmSync(copilotLink, { force: true });
+  fs.symlinkSync(betaFile, copilotLink, "file");
+  dlg1.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitForDom(doc, "reprompt naming beta.sh", () => {
+    const el = doc.querySelector<HTMLElement>('[data-testid="shared-hook-confirm-dialog"]');
+    const busy = doc.querySelector("#app")?.getAttribute("aria-busy");
+    return Boolean(el && busy === "false" && el.textContent?.includes("beta.sh") && !el.textContent?.includes("alpha.sh"));
+  });
+  assert.equal(fs.existsSync(alphaFile), true, "alpha.sh untouched after Prompt 1 reprompt");
+  assert.equal(fs.existsSync(betaFile), true, "beta.sh untouched after Prompt 1 reprompt");
+
+  // Move Copilot's symlink back to alpha.sh before confirming Prompt 2; Prompt 2 displayed alpha.sh as Codex-only,
+  // so confirming Prompt 2 must not reuse Prompt 1's approval for alpha.sh.
+  fs.rmSync(copilotLink, { force: true });
+  fs.symlinkSync(alphaFile, copilotLink, "file");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitForDom(doc, "reprompt naming alpha.sh again", () => {
+    const el = doc.querySelector<HTMLElement>('[data-testid="shared-hook-confirm-dialog"]');
+    const busy = doc.querySelector("#app")?.getAttribute("aria-busy");
+    return Boolean(el && busy === "false" && el.textContent?.includes("alpha.sh") && !el.textContent?.includes("beta.sh"));
+  });
+  assert.equal(fs.existsSync(alphaFile), true, "alpha.sh not silently switched via stale Prompt 1 approval");
+  assert.equal(fs.existsSync(betaFile), true, "beta.sh still untouched before Prompt 3 confirmation");
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  assert.equal(fs.existsSync(alphaFile), false);
+  assert.equal(fs.existsSync(betaFile), false);
 });

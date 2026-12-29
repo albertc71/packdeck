@@ -169,7 +169,7 @@ export function firstToggleableHookHarness(hook: HookRecord, harness?: HarnessId
   return match?.harness
 }
 
-// UI hint only; the engine performs the authoritative live reader check (including symlinks) before writing.
+// Listed agents from the snapshot (or saved off record); the engine checks live readers before writing.
 export function sharedHookAgents(hook: HookRecord, harness: HarnessId): HarnessId[] {
   if (hook.enforced || hook.sourceKind === "library") return []
   const state = hook.states.find((s) => s.harness === harness)

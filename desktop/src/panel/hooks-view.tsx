@@ -460,9 +460,9 @@ function HookHarnessPills({ hook }: { hook: HookRecord }) {
             variant="outline"
             size="xs"
             title={st.detail ?? (sharedNames
-              ? `Switch ${hook.name} ${isOn ? "off" : "on"} (shared by ${sharedNames}; asks before changing)`
+              ? `Switch ${hook.name} ${isOn ? "off" : "on"} (listed for ${sharedNames}; asks if another agent is affected)`
               : `Switch ${hook.name} ${isOn ? "off" : "on"} for ${name}`)}
-            aria-label={`Toggle ${hook.name} for ${name}: currently ${text}${sharedNames ? `. Shared by ${sharedNames}` : ""}`}
+            aria-label={`Toggle ${hook.name} for ${name}: currently ${text}${sharedNames ? `. Listed for ${sharedNames}; asks if another agent is affected` : ""}`}
             aria-pressed={isOn}
             disabled={busy}
             data-focus-key={`hook-agent:${st.harness}:${hook.id}`}
