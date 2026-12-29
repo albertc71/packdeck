@@ -448,6 +448,29 @@ function hasUnclosedPosixQuote(command: string): boolean {
   return quote !== null;
 }
 
+// A word as unquoteShellWord gives it, with a \0 before each character that sh may read as more than text, so '*.ts' and
+// *.ts compare as two words. Packdeck cannot tell what sh makes of one: it depends on the folder the hook starts in, the
+// accounts on the computer or a variable. bash also expands {a,b} and {1..3}, and is sh on macOS and some Linux systems.
+// The bash 3.2 of macOS expands ~ after a : in name=a:~/b too, and bash in its own mode, as Git Bash runs, also in name=~/b.
+function markedShellWord(word: string, bash = false): string {
+  const value = /^[A-Za-z_]\w*(?:\[[^]*?\])?\+?=/.exec(word)?.[0].length ?? Infinity;
+  const marked = word.replace(/"([^"]*)"|'([^']*)'|[^"']/gu, (char, double: string | undefined, single: string | undefined, at: number) => {
+    if (double !== undefined) return double.replace(/\$(?=[\w@*#?$!{([-])|`/g, "\0$&");
+    if (single !== undefined) return single;
+    // A $ that names nothing is text, and so is a # or ~ in the middle of a word. A quote before the next / keeps a ~ as
+    // text, except that after name= the quote has to come before the next : too.
+    const opening = at === 0 ? /^(?:#|~[^"'/]*(?:\/|$))/ : (bash && at === value) || (at > value && word[at - 1] === ":") ? /^~[^"'/:]*(?:[/:]|$)/ : null;
+    const text = char === "$" ? !/^\$[\w@*#?$!{(["'-]/.test(word.slice(at)) : "~#".includes(char) && !opening?.test(word.slice(at));
+    return text ? char : `\0${char}`;
+  });
+  // [] and [!] hold nothing to match, and no [ reaches past a slash. {}, {a} and ${a} list nothing.
+  const matches = marked.split("/").some((part) => /\0\[(?:\0[!^]|(?!\0[!^]))\0?[^\0]([^]*)/.exec(part)?.[1].includes("\0]"));
+  const braced = /(?<!\0\$)\0\{(?!\0\})([^]*)\0\}/.exec(marked.slice(0, marked.lastIndexOf("\0}") + 2))?.[1] ?? "";
+  const lists = /\0,|\0[-+\w]\0\.\0\.\0[-+\w]/.test(braced);
+  const syntax = `~#*?;&|<>()$\`${matches ? "[]!^-:.=" : ""}${lists ? "{},." : ""}`;
+  return marked.replace(/\0([^])/gu, (mark, char: string) => (syntax.includes(char) ? mark : char));
+}
+
 const SHELL_KEYWORDS = new Set([
   "if",
   "then",
@@ -489,9 +512,9 @@ function hasShellSyntax(
       if (ch === '"') {
         inDouble = false;
       } else if (ch === "\\") {
-        // splitShellWords does not unescape backslashes inside double quotes. When comparing, posixComparisonWords refuses
-        // the ones a shell removes. Test Hook hands every POSIX line that has one to the shell.
-        if (rawCommand[i + 1] === '"' || (platform !== "win32" && !comparing)) return true;
+        // splitShellWords does not unescape backslashes inside double quotes. Test Hook hands every POSIX line that has one
+        // to the shell, and plainlyQuoted leaves none in a line that is compared.
+        if (rawCommand[i + 1] === '"' || platform !== "win32") return true;
       } else if (ch === "`" || ch === "\n" || ch === "\r") {
         return true;
       } else if (platform === "win32" && ch === "%") {
@@ -592,15 +615,14 @@ function windowsComparisonWords(target: string): string | null {
 function posixComparisonWords(target: string): string | null {
   if (hasShellSyntax(target, "linux", true)) return null;
   const written = target.match(/(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+/g);
-  if (!written) return null;
-  for (const word of written) {
-    if (word.startsWith("~")) return null;
-    for (const [, double, , bare] of word.matchAll(/"([^"]*)"|'([^']*)'|([^"']+)/g)) {
-      if (bare !== undefined && bare.includes("$")) return null;
-      if (double !== undefined && /\$|\\([`"\\\n]|$)/.test(double)) return null;
-    }
-  }
+  if (!written || written.some((word) => markedShellWord(word).includes("\0"))) return null;
   const [first, ...rest] = splitShellWords(target, { posixBlanks: true });
+  return JSON.stringify([normalizeProgramPath(first), ...rest]);
+}
+
+// The words of any other POSIX hook command, with what sh reads in them left marked.
+function posixWrittenWords(target: string): string {
+  const [first = "", ...rest] = quotedShellWords(target, { posixBlanks: true }).map((word) => markedShellWord(word));
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
 }
 
@@ -674,14 +696,16 @@ function hookIdentity(
   const normEvent = normalizeHookEvent(event);
   const normMatcher = comparable ? comparableMatcher(matcher) : matcher.trim();
   const normType = (hookType || "command").trim().toLowerCase();
-  const normTarget = normalizeHookTarget(normType, target);
+  // The readers below follow no backslash. homeWrittenOut has respelled those in most lines, and this leaves such a line as
+  // it is, but Loadout gives a line as it is written when it knows no home folder.
+  const posixTarget = comparable && normType === "command" && process.platform !== "win32" ? plainlyQuoted(target, true) : null;
   const words =
     comparable && normType === "command"
       ? commandArgv && commandArgv.length > 0
         ? explicitComparisonWords(commandArgv)
-        : process.platform === "win32"
+        : posixTarget === null
           ? windowsComparisonWords(target)
-          : posixComparisonWords(target)
+          : posixComparisonWords(posixTarget)
       : null;
   const digest = (bytes: Buffer | null | undefined): string => {
     const hash = createHash("sha256");
@@ -707,7 +731,7 @@ function hookIdentity(
       hashText(hash, words);
     } else {
       hashText(hash, "target");
-      hashText(hash, normTarget);
+      hashText(hash, posixTarget === null ? normalizeHookTarget(normType, target) : posixWrittenWords(posixTarget));
     }
     return hash.digest("hex");
   };
@@ -1785,15 +1809,18 @@ export function resolveLocalScriptBytesFromTokens(
 }
 
 // When a hook command directly invokes a readable script file (e.g. "sh /path/to/hook.sh" or "/path/to/hook.sh"),
-// read its bytes and preserve trailing arguments so copied plugin scripts match without conflating different flags.
+// read its bytes and preserve trailing arguments so copied plugin scripts match without conflating different flags. posix
+// says that the shell reads the line as sh does, so its arguments are marked where it reads more than text in them, and
+// bash that it is bash in its own mode.
 export function resolveLocalScriptBytes(
   command: string,
   baseDir: string | null,
-  options?: { posixBlanks?: boolean; within?: string },
+  options?: { posixBlanks?: boolean; within?: string; posix?: boolean; bash?: boolean },
 ): LocalScript | null {
   // In POSIX mode, avoid .trim() so leading or trailing non-blank spaces such as U+00A0 stay part of their argument.
-  const input = options?.posixBlanks ? command : command.trim();
-  return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
+  const written = quotedShellWords(options?.posixBlanks ? command : command.trim(), options);
+  const script = resolveLocalScriptBytesFromTokens(written.map(unquoteShellWord), baseDir, options?.within);
+  return script && options?.posix ? { ...script, argv: written.slice(written.length - script.argv.length).map((word) => markedShellWord(word, options.bash)) } : script;
 }
 
 // The command with its backslashes spelled plainly and each home folder it names written out, so a hook that uses either
@@ -1849,12 +1876,13 @@ export function writtenHookIdentity(
     // Give an unclosed POSIX quote its own hook type so it never matches a valid hook and skips normalizeHookTarget's word split.
     return comparableHookIdentity(hook.event, hook.matcher, "unclosed command", hook.target);
   }
-  const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
+  const posixBlanks = process.platform !== "win32", posix = options?.home?.posix ?? posixBlanks;
+  const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks }) : hook.target;
   const script = hook.hookType !== "command"
     ? null
     : hook.argv
       ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
-      : resolveLocalScriptBytes(target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within });
+      : resolveLocalScriptBytes(target, baseDir, { posixBlanks, within: options?.within, posix, bash: options?.home?.bash });
   const identity = comparableHookIdentity(
     hook.event,
     hook.matcher,
@@ -1868,7 +1896,8 @@ export function writtenHookIdentity(
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
   if (options?.within && hook.hookType === "command" && !hook.argv && script?.launcher.length !== 0 && process.platform !== "win32") {
-    const [program, file, ...argv] = splitShellWords(target, { posixBlanks: true });
+    const written = quotedShellWords(target, { posixBlanks: true }), argv = written.slice(2).map((word) => markedShellWord(word));
+    const [program, file] = written.map(unquoteShellWord);
     // Only Antigravity's copy names its script from the plugin's folder, where its hooks.json stands. The others keep
     // theirs in hooks/ and run from the folder the agent works in, so a relative path there leads to no known file.
     const from = baseDir === options.within ? baseDir : null;
