@@ -272,7 +272,7 @@ function Panel() {
           </DialogContent>
         </Dialog> : null}
         {typeof state.confirmOff === "string" ? <ConfirmOff what={state.confirmOff} /> : state.confirmOff && !state.reader ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
-        {state.confirmSharedHook ? <SharedHookSwitchDialog confirm={state.confirmSharedHook} /> : null}
+        {state.confirmSharedHook && !state.reader ? <SharedHookSwitchDialog confirm={state.confirmSharedHook} /> : null}
         {state.profileImpact ? <ProfileImpact /> : null}
         {state.create ? <CreateProfileDialog /> : null}
         {state.restoreOpen ? <RestoreDialog /> : null}
