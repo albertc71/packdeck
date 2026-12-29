@@ -2422,8 +2422,9 @@ function captureGrokGuardSnapshot(
 }
 
 // A reader prefix rename (e.g., global/hooks: <-> global/link-cursor:) is harmless only when ~/.grok/disabled-hooks
-// is readable, neither target has unresolved reader/config errors, no saved disabled line stands, and the exact set
-// of disabled hook occurrences in afterText is identical under both the intermediate and final readers.
+// is readable, neither target has unresolved reader/config errors, and the exact set of disabled hook occurrences
+// in afterText is identical under both the intermediate and final readers (with standing saved lines still blocking
+// non-JSON transitions).
 function isReaderMismatchHarmless(
   guard: GrokGuardSnapshot,
   resolved: GrokGuardResolution,
@@ -2431,7 +2432,8 @@ function isReaderMismatchHarmless(
   afterText: string | null,
 ): boolean {
   if (disabledState.unreadable || resolved.readerErrors.length > 0 || resolved.configError) return false;
-  if (guard.trackedLines.some((line) => disabledState.names.has(line))) return false;
+  const bothJson = guard.target?.kind === "json" && resolved.target?.kind === "json";
+  if (!bothJson && guard.trackedLines.some((line) => disabledState.names.has(line))) return false;
   if (afterText === null) return false;
   const offPositions = (target: GrokGuardTarget | null): Set<string> | null => {
     if (!target) return new Set();
@@ -2738,7 +2740,13 @@ export function restoreAllStashedHooks(
   beforeWrite?: (file: string) => void,
   run?: RestoreRun,
 ): { restored: number; effects: string[]; notices: string[] } {
-  const entries = readStashedHooksStrict(home);
+  let entries: StashedHookEntry[];
+  try {
+    entries = readStashedHooksStrict(home);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { restored: 0, effects: [], notices: [`Packdeck could not restore stashed hooks: ${msg}`] };
+  }
   if (entries.length === 0) return { restored: 0, effects: [], notices: [] };
   let restored = 0;
   const changedFiles: string[] = [];

@@ -2561,6 +2561,59 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         assert.deepEqual(loadStashedHooks(homes.packdeck), stashedBefore);
       }
 
+      // Full Restore must report an unreadable or malformed disabled-hooks.json as a notice without overwriting it,
+      // while continuing to restore unrelated stashed MCP servers and quarantined entities.
+      for (const failureMode of ["invalid-json", "eio"] as const) {
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-restore-corrupt-hook-stash-${failureMode}-`);
+        const stashFile = path.join(homes.packdeck, "disabled-hooks.json");
+        const mcpPath = path.join(home, ".cursor", "mcp.json");
+        const scriptPath = path.join(home, ".codex", "hooks", "guard.sh");
+        const mcpOriginal = JSON.stringify({ mcpServers: { demo: { command: "echo", args: ["hi"] } } }, null, 2) + "\n";
+        const scriptOriginal = "#!/bin/sh\necho guard\n";
+        write(".cursor/mcp.json", mcpOriginal);
+        write(".codex/hooks/guard.sh", scriptOriginal);
+        const mcpId = engine.mcpServers().find((s) => s.sourceFile === mcpPath && s.name === "demo")!.id;
+        const scriptId = engine.hooks().find((h) => h.sourceFile === scriptPath)!.id;
+        engine.toggleMcpServer(mcpId, false);
+        engine.toggleHook(scriptId, false);
+        assert.equal(fs.existsSync(scriptPath), false);
+
+        const corruptText = failureMode === "invalid-json" ? "{not-json" : "[]\n";
+        fs.mkdirSync(homes.packdeck, { recursive: true });
+        fs.writeFileSync(stashFile, corruptText);
+
+        const origReadFile = fs.readFileSync;
+        let injectedEio = false;
+        if (failureMode === "eio") {
+          t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+            if (typeof args[0] === "string" && path.resolve(args[0]) === path.resolve(stashFile)) {
+              injectedEio = true;
+              const err = new Error("EIO: i/o error, read") as NodeJS.ErrnoException;
+              err.code = "EIO";
+              throw err;
+            }
+            return (origReadFile as (...a: unknown[]) => unknown)(...args);
+          });
+        }
+        let notices: string[];
+        try {
+          notices = engine.restore(true);
+        } finally {
+          t.mock.restoreAll();
+        }
+        if (failureMode === "eio") assert.equal(injectedEio, true);
+        assert.ok(
+          notices.some((line) =>
+            line.includes("Packdeck could not restore stashed hooks:") &&
+            (failureMode === "invalid-json" ? line.includes("not valid JSON") : line.includes("EIO")),
+          ),
+          `${failureMode}: ${JSON.stringify(notices)}`,
+        );
+        assert.equal(fs.readFileSync(stashFile, "utf8"), corruptText, failureMode);
+        assert.equal(fs.readFileSync(mcpPath, "utf8"), mcpOriginal, failureMode);
+        assert.equal(fs.readFileSync(scriptPath, "utf8"), scriptOriginal, failureMode);
+      }
+
       // An undo write must retain its verified staged identity until its stash save settles so a failed stash save
       // rollback cannot overwrite a replacement file written after the undo restored the bytes.
       {
@@ -2724,6 +2777,69 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         assert.equal(fs.existsSync(cursorPath), true, label);
         assert.equal(fs.existsSync(claudePath), true, label);
         assert.equal(loadStashedHooks(homes.packdeck).length, 0, label);
+      }
+
+      // A JSON-to-JSON cycle whose intermediate and final readers keep the exact same hooks disabled must succeed
+      // in both ID orders while keeping both commands off at every publication step.
+      for (const [label, extraLines, order, expectedFirst] of [
+        [
+          "both-covered-cursor-first",
+          "global/link-cursor:pre_tool_use[0].hooks[0]\nglobal/link-claude:pre_tool_use[0].hooks[0]\nglobal/hooks:pre_tool_use[0].hooks[0]\nglobal/settings:pre_tool_use[0].hooks[0]\n",
+          "cursor-first",
+          "cursor",
+        ],
+        [
+          "both-covered-claude-first",
+          "global/link-cursor:pre_tool_use[0].hooks[0]\nglobal/link-claude:pre_tool_use[0].hooks[0]\nglobal/hooks:pre_tool_use[0].hooks[0]\nglobal/settings:pre_tool_use[0].hooks[0]\n",
+          "claude-first",
+          "claude",
+        ],
+        [
+          "cursor-covered-claude-first",
+          "global/link-cursor:pre_tool_use[0].hooks[0]\nglobal/link-claude:pre_tool_use[0].hooks[0]\nglobal/hooks:pre_tool_use[0].hooks[0]\n",
+          "claude-first",
+          "cursor",
+        ],
+      ] as const) {
+        const writeOrder: string[] = [];
+        const activeAtWrite: string[][] = [];
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-prereq-cycle-covered-${label}-`, (file) => {
+          writeOrder.push(file);
+          activeAtWrite.push(activeTargets(independentGrokHooks(home)));
+        });
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const claudeDir = path.join(home, ".claude");
+        const claudePath = path.join(claudeDir, "settings.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claude-only"]));
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.symlinkSync("../../.claude/../.cursor/hooks.json", path.join(hooksDir, "link-cursor.json"));
+        fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "link-claude.json"));
+        write(".grok/disabled-hooks", extraLines);
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        const claudeId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo claude-only")!.id;
+        engine.toggleHook(cursorId, false);
+        engine.toggleHook(claudeId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+        fs.rmSync(claudeDir, { recursive: true });
+        writeOrder.length = 0;
+        activeAtWrite.length = 0;
+
+        engine.switchNamedHooks(order === "cursor-first" ? [cursorId, claudeId] : [claudeId, cursorId], true);
+        assert.equal(writeOrder[0], expectedFirst === "cursor" ? cursorPath : claudePath, label);
+        assert.deepEqual(activeAtWrite, [[], []], label);
+        assert.equal(fs.existsSync(cursorPath), true, label);
+        assert.equal(fs.existsSync(claudePath), true, label);
+        assert.equal(loadStashedHooks(homes.packdeck).length, 0, label);
+        assert.deepEqual(activeTargets(independentGrokHooks(home)), [], label);
+        assert.deepEqual(
+          disabledTargets(independentGrokHooks(home)),
+          ["grok:link-claude.json|pre_tool_use|echo claude-only", "grok:link-cursor.json|pre_tool_use|echo cursor-only"],
+          label,
+        );
       }
 
       for (const [label, targetFile, lateLine, stage] of [
