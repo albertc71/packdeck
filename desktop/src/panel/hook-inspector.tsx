@@ -401,7 +401,9 @@ export function HookInspector({ hookId }: { hookId: string }) {
               <Cap>Per-agent status</Cap>
               {hook.states.some((st) => sharedHookAgents(hook, st.harness).length > 0) ? (
                 <p data-testid="hook-shared-agents-note" className="text-xs text-muted-foreground">
-                  These agents read this hook from one file. Switching it from any agent below asks before changing it for all of them.
+                  {hook.stashed || hook.quarantined
+                    ? "Listed for these agents when switched off from one file. Switching it from one agent below checks current readers and asks if another agent is affected."
+                    : "Listed for these agents from one file. Switching it from one agent below checks current readers and asks if another agent is affected."}
                 </p>
               ) : null}
               <div className="flex flex-col gap-1.5">

@@ -50,8 +50,8 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
       ? `You asked to switch ${count(totalSwitchingCount, "hook")} ${verb} for ${requested} only. ${confirm.items.length === 1 ? "One of them is" : `${confirm.items.length} of them are`} ${batchSharedPhrase}, so nothing has changed yet.`
       : `You asked to switch ${count(confirm.items.length, "hook")} ${verb} for ${requested} only. ${confirm.items.length === 1 ? "It is" : "They are"} ${batchSharedPhrase}, so nothing has changed yet.`
     : includesRequested
-      ? `${single!.name} is read from one file by all of these agents, so switching it ${verb} for ${requested} switches it ${verb} for all of them.`
-      : `${requested} no longer reads this file. Switching ${single!.name} ${verb} changes it for ${nameList(single!.readers.map(displayName))} instead.`
+      ? `This hook is read from one file by all of these agents, so switching it ${verb} for ${requested} switches it ${verb} for all of them.`
+      : `${requested} no longer reads this file. Switching this hook ${verb} changes it for ${nameList(single!.readers.map(displayName))} instead.`
 
   const confirmLabel = isBatch
     ? `Switch ${count(totalSwitchingCount, "hook")} ${verb}`
@@ -85,12 +85,6 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
 
           {single ? (
             <>
-              <div className="flex flex-col gap-1">
-                <span className="text-xs font-medium text-muted-foreground">Shared file</span>
-                <code className="rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs break-all text-foreground">
-                  {single.sourceFile}
-                </code>
-              </div>
               <div className="flex flex-col gap-1.5">
                 <span className="text-xs font-medium text-muted-foreground">Agents that read this hook</span>
                 <div className="flex flex-wrap gap-1.5">
@@ -104,6 +98,18 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
                       <span>{displayName(id)}</span>
                     </span>
                   ))}
+                </div>
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-muted-foreground">Shared file</span>
+                <code className="rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs break-all text-foreground">
+                  {single.sourceFile}
+                </code>
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-muted-foreground">Hook</span>
+                <div data-testid="shared-hook-name" className="text-xs font-medium text-foreground [overflow-wrap:anywhere]">
+                  {single.name}
                 </div>
               </div>
             </>

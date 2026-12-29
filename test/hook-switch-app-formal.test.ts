@@ -21,7 +21,8 @@ const script = (name: string) => `#!/bin/sh\necho ${name}\n`;
 const plugin = "export default function () {}\n";
 const piPackage = (file: string) => `${JSON.stringify({ pi: { extensions: [file] } }, null, 2)}\n`;
 
-// A hook in every settings file and folder Packdeck can switch one in, one neighbor included.
+// Representative switchable settings files and hook folders across agents, with a neighboring hook in .claude/settings.json
+// to verify sibling entries stay intact during switches.
 const FILES = {
   ".claude/settings.json": bash("guard", "log"),
   ".claude/settings.local.json": bash("local"),
@@ -472,12 +473,24 @@ test("TOCTOU: a new symlink reader added before confirmation blocks the switch a
   assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"), false);
 });
 
-test("packdeck.hooks.toggleMany returns all affected shared hooks on partial batch confirmation without mutating", (t) => {
+test("packdeck.hooks.toggleMany returns all affected shared hooks on unconfirmed and partial batch confirmation without mutating", (t) => {
   const { app, listHooks, seen, receiptCount } = setup(t, { readers: {} });
   const guard = listHooks().find((h) => h.command === "echo guard")!;
   const log = listHooks().find((h) => h.command === "echo log")!;
   const start = seen();
   const startReceipts = receiptCount();
+
+  const bothUnconfirmed = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: guard.id, enabled: false, harness: "grok" },
+      { id: log.id, enabled: false, harness: "grok" },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(bothUnconfirmed.changed, false);
+  assert.deepEqual(bothUnconfirmed.needsConfirmation?.map((item) => item.id).sort(), [guard.id, log.id].sort());
+  assert.deepEqual(seen(), start);
+  assert.equal(receiptCount(), startReceipts);
 
   const partial = app["packdeck.hooks.toggleMany"]({
     items: [
@@ -490,4 +503,70 @@ test("packdeck.hooks.toggleMany returns all affected shared hooks on partial bat
   assert.deepEqual(partial.needsConfirmation?.map((item) => item.id).sort(), [guard.id, log.id].sort());
   assert.deepEqual(seen(), start);
   assert.equal(receiptCount(), startReceipts);
+});
+
+test("batch execution re-checks readers per item and undoes earlier switches when Pi falls back from index.ts to index.js", (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-fallback-probe-"))) return;
+  const { at, app, listHooks, seen, receiptCount } = setup(t, {
+    files: {
+      ".config/opencode/plugins/a.ts": "export default function a() {}\n",
+      ".config/opencode/plugins/b.ts": "export default function b() {}\n",
+    },
+    links: {
+      ".pi/agent/extensions/bundle/index.ts": ".config/opencode/plugins/a.ts",
+      ".pi/agent/extensions/bundle/index.js": ".config/opencode/plugins/b.ts",
+    },
+    readers: {},
+  });
+  const aHook = listHooks().find((h) => h.sourceFile === at(".config/opencode/plugins/a.ts"))!;
+  const bHook = listHooks().find((h) => h.sourceFile === at(".config/opencode/plugins/b.ts"))!;
+  assert.ok(aHook && bHook);
+  const start = seen();
+  const startReceipts = receiptCount();
+
+  const first = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: aHook.id, enabled: false, harness: "opencode" },
+      { id: bHook.id, enabled: false, harness: "opencode" },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(first.changed, false);
+  assert.equal(first.needsConfirmation?.length, 1);
+  assert.equal(first.needsConfirmation?.[0]?.id, aHook.id);
+  assert.deepEqual(sorted(first.needsConfirmation?.[0]?.readers ?? []), ["opencode", "pi"]);
+  assert.deepEqual(seen(), start);
+  assert.equal(receiptCount(), startReceipts);
+
+  // Confirming only a.ts moves a.ts, exposing b.ts through Pi's index.js fallback; toggleHooksMany must stop before
+  // moving b.ts, undo a.ts, write no receipt, and return both a.ts and b.ts for confirmation.
+  const midBatch = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: aHook.id, enabled: false, harness: "opencode", confirmedReaders: ["opencode", "pi"] },
+      { id: bHook.id, enabled: false, harness: "opencode" },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(midBatch.changed, false);
+  assert.deepEqual(midBatch.effects, []);
+  assert.deepEqual(midBatch.needsConfirmation?.map((item) => item.id).sort(), [aHook.id, bHook.id].sort());
+  for (const entry of midBatch.needsConfirmation ?? []) {
+    assert.deepEqual(sorted(entry.readers), ["opencode", "pi"]);
+  }
+  assert.equal(fs.existsSync(at(".config/opencode/plugins/a.ts")), true, "a.ts restored after undo");
+  assert.equal(fs.existsSync(at(".config/opencode/plugins/b.ts")), true, "b.ts never moved");
+  assert.deepEqual(seen(), start);
+  assert.equal(receiptCount(), startReceipts);
+
+  const confirmed = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: aHook.id, enabled: false, harness: "opencode", confirmedReaders: ["opencode", "pi"] },
+      { id: bHook.id, enabled: false, harness: "opencode", confirmedReaders: ["opencode", "pi"] },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(confirmed.changed, true);
+  assert.equal(confirmed.needsConfirmation, undefined);
+  assert.equal(fs.existsSync(at(".config/opencode/plugins/a.ts")), false);
+  assert.equal(fs.existsSync(at(".config/opencode/plugins/b.ts")), false);
 });

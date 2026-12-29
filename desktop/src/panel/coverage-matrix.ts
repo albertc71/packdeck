@@ -540,7 +540,7 @@ function hookRow(hook: HookRecord, labels: Record<string, string>): MatrixRow {
   for (const s of hook.states) {
     const shared = sharedHookAgents(hook, s.harness)
     const sharedNotice = shared.length > 0
-      ? `Shared file read by ${nameList(shared.map((id) => labels[id] ?? id))}; switching asks before changing it for all of them`
+      ? `Listed for ${nameList(shared.map((id) => labels[id] ?? id))} from one file; switching checks current readers and asks if another agent is affected`
       : undefined
     pushInput(perHarness, s.harness, {
       harness: s.harness,

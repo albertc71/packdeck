@@ -76,7 +76,7 @@ export type SharedHookConfirm = {
   requestedHarness: HarnessId
   items: HookSharedReaders[]
   batch?: {
-    targets: Array<{ id: string; enabled: boolean; harness?: HarnessId; confirmedReaders?: HarnessId[] }>
+    targets: Array<{ id: string; enabled: boolean; harness?: HarnessId }>
   }
   readersChanged?: boolean
 }
@@ -1109,7 +1109,7 @@ function usePanelState() {
     opts: {
       enabled: boolean
       requestedHarness?: HarnessId
-      batchTargets?: Array<{ id: string; enabled: boolean; harness?: HarnessId; confirmedReaders?: HarnessId[] }>
+      batchTargets?: Array<{ id: string; enabled: boolean; harness?: HarnessId }>
       confirming?: boolean
     },
   ) =>
@@ -1225,14 +1225,15 @@ function usePanelState() {
       const confirm = state.confirmSharedHook
       if (!confirm) return
       if (confirm.batch) {
-        const nextTargets = confirm.batch.targets.map((targetItem) => {
+        // Derive confirmedReaders solely from what the current dialog shows; never carry approvals from an earlier prompt.
+        const sendTargets = confirm.batch.targets.map((targetItem) => {
           const matched = confirm.items.find((item) => item.id === targetItem.id && item.requestedHarness === targetItem.harness)
           return matched ? { ...targetItem, confirmedReaders: matched.readers } : targetItem
         })
         runSharedHookSwitch(
-          () => request("packdeck.hooks.toggleMany", { items: nextTargets, singleAgent: true }),
-          `${confirm.enabled ? "Enabling" : "Disabling"} ${count(nextTargets.length, "hook")}`,
-          { enabled: confirm.enabled, requestedHarness: confirm.requestedHarness, batchTargets: nextTargets, confirming: true },
+          () => request("packdeck.hooks.toggleMany", { items: sendTargets, singleAgent: true }),
+          `${confirm.enabled ? "Enabling" : "Disabling"} ${count(sendTargets.length, "hook")}`,
+          { enabled: confirm.enabled, requestedHarness: confirm.requestedHarness, batchTargets: confirm.batch.targets, confirming: true },
         )
         return
       }
