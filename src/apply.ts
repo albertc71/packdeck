@@ -312,8 +312,9 @@ export function apply(
   const switches = pending?.switches ?? loadSwitches(home);
   const packs = loadPacks(home);
   const state = loadState(home);
-  // Read before the switch is worked out, which reads Grok's folder too: one emptied meanwhile held something when it began.
-  const held = readGrokHeld(options, state);
+  // Read before the switch is worked out, which reads the agents' folders too: one emptied meanwhile held something when it
+  // began.
+  const held = readHeld(options, state);
   // A switch leaves a folder it found emptied out before it comes here. Any other change stops, as at a closed folder, and so
   // does a switch whose folder was emptied since.
   const emptied = emptiedAgentFolders(home, options.homes).find((folder) => !isLeftOut(folder.path));
@@ -342,7 +343,7 @@ export function apply(
   // A foreign copy protects its settings; once found foreign, it stays protected throughout this switch.
   const foreignNotices: string[] = [];
   // Grok Build plugin folders this switch changed, put back when it fails, and what it left alone.
-  const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [], only, held };
+  const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [], only, held: held.get("grok") };
   const foreign = new Set<string>();
   // Keep the Antigravity home's original place for copy checks and settings writes.
   const gemini = placeKey(options.homes.gemini);
@@ -371,7 +372,22 @@ export function apply(
     settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs, readIf, settingsEdit);
       rememberCopies(state, dedupePlan.installed);
-      const edit: EditAgentSettings = (file, mutate, confirm, agent) => editOwned(home, state, file, writeOptions, mutate, confirm, agent);
+      const edit: EditAgentSettings = (file, mutate, confirm, agent) => {
+        if (!agent) return editOwned(home, state, file, writeOptions, mutate, confirm);
+        const own = held.get(agent)!;
+        try {
+          const place = editOwned(home, state, file, writeOptions, mutate, confirm, agent, undefined, own);
+          // The next of the same agent's settings files misses this one too, in a folder that held nothing before.
+          own.push(file);
+          return place;
+        } catch (error) {
+          // Files lost while one is being replaced fail that step by whatever it asks first, such as the file's access rules.
+          // existsSync, not isFolder, which throws for a folder that closes meanwhile and would replace the error told here.
+          const lost = lostFiles(options, agent, own, file);
+          if (!lost || errorMessage(error).includes(lost) || !fs.existsSync(path.dirname(file))) throw error;
+          throw new PackdeckError(`${lost}. ${errorMessage(error)}`, { cause: error });
+        }
+      };
       if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
         releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
       }
@@ -4760,49 +4776,66 @@ function copyPlainTree(from: string, to: string): void {
 // already there of any other plugin stays.
 type GrokChanges = { stages: string[]; notices: string[]; changed: boolean; undo: Array<() => string | null>; settle: Array<() => string | null>; only?: ReadonlySet<string>; held?: string[] };
 
-// What was in Grok's folder when a switch began: each name in it, and each copy on record. A drive that drops out can leave
-// the folder open but empty, just as it looks before Packdeck's first switch. Writing afresh there would replace the record
-// Restore needs once the files are back.
-function readGrokHeld(options: ApplyOptions, state: StateFile): string[] {
-  let names: string[];
-  try {
-    names = fs.readdirSync(options.homes.grok);
-  } catch {
-    // A folder that is not there yet holds nothing, and one that cannot be opened is refused where the switch reaches it.
-    return [];
-  }
-  const copies = Object.keys(state.grokPlugins ?? {}).filter((copy) => insideRoot(copy, [placeKey(options.homes.grok)]) && pathExists(copy));
-  return [...names.map((name) => path.join(options.homes.grok, name)), ...copies];
+// What was in each agent's folder a switch writes settings in when it began: each name in it, and in Grok's each copy on
+// record. A drive that drops out can leave the folder open but empty, just as it looks before Packdeck's first switch.
+// Writing afresh there would replace the record Restore needs once the files are back.
+function readHeld(options: ApplyOptions, state: StateFile): Map<HarnessId, string[]> {
+  return new Map(settingsFolders(options.homes).map(({ agent, folder }) => {
+    let names: string[];
+    try {
+      names = fs.readdirSync(folder);
+    } catch {
+      // A folder that is not there yet holds nothing, and one that cannot be opened is refused where the switch reaches it.
+      return [agent, []];
+    }
+    const copies = agent !== "grok" ? [] : Object.keys(state.grokPlugins ?? {}).filter((copy) => insideRoot(copy, [placeKey(folder)]) && pathExists(copy));
+    return [agent, [...names.map((name) => path.join(folder, name)), ...copies]];
+  }));
 }
 
-// What shows that file is not there because Grok's folder lost its files, or undefined when it does not show that. Something
-// else may have been put in the emptied folder since, so file is looked for by itself as well.
-function goneFromGrok(held: string[], file: string): string | undefined {
-  if (pathExists(file)) return undefined;
-  return held.includes(file) ? file : held.some(pathExists) ? undefined : held[0];
+// Each agent's folder a switch writes settings in, with the settings files it writes there.
+function settingsFolders(homes: Homes): { agent: HarnessId; folder: string; files: string[] }[] {
+  return HARNESSES.flatMap(({ id: agent, settings }) => {
+    const folder = settings && homes[settings.home];
+    return folder ? [{ agent, folder, files: [...(agent === "antigravity" ? ["config.json"] : []), settings.file].map((name) => path.join(folder, name)) }] : [];
+  });
+}
+
+// What shows that an agent's folder lost its files, or undefined when nothing does. Something else may have been put in the
+// emptied folder since, so each of files is looked for by itself as well.
+function goneFrom(held: string[], files: string[]): string | undefined {
+  return files.find((file) => held.includes(file) && !pathExists(file)) ?? (held.some(pathExists) ? undefined : held[0]);
+}
+
+// Why the switch stops at file when its agent's folder lost its files, or undefined when it did not.
+function lostFiles(options: ApplyOptions, agent: HarnessId, held: string[], file: string): string | undefined {
+  const { folder, files } = settingsFolders(options.homes).find((item) => item.agent === agent)!;
+  const gone = goneFrom(held, [file, ...files]);
+  return gone && `${gone} went missing during this switch, so Packdeck stopped it. Check that ${agentName(agent)}'s folder ${folder} has its files again, then switch again`;
 }
 
 // Asked before the switch takes file for one that was never there.
-function assertGrokHeld(options: ApplyOptions, held: string[], file: string): void {
-  const gone = goneFromGrok(held, file);
-  if (gone !== undefined) throw new PackdeckError(`${gone} went missing during this switch, so Packdeck stopped it. Check that ${GROK_NAME}'s folder ${options.homes.grok} has its files again, then switch again`);
+function assertHeld(options: ApplyOptions, agent: HarnessId, held: string[], file: string): void {
+  const lost = lostFiles(options, agent, held, file);
+  if (lost) throw new PackdeckError(lost);
 }
 
-// For a switch that is put back by another one: called before the first, and what it returns once that has failed. folders is
-// Grok's folder when it lost its files meanwhile, to be left out of the second, which would find it empty as it begins and
-// set it up afresh. copies are the plugins the failed switch published there, which are out of reach with it.
-export function watchGrokFolder(home: string, options: ApplyOptions): () => { folders: ClosedFolder[]; copies: string[] } {
+// For a switch that is put back by another one: called before the first, and what it returns once that has failed. folders are
+// the agents' folders that lost their files meanwhile, to be left out of the second, which would find them empty as it begins
+// and set them up afresh. copies are the plugins the failed switch published in Grok's, which are out of reach with it.
+export function watchAgentFolders(home: string, options: ApplyOptions): () => { folders: ClosedFolder[]; copies: string[] } {
   const before = loadState(home);
-  const held = readGrokHeld(options, before);
+  const held = readHeld(options, before);
   const earlier = new Set(Object.values(before.grokPlugins ?? {}).map(({ hash }) => hash));
   return () => {
     const recorded = Object.entries(loadState(home).grokPlugins ?? {});
-    const gone = [grokConfigFile(options), ...recorded.map(([copy]) => copy)].map((file) => goneFromGrok(held, file)).find((file) => file !== undefined);
-    if (gone === undefined) return { folders: [], copies: [] };
-    return {
-      folders: [{ path: options.homes.grok, error: Object.assign(new Error(`${gone} went missing`), { code: "ENOENT" }) }],
-      copies: recorded.filter(([copy, { hash }]) => isPluginSlug(path.basename(copy)) && !earlier.has(hash) && !pathExists(copy)).map(([copy]) => copy),
-    };
+    const folders = settingsFolders(options.homes).flatMap(({ agent, folder, files }): ClosedFolder[] => {
+      const gone = goneFrom(held.get(agent) ?? [], agent === "grok" ? [...files, ...recorded.map(([copy]) => copy)] : files);
+      return gone === undefined ? [] : [{ path: folder, error: Object.assign(new Error(`${gone} went missing`), { code: "ENOENT" }) }];
+    });
+    const copies = !folders.some((folder) => folder.path === options.homes.grok) ? []
+      : recorded.filter(([copy, { hash }]) => isPluginSlug(path.basename(copy)) && !earlier.has(hash) && !pathExists(copy)).map(([copy]) => copy);
+    return { folders, copies };
   };
 }
 
@@ -5026,7 +5059,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     // Read only once custody is established, so an outside folder is never read through; the write inside a set replaces only this.
     observed = { digest: writeDigest(dest), node: writeNode(dest) };
     if (before!.hash === publishedHash || changes.only?.has(slug) === false) return null;
-  } else assertGrokHeld(options, changes.held ?? [], key);
+  } else assertHeld(options, "grok", changes.held ?? [], key);
   if (!isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`);
   if (!isFolder(options.homes.grok)) return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${options.homes.grok} is no longer a folder`;
   try {
@@ -5143,7 +5176,7 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked || path.dirname(dest) !== checked.folder) return { gone: false, notice: `Packdeck left ${dest}: the folder holding it now leads outside ${GROK_NAME}'s own folder or the folders Packdeck writes to, or cannot be checked` };
   if (!pathExists(dest)) {
-    assertGrokHeld(options, changes?.held ?? [], key);
+    assertHeld(options, "grok", changes?.held ?? [], key);
     recordGrok(state, key, null);
     return { gone: true };
   }
@@ -5445,10 +5478,7 @@ function grokSettings(
     }
     if (changes && next !== text) changes.changed = true;
     return next;
-  }, changes ? () => {
-    assertGrokHeld(options, changes.held ?? [], grokConfigFile(options));
-    confirmGrokFolders(options, state, enabled);
-  } : undefined, "grok");
+  }, changes ? () => confirmGrokFolders(options, state, enabled) : undefined, "grok");
 }
 
 // Run just before Grok's settings are written, and again before they are undone: each plugin the settings name is still
@@ -5786,6 +5816,8 @@ function editOwned(
   confirm?: (place: string) => void,
   agent?: HarnessId,
   removeIf?: (next: string, place: string) => boolean,
+  // What the agent's folder held when the switch began, for a switch.
+  held?: string[],
 ): string {
   // mutate and confirm are given the place read here, so the journal it records to and the Antigravity copies it
   // checks belong to the file written, not to the home's spelling.
@@ -5799,6 +5831,7 @@ function editOwned(
     if (!isPluginTracked(place)) {
       throw new PackdeckError(`${path.basename(place)} was not captured for this change set; review this set again`);
     }
+    if (agent && held) assertHeld(options, agent, held, file);
   };
   checkPresent();
   const existed = fs.existsSync(place);
