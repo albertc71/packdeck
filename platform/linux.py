@@ -50,7 +50,7 @@ def memory_limits():
     return ['--ro-bind', str(lowest), '/sys/fs/cgroup/memory.max', '--ro-bind', str(lowest), '/sys/fs/cgroup/memory.high']
 
 
-def command(work, node, kind, mode):
+def command(work, node, kind, mode, root_shard=None):
     if not os.getuid():
         raise PermissionError('Use an unprivileged account')
     args = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
@@ -92,6 +92,8 @@ def command(work, node, kind, mode):
     concurrency = os.environ.get('PACKDECK_TEST_CONCURRENCY', '')
     if re.fullmatch(r'[1-9][0-9]*', concurrency):
         args.extend(['--setenv', 'PACKDECK_TEST_CONCURRENCY', concurrency])
+    if root_shard is not None:
+        args.extend(['--setenv', 'PACKDECK_ROOT_SHARD', root_shard])
     if (work / 'candidate').is_dir():
         args.extend(['--ro-bind', str(work / 'candidate'), '/trial/candidate'])
     if mode in ('full', 'broad', 'unpacked'):
