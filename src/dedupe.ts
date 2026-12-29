@@ -8,7 +8,7 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { closedBy, couldNotOpen, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { antigravityRefusedEntries, buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
@@ -3298,6 +3298,25 @@ export function formerAntigravityCopies(
   }
 }
 
+// When ~/.gemini/config/plugins itself cannot be entered, only a saved profile, the install record or a generated plugin can
+// name a copy Antigravity may still load from it. One such name suffices to report the closed folder once.
+function hiddenAntigravitySlug(
+  root: string,
+  generated: string,
+  current: ReadonlySet<string>,
+  recorded: readonly string[],
+  enabled: (slug: string) => boolean,
+): string | undefined {
+  const saved = [...current].find(enabled);
+  if (saved) return saved;
+  const former = (slug: string) => isPluginSlug(slug) && !current.has(slug) && enabled(slug);
+  let place: string;
+  try { place = normalizePath(fs.realpathSync.native(root)); } catch { place = normalizePath(root); }
+  const known = recorded.map(normalizePath).filter((file) => path.dirname(file) === place).map((file) => path.basename(file));
+  const generatedNames = folderEntries(generated, undefined).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  return [...known, ...generatedNames].find(former);
+}
+
 // The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it
 // installed, which falls behind Packdeck's own when an install fails, so its copy counts wherever it holds one. Grok Build
 // loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
@@ -3335,18 +3354,25 @@ export function loadedPlugins(
       if (!places[harness].loads(slug, profile.on)) return [];
       const installed = harness === "codex" ? codexCopy(homes.codex, slug, warnings, unopenedPlugin) : undefined;
       const folder = installed ?? path.join(places[harness].root, slug);
-      if (fs.existsSync(folder)) return [{ harness, profile, slug, folder, installedInCodex: installed !== undefined }];
-      const hidden = harness === "antigravity" ? outermostClosed(folder) : undefined;
-      if (hidden) tellOfHiddenCopy("antigravity", homes.gemini, folder, hidden, warnings, unopenedPlugin);
-      return [];
+      return fs.existsSync(folder) ? [{ harness, profile, slug, folder, installedInCodex: installed !== undefined }] : [];
     }));
   if (!homes.inactiveAgents?.includes("antigravity")) {
     const current = new Set(profiles.map(({ name }) => pluginSlug(name)));
+    const enabled = (slug: string) => places.antigravity.loads(slug, false);
+    const root = places.antigravity.root;
+    const denied = closedBy(root);
+    const recorded = Object.keys(state.antigravityCopies ?? {});
+    const hidden = denied ? hiddenAntigravitySlug(root, generated, current, recorded, enabled) : undefined;
+    // If a known enabled plugin cannot be looked up, listing for older copies would only warn again for the same folder.
+    if (denied && hidden) {
+      tellOfHiddenCopy("antigravity", homes.gemini, path.join(root, hidden), { path: root, error: denied }, warnings, unopenedPlugin);
+      return { plugins, grokFallbacks };
+    }
     const onClosed = unopenedPlugin && ((slug: string, folder: string, error: NodeJS.ErrnoException) => {
-      if (places.antigravity.loads(slug, false)) unopenedPlugin(folder, error);
+      if (enabled(slug)) unopenedPlugin(folder, error);
     });
-    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, Object.keys(state.antigravityCopies ?? {}), warnings, onClosed)) {
-      if (places.antigravity.loads(slug, false)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
+    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed)) {
+      if (enabled(slug)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
     }
   }
   return { plugins, grokFallbacks };

@@ -9,10 +9,12 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { grokCustodyOf } from "../src/apply.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { computeLoadout } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
+import { loadState, saveState } from "../src/store.ts";
 import { tomlStringArrayItems } from "../src/toml-edit.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
 import { tree } from "./build-draft-fixture.ts";
@@ -228,6 +230,30 @@ test("a closed copy that Antigravity keeps for a deleted profile is named in the
   });
 });
 
+test("a closed Antigravity plugins folder hides a deleted profile's plugin only while a generated plugin or install record still names it and Antigravity may load it", { skip }, (t) => {
+  const { homes, engine, at, snapshot } = daily(t, false);
+  engine.deleteProfile("Daily");
+  const root = at(ABOVE_ANTIGRAVITY);
+  const { key, custody } = grokCustodyOf(homes.packdeck, at(ANTIGRAVITY));
+  assert.ok(custody);
+  const check = (label: string, hidden: boolean) => closed([root], () => {
+    const heard: string[] = [];
+    engine.hooks(undefined, undefined, undefined, (folder) => heard.push(folder));
+    assert.deepEqual(heard, hidden ? [root] : [], `hooks, ${label}`);
+    assert.deepEqual(snapshot().unopenedFolders, hidden ? [{ path: root, code: "EACCES", pluginFolder: true, switchesGoOn: true }] : [], `Library, ${label}`);
+    // Even without a name to check, dedupe still looks for unknown copies by listing the plugins folder.
+    const warnings = engine.dedupe().warnings.filter(({ path }) => path === root);
+    assert.deepEqual(warnings.map(({ message }) => message), [`${root} could not be ${hidden ? "read" : "listed"} (EACCES)`], `dedupe, ${label}`);
+  });
+  check("the generated plugin remains", true);
+  fs.rmSync(at(OWN), { recursive: true });
+  check("no name outside the folder", false);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+  check("the install is recorded", true);
+  fs.writeFileSync(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-daily": { enabled: false } } }));
+  check("the plugin is off in Antigravity", false);
+});
+
 // Listing the hooks takes Claude Code's skills from that manifest, and a hook switch lists them before it writes.
 test("a hook switch beside the closed manifest folder of a profile's plugin is refused by that folder's name and changes nothing", { skip }, (t) => {
   const { at, engine, snapshot, files } = daily(t, true);
@@ -285,6 +311,7 @@ test("packdeck dedupe and packdeck hooks name a closed plugins folder in plain w
     const { status, stdout, stderr } = packdeck("dedupe");
     assert.deepEqual({ status, stderr }, { status: 1, stderr: "" }, "it goes on, and finds the copies made above");
     assert.ok(stdout.includes(`${at(folder)} could not be read (EACCES)`), `dedupe beside ${folder}`);
+    assert.equal(stdout.split(`${at(folder)} could not be `).length - 1, 1, `one warning beside ${folder}`);
   });
   // Its manifest tells which hooks Codex runs from its copy, and which skills Claude Code reads hooks from.
   for (const folder of [CODEX, `${CODEX}/0.0.0`, ...ABOVE_CODEX, ABOVE_ANTIGRAVITY, `${CODEX}/0.0.0/.codex-plugin`, `${OWN}/.claude-plugin`]) closed([at(folder)], () => {

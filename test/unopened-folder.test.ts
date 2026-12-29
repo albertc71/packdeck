@@ -640,7 +640,13 @@ test("whichever agents' plugins folders cannot be opened and wherever a profile'
         assert.deepEqual(claims, leaks ? ["claude-fallback-plugin"] : [], `claimed of Grok Build, ${label}`);
         // The loadout looks for profile plugins even with no profile saved, so a renamed or deleted profile's Antigravity copy is checked.
         const warned = computeBlindSpots(homes, homes.packdeck).warnings.filter(({ path: folder, message }) => PLUGIN_FOLDERS.some((name) => folder === at(name)) || /scan hooks/.test(message));
-        assert.deepEqual(byPath(warned.map(({ path: folder, message }) => ({ path: path.relative(home, folder ?? ""), message }))), byPath(named).map((folder) => ({ path: folder.path, message: "Could not open a plugins folder: EACCES: permission denied" })), `blind-spots, ${label}`);
+        const blindSpots = [
+          ...named.map((folder) => ({ path: folder.path, message: "Could not open a plugins folder: EACCES: permission denied" })),
+          ...(!named.some((folder) => folder.path === ANTIGRAVITY_PLUGINS.path) && shut.includes(ANTIGRAVITY_PLUGINS.path)
+            ? [{ path: ANTIGRAVITY_PLUGINS.path, message: "Could not be listed (EACCES)" }]
+            : []),
+        ];
+        assert.deepEqual(byPath(warned.map(({ path: folder, message }) => ({ path: path.relative(home, folder ?? ""), message }))), byPath(blindSpots), `blind-spots, ${label}`);
       });
       tried += 1;
     }
