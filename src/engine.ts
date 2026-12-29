@@ -43,7 +43,7 @@ import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pr
 import { publicHookRecord } from "./hook-env.ts";
 import { LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult, type UnopenedHookPlugin } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
-import { LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
+import { LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentSwitch, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
@@ -3471,10 +3471,10 @@ export function openEngine(options: EngineOptions) {
     readAgent(id: string): AgentSourceRead {
       return readAgentSource(options.homes, options.home, id);
     },
-    toggleAgent(id: string, enabled: boolean, harness?: HarnessId, mode?: "named"): AgentToggleResult {
-      return toggleAgent(options.home, options, id, enabled, harness, mode);
+    toggleAgent(id: string, enabled: boolean, harness?: HarnessId, mode?: "named", told?: HarnessId[]): AgentToggleResult {
+      return toggleAgent(options.home, options, id, enabled, harness, mode, told);
     },
-    toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, mode?: "named") {
+    toggleAgentsMany(items: AgentSwitch[], mode?: "named") {
       return toggleAgentsMany(options.home, options, items, mode);
     },
     skillsKeptByPlugins(): KeptByPlugin[] {
@@ -4224,12 +4224,14 @@ export function openEngine(options: EngineOptions) {
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
       const result = switching(() => engine.toggleAgent(...args), nextSwitch);
-      const [id, on, harness] = args;
-      recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
+      if (result.shared) return result;
+      const [id, on, harness, , told = harness ? [harness] : []] = args;
+      recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${told.length ? ` for ${told.join(", ")}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
       return result;
     }),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => {
       const result = switching(() => engine.toggleAgentsMany(...args));
+      if (result.shared) return result;
       recordDirectReceipt(options.home, "subagent", `Switch ${args[0].length} subagent${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those subagents back, or use Restore agent settings.");
       return result;
     }),

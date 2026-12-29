@@ -24,6 +24,7 @@ import { PanelSidebar, ViewHead } from "./shell"
 import { Skills } from "./skills"
 import { BottomMessage } from "./undo"
 import { SharedHookSwitchDialog } from "./shared-hook-dialog"
+import { SharedSubagentSwitch } from "./shared-subagent-switch"
 import { SwitchOffAnyway } from "./switch-off-anyway"
 
 declare const INLINE_PANEL: boolean
@@ -273,6 +274,7 @@ function Panel() {
         </Dialog> : null}
         {typeof state.confirmOff === "string" ? <ConfirmOff what={state.confirmOff} /> : state.confirmOff && !state.reader ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
         {state.confirmSharedHook && !state.reader ? <SharedHookSwitchDialog confirm={state.confirmSharedHook} /> : null}
+        {state.sharedSwitch && !state.reader ? <SharedSubagentSwitch asked={state.sharedSwitch} /> : null}
         {state.profileImpact ? <ProfileImpact /> : null}
         {state.create ? <CreateProfileDialog /> : null}
         {state.restoreOpen ? <RestoreDialog /> : null}

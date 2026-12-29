@@ -245,11 +245,8 @@ function AgentsBatchToolbar({
   if (selectedItems.length === 0) return null
   const hidden = selectedItems.length - filtered.filter((a) => selected.has(a.id)).length
   const toggleTargets = selectedItems
-    .map((a) => {
-      const harness = firstToggleableAgentHarness(a, activeHarness)
-      return harness ? { id: a.id, harness } : null
-    })
-    .filter((item): item is { id: string; harness: HarnessId } => item !== null)
+    .filter((a) => firstToggleableAgentHarness(a, activeHarness))
+    .map((a) => ({ id: a.id, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const skippedLibrary = selectedItems.filter((a) => a.sourceKind === "library").length
   const profileTargets = selectedItems
     .filter(canAddAgentToProfile)
@@ -279,7 +276,7 @@ function AgentsBatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || toggleTargets.length === 0}
-          onClick={() => actions.toggleAgentsBatch(toggleTargets.map((item) => ({ ...item, enabled: true })), true)}
+          onClick={() => actions.toggleAgentsBatch(toggleTargets.map((item) => ({ ...item, enabled: true })))}
         >
           Enable
         </Button>
@@ -288,7 +285,7 @@ function AgentsBatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || toggleTargets.length === 0}
-          onClick={() => actions.toggleAgentsBatch(toggleTargets.map((item) => ({ ...item, enabled: false })), false)}
+          onClick={() => actions.toggleAgentsBatch(toggleTargets.map((item) => ({ ...item, enabled: false })))}
         >
           Disable
         </Button>
@@ -427,7 +424,7 @@ function AgentSwitchControl({ agent }: { agent: AgentRecord }) {
         focusKey={`agent-switch:${agent.id}`}
         label={`Toggle agent ${agent.name}`}
         disabled={state.busy || !canToggle}
-        onChange={() => actions.toggleAgentEntity(agent.id, !isOn, firstToggleableAgentHarness(agent))}
+        onChange={() => actions.toggleAgentEntity(agent.id, !isOn)}
       />
     </div>
   )
