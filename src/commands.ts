@@ -376,7 +376,7 @@ export function* codexCommandSkills(homes: Homes, home: string, unread: LoadoutW
       yield* read("library", path.join(pluginDir, skillFile), pluginDir, {
         name: codexPluginSkillName(profileName, name),
         sourceLabel: `profile:${profileName} (command)`,
-        location: codexPluginSkillFile(homes, home, profileName, name, "command-skills"),
+        location: codexPluginSkillFile(homes, home, profileName, name, skillFile.split("/")[0]),
       });
     }
     const warnings: DedupeWarning[] = [];

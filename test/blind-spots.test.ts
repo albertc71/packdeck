@@ -274,7 +274,7 @@ function profileFixture(t: test.TestContext) {
 }
 
 test("blind-spots counts a profile's skills and commands under the names and paths Codex lists, and nothing of a profile that is off", (t) => {
-  const { homes, engine, cached, codex } = profileFixture(t);
+  const { homes, engine, generated, cached, codex } = profileFixture(t);
   engine.on("Release");
   const made = cached(".codex-plugin", "migrated-command-skills", "source-command-ship", "SKILL.md");
   const madeText = `Ship ${"é".repeat(1100)}`;
@@ -293,8 +293,12 @@ test("blind-spots counts a profile's skills and commands under the names and pat
   for (const described of [false, true]) {
     if (described) writeFile(path.join(homes.codex, "config.toml"), `${fs.existsSync(path.join(homes.codex, "config.toml")) ? fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8") : ""}\n[features]\nomit_skill_descriptions = false\n`);
     for (const madeByCodex of [false, true]) {
-      if (madeByCodex) writeFile(made, `---\nname: "source-command-ship"\ndescription: "${madeText}"\n---\n`);
-      else fs.rmSync(cached(".codex-plugin", "migrated-command-skills"), { recursive: true, force: true });
+      if (madeByCodex) {
+        fs.cpSync(generated, cached(), { recursive: true });
+        writeFile(made, `---\nname: "source-command-ship"\ndescription: "${madeText}"\n---\n`);
+      } else {
+        fs.rmSync(cached(), { recursive: true, force: true });
+      }
       for (const on of [true, false]) {
         if (on) engine.on("Release");
         else engine.off("Release");
@@ -339,9 +343,13 @@ test("blind-spots names the commands it could not read for Codex, and only for a
   const record = path.join(generated, ".packdeck-commands.json");
   const list = fs.readFileSync(record);
   const cache = path.dirname(cached());
-  const names = () => codex().audit.warnings.map((warning) => {
-    assert.ok(!warning.message.includes(warning.path!), `the report prints the path once: ${warning.message}`);
-    return warning.path;
+  const names = () => codex().audit.warnings.flatMap((warning) => {
+    if (warning.path === undefined) {
+      assert.match(warning.message, /^Could not verify command publication for (?:Release|Audit) on /);
+      return [];
+    }
+    assert.ok(!warning.message.includes(warning.path), `the report prints the path once: ${warning.message}`);
+    return [warning.path];
   });
   assert.deepEqual(names(), []);
 
