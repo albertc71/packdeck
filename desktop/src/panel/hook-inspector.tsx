@@ -81,19 +81,19 @@ const HOOK_TABS: Array<[InspectorTab, string]> = [
   ["tags", "Tags"],
 ]
 
-function verdictStyle(kind: HookTestResult["verdict"]["kind"]): {
+function verdictStyle({ kind, blocksAction }: HookTestResult["verdict"]): {
   variant: "success" | "destructive" | "warning" | "brand" | "secondary"
   label: string
 } {
   switch (kind) {
     case "allow": return { variant: "success", label: "Allow" }
-    case "deny": return { variant: "destructive", label: "Deny · blocks action" }
+    case "deny": return blocksAction ? { variant: "destructive", label: "Deny · blocks action" } : { variant: "warning", label: "Deny · does not block" }
     case "ask": return { variant: "warning", label: "Ask" }
     case "rewrite": return { variant: "brand", label: "Rewrite" }
     case "inject": return { variant: "brand", label: "Inject" }
     case "dry-run": return { variant: "secondary", label: "Dry run" }
     case "fail-open": return { variant: "warning", label: "Fail open" }
-    case "fail-closed": return { variant: "destructive", label: "Fail closed · blocks action" }
+    case "fail-closed": return blocksAction ? { variant: "destructive", label: "Fail closed · blocks action" } : { variant: "warning", label: "Fail closed · does not block" }
     case "invalid-json": return { variant: "destructive", label: "Invalid JSON" }
     case "cancelled": return { variant: "secondary", label: "Cancelled" }
   }
@@ -1285,10 +1285,10 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             <Cap>Test result</Cap>
             <Badge
               data-testid="hook-verdict-badge"
-              variant={verdictStyle(result.verdict.kind).variant}
+              variant={verdictStyle(result.verdict).variant}
               className="text-xs"
             >
-              {verdictStyle(result.verdict.kind).label}
+              {verdictStyle(result.verdict).label}
             </Badge>
             <Badge variant="outline" className="font-mono text-[10.5px]">
               {result.exitCode !== null ? `exit ${result.exitCode}` : result.signal ? `signal ${result.signal}` : result.httpDryRun ? "dry-run" : "done"}
@@ -1300,8 +1300,9 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             {result.outputLimitExceeded ? <Badge variant="warning" className="text-[10.5px]">Output capped</Badge> : null}
           </div>
 
-          {(result.verdict.reason || result.verdict.userMessage || result.verdict.agentMessage || result.verdict.parseError) ? (
+          {(result.verdict.blockNote || result.verdict.reason || result.verdict.userMessage || result.verdict.agentMessage || result.verdict.parseError) ? (
             <div className="flex flex-col gap-1 rounded bg-surface px-2.5 py-2 text-xs">
+              {result.verdict.blockNote ? <p className="font-semibold">{result.verdict.blockNote}</p> : null}
               {result.verdict.reason ? <div><b className="font-semibold">Reason:</b> {result.verdict.reason}</div> : null}
               {result.verdict.userMessage ? <div><b className="font-semibold">User message:</b> {result.verdict.userMessage}</div> : null}
               {result.verdict.agentMessage ? <div><b className="font-semibold">Agent message:</b> {result.verdict.agentMessage}</div> : null}

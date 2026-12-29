@@ -177,7 +177,7 @@ Opening a hook gives you:
 - The **Hook Overview**.
 - **Check trigger**, a read-only preview of whether the hook would fire. It covers Claude Code's `PreToolUse`, `PostToolUse` and `PostToolUseFailure` events and compares exact literals, lists and wildcards. It does not run the hook, and it leaves unsupported dialects, regex and other conditions unevaluated.
 - Approve and Deny, tied to the hook's hash.
-- **Test Run**, which shows a preview before it runs anything. You choose the dialect, an event preset and a scratch or custom folder, edit the stdin JSON and see the scrubbed list of environment variables. Run and Stop control the test. Afterwards you get the parsed verdict, stdout and stderr, and a diff of the files changed in the scratch folder.
+- **Test Run**, which shows a preview before it runs anything. You choose the dialect, an event preset and a scratch or custom folder, edit the stdin JSON and see the scrubbed list of environment variables. Run and Stop control the test. Afterwards you get the parsed verdict, whether that agent lets a hook [block the event](#testing-a-hook), stdout and stderr, and a diff of the files changed in the scratch folder.
 
 Agent cards, and the Inspector drawers of skills and agents, also have a **Test in terminal** button. A skill in the hub has a **Test** button that does the same, shown when you point at the skill or reach it with Tab. Pick any detected agent CLI (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi` or `opencode`) and a workspace directory, check or edit the command and test prompt it fills in, and launch it in your own terminal app. Packdeck does not embed a PTY or touch credentials. If a CLI is missing, **Copy command** copies the command instead.
 
@@ -657,6 +657,10 @@ If [an old plugin copy in Antigravity](docs/plugin-parts.md#antigravity-copies) 
 
 To run the hook, pass `--run --preview-hash <sha256>` with the exact hash from the preview. Packdeck contains it in a process group, or a Job Object on Windows, and stops it after 30 seconds by default (120 at most). It keeps up to 256 KiB each of stdout and stderr, reads the verdict the way that harness would, and shows which files changed in the scratch folder before cleaning it up. HTTP hooks stay a dry run unless you pass `--allow-http`. Test runs never write `approvals.json`.
 
+A verdict says that a hook blocks something only where the agent documents that this answer blocks this event. Packdeck reads the whole answer: the exit code, the exact decision field and value, a reason if the agent requires one, and `continue: false`, which can end a turn that the hook also asked to keep going. A denial that has no effect reads `deny (does not block)`, with a sentence saying why. If no hook can block the event, such as `Interrupt` in Codex, the result says so even when the hook allows it. After `PostToolUse` in Codex, it also says whether the answer withholds the tool's result from the model.
+
+Packdeck goes by each agent's published hook page, and for Codex also by its published source code and configuration schema where the page is silent: exit code 2 with a reason on stderr denies a permission request, Codex then ignores stdout, and one decision field that the event does not take makes Codex refuse the whole answer. A hook that fails, for example by crashing or running out of time, counts as blocking only when the hook is set to fail closed and the agent lets a failed hook block that event. An answer the agent cannot use can count as such a failure, and the result then says that this is why it blocks. Packdeck takes the setting from `failClosed` or from an enforced policy. It does not yet read `onFailure` in Claude Code and Codex, or apply an agent's own default for failed hooks, except that a Grok Build desktop permission hook which denies without a valid `permission` always blocks. It does not run the agent or check the rest of the JSON against the agent's schema.
+
 In the desktop Hook Inspector, **Test Run → Saved guardrails** saves the current example input as **Expect allow** or **Expect deny**. Preview the saved cases, then verify them as a separate step. On the command line:
 
 ```sh
@@ -669,7 +673,7 @@ packdeck hooks test <hook-id> --remove-case <case-id>
 
 Saved guardrails work with local command hooks that have a hashable file. Each case gets a fresh scratch folder, with no environment overrides or HTTP opt-in. The cases stay in the local Packdeck home, so use example payloads, not credentials or private transcripts. A scratch folder does not sandbox a script.
 
-If the hook's bytes or the fixtures change, you need a fresh preview. Verification reports the expected and observed verdict for each case and exits with status 1 on a mismatch. A hook error is not a denial. Saving and verifying cases never change hook approvals.
+If the hook's bytes or the fixtures change, you need a fresh preview. Verification reports the expected and observed verdict for each case and exits with status 1 on a mismatch. A hook error is not a denial. A passing **Expect deny** case shows that the hook denied. When that denial does not block the case's event, a sentence under the case says so. Saving and verifying cases never change hook approvals.
 
 ### Translate one MCP server for several agents
 
