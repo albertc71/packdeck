@@ -105,13 +105,13 @@ const pages: Record<HookDialect, Page> = {
   copilot: {
     agent: "GitHub Copilot CLI",
     blockedBy: {
-      "exit code 2": "preToolUse permissionRequest",
-      "permissionDecision: deny": "preToolUse",
-      "behavior: deny": "permissionRequest",
-      "decision: block": "agentStop Stop subagentStop",
-      "a failed hook": "preToolUse",
+      "exit code 2": "preToolUse PreToolUse permissionRequest PermissionRequest",
+      "permissionDecision: deny": "preToolUse PreToolUse",
+      "behavior: deny": "permissionRequest PermissionRequest",
+      "decision: block": "agentStop Stop subagentStop SubagentStop",
+      "a failed hook": "preToolUse PreToolUse",
     },
-    unblockable: "sessionStart sessionEnd userPromptSubmitted userPromptTransformed postToolUse postToolUseFailure errorOccurred notification preCompact subagentStart",
+    unblockable: "sessionStart SessionStart sessionEnd SessionEnd userPromptSubmitted UserPromptSubmit userPromptTransformed postToolUse PostToolUse postToolUseFailure PostToolUseFailure errorOccurred ErrorOccurred notification preCompact PreCompact subagentStart",
   },
 };
 const dialects = Object.keys(pages) as HookDialect[];
