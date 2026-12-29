@@ -11,10 +11,15 @@ const redacted = "[redacted: hook-config env]";
 const token = "grok-hook-token-fixture-v1";
 const mode = "audit-only";
 
-function grokHook(t: TestContext) {
+function hookHome(t: TestContext) {
   const { home, write } = commandHome(t, "packdeck-hook-env-");
   const homes = homesFromEnv(process.env, home);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], crewEnv: process.env, registerWithCli: false });
+  return { home, write, engine };
+}
+
+function grokHook(t: TestContext) {
+  const { home, write, engine } = hookHome(t);
   const script = path.join(home, "guard.cjs");
   const command = `"${process.execPath}" "${script}"`;
   const configure = (env: Record<string, string>) => write(".grok/config.toml", [
@@ -52,20 +57,53 @@ test("bounded check: hook summary replies redact configured sensitive values", (
     const all = engine.hooks();
     const direct = panel["packdeck.hook.preview"]({ id: hook.id });
     const saved = panel["packdeck.hook.guardrail.preview"]({ id: hook.id });
-    const toggle = panel["packdeck.hooks.toggle"]({ id: hook.id, enabled: true });
-    const batch = panel["packdeck.hooks.toggleMany"]({ items: [{ id: hook.id, enabled: true }] });
-    const named = engine.switchNamedHooks([hook.id], true);
     for (const [label, reply, item] of [
       ["filtered list", list, list.find(({ id }) => id === hook.id)],
       ["all hooks", all, all.find(({ id }) => id === hook.id)],
       ["preview", direct, direct.hook],
       ["saved preview", saved, saved.cases[0]?.preview.hook],
-      ["hook switch", toggle, toggle.hook],
-      ["refreshed list", batch, batch.hooks.find(({ id }) => id === hook.id)],
-      ["named switch list", named, named.hooks.find(({ id }) => id === hook.id)],
     ] as const) {
       assert.equal(JSON.stringify(reply).includes(value), false, `${label} exposed ${name}`);
       assert.deepEqual(item?.env, { [name]: redacted, HOOK_MODE: mode }, `${label} environment`);
+    }
+  }
+});
+
+// Intent: lists returned by switches must mask values without altering the settings they restore.
+test("switch replies mask a stashed hook's token and restoring keeps the original value", (t) => {
+  const { home, write, engine } = hookHome(t);
+  const panel = createPanelRequests(engine);
+  const settings = ".claude/settings.json";
+  const env = { API_TOKEN: "claude-hook-token-fixture", HOOK_MODE: mode };
+  const expected = { API_TOKEN: redacted, HOOK_MODE: mode };
+  write(settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [
+    { type: "command", command: "echo audit", env },
+  ] }] } }));
+  const [hook] = engine.hooks({ harness: "claude" });
+  assert.equal(hook?.command, "echo audit");
+  const { id } = hook;
+
+  for (const [name, toggle] of [
+    ["hook switch", (enabled: boolean) => panel["packdeck.hooks.toggle"]({ id, enabled })],
+    ["refreshed list", (enabled: boolean) => panel["packdeck.hooks.toggleMany"]({ items: [{ id, enabled }] })],
+    ["named switch list", (enabled: boolean) => engine.switchNamedHooks([id], enabled)],
+  ] as const) {
+    for (const enabled of [false, true]) {
+      const reply = toggle(enabled);
+      const item = "hook" in reply ? reply.hook : reply.hooks.find((hook) => hook.id === id);
+      assert.equal(reply.changed, true, `${name} did not switch`);
+      assert.equal(item?.states[0]?.status, enabled ? "on" : "stashed", name);
+      assert.equal(JSON.stringify(reply).includes(env.API_TOKEN), false, `${name} exposed API_TOKEN`);
+      assert.deepEqual(item?.env, expected, `${name} ${enabled ? "restored" : "stashed"} environment`);
+      if (!enabled) {
+        const preview = engine.previewHookTest(id);
+        assert.equal(preview.hook.stashed, true);
+        assert.equal(JSON.stringify(preview).includes(env.API_TOKEN), false, "stashed preview exposed API_TOKEN");
+        assert.deepEqual(preview.hook.env, expected);
+      } else {
+        const restored = JSON.parse(fs.readFileSync(path.join(home, settings), "utf8"));
+        assert.deepEqual(restored.hooks.PreToolUse[0].hooks[0].env, env, `${name} changed the restored environment`);
+      }
     }
   }
 });
