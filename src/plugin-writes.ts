@@ -259,8 +259,8 @@ export function replacePluginPath(file: string, source?: string, options: { expe
       if (below !== null) updates.set(root, subtree(replacement, below));
     }
   }
-  if (source !== undefined && next === ABSENT) throw new Error(`the replacement for ${file} is missing`);
-  if (source !== undefined && prepared?.settings?.inode && fileNode(source) !== prepared.settings.inode) throw new ChangedOutside(`the replacement for ${file} changed`);
+  if (sourceFile !== undefined && next === ABSENT) throw new Error(`the replacement for ${file} is missing`);
+  if (sourceFile !== undefined && prepared?.settings?.inode && fileNode(sourceFile) !== prepared.settings.inode) throw new ChangedOutside(`the replacement for ${file} changed`);
   if (old === next && (source === undefined || old.startsWith("f:"))) {
     if (source !== undefined && !options.stage) fs.unlinkSync(source);
     return;
