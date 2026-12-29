@@ -1860,7 +1860,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
   const installedInventory = buildInstalledInventory(homes, home, installedSkills, undefined, readSettings);
   let hooks: ReturnType<typeof scanHooks> = [];
   try {
-    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder"), readSettings });
+    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder"), unopenedPlugins: unopened("a plugins folder"), readSettings });
   } catch (error) {
     warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
   }

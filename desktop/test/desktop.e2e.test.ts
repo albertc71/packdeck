@@ -1308,9 +1308,10 @@ journey("an agent's own folder the app cannot open is named while every other ag
 });
 
 const hubTab = (page: Page, id: string) => page.locator(`[data-focus-key="hub-tab:${id}"]`);
-const closedNotice = (page: Page, kind: "Subagent" | "Hook" | "Command") => page.getByRole("region", { name: `${kind} folders Packdeck could not open` });
+type ClosedKind = "Subagent" | "Hook" | "Command" | "Plugins";
+const closedNotice = (page: Page, kind: ClosedKind) => page.getByRole("region", { name: `${kind} folders Packdeck could not open` });
 
-async function namesClosed(page: Page, kind: "Subagent" | "Hook" | "Command", folder: string, where: string): Promise<void> {
+async function namesClosed(page: Page, kind: ClosedKind, folder: string, where: string): Promise<void> {
   const notice = closedNotice(page, kind);
   assert.ok((await notice.innerText()).includes(`1 ${kind.toLowerCase()} folder could not be opened`), where);
   assert.deepEqual(await notice.getByRole("listitem").allInnerTexts(), [`${folder} (permission denied, EACCES)`], where);
@@ -1481,6 +1482,75 @@ journey("a hook or command folder the app cannot open is named on every tab whil
     await click(page, "Refresh");
     await closedNotice(page, "Command").waitFor({ state: "detached" });
     assert.deepEqual(await shownCommands(), ["/release", "/git:commit"]);
+  } finally {
+    reopen();
+  }
+});
+
+// Intent: a report that the Library showed only an error, and no skill or All Skills button, when Grok Build's plugins
+// folder was closed while Claude Code's catalog still listed the plugin of a profile. Opening the Library and pressing
+// Refresh must keep every readable skill and name the folder, and a switch beside it must refuse as before.
+journey("Grok Build's plugins folder closed while Claude Code lists a profile's plugin is named in the Library, every skill stays through Refresh, and a profile switch still refuses", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const plugins = path.join(env.PACKDECK_GROK_HOME!, "plugins");
+  fs.mkdirSync(plugins);
+  const catalog = path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "installed_plugins.json");
+  fs.mkdirSync(path.dirname(catalog), { recursive: true });
+  fs.writeFileSync(catalog, JSON.stringify({ version: 2, plugins: { "pd-daily@packdeck": [{ scope: "user", installPath: path.join(path.dirname(catalog), "cache", "packdeck", "pd-daily", "1.0.0"), version: "1.0.0" }] } }));
+  const deploy = path.join(env.PACKDECK_CODEX_SKILLS!, "deploy-checks");
+  fs.mkdirSync(deploy, { recursive: true });
+  fs.writeFileSync(path.join(deploy, "SKILL.md"), "---\nname: deploy-checks\ndescription: Runs the checks a deploy needs\n---\n\nRead the project's instructions first.\n");
+  const engine = engineFromEnv(env);
+  const { id: pack } = engine.add(path.join(root, "matt")) as { id: string };
+  engine.createProfile("Release");
+  engine.addToProfile("Release", pack, "tdd");
+  const settings = ["claude/settings.json", "codex/config.toml", "grok/config.toml"].map((file) => path.join(root, file));
+  const original = settings.map((file) => fs.readFileSync(file, "utf8"));
+
+  let reopen = denyRead(plugins);
+  try {
+    const { page } = await launch(root, env);
+    const everySkill = async (where: string) => {
+      await page.locator('[data-skill-key="installed:codex:deploy-checks"]').first().waitFor();
+      const shown = await page.locator("[data-skill-key]").evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).filter((key) => key?.startsWith("installed:")).sort());
+      assert.deepEqual(shown, ["installed:claude:ub-mode", "installed:codex:deploy-checks"], where);
+      const messages = (await page.locator("#messages").innerText()).trim();
+      assert.equal(await page.locator("#messages .error").count(), 0, `${where} shows no error: ${messages}`);
+      assert.doesNotMatch(messages, /EACCES/, `${where} shows no raw permission error`);
+    };
+    await tab(page, "Installed");
+    await everySkill("opening the Library");
+    await namesClosed(page, "Plugins", plugins, "opening the Library");
+    await shot(page, "closed-grok-plugins-folder-skills");
+    await hubTab(page, "native-plugins").click();
+    await page.locator("#content").getByText(plugins).waitFor();
+    assert.equal(await closedNotice(page, "Plugins").count(), 0, "the Third-party plugins tab names the folder in its own warning only");
+
+    reopen();
+    await hubTab(page, "skills").click();
+    await click(page, "Refresh");
+    await closedNotice(page, "Plugins").waitFor({ state: "detached" });
+    await everySkill("Refresh with the folder open");
+    reopen = denyRead(plugins);
+    await click(page, "Refresh");
+    await closedNotice(page, "Plugins").waitFor();
+    await everySkill("Refresh with the folder closed again");
+    await namesClosed(page, "Plugins", plugins, "Refresh with the folder closed again");
+
+    await tab(page, "Home");
+    await profileSwitch(page, "Release").click();
+    const preview = page.getByTestId("switch-preview");
+    await preview.getByRole("alert").waitFor();
+    assert.ok((await preview.getByRole("alert").innerText()).includes(plugins), "the refusal names the folder");
+    assert.ok(await preview.getByRole("button", { name: "Turn on", exact: true }).isDisabled(), "the refused switch cannot be confirmed");
+    await shot(page, "closed-grok-plugins-folder-switch");
+    await preview.getByRole("button", { name: "Cancel", exact: true }).click();
+    await preview.waitFor({ state: "detached" });
+    assert.equal(await profileSwitch(page, "Release").getAttribute("aria-checked"), "false");
+    assert.deepEqual(settings.map((file) => fs.readFileSync(file, "utf8")), original, "no agent's settings changed");
   } finally {
     reopen();
   }

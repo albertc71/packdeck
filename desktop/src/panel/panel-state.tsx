@@ -75,9 +75,9 @@ export type LinkedSkillOff = { pack: string; path: string; name: string; harness
 // How long Undo stays, and the longest a held one stays once let go.
 export const UNDO_MS = 6000
 export const HEALTH_SETTLE_MS = 1000
-// Notices above every screen name these folders, unlike skill folders named only in the library.
+// Home leaves out folders named across the Library tabs, unlike skill folders named only on Skills.
 const namedFolders = (unopened: Snapshot["unopenedFolders"] = []) =>
-  unopened.filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder).map((folder) => folder.path)
+  unopened.filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder || folder.pluginFolder).map((folder) => folder.path)
 // The opposite switch goes through the same actions as any switch, so it meets the same preview and refusals.
 // until is set once the switch is done, so the time runs on when the message moves in or out of an open skill panel.
 export type Undo = { text: string; until?: number; back?: { profiles: ProfileSwitch[] } | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean } }
