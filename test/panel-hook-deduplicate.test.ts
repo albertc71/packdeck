@@ -31,14 +31,16 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
       for (const file of files) writeJson(path.join(dir, file), { hooks });
     }
   };
-  const inspect = async (id: string, expected: boolean, where: string) => {
+  const inspect = async (id: string, expected: "ignored" | "warning" | "action", where: string) => {
     const card = `.hook-card[data-hook-id="${id}"]`;
-    await until(`duplicate warning for ${where}`, () => doc.querySelector(card)?.textContent?.includes("Duplicate load"));
+    await until(`hook row for ${where}`, () => doc.querySelector(card));
+    assert.equal(doc.querySelector(card)!.textContent.includes("Duplicate load"), expected !== "ignored", `card: ${where}`);
     doc.querySelector<HTMLButtonElement>(`${card} [data-focus-key="hook-inspect:${id}"]`)!.click();
     const drawer = () => doc.querySelector(".inspector-drawer");
-    await waitForDom(doc, `active duplicate in ${where}`, () => drawer()?.textContent?.includes("Active duplicate load"));
+    await waitForDom(doc, `hook overview in ${where}`, () => drawer()?.querySelector('[data-focus-key="hook-open-test-run"]'));
+    assert.equal(drawer()!.textContent.includes("Active duplicate load"), expected !== "ignored", `drawer: ${where}`);
     const offer = [...drawer()!.querySelectorAll("button")].some((item) => item.textContent?.trim() === "Deduplicate");
-    assert.equal(offer, expected, where);
+    assert.equal(offer, expected === "action", where);
     button("Close inspector").click();
     await waitForDom(doc, "the Inspector closes", () => !drawer());
   };
@@ -50,9 +52,10 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
           const copies = list.filter((hook) => hook.rootId === agent && hook.rawEvent === event && hook.command === command);
           const where = `${stage}: ${agent} ${event} ${command}`;
           assert.equal(copies.length, 2, where);
-          // An existing setting prevents delivery at switch time. Codex never gets Notification.
-          const delivered = command !== before && (agent !== "codex" || event !== "Notification");
-          for (const hook of copies) await inspect(hook.id, stage === "profile on" && delivered, `${where} in ${hook.relativePath}`);
+          // Codex ignores Notification even in its own settings. An existing setting prevents delivery at switch time.
+          const ignored = agent === "codex" && event === "Notification";
+          const expected = ignored ? "ignored" : stage === "profile on" && command !== before ? "action" : "warning";
+          for (const hook of copies) await inspect(hook.id, expected, `${where} in ${hook.relativePath}`);
         }
       }
     }
@@ -85,8 +88,8 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
   button("Refresh").click();
   const list = requests["packdeck.hooks.list"]({});
   const other = list.find((hook) => hook.packId === "other")!;
-  await inspect(other.id, false, "Work omitted this hook but Home still loads it");
-  await inspect(list.find((hook) => hook.rootId === "agents")!.id, false, "only Antigravity reads run_command as Bash, not Codex");
+  await inspect(other.id, "warning", "Work omitted this hook but Home still loads it");
+  await inspect(list.find((hook) => hook.rootId === "agents")!.id, "warning", "only Antigravity reads run_command as Bash, not Codex");
   await check("profile on");
   requests["packdeck.dedupe"]({ fix: true });
   button("Refresh").click();
@@ -100,8 +103,8 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
   assert.equal(grok.canDeduplicate, true, "Grok Build still has the plugin Packdeck published");
   fs.writeFileSync(path.join(dir, "grok/plugins/pd-work/notes.txt"), "Reviewed locally");
   button("Refresh").click();
-  await inspect(grok.id, false, "Grok Build keeps the edited plugin folder");
-  await inspect(packBash.id, false, "the only remaining duplicate is in the edited Grok Build folder");
+  await inspect(grok.id, "warning", "Grok Build keeps the edited plugin folder");
+  await inspect(packBash.id, "warning", "the only remaining duplicate is in the edited Grok Build folder");
 });
 
 // The README's Codex retry and VISION.md's ownership rule: only a reinstall can clear a hook in Codex's cache.
