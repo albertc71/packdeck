@@ -17,7 +17,8 @@ export function computeHealth(homes: Homes, home: string, options: { folders?: b
   const { skippedFolders, clippedDescriptions, warnings } = computeBlindSpots(homes, home);
   const unread = new Set([
     ...report.findings.flatMap(({ kind, file }) => (kind === "unreadable" && file ? [file] : [])),
-    // A library warning names Packdeck's own record of switches, whose damage the snapshot carries as switchesError.
+    // A library warning names a file of Packdeck's own: its record of switches, whose damage the snapshot carries as
+    // switchesError, or a profile's published commands, whose descriptions Packdeck never writes past an agent's cap.
     ...warnings.flatMap((warning) => (warning.path && warning.scope !== "library" ? [shown(homes, warning.path)] : [])),
   ]);
   return {

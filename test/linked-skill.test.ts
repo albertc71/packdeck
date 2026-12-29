@@ -448,7 +448,7 @@ test("the trigger test and the blind-spot report read a switched-off skill's tex
   put(path.join(homes.codex, "config.toml"), "[features]\nomit_skill_descriptions = false\n");
   const { agents, warnings } = computeTriggerTest(homes, homes.packdeck, "draft release notes from merged pull requests", { agent: "codex" });
   // Every skill has the same description, so those with a name of one word match best.
-  const best = skills.map(({ name }) => name).filter((name) => !name.includes("-")).sort();
+  const best = skills.map(({ name }) => name).filter((name) => !name.includes("-")).map((name) => `pd-daily:${name}`).sort();
   assert.deepEqual(agents.map(({ considered, unread, skills }) => ({ considered, unread, skills: [...skills].sort() })), [{ considered: skills.length, unread: [], skills: best }]);
   assert.deepEqual(warnings.filter((line) => line.includes("was not compared")), []);
   const description = /^description: (.*)$/m.exec(text("any", 0))![1];
@@ -460,7 +460,7 @@ test("the trigger test and the blind-spot report read a switched-off skill's tex
     listing?.totalChars,
     skills.reduce((sum, { name }) => {
       const subfolder = fs.existsSync(path.join(generated, "codex-skills", name, "SKILL.md")) ? "codex-skills" : "skills";
-      return sum + name.length + path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily", version, subfolder, name, "SKILL.md").length + description.length;
+      return sum + `pd-daily:${name}`.length + path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily", version, subfolder, name, "SKILL.md").length + description.length;
     }, 0),
   );
 });

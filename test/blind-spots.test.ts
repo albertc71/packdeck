@@ -233,25 +233,126 @@ test("Codex budgets names and locations by default, and adds descriptions when C
   );
 });
 
-// Codex sees the versioned cache path, not the library copy. A duplicate in Claude makes only that skill agent-specific.
-test("Codex profile skill locations count both shared and agent-specific subfolders", (t) => {
+// README: the estimate counts each Codex skill as Codex lists it. For a profile's skills and commands that is
+// pd-<profile>:<name> at the path of Codex's own copy of the plugin, and the skills Codex itself made from the commands.
+function profileFixture(t: test.TestContext) {
   const { homes, tmp } = makeFixture(t);
-  const packDir = path.join(tmp, "pack");
-  writeSkill(path.join(packDir, "skills", "changelog"), "changelog", "Draft release notes");
-  for (const root of [packDir, homes.claude]) writeSkill(path.join(root, "skills", "review"), "review", "Review changes");
+  const command = (file: string, description: string) => writeFile(file, `---\ndescription: ${description}\n---\n\nCheck the release.\n`);
+  const pack = path.join(tmp, "release-kit");
+  const other = path.join(tmp, "tools-kit");
+  for (const folder of [pack, other]) writeFile(path.join(folder, ".claude-plugin", "plugin.json"), JSON.stringify({ name: path.basename(folder), version: "1.0.0" }));
+  writeSkill(path.join(pack, "skills", "changelog"), "changelog", "Draft release notes");
+  // Claude Code has this skill already, so the plugin holds a copy for each other agent.
+  for (const root of [pack, homes.claude]) writeSkill(path.join(root, "skills", "review"), "review", "Review changes");
+  // This one is switched off for Codex below, which leaves its name to the command there.
+  writeSkill(path.join(pack, "skills", "audit"), "audit", "Audit dependencies");
+  command(path.join(pack, "commands", "audit.md"), "Audit the release");
+  command(path.join(pack, "commands", "ops", "verify.md"), "Check the published manifest");
+  command(path.join(other, "commands", "tidy.md"), "Tidy the release branch");
+  command(path.join(other, "commands", "unpicked.md"), "Not in the profile");
+  command(path.join(homes.claude, "commands", "ship.md"), "Ship the release");
+  writeSkill(path.join(homes.codex, "skills", "notes"), "notes", "Keep notes");
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [tmp], registerWithCli: false });
-  const pack = engine.add(packDir, []);
-  engine.createProfile("Work");
-  engine.addToProfile("Work", pack.id);
-  engine.on("Work");
+  const [whole, partial] = [pack, other].map((folder) => engine.add(folder, []).id);
+  engine.skillSwitchMany([{ packId: whole, name: "audit", harness: "codex", enabled: false }]);
+  engine.createProfile("Release");
+  engine.addToProfile("Release", whole);
+  engine.addToProfile("Release", partial, undefined, undefined, { kind: "command", memberName: "tidy" });
+  const own = engine.commands().find((item) => item.id === "claude:command:ship.md")!;
+  engine.addToProfile("Release", own.packId, undefined, undefined, { kind: "command", memberId: own.id });
+  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-release");
+  const cached = (...rel: string[]) => path.join(homes.codex, "plugins", "cache", "packdeck", "pd-release", JSON.parse(fs.readFileSync(path.join(generated, ".codex-plugin", "plugin.json"), "utf8")).version, ...rel);
+  const codex = () => {
+    const audit = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 50 });
+    return { audit, listing: audit.listingBudgets.find((item) => item.harness === "codex")! };
+  };
+  return { homes, engine, whole, generated, cached, codex };
+}
 
-  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
-  const { version } = JSON.parse(fs.readFileSync(path.join(generated, ".codex-plugin", "plugin.json"), "utf8"));
-  const listing = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 500 }).listingBudgets.find((item) => item.harness === "codex");
-  for (const [folder, name] of [["skills", "changelog"], ["codex-skills", "review"]]) {
-    const file = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", version, folder, name, "SKILL.md");
-    assert.equal(listing?.largest.find((item) => item.skill === name)?.chars, name.length + Array.from(file).length, folder);
+test("blind-spots counts a profile's skills and commands under the names and paths Codex lists, and nothing of a profile that is off", (t) => {
+  const { homes, engine, cached, codex } = profileFixture(t);
+  engine.on("Release");
+  const made = cached(".codex-plugin", "migrated-command-skills", "source-command-ship", "SKILL.md");
+  const madeText = `Ship ${"é".repeat(1100)}`;
+  const own: Array<[string, string, number]> = [["notes", path.join(homes.codex, "skills", "notes", "SKILL.md"), "Keep notes".length]];
+  const profile: Array<[string, string, number]> = [
+    ["pd-release:changelog", cached("skills", "changelog", "SKILL.md"), "Draft release notes".length],
+    ["pd-release:review", cached("codex-skills", "review", "SKILL.md"), "Review changes".length],
+    ["pd-release:audit", cached("codex-skills", "audit", "SKILL.md"), "Audit the release".length],
+    ["pd-release:ops-verify", cached("command-skills", "ops-verify", "SKILL.md"), "Check the published manifest".length],
+    ["pd-release:tidy", cached("command-skills", "tidy", "SKILL.md"), "Tidy the release branch".length],
+    ["pd-release:ship", cached("command-skills", "ship", "SKILL.md"), "Ship the release".length],
+  ];
+  const fromCodex: Array<[string, string, number]> = [["pd-release:source-command-ship", made, 1024]];
+
+  for (const described of [false, true]) {
+    if (described) writeFile(path.join(homes.codex, "config.toml"), `${fs.existsSync(path.join(homes.codex, "config.toml")) ? fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8") : ""}\n[features]\nomit_skill_descriptions = false\n`);
+    for (const madeByCodex of [false, true]) {
+      if (madeByCodex) writeFile(made, `---\nname: "source-command-ship"\ndescription: "${madeText}"\n---\n`);
+      else fs.rmSync(cached(".codex-plugin", "migrated-command-skills"), { recursive: true, force: true });
+      for (const on of [true, false]) {
+        if (on) engine.on("Release");
+        else engine.off("Release");
+        const state = JSON.stringify({ described, madeByCodex, on });
+        const skills = [...own, ...(on ? [...profile, ...(madeByCodex ? fromCodex : [])] : [])];
+        const sizes = skills.map(([skill, file, chars]) => ({ skill, chars: skill.length + Array.from(file).length + (described ? chars : 0) }));
+        const { audit, listing } = codex();
+        assert.equal(listing.totalChars, sizes.reduce((sum, { chars }) => sum + chars, 0), state);
+        assert.deepEqual(listing.largest, sizes.sort((a, b) => b.chars - a.chars || a.skill.localeCompare(b.skill)).slice(0, 5), state);
+        assert.deepEqual(audit.clippedDescriptions.map(({ harness, skill, source, chars }) => ({ harness, skill, source, chars })), described && madeByCodex && on
+          ? [{ harness: "codex", skill: "pd-release:source-command-ship", source: "profile:Release (made by Codex from a command)", chars: madeText.length }] : [], state);
+        assert.deepEqual(audit.warnings, [], state);
+        assert.deepEqual(audit.listingBudgets.find((item) => item.harness === "claude")?.largest.filter(({ skill }) => skill.includes(":")), [], state);
+      }
+    }
   }
+});
+
+// VISION.md, "Failures are named, never guessed": what the total may be missing is named, and only then.
+test("blind-spots names the commands it could not read for Codex, and only for a profile that published some", (t) => {
+  const { homes, engine, whole, generated, cached, codex } = profileFixture(t);
+  engine.on("Release");
+  const record = path.join(generated, ".packdeck-commands.json");
+  const list = fs.readFileSync(record);
+  const cache = path.dirname(cached());
+  const names = () => codex().audit.warnings.map((warning) => warning.path);
+  assert.deepEqual(names(), []);
+
+  for (const damaged of ["{", "{}", JSON.stringify({ commands: [{ id: "x", file: "../x", sha256: "" }] })]) {
+    fs.writeFileSync(record, damaged);
+    assert.deepEqual(names(), [record], damaged);
+  }
+  fs.rmSync(record);
+  assert.deepEqual(names(), [record], "a missing list beside published commands");
+  fs.writeFileSync(record, list);
+
+  const published = path.join(generated, "command-skills", "ops-verify", "SKILL.md");
+  const text = fs.readFileSync(published);
+  fs.rmSync(published);
+  assert.deepEqual(names(), [published]);
+  fs.writeFileSync(published, text);
+
+  const made = cached(".codex-plugin", "migrated-command-skills");
+  fs.mkdirSync(path.join(made, "source-command-ship"), { recursive: true });
+  assert.deepEqual(names(), [path.join(made, "source-command-ship", "SKILL.md")]);
+  // A link to itself is a folder that is there and cannot be listed, whoever runs the test. Windows may refuse to make one.
+  if (process.platform !== "win32") {
+    for (const place of [made, cache]) {
+      fs.rmSync(place, { recursive: true });
+      fs.symlinkSync(place, place);
+      assert.deepEqual(names(), [place]);
+      fs.rmSync(place);
+      fs.mkdirSync(place, { recursive: true });
+    }
+  }
+
+  // This profile holds only a copy for Codex of a skill Claude Code has, and no command.
+  engine.off("Release");
+  engine.createProfile("Skills");
+  engine.addToProfile("Skills", whole, "review");
+  engine.on("Skills");
+  assert.ok(fs.existsSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-skills", "codex-skills", "review", "SKILL.md")));
+  assert.deepEqual(names(), []);
 });
 
 // README: switched-off skills are never picked, even when another setting cannot be parsed.

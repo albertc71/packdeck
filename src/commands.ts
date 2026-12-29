@@ -4,9 +4,11 @@ import path from "node:path";
 import { applyAfterMove, type ApplyOptions } from "./apply.ts";
 import { AGENTS, PACKDECK_WRITES_FOR, RULES } from "./compatibility.ts";
 import { folderEntries } from "./closed-folders.ts";
+import { codexCopy, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
-import { buildInstalledInventory } from "./harness-state.ts";
+import { buildInstalledInventory, codexPluginSkillFile, codexPluginSkillName } from "./harness-state.ts";
+import type { LoadoutWarning } from "./loadout.ts";
 import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
 import { COMMANDS_RECORD, packParts, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
@@ -345,6 +347,67 @@ function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loa
     }
   }
   return { byProfile, unavailable };
+}
+
+export interface CodexCommandSkill {
+  name: string;
+  sourceLabel: string;
+  // The SKILL.md path Codex lists for it.
+  location: string;
+  text: string;
+}
+
+// The skills Codex loads for the commands of the profiles that are on. Codex 0.180 lists two for most commands: the one
+// Packdeck publishes, and source-command-<name>, which Codex makes from the same command file when it installs the plugin.
+export function codexCommandSkills(homes: Homes, home: string, unread: LoadoutWarning[]): CodexCommandSkill[] {
+  const skills: CodexCommandSkill[] = [];
+  const add = (scope: LoadoutWarning["scope"], file: string, boundary: string, skill: Omit<CodexCommandSkill, "text">): void => {
+    const bytes = safeReadPlainBytes(file, boundary, MAX_COMMAND_BYTES);
+    if (bytes) skills.push({ ...skill, text: bytes.toString("utf8") });
+    else unread.push({ path: file, scope, message: `Could not read SKILL.md, so ${skill.name} is not counted for Codex` });
+  };
+  const profiles = loadProfiles(home).filter((profile) => profile.on);
+  const index = buildEmittedCommandsIndex(home, profiles);
+  for (const { name: profileName } of profiles) {
+    const slug = pluginSlug(profileName);
+    const pluginDir = path.join(home, "generated", "marketplace", "plugins", slug);
+    const record = path.join(pluginDir, COMMANDS_RECORD);
+    // The index also doubts a profile that published no command at all, which has neither of these.
+    if (index.unavailable.has(profileName) && [record, path.join(pluginDir, "command-skills")].some(mayExist)) {
+      unread.push({ path: record, scope: "library", message: `Could not read which commands the profile ${profileName} published, so commands may be missing from Codex's total` });
+    }
+    for (const { skillFile } of index.byProfile.get(profileName) ?? []) {
+      const [folder, name] = skillFile?.split("/") ?? [];
+      if (!skillFile || (folder !== "command-skills" && folder !== "codex-skills")) continue;
+      add("library", path.join(pluginDir, skillFile), pluginDir, {
+        name: codexPluginSkillName(profileName, name),
+        sourceLabel: `profile:${profileName} (command)`,
+        location: codexPluginSkillFile(homes, home, profileName, name, "command-skills"),
+      });
+    }
+    const warnings: DedupeWarning[] = [];
+    const copy = codexCopy(homes.codex, slug, warnings);
+    unread.push(...warnings.map(({ path: at, message }) => ({ path: at, scope: "user" as const, message })));
+    if (copy === undefined) continue;
+    const made = path.join(copy, ".codex-plugin", "migrated-command-skills");
+    const unopened = (folder: string, error: NodeJS.ErrnoException) => {
+      unread.push({ path: folder, scope: "user", message: `Could not list the skills Codex made from commands: ${error.code ?? error.message}` });
+    };
+    for (const entry of folderEntries(made, unopened)) {
+      if (!entry.isDirectory()) continue;
+      const file = path.join(made, entry.name, "SKILL.md");
+      add("user", file, copy, { name: codexPluginSkillName(profileName, entry.name), sourceLabel: `profile:${profileName} (made by Codex from a command)`, location: file });
+    }
+  }
+  return skills;
+}
+
+function mayExist(place: string): boolean {
+  try {
+    return fs.lstatSync(place, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
+  }
 }
 
 function emittedProfilesForCommand(

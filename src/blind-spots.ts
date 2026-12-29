@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { whileShowing } from "./closed-folders.ts";
+import { codexCommandSkills, type CodexCommandSkill } from "./commands.ts";
 import { computeLoadout, entryTextFile, type AgentLoadout, type LoadoutEntry, type LoadoutWarning } from "./loadout.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { auditSettingsReader, CODEX_DESCRIPTION_CHARS, codexPluginSkillFile } from "./harness-state.ts";
+import { auditSettingsReader, CODEX_DESCRIPTION_CHARS, codexPluginSkillFile, codexPluginSkillName } from "./harness-state.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { createMcpAuditContext, redactMcpArgs, redactMcpUrl, scanMcpServers, type McpAuditContext } from "./mcp.ts";
 import { packFilesRoot } from "./paths.ts";
@@ -184,8 +185,19 @@ function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillF
     .sort((a, b) => a.display.localeCompare(b.display) || a.rootId.localeCompare(b.rootId));
 }
 
-function codexListedLocation(entry: LoadoutEntry, homes: Homes, home: string): string {
-  return entry.profileName === undefined ? path.join(entry.sourcePath, "SKILL.md") : codexPluginSkillFile(homes, home, entry.profileName, entry.name);
+type ListedSkill = Omit<CodexCommandSkill, "text"> & { text: string | null };
+
+// The skills as the agent lists them. Only Codex shows its model a location, and it lists the profiles' commands too.
+function listedSkills(agent: AgentLoadout, homes: Homes, home: string, warnings: LoadoutWarning[]): ListedSkill[] {
+  const codex = agent.harness === "codex";
+  const skills = skillEntries(agent).filter((entry) => entry.activeOnSession).map((entry) => {
+    const { name, sourceLabel, profileName } = entry;
+    const listed = !codex ? { name, location: "" }
+      : profileName === undefined ? { name, location: path.join(entry.sourcePath, "SKILL.md") }
+      : { name: codexPluginSkillName(profileName, name), location: codexPluginSkillFile(homes, home, profileName, name) };
+    return { ...listed, sourceLabel, text: readHead(entryTextFile(entry), SKILL_MD_BYTES) };
+  });
+  return codex ? [...skills, ...codexCommandSkills(homes, home, warnings)] : skills;
 }
 
 function findClipping(
@@ -193,6 +205,7 @@ function findClipping(
   homes: Homes,
   home: string,
   contextWindowTokens: number | undefined,
+  warnings: LoadoutWarning[],
 ): { clipped: ClippedDescription[]; budgets: ListingBudget[] } {
   const clipped: ClippedDescription[] = [];
   const budgets: ListingBudget[] = [];
@@ -201,11 +214,8 @@ function findClipping(
     if (!limits || !agent.folderFound || agent.paused) continue;
     let total = 0;
     const sizes: Array<{ skill: string; chars: number }> = [];
-    for (const entry of skillEntries(agent)) {
-      if (!entry.activeOnSession) continue;
-      const text = readHead(entryTextFile(entry), SKILL_MD_BYTES);
+    for (const { name, sourceLabel, location, text } of listedSkills(agent, homes, home, warnings)) {
       if (text === null) continue;
-      const locationChars = agent.harness === "codex" ? charLength(codexListedLocation(entry, homes, home)) : 0;
       let descriptionChars = 0;
       if (!agent.descriptionsOmitted) {
         const matter = readFrontMatter(text);
@@ -218,13 +228,13 @@ function findClipping(
         }
         const chars = charLength(description);
         if (chars > limits.perSkillChars) {
-          clipped.push({ harness: agent.harness, display: agent.display, skill: entry.name, source: entry.sourceLabel, chars, capChars: limits.perSkillChars, effect: "past the default per-skill cap" });
+          clipped.push({ harness: agent.harness, display: agent.display, skill: name, source: sourceLabel, chars, capChars: limits.perSkillChars, effect: "past the default per-skill cap" });
         }
         descriptionChars = Math.min(chars, limits.perSkillChars);
       }
-      const listed = descriptionChars + charLength(entry.name) + locationChars;
+      const listed = descriptionChars + charLength(name) + charLength(location);
       total += listed;
-      sizes.push({ skill: entry.name, chars: listed });
+      sizes.push({ skill: name, chars: listed });
     }
     const tokens = contextWindowTokens ?? (agent.harness === "claude" ? DEFAULT_CLAUDE_WINDOW_TOKENS : undefined);
     const budgetChars = tokens === undefined ? DEFAULT_CODEX_BUDGET_CHARS : Math.max(1, Math.floor(tokens / 100 * limits.budgetPercent)) * CHARS_PER_TOKEN;
@@ -385,7 +395,7 @@ function audit(homes: Homes, home: string, options: BlindSpotOptions): BlindSpot
   const records = scanMcpServers(homes, home, mcp, (file) => {
     if (!warnings.some((warning) => warning.path === file)) warnings.push({ path: file, scope: "user", message: "Could not parse tool server settings" });
   });
-  const { clipped, budgets } = findClipping(loadout.agents, homes, home, options.contextWindowTokens);
+  const { clipped, budgets } = findClipping(loadout.agents, homes, home, options.contextWindowTokens, warnings);
   const bundledSkills = findBundled(home, mcp);
   const competingServers = findCompeting(loadout.agents, records);
   return {
@@ -400,7 +410,7 @@ function audit(homes: Homes, home: string, options: BlindSpotOptions): BlindSpot
     competingServers,
     notes: [
       "Skills listed with a server ship in the same plugin. A server's live skill list (Claude Code 2.1.331+) is unknown: this audit never connects to or starts a server.",
-      "Claude Code and Codex use default limits here. Claude Code's listing estimate counts known names and descriptions, not formatting or settings overrides. Codex omits skill descriptions by default, so its estimate counts names and SKILL.md locations unless [features] omit_skill_descriptions = false is set in Codex config.toml; root path aliasing, formatting, and other custom settings can change the actual listing.",
+      "Claude Code and Codex use default limits here. Claude Code's listing estimate counts known names and descriptions, not formatting or settings overrides. Codex omits skill descriptions by default, so its estimate counts names and SKILL.md locations unless [features] omit_skill_descriptions = false is set in Codex config.toml. It lists a profile's skills and commands as skills named pd-<profile>:<name>; root path aliasing, formatting, and other custom settings can change the actual listing.",
       "Server overlap is inferred from recognized names and launch metadata, not advertised tools or connection status.",
       "A skill counts as skipped only when a detected agent neither reads its folder nor loads a skill of that name elsewhere.",
     ],
