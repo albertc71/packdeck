@@ -202,15 +202,21 @@ export function putAlike(like: string, at: string): void {
 // Somebody who, right before one step of a move between disks after another, puts a folder that looks just like it, or an empty
 // one, in place of the one that step is about to write in, or of the last one they can find on the way there. The first time is
 // as soon as Packdeck knows which folder the copy goes to. Each round of the test is a new move and waits for the next step.
-// Windows lets nobody take away the folder a move writes in, only one that it is about to enter.
+// Windows protects both the current folder and the parent of the exclusive file, even while Packdeck is outside it to read the web mark.
 // look tells what stands at a place.
 export function lookAlikes(t: TestContext, folder: string, look: (file: string) => unknown) {
   const holds = (at: string) => `${at}${path.sep}`.startsWith(folder + path.sep);
   let step = 0, awaited = 0, theirs = "", put: unknown, reached = true, empty = false;
+  let writing: { handle: number; folder: string } | undefined;
   const ahead = (at: string, entering: boolean) => {
     if (reached || !holds(at) || step++ !== awaited) return;
     reached = true;
-    if (windows && !entering) return assert.throws(() => fs.renameSync(at, `${at}-moved`), /^Error: (EBUSY|EPERM|EACCES)/);
+    if (windows && (!entering || writing?.folder === at)) {
+      return assert.throws(() => fs.renameSync(at, `${at}-moved`), (error: NodeJS.ErrnoException) => {
+        if (entering) t.diagnostic(`Step ${awaited}: rename while the file is open: ${error.code}`);
+        return ["EBUSY", "EPERM", "EACCES"].includes(error.code!);
+      });
+    }
     const place = found(at);
     // Linux lets nobody move a folder into itself or a folder that is not there.
     if (!fs.existsSync(place)) return;
@@ -219,7 +225,11 @@ export function lookAlikes(t: TestContext, folder: string, look: (file: string) 
     else putAlike(`${place}-moved`, place);
     [theirs, put] = [place, look(place)];
   };
-  const { chdir } = process, { lstatSync } = fs;
+  const { chdir } = process, { lstatSync, closeSync } = fs;
+  if (windows) t.mock.method(fs, "closeSync", (handle: number) => {
+    closeSync(handle);
+    if (handle === writing?.handle) writing = undefined;
+  });
   t.mock.method(process, "chdir", (to: string) => { ahead(path.resolve(to), true); chdir(to); });
   t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
     const info = lstatSync(file, options);
@@ -233,7 +243,9 @@ export function lookAlikes(t: TestContext, folder: string, look: (file: string) 
       const writes = call === "openSync" ? makesFile(args[1]) : call === "writeFileSync" ? String(args[0]).endsWith(":Zone.Identifier") : true;
       // Packdeck first tries to move the original itself, by its whole path.
       if (writes && !(call === "renameSync" && path.isAbsolute(String(args[0])))) ahead(holds(here) ? here : path.dirname(path.resolve(String(args[named]))), false);
-      return run(...args);
+      const result = run(...args);
+      if (windows && call === "openSync" && writes && holds(here) && !String(args[0]).endsWith(":Zone.Identifier")) writing = { handle: result, folder: here };
+      return result;
     });
   }
   return {

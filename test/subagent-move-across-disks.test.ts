@@ -213,12 +213,27 @@ function aroundRecord(t: TestContext, home: string, before: () => void, after: (
   t.mock.method(fs, "rmSync", (file: string, options: fs.RmOptions) => step(file, () => rmSync(file, options)));
 }
 
+// Windows keeps the current folder and its parents in place. The first look after leaving it is the first chance to swap it.
+function whenMovable(t: TestContext, run: () => void): void {
+  if (process.platform !== "win32") return run();
+  const held = process.cwd(), { lstatSync } = fs;
+  let waiting = true;
+  t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
+    if (waiting && process.cwd() !== held) {
+      waiting = false;
+      run();
+    }
+    return lstatSync(file, options);
+  });
+}
+
 // Runs something once the hidden copy is finished: the mode of its folder is set last.
 function afterCopy(t: TestContext, run: (hidden: string) => void): void {
   const { chmodSync } = fs;
   t.mock.method(fs, "chmodSync", (file: string, mode: fs.Mode) => {
     chmodSync(file, mode);
-    if (isCopy(file)) run(path.resolve(file));
+    const at = path.resolve(file);
+    if (isCopy(at)) whenMovable(t, () => run(at));
   });
 }
 
@@ -288,7 +303,11 @@ const mishaps: Mishap[] = [
     "a link": (shown: string) => fs.symlinkSync(`${shown}-moved`, shown, "junction"),
   }).map(([what, put]) => ({
     what: `has what is hidden replaced by ${what} once it is ${when}${when === "looked" ? " at" : ""}`, [when]: ({ shown }: Parameters<Meanwhile>[0]) => { moveAway(shown); put(shown); },
-    place: { shown: undefined, "shown-moved": undefined }, byHand: ["shown"], says: leftHidden,
+    place: { shown: undefined, "shown-moved": undefined }, byHand: ["shown"],
+    // Windows exposes the copy itself. A replacement with different files fails the digest, or the reread of the last file.
+    says: windows && when === "copied" && what !== "a link" ? new RegExp(`^${mismatch}\\. ${leftIn()}`)
+      : windows && when === "looked" && what === "another with a file" ? new RegExp(`^Cannot switch planner: ENOENT: .*${hiddenAt}[/\\\\]templates[/\\\\]minor\\.md'\\. ${leftIn()}`)
+      : leftHidden,
   }))),
   { what: "finds a folder someone made in its place", copied: ({ to }) => addByHand(to), place: { "release-notes": ["notes.md"] }, byHand: ["release-notes"], says: /^Cannot switch planner: .*release-notes already exists$/ },
   { what: "finds an empty folder someone made in its place while it was copied", copied: ({ to }) => fs.mkdirSync(to), place: { "release-notes": [] }, byHand: ["release-notes"], says: /^Cannot switch planner: .*release-notes already exists$/ },
@@ -395,7 +414,7 @@ const linkMoments = [
   { when: "before that folder gets its next entry", inside: ".git", after: "closeSync", entry: ".git/config" },
   { when: "before the copy gets its next entry", inside: "", after: "chmodSync", entry: "archive" },
   { when: "before that folder gets its time", inside: "templates", after: "closeSync", entry: "templates/minor.md" },
-  { when: "before that folder gets its mode", inside: "templates", after: "lutimesSync", entry: "templates" },
+  { when: windows ? "after Windows blocks a swap before that folder gets its mode" : "before that folder gets its mode", inside: "templates", after: "lutimesSync", entry: "templates" },
   { when: "once the copy is finished", inside: "templates", after: "chmodSync", entry: "" },
 ] as const;
 for (const on of [false, true]) for (const { when, inside, after, entry } of linkMoments) moveTest(`a link put in the copy of a subagent switched ${on ? "back on" : "off"} on Windows ${when} stays and is named, nothing changes where it leads, and a later try works`, (t) => {
@@ -422,11 +441,16 @@ for (const on of [false, true]) for (const { when, inside, after, entry } of lin
     const call = fs[after] as (...args: unknown[]) => unknown;
     t.mock.method(fs, after, (...args: unknown[]) => {
       const result = call(...args), at = path.resolve(opened.get(args[0]) ?? String(args[0]));
-      if (copy && !place && at === path.join(copy, entry)) link();
+      if (copy && !place && at === path.join(copy, entry)) {
+        if (entry && after !== "closeSync") {
+          if (windows) assert.throws(() => moveAway(path.join(copy, inside)), /^Error: (EBUSY|EPERM|EACCES)/);
+          whenMovable(t, link);
+        } else link();
+      }
       return result;
     });
   }
-  // Packdeck goes on in its own folder for the mode, wherever that is by then, and finds the link when it looks at the whole copy.
+  // After the last file, the digest is the first check that can notice the link.
   const cause = after && entry && after !== "lutimesSync" || !after ? "Cannot switch planner: \\S+(\\.git|templates|minor\\.md|packdeck-move-[0-9a-f-]+) was moved, changed or replaced, or could not be checked" : mismatch;
   assert.throws(() => turn(on), (error: Error) => { assert.match(reason(error.message), new RegExp(`^${cause}\\. ${leftIn(inside && `/${inside}`)}`)); return true; });
   assert.deepEqual([stand(place), stand(theirs), stand(from), beside(to).filter((name) => !name.endsWith("-moved")), recorded()], [put, kept, original, [path.basename(copy)], before]);
@@ -619,16 +643,22 @@ for (const on of [false, true]) for (const how of Object.keys(LAST_LOOKS) as (ke
   let left = folder ? Object.keys(files).length : 1, awaited = "", put: unknown, accessBefore = "";
   t.mock.method(fs, "fchmodSync", (handle: number, mode: fs.Mode) => { fchmodSync(handle, mode); if (--left === 0) failWith("ENOSPC"); });
   const row = (rows: string[][]) => which === "first" ? rows.length - 1 : 0;
+  // Removing the owned children changes the last folder's time and contents, not its identity or mode.
+  const kept = () => {
+    if (which !== "last") return stand(awaited);
+    const { dev, ino, birthtimeNs, mode } = fs.lstatSync(awaited, { bigint: true });
+    return [dev, ino, birthtimeNs, mode];
+  };
   forPowerShell(t, ({ what, rows }) => {
     if (what === "remove") awaited = rows[row(rows)][0];
-    if (what === "remove" && windows) { put = stand(awaited); accessBefore = windowsAccess(awaited); }
+    if (what === "remove" && windows) { put = kept(); accessBefore = windowsAccess(awaited); }
     return undefined;
   });
   if (windows) failsAsItGoes(t, row, how);
   else going = (entry) => {
     if (entry !== awaited) return;
     if (how === "others") addStream(entry, "notes");
-    put = stand(entry);
+    put = kept();
     if (how !== "others") failWith("refused by Windows");
   };
   assert.throws(() => switchTo(on), (error: Error) => {
@@ -636,7 +666,8 @@ for (const on of [false, true]) for (const how of Object.keys(LAST_LOOKS) as (ke
     return true;
   });
   assert.ok(put);
-  assert.deepEqual([stand(awaited), stand(from), entries()], [put, original, before]);
+  assert.deepEqual([kept(), stand(from), entries()], [put, original, before]);
+  if (which === "last") assert.deepEqual(fs.readdirSync(awaited), []);
   if (windows) assert.equal(windowsAccess(awaited), accessBefore);
   if (!folder) assert.equal(fs.readFileSync(`${awaited}:Zone.Identifier`, "utf8"), "Kept by hand");
   if (!windows && how === "others") assert.equal(fs.readFileSync(`${awaited}:notes`, "utf8"), "Kept by hand");
@@ -1086,7 +1117,12 @@ if (process.platform === "linux") moveTest("a program that watches the folder of
 // from which there would be no way back, a subagent stays where it is, nothing is made and the message says why.
 const unknownDisk = (t: TestContext, folder: string) => {
   // UDF is on some discs that Windows writes to, and the number is that of a disk a program provides.
-  if (windows) return forPowerShell(t, ({ what, rows }) => what === "disk" && rows[0][0] === folder ? "UDF\r\ndone\r\n" : undefined);
+  if (windows) {
+    // The PowerShell override lives until teardown, but a retry must ask the actual disk.
+    let unknown = true;
+    forPowerShell(t, ({ what, rows }) => unknown && what === "disk" && rows[0][0] === folder ? "UDF\r\ndone\r\n" : undefined);
+    return () => { unknown = false; };
+  }
   const { statfsSync } = fs;
   t.mock.method(fs, "statfsSync", (at: string) => Object.assign(statfsSync(at), path.resolve(at) === folder ? { type: 0x65735546 } : {}));
 };
