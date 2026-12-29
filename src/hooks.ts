@@ -2450,7 +2450,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   // The live watcher needs neither the plugins nor who reads the shared folder.
   const wantsReaders = Array.isArray(records) || records.readBy !== undefined;
 
-  const claudeHarnesses: HarnessId[] = grokExists && (grokLeftOut || grokCompat.claude.hooks) && allowManagedOnly === false
+  const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && allowManagedOnly === false
     ? ["claude", "grok"]
     : ["claude"];
   for (const name of ["settings.json", "settings.local.json"]) {
@@ -2667,7 +2667,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   }
   if (wantsReaders) scanOpenCodePlugins(resolved.opencode, records, unopened);
 
-  const cursorHarnesses: HarnessId[] = grokExists && (grokLeftOut || grokCompat.cursor.hooks) && allowManagedOnly === false
+  const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && allowManagedOnly === false
     ? ["cursor", "grok"]
     : ["cursor"];
   scanStandardJsonHookFile(path.join(resolved.cursor, "hooks.json"), {

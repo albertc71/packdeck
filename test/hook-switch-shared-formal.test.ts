@@ -18,6 +18,7 @@ const bash = (...names: string[]) => json({ PreToolUse: [{ matcher: "Bash", hook
 const script = (name: string) => `#!/bin/sh\necho ${name}\n`;
 const plugin = "export default function () {}\n";
 const piPackage = (file: string) => `${JSON.stringify({ pi: { extensions: [file] } }, null, 2)}\n`;
+const subagent = (name: string) => `---\nname: ${name}\ndescription: Subagent ${name}.\n---\nDo ${name}.\n`;
 
 // A hook in every settings file and folder Packdeck can switch one in, one neighbor included.
 const FILES = {
@@ -83,6 +84,7 @@ const LAYOUTS: Record<string, Layout> = {
   },
   "Grok Build's folder is empty while Packdeck has it on record": {
     files: {
+      ".grok/agents/helper.md": subagent("helper"),
       ".cursor/hooks/extra.json": bash("extra"),
       ".agents/hooks.json": bash("shared"),
       ".agents/hooks/every.sh": script("every"),
@@ -157,7 +159,7 @@ interface Listed { id: string; command?: string; sourceFile: string; states: Arr
 // "claude guard" for Claude Code's hook that echoes guard, "codex check.sh" for a script in Codex's folder.
 const nameOf = ({ id, command: line, sourceFile }: Listed) => `${id.split(":")[0]} ${/^echo (\w+)$/.exec(line ?? "")?.[1] ?? path.basename(sourceFile)}`;
 
-function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, later, ignoresCase }: Layout) {
+function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, later, ignoresCase }: Partial<Layout>) {
   if (ignoresCase && process.platform === "linux") {
     const real = Object.getOwnPropertyDescriptor(process, "platform")!;
     t.after(() => { Object.defineProperty(process, "platform", real); });
@@ -181,7 +183,9 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
     for (const [file, text] of all.filter(isGrok)) write(file, text);
     link();
   };
-  const emptyGrok = () => {
+  const emptyGrok = async () => {
+    const { status, stderr } = await packdeck("agents", "off", "grok:agent:agents/helper.md", "--harness", "grok");
+    assert.equal(status, 0, stderr);
     for (const entry of fs.readdirSync(at(".grok"))) fs.rmSync(path.join(at(".grok"), entry), { recursive: true, force: true });
   };
   // What an agent finds where it looks, through every link. An empty list of hooks left out is as good as none.
@@ -210,11 +214,7 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
     if (linksFiles && !canLinkFiles(t, scratchFolder(t, "packdeck-link-probe-"))) return;
     const { at, packdeck, hooks, ok, arrive, emptyGrok, seen } = setup(t, layout);
     const counts = { refused: 0, switched: 0, notListed: 0 };
-    if (layout.grokEmptied) {
-      const lint = (await hooks()).find((hook) => nameOf(hook) === "grok lint")!;
-      await ok("off", lint.id, "--harness", "grok");
-      emptyGrok();
-    }
+    if (layout.grokEmptied) await emptyGrok();
     if (layout.later) {
       await ok("off", ...(await hooks()).map(({ id }) => id));
       arrive();
@@ -281,16 +281,12 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
 
 test("hooks switched off before ~/.grok is emptied still refuse --harness on for Claude Code, Cursor and Grok Build", async (t) => {
   const { at, packdeck, hooks, ok, emptyGrok, seen } = setup(t, {
-    files: { ".cursor/hooks/extra.json": bash("extra") },
-    readers: { ...GROK_TOO, "cursor extra": "cursor and grok" },
-    cases: { refused: 0, switched: 0, notListed: 0 },
+    files: { ".grok/agents/helper.md": subagent("helper"), ".cursor/hooks/extra.json": bash("extra") },
   });
   const targets = (await hooks()).filter((hook) => hook.id.startsWith("claude:") || hook.id.startsWith("cursor:"));
   assert.equal(targets.length, 6);
-  const lint = (await hooks()).find((hook) => nameOf(hook) === "grok lint")!;
-  await ok("off", lint.id, "--harness", "grok");
   for (const hook of targets) await ok("off", hook.id);
-  emptyGrok();
+  await emptyGrok();
   const start = seen();
   for (const hook of targets) {
     const owner = hook.id.startsWith("claude:") ? "claude" : "cursor";
@@ -309,18 +305,11 @@ test("hooks switched off before ~/.grok is emptied still refuse --harness on for
 
 test("system allow_managed_hooks_only still applies beside emptied ~/.grok, while a left-out stand-in ~/.grok cannot hide Grok Build", async (t) => {
   const { home, at, write, hooks, ok, emptyGrok, seen } = setup(t, {
-    files: {
-      ".grok/managed_config.toml": '[[hooks.PreToolUse]]\nmatcher = "Bash"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo managed"\n',
-      ".cursor/hooks/extra.json": bash("extra"),
-    },
-    readers: {},
-    cases: { refused: 0, switched: 0, notListed: 0 },
+    files: { ".grok/agents/helper.md": subagent("helper"), ".cursor/hooks/extra.json": bash("extra") },
   });
   process.env.PACKDECK_GROK_SYSTEM_DIR = at("etc-grok");
   write("etc-grok/requirements.toml", "allow_managed_hooks_only = true\n");
-  const managed = (await hooks()).find((hook) => nameOf(hook) === "grok managed")!;
-  await ok("off", managed.id, "--harness", "grok");
-  emptyGrok();
+  await emptyGrok();
   const start = seen();
   const targets = (await hooks()).filter((item) => item.id.startsWith("claude:") || item.id.startsWith("cursor:"));
   assert.equal(targets.length, 6);
