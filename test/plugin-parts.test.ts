@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { getCallSites } from "node:util";
 import { loadApprovals, saveApprovals, type Approval } from "../src/approvals.ts";
 import { pluginWriteActive, replacePluginPath, recoverPluginWrites, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { activeCopies, activeLine, copyDigest, grokCustodyOf, OWNERSHIP_LIMITS, refreshUndoPlugins, restoreLines, stillActive, writeProfilePlugins } from "../src/apply.ts";
@@ -7159,9 +7160,9 @@ test("restore sends no Codex removal when the settings change after the install 
   assert.match(fs.readFileSync(config, "utf8"), /# mine/);
 });
 
-// Whether a call is made on behalf of the named function in src/apply.ts, so a stand-in file system change lands at one
-// exact step of a switch or restore.
-const calledFrom = (name: string) => (new Error().stack ?? "").includes(name);
+// A state publication can put the restore caller beyond the default ten error frames.
+// Inspect function names without changing the process-wide stack limit.
+const calledFrom = (name: string) => getCallSites(40, { sourceMap: false }).some((frame) => frame.functionName === name);
 
 // Points the Codex home at another folder holding the same settings bytes; returns how to put it back.
 function moveCodexHome(homes: ReturnType<typeof defaultHomes>): () => void {
