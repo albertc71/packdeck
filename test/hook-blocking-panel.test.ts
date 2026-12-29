@@ -430,9 +430,7 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   assert.match(rCursor.overviewText, /Fail policy & timeoutFail-open, invalid output blocks/);
 });
 
-// Test Run must not mark a Codex hook's JSON answer as blocking when Codex refuses a field in it, must show the
-// field-naming sentence on the verdict and under a saved guardrail, and must mark fail-closed refusals as fail-closed.
-test("Test Run refuses Codex JSON answers with bad fields, names the offending field, and marks fail-closed refusals as fail-closed", async (t) => {
+test("Test Run refuses Codex JSON answers with bad fields, names the field on denials, fail-open non-denials, and Interrupt, marks fail-closed non-denials as fail-closed, and shows fail-closed invalid JSON as blocking once", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   const writeHook = (name: string, source: string, extra: Record<string, unknown> = {}) => {
@@ -463,6 +461,12 @@ console.log(JSON.stringify(cmd.includes("typo")
         { matcher: "Bash", ...jsonHook("fail-open-ask.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }) },
         { matcher: "Bash", ...jsonHook("fail-closed-wrong-type.mjs", { systemMessage: 123 }, { failClosed: true }) },
         { matcher: "Bash", ...guardByCmd },
+      ],
+      PermissionRequest: [
+        jsonHook("fail-closed-perm-bad-decision.mjs", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: 123 } }, { failClosed: true }),
+      ],
+      Interrupt: [
+        jsonHook("interrupt-bad-field.mjs", { extra: true }, { failClosed: true }),
       ],
     },
   }));
@@ -505,6 +509,15 @@ console.log(JSON.stringify(cmd.includes("typo")
   const failOpenAsk = await runCard("fail-open-ask.mjs");
   assert.equal(failOpenAsk.badge, "Ask");
   assert.match(failOpenAsk.text, /Codex refuses this PreToolUse answer: hookSpecificOutput\.permissionDecision "ask" is not supported on PreToolUse\./);
+
+  const failClosedBadDecision = await runCard("fail-closed-perm-bad-decision.mjs");
+  assert.equal(failClosedBadDecision.badge, "Invalid JSON · blocks action");
+  assert.match(failClosedBadDecision.text, /Codex blocks PermissionRequest because it refuses this answer: hookSpecificOutput\.decision must be an object or null\./);
+  assert.doesNotMatch(failClosedBadDecision.text, /must be a string|Reason:|Parse error:/);
+
+  const interruptBad = await runCard("interrupt-bad-field.mjs");
+  assert.equal(interruptBad.badge, "Allow");
+  assert.match(interruptBad.text, /A hook cannot block Interrupt in Codex\. Codex refuses this answer: extra is not an accepted field\./);
 
   const guardrails = () => doc.querySelector('section[aria-label="Saved guardrails"]');
   const guardrailButton = (text: string) => () => [...(guardrails()?.querySelectorAll("button") ?? [])].find((button) => button.textContent === text);

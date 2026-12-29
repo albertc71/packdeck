@@ -2956,7 +2956,21 @@ function parseClaudeFamilyJson(
           : hsoDec !== undefined
             ? hsoDec
             : topDec;
+  // Reuse codexJsonRefusal for all Codex invalid-json branches so malformed/unrecognized decisions and refused
+  // non-denials report one accurate field-naming refusal instead of generic or conflicting strings.
+  const codexInvalid = (): HookVerdict | null => {
+    if (base.dialect !== "codex") return null;
+    const refusal = codexJsonRefusal(docEvent, base.event, obj);
+    if (!refusal) return null;
+    return {
+      ...invalid,
+      parsedJson: obj,
+      parseError: refusal,
+    };
+  };
   if ((useDecisionObject || rawPermVal !== undefined) && typeof rawPermVal !== "string") {
+    const codexErr = codexInvalid();
+    if (codexErr) return codexErr;
     const field = useDecisionObject ? "decision.behavior" : "permissionDecision/decision";
     return {
       ...invalid,
@@ -2971,6 +2985,8 @@ function parseClaudeFamilyJson(
     : ["allow", "approve", "deny", "block", "ask", "force_ask", "defer"];
 
   if (rawPerm !== undefined && !validPerms.includes(rawPerm)) {
+    const codexErr = codexInvalid();
+    if (codexErr) return codexErr;
     const field = useDecisionObject ? "decision.behavior" : "decision";
     return {
       ...invalid,
@@ -3017,17 +3033,8 @@ function parseClaudeFamilyJson(
       parsedJson: obj,
     };
   }
-  if (base.dialect === "codex") {
-    // Reuse codexJsonRefusal so all refused Codex non-denials share one schema check and return invalid-json.
-    const refusal = codexJsonRefusal(docEvent, base.event, obj);
-    if (refusal) {
-      return {
-        ...invalid,
-        parsedJson: obj,
-        parseError: refusal,
-      };
-    }
-  }
+  const codexRefused = codexInvalid();
+  if (codexRefused) return codexRefused;
   if (rawPerm === "ask" || rawPerm === "force_ask" || rawPerm === "defer") {
     return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Hook requested confirmation.", parsedJson: obj };
   }

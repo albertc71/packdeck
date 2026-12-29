@@ -486,8 +486,9 @@ const CODEX_UNIVERSAL: Record<string, CodexTopField> = {
   systemMessage: "string?",
 };
 
-// Every Codex output struct in codex-rs/hooks/src/schema.rs that uses #[serde(deny_unknown_fields)] and can block or
-// act after an event. Interrupt, SessionEnd, PreModelRequest and PostModelRequest are already unblockable.
+// Every Codex output struct in codex-rs/hooks/src/schema.rs that uses #[serde(deny_unknown_fields)] (the 10 events
+// with HookUniversalOutputWire plus Interrupt, which accepts only systemMessage). SessionEnd, PreModelRequest and
+// PostModelRequest have no modeled output schema and are unblockable.
 const CODEX_OUTPUT_SCHEMA: Record<string, CodexEventSchema> = {
   PreToolUse: {
     top: { ...CODEX_UNIVERSAL, decision: "pre-decision", reason: "string?", hookSpecificOutput: "hso" },
@@ -517,10 +518,50 @@ const CODEX_OUTPUT_SCHEMA: Record<string, CodexEventSchema> = {
   },
   Stop: { top: { ...CODEX_UNIVERSAL, decision: "block-decision", reason: "string?" } },
   SubagentStop: { top: { ...CODEX_UNIVERSAL, decision: "block-decision", reason: "string?" } },
+  Interrupt: { top: { systemMessage: "string?" } },
 };
 
-const isNullableString = (value: unknown) => value === null || typeof value === "string";
-const isNonBlankString = (value: unknown) => typeof value === "string" && value.trim() !== "";
+// JS JSON.parse accepts lone UTF-16 surrogates (such as \ud800), which Rust serde_json::from_str rejects as invalid UTF-8.
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+      else return true;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function valueHasLoneSurrogate(value: unknown): boolean {
+  if (typeof value === "string") return hasLoneSurrogate(value);
+  if (Array.isArray(value)) return value.some(valueHasLoneSurrogate);
+  if (isRecord(value)) {
+    return Object.entries(value).some(([k, v]) => hasLoneSurrogate(k) || valueHasLoneSurrogate(v));
+  }
+  return false;
+}
+
+function nullableStringRefusal(field: string, value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string") return `${field} must be a string or null`;
+  if (hasLoneSurrogate(value)) return `${field} must be valid Unicode`;
+  return null;
+}
+
+// Rust str::trim uses Unicode White_Space (so U+0085 NEL is blank and U+FEFF BOM is not, opposite to JS String.trim).
+const isCodexNonBlankString = (value: unknown) => typeof value === "string" && /\P{White_Space}/u.test(value);
+
+// Ordinary identifier keys stay unquoted; empty, whitespace-padded, punctuated or control-character keys are quoted
+// and escaped so they stay visible and cannot forge extra lines in CLI output.
+const PLAIN_FIELD_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const formatFieldSegment = (key: string) =>
+  PLAIN_FIELD_KEY.test(key)
+    ? key
+    : JSON.stringify(key).replace(/[\u007f-\u009f\u2028\u2029]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
 // Checks a Codex hook's exit-0 JSON object in Codex's own order: serde wire deserialization (schema.rs) before
 // event-specific semantic checks (output_parser.rs), naming the field that makes Codex refuse the answer.
@@ -529,11 +570,14 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
   if (!schema) return null;
 
   for (const key of Object.keys(json)) {
-    if (!Object.hasOwn(schema.top, key)) return `${key} is not an accepted field`;
+    if (!Object.hasOwn(schema.top, key)) return `${formatFieldSegment(key)} is not an accepted field`;
     const value = json[key];
     const kind = schema.top[key];
     if (kind === "bool" && typeof value !== "boolean") return `${key} must be true or false`;
-    if (kind === "string?" && !isNullableString(value)) return `${key} must be a string or null`;
+    if (kind === "string?") {
+      const err = nullableStringRefusal(key, value);
+      if (err) return err;
+    }
     if (kind === "pre-decision" && value !== null && value !== "approve" && value !== "block") {
       return `${key} must be "approve", "block" or null`;
     }
@@ -551,9 +595,13 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
           }
           continue;
         }
-        if (!Object.hasOwn(hsoFields, sub)) return `hookSpecificOutput.${sub} is not an accepted field`;
+        if (!Object.hasOwn(hsoFields, sub)) return `hookSpecificOutput.${formatFieldSegment(sub)} is not an accepted field`;
         const subKind = hsoFields[sub];
-        if (subKind === "string?" && !isNullableString(subVal)) return `hookSpecificOutput.${sub} must be a string or null`;
+        if (subKind === "string?") {
+          const err = nullableStringRefusal(`hookSpecificOutput.${sub}`, subVal);
+          if (err) return err;
+        }
+        if (subKind === "any" && valueHasLoneSurrogate(subVal)) return `hookSpecificOutput.${sub} must be valid Unicode`;
         if (subKind === "pre-perm" && subVal !== null && subVal !== "allow" && subVal !== "deny" && subVal !== "ask") {
           return 'hookSpecificOutput.permissionDecision must be "allow", "deny", "ask" or null';
         }
@@ -564,11 +612,14 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
             if (dk === "behavior") {
               if (dv !== "allow" && dv !== "deny") return 'hookSpecificOutput.decision.behavior must be "allow" or "deny"';
             } else if (dk === "message") {
-              if (!isNullableString(dv)) return "hookSpecificOutput.decision.message must be a string or null";
+              const err = nullableStringRefusal("hookSpecificOutput.decision.message", dv);
+              if (err) return err;
             } else if (dk === "interrupt") {
               if (typeof dv !== "boolean") return "hookSpecificOutput.decision.interrupt must be true or false";
-            } else if (dk !== "updatedInput" && dk !== "updatedPermissions") {
-              return `hookSpecificOutput.decision.${dk} is not an accepted field`;
+            } else if (dk === "updatedInput" || dk === "updatedPermissions") {
+              if (valueHasLoneSurrogate(dv)) return `hookSpecificOutput.decision.${dk} must be valid Unicode`;
+            } else {
+              return `hookSpecificOutput.decision.${formatFieldSegment(dk)} is not an accepted field`;
             }
           }
           if (!Object.hasOwn(subVal, "behavior")) return "hookSpecificOutput.decision.behavior is required";
@@ -596,7 +647,7 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
       if (hso!.permissionDecision === "ask") {
         return `hookSpecificOutput.permissionDecision "ask" is not supported on ${spelled}`;
       }
-      if (hso!.permissionDecision === "deny" && !isNonBlankString(hso!.permissionDecisionReason)) {
+      if (hso!.permissionDecision === "deny" && !isCodexNonBlankString(hso!.permissionDecisionReason)) {
         return 'hookSpecificOutput.permissionDecisionReason must be a non-empty string when permissionDecision is "deny"';
       }
       if (hso!.permissionDecision == null && hso!.permissionDecisionReason != null) {
@@ -604,7 +655,7 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
       }
     } else {
       if (json.decision === "approve") return `decision "approve" is not supported on ${spelled}`;
-      if (json.decision === "block" && !isNonBlankString(json.reason)) {
+      if (json.decision === "block" && !isCodexNonBlankString(json.reason)) {
         return 'reason must be a non-empty string when decision is "block"';
       }
       if (json.decision == null && json.reason != null) return "reason requires decision";
@@ -624,13 +675,13 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
     if (json.continue !== false) {
       if (json.suppressOutput === true) return `suppressOutput is not supported on ${spelled}`;
       if (hso && hso.updatedMCPToolOutput != null) return `hookSpecificOutput.updatedMCPToolOutput is not supported on ${spelled}`;
-      if (json.decision === "block" && !isNonBlankString(json.reason)) {
+      if (json.decision === "block" && !isCodexNonBlankString(json.reason)) {
         return 'reason must be a non-empty string when decision is "block"';
       }
       if (json.decision == null && json.reason != null) return "reason requires decision";
     }
   } else if (event === "UserPromptSubmit" || event === "Stop" || event === "SubagentStop") {
-    if (json.continue !== false && json.decision === "block" && !isNonBlankString(json.reason)) {
+    if (json.continue !== false && json.decision === "block" && !isCodexNonBlankString(json.reason)) {
       return 'reason must be a non-empty string when decision is "block"';
     }
   }
@@ -648,8 +699,10 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
   const nested = isRecord(json.hookSpecificOutput) ? json.hookSpecificOutput : {};
   const nestedDecision = isRecord(nested.decision) ? nested.decision : null;
   const permission = dialect === "copilot" ? json : nested;
-  // Codex refuses a denial without a reason. Copilot documents the reason as required.
-  const explained = (reason: unknown) => (dialect !== "codex" && dialect !== "copilot") || (typeof reason === "string" && reason.trim() !== "");
+  // Codex refuses a denial without a reason (using Unicode White_Space). Copilot documents the reason as required.
+  const explained = (reason: unknown) => dialect === "codex"
+    ? isCodexNonBlankString(reason)
+    : dialect !== "copilot" || (typeof reason === "string" && reason.trim() !== "");
   // Claude Code requires hookEventName to match the event (or PreToolUse on PreSkillShellCommand). Codex accepts any
   // known HookEventNameWire name without comparing it to the event.
   const named = dialect === "codex"
@@ -694,8 +747,8 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
 
 function exitAnswers(outcome: HookOutcome, rule: Documented[]): BlockingAnswer[] {
   const { dialect, event, stdout, stderr } = outcome;
-  // Codex reads only stderr here.
-  if (dialect === "codex") return [stderr.trim() ? "exit code 2" : "exit code 2 without a reason on stderr"];
+  // Codex reads only stderr here (using Rust str::trim / Unicode White_Space).
+  if (dialect === "codex") return [isCodexNonBlankString(stderr) ? "exit code 2" : "exit code 2 without a reason on stderr"];
   const stopping = rule.includes(ENDS_TURN);
   const json = parseJsonObject(stdout);
   if (dialect === "claude") {
@@ -771,7 +824,16 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
   const agent = agentName(dialect);
   const cannot = `A hook cannot block ${event} in ${agent}`;
   const rule = BLOCKING[dialect].get(normalizeHookEvent(event))?.rule;
-  if (rule?.length === 0) return { blocks: false, note: `${cannot}.` };
+  const documented = documentedEvent(dialect, event);
+  const codexExitZero = dialect === "codex" && outcome.exitCode === 0 && !outcome.timedOut
+    && !outcome.outputLimitExceeded && !outcome.startError && verdict.parsedJson;
+  if (rule?.length === 0) {
+    if (codexExitZero) {
+      const detail = codexJsonRefusal(documented, event, verdict.parsedJson!);
+      if (detail) return { blocks: false, note: `${cannot}. ${agent} refuses this answer: ${detail}.` };
+    }
+    return { blocks: false, note: `${cannot}.` };
+  }
   const kind: HookKind = outcome.httpStatus !== undefined ? "http" : "command";
   if (isBackgroundCommand(dialect, outcome, kind)) {
     if (dialect === "codex" && outcome.onFailure === "block") {
@@ -785,10 +847,9 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
         : `${note}.`,
     };
   }
-  const documented = documentedEvent(dialect, event);
   const afterwards = rule?.find((answer) => answer === AFTER_TOOL || answer === AFTER_COMPACTING);
-  if (dialect === "codex" && rule && outcome.exitCode === 0 && !outcome.timedOut && !outcome.outputLimitExceeded && !outcome.startError && verdict.parsedJson) {
-    const detail = codexJsonRefusal(documented, event, verdict.parsedJson);
+  if (codexExitZero && rule) {
+    const detail = codexJsonRefusal(documented, event, verdict.parsedJson!);
     if (detail) {
       const failBlocks = Boolean(outcome.failClosed && rule.includes("unusable output"));
       if (afterwards) {
