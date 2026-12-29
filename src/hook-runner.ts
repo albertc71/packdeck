@@ -446,6 +446,7 @@ function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undef
   }
   if (dialect === "copilot") {
     if (!norm || norm === "pretooluse" || norm === "hookscript") return "preToolUse";
+    if (norm === "permissionrequest") return "permissionRequest";
     if (norm === "posttooluse") return "postToolUse";
     if (norm === "userpromptsubmit" || norm === "userpromptsubmitted") return "userPromptSubmitted";
     if (norm === "sessionstart") return "sessionStart";
@@ -656,6 +657,15 @@ export function buildHookStdinPreset(
       cwd,
       hookEventName: canonicalEvent,
     };
+    if (canonicalEvent === "permissionRequest") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: "Copilot permissionRequest",
+        description: "When GitHub Copilot CLI requests tool permission",
+        payload: { ...common, toolName, toolInput },
+      };
+    }
     if (canonicalEvent === "postToolUse") {
       return {
         dialect,
@@ -982,6 +992,7 @@ const DIALECT_PRESET_EVENTS: Record<HookDialect, string[]> = {
   ],
   copilot: [
     "preToolUse",
+    "permissionRequest",
     "postToolUse",
     "userPromptSubmitted",
     "sessionStart",
@@ -2703,7 +2714,10 @@ function parseCopilotJson(
   obj: Record<string, unknown>,
   base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
 ): HookVerdict {
-  const reason = asNonEmptyString(obj.permissionDecisionReason) ?? asNonEmptyString(obj.reason);
+  const isPermReq = documentedEvent("copilot", base.event) === "permissionRequest";
+  const reason = asNonEmptyString(obj.permissionDecisionReason)
+    ?? (isPermReq ? asNonEmptyString(obj.message) : undefined)
+    ?? asNonEmptyString(obj.reason);
   if (obj.continue === false) {
     return { ...base, kind: "deny", blocksAction: true, continue: false, reason: reason ?? "Returned continue: false.", parsedJson: obj };
   }
@@ -2730,7 +2744,29 @@ function parseCopilotJson(
       reason: `Unrecognized Copilot permissionDecision "${rawDecision}".`,
     };
   }
-  if (rawDecision === "deny" || rawDecision === "block") {
+  // Copilot documents behavior only on permissionRequest; other events ignore unsupported verdict fields.
+  if (isPermReq && obj.behavior !== undefined && typeof obj.behavior !== "string") {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: "Copilot hook behavior must be a string",
+      reason: "Copilot hook behavior must be a string.",
+    };
+  }
+  const rawBehavior = typeof obj.behavior === "string" ? obj.behavior.toLowerCase() : undefined;
+  if (isPermReq && rawBehavior !== undefined && rawBehavior !== "allow" && rawBehavior !== "deny") {
+    return {
+      ...base,
+      kind: "invalid-json",
+      blocksAction: base.failPolicy === "fail-closed",
+      parsedJson: obj,
+      parseError: `Unrecognized Copilot behavior "${rawBehavior}"`,
+      reason: `Unrecognized Copilot behavior "${rawBehavior}".`,
+    };
+  }
+  if (rawDecision === "deny" || rawDecision === "block" || (isPermReq && rawBehavior === "deny")) {
     return { ...base, kind: "deny", blocksAction: true, reason: reason ?? "Denied by Copilot hook.", parsedJson: obj };
   }
   if (rawDecision === "ask") {
@@ -2748,6 +2784,10 @@ function parseCopilotJson(
   if (injected) {
     return { ...base, kind: "inject", blocksAction: false, injectedContext: injected, reason: reason ?? "Copilot hook injected context.", parsedJson: obj };
   }
+  // Keep a lone behavior: deny on other events as a non-blocking denial so documentedBlocking explains why.
+  if (!isPermReq && rawDecision === undefined && rawBehavior === "deny") {
+    return { ...base, kind: "deny", blocksAction: true, reason: reason ?? "Denied by Copilot hook.", parsedJson: obj };
+  }
   return { ...base, kind: "allow", blocksAction: false, reason: reason ?? "Allowed by Copilot hook.", parsedJson: obj };
 }
 
@@ -2756,7 +2796,16 @@ function parseClaudeFamilyJson(
   base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
 ): HookVerdict {
   const hso = isRecord(obj.hookSpecificOutput) ? obj.hookSpecificOutput : null;
+  const hsoDecision = isRecord(hso?.decision) ? hso.decision : null;
+  const isPermReq = (base.dialect === "claude" || base.dialect === "codex")
+    && documentedEvent(base.dialect, base.event) === "PermissionRequest";
+  // On non-PermissionRequest events, read a decision object only for a deny attempt so documentedBlocking can explain
+  // why it does not block; any other decision object falls through as invalid JSON, matching Codex's deny_unknown_fields.
+  const useDecisionObject = hsoDecision !== null
+    && (isPermReq || (hso?.permissionDecision === undefined && obj.permissionDecision === undefined
+      && typeof hsoDecision.behavior === "string" && hsoDecision.behavior.toLowerCase() === "deny"));
   const reason = asNonEmptyString(hso?.permissionDecisionReason)
+    ?? (useDecisionObject ? asNonEmptyString(hsoDecision?.message) : undefined)
     ?? asNonEmptyString(obj.permissionDecisionReason)
     ?? asNonEmptyString(obj.stopReason)
     ?? asNonEmptyString(obj.reason);
@@ -2773,50 +2822,102 @@ function parseClaudeFamilyJson(
     };
   }
 
-  const rawPermVal = hso?.permissionDecision !== undefined
-    ? hso.permissionDecision
-    : obj.permissionDecision !== undefined
-      ? obj.permissionDecision
-      : hso?.decision !== undefined
-        ? hso.decision
-        : obj.decision;
-  if (rawPermVal !== undefined && typeof rawPermVal !== "string") {
+  const rawPermVal = useDecisionObject
+    ? hsoDecision.behavior
+    : hso?.permissionDecision !== undefined
+      ? hso.permissionDecision
+      : obj.permissionDecision !== undefined
+        ? obj.permissionDecision
+        : hso?.decision !== undefined && !(isPermReq && hso.decision === null && hso.hookEventName === "PermissionRequest")
+          ? hso.decision
+          : obj.decision;
+  if ((useDecisionObject || rawPermVal !== undefined) && typeof rawPermVal !== "string") {
+    const field = useDecisionObject ? "decision.behavior" : "permissionDecision/decision";
     return {
       ...base,
       kind: "invalid-json",
       blocksAction: base.failPolicy === "fail-closed",
       parsedJson: obj,
-      parseError: "Hook permissionDecision/decision must be a string",
-      reason: "Hook permissionDecision/decision must be a string.",
+      parseError: `Hook ${field} must be a string`,
+      reason: `Hook ${field} must be a string.`,
     };
   }
   const rawPerm = typeof rawPermVal === "string" ? rawPermVal.toLowerCase() : undefined;
+  const validPerms = useDecisionObject
+    ? ["allow", "deny"]
+    : ["allow", "approve", "deny", "block", "ask", "force_ask", "defer"];
 
-  if (rawPerm !== undefined && !["allow", "approve", "deny", "block", "ask", "force_ask", "defer"].includes(rawPerm)) {
+  if (rawPerm !== undefined && !validPerms.includes(rawPerm)) {
+    const field = useDecisionObject ? "decision.behavior" : "decision";
     return {
       ...base,
       kind: "invalid-json",
       blocksAction: base.failPolicy === "fail-closed",
       parsedJson: obj,
-      parseError: `Unrecognized decision "${rawPerm}"`,
-      reason: `Unrecognized hook decision "${rawPerm}".`,
+      parseError: `Unrecognized ${field} "${rawPerm}"`,
+      reason: `Unrecognized hook ${field} "${rawPerm}".`,
     };
   }
 
   if (rawPerm === "deny" || rawPerm === "block") {
     return { ...base, kind: "deny", blocksAction: true, reason: reason ?? "Denied by hook.", parsedJson: obj };
   }
+  if (useDecisionObject && rawPerm === "allow") {
+    // Claude Code and Codex both require hookEventName on hookSpecificOutput before honoring a PermissionRequest allow.
+    if (hso?.hookEventName !== "PermissionRequest") {
+      return {
+        ...base,
+        kind: "invalid-json",
+        blocksAction: base.failPolicy === "fail-closed",
+        parsedJson: obj,
+        parseError: 'PermissionRequest hookSpecificOutput requires hookEventName "PermissionRequest"',
+        reason: 'PermissionRequest hookSpecificOutput requires hookEventName: "PermissionRequest".',
+      };
+    }
+    // Codex PermissionRequest rejects reserved decision fields and unsupported universal/decision fields as a failed hook.
+    if (base.dialect === "codex") {
+      const unsupported = hsoDecision.updatedInput != null
+        ? "updatedInput"
+        : hsoDecision.updatedPermissions != null
+          ? "updatedPermissions"
+          : hsoDecision.interrupt === true
+            ? "interrupt: true"
+            : obj.stopReason != null
+              ? "stopReason"
+              : obj.suppressOutput === true
+                ? "suppressOutput"
+                : hso?.permissionDecision != null || obj.permissionDecision != null
+                  ? "permissionDecision"
+                  : obj.decision != null
+                    ? "decision"
+                    : null;
+      if (unsupported) {
+        return {
+          ...base,
+          kind: "invalid-json",
+          blocksAction: base.failPolicy === "fail-closed",
+          parsedJson: obj,
+          parseError: `Codex PermissionRequest does not support ${unsupported}`,
+          reason: `Codex PermissionRequest hooks do not support ${unsupported}; Codex treats this output as a failed hook.`,
+        };
+      }
+    }
+  }
   if (rawPerm === "ask" || rawPerm === "force_ask" || rawPerm === "defer") {
     return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Hook requested confirmation.", parsedJson: obj };
   }
 
-  const updatedInput = hso?.updatedInput !== undefined && hso.updatedInput !== null
-    ? hso.updatedInput
-    : obj.updatedInput !== undefined && obj.updatedInput !== null
-      ? obj.updatedInput
-      : obj.updated_input !== undefined && obj.updated_input !== null
-        ? obj.updated_input
-        : undefined;
+  const updatedInput = useDecisionObject
+    ? (base.dialect === "claude" && hsoDecision.updatedInput !== undefined && hsoDecision.updatedInput !== null
+        ? hsoDecision.updatedInput
+        : undefined)
+    : hso?.updatedInput !== undefined && hso.updatedInput !== null
+      ? hso.updatedInput
+      : obj.updatedInput !== undefined && obj.updatedInput !== null
+        ? obj.updatedInput
+        : obj.updated_input !== undefined && obj.updated_input !== null
+          ? obj.updated_input
+          : undefined;
   if (updatedInput !== undefined) {
     return {
       ...base,

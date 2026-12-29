@@ -8,6 +8,8 @@ type BlockingAnswer =
   | "permissionDecision: deny"
   | "permissionDecision: block"
   | "permission: deny"
+  | "decision.behavior: deny"
+  | "behavior: deny"
   | "decision: block"
   | "decision: deny"
   | "decision: continue"
@@ -26,9 +28,11 @@ type BlockingAnswer =
   | "permissionDecision: deny without a reason"
   | "permissionDecision: deny without a matching hookEventName"
   | "permissionDecision: deny outside hookSpecificOutput"
+  | "decision.behavior: deny without a matching hookEventName"
   | "decision: block without a reason"
   | "a denial sent with an unsupported decision"
   | "a denial sent with continue: false, stopReason, suppressOutput or updatedInput"
+  | "a denial sent with continue: false, stopReason, suppressOutput, updatedInput, updatedPermissions or interrupt"
   | "a denial sent with suppressOutput or updatedMCPToolOutput"
   | "this decision";
 
@@ -61,7 +65,7 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
     ["Stop SubagentStop TeammateIdle", "exit code 2", "decision: block", ENDS_TURN],
     ["TaskCompleted", "exit code 2", "decision: block"],
     ["WorktreeCreate WorktreeRemove", "exit code 2", ...FAILED],
-    ["PermissionRequest", ...FAILED],
+    ["PermissionRequest", "decision.behavior: deny", ...FAILED],
     ["PostToolUse PostToolUseFailure PermissionDenied StopFailure Interrupt Notification SubagentStart SessionStart Setup SessionEnd"],
     ["CwdChanged DirectoryAdded FileChanged PostCompact PostModelSwitch InstructionsLoaded MessageDisplay"],
   ],
@@ -87,7 +91,7 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
     ["PreToolUse", "exit code 2", "permissionDecision: deny", "decision: block", ...CODEX_FAILED],
     ["UserPromptSubmit", "exit code 2", "decision: block", "continue: false", ...CODEX_FAILED],
     ["Stop SubagentStop", "exit code 2", "decision: block", ENDS_TURN, ...CODEX_FAILED],
-    ["PermissionRequest", "exit code 2", ...CODEX_FAILED],
+    ["PermissionRequest", "exit code 2", "decision.behavior: deny", ...CODEX_FAILED],
     ["PreCompact SessionStart", "continue: false", ...CODEX_FAILED],
     ["SubagentStart", ...CODEX_FAILED],
     ["PostToolUse", AFTER_TOOL, "exit code 2", "decision: block", "continue: false", ...CODEX_FAILED],
@@ -105,7 +109,7 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
   // a timeout, a failed HTTP request and output that is not JSON all let it through. Stop is agentStop's VS Code name.
   copilot: [
     ["preToolUse", "exit code 2", "permissionDecision: deny", "a failed hook"],
-    ["permissionRequest", "exit code 2"],
+    ["permissionRequest", "exit code 2", "behavior: deny"],
     ["agentStop Stop subagentStop", "decision: block"],
     ["postToolUse postToolUseFailure userPromptSubmitted userPromptTransformed sessionStart sessionEnd errorOccurred notification preCompact subagentStart"],
   ],
@@ -139,6 +143,7 @@ function jsonObject(text: string): Record<string, unknown> | null {
 function codexRefuses(event: string, rule: Documented[], json: Record<string, unknown>, nested: Record<string, unknown>): boolean {
   const decisions: unknown[] = [null, undefined, ...(rule.includes("decision: block") ? ["block"] : []), ...(event === "PreToolUse" ? ["approve"] : [])];
   return !decisions.includes(json.decision) || (event !== "PreToolUse" && nested.permissionDecision != null)
+    || (event !== "PermissionRequest" && nested.decision != null)
     || json.permissionDecision != null || json.permission != null || json.terminationBehavior != null;
 }
 
@@ -146,6 +151,7 @@ function codexRefuses(event: string, rule: Documented[], json: Record<string, un
 function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: Record<string, unknown>): BlockingAnswer[] {
   const answers: BlockingAnswer[] = [];
   const nested = isRecord(json.hookSpecificOutput) ? json.hookSpecificOutput : {};
+  const nestedDecision = isRecord(nested.decision) ? nested.decision : null;
   const permission = dialect === "copilot" ? json : nested;
   // Codex refuses a denial without a reason. Copilot documents the reason as required.
   const explained = (reason: unknown) => (dialect !== "codex" && dialect !== "copilot") || (typeof reason === "string" && reason.trim() !== "");
@@ -157,6 +163,10 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
       : named ? "permissionDecision: deny" : "permissionDecision: deny without a matching hookEventName");
   } else if (json.permissionDecision === "deny") answers.push("permissionDecision: deny outside hookSpecificOutput");
   if (nested.permissionDecision === "block") answers.push("permissionDecision: block");
+  if (nestedDecision?.behavior === "deny") {
+    answers.push(named ? "decision.behavior: deny" : "decision.behavior: deny without a matching hookEventName");
+  }
+  if (dialect === "copilot" && json.behavior === "deny") answers.push("behavior: deny");
   if (json.permission === "deny") answers.push("permission: deny");
   // The nested permissionDecision wins over a top-level decision wherever an agent accepts both.
   if (nested.permissionDecision === undefined || !rule.includes("permissionDecision: deny")) {
@@ -169,6 +179,10 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
     // Codex fails a hook that sends one of these, and goes on as if it had not answered.
     if (event === "PreToolUse" && (json.continue === false || json.stopReason != null || json.suppressOutput === true || nested.updatedInput != null)) {
       return ["a denial sent with continue: false, stopReason, suppressOutput or updatedInput"];
+    }
+    if (event === "PermissionRequest" && (json.continue === false || json.stopReason != null || json.suppressOutput === true
+      || nestedDecision?.updatedInput != null || nestedDecision?.updatedPermissions != null || nestedDecision?.interrupt === true)) {
+      return ["a denial sent with continue: false, stopReason, suppressOutput, updatedInput, updatedPermissions or interrupt"];
     }
     if (event === "PostToolUse" && json.continue !== false && (json.suppressOutput === true || nested.updatedMCPToolOutput != null)) {
       return ["a denial sent with suppressOutput or updatedMCPToolOutput"];
@@ -211,7 +225,10 @@ function failsOnDenial({ dialect, event, exitCode, failClosed }: HookOutcome, ru
   if (!failClosed) return false;
   // Codex refuses every denial that an event does not take, but a subagent's start accepts continue: false and ignores it.
   if (dialect === "codex") return event !== "SubagentStart" || answers[0] !== "continue: false";
-  return dialect === "claude" && answers.includes("permissionDecision: deny without a matching hookEventName");
+  return dialect === "claude" && (
+    answers.includes("permissionDecision: deny without a matching hookEventName")
+    || answers.includes("decision.behavior: deny without a matching hookEventName")
+  );
 }
 
 function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parsedJson }: HookVerdict): BlockingAnswer[] {
