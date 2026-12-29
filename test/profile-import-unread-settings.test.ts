@@ -572,12 +572,12 @@ test("two plugins in one pack, portable mcp.json, embedded skill hooks, missing 
   reopenPortDst();
   assert.deepEqual(
     labelsOf(portPreviewLocal, portPreviewLocal.partDifferences[0].missingLocally),
-    ["hook on PreToolUse matching Write", "MCP server src-srv"],
+    ["MCP server src-srv", "hook on PreToolUse matching Write"],
     "missing hook and missing .mcp.json server stay missing when only portable plugin.json is closed",
   );
   assert.deepEqual(
     labelsOf(portPreviewLocal, portPreviewLocal.partDifferences[0].extraLocally),
-    ["hook on PreToolUse matching Edit", "MCP server dst-srv"],
+    ["MCP server dst-srv", "hook on PreToolUse matching Edit"],
     "extra hook and extra .mcp.json server stay extra when only portable plugin.json is closed",
   );
   assert.deepEqual(
@@ -590,12 +590,12 @@ test("two plugins in one pack, portable mcp.json, embedded skill hooks, missing 
   const portPreviewRemote = previewPortableProfileImport(dstPort.home, partialPort.json);
   assert.deepEqual(
     labelsOf(portPreviewRemote, portPreviewRemote.partDifferences[0].missingLocally),
-    ["hook on PreToolUse matching Write", "MCP server src-srv"],
+    ["MCP server src-srv", "hook on PreToolUse matching Write"],
     "missing hook and missing .mcp.json server stay missing when exporting portable plugin.json is closed",
   );
   assert.deepEqual(
     labelsOf(portPreviewRemote, portPreviewRemote.partDifferences[0].extraLocally),
-    ["hook on PreToolUse matching Edit", "MCP server dst-srv"],
+    ["MCP server dst-srv", "hook on PreToolUse matching Edit"],
     "extra hook and extra .mcp.json server stay extra when exporting portable plugin.json is closed",
   );
   assert.deepEqual(
@@ -666,7 +666,7 @@ test("a part listed only because an earlier manifest could not be read is not co
   const make = (prefix: string, matcher: string) => makePackHome(t, prefix, "two-agents", files(matcher), ["skills/sql-tuning"], daily("two-agents"));
   const [src, same, changed] = [make("packdeck-agents-src-", "Write"), make("packdeck-agents-same-", "Write"), make("packdeck-agents-dst-", "Edit")];
   const closed = [".claude-plugin/plugin.json"];
-  const blamed = (who: string) => ["hook on PreToolUse matching Read", "MCP server notes"].map((label) => `${label}: ${who} could not read .claude-plugin/plugin.json`);
+  const blamed = (who: string) => ["MCP server notes", "hook on PreToolUse matching Read"].map((label) => `${label}: ${who} could not read .claude-plugin/plugin.json`);
   for (const [side, who] of [["this", "this computer"], ["exporting", "the exporting computer"]] as const) {
     assert.deepEqual(differences(previewWith(src, same, side, closed), same), { missing: [], extra: [], notCompared: blamed(who) }, `identical copies, closed on ${who}`);
   }
