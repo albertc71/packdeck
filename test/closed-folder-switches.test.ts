@@ -1078,7 +1078,7 @@ test("packdeck hooks off and agents off with several ids switch none while one o
   const [lint, format] = ["npm run lint", "npm run format"].map((command) => hooks.find((hook) => hook.command === command)!.id);
   const at = path.join(home, ".claude");
   const before = filesOf(home);
-  const refused = (ids: string[], folder: string, harness?: string) => ({ status: 1, stdout: "", stderr: `${ids.map((id) => `${id} cannot be switched${harness ? ` for ${harness}` : ""}: Packdeck could not open ${folder} (EACCES)`).join("; ")}; nothing was switched` });
+  const refused = (ids: readonly string[], folder: string, harness?: string) => ({ status: 1, stdout: "", stderr: `${ids.map((id) => `${id} cannot be switched${harness ? ` for ${harness}` : ""}: Packdeck could not open ${folder} (EACCES)`).join("; ")}; nothing was switched` });
   closed([at], () => {
     for (const [line, id, other] of [["hooks", lint, format], ["agents", REVIEWER, PLANNER]]) {
       assert.deepEqual(packdeck(home, line, "off", other, id), refused([id], at), line);
@@ -1088,12 +1088,16 @@ test("packdeck hooks off and agents off with several ids switch none while one o
   // which of those in ~/.agents.
   const [grok, check] = [path.join(home, ".grok"), hooks.find((hook) => hook.command === "npm run check-command")!.id];
   closed([grok], () => {
-    assert.deepEqual(packdeck(home, "agents", "off", "agents:agent:agents/researcher.md", REVIEWER, PLANNER, "--harness", "grok"), refused([REVIEWER, PLANNER], grok, "grok"), "agents");
-    const grokHooks = packdeck(home, "hooks", "off", check, lint, format, "--harness", "grok");
-    assert.equal(grokHooks.status, 1);
-    assert.equal(grokHooks.stdout, "");
-    assert.ok(grokHooks.stderr.includes(`hook ${check} comes from `) && grokHooks.stderr.includes("cannot be switched for grok alone"), grokHooks.stderr);
-    assert.ok(grokHooks.stderr.endsWith(`; ${refused([lint, format], grok, "grok").stderr}`), grokHooks.stderr);
+    for (const [line, kind, shared, ids] of [
+      ["agents", "agent", "agents:agent:agents/researcher.md", [REVIEWER, PLANNER]],
+      ["hooks", "hook", check, [lint, format]],
+    ] as const) {
+      const { status, stdout, stderr } = packdeck(home, line, "off", shared, ...ids, "--harness", "grok");
+      assert.equal(status, 1);
+      assert.equal(stdout, "");
+      assert.ok(stderr.startsWith(`${kind} ${shared} comes from `), stderr);
+      assert.ok(stderr.endsWith(`cannot be switched for grok alone; ${refused(ids, grok, "grok").stderr}`), stderr);
+    }
   });
   assert.deepEqual(filesOf(home), before);
   closed([at], () => {
