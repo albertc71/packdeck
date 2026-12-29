@@ -3,10 +3,10 @@ import path from "node:path";
 import { whileShowing } from "./closed-folders.ts";
 import { computeLoadout, entryTextFile, type AgentLoadout, type LoadoutEntry, type LoadoutWarning } from "./loadout.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { auditSettingsReader, readCodexSkillDescriptions } from "./harness-state.ts";
+import { auditSettingsReader, CODEX_DESCRIPTION_CHARS, codexPluginSkillFile } from "./harness-state.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { createMcpAuditContext, redactMcpArgs, redactMcpUrl, scanMcpServers, type McpAuditContext } from "./mcp.ts";
-import { packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { packFilesRoot } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
 import { packageRunnersAllowed } from "./store.ts";
 import type { HarnessId, Homes, McpServerRecord } from "./types.ts";
@@ -14,7 +14,7 @@ import type { HarnessId, Homes, McpServerRecord } from "./types.ts";
 // Codex's 32 KiB project_doc_max_bytes limits instruction files, not the skill catalog.
 const SKILL_LISTING_LIMITS: Partial<Record<HarnessId, { perSkillChars: number; budgetPercent: number }>> = {
   claude: { perSkillChars: 1536, budgetPercent: 1 },
-  codex: { perSkillChars: 1024, budgetPercent: 2 },
+  codex: { perSkillChars: CODEX_DESCRIPTION_CHARS, budgetPercent: 2 },
 };
 const DEFAULT_CLAUDE_WINDOW_TOKENS = 200_000;
 const DEFAULT_CODEX_BUDGET_CHARS = 8000;
@@ -184,22 +184,8 @@ function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillF
     .sort((a, b) => a.display.localeCompare(b.display) || a.rootId.localeCompare(b.rootId));
 }
 
-// Only the path length counts. Packdeck publishes every Codex plugin version as 0.0.0-h and twelve hex digits.
-const CODEX_PLUGIN_VERSION = "0.0.0-h000000000000";
-
-function codexListedLocation(
-  entry: Pick<LoadoutEntry, "scope" | "profileName" | "sourcePath" | "name">,
-  homes: Pick<Homes, "codex">,
-  home: string,
-): string {
-  if (entry.scope === "profile" && entry.profileName) {
-    const slug = pluginSlug(entry.profileName);
-    const folderName = skillLinkName(entry.name);
-    const scoped = path.join(home, "generated", "marketplace", "plugins", slug, "codex-skills", folderName, "SKILL.md");
-    const subfolder = fs.existsSync(scoped) ? "codex-skills" : "skills";
-    return path.join(homes.codex, "plugins", "cache", "packdeck", slug, CODEX_PLUGIN_VERSION, subfolder, folderName, "SKILL.md");
-  }
-  return path.join(entry.sourcePath, "SKILL.md");
+function codexListedLocation(entry: LoadoutEntry, homes: Homes, home: string): string {
+  return entry.profileName === undefined ? path.join(entry.sourcePath, "SKILL.md") : codexPluginSkillFile(homes, home, entry.profileName, entry.name);
 }
 
 function findClipping(
@@ -207,14 +193,12 @@ function findClipping(
   homes: Homes,
   home: string,
   contextWindowTokens: number | undefined,
-  codexShowsDescriptions: boolean,
 ): { clipped: ClippedDescription[]; budgets: ListingBudget[] } {
   const clipped: ClippedDescription[] = [];
   const budgets: ListingBudget[] = [];
   for (const agent of agents) {
     const limits = SKILL_LISTING_LIMITS[agent.harness];
     if (!limits || !agent.folderFound || agent.paused) continue;
-    const omitDescriptions = agent.harness === "codex" && !codexShowsDescriptions;
     let total = 0;
     const sizes: Array<{ skill: string; chars: number }> = [];
     for (const entry of skillEntries(agent)) {
@@ -223,7 +207,7 @@ function findClipping(
       if (text === null) continue;
       const locationChars = agent.harness === "codex" ? charLength(codexListedLocation(entry, homes, home)) : 0;
       let descriptionChars = 0;
-      if (!omitDescriptions) {
+      if (!agent.descriptionsOmitted) {
         const matter = readFrontMatter(text);
         const disabled = matter.fields.get("disable-model-invocation");
         if (agent.harness === "claude" && disabled && !disabled.text && disabled.value === "true") continue;
@@ -249,7 +233,7 @@ function findClipping(
         ? "Codex fallback when the context window is unknown"
         : `${limits.budgetPercent}% of ${contextWindowTokens === undefined ? "an assumed" : "a"} ${tokens}-token window at about ${CHARS_PER_TOKEN} characters per token`;
       const codexDetail = agent.harness === "codex"
-        ? (omitDescriptions ? "; names and locations only" : "; descriptions enabled in Codex config.toml")
+        ? (agent.descriptionsOmitted ? "; names and locations only" : "; descriptions enabled in Codex config.toml")
         : "";
       budgets.push({
         harness: agent.harness,
@@ -394,20 +378,14 @@ export function computeBlindSpots(homes: Homes, home: string, options: BlindSpot
 }
 
 function audit(homes: Homes, home: string, options: BlindSpotOptions): BlindSpotAudit {
-  const readSettings = auditSettingsReader(homes);
-  const loadout = computeLoadout(homes, home, { workspaceDir: options.workspaceDir, readSettings });
-  const mcp = createMcpAuditContext(homes, home, readSettings);
+  const loadout = computeLoadout(homes, home, { workspaceDir: options.workspaceDir });
+  const mcp = createMcpAuditContext(homes, home, auditSettingsReader(homes));
   const skippedFolders = findSkippedFolders(loadout.agents, homes);
-  const codexAgent = loadout.agents.find((agent) => agent.harness === "codex");
-  const codexSetting = codexAgent && codexAgent.folderFound && !codexAgent.paused
-    ? readCodexSkillDescriptions(homes.codex)
-    : { showDescriptions: false };
   const warnings = [...loadout.warnings];
-  if (codexSetting.warning) warnings.push({ ...codexSetting.warning, scope: "user" });
   const records = scanMcpServers(homes, home, mcp, (file) => {
-    if (codexSetting.warning?.path !== file) warnings.push({ path: file, scope: "user", message: "Could not parse tool server settings" });
+    if (!warnings.some((warning) => warning.path === file)) warnings.push({ path: file, scope: "user", message: "Could not parse tool server settings" });
   });
-  const { clipped, budgets } = findClipping(loadout.agents, homes, home, options.contextWindowTokens, codexSetting.showDescriptions);
+  const { clipped, budgets } = findClipping(loadout.agents, homes, home, options.contextWindowTokens);
   const bundledSkills = findBundled(home, mcp);
   const competingServers = findCompeting(loadout.agents, records);
   return {

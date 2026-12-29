@@ -14,6 +14,7 @@ import { defaultHomes, packFilesRoot } from "../src/paths.ts";
 import { packParts } from "../src/plugin-parts.ts";
 import { loadPacks } from "../src/store.ts";
 import type { HarnessId, Homes } from "../src/types.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -231,6 +232,8 @@ function makeFixture(t: test.TestContext) {
   return { tmp, packdeck, homes, workspace, engine, addedAlpha, alphaHook };
 }
 
+// Intent: commit 9ec4b74 — Loadout is a read-only view of what each agent loads. It follows the rules a profile switch applies,
+// keeps prompt and config-only bytes apart, redacts secrets and previews one profile's switch.
 test("loadout matches apply/dedupe rules, redacts secrets including URL paths, moves hooks on profile flip, and never writes", (t) => {
   const { tmp, packdeck, homes, workspace, engine } = makeFixture(t);
   const before = treeDigest(tmp);
@@ -355,6 +358,8 @@ test("loadout matches apply/dedupe rules, redacts secrets including URL paths, m
   assert.equal(treeDigest(tmp), before, "packdeck.loadout IPC must never modify any file");
 });
 
+// Intent: commit 9ec4b74 — packdeck loadout takes --workspace, --agent and --json, names a project setting it cannot read and
+// changes no file.
 test("loadout reports malformed workspace config warnings, handles missing path, and filters CLI --json with --agent", (t) => {
   const { tmp, packdeck, homes, workspace } = makeFixture(t);
   writeFile(path.join(workspace, ".cursor", "mcp.json"), "{ invalid json");
@@ -369,7 +374,7 @@ test("loadout reports malformed workspace config warnings, handles missing path,
   assert.ok(missingReport.warnings.some((w) => w.scope === "workspace" && /does not exist/i.test(w.message)));
 
   const cliEnv: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...stripAgentEnv(),
     HOME: tmp,
     USERPROFILE: tmp,
     PACKDECK_HOME: packdeck,
@@ -413,6 +418,7 @@ test("loadout reports malformed workspace config warnings, handles missing path,
   assert.equal(estimateTokens(5), 2);
 });
 
+// Intent: commit 9ec4b74 — a part a profile holds twice is claimed once, as in the plugin a switch writes.
 test("loadout deduplicates duplicate skill folders, servers, commands, and subagents within a single profile", (t) => {
   const { tmp, packdeck, homes, engine } = makeFixture(t);
   const packOne = path.join(tmp, "dup-one");
@@ -502,6 +508,77 @@ test("loadout lists a profile's skills for each agent as the switches leave them
   assert.equal(skill("grok", "code-review", "Daily"), "Switched off in the agent's own settings");
 });
 
+// Intent: PACK-1063 — Loadout overstated Codex, which lists a skill by name and location and adds its description only when
+// the person's Codex settings turn that on. A command of a profile reaches Codex as a skill too, and every skill of a profile
+// is listed at Codex's own copy of the profile's plugin, with the plugin's name before its own. README.md gives the cap of
+// 1,024 characters.
+test("loadout counts what Codex lists for a skill from its own folder, a project and a profile, and a switch changes the total as previewed", (t) => {
+  const root = scratchFolder(t, "packdeck-loadout-codex-");
+  const homes = defaultHomes(root);
+  for (const home of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(home, { recursive: true });
+  const workspace = path.join(root, "project");
+  const kit = path.join(root, "release-kit");
+  const long = "Résumé export ".repeat(80).trimEnd();
+  const described: Record<string, string> = {
+    review: "Reviews a pull request for regressions",
+    "export-check": Array.from(long).slice(0, 1024).join(""),
+    changelog: "Drafts release notes from merged pull requests",
+    notes: "Keeps the notes of a release",
+    "ops-verify": "Checks the published manifest",
+  };
+  writeSkill(path.join(homes.codex, "skills", "review"), "review", described.review);
+  writeSkill(path.join(workspace, ".agents", "skills", "export-check"), "export-check", long);
+  writeFile(path.join(kit, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "release-kit", version: "1.0.0" }));
+  writeSkill(path.join(kit, "skills", "changelog"), "changelog", described.changelog);
+  // Claude Code has this one already, so the plugin holds a copy for each other agent.
+  for (const folder of [kit, homes.claude]) writeSkill(path.join(folder, "skills", "notes"), "notes", described.notes);
+  writeFile(path.join(kit, "commands", "ops", "verify.md"), `---\ndescription: ${described["ops-verify"]}\nmodel: sonnet\n---\n\nCompare the files.\n`);
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.createProfile("Release");
+  engine.addToProfile("Release", engine.add(kit, []).id);
+  engine.on("Release");
+  const manifest = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-release", ".codex-plugin", "plugin.json");
+  const { version } = JSON.parse(fs.readFileSync(manifest, "utf8")) as { version: string };
+  const cached = (...rel: string[]) => path.join(homes.codex, "plugins", "cache", "packdeck", "pd-release", version, ...rel, "SKILL.md");
+  const own: Array<[string, string]> = [
+    ["review", path.join(homes.codex, "skills", "review", "SKILL.md")],
+    ["export-check", path.join(workspace, ".agents", "skills", "export-check", "SKILL.md")],
+  ];
+  const profile: Array<[string, string]> = [
+    ["pd-release:changelog", cached("skills", "changelog")],
+    ["pd-release:notes", cached("codex-skills", "notes")],
+    ["pd-release:ops-verify", cached("command-skills", "ops-verify")],
+  ];
+
+  for (const shown of [false, true]) {
+    if (shown) fs.appendFileSync(path.join(homes.codex, "config.toml"), "\n[features]\nomit_skill_descriptions = false\n");
+    const bytes = (skills: Array<[string, string]>) => skills.map(([name, file]) => Buffer.byteLength(name + file + (shown ? described[name.replace("pd-release:", "")] : "")));
+    const sum = (sizes: number[]) => sizes.reduce((total, size) => total + size, 0);
+    const tokens = (sizes: number[]) => sum(sizes.map((size) => Math.ceil(size / 4)));
+    for (const on of [true, false]) {
+      if (on) engine.on("Release");
+      else engine.off("Release");
+      const report = computeLoadout(homes, homes.packdeck, { workspaceDir: workspace });
+      const codex = report.agents.find((agent) => agent.harness === "codex")!;
+      const listed = bytes([...own, ...(on ? profile : [])]);
+      const [{ deltaDescriptionBytes, deltaDescriptionTokens }] = codex.profileImpacts;
+      assert.deepEqual(
+        { bytes: codex.totals.descriptionBytes, tokens: codex.totals.descriptionTokens, deltaDescriptionBytes, deltaDescriptionTokens },
+        {
+          bytes: sum(listed),
+          tokens: tokens(listed),
+          deltaDescriptionBytes: (on ? -1 : 1) * sum(bytes(profile)),
+          deltaDescriptionTokens: (on ? -1 : 1) * tokens(bytes(profile)),
+        },
+        `descriptions ${shown ? "shown" : "omitted"}, profile ${on ? "on" : "off"}`,
+      );
+      assert.equal(formatLoadoutText(report, "codex").includes("names and locations only"), !shown);
+    }
+  }
+});
+
+// Intent: README.md — Loadout is hidden until the person enables it under Settings → Display → Loadout view.
 test("loadoutView setting defaults off, persists on, and clears back to omitted default", (t) => {
   const { packdeck, engine } = makeFixture(t);
   const requests = createPanelRequests(engine);
