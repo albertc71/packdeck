@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { withPluginWrites } from "../src/plugin-writes.ts";
+import { filesInLostFolders, foldersAwaitingCleanup, withPluginWrites } from "../src/plugin-writes.ts";
 import { settingsAclOps } from "../src/settings-access.ts";
 import { atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
 import { stripAgentEnv } from "./agent-env.ts";
@@ -176,11 +176,11 @@ for (const [route, points] of Object.entries(interruptionPoints)) for (const ste
       const { renameSync } = fs;
       const hooks = [
         t.mock.method(settingsAclOps, "ensurePrivateStaging", (...args: Parameters<typeof ensurePrivateStaging>) => {
-          if (args[0] === file && step === (isBackup(args[1]) ? "backup empty" : "replacement empty")) emptyAt(args[1]);
+          if (args[0] === file && path.dirname(args[1]) === folder && step === (isBackup(args[1]) ? "backup empty" : "replacement empty")) emptyAt(args[1]);
           ensurePrivateStaging(...args);
         }),
         t.mock.method(settingsAclOps, "applyAcl", (...args: Parameters<typeof applyAcl>) => {
-          if (args[0] === file && step === (isBackup(args[1]) ? "backup access" : "replacement access")) emptyAt(args[1]);
+          if (args[0] === file && path.dirname(args[1]) === folder && step === (isBackup(args[1]) ? "backup access" : "replacement access")) emptyAt(args[1]);
           applyAcl(...args);
         }),
         t.mock.method(fs, "renameSync", (...args: Parameters<typeof renameSync>) => {
@@ -191,7 +191,10 @@ for (const [route, points] of Object.entries(interruptionPoints)) for (const ste
       const disposal = step === "dispose" ? atCommittedBackup(t, home, folder, emptyAt) : undefined;
       try {
         if (step === "dispose") switchOn(engine);
-        else assert.throws(() => switchOn(engine), label);
+        else assert.throws(() => switchOn(engine), (error: unknown) => {
+          if (error instanceof assert.AssertionError) throw error;
+          return true;
+        }, label);
       } finally {
         disposal?.mock.restore();
         for (const hook of hooks) hook.mock.restore();
@@ -257,6 +260,94 @@ for (const phase of ["commit", "rollback"]) for (const firstBack of ["settings",
   assert.equal(fs.existsSync(path.join(home, ".plugin-waiting.json")), false);
 });
 
+test("rollback refuses a same-name backup substitution in a folder that reopened", (t) => {
+  const { home, folder, file, open, emptyFolder } = setup(t);
+  let putBack: ReturnType<typeof emptyFolder> | undefined;
+  const { renameSync } = fs;
+  const hook = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    renameSync(from, to);
+    if (to === file && !putBack) {
+      putBack = emptyFolder();
+      throw new Error("settings left after publication");
+    }
+  });
+  try { assert.throws(() => switchSet(open()), /settings left after publication/); }
+  finally { hook.mock.restore(); }
+  assert.ok(putBack);
+  assert.deepEqual(filesInLostFolders(home), [file]);
+  putBack();
+  const backupName = fs.readdirSync(folder).find(isBackupName);
+  assert.ok(backupName);
+  const backup = path.join(folder, backupName);
+  const saved = `${backup}.actual`;
+  const lookalike = `${backup}.other`;
+  renameSync(backup, saved);
+  fs.copyFileSync(saved, backup, fs.constants.COPYFILE_EXCL);
+  const installed = fs.readFileSync(file, "utf8");
+  assert.notEqual(installed, original);
+  assert.deepEqual(filesInLostFolders(home), []);
+  assert.throws(() => open().on("Daily"), (error: Error) => /recovery copy.+missing or changed/.test(error.message) && error.message.includes(backup));
+  assert.equal(fs.readFileSync(file, "utf8"), installed);
+  assert.equal(fs.readFileSync(backup, "utf8"), original);
+  renameSync(backup, lookalike);
+  renameSync(saved, backup);
+  open().restore();
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.equal(fs.readFileSync(lookalike, "utf8"), original);
+  assert.equal(fs.existsSync(backup), false);
+});
+
+test("a settings copy changed by hand stops recovery only until it is moved aside", (t) => {
+  const { home, folder, file, open } = setup(t);
+  const { unlinkSync } = fs;
+  const { applyAcl } = settingsAclOps;
+  let copy: string | undefined;
+  const edited = '{"theme":"mine"}\n';
+  const update = t.mock.method(settingsAclOps, "applyAcl", (...args: Parameters<typeof applyAcl>) => {
+    applyAcl(...args);
+    if (args[0] === file && path.basename(args[1]).endsWith(".tmp")) {
+      copy = args[1];
+      fs.writeFileSync(copy, edited);
+      throw new Error("stopped after the edit");
+    }
+  });
+  const unlink = t.mock.method(fs, "unlinkSync", (place: fs.PathLike) => {
+    if (place === copy) throw new Error("cannot unlink during this stop");
+    unlinkSync(place);
+  });
+  try { assert.throws(() => switchSet(open()), /stopped after the edit/); }
+  finally { update.mock.restore(); unlink.mock.restore(); }
+  assert.ok(copy);
+  assert.throws(() => withWriteLock(home, () => {}), (error: Error) => error.message.includes(copy!));
+  assert.equal(fs.readFileSync(copy, "utf8"), edited);
+  const aside = path.join(folder, "my-edited-copy");
+  fs.renameSync(copy, aside);
+  withWriteLock(home, () => {});
+  assert.equal(fs.existsSync(path.join(home, ".plugin-waiting.json")), false);
+  assert.equal(fs.existsSync(path.join(home, ".plugin-write.json")), false);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.equal(fs.readFileSync(aside, "utf8"), edited);
+});
+
+test("an already unlinked backup does not make an open folder read as inaccessible", (t) => {
+  const { home, folder, open } = setup(t);
+  const { unlinkSync } = fs;
+  let removed = false;
+  const hook = t.mock.method(fs, "unlinkSync", (place: fs.PathLike) => {
+    unlinkSync(place);
+    if (path.dirname(String(place)) === folder && isBackupName(path.basename(String(place)))) {
+      removed = true;
+      throw Object.assign(new Error("stopped after unlink"), { code: "EIO" });
+    }
+  });
+  try { switchSet(open()); } finally { hook.mock.restore(); }
+  assert.equal(removed, true);
+  withWriteLock(home, () => {});
+  assert.deepEqual(foldersAwaitingCleanup(home), []);
+  assert.equal(fs.readdirSync(folder).some(isBackupName), false);
+  assert.doesNotMatch(switchSet(open()).effects.join("\n"), /could not open.+remove its recovery copies/);
+});
+
 for (const replaced of ["replacement", "backup"]) test(`a different inode at the private ${replaced} name is never adopted`, (t) => {
   const { root, file, open } = setup(t);
   const { applyAcl } = settingsAclOps;
@@ -282,6 +373,54 @@ for (const replaced of ["replacement", "backup"]) test(`a different inode at the
   assert.equal(fs.existsSync(occupied), false);
   assert.equal(fs.existsSync(other), true);
 });
+
+for (const copyKind of ["direct replacement", "change-set replacement", "change-set backup"]) for (const reowned of [false, true]) {
+  test(`${copyKind} recovery checks the preserved owner (later ownership change: ${reowned})`, { skip: process.platform !== "linux" }, (t) => {
+    const { home, folder, file, open, emptyFolder } = setup(t);
+    const originalOwner = process.getuid!() + 12345;
+    const { lstatSync, chownSync } = fs;
+    const { applyAcl } = settingsAclOps;
+    const originalInode = lstatSync(file, { bigint: true }).ino;
+    const owners = new Map([[originalInode, originalOwner]]);
+    let putBack: ReturnType<typeof emptyFolder> | undefined;
+    let copy: string | undefined;
+    const lookup = t.mock.method(fs, "lstatSync", ((place: fs.PathLike, options?: fs.StatSyncOptions) => {
+      const info = lstatSync(place, options as never) as fs.BigIntStats | fs.Stats | undefined;
+      const owner = info && owners.get(BigInt(info.ino));
+      if (info && owner !== undefined) Object.assign(info, { uid: typeof info.uid === "bigint" ? BigInt(owner) : owner });
+      return info;
+    }) as typeof fs.lstatSync);
+    const changeOwner = t.mock.method(fs, "chownSync", (place: fs.PathLike, uid: number, gid: number) => {
+      if (path.dirname(String(place)) !== folder) return chownSync(place, uid, gid);
+      assert.equal(uid, originalOwner);
+      owners.set(lstatSync(place, { bigint: true }).ino, uid);
+    });
+    const interrupt = t.mock.method(settingsAclOps, "applyAcl", (...args: Parameters<typeof applyAcl>) => {
+      applyAcl(...args);
+      if (!putBack && args[0] === file && isBackupName(path.basename(args[1])) === (copyKind === "change-set backup")) {
+        copy = args[1];
+        assert.equal(fs.lstatSync(copy).uid, originalOwner);
+        putBack = emptyFolder();
+      }
+    });
+    try {
+      assert.throws(() => copyKind === "direct replacement" ? open().on("Daily") : switchSet(open()));
+      assert.ok(putBack);
+      assert.ok(copy);
+      putBack();
+      if (reowned) owners.set(lstatSync(copy, { bigint: true }).ino, originalOwner + 1);
+      const next = open();
+      const notes = [...next.restore(), ...next.recoveryNotices()];
+      assert.equal(fs.existsSync(copy), reowned);
+      if (reowned) assert.ok(notes.some((note) => note.includes(path.basename(copy!))), notes.join("\n"));
+      assert.equal(fs.readFileSync(file, "utf8"), original);
+    } finally {
+      interrupt.mock.restore();
+      changeOwner.mock.restore();
+      lookup.mock.restore();
+    }
+  });
+}
 
 test("a change set keeps an identical file at its staging name until the actual copy returns", (t) => {
   const { root, home, file, open, emptyFolder, staged } = setup(t);

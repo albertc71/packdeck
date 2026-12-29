@@ -341,7 +341,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
   const refuse = (error: unknown): never => {
     if (staged) {
       try {
-        staged.cleanup(options.checkFolder);
+        staged.cleanup(options.checkFolder, (priorAccess ?? options.restoreAccess)?.uid);
       } catch (cleanup) {
         if (error instanceof Error) error.message += `; ${path.basename(temporary)} was left beside ${path.basename(file)}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
       }
@@ -365,8 +365,8 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     const targetAccess = priorAccess ?? options.restoreAccess;
     const home = writingHome.getStore();
     staged = createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder,
-      inPluginWrite ? preparePluginSettingsCopy(temporary, contents, file)
-        : home === undefined ? undefined : (owned) => { owned.forget = rememberSettingsCopy(home, temporary, contents, owned); });
+      inPluginWrite ? preparePluginSettingsCopy(temporary, contents, targetAccess?.uid, file)
+        : home === undefined ? undefined : (owned) => { owned.forget = rememberSettingsCopy(home, temporary, contents, owned, targetAccess?.uid); });
     if (targetAccess) applySettingsAccess(file, temporary, targetAccess);
     else if (POSIX) fs.chmodSync(temporary, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
     else settingsAclOps.resetNewFileAcl(file, temporary);

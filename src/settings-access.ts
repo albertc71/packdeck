@@ -29,7 +29,7 @@ export interface OwnedFileHandle {
   identity: fs.BigIntStats;
   parentStat: fs.BigIntStats;
   parentReal: string;
-  cleanup: (checkFolder?: () => void) => void;
+  cleanup: (checkFolder?: () => void, preservedOwner?: number) => void;
   forget?: () => void;
 }
 
@@ -78,6 +78,9 @@ export function assertOwnedTemp(
   return now;
 }
 
+export const settingsCopyOwners = (creator = process.getuid?.(), preserved?: number): number[] =>
+  [creator, preserved].filter((uid): uid is number => uid !== undefined);
+
 export function cleanupOwnedFile(
   parent: string,
   targetPath: string,
@@ -85,7 +88,7 @@ export function cleanupOwnedFile(
   parentRealBefore: string | undefined,
   identity: fs.BigIntStats | undefined,
   checkFolder?: () => void,
-  expectedOwner = process.getuid?.(),
+  expectedOwners = settingsCopyOwners(),
 ): boolean {
   // Verify parent folder identity and owned inode before unlinking so a moved folder or external collision never removes an unowned path.
   checkFolder?.();
@@ -95,7 +98,7 @@ export function cleanupOwnedFile(
   if (!identity) throw new Error("temporary file ownership could not be verified");
   if (identity.ino !== 0n && (now.dev !== identity.dev || now.ino !== identity.ino || now.birthtimeNs !== identity.birthtimeNs)) throw new Error("temporary file was replaced");
   if (!now.isFile() || now.nlink !== 1n) throw new Error("temporary path is no longer an owned plain file");
-  if (POSIX && expectedOwner !== undefined && Number(now.uid) !== expectedOwner) throw new Error("temporary file is no longer owned by this user");
+  if (POSIX && expectedOwners.length && !expectedOwners.includes(Number(now.uid))) throw new Error("temporary file is no longer owned by the expected user");
   try {
     fs.unlinkSync(targetPath);
     return true;
@@ -468,9 +471,9 @@ export function createPrivateOwnedFile(
       const identity = fs.fstatSync(fd, { bigint: true });
       const handle: OwnedFileHandle = {
         identity, parentStat, parentReal,
-        cleanup(overrideCheckFolder) {
+        cleanup(overrideCheckFolder, preservedOwner) {
           // The folder may still be there when its contents are not. Only a removal settles the record.
-          if (cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder)) handle.forget?.();
+          if (cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder, settingsCopyOwners(Number(identity.uid), preservedOwner))) handle.forget?.();
         },
       };
       owned = handle;

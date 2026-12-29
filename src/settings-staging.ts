@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readPlain, sameEntry } from "./paths.ts";
-import { cleanupOwnedFile, sameParentDirectory, type OwnedFileHandle } from "./settings-access.ts";
+import { cleanupOwnedFile, sameParentDirectory, settingsCopyOwners, type OwnedFileHandle } from "./settings-access.ts";
 
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 // A drive may get a different device number when it reconnects. Only the checks within one run compare it.
@@ -11,10 +11,10 @@ const recordName = (text: string) => `.settings-write-${digest(text)}.json`;
 
 // A switch may leave several copies, including one from rollback. Each gets its own record, outside the
 // lock that a successor retires. Only the fingerprint, never another copy of the settings, goes there.
-export function rememberSettingsCopy(home: string, temporary: string, contents: string | Buffer, owned: OwnedFileHandle): () => void {
+export function rememberSettingsCopy(home: string, temporary: string, contents: string | Buffer, owned: OwnedFileHandle, preservedOwner?: number): () => void {
   const text = JSON.stringify({
     copy: path.resolve(temporary), real: owned.parentReal, folder: identity(owned.parentStat), file: identity(owned.identity),
-    size: Buffer.byteLength(contents), digest: digest(contents),
+    size: Buffer.byteLength(contents), digest: digest(contents), owners: settingsCopyOwners(Number(owned.identity.uid), preservedOwner),
   });
   const name = recordName(text);
   const pending = path.join(home, ".write-lock", name);
@@ -44,7 +44,7 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent): string | un
     if (!saved.isFile() || saved.nlink !== 1n) throw new Error("the recovery record is not a plain file");
     const text = readPlain(record, record, saved, (fd) => fs.readFileSync(fd, "utf8"));
     if (recordName(text) !== entry.name) throw new Error("the recovery record changed");
-    const { copy, real, folder, file: stagedId, size, digest: expected } = JSON.parse(text);
+    const { copy, real, folder, file: stagedId, size, digest: expected, owners } = JSON.parse(text);
     const name = typeof copy === "string" && /^\.(.+)\.[0-9a-f-]{36}\.tmp$/s.exec(path.basename(copy));
     if (!name || typeof real !== "string" || path.resolve(copy) !== copy) throw new Error("the recovery record does not name a staged settings file");
     place = copy;
@@ -62,7 +62,7 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent): string | un
       if (found.size !== 0n && Number(found.size) !== size) throw new Error(changed);
       const bytes = readPlain(copy, copy, found, (fd) => fs.readFileSync(fd));
       if (bytes.length !== 0 && digest(bytes) !== expected) throw new Error(changed);
-      if (!cleanupOwnedFile(parent, copy, directory, real, found)) return;
+      if (!cleanupOwnedFile(parent, copy, directory, real, found, undefined, owners)) return;
     } else {
       // A crash after rename leaves a record but no copy beside the settings. Retire it only if the staged inode was published.
       const published = fs.lstatSync(path.join(parent, name[1]), { bigint: true, throwIfNoEntry: false });
