@@ -90,11 +90,11 @@ function verdictStyle({ kind, blocksAction }: HookTestResult["verdict"]): {
   label: string
 } {
   switch (kind) {
-    case "allow": return blocksAction ? { variant: "destructive", label: "Allow · blocks action" } : { variant: "success", label: "Allow" }
+    case "allow": return { variant: "success", label: "Allow" }
     case "deny": return blocksAction ? { variant: "destructive", label: "Deny · blocks action" } : { variant: "warning", label: "Deny · does not block" }
-    case "ask": return blocksAction ? { variant: "destructive", label: "Ask · blocks action" } : { variant: "warning", label: "Ask" }
-    case "rewrite": return blocksAction ? { variant: "destructive", label: "Rewrite · blocks action" } : { variant: "brand", label: "Rewrite" }
-    case "inject": return blocksAction ? { variant: "destructive", label: "Inject · blocks action" } : { variant: "brand", label: "Inject" }
+    case "ask": return { variant: "warning", label: "Ask" }
+    case "rewrite": return { variant: "brand", label: "Rewrite" }
+    case "inject": return { variant: "brand", label: "Inject" }
     case "dry-run": return { variant: "secondary", label: "Dry run" }
     case "fail-open": return { variant: "warning", label: "Fail open" }
     case "fail-closed": return blocksAction ? { variant: "destructive", label: "Fail closed · blocks action" } : { variant: "warning", label: "Fail closed · does not block" }
@@ -1332,10 +1332,10 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           {(result.verdict.blockNote || result.verdict.reason || result.verdict.userMessage || result.verdict.agentMessage || result.verdict.parseError) ? (
             <div className="flex flex-col gap-1 rounded bg-surface px-2.5 py-2 text-xs">
               {result.verdict.blockNote ? <p className="font-semibold">{result.verdict.blockNote}</p> : null}
-              {result.verdict.reason ? <div><b className="font-semibold">Reason:</b> {result.verdict.reason}</div> : null}
+              {result.verdict.reason && result.verdict.reason !== result.verdict.blockNote ? <div><b className="font-semibold">Reason:</b> {result.verdict.reason}</div> : null}
               {result.verdict.userMessage ? <div><b className="font-semibold">User message:</b> {result.verdict.userMessage}</div> : null}
               {result.verdict.agentMessage ? <div><b className="font-semibold">Agent message:</b> {result.verdict.agentMessage}</div> : null}
-              {result.verdict.parseError ? <div className="text-destructive-foreground"><b className="font-semibold">Parse error:</b> {result.verdict.parseError}</div> : null}
+              {result.verdict.parseError && !result.verdict.blockNote?.includes(result.verdict.parseError) ? <div className="text-destructive-foreground"><b className="font-semibold">Parse error:</b> {result.verdict.parseError}</div> : null}
             </div>
           ) : null}
 

@@ -12,8 +12,8 @@ import { needsShellExecution, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
 import {
   canonicalEventForDialect,
+  codexJsonRefusal,
   codexPreToolUseUsesNested,
-  codexRejectsResponse,
   configuredFailClosed,
   defaultFailPolicy,
   documentedBlocking,
@@ -2374,7 +2374,11 @@ function hookFailureConfig(hook: HookRecord): HookFailureConfig {
 export function parseHookVerdict(params: HookOutcome): HookVerdict {
   const answered = readHookAnswer(params);
   if (answered.kind === "cancelled") return answered;
-  const { blocks, note } = documentedBlocking(params, answered);
+  const { blocks, note, failedClosed } = documentedBlocking(params, answered);
+  if (failedClosed && !["deny", "invalid-json", "fail-closed"].includes(answered.kind)) {
+    const { updatedInput: _u, injectedContext: _i, ...rest } = answered;
+    return { ...rest, kind: "fail-closed", blocksAction: blocks, ...(note ? { reason: note, blockNote: note } : {}) };
+  }
   return { ...answered, blocksAction: blocks, ...(note ? { blockNote: note } : {}) };
 }
 
@@ -2988,11 +2992,11 @@ function parseClaudeFamilyJson(
       parsedJson: obj,
     };
   }
-  // Claude Code and Codex validate hookSpecificOutput.hookEventName before honoring continue: false or non-denials
+  // Claude Code validates hookSpecificOutput.hookEventName before honoring continue: false or non-denials
   // (PreToolUse also matches PreSkillShellCommand in Claude Code).
-  if (hso !== null && (base.dialect === "claude" || base.dialect === "codex")) {
+  if (hso !== null && base.dialect === "claude") {
     const hsoNamed = hso.hookEventName === docEvent
-      || (base.dialect === "claude" && docEvent === "PreSkillShellCommand" && hso.hookEventName === "PreToolUse");
+      || (docEvent === "PreSkillShellCommand" && hso.hookEventName === "PreToolUse");
     if (!hsoNamed) {
       return {
         ...invalid,
@@ -3013,79 +3017,15 @@ function parseClaudeFamilyJson(
       parsedJson: obj,
     };
   }
-  // Codex rejects misplaced decision fields across all events (such as decision: "approve" on Stop/SubagentStop/
-  // UserPromptSubmit or permissionDecision on PermissionRequest) as failed hooks.
   if (base.dialect === "codex") {
-    const codexRefusal = codexRejectsResponse(base.event, obj);
-    if (codexRefusal) {
+    // Reuse codexJsonRefusal so all refused Codex non-denials share one schema check and return invalid-json.
+    const refusal = codexJsonRefusal(docEvent, base.event, obj);
+    if (refusal) {
       return {
         ...invalid,
         parsedJson: obj,
-        parseError: codexRefusal,
-        reason: `${codexRefusal}; Codex treats this output as a failed hook.`,
+        parseError: refusal,
       };
-    }
-  }
-  // Codex PreToolUse accepts permissionDecision: "allow" only beside updatedInput and rejects ask, lone
-  // decision: "approve", updatedInput without allow, and unsupported universal fields as failed hooks.
-  if (base.dialect === "codex" && docEvent === "PreToolUse") {
-    const hsoUpdatedInput = hso?.updatedInput !== undefined && hso.updatedInput !== null ? hso.updatedInput : undefined;
-    const codexError = obj.stopReason != null
-      ? "Codex PreToolUse does not support stopReason"
-      : obj.suppressOutput === true
-        ? "Codex PreToolUse does not support suppressOutput"
-        : obj.permissionDecision !== undefined || obj.updatedInput !== undefined || obj.updated_input !== undefined
-          ? "Codex PreToolUse requires permissionDecision and updatedInput inside hookSpecificOutput"
-          : codexPreNested
-            ? (hsoUpdatedInput !== undefined && hsoPerm !== "allow"
-                ? 'Codex PreToolUse hook returned updatedInput without permissionDecision: "allow"'
-                : hsoPerm === "allow" && hsoUpdatedInput === undefined
-                  ? 'Codex PreToolUse hook returned unsupported permissionDecision: "allow" without updatedInput'
-                  : hsoPerm !== undefined && hsoPerm !== "allow"
-                    ? (typeof hsoPerm === "string"
-                        ? `Codex PreToolUse hook returned unsupported permissionDecision: "${hsoPerm}"`
-                        : "Codex PreToolUse hook returned unsupported permissionDecision")
-                    : hsoPerm === undefined && hso?.permissionDecisionReason != null
-                      ? "Codex PreToolUse hook returned permissionDecisionReason without permissionDecision"
-                      : null)
-            : (topDec !== undefined
-                ? (typeof topDec === "string"
-                    ? `Codex PreToolUse hook returned unsupported decision: "${topDec}"`
-                    : "Codex PreToolUse hook returned unsupported decision")
-                : obj.reason != null
-                  ? "Codex PreToolUse hook returned reason without decision"
-                  : null);
-    if (codexError) {
-      return {
-        ...invalid,
-        parsedJson: obj,
-        parseError: codexError,
-        reason: `${codexError}; Codex treats this output as a failed hook.`,
-      };
-    }
-  }
-  if (useDecisionObject && rawPerm === "allow") {
-    // Codex PermissionRequest rejects reserved decision fields and unsupported universal fields as a failed hook.
-    if (base.dialect === "codex") {
-      const unsupported = hsoDecision.updatedInput != null
-        ? "updatedInput"
-        : hsoDecision.updatedPermissions != null
-          ? "updatedPermissions"
-          : hsoDecision.interrupt === true
-            ? "interrupt: true"
-            : obj.stopReason != null
-              ? "stopReason"
-              : obj.suppressOutput === true
-                ? "suppressOutput"
-                : null;
-      if (unsupported) {
-        return {
-          ...invalid,
-          parsedJson: obj,
-          parseError: `Codex PermissionRequest does not support ${unsupported}`,
-          reason: `Codex PermissionRequest hooks do not support ${unsupported}; Codex treats this output as a failed hook.`,
-        };
-      }
     }
   }
   if (rawPerm === "ask" || rawPerm === "force_ask" || rawPerm === "defer") {

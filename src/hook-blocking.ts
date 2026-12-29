@@ -464,6 +464,12 @@ export function codexPreToolUseUsesNested(nested: Record<string, unknown>): bool
   return nested.permissionDecision != null || nested.permissionDecisionReason != null || nested.updatedInput != null;
 }
 
+// Codex's HookEventNameWire enum in codex-rs/hooks/src/schema.rs. Codex's output parser accepts any of these 11 names
+// without checking whether hookEventName matches the current event.
+const CODEX_WIRE_EVENTS = new Set([
+  "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact",
+  "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt",
+]);
 type CodexTopField = "bool" | "string?" | "hso" | "pre-decision" | "block-decision";
 type CodexHsoField = "string?" | "any" | "pre-perm" | "perm-decision";
 interface CodexEventSchema {
@@ -516,10 +522,9 @@ const CODEX_OUTPUT_SCHEMA: Record<string, CodexEventSchema> = {
 const isNullableString = (value: unknown) => value === null || typeof value === "string";
 const isNonBlankString = (value: unknown) => typeof value === "string" && value.trim() !== "";
 
-// Checks a Codex hook's exit-0 JSON object in Codex's own order: serde wire deserialization and published per-event
-// output schemas (schema.rs / generated/*.command.output.schema.json) before event-specific semantic checks
-// (output_parser.rs), naming the field that makes Codex refuse the answer.
-function codexJsonRefusal(event: string, spelled: string, json: Record<string, unknown>): string | null {
+// Checks a Codex hook's exit-0 JSON object in Codex's own order: serde wire deserialization (schema.rs) before
+// event-specific semantic checks (output_parser.rs), naming the field that makes Codex refuse the answer.
+export function codexJsonRefusal(event: string, spelled: string, json: Record<string, unknown>): string | null {
   const schema = CODEX_OUTPUT_SCHEMA[event];
   if (!schema) return null;
 
@@ -541,7 +546,9 @@ function codexJsonRefusal(event: string, spelled: string, json: Record<string, u
       for (const sub of Object.keys(value)) {
         const subVal = value[sub];
         if (sub === "hookEventName") {
-          if (subVal !== event) return `hookSpecificOutput.hookEventName must be "${event}"`;
+          if (typeof subVal !== "string" || !CODEX_WIRE_EVENTS.has(subVal)) {
+            return "hookSpecificOutput.hookEventName must be a Codex hook event name";
+          }
           continue;
         }
         if (!Object.hasOwn(hsoFields, sub)) return `hookSpecificOutput.${sub} is not an accepted field`;
@@ -643,9 +650,12 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
   const permission = dialect === "copilot" ? json : nested;
   // Codex refuses a denial without a reason. Copilot documents the reason as required.
   const explained = (reason: unknown) => (dialect !== "codex" && dialect !== "copilot") || (typeof reason === "string" && reason.trim() !== "");
-  // Claude Code lets a PreSkillShellCommand hook keep PreToolUse here, so that one script can serve both events.
-  const named = (dialect !== "claude" && dialect !== "codex") || nested.hookEventName === event
-    || (event === "PreSkillShellCommand" && nested.hookEventName === "PreToolUse");
+  // Claude Code requires hookEventName to match the event (or PreToolUse on PreSkillShellCommand). Codex accepts any
+  // known HookEventNameWire name without comparing it to the event.
+  const named = dialect === "codex"
+    ? typeof nested.hookEventName === "string" && CODEX_WIRE_EVENTS.has(nested.hookEventName)
+    : dialect !== "claude" || nested.hookEventName === event
+      || (event === "PreSkillShellCommand" && nested.hookEventName === "PreToolUse");
   if (permission.permissionDecision === "deny") {
     answers.push(!explained(permission.permissionDecisionReason) ? "permissionDecision: deny without a reason"
       : named ? "permissionDecision: deny" : "permissionDecision: deny without a matching hookEventName");
@@ -657,7 +667,8 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
   if (dialect === "copilot" && json.behavior === "deny") answers.push("behavior: deny");
   if (json.permission === "deny") answers.push("permission: deny");
   // The nested permissionDecision wins over a top-level decision wherever an agent accepts both.
-  // On Codex PreToolUse, any non-null nested decision, reason or updatedInput takes precedence over top-level decision.
+  // On Codex PreToolUse, any non-null nested decision, reason or updatedInput takes precedence over top-level decision;
+  // other agents treat null as present.
   const nestedTakesPrecedence = dialect === "codex" && event === "PreToolUse"
     ? codexPreToolUseUsesNested(nested)
     : nested.permissionDecision !== undefined && rule.includes("permissionDecision: deny");
@@ -753,9 +764,9 @@ function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parse
 }
 
 // Whether the agent documents that this hook's answer blocks the event, and the sentence to show when the badge alone
-// would mislead. A hook that did not try to block has a sentence only on an unblockable event or for a background
-// command hook in Claude Code or Codex.
-export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string } {
+// would mislead: an unblockable, background command, or post-action event, a non-blocking denial, a refused Codex
+// answer, or a fail-closed hook that blocks only because the agent cannot use its answer.
+export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string; failedClosed?: boolean } {
   const { dialect, event } = outcome;
   const agent = agentName(dialect);
   const cannot = `A hook cannot block ${event} in ${agent}`;
@@ -781,13 +792,12 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
     if (detail) {
       const failBlocks = Boolean(outcome.failClosed && rule.includes("unusable output"));
       if (afterwards) {
-        if (failBlocks) return { blocks: false, note: `${cannot}, ${afterwards}, as ${agent} does here because it refuses this answer: ${detail}.` };
+        if (failBlocks) return { blocks: false, failedClosed: true, note: `${cannot}, ${afterwards}, as ${agent} does here because it refuses this answer: ${detail}.` };
         if (verdict.blocksAction) return { blocks: false, note: `${cannot}, ${afterwards}, but ${agent} refuses this answer: ${detail}.` };
-        return { blocks: false, note: `${cannot}, ${afterwards}.` };
+        return { blocks: false, note: `${cannot}, ${afterwards}. ${agent} refuses this answer: ${detail}.` };
       }
-      if (failBlocks) return { blocks: true, note: `${agent} blocks ${event} because it refuses this answer: ${detail}.` };
-      if (verdict.blocksAction || verdict.kind === "invalid-json") return { blocks: false, note: `${agent} refuses this ${event} answer: ${detail}.` };
-      return { blocks: false };
+      if (failBlocks) return { blocks: true, failedClosed: true, note: `${agent} blocks ${event} because it refuses this answer: ${detail}.` };
+      return { blocks: false, note: `${agent} refuses this ${event} answer: ${detail}.` };
     }
   }
   const answers = verdict.blocksAction ? blockingAnswers({ ...outcome, event: documented }, rule ?? [], verdict) : [];

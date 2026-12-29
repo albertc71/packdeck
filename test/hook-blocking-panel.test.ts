@@ -171,7 +171,9 @@ console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_eve
 
   const xUpd = await openByScript("codex-perm-updated.mjs");
   assert.equal(xUpd.badge, "Invalid JSON · does not block");
-  assert.match(xUpd.text, /Codex PermissionRequest does not support updatedInput/);
+  assert.match(xUpd.text, /Codex refuses this PermissionRequest answer: hookSpecificOutput\.decision\.updatedInput is not supported on PermissionRequest\./);
+  assert.doesNotMatch(xUpd.text, /Parse error:/);
+  assert.doesNotMatch(xUpd.text, /Reason:/);
   await close();
 
   const gDeny = await openByScript("copilot-perm-deny.mjs");
@@ -428,10 +430,9 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   assert.match(rCursor.overviewText, /Fail policy & timeoutFail-open, invalid output blocks/);
 });
 
-// Follow-up from the hook-blocking audit: Test Run must not mark a Codex hook's JSON answer as blocking when Codex's
-// output schema refuses a field in it, must show the field-naming note on the verdict and under a saved guardrail, and
-// must show a blocking badge when a fail-closed hook fails on a bad field.
-test("Test Run refuses Codex JSON answers with bad fields, names the offending field, and marks fail-closed refusals as blocking", async (t) => {
+// Test Run must not mark a Codex hook's JSON answer as blocking when Codex refuses a field in it, must show the
+// field-naming sentence on the verdict and under a saved guardrail, and must mark fail-closed refusals as fail-closed.
+test("Test Run refuses Codex JSON answers with bad fields, names the offending field, and marks fail-closed refusals as fail-closed", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   const writeHook = (name: string, source: string, extra: Record<string, unknown> = {}) => {
@@ -459,6 +460,7 @@ console.log(JSON.stringify(cmd.includes("typo")
       PreToolUse: [
         { matcher: "Bash", ...jsonHook("unknown-top.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Deploys are frozen." }, extra: true }) },
         { matcher: "Bash", ...jsonHook("wrong-type.mjs", { decision: "block", reason: "Deploys are frozen.", systemMessage: 123 }) },
+        { matcher: "Bash", ...jsonHook("fail-open-ask.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }) },
         { matcher: "Bash", ...jsonHook("fail-closed-wrong-type.mjs", { systemMessage: 123 }, { failClosed: true }) },
         { matcher: "Bash", ...guardByCmd },
       ],
@@ -500,12 +502,10 @@ console.log(JSON.stringify(cmd.includes("typo")
   assert.equal(wrongType.badge, "Deny · does not block");
   assert.match(wrongType.text, /Codex refuses this PreToolUse answer: systemMessage must be a string or null\./);
 
-  const failClosed = await runCard("fail-closed-wrong-type.mjs");
-  assert.equal(failClosed.badge, "Allow · blocks action");
-  assert.match(failClosed.text, /Codex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null\./);
+  const failOpenAsk = await runCard("fail-open-ask.mjs");
+  assert.equal(failOpenAsk.badge, "Ask");
+  assert.match(failOpenAsk.text, /Codex refuses this PreToolUse answer: hookSpecificOutput\.permissionDecision "ask" is not supported on PreToolUse\./);
 
-  // Saved guardrails: both cases expect and observe deny, so only the row with the bad field shows the refusal note.
-  await openCard("guard-by-cmd.mjs");
   const guardrails = () => doc.querySelector('section[aria-label="Saved guardrails"]');
   const guardrailButton = (text: string) => () => [...(guardrails()?.querySelectorAll("button") ?? [])].find((button) => button.textContent === text);
   const setField = (field: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string) => {
@@ -515,6 +515,30 @@ console.log(JSON.stringify(cmd.includes("typo")
     Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(field, value);
     field.dispatchEvent(new dom.window.Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
   };
+
+  // A fail-closed non-denial Codex refuses renders as Fail closed · blocks action once and fails an Expect allow guardrail.
+  await openCard("fail-closed-wrong-type.mjs");
+  await press("Run", at('[data-focus-key="hook-test-run"]'));
+  await waitForDom(doc, "fail-closed-wrong-type.mjs result", () => doc.querySelector('[data-testid="hook-test-result"]'));
+  assert.equal(doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent, "Fail closed · blocks action");
+  const failClosedText = doc.querySelector('[data-testid="hook-test-result"]')!.textContent!;
+  assert.match(failClosedText, /Codex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null\./);
+  assert.doesNotMatch(failClosedText, /Allowed by hook|Reason:/);
+  setField(guardrails()!.querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!, "Allow status");
+  setField(guardrails()!.querySelector<HTMLSelectElement>('[aria-label="Expected decision"]')!, "allow");
+  await press("Save case", guardrailButton("Save case"));
+  await waitForDom(doc, "saved allow case", () => guardrails()!.querySelectorAll('button[aria-label^="Remove "]').length === 1);
+  await press("Preview saved cases", guardrailButton("Preview saved cases"));
+  await press("Verify saved cases", guardrailButton("Verify saved cases"));
+  const closedResults = () => doc.querySelectorAll('ul[aria-label="Guardrail results"] li');
+  await waitForDom(doc, "fail-closed guardrail result", () => closedResults().length === 1);
+  assert.deepEqual([...closedResults()].map((row) => row.textContent), [
+    "FailAllow status · Expected allow, observed fail-closedCodex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null.",
+  ]);
+  await press("Close inspector", at('button[aria-label="Close inspector"]'));
+
+  // Saved guardrails: both cases expect and observe deny, so only the row with the bad field shows the refusal note.
+  await openCard("guard-by-cmd.mjs");
   await waitForDom(doc, "stdin editor", () => doc.querySelector<HTMLTextAreaElement>('[data-testid="hook-stdin-json"]')?.value);
   const stdinEditor = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="hook-stdin-json"]')!;
 
