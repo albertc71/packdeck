@@ -784,7 +784,8 @@ function usePanelState() {
   }, [state.busy, state.data, keep])
 
   // A coding agent stages sets from outside the app, so they are read again whenever a request ends and whenever the
-  // window comes back into focus. A failed read keeps what was last read, and the change card says why.
+  // window comes back into focus. A failed read drops what was last read, so nothing offers a set that may be gone, and
+  // Home and the change card say why.
   const [focused, setFocused] = React.useState(0)
   React.useEffect(() => {
     const again = () => setFocused((n) => n + 1)
@@ -796,7 +797,7 @@ function usePanelState() {
     let live = true
     request("packdeck.plugins.staged").then(
       (staged: StagedSet[]) => { if (live) keep({ staged, stagedError: "" }) },
-      (error: unknown) => { if (live) keep({ stagedError: (error as Error)?.message || String(error) }) },
+      (error: unknown) => { if (live) keep({ staged: null, stagedError: (error as Error)?.message || String(error) }) },
     )
     return () => { live = false }
   }, [state.busy, state.data, focused, keep])
@@ -1114,12 +1115,13 @@ function usePanelState() {
   const firstDoneShown = Boolean(state.firstDone && profileFor(state.firstDone.name)?.on)
   // The first minute's last screen lists the reload steps itself, so they are not counted a second time.
   const needs = React.useMemo(() => homeNeeds({
-    staged: state.staged ?? [],
+    // An unread library draws no Needs you list, so the sidebar counts no set for it.
+    ...(state.data ? { staged: state.staged ?? [], stagedError: state.stagedError } : {}),
     clashes: state.data?.clashes ?? [], parts, dedupe, reload: state.reload, health: state.health, mcpServers, noProfile: !profiles.length,
     named: namedFolders(unopened),
     packTitle: (id) => { const pack = packMap.get(id); return pack && packTitle(pack) }, reloadShown: firstDoneShown,
     versions: (clash) => clashVersions(clash, profiles, { memberSkills, hooks, subagents, mcpServers, commands, parts }),
-  }), [state.data, parts, dedupe, state.reload, state.staged, state.health, firstDoneShown, packMap])
+  }), [state.data, parts, dedupe, state.reload, state.staged, state.stagedError, state.health, firstDoneShown, packMap])
   const undoOf = (text: string, switches: ProfileSwitch[]): Undo | undefined => {
     const back = undoSwitches(switches, profiles)
     return back.length ? { text, back: { profiles: back } } : undefined

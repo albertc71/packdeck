@@ -150,8 +150,8 @@ test("bounded check: each health problem is in exactly one row, and a credential
 });
 
 // The ask for agents' proposals on Home: several waiting sets share one row with a count, a lone one is named, and the
-// row goes when every set is decided.
-test("bounded check: Needs you holds one row for staged sets exactly while one waits, naming a lone one and counting several", () => {
+// row goes when every set is decided. Sets that cannot be read are said, never passed over.
+test("bounded check: Needs you holds one row for staged sets exactly while one waits, naming a lone one and counting several, or says they could not be read", () => {
   const kinds = [undefined, "applied", "undone", "unconfirmed"].flatMap((decision) => [false, true].map((titled) => ({ decision, titled })));
   let lists: typeof kinds[] = [[]], cases = 0;
   for (let size = 0; size <= 5; size++, lists = lists.flatMap((list) => kinds.map((kind) => [...list, kind]))) for (const list of lists) {
@@ -161,6 +161,8 @@ test("bounded check: Needs you holds one row for staged sets exactly while one w
     const needs = homeNeeds({ clashes: [], parts: [], dedupe: undefined, reload: [], packTitle: () => undefined, staged });
     assert.deepEqual(needs.map((need) => need.title),
       waiting.length === 0 ? [] : [waiting.length === 1 ? `Your coding agent staged “${waiting[0]}”` : `Your coding agent staged ${waiting.length} change sets`]);
+    const unread = homeNeeds({ clashes: [], parts: [], dedupe: undefined, reload: [], packTitle: () => undefined, staged, stagedError: "permission denied" });
+    assert.deepEqual(unread.map((need) => [need.title, need.detail]), [["The sets your coding agent staged could not be read", "permission denied"]]);
   }
   assert.equal(cases, 1 + 8 + 8 ** 2 + 8 ** 3 + 8 ** 4 + 8 ** 5);
 });

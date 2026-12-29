@@ -1355,7 +1355,9 @@ test("sets a coding agent staged share one Needs you row that opens their review
   assert.deepEqual(rows(), ["Your coding agent staged “Daily with tdd”"]);
   assert.equal(count(), "1");
 
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  // Sets are listed newest first, so each later one needs a later time.
+  const later = () => new Promise((resolve) => setTimeout(resolve, 5));
+  await later();
   const second = await stage("hide-create.json", { operations: [{ op: "switch", id: "view:studio", enabled: false }] });
   focus();
   await until("the row counts both", () => rows()[0]?.includes("2"));
@@ -1365,10 +1367,20 @@ test("sets a coding agent staged share one Needs you row that opens their review
   assert.equal(await review(), second.id, "the newest set that waits has the keyboard");
   assert.deepEqual(asked.filter((name) => /\.(decide|apply|undo|close)$/.test(name)), [], "Home's Review decides nothing");
   assert.deepEqual(members(), []);
-  await press(second.id, "Discard");
-  await until("the discarded set is gone", () => !doc.querySelector(`[data-staged="${second.id}"]`));
+  await press(second.id, "Apply");
+  await until("the newer set is applied", () => doc.querySelector(`[data-staged="${second.id}"]`)?.textContent?.includes("Applied"));
   nav("profiles");
   await until("the row names the set left", () => rows()[0]?.includes("Daily with tdd"));
+  assert.equal(await review(), first.id, "the set that waits, not the applied one above it, has the keyboard");
+
+  await later();
+  const third = await stage("grok-off.json", { title: "No Grok Build Send", operations: [{ op: "switch", id: "route:grok", enabled: false }] });
+  focus();
+  await until("the new set has its card", () => doc.querySelector(`[data-staged="${third.id}"]`));
+  await press(third.id, "Discard");
+  await until("the discarded set is gone", () => !doc.querySelector(`[data-staged="${third.id}"]`));
+  nav("profiles");
+  await until("a discarded set no longer counts", () => rows()[0]?.includes("Daily with tdd"));
 
   assert.equal(await review(), first.id);
   await press(first.id, "Apply");
@@ -1378,4 +1390,51 @@ test("sets a coding agent staged share one Needs you row that opens their review
   assert.deepEqual(rows(), [], "an applied set keeps its card but no longer waits");
   assert.equal(count(), undefined);
   assert.deepEqual(members(), ["tdd"]);
+});
+
+// VISION.md: a file Packdeck cannot read is named. A staged set that waits must not vanish from Home when the read fails.
+test("Home says when the staged sets cannot be read, and its Review opens the reason", async (t) => {
+  let unreadable = false;
+  const reason = "EACCES: permission denied, scandir 'staged-sets'";
+  const { doc, dom, service, requests, refresh, until } = await setup(t, (name, result) => {
+    if (unreadable && name === "packdeck.plugins.staged") throw new Error(reason);
+    return result;
+  });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  await refresh();
+  const row = () => [...(doc.querySelector('[data-need="staged"] p')?.childNodes ?? [])].map((node) => node.textContent);
+  const focus = () => dom.window.dispatchEvent(new dom.window.Event("focus"));
+  await service.stagedSets.stage({ name: "hide-create.json", text: JSON.stringify({ operations: [{ op: "switch", id: "view:studio", enabled: false }] }) });
+  focus();
+  await until("the row shows", () => row().length);
+
+  unreadable = true;
+  focus();
+  await until("the failure is said", () => row()[0]?.includes("could not be read"));
+  assert.deepEqual(row(), ["The sets your coding agent staged could not be read", reason]);
+  assert.equal(doc.querySelector('[data-testid="needs-count"]')?.textContent, "1");
+  doc.querySelector<HTMLButtonElement>('[data-need="staged"] button')!.click();
+  await until("the reason has the keyboard", () => doc.activeElement?.getAttribute("data-testid") === "staged-sets");
+  assert.equal(doc.activeElement!.textContent, `The sets your coding agent staged could not be read: ${reason}`);
+});
+
+// The sidebar counts the rows Home draws, and Home draws none for a library it could not read.
+test("the sidebar counts no staged set while the library is unread", async (t) => {
+  let unread = true, reads = 0;
+  const { doc, dom, service, until, button } = await setup(t, (name, result) => {
+    if (name === "packdeck.plugins.staged") reads++;
+    if (unread && name === "packdeck.snapshot") throw new Error("The scan failed");
+    return result;
+  });
+  await service.stagedSets.stage({ name: "hide-create.json", text: JSON.stringify({ operations: [{ op: "switch", id: "view:studio", enabled: false }] }) });
+  const before = reads;
+  dom.window.dispatchEvent(new dom.window.Event("focus"));
+  await until("the staged set is read", () => reads > before);
+  for (let turn = 0; turn < 5; turn++) await tick();
+  assert.equal(doc.querySelector('[data-testid="needs-count"]'), null);
+
+  unread = false;
+  button("Try again").click();
+  await until("the count shows with the row", () => doc.querySelector('[data-need="staged"]'));
+  assert.equal(doc.querySelector('[data-testid="needs-count"]')?.textContent, "1");
 });

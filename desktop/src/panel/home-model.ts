@@ -95,7 +95,7 @@ export const stagedTitle = (item: Pick<StagedSet, "name" | "set">) => item.set.t
 
 // Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
 // Reload steps are left out while the first minute's last screen is showing them.
-export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean; staged?: StagedSet[]; health?: Health; mcpServers?: McpServerRecord[]; named?: string[]; noProfile?: boolean }): Need[] {
+export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean; staged?: StagedSet[]; stagedError?: string; health?: Health; mcpServers?: McpServerRecord[]; named?: string[]; noProfile?: boolean }): Need[] {
   const needs: Need[] = []
   const clashes = new Map<string, Clash>()
   for (const clash of input.clashes) {
@@ -133,7 +133,9 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
   }
   // A decided set keeps its change card until it is closed, but no longer waits for anyone.
   const staged = (input.staged ?? []).filter((item) => !item.decision)
-  if (staged.length) {
+  if (input.stagedError) {
+    needs.push({ id: "staged", kind: "staged", title: "The sets your coding agent staged could not be read", detail: input.stagedError, label: "Review why the staged sets could not be read" })
+  } else if (staged.length) {
     const one = staged.length === 1 ? stagedTitle(staged[0]) : undefined
     needs.push({
       id: "staged", kind: "staged",

@@ -97,7 +97,7 @@ export function Plugins() {
   // below it.
   React.useLayoutEffect(() => {
     if (!state.focusStaged || (plugins === null && !loadError)) return
-    const card = document.querySelector<HTMLElement>("[data-staged][data-waiting]")
+    const card = document.querySelector<HTMLElement>("[data-staged][data-waiting]") ?? document.querySelector<HTMLElement>('[data-testid="staged-sets"]')
     card?.focus({ preventScroll: true })
     card?.scrollIntoView?.({ block: "start" })
     keep({ focusStaged: false })

@@ -60,7 +60,12 @@ function StagedCard({ item }: { item: StagedSet }) {
 }
 
 export function StagedSets({ list, error }: { list: StagedSet[] | null; error: string }) {
-  if (error) return <Note>{`The sets your coding agent staged could not be read: ${error}`}</Note>
+  // Home's Review lands here when the sets could not be read.
+  if (error) return (
+    <section aria-label="Staged by your coding agent" data-testid="staged-sets" tabIndex={-1} className="scroll-mt-3 rounded-lg focus-visible:outline-2 focus-visible:outline-brand">
+      <Note>{`The sets your coding agent staged could not be read: ${error}`}</Note>
+    </section>
+  )
   if (!list?.length) return null
   return (
     <section aria-label="Staged by your coding agent" data-testid="staged-sets" className="flex flex-col gap-2">
