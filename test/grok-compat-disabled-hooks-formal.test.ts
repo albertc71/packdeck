@@ -3843,13 +3843,311 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         tEngine.toggleHook(kimiId, true);
         assert.equal(tEngine.hooks().filter((h) => h.sourceFile === kimiPath && h.url === "https://hooks.example.test/toml").length, 2);
       }
+
+      // Multi-hook LIFO restore where a later step inserts ahead of an earlier step must capture live covering
+      // disabled-hooks lines using each missing hook's final position in finalText rather than stale intermediate indices.
+      for (const [label, disLine] of [
+        ["disable-shifted-second", "global/settings:pre_tool_use[0].hooks[1]\n"],
+        ["disable-first-not-second", "global/settings:pre_tool_use[0].hooks[0]\n"],
+      ] as const) {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-lifo-reconcile-prot-${label}-`, (file) => { onWrite?.(file); });
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const codexPath = path.join(home, ".codex", "hooks.json");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo first", "echo second"]));
+        write(".codex/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]));
+        const firstId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo first")!.id;
+        const secondId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo second")!.id;
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        engine.toggleHook(firstId, false);
+        engine.toggleHook(secondId, false);
+        engine.toggleHook(codexId, false);
+
+        onWrite = (file) => {
+          if (file === codexPath) {
+            write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo first"]));
+            write(".grok/disabled-hooks", disLine);
+            throw new Error("simulated codex failure");
+          }
+        };
+        assert.throws(
+          () => engine.switchNamedHooks([firstId, secondId, codexId], true),
+          /simulated codex failure.*settings\.json changed.*kept stashed record/,
+          label,
+        );
+        const keptSecond = loadStashedHooks(homes.packdeck).find((e) => e.id === secondId);
+        assert.ok(keptSecond, label);
+        onWrite = undefined;
+        if (label === "disable-shifted-second") {
+          assert.equal(keptSecond.grokDisabledLine, "global/settings:pre_tool_use[0].hooks[1]", label);
+          engine.toggleHook(firstId, false);
+          assert.throws(
+            () => engine.toggleHook(secondId, true),
+            /global\/settings:pre_tool_use\[0\]\.hooks\[1\].*global\/settings:pre_tool_use\[0\]\.hooks\[0\] where Grok Build would run it/,
+            label,
+          );
+        } else {
+          assert.equal(keptSecond.grokDisabledLine, undefined, label);
+          engine.toggleHook(firstId, false);
+          assert.throws(
+            () => engine.toggleHook(secondId, true),
+            /global\/settings:pre_tool_use\[0\]\.hooks\[0\].*would keep the restored hook disabled/,
+            label,
+          );
+        }
+      }
+
+      // Simultaneous external edits to settings and disabled-hooks.json must leave the externally modified, wiped, or
+      // corrupted stash untouched and report conflicts accurately across forward off, compensation, and deleted-file rollback.
+      {
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-simultaneous-off-edit-");
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const stashFile = path.join(homes.packdeck, "disabled-hooks.json");
+        const original = makeGroupJson(COMPAT_FILES[0], ["echo claude-only"]);
+        write(".claude/settings.json", original);
+        const claudeId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo claude-only")!.id;
+        const origEnsure = settingsAclOps.ensurePrivateStaging;
+        let editedStash = "";
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          if (sourceFile === claudePath && !editedStash) {
+            const records = JSON.parse(fs.readFileSync(stashFile, "utf8")) as Array<{ hookSnapshot: { name: string } }>;
+            records[0].hookSnapshot.name = "hand-edited-backup";
+            editedStash = JSON.stringify(records, null, 2) + "\n";
+            fs.writeFileSync(stashFile, editedStash);
+            fs.appendFileSync(claudePath, "\n");
+          }
+          return origEnsure(sourceFile, target, identity);
+        };
+        try {
+          assert.throws(() => engine.toggleHook(claudeId, false), /no longer holds the saved recovery record/);
+        } finally {
+          settingsAclOps.ensurePrivateStaging = origEnsure;
+        }
+        assert.ok(editedStash.includes("hand-edited-backup"));
+        assert.equal(fs.readFileSync(claudePath, "utf8"), original + "\n");
+        assert.equal(fs.readFileSync(stashFile, "utf8"), editedStash);
+      }
+
+      for (const [label, tampered] of [["wiped", "[]\n"], ["corrupt", "{corrupt"]] as const) {
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-comp-reconcile-tampered-${label}-`);
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const stashFile = path.join(homes.packdeck, "disabled-hooks.json");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo log", "echo noisy"]));
+        const noisyId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo noisy")!.id;
+        engine.toggleHook(noisyId, false);
+        const origRename = fs.renameSync;
+        let dropped = false;
+        t.mock.method(fs, "renameSync", (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+          if (path.resolve(String(newPath)) === path.resolve(stashFile) && !dropped) {
+            dropped = true;
+            write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo log"]));
+            fs.writeFileSync(stashFile, tampered);
+            throw new Error("simulated stash drop failure");
+          }
+          return origRename(oldPath, newPath);
+        });
+        try {
+          assert.throws(
+            () => engine.toggleHook(noisyId, true),
+            (err: Error) =>
+              /simulated stash drop failure.*rollback failed.*could not reconcile stashed hook record/.test(err.message) &&
+              !err.message.includes("kept stashed record"),
+            label,
+          );
+        } finally {
+          t.mock.restoreAll();
+        }
+        assert.equal(dropped, true, label);
+        assert.equal(fs.readFileSync(stashFile, "utf8"), tampered, label);
+      }
+
+      for (const mode of ["existing-file", "deleted-file"] as const) {
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-comp-wiped-stash-new-prot-${mode}-`);
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const stashFile = path.join(homes.packdeck, "disabled-hooks.json");
+        if (mode === "deleted-file") write(".claude/other.txt", "keep\n");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], mode === "existing-file" ? ["echo log", "echo noisy"] : ["echo noisy"]));
+        const noisyId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo noisy")!.id;
+        engine.toggleHook(noisyId, false);
+        if (mode === "deleted-file") fs.rmSync(claudePath);
+        const origRename = fs.renameSync;
+        let dropped = false;
+        t.mock.method(fs, "renameSync", (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+          if (path.resolve(String(newPath)) === path.resolve(stashFile) && !dropped) {
+            dropped = true;
+            if (mode === "deleted-file") fs.rmSync(claudePath);
+            write(".grok/disabled-hooks", mode === "existing-file" ? "global/settings:pre_tool_use[0].hooks[1]\n" : "global/settings:pre_tool_use[0].hooks[0]\n");
+            fs.writeFileSync(stashFile, "[]\n");
+            throw new Error("simulated stash drop failure");
+          }
+          return origRename(oldPath, newPath);
+        });
+        try {
+          assert.throws(
+            () => engine.toggleHook(noisyId, true),
+            /simulated stash drop failure.*rollback failed.*no longer holds the saved recovery record/,
+            mode,
+          );
+        } finally {
+          t.mock.restoreAll();
+        }
+        assert.equal(dropped, true, mode);
+        assert.equal(fs.readFileSync(stashFile, "utf8"), "[]\n", mode);
+        if (mode === "existing-file") assert.ok(fs.readFileSync(claudePath, "utf8").includes("echo noisy"), mode);
+      }
+
+      // Duplicate sibling recovery: a failed drop on one copy of [dup, dup] must not deadlock restoring the genuinely
+      // missing sibling, while keeping the already-live copy blocked; stashing a hand-re-added copy must raise the
+      // earlier entry's expected count so LIFO Restore restores both copies.
+      for (const mode of ["single-toggle-newline", "restore-all-newline", "single-toggle-unreadable", "restore-all-unreadable"] as const) {
+        const unreadableMode = mode.endsWith("-unreadable");
+        const restoreAllMode = mode.startsWith("restore-all-");
+        if (unreadableMode && process.getuid?.() === 0) continue;
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-dup-sibling-recovery-${mode}-`);
+        const cursorPath = path.join(home, ".cursor", "hooks.json");
+        const stashFile = path.join(homes.packdeck, "disabled-hooks.json");
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo dup", "echo dup"]));
+        write(".grok/disabled-hooks", "global/hooks:pre_tool_use[0].hooks[1]\n");
+        const cursorHooks = engine.hooks().filter((h) => h.sourceFile === cursorPath && h.command === "echo dup").sort((a, b) => (a.hookIndex ?? 0) - (b.hookIndex ?? 0));
+        const [firstId, secondId] = cursorHooks.map((h) => h.id);
+        engine.toggleHook(secondId, false);
+        engine.toggleHook(firstId, false);
+
+        const origRename = fs.renameSync;
+        let fails = 0;
+        t.mock.method(fs, "renameSync", (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+          if (path.resolve(String(newPath)) === path.resolve(stashFile)) {
+            fails += 1;
+            if (fails === 1) {
+              if (unreadableMode) fs.chmodSync(cursorPath, 0o000);
+              else fs.appendFileSync(cursorPath, "\n");
+            }
+            throw new Error("persistent stash failure");
+          }
+          return origRename(oldPath, newPath);
+        });
+        try {
+          assert.throws(() => engine.toggleHook(firstId, true), /persistent stash failure.*rollback failed/, mode);
+        } finally {
+          t.mock.restoreAll();
+          if (unreadableMode) fs.chmodSync(cursorPath, 0o600);
+        }
+        const liveMid = (JSON.parse(fs.readFileSync(cursorPath, "utf8")) as { hooks: { PreToolUse: Array<{ hooks: Array<{ command?: string }> }> } }).hooks.PreToolUse.flatMap((g) => g.hooks);
+        assert.equal(liveMid.filter((h) => h.command === "echo dup").length, 1, mode);
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [secondId, firstId], mode);
+        assert.throws(() => engine.toggleHook(firstId, true), /already contains.*refusing to insert a duplicate copy/, mode);
+
+        if (restoreAllMode) {
+          const notices = engine.restore(true);
+          assert.ok(notices.some((n) => n.includes("already contains") && n.includes("refusing to insert a duplicate copy")), mode);
+        } else {
+          engine.toggleHook(secondId, true);
+        }
+        const liveHooks = (JSON.parse(fs.readFileSync(cursorPath, "utf8")) as { hooks: { PreToolUse: Array<{ hooks: Array<{ command?: string }> }> } }).hooks.PreToolUse.flatMap((g) => g.hooks);
+        assert.equal(liveHooks.filter((h) => h.command === "echo dup").length, 2, mode);
+        assert.deepEqual(activeTargets(independentGrokHooks(home)), ["cursor:hooks.json|pre_tool_use|echo dup"], mode);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["cursor:hooks.json|pre_tool_use|echo dup"], mode);
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [firstId], mode);
+        assert.throws(() => engine.toggleHook(firstId, true), /already contains.*refusing to insert a duplicate copy/, mode);
+      }
+
+      {
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-hand-readded-dup-lifo-");
+        const claudePath = path.join(home, ".claude", "settings.json");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo dup"]));
+        const id1 = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo dup")!.id;
+        engine.toggleHook(id1, false);
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo dup"]));
+        const id2 = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo dup" && h.states.some((s) => s.status === "on"))!.id;
+        engine.toggleHook(id2, false);
+        const notices = engine.restore(true);
+        assert.equal(notices.some((n) => n.includes("already contains") || n.includes("could not")), false, notices.join(" | "));
+        assert.equal(loadStashedHooks(homes.packdeck).length, 0);
+        const liveHooks = (JSON.parse(fs.readFileSync(claudePath, "utf8")) as { hooks: { PreToolUse: Array<{ hooks: Array<{ command?: string }> }> } }).hooks.PreToolUse.flatMap((g) => g.hooks);
+        assert.equal(liveHooks.filter((h) => h.command === "echo dup").length, 2);
+      }
+
+      // Single Restore with a pre-existing redirected file must also distinguish a pre-mkdir beforeWrite edit
+      // (genuinely off before mkdir) from a post-mkdir ensurePrivateStaging edit (staging-time change).
+      for (const stage of ["beforeWrite", "ensurePrivateStaging"] as const) {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-single-restore-late-hook-${stage}-`, (file) => { onWrite?.(file); });
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claude-only"]));
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "linked.json"));
+        write(".grok/disabled-hooks", "global/settings:post_tool_use[0].hooks[0]\n");
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        engine.toggleHook(cursorId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+
+        const addPostToolUse = () => {
+          const doc = JSON.parse(fs.readFileSync(claudePath, "utf8")) as { theme?: string; hooks: Record<string, unknown> };
+          doc.hooks.PostToolUse = [{ matcher: "Shell", hooks: [{ type: "command", command: "echo late-post" }] }];
+          fs.writeFileSync(claudePath, JSON.stringify(doc, null, 2) + "\n");
+        };
+        const origEnsure = settingsAclOps.ensurePrivateStaging;
+        let injected = false;
+        if (stage === "beforeWrite") {
+          onWrite = (file) => {
+            if (file === cursorPath && !injected) {
+              injected = true;
+              addPostToolUse();
+            }
+          };
+        } else {
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+            if (sourceFile === cursorPath && !injected) {
+              injected = true;
+              addPostToolUse();
+            }
+            return origEnsure(sourceFile, target, identity);
+          };
+        }
+        try {
+          const expectedErr = stage === "beforeWrite"
+            ? /global\/settings:post_tool_use\[0\]\.hooks\[0\].*shifting off echo late-post/
+            : /changed while Packdeck was staging.*kept .*\.cursor so another hook does not go off in Grok Build/;
+          assert.throws(() => engine.toggleHook(cursorId, true), expectedErr, stage);
+        } finally {
+          settingsAclOps.ensurePrivateStaging = origEnsure;
+        }
+        assert.equal(injected, true, stage);
+        assert.equal(fs.existsSync(cursorPath), false, stage);
+        assert.equal(fs.existsSync(cursorDir), stage === "ensurePrivateStaging", stage);
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [cursorId], stage);
+        if (stage === "beforeWrite") {
+          assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|post_tool_use|echo late-post"], stage);
+          assert.deepEqual(activeTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo claude-only"], stage);
+        } else {
+          assert.deepEqual(disabledTargets(independentGrokHooks(home)), [], stage);
+          assert.deepEqual(
+            activeTargets(independentGrokHooks(home)),
+            ["grok:linked.json|post_tool_use|echo late-post", "grok:linked.json|pre_tool_use|echo claude-only"],
+            stage,
+          );
+        }
+      }
     }
   }
 });
 
 test("spec check replay: recovery orders from written finite-state spec against the real engine", (t) => {
-  // Replays the good reachability witnesses and all six deliberate spec-break counterexample orders from
-  // evidence/recovery-order-spec.txt against the real Packdeck engine, verifying every safety invariant.
+  // Replays two of the five reachability witnesses (goodCleanCommit, goodCleanUndo) and both batch-undo and
+  // compensation-staging variants of the spec-discovered counterexample (spec-break-reconcile-drops-late-prot)
+  // from evidence/recovery-order-spec.txt against the real Packdeck engine. The remaining three witnesses
+  // (goodUndoSavedProt, goodNewlineNoDup, goodPersistentFailKeptOff) and five spec-break orders
+  // (spec-break-skip-backup-confirm, spec-break-remove-before-saving-prot,
+  // spec-break-skip-comp-reconcile-and-replay-guard, spec-break-skip-staging-grok-confirm,
+  // spec-break-clobber-tampered-stash) are covered in the preceding example test (undo-save-prot,
+  // comp-live-newline, forward-off-tampered-stash, comp-corrupt-stash-keeps-live, simultaneous-off-edit,
+  // comp-reconcile-tampered, and comp-wiped-stash-new-prot). The spec covers one target hook per file
+  // (multi-hook same-file batches are covered by lifo-reconcile-prot and partial-undo-disabled-dup above).
 
   // 1. Good witness: clean batch Restore commits and drops stash.
   {

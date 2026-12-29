@@ -971,6 +971,16 @@ function tomlItemPayloadDigest(item: ParsedTomlHook): string {
 interface SettingsOccurrence {
   posKey: string;
   sig: string;
+  rawEvent: string;
+  groupIndex: number;
+  hookIndex: number;
+  flatEntry: boolean;
+}
+
+interface PositionedOccurrenceOwner {
+  occ: SettingsOccurrence;
+  entryId: string | null;
+  savedLines: readonly string[];
 }
 
 // Extracts ordered positioned hook occurrences from a JSON/JSONC or TOML settings file so recovery reconciliation
@@ -995,12 +1005,20 @@ function extractSettingsOccurrences(format: "json" | "toml", text: string | null
             out.push({
               posKey: `${rawEvent}\0${gi}\0${hi}\0grouped`,
               sig: `json-grouped\0${rawEvent}\0${jsonHandlerPayloadDigest(group, handler)}`,
+              rawEvent,
+              groupIndex: gi,
+              hookIndex: hi,
+              flatEntry: false,
             });
           }
         } else {
           out.push({
             posKey: `${rawEvent}\0${gi}\0${0}\0flat`,
             sig: `json-flat\0${rawEvent}\0${sha256Text(canonicalJsonValue(group))}`,
+            rawEvent,
+            groupIndex: gi,
+            hookIndex: 0,
+            flatEntry: true,
           });
         }
       }
@@ -1014,23 +1032,41 @@ function extractSettingsOccurrences(format: "json" | "toml", text: string | null
     return null;
   }
   for (const item of layout.hooks) {
+    const hi = item.rawHookIndex ?? item.hookIndex;
     out.push({
-      posKey: `${item.event.toLowerCase()}\0${item.groupIndex}\0${item.rawHookIndex ?? item.hookIndex}\0grouped`,
+      posKey: `${item.event.toLowerCase()}\0${item.groupIndex}\0${hi}\0grouped`,
       sig: `toml\0${tomlItemPayloadDigest(item)}`,
+      rawEvent: item.event,
+      groupIndex: item.groupIndex,
+      hookIndex: hi,
+      flatEntry: false,
     });
   }
   return out;
+}
+
+function entryPositionKey(entry: StashedHookEntry): string {
+  const eventKey = entry.format === "toml" ? entry.event.toLowerCase() : entry.event;
+  const gi = entry.groupIndex ?? 0;
+  const hi = entry.format === "toml" ? (entry.tomlItemIndex ?? entry.hookIndex ?? 0) : (entry.hookIndex ?? 0);
+  const kind = entry.flatEntry ? "flat" : "grouped";
+  return `${eventKey}\0${gi}\0${hi}\0${kind}`;
+}
+
+function entryExpectedCount(entry: StashedHookEntry, sig: string): number {
+  if (entry.expectedOccurrenceCount !== undefined) return entry.expectedOccurrenceCount;
+  if (entry.beforeFileText !== undefined) {
+    const beforeOccs = extractSettingsOccurrences(entry.format, entry.beforeFileText);
+    if (beforeOccs) return beforeOccs.filter((o) => o.sig === sig).length;
+  }
+  return 1;
 }
 
 function entryOccurrenceSignature(entry: StashedHookEntry): string | null {
   if (entry.beforeFileText !== undefined) {
     const beforeOccs = extractSettingsOccurrences(entry.format, entry.beforeFileText);
     if (beforeOccs) {
-      const eventKey = entry.format === "toml" ? entry.event.toLowerCase() : entry.event;
-      const gi = entry.groupIndex ?? 0;
-      const hi = entry.format === "toml" ? (entry.tomlItemIndex ?? entry.hookIndex ?? 0) : (entry.hookIndex ?? 0);
-      const kind = entry.flatEntry ? "flat" : "grouped";
-      const exact = beforeOccs.find((o) => o.posKey === `${eventKey}\0${gi}\0${hi}\0${kind}`);
+      const exact = beforeOccs.find((o) => o.posKey === entryPositionKey(entry));
       if (exact) return exact.sig;
     }
   }
@@ -1074,32 +1110,37 @@ function assertEntryNotAlreadyLive(
   if (!sig) return;
   const currentOccs = extractSettingsOccurrences(entry.format, currentText);
   if (!currentOccs) return;
-  const liveCount = currentOccs.filter((o) => o.sig === sig).length;
+  const liveMatches = currentOccs.filter((o) => o.sig === sig);
+  const liveCount = liveMatches.length;
   if (liveCount === 0) return;
-  let expectedCount = entry.expectedOccurrenceCount;
-  if (expectedCount === undefined) {
-    if (entry.beforeFileText !== undefined) {
-      const beforeOccs = extractSettingsOccurrences(entry.format, entry.beforeFileText);
-      expectedCount = beforeOccs ? beforeOccs.filter((o) => o.sig === sig).length : 1;
-    } else {
-      expectedCount = 1;
-    }
+
+  const targetFile = sameSpelling(path.resolve(entry.sourceFile));
+  const sameSigOthers = otherStashedForFile.filter(
+    (item) => item.id !== entry.id && sameSpelling(path.resolve(item.sourceFile)) === targetFile && entryOccurrenceSignature(item) === sig,
+  );
+  let maxExpected = entryExpectedCount(entry, sig);
+  for (const other of sameSigOthers) {
+    maxExpected = Math.max(maxExpected, entryExpectedCount(other, sig));
   }
-  if (entry.expectedOccurrenceCount !== undefined) {
-    const targetFile = sameSpelling(path.resolve(entry.sourceFile));
-    let otherSameSig = 0;
-    for (const item of otherStashedForFile) {
-      if (item.id === entry.id) continue;
-      if (sameSpelling(path.resolve(item.sourceFile)) !== targetFile) continue;
-      if (entryOccurrenceSignature(item) === sig) otherSameSig += 1;
-    }
-    if (liveCount + 1 + otherSameSig > expectedCount) {
+  if (liveCount >= maxExpected) {
+    throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`);
+  }
+  // When live plus stashed copies exceed maxExpected, at least one stashed entry is a stale copy of an already-live
+  // occurrence (e.g. after a failed stash drop or unreadable undo). Allow genuinely missing sibling slots while
+  // blocking the already-live copy when exact file state or slot position identifies it.
+  if (liveCount + 1 + sameSigOthers.length > maxExpected) {
+    const currentSha = sha256Text(currentText);
+    if (entry.afterFileSha256 && currentSha === entry.afterFileSha256) return;
+    const trimmedCurrent = currentText.trim();
+    const matchesBefore = (item: StashedHookEntry) =>
+      item.beforeFileText !== undefined && (item.beforeFileText === currentText || item.beforeFileText.trim() === trimmedCurrent);
+    if (matchesBefore(entry) && sameSigOthers.some((other) => !matchesBefore(other))) {
       throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`);
     }
-    return;
-  }
-  if (liveCount >= expectedCount) {
-    throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`);
+    const livePosKeys = new Set(liveMatches.map((o) => o.posKey));
+    if (livePosKeys.has(entryPositionKey(entry)) && sameSigOthers.some((other) => !livePosKeys.has(entryPositionKey(other)))) {
+      throw new PackdeckError(`${entry.sourceFile} already contains ${entry.hookSnapshot.name}; refusing to insert a duplicate copy`);
+    }
   }
 }
 
@@ -1107,6 +1148,45 @@ function stepInsertedPosKey(format: "json" | "toml", mutation: HookPositionMutat
   const eventKey = format === "toml" ? mutation.event.toLowerCase() : mutation.event;
   const kind = mutation.flatEntry ? "flat" : "grouped";
   return `${eventKey}\0${mutation.groupIndex}\0${mutation.hookIndex}\0${kind}`;
+}
+
+// Replay each addition step to obtain each occurrence's final coordinates and owner in the final file text, so both
+// disk reconciliation and live disabled-hooks capture read the hook's actual final slot even when later LIFO steps
+// inserted ahead of earlier ones.
+function buildFinalPositionedOwners(
+  format: "json" | "toml" | undefined,
+  steps: readonly StashSwitchStep[],
+  enabled: boolean,
+): { finalText: string; owners: PositionedOccurrenceOwner[] } | null {
+  if (!format || steps.length === 0) return null;
+  const addingSteps = enabled
+    ? steps
+    : [...steps].reverse().map((s) => ({ ...s, before: s.after, after: s.before ?? "" }));
+  const initialOccs = extractSettingsOccurrences(format, addingSteps[0].before);
+  if (!initialOccs) return null;
+  let owners: PositionedOccurrenceOwner[] =
+    initialOccs.map((occ) => ({ occ, entryId: null, savedLines: [] }));
+  for (const step of addingSteps) {
+    const afterOccs = extractSettingsOccurrences(format, step.after);
+    if (!afterOccs || afterOccs.length !== owners.length + 1) return null;
+    const targetPos = stepInsertedPosKey(format, step.mutation);
+    let insertedIdx = afterOccs.findIndex((o) => o.posKey === targetPos);
+    if (insertedIdx === -1) {
+      let prefix = 0;
+      while (prefix < owners.length && owners[prefix].occ.sig === afterOccs[prefix].sig) prefix += 1;
+      insertedIdx = prefix;
+    }
+    const nextOwners: PositionedOccurrenceOwner[] = [];
+    for (let i = 0; i < afterOccs.length; i += 1) {
+      if (i < insertedIdx) nextOwners.push({ ...owners[i], occ: afterOccs[i] });
+      else if (i === insertedIdx) nextOwners.push({ occ: afterOccs[i], entryId: step.entryId, savedLines: step.savedDisabledLines });
+      else nextOwners.push({ ...owners[i - 1], occ: afterOccs[i] });
+    }
+    owners = nextOwners;
+  }
+  const finalText = addingSteps[addingSteps.length - 1]?.after;
+  if (!finalText) return null;
+  return { finalText, owners };
 }
 
 function reconcileMissingStashIds(
@@ -1127,37 +1207,11 @@ function reconcileMissingStashIds(
     return new Set(allEntryIds);
   }
   if (diskText === expectedText) return new Set();
-  if (!format || steps.length === 0) return new Set(allEntryIds);
-  const addingSteps = enabled
-    ? steps
-    : [...steps].reverse().map((s) => ({ ...s, before: s.after, after: s.before ?? "" }));
-  const initialOccs = extractSettingsOccurrences(format, addingSteps[0].before);
+  if (!format) return new Set(allEntryIds);
+  const built = buildFinalPositionedOwners(format, steps, enabled);
   const diskOccs = extractSettingsOccurrences(format, diskText);
-  if (!initialOccs || !diskOccs) return new Set(allEntryIds);
-
-  // Track exact positioned ownership of every occurrence through each restoration step so identical duplicates
-  // with different positions or saved disabled-hooks lines reconcile to the exact missing occurrence.
-  let owners: Array<{ occ: SettingsOccurrence; entryId: string | null; savedLines: readonly string[] }> =
-    initialOccs.map((occ) => ({ occ, entryId: null, savedLines: [] }));
-  for (const step of addingSteps) {
-    const afterOccs = extractSettingsOccurrences(format, step.after);
-    if (!afterOccs || afterOccs.length !== owners.length + 1) return new Set(allEntryIds);
-    const targetPos = stepInsertedPosKey(format, step.mutation);
-    let insertedIdx = afterOccs.findIndex((o) => o.posKey === targetPos);
-    if (insertedIdx === -1) {
-      // Fallback: locate the single index where afterOccs diverges from owners by signature.
-      let prefix = 0;
-      while (prefix < owners.length && owners[prefix].occ.sig === afterOccs[prefix].sig) prefix += 1;
-      insertedIdx = prefix;
-    }
-    const nextOwners: typeof owners = [];
-    for (let i = 0; i < afterOccs.length; i += 1) {
-      if (i < insertedIdx) nextOwners.push({ ...owners[i], occ: afterOccs[i] });
-      else if (i === insertedIdx) nextOwners.push({ occ: afterOccs[i], entryId: step.entryId, savedLines: step.savedDisabledLines });
-      else nextOwners.push({ ...owners[i - 1], occ: afterOccs[i] });
-    }
-    owners = nextOwners;
-  }
+  if (!built || !diskOccs) return new Set(allEntryIds);
+  const { owners } = built;
 
   // Pass 1: exact positioned + payload match against live disk occurrences.
   const diskUsed = new Array<boolean>(diskOccs.length).fill(false);
@@ -1211,6 +1265,7 @@ function reconcileMissingStashIds(
 }
 
 function captureLiveCoveringLinesForMissing(
+  format: "json" | "toml" | undefined,
   grokGuard: GrokGuardSnapshot | undefined,
   sourceFile: string,
   place: string,
@@ -1228,26 +1283,27 @@ function captureLiveCoveringLinesForMissing(
     const dis = readGrokDisabledHooksState(grokGuard.homes.grok, grokGuard.homes.userHome);
     if (dis.unreadable || dis.names.size === 0) return covered;
     const readers = resolved.target.kind === "json" ? [resolved.target.reader] : resolved.target.readers;
-    const addingSteps = enabled
-      ? steps
-      : [...steps].reverse().map((s) => ({ ...s, before: s.after, after: s.before ?? "" }));
-    const finalText = addingSteps[addingSteps.length - 1]?.after ?? null;
-    if (!finalText) return covered;
-    for (const step of addingSteps) {
-      if (!missingIds.has(step.entryId)) continue;
+    const built = buildFinalPositionedOwners(format, steps, enabled);
+    if (!built) return covered;
+    const { finalText, owners } = built;
+    const readerSlots = readers
+      .map((reader) => ({ reader, slots: extractGrokReaderSlots(reader, finalText) }))
+      .filter((item): item is { reader: GrokJsonReader | GrokTomlReader; slots: GrokHookSlot[] } => item.slots !== null);
+    for (const owner of owners) {
+      if (!owner.entryId || !missingIds.has(owner.entryId) || owner.occ.flatEntry) continue;
       const lines: string[] = [];
-      for (const reader of readers) {
-        const slots = extractGrokReaderSlots(reader, finalText);
-        if (!slots) continue;
+      for (const { reader, slots } of readerSlots) {
         const match = slots.find(
           (s) =>
-            (reader.kind === "toml" ? s.rawEvent.toLowerCase() === step.mutation.event.toLowerCase() : s.rawEvent === step.mutation.event) &&
-            s.groupIndex === step.mutation.groupIndex &&
-            s.hookIndex === step.mutation.hookIndex,
+            (reader.kind === "toml" ? s.rawEvent.toLowerCase() === owner.occ.rawEvent.toLowerCase() : s.rawEvent === owner.occ.rawEvent) &&
+            s.groupIndex === owner.occ.groupIndex &&
+            s.hookIndex === owner.occ.hookIndex,
         );
         if (match && dis.names.has(match.grokName)) lines.push(match.grokName);
       }
-      if (lines.length > 0) covered.set(step.entryId, [...new Set(lines)]);
+      if (lines.length > 0) {
+        covered.set(owner.entryId, [...new Set([...(covered.get(owner.entryId) ?? []), ...lines])]);
+      }
     }
   } catch {
     // Best-effort supplemental capture when the settings file was externally modified or deleted.
@@ -1318,7 +1374,24 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     const base = readStashedHooksStrict(home).filter((item) => !entryIds.has(item.id));
     const toInsert = expectedRecoveryEntries(covered, onlyIds);
     if (!enabled) {
-      save([...base, ...toInsert]);
+      const raised = new Map<string, number>();
+      for (const entry of toInsert) {
+        if (entry.expectedOccurrenceCount === undefined) continue;
+        const sig = entryOccurrenceSignature(entry);
+        if (!sig) continue;
+        const key = `${sameSpelling(path.resolve(entry.sourceFile))}\0${sig}`;
+        raised.set(key, Math.max(raised.get(key) ?? 0, entry.expectedOccurrenceCount));
+      }
+      const updatedBase = raised.size === 0
+        ? base
+        : base.map((item) => {
+            const sig = entryOccurrenceSignature(item);
+            if (!sig) return item;
+            const target = raised.get(`${sameSpelling(path.resolve(item.sourceFile))}\0${sig}`);
+            if (target === undefined || (item.expectedOccurrenceCount ?? 0) >= target) return item;
+            return { ...item, expectedOccurrenceCount: target };
+          });
+      save([...updatedBase, ...toInsert]);
       return;
     }
     const next = [...base];
@@ -1470,7 +1543,6 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     let preWriteStates: GrokReaderStates | undefined;
     let preWriteTexts: Map<string, string | null> | undefined;
     const checkUnchanged = () => {
-      assertSourceUnchanged(fromText, isRollback);
       if (expectedBackup) {
         try {
           assertRecoveryBackupIntact(expectedBackup);
@@ -1479,6 +1551,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
           throw error;
         }
       }
+      assertSourceUnchanged(fromText, isRollback);
       if (guard) confirmGrokGuardUnchanged(guard, preWriteStates, preWriteTexts);
     };
     if (toText === null) {
@@ -1539,22 +1612,28 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     }
   };
 
+  const baselineStashEntries = () => expectedRecoveryEntries(undefined);
+
   const reconcileStashAfterFailedRemoval = (
     error: unknown,
     expectedText: string | null,
     stashWritten: boolean,
+    expectedPriorBackup: readonly StashedHookEntry[] | undefined,
     covered: ReadonlyMap<string, string[]> | undefined,
   ) => {
     const missingIds = reconcileMissingStashIds(format, place, expectedText, steps, enabled, entryIds);
     const mergedCovered = new Map<string, string[]>(covered ?? []);
     if (missingIds.size > 0) {
-      const liveCovered = captureLiveCoveringLinesForMissing(grokGuard, sourceFile, place, steps, enabled, missingIds);
+      const liveCovered = captureLiveCoveringLinesForMissing(format, grokGuard, sourceFile, place, steps, enabled, missingIds);
       for (const [id, lines] of liveCovered) {
         mergedCovered.set(id, [...new Set([...(mergedCovered.get(id) ?? []), ...lines])]);
       }
     }
     const needsProtUpdate = hasNewCovered(covered ?? existingSavedMap, mergedCovered);
     try {
+      if (stashWritten && expectedPriorBackup) {
+        assertRecoveryBackupIntact(expectedPriorBackup);
+      }
       if (missingIds.size === 0) {
         if (stashWritten) dropOwnEntries();
       } else if (!stashWritten || missingIds.size < entryIds.size || needsProtUpdate) {
@@ -1588,7 +1667,8 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
         }
         if (!placeStat) {
           publishedFile = null;
-          const liveCovered = captureLiveCoveringLinesForMissing(grokGuard, sourceFile, place, steps, enabled, entryIds);
+          if (alreadyInStash) assertRecoveryBackupIntact(baselineStashEntries());
+          const liveCovered = captureLiveCoveringLinesForMissing(format, grokGuard, sourceFile, place, steps, enabled, entryIds);
           if (!alreadyInStash || hasNewCovered(existingSavedMap, liveCovered)) addOwnEntries(liveCovered);
           return;
         }
@@ -1597,7 +1677,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
         try {
           assertSourceUnchanged(fromText, true);
         } catch (error) {
-          reconcileStashAfterFailedRemoval(error, fromText, alreadyInStash, undefined);
+          reconcileStashAfterFailedRemoval(error, fromText, alreadyInStash, alreadyInStash ? baselineStashEntries() : undefined, undefined);
           throw error;
         }
       }
@@ -1606,10 +1686,11 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       try {
         ({ guard, covered } = prepareGuard(direction));
       } catch (error) {
-        if (isRollback) reconcileStashAfterFailedRemoval(error, fromText, alreadyInStash, undefined);
+        if (isRollback) reconcileStashAfterFailedRemoval(error, fromText, alreadyInStash, alreadyInStash ? baselineStashEntries() : undefined, undefined);
         throw error;
       }
       const expectedBackup = expectedRecoveryEntries(covered);
+      if (alreadyInStash) assertRecoveryBackupIntact(baselineStashEntries());
       const needsStashWrite = !alreadyInStash || hasNewCovered(existingSavedMap, covered);
       if (needsStashWrite) addOwnEntries(covered);
       assertRecoveryBackupIntact(expectedBackup);
@@ -1620,6 +1701,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
         if (!backupConflict) {
           if (direction === "forward") {
             try {
+              assertRecoveryBackupIntact(expectedBackup);
               dropOwnEntries();
             } catch (dropError) {
               if (error instanceof Error) {
@@ -1627,7 +1709,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
               }
             }
           } else {
-            reconcileStashAfterFailedRemoval(error, fromText, alreadyInStash || needsStashWrite, covered);
+            reconcileStashAfterFailedRemoval(error, fromText, alreadyInStash || needsStashWrite, expectedBackup, covered);
           }
         }
         throw error;
@@ -2987,6 +3069,7 @@ function confirmGrokGuardUnchanged(
       plannedStatesNow,
       snapshot.sourceFile,
       excluded,
+      preWriteTexts ? { preWriteTexts } : undefined,
     );
     if (preMkdirStates && preMkdirStates !== beforeStates) {
       assertRestoreDoesNotRedirectOtherReaders(
