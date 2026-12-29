@@ -314,6 +314,8 @@ export function apply(
   // Read before the switch is worked out, which reads the agents' folders too: one emptied meanwhile held something when it
   // began.
   const held = readHeld(options, state);
+  // Where each of those folders led then. A link may be pointed at another folder at any time in the switch.
+  const places = new Map(settingsFolders(options.homes).map(({ agent, folder }) => [agent, resolvedPlace(folder)]));
   // A switch leaves a folder it found emptied out before it comes here. Any other change stops, as at a closed folder, and so
   // does a switch whose folder was emptied since.
   const emptied = emptiedAgentFolders(home, options.homes).find((folder) => !isLeftOut(folder.path));
@@ -379,13 +381,15 @@ export function apply(
           const place = editOwned(home, state, file, writeOptions, mutate, confirm, agent, undefined, own);
           // The next of the same agent's settings files misses this one too, in a folder that held nothing before.
           own.push(file);
+          // Not place's own folder: the settings file can itself be a link that leads out of the agent's folder.
+          places.set(agent, folder);
           return place;
         } catch (error) {
           // Files lost while one is being replaced fail that step by whatever it asks first, such as the file's access rules.
           // existsSync, not isFolder, which throws for a folder that closes meanwhile and would replace the error told here.
-          // A link pointed at another folder meanwhile has files missing there too, though the folder it led to lost none.
+          // A link pointed at another folder since has files missing there too, though the folder it led to lost none.
           const lost = lostFiles(options, agent, own, file);
-          if (!lost || errorMessage(error).includes(lost) || !fs.existsSync(path.dirname(file)) || resolvedPlace(path.dirname(file)) !== folder) throw error;
+          if (!lost || errorMessage(error).includes(lost) || !fs.existsSync(path.dirname(file)) || resolvedPlace(path.dirname(file)) !== places.get(agent)) throw error;
           throw new PackdeckError(`${lost}. ${errorMessage(error)}`, { cause: error });
         }
       };

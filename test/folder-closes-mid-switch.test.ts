@@ -11,6 +11,7 @@ import { loadApprovals } from "../src/approvals.ts";
 import { loadProfiles, loadState } from "../src/store.ts";
 import { agentFiles, agentFolders, filesOf, inside, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 
 const skip = readsEverything || passesThrough;
 
@@ -301,6 +302,35 @@ test("Antigravity's folder emptied while its settings file is being replaced sto
     assert.deepEqual({ files: others(filesOf(world.home)), profiles: world.profiles() }, before, label);
     world.engine.restore();
     assert.deepEqual(others(agentFiles(world.home)), world.original, `${label}, Restore`);
+  }
+});
+
+// Intent: a review finding, by VISION.md's "Failures are named, never guessed". An agent's folder can be a link, which someone
+// points at an empty folder while Claude Code's settings, the first of the switch, are being written.
+test("an agent's folder that leads outside the allowed folders by its turn is refused for that and is not said to have lost its files", (t) => {
+  for (const [folder, file] of [[".codex", "config.toml"], [antigravity, "config.json"]]) {
+    const outside = scratchFolder(t, "packdeck-other-drive-");
+    let onWrite = (_file: string) => {};
+    const { home, engine, skill } = agentFolders(t, { beforeWrite: (written) => onWrite(written) });
+    const link = path.join(home, folder);
+    fs.renameSync(link, path.join(home, "first"));
+    fs.symlinkSync(path.join(home, "first"), link, "junction");
+    skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+    engine.on("Daily");
+    engine.off("Daily");
+    const unlinked = () => new Map([...filesOf(home)].filter(([name]) => name !== folder));
+    const before = unlinked();
+    onWrite = (written) => {
+      assert.equal(written, path.join(home, ".claude/settings.json"));
+      onWrite = () => {};
+      fs.unlinkSync(link);
+      fs.symlinkSync(outside, link, "junction");
+    };
+    assert.throws(() => engine.on("Daily"), { message: `refusing to write outside Packdeck's homes: ${path.join(link, file)}` });
+    assert.deepEqual(fs.readdirSync(outside), []);
+    assert.deepEqual(unlinked(), before);
   }
 });
 
