@@ -11,9 +11,12 @@ export interface HookFailureConfig {
   enforced?: boolean;
 }
 
-// Kept local instead of importing dedupe.ts so the desktop panel bundle can import hook-blocking.ts without Node built-ins.
-function normalizeEvent(event: string): string {
+export function normalizeHookEvent(event: string): string {
   return event.trim().replace(/[_-]/g, "").toLowerCase();
+}
+
+export function parseHookOnFailure(value: unknown): HookFailureAction | undefined {
+  return value === "block" || value === "continue" ? value : undefined;
 }
 
 export function isHookDialect(value: unknown): value is HookDialect {
@@ -190,32 +193,39 @@ const DEFAULT_FAILED: Record<HookDialect, readonly Rule[]> = {
 
 const BLOCKING = Object.fromEntries(Object.entries(DOCUMENTED).map(([dialect, rules]) => [
   dialect,
-  new Map(rules.flatMap(([events, ...rule]) => events.split(" ").map((event) => [normalizeEvent(event), { event, rule }] as const))),
+  new Map(rules.flatMap(([events, ...rule]) => events.split(" ").map((event) => [normalizeHookEvent(event), { event, rule }] as const))),
 ])) as Record<HookDialect, Map<string, { event: string; rule: Documented[] }>>;
 
 const DEFAULT_FAIL_BLOCKING = Object.fromEntries(Object.entries(DEFAULT_FAILED).map(([dialect, rules]) => [
   dialect,
-  new Map(rules.flatMap(([events, ...rule]) => events.split(" ").map((event) => [normalizeEvent(event), rule] as const))),
+  new Map(rules.flatMap(([events, ...rule]) => events.split(" ").map((event) => [normalizeHookEvent(event), rule] as const))),
 ])) as Record<HookDialect, Map<string, Documented[]>>;
 
 // The agent's own spelling of an event that a person may have typed another way, such as task_completed.
 export function documentedEvent(dialect: HookDialect, event: string): string {
-  return BLOCKING[dialect].get(normalizeEvent(event))?.event ?? event;
+  return BLOCKING[dialect].get(normalizeHookEvent(event))?.event ?? event;
+}
+
+export function isCursorPermissionEvent(event: string): boolean {
+  return Boolean(BLOCKING.cursor.get(normalizeHookEvent(event))?.rule.includes("permission: deny"));
 }
 
 // Baseline failure policy for non-failure verdicts and HTTP dry-runs.
 export function defaultFailPolicy(dialect: HookDialect, event: string, kind: HookKind, config: HookFailureConfig): "fail-open" | "fail-closed" {
   if (configuredFailClosed(dialect, config)) return "fail-closed";
-  const defaults = DEFAULT_FAIL_BLOCKING[dialect].get(normalizeEvent(event));
+  const defaults = DEFAULT_FAIL_BLOCKING[dialect].get(normalizeHookEvent(event));
   if (!defaults?.length) return "fail-open";
   const execFailure: BlockingAnswer = kind === "http" ? "a failed HTTP hook" : "a failed hook";
   return defaults.includes(execFailure) ? "fail-closed" : "fail-open";
 }
 
-// Grok Build desktop documents no output as a hook failure when failClosed is true on events that gate an action.
+// Claude Code WorktreeCreate fails when a hook produces no path; Grok Build desktop treats empty stdout as a failure
+// when failClosed is true on events that gate an action.
 export function emptyStdoutFailsClosed(dialect: HookDialect, event: string, config: HookFailureConfig): boolean {
+  const norm = normalizeHookEvent(event);
+  if (dialect === "claude" && norm === "worktreecreate") return true;
   if (dialect !== "cursor" || !configuredFailClosed(dialect, config)) return false;
-  const rule = BLOCKING[dialect].get(normalizeEvent(event))?.rule;
+  const rule = BLOCKING[dialect].get(norm)?.rule;
   return Boolean(rule?.includes("unusable output"));
 }
 
@@ -246,7 +256,7 @@ export function hookFailPolicyLabel(
   hook: Pick<HookRecord, "rootId" | "harnesses" | "event" | "rawEvent" | "kind" | "failClosed" | "onFailure" | "enforced">,
 ): string {
   const dialect = inferHookDialect(hook);
-  const norm = normalizeEvent(hook.rawEvent ?? hook.event);
+  const norm = normalizeHookEvent(hook.rawEvent ?? hook.event);
   const rule = BLOCKING[dialect].get(norm)?.rule;
   const execFailure: BlockingAnswer = hook.kind === "http" ? "a failed HTTP hook" : "a failed hook";
   if (configuredFailClosed(dialect, hook)) {
@@ -386,7 +396,7 @@ function failureAnswer(outcome: HookOutcome, rule: Documented[]): BlockingAnswer
 
 export function failureFailsClosed(outcome: HookOutcome): boolean {
   if (configuredFailClosed(outcome.dialect, outcome)) return true;
-  const norm = normalizeEvent(outcome.event);
+  const norm = normalizeHookEvent(outcome.event);
   const defaults = DEFAULT_FAIL_BLOCKING[outcome.dialect].get(norm);
   if (!defaults?.length) return false;
   const rule = BLOCKING[outcome.dialect].get(norm)?.rule ?? [];
@@ -420,7 +430,7 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
   const { dialect, event } = outcome;
   const agent = agentName(dialect);
   const cannot = `A hook cannot block ${event} in ${agent}`;
-  const rule = BLOCKING[dialect].get(normalizeEvent(event))?.rule;
+  const rule = BLOCKING[dialect].get(normalizeHookEvent(event))?.rule;
   if (rule?.length === 0) return { blocks: false, note: `${cannot}.` };
   if (isBackgroundCommand(outcome)) {
     const note = `A background command hook cannot block ${event} in ${agent}`;

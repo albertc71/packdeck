@@ -11,6 +11,7 @@ import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-regis
 import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { normalizeHookEvent } from "./hook-blocking.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PARTS_RECORD, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
@@ -372,9 +373,7 @@ function sameContentIn(harness: HarnessId, left: DedupeItem, right: DedupeItem):
   return sameContent(identityIn(harness, left), identityIn(harness, right));
 }
 
-export function normalizeHookEvent(event: string): string {
-  return event.trim().replace(/[_-]/g, "").toLowerCase();
-}
+export { normalizeHookEvent };
 
 // What a clash calls a pack's hook. The hook's record carries the same name, so the app can find the hook a clash is about.
 export function hookClashName(hook: { event?: string; matcher?: string; command: string }): string {

@@ -1286,7 +1286,10 @@ hooks = [{ type = "http", url = "${baseUrl}/grok", failClosed = true, headers = 
 
     // 9. Verdict parser: null rewrites -> allow; non-string decisions & unrecognized Antigravity Stop -> invalid-json
     assert.equal(parseHookVerdict({ dialect: "claude", event: "PreToolUse", exitCode: 0, stdout: JSON.stringify({ updatedInput: null }), stderr: "" }).kind, "allow");
-    assert.equal(parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ updated_input: null }), stderr: "" }).kind, "allow");
+    assert.equal(parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ permission: "allow", updated_input: null }), stderr: "" }).kind, "allow");
+    const cursorMissingPerm = parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ updated_input: null }), stderr: "" });
+    assert.equal(cursorMissingPerm.kind, "invalid-json");
+    assert.equal(cursorMissingPerm.blocksAction, true);
     assert.equal(parseHookVerdict({ dialect: "copilot", event: "preToolUse", exitCode: 0, stdout: JSON.stringify({ modifiedArgs: null }), stderr: "" }).kind, "allow");
     assert.equal(parseHookVerdict({ dialect: "claude", event: "PreToolUse", exitCode: 0, stdout: JSON.stringify({ decision: 123 }), stderr: "" }).kind, "invalid-json");
     assert.equal(parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ permission: true }), stderr: "" }).kind, "invalid-json");

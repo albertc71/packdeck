@@ -17,6 +17,7 @@ import {
 import { programKind } from "./checks.ts";
 import { publicHookRecord } from "./hook-env.ts";
 import { closedBy, folderEntries, isLeftOut, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { parseHookOnFailure } from "./hook-blocking.ts";
 import {
   antigravityPluginEnabled,
   antigravityRuns,
@@ -486,10 +487,6 @@ function collectHandlerHookConditions(
   return out;
 }
 
-function parseOnFailure(value: unknown): HookFailureAction | undefined {
-  return value === "block" || value === "continue" ? value : undefined;
-}
-
 function extractHookTimeout(record: Record<string, unknown>, copilot = false): number | undefined {
   // Copilot documents timeoutSec as primary and timeout as an alias used only when timeoutSec is absent.
   if (copilot && Object.hasOwn(record, "timeoutSec") && record.timeoutSec !== undefined) {
@@ -545,7 +542,7 @@ function extractHookDetails(
     : typeof record.fail_closed === "boolean"
       ? record.fail_closed
       : undefined;
-  const onFailure = parseOnFailure(record.onFailure);
+  const onFailure = parseHookOnFailure(record.onFailure);
   const asyncHook = record.async === true ? true : undefined;
   const asyncRewake = record.asyncRewake === true ? true : undefined;
   const env = parseEnvRecord(record.env);
@@ -2111,7 +2108,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
           : typeof hook.entry.fail_closed === "boolean"
             ? hook.entry.fail_closed
             : undefined;
-        const entryOnFailure = parseOnFailure(hook.entry.onFailure);
+        const entryOnFailure = parseHookOnFailure(hook.entry.onFailure);
 
         const record: HookRecord = {
           id: hook.id,
@@ -2272,7 +2269,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(() => {
         const tomlText = stashedTomlHookText(entry);
         const onFailure = entry.hookSnapshot.onFailure
-          ?? (entry.entryJson ? parseOnFailure(entry.entryJson.onFailure) : undefined)
+          ?? (entry.entryJson ? parseHookOnFailure(entry.entryJson.onFailure) : undefined)
           ?? (tomlText ? parseTomlHooks(tomlText)[0]?.onFailure : undefined);
         return onFailure !== undefined ? { onFailure } : {};
       })(),

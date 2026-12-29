@@ -20,6 +20,7 @@ import {
   HOOK_DIALECTS,
   ignoredFailureSettingWarning,
   inferHookDialect,
+  isCursorPermissionEvent,
   isHookDialect,
   type HookDialect,
 } from "./hook-blocking.ts";
@@ -1843,7 +1844,6 @@ function resolvePreviewInternal(
 
   const hookEnv = hook.env ?? (isRecord(part?.entry.env) ? parseStringRecord(part.entry.env) : undefined);
   const failConfig = { failClosed: hook.failClosed, onFailure: hook.onFailure, enforced: hook.enforced };
-  const failClosed = configuredFailClosed(dialect, failConfig);
   const ignoredFailWarning = ignoredFailureSettingWarning(dialect, failConfig);
   if (ignoredFailWarning) warnings.push(ignoredFailWarning);
   const envScrubbed = scrubHookEnv(baseEnv, {
@@ -1873,7 +1873,6 @@ function resolvePreviewInternal(
     failClosed: hook.failClosed ?? null,
     onFailure: hook.onFailure ?? null,
     enforced: Boolean(hook.enforced),
-    effectiveFailClosed: failClosed,
     ...(hook.async ? { async: true } : {}),
     ...(hook.asyncRewake ? { asyncRewake: true } : {}),
     hookEnvHash: sha256Text(JSON.stringify(Object.entries(hookEnv ?? {}).sort(([a], [b]) => a.localeCompare(b)))),
@@ -2445,62 +2444,63 @@ export function parseHookVerdict(params: HookOutcome): HookVerdict {
   return { ...answered, blocksAction: blocks, ...(note ? { blockNote: note } : {}) };
 }
 
+type VerdictBase = { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" };
+type FailedVerdictBase = VerdictBase & { kind: "fail-open" | "fail-closed"; blocksAction: boolean };
+type InvalidVerdictBase = VerdictBase & { kind: "invalid-json"; blocksAction: boolean };
+interface VerdictContext {
+  base: VerdictBase;
+  failed: FailedVerdictBase;
+  invalid: InvalidVerdictBase;
+  httpStatus?: number | null;
+}
+
 // What the hook's exit and output say. Here blocksAction means only that the hook answered in a way that blocks where
 // the agent lets it.
 function readHookAnswer(params: HookOutcome): HookVerdict {
   const { dialect, event, exitCode, stdout, stderr } = params;
   const failPolicy = defaultFailPolicy(dialect, event, params.httpStatus !== undefined ? "http" : "command", params);
-  const base = { dialect, event, failPolicy };
-  const fail = (): "fail-open" | "fail-closed" => (failureFailsClosed(params) ? "fail-closed" : "fail-open");
+  const base: VerdictBase = { dialect, event, failPolicy };
+  const effectiveFailPolicy: "fail-open" | "fail-closed" = failureFailsClosed(params) ? "fail-closed" : "fail-open";
+  const failed: FailedVerdictBase = {
+    ...base,
+    failPolicy: effectiveFailPolicy,
+    kind: effectiveFailPolicy,
+    blocksAction: effectiveFailPolicy === "fail-closed",
+  };
+  const invalid: InvalidVerdictBase = {
+    ...base,
+    failPolicy: effectiveFailPolicy,
+    kind: "invalid-json",
+    blocksAction: effectiveFailPolicy === "fail-closed",
+  };
+  const ctx: VerdictContext = { base, failed, invalid, httpStatus: params.httpStatus };
   const stderrTrim = stderr.trim();
 
   if (params.cancelled) {
     return { ...base, kind: "cancelled", blocksAction: false, reason: "Hook test was stopped by user." };
   }
   if (params.timedOut) {
-    const policy = fail();
-    return {
-      ...base,
-      failPolicy: policy,
-      kind: policy,
-      blocksAction: policy === "fail-closed",
-      reason: `Hook timed out (${policy}).`,
-    };
+    return { ...failed, reason: `Hook timed out (${effectiveFailPolicy}).` };
   }
   if (params.outputLimitExceeded) {
-    const policy = fail();
     return {
-      ...base,
-      failPolicy: policy,
-      kind: policy,
-      blocksAction: policy === "fail-closed",
-      reason: `Hook output exceeded the ${HARD_FLOOD_BYTES / (1024 * 1024)} MiB hard flood limit (${policy}).`,
+      ...failed,
+      reason: `Hook output exceeded the ${HARD_FLOOD_BYTES / (1024 * 1024)} MiB hard flood limit (${effectiveFailPolicy}).`,
     };
   }
   if (params.startError) {
-    const policy = fail();
-    return {
-      ...base,
-      failPolicy: policy,
-      kind: policy,
-      blocksAction: policy === "fail-closed",
-      reason: `Hook execution failed: ${params.startError} (${policy}).`,
-    };
+    return { ...failed, reason: `Hook execution failed: ${params.startError} (${effectiveFailPolicy}).` };
   }
   if (params.httpStatus !== undefined && params.httpStatus !== null && (params.httpStatus < 200 || params.httpStatus >= 300)) {
-    const policy = fail();
-    return {
-      ...base,
-      failPolicy: policy,
-      kind: policy,
-      blocksAction: policy === "fail-closed",
-      reason: `HTTP hook returned status ${params.httpStatus} (${policy}).`,
-    };
+    return { ...failed, reason: `HTTP hook returned status ${params.httpStatus} (${effectiveFailPolicy}).` };
   }
 
   // Exit code semantics differ by harness dialect:
   // - Antigravity treats every non-zero exit code as an execution error (fail-open / fail-closed).
   // - Claude Code, Grok Build, Codex, Cursor, and Copilot treat exit code 2 as a deny on the events it can block.
+  // - On other non-zero exit codes, Claude Code lets valid JSON fields decide (unless onFailure is "block" or the event
+  //   is WorktreeCreate/WorktreeRemove), and the Grok Build terminal honors a PreToolUse deny, UserPromptSubmit block or
+  //   Stop decision on stdout.
   if (exitCode !== 0 && exitCode !== null) {
     if (exitCode === 2 && dialect !== "antigravity") {
       return {
@@ -2510,36 +2510,50 @@ function readHookAnswer(params: HookOutcome): HookVerdict {
         reason: stderrTrim || stdout.trim() || "Exited with code 2.",
       };
     }
-    const policy = fail();
-    return {
-      ...base,
-      failPolicy: policy,
-      kind: policy,
-      blocksAction: policy === "fail-closed",
-      reason: stderrTrim || `Hook exited with code ${exitCode} (${policy}).`,
-    };
+    if (params.httpStatus === undefined && (dialect === "claude" || dialect === "grok")) {
+      const trimmed = stdout.trim();
+      if (trimmed) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          parsed = null;
+        }
+        if (isRecord(parsed)) {
+          const docEvent = documentedEvent(dialect, event);
+          const candidate = parseClaudeFamilyJson(parsed, ctx);
+          if (dialect === "claude") {
+            if (!configuredFailClosed("claude", params) && docEvent !== "WorktreeCreate" && docEvent !== "WorktreeRemove" && candidate.kind !== "invalid-json") {
+              return candidate;
+            }
+          } else if (docEvent === "Stop" || docEvent === "SubagentStop" || docEvent === "SubagentEnd") {
+            if (candidate.kind !== "invalid-json") return candidate;
+          } else if (
+            (docEvent === "PreToolUse" || docEvent === "UserPromptSubmit")
+            && candidate.kind === "deny"
+            && documentedBlocking(params, candidate).blocks
+          ) {
+            return candidate;
+          }
+        }
+      }
+    }
+    return { ...failed, reason: stderrTrim || `Hook exited with code ${exitCode} (${effectiveFailPolicy}).` };
   }
   if (exitCode === null) {
-    const policy = fail();
-    return {
-      ...base,
-      failPolicy: policy,
-      kind: policy,
-      blocksAction: policy === "fail-closed",
-      reason: stderrTrim || `Hook terminated by signal (${policy}).`,
-    };
+    return { ...failed, reason: stderrTrim || `Hook terminated by signal (${effectiveFailPolicy}).` };
   }
 
   const trimmed = stdout.trim();
   if (!trimmed) {
     if (emptyStdoutFailsClosed(dialect, event, params)) {
+      const noPath = dialect === "claude" && documentedEvent("claude", event) === "WorktreeCreate";
       return {
-        ...base,
-        failPolicy: "fail-closed",
-        kind: "fail-closed",
-        blocksAction: true,
+        ...failed,
         parsedJson: null,
-        reason: "Hook exited 0 with no output (fail-closed).",
+        reason: noPath
+          ? "WorktreeCreate hook returned no worktree path (fail-closed)."
+          : "Hook exited 0 with no output (fail-closed).",
       };
     }
     return {
@@ -2556,12 +2570,8 @@ function readHookAnswer(params: HookOutcome): HookVerdict {
     parsed = JSON.parse(trimmed);
   } catch (error) {
     const parseError = error instanceof Error ? error.message : String(error);
-    const policy = fail();
     return {
-      ...base,
-      failPolicy: policy,
-      kind: "invalid-json",
-      blocksAction: policy === "fail-closed",
+      ...invalid,
       parsedJson: null,
       parseError,
       reason: params.stdoutTruncated
@@ -2570,46 +2580,44 @@ function readHookAnswer(params: HookOutcome): HookVerdict {
     };
   }
   if (!isRecord(parsed)) {
-    const policy = fail();
     return {
-      ...base,
-      failPolicy: policy,
-      kind: "invalid-json",
-      blocksAction: policy === "fail-closed",
+      ...invalid,
       parsedJson: null,
       parseError: "Hook stdout JSON must be an object",
       reason: "Hook stdout JSON must be a JSON object.",
     };
   }
 
-  const invalidPolicy = fail();
   if (dialect === "antigravity") {
-    return parseAntigravityJson(parsed, { ...base, event: documentedEvent(dialect, event) }, invalidPolicy);
+    const agyEvent = documentedEvent(dialect, event);
+    return parseAntigravityJson(parsed, {
+      ...ctx,
+      base: { ...base, event: agyEvent },
+      failed: { ...failed, event: agyEvent },
+      invalid: { ...invalid, event: agyEvent },
+    });
   }
   if (dialect === "cursor") {
-    return parseCursorJson(parsed, base, invalidPolicy);
+    return parseCursorJson(parsed, ctx);
   }
   if (dialect === "copilot") {
-    return parseCopilotJson(parsed, base, invalidPolicy);
+    return parseCopilotJson(parsed, ctx);
   }
-  return parseClaudeFamilyJson(parsed, base, invalidPolicy);
+  return parseClaudeFamilyJson(parsed, ctx);
 }
 
 function parseAntigravityJson(
   obj: Record<string, unknown>,
-  base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
-  invalidPolicy: "fail-open" | "fail-closed",
+  ctx: VerdictContext,
 ): HookVerdict {
+  const { base, failed, invalid } = ctx;
   const allowedKeys = ANTIGRAVITY_ALLOWED_KEYS[base.event];
   const unknownKeys = allowedKeys ? Object.keys(obj).filter((k) => !allowedKeys.has(k)) : [];
 
   if (base.event === "PreToolUse") {
     if (obj.decision !== undefined && typeof obj.decision !== "string") {
       return {
-        ...base,
-        failPolicy: invalidPolicy,
-        kind: "invalid-json",
-        blocksAction: invalidPolicy === "fail-closed",
+        ...invalid,
         parsedJson: obj,
         parseError: "Antigravity PreToolUse decision must be a string",
         reason: "Antigravity PreToolUse decision must be a string.",
@@ -2619,10 +2627,7 @@ function parseAntigravityJson(
     const validDecision = rawDecision === "allow" || rawDecision === "deny" || rawDecision === "ask" || rawDecision === "force_ask";
     if (rawDecision !== undefined && !validDecision) {
       return {
-        ...base,
-        failPolicy: invalidPolicy,
-        kind: "invalid-json",
-        blocksAction: invalidPolicy === "fail-closed",
+        ...invalid,
         parsedJson: obj,
         parseError: `Unrecognized Antigravity decision "${obj.decision}"`,
         reason: `Unrecognized Antigravity PreToolUse decision "${String(obj.decision)}".`,
@@ -2631,10 +2636,7 @@ function parseAntigravityJson(
     // Antigravity ignores unknown keys on user/workspace PreToolUse only when an explicit valid decision is present.
     if (unknownKeys.length > 0 && !validDecision) {
       return {
-        ...base,
-        failPolicy: invalidPolicy,
-        kind: "invalid-json",
-        blocksAction: invalidPolicy === "fail-closed",
+        ...invalid,
         parsedJson: obj,
         parseError: `Unknown protojson keys: ${unknownKeys.join(", ")}`,
         reason: `Antigravity strict protojson rejected unknown keys: ${unknownKeys.join(", ")}.`,
@@ -2671,9 +2673,7 @@ function parseAntigravityJson(
     }
     if (base.failPolicy === "fail-closed" && Object.keys(obj).length > 0 && !rawDecision && obj.allowTool !== true) {
       return {
-        ...base,
-        kind: "fail-closed",
-        blocksAction: true,
+        ...failed,
         reason: "Fail-closed Antigravity PreToolUse hook returned non-empty JSON without an explicit decision.",
         parsedJson: obj,
       };
@@ -2690,10 +2690,7 @@ function parseAntigravityJson(
 
   if (unknownKeys.length > 0) {
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: `Unknown protojson keys: ${unknownKeys.join(", ")}`,
       reason: `Antigravity ${base.event} strict protojson rejected unknown keys: ${unknownKeys.join(", ")}.`,
@@ -2717,10 +2714,7 @@ function parseAntigravityJson(
   if (base.event === "Stop") {
     if (obj.decision !== undefined && typeof obj.decision !== "string") {
       return {
-        ...base,
-        failPolicy: invalidPolicy,
-        kind: "invalid-json",
-        blocksAction: invalidPolicy === "fail-closed",
+        ...invalid,
         parsedJson: obj,
         parseError: "Antigravity Stop decision must be a string",
         reason: "Antigravity Stop decision must be a string.",
@@ -2729,10 +2723,7 @@ function parseAntigravityJson(
     const decision = typeof obj.decision === "string" ? obj.decision.toLowerCase() : undefined;
     if (decision !== undefined && !["", "continue", "allow", "stop"].includes(decision)) {
       return {
-        ...base,
-        failPolicy: invalidPolicy,
-        kind: "invalid-json",
-        blocksAction: invalidPolicy === "fail-closed",
+        ...invalid,
         parsedJson: obj,
         parseError: `Unrecognized Antigravity Stop decision "${obj.decision}"`,
         reason: `Unrecognized Antigravity Stop decision "${String(obj.decision)}".`,
@@ -2753,10 +2744,7 @@ function parseAntigravityJson(
 
   if (obj.terminationBehavior !== undefined && typeof obj.terminationBehavior !== "string") {
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: "Antigravity terminationBehavior must be a string",
       reason: "Antigravity terminationBehavior must be a string.",
@@ -2766,10 +2754,7 @@ function parseAntigravityJson(
   const injectSteps = Array.isArray(obj.injectSteps) ? obj.injectSteps : [];
   if (term && term !== "terminate" && term !== "force_continue") {
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: `Unrecognized terminationBehavior "${obj.terminationBehavior}"`,
       reason: `Unrecognized Antigravity terminationBehavior "${String(obj.terminationBehavior)}".`,
@@ -2808,9 +2793,9 @@ function parseAntigravityJson(
 
 function parseCursorJson(
   obj: Record<string, unknown>,
-  base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
-  invalidPolicy: "fail-open" | "fail-closed",
+  ctx: VerdictContext,
 ): HookVerdict {
+  const { base, invalid } = ctx;
   const userMessage = asNonEmptyString(obj.user_message) ?? asNonEmptyString(obj.userMessage);
   const agentMessage = asNonEmptyString(obj.agent_message) ?? asNonEmptyString(obj.agentMessage);
   const reason = userMessage ?? agentMessage ?? asNonEmptyString(obj.reason);
@@ -2826,10 +2811,7 @@ function parseCursorJson(
   const rawPermVal = obj.permission !== undefined ? obj.permission : obj.decision;
   if (rawPermVal !== undefined && typeof rawPermVal !== "string") {
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: `${DESKTOP} hook permission/decision must be a string`,
       reason: `${DESKTOP} hook permission/decision must be a string.`,
@@ -2840,10 +2822,7 @@ function parseCursorJson(
 
   if (rawPerm !== undefined && !["allow", "deny", "block", "ask"].includes(rawPerm)) {
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: `Unrecognized ${DESKTOP} permission "${rawPerm}"`,
       reason: `Unrecognized ${DESKTOP} hook permission "${rawPerm}".`,
@@ -2851,6 +2830,16 @@ function parseCursorJson(
   }
   if (rawPerm === "deny" || rawPerm === "block") {
     return { ...base, kind: "deny", blocksAction: true, reason: reason ?? `Denied by ${DESKTOP} hook.`, ...messages, parsedJson: obj };
+  }
+  // Permission hooks fail closed on any answer missing a valid permission field, even when failClosed is false.
+  if (isCursorPermissionEvent(base.event) && (typeof obj.permission !== "string" || !["allow", "deny", "ask"].includes(obj.permission))) {
+    return {
+      ...invalid,
+      parsedJson: obj,
+      parseError: `${DESKTOP} permission hook requires permission "allow", "deny", or "ask"`,
+      reason: `${DESKTOP} permission hooks require a valid permission ("allow", "deny", or "ask").`,
+      ...messages,
+    };
   }
   if (rawPerm === "ask") {
     return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Hook requested user confirmation.", ...messages, parsedJson: obj };
@@ -2893,9 +2882,9 @@ function parseCursorJson(
 
 function parseCopilotJson(
   obj: Record<string, unknown>,
-  base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
-  invalidPolicy: "fail-open" | "fail-closed",
+  ctx: VerdictContext,
 ): HookVerdict {
+  const { base, invalid } = ctx;
   const isPermReq = documentedEvent("copilot", base.event) === "permissionRequest";
   const reason = asNonEmptyString(obj.permissionDecisionReason)
     ?? (isPermReq ? asNonEmptyString(obj.message) : undefined)
@@ -2906,10 +2895,7 @@ function parseCopilotJson(
   const rawDecisionVal = obj.permissionDecision !== undefined ? obj.permissionDecision : obj.decision;
   if (rawDecisionVal !== undefined && typeof rawDecisionVal !== "string") {
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: "Copilot hook permissionDecision/decision must be a string",
       reason: "Copilot hook permissionDecision/decision must be a string.",
@@ -2919,10 +2905,7 @@ function parseCopilotJson(
 
   if (rawDecision !== undefined && !["allow", "deny", "block", "ask"].includes(rawDecision)) {
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: `Unrecognized Copilot permissionDecision "${rawDecision}"`,
       reason: `Unrecognized Copilot permissionDecision "${rawDecision}".`,
@@ -2931,10 +2914,7 @@ function parseCopilotJson(
   // Copilot documents behavior only on permissionRequest; other events ignore unsupported verdict fields.
   if (isPermReq && obj.behavior !== undefined && typeof obj.behavior !== "string") {
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: "Copilot hook behavior must be a string",
       reason: "Copilot hook behavior must be a string.",
@@ -2943,10 +2923,7 @@ function parseCopilotJson(
   const rawBehavior = typeof obj.behavior === "string" ? obj.behavior.toLowerCase() : undefined;
   if (isPermReq && rawBehavior !== undefined && rawBehavior !== "allow" && rawBehavior !== "deny") {
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: `Unrecognized Copilot behavior "${rawBehavior}"`,
       reason: `Unrecognized Copilot behavior "${rawBehavior}".`,
@@ -2979,10 +2956,23 @@ function parseCopilotJson(
 
 function parseClaudeFamilyJson(
   obj: Record<string, unknown>,
-  base: { dialect: HookDialect; event: string; failPolicy: "fail-open" | "fail-closed" },
-  invalidPolicy: "fail-open" | "fail-closed",
+  ctx: VerdictContext,
 ): HookVerdict {
+  const { base, invalid, httpStatus } = ctx;
   const hso = isRecord(obj.hookSpecificOutput) ? obj.hookSpecificOutput : null;
+  // WorktreeCreate HTTP hooks do not use allow/block decisions; creation fails unless hookSpecificOutput carries a path.
+  if (base.dialect === "claude" && documentedEvent("claude", base.event) === "WorktreeCreate" && httpStatus !== undefined) {
+    const worktreePath = hso?.hookEventName === "WorktreeCreate" ? asNonEmptyString(hso.worktreePath) : undefined;
+    if (!worktreePath) {
+      return {
+        ...invalid,
+        parsedJson: obj,
+        parseError: 'WorktreeCreate HTTP hook requires hookSpecificOutput.hookEventName "WorktreeCreate" and a non-empty worktreePath',
+        reason: 'Claude Code WorktreeCreate HTTP hooks require hookSpecificOutput with hookEventName: "WorktreeCreate" and a non-empty worktreePath.',
+      };
+    }
+    return { ...base, kind: "allow", blocksAction: false, reason: `WorktreeCreate returned path ${worktreePath}.`, parsedJson: obj };
+  }
   const hsoDecision = isRecord(hso?.decision) ? hso.decision : null;
   const isPermReq = (base.dialect === "claude" || base.dialect === "codex")
     && documentedEvent(base.dialect, base.event) === "PermissionRequest";
@@ -3021,10 +3011,7 @@ function parseClaudeFamilyJson(
   if ((useDecisionObject || rawPermVal !== undefined) && typeof rawPermVal !== "string") {
     const field = useDecisionObject ? "decision.behavior" : "permissionDecision/decision";
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: `Hook ${field} must be a string`,
       reason: `Hook ${field} must be a string.`,
@@ -3038,10 +3025,7 @@ function parseClaudeFamilyJson(
   if (rawPerm !== undefined && !validPerms.includes(rawPerm)) {
     const field = useDecisionObject ? "decision.behavior" : "decision";
     return {
-      ...base,
-      failPolicy: invalidPolicy,
-      kind: "invalid-json",
-      blocksAction: invalidPolicy === "fail-closed",
+      ...invalid,
       parsedJson: obj,
       parseError: `Unrecognized ${field} "${rawPerm}"`,
       reason: `Unrecognized hook ${field} "${rawPerm}".`,
@@ -3055,10 +3039,7 @@ function parseClaudeFamilyJson(
     // Claude Code and Codex both require hookEventName on hookSpecificOutput before honoring a PermissionRequest allow.
     if (hso?.hookEventName !== "PermissionRequest") {
       return {
-        ...base,
-        failPolicy: invalidPolicy,
-        kind: "invalid-json",
-        blocksAction: invalidPolicy === "fail-closed",
+        ...invalid,
         parsedJson: obj,
         parseError: 'PermissionRequest hookSpecificOutput requires hookEventName "PermissionRequest"',
         reason: 'PermissionRequest hookSpecificOutput requires hookEventName: "PermissionRequest".',
@@ -3083,10 +3064,7 @@ function parseClaudeFamilyJson(
                     : null;
       if (unsupported) {
         return {
-          ...base,
-          failPolicy: invalidPolicy,
-          kind: "invalid-json",
-          blocksAction: invalidPolicy === "fail-closed",
+          ...invalid,
           parsedJson: obj,
           parseError: `Codex PermissionRequest does not support ${unsupported}`,
           reason: `Codex PermissionRequest hooks do not support ${unsupported}; Codex treats this output as a failed hook.`,

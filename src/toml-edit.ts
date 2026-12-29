@@ -4,6 +4,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { parseHookOnFailure } from "./hook-blocking.ts";
+import type { HookFailureAction } from "./types.ts";
 
 export function upsertTable(text: string, header: string, assignments: Record<string, string> | null): string {
   const newline = lineEnding(text);
@@ -901,7 +903,7 @@ export interface ParsedTomlHook {
   url?: string;
   timeout?: number;
   failClosed?: boolean;
-  onFailure?: "block" | "continue";
+  onFailure?: HookFailureAction;
   async?: boolean;
   enforced?: boolean;
   env?: Record<string, string>;
@@ -1334,10 +1336,6 @@ export function tomlMcpServerDefinition(text: string, serverName: string): TomlM
   };
 }
 
-function parseTomlOnFailure(value: unknown): "block" | "continue" | undefined {
-  return value === "block" || value === "continue" ? value : undefined;
-}
-
 // Parses TOML hooks and their group structure in one pass for Grok Build styles
 // ([[hooks.<Event>]] with inline hooks=[{...}] or nested [[hooks.<Event>.hooks]], [hooks] table event arrays,
 // and top-level dotted hooks.<Event> = [...]) and Kimi Code style ([[hooks]]).
@@ -1438,7 +1436,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         const args = Array.isArray(rec.args) ? rec.args.filter((v): v is string => typeof v === "string") : undefined;
         const timeout = typeof rec.timeout === "number" ? rec.timeout : undefined;
         const failClosed = typeof rec.failClosed === "boolean" ? rec.failClosed : typeof rec.fail_closed === "boolean" ? rec.fail_closed : undefined;
-        const onFailure = parseTomlOnFailure(rec.onFailure);
+        const onFailure = parseHookOnFailure(rec.onFailure);
         const asyncHook = rec.async === true ? true : undefined;
         const enforced = rec.enforced === true || groupEnforced ? true : rec.enforced === false ? false : undefined;
         const env = isStringRecord(rec.env) ? rec.env : undefined;
@@ -1547,7 +1545,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
       const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
       const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
       const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
-      const onFailure = parseTomlOnFailure(fields.onFailure);
+      const onFailure = parseHookOnFailure(fields.onFailure);
       const asyncHook = fields.async === true ? true : undefined;
       const enforced = typeof fields.enforced === "boolean" ? fields.enforced : typeof fields.policy === "boolean" ? fields.policy : undefined;
       const env = isStringRecord(fields.env) ? fields.env : undefined;
@@ -1646,7 +1644,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           const args = Array.isArray(rec.args) ? rec.args.filter((v): v is string => typeof v === "string") : undefined;
           const timeout = typeof rec.timeout === "number" ? rec.timeout : undefined;
           const failClosed = typeof rec.failClosed === "boolean" ? rec.failClosed : typeof rec.fail_closed === "boolean" ? rec.fail_closed : undefined;
-          const onFailure = parseTomlOnFailure(rec.onFailure);
+          const onFailure = parseHookOnFailure(rec.onFailure);
           const asyncHook = rec.async === true ? true : undefined;
           const enforced = rec.enforced === true || blockEnforced ? true : rec.enforced === false ? false : undefined;
           const env = isStringRecord(rec.env) ? rec.env : undefined;
@@ -1703,7 +1701,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
         const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
         const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
-        const onFailure = parseTomlOnFailure(fields.onFailure);
+        const onFailure = parseHookOnFailure(fields.onFailure);
         const asyncHook = fields.async === true ? true : undefined;
         const enforced = typeof fields.enforced === "boolean" ? fields.enforced : undefined;
         const env = isStringRecord(fields.env) ? fields.env : undefined;
@@ -1777,7 +1775,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
       const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
       const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
       const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
-      const onFailure = parseTomlOnFailure(fields.onFailure);
+      const onFailure = parseHookOnFailure(fields.onFailure);
       const asyncHook = fields.async === true ? true : undefined;
       const enforced = fields.enforced === true || ownerBlock?.enforced === true ? true : fields.enforced === false ? false : undefined;
       const env = isStringRecord(fields.env) ? fields.env : undefined;

@@ -342,7 +342,7 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
   // Part A: Bounded exhaustive matrix across all 6 dialects x outcomes x failPolicy
   const payloads: Array<{ name: string; stdout: string; expectedByDialect: (d: HookDialect) => string }> = [
     { name: "empty", stdout: "", expectedByDialect: () => "allow" },
-    { name: "empty-obj", stdout: "{}", expectedByDialect: () => "allow" },
+    { name: "empty-obj", stdout: "{}", expectedByDialect: (d) => (d === "cursor" ? "invalid-json" : "allow") },
     { name: "malformed", stdout: "{bad", expectedByDialect: () => "invalid-json" },
     { name: "malformed-braced", stdout: "{bad}", expectedByDialect: () => "invalid-json" },
     { name: "non-obj", stdout: "[1,2,3]", expectedByDialect: () => "invalid-json" },
@@ -456,7 +456,11 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
 
       // Exit 0 payloads
       for (const p of payloads) {
-        const caseEvent = dialect === "antigravity" && p.name === "inject" ? "PreInvocation" : event;
+        const caseEvent = dialect === "antigravity" && p.name === "inject"
+          ? "PreInvocation"
+          : dialect === "cursor" && p.name === "inject"
+            ? "postToolUse"
+            : event;
         const stdout = dialect === "antigravity" && p.name === "rewrite"
           ? JSON.stringify({ decision: "allow", overwrite: { CommandLine: "ls" } })
           : dialect === "antigravity" && p.name === "null-rewrite-is-allow"
