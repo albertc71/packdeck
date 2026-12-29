@@ -16,7 +16,7 @@ import { scratchFolder } from "./scratch-folder.ts";
 const command = (name: string) => ({ type: "command", command: `echo ${name}` });
 const bash = (...names: string[]) => `${JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: names.map(command) }] } }, null, 2)}\n`;
 
-async function setupHookPanel(t: import("node:test").TestContext, opts: { withSymlink?: boolean; withCodexPair?: boolean } = {}) {
+async function setupHookPanel(t: import("node:test").TestContext, opts: { withSymlink?: boolean; withCodexPair?: boolean; withTwoPiBundles?: boolean } = {}) {
   const { dir, dom, mount } = panelWindow(t);
   const at = (...parts: string[]) => path.join(dir, ...parts);
   for (const folder of [
@@ -62,6 +62,17 @@ async function setupHookPanel(t: import("node:test").TestContext, opts: { withSy
     fs.writeFileSync(at(".codex/hooks/alpha.sh"), "#!/bin/sh\necho alpha\n", "utf8");
     fs.writeFileSync(at(".codex/hooks/beta.sh"), "#!/bin/sh\necho beta\n", "utf8");
     fs.symlinkSync(at(".codex/hooks/alpha.sh"), at(".copilot/hooks/linked.sh"), "file");
+  }
+  if (opts.withTwoPiBundles) {
+    for (const name of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
+      fs.writeFileSync(at(`.config/opencode/plugins/${name}`), `export default function ${name[0]}() {}\n`, "utf8");
+    }
+    fs.mkdirSync(at(".pi/agent/extensions/bundle1"), { recursive: true });
+    fs.mkdirSync(at(".pi/agent/extensions/bundle2"), { recursive: true });
+    fs.symlinkSync(at(".config/opencode/plugins/a.ts"), at(".pi/agent/extensions/bundle1/index.ts"), "file");
+    fs.symlinkSync(at(".config/opencode/plugins/b.ts"), at(".pi/agent/extensions/bundle1/index.js"), "file");
+    fs.symlinkSync(at(".config/opencode/plugins/c.ts"), at(".pi/agent/extensions/bundle2/index.ts"), "file");
+    fs.symlinkSync(at(".config/opencode/plugins/d.ts"), at(".pi/agent/extensions/bundle2/index.js"), "file");
   }
 
   const packdeckHome = at(".packdeck");
@@ -448,4 +459,54 @@ test("Batch reprompt drops approvals from earlier prompts when a symlink moves A
   await waitNoDialog();
   assert.equal(fs.existsSync(alphaFile), false);
   assert.equal(fs.existsSync(betaFile), false);
+});
+
+test("Two-bundle Pi fallback completes through SharedHookSwitchDialog with confirmedInitialReaders", async (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-ui-two-bundle-probe-"))) return;
+  const { at, doc, dom, idle, findCard, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withTwoPiBundles: true });
+
+  doc.querySelector<HTMLButtonElement>("button[data-filters-trigger]")!.click();
+  await waitForDom(doc, "hook harness filter", () => doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]'));
+  const harnessSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]')!;
+  harnessSelect.value = "opencode";
+  harnessSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await idle();
+
+  for (const name of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
+    findCard(name).querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  }
+  await waitForDom(doc, "batch toolbar", () => doc.querySelector<HTMLElement>(".batch-toolbar"));
+  clickButton(doc.querySelector<HTMLElement>(".batch-toolbar")!, "Disable");
+
+  const dlg1 = await waitDialog();
+  assert.match(dlg1.textContent!, /a\.ts/);
+  assert.match(dlg1.textContent!, /c\.ts/);
+  assert.doesNotMatch(dlg1.textContent!, /b\.ts/);
+
+  dlg1.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitForDom(doc, "reprompt naming a, b, c", () => {
+    const el = doc.querySelector<HTMLElement>('[data-testid="shared-hook-confirm-dialog"]');
+    const busy = doc.querySelector("#app")?.getAttribute("aria-busy");
+    return Boolean(el && busy === "false" && el.textContent?.includes("a.ts") && el.textContent?.includes("b.ts") && el.textContent?.includes("c.ts"));
+  });
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitForDom(doc, "reprompt retaining b alongside d", () => {
+    const el = doc.querySelector<HTMLElement>('[data-testid="shared-hook-confirm-dialog"]');
+    const busy = doc.querySelector("#app")?.getAttribute("aria-busy");
+    return Boolean(
+      el &&
+        busy === "false" &&
+        el.textContent?.includes("a.ts") &&
+        el.textContent?.includes("b.ts") &&
+        el.textContent?.includes("c.ts") &&
+        el.textContent?.includes("d.ts"),
+    );
+  });
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  for (const name of ["a.ts", "b.ts", "c.ts", "d.ts"]) {
+    assert.equal(fs.existsSync(at(`.config/opencode/plugins/${name}`)), false, `${name} disabled after confirming all fallbacks`);
+  }
 });

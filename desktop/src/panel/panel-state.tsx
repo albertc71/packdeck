@@ -1231,7 +1231,13 @@ function usePanelState() {
         // Derive confirmedReaders solely from what the current dialog shows; never carry approvals from an earlier prompt.
         const sendTargets = confirm.batch.targets.map((targetItem) => {
           const matched = confirm.items.find((item) => item.id === targetItem.id && item.requestedHarness === targetItem.harness)
-          return matched ? { ...targetItem, confirmedReaders: matched.readers } : targetItem
+          return matched
+            ? {
+                ...targetItem,
+                confirmedReaders: matched.readers,
+                ...(matched.initialReaders ? { confirmedInitialReaders: matched.initialReaders } : {}),
+              }
+            : targetItem
         })
         runSharedHookSwitch(
           () => request("packdeck.hooks.toggleMany", { items: sendTargets, singleAgent: true }),

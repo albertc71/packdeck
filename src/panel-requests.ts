@@ -602,7 +602,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         approvalHash,
         singleAgent === true ? { askShared: true, ...(confirmedReaders !== undefined ? { confirmedReaders } : {}) } : undefined,
       ),
-    "packdeck.hooks.toggleMany": ({ items, singleAgent }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string; confirmedReaders?: HarnessId[] }>; singleAgent?: boolean }) =>
+    "packdeck.hooks.toggleMany": ({ items, singleAgent }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string; confirmedReaders?: HarnessId[]; confirmedInitialReaders?: HarnessId[] }>; singleAgent?: boolean }) =>
       engine.toggleHooksMany(items, singleAgent === true ? { askShared: true } : undefined),
     // Opening an item only shows it, so like the snapshot that listed it, this goes on without a folder Packdeck cannot
     // open; the snapshot names that folder. The previews before a run or a save refuse.

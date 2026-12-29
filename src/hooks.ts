@@ -841,12 +841,34 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       throw error;
     }
   };
+  const entryIds = new Set(entries.map(({ id }) => id));
   const before = loadStashedHooks(home);
-  const others = before.filter((item) => !entries.some(({ id }) => id === item.id));
+  const replaced = before.filter((item) => entryIds.has(item.id));
+  const others = before.filter((item) => !entryIds.has(item.id));
   const after = enabled ? others : [...others, ...entries];
   beforeWrite?.(place);
   swap(!enabled, text, before, after);
-  return () => swap(enabled, [text[1], text[0]], after, before);
+  return () => {
+    // Reload the live stash instead of restoring an old snapshot, so undoing one hook never drops records left
+    // behind by another hook whose settings undo refused a hand edit.
+    const current = loadStashedHooks(home);
+    if (enabled) {
+      if (current.some((item) => entryIds.has(item.id))) {
+        throw new PackdeckError(`${STASH_FILE} changed while Packdeck was switching hooks; cannot safely undo ${path.basename(place)}`);
+      }
+      swap(true, [text[1], text[0]], current, [...current, ...entries]);
+      return;
+    }
+    const matchesSaved = entries.every((entry) => {
+      const saved = current.find((item) => item.id === entry.id);
+      return saved !== undefined && JSON.stringify(saved) === JSON.stringify(entry);
+    });
+    if (!matchesSaved) {
+      throw new PackdeckError(`${STASH_FILE} changed while Packdeck was switching hooks; cannot safely undo ${path.basename(place)}`);
+    }
+    const remaining = [...current.filter((item) => !entryIds.has(item.id)), ...replaced];
+    swap(false, [text[1], text[0]], current, remaining);
+  };
 }
 
 // Grok Build assigns global/settings, global/settings.local, and global/hooks to both its own hooks folder and
@@ -2417,6 +2439,9 @@ export interface HookSharedReaders {
   sourceFile: string;
   requestedHarness: HarnessId;
   readers: HarnessId[];
+  // Set when a mid-batch fallback exposed readers absent at batch start, so preflight verifies the starting set
+  // while execution verifies the full disclosed fallback set.
+  initialReaders?: HarnessId[];
 }
 
 export type HookSwitchMode =
@@ -2429,18 +2454,14 @@ export interface HookBatchItem {
   harness?: HarnessId;
   approvalHash?: string;
   confirmedReaders?: readonly HarnessId[];
+  confirmedInitialReaders?: readonly HarnessId[];
 }
 
 function sameReaders(readers: readonly HarnessId[], confirmed?: readonly HarnessId[]): boolean {
   if (!confirmed) return false;
+  const expected = new Set(readers);
   const seen = new Set(confirmed);
-  return seen.size === readers.length && readers.every((agent) => seen.has(agent));
-}
-
-function coversReaders(readers: readonly HarnessId[], confirmed?: readonly HarnessId[]): boolean {
-  if (!confirmed) return false;
-  const seen = new Set(confirmed);
-  return readers.every((agent) => seen.has(agent));
+  return seen.size === expected.size && [...expected].every((agent) => seen.has(agent));
 }
 
 // Which agents currently read the same file or folder as this hook when switching it for harness would affect another
@@ -2906,7 +2927,7 @@ function switchHook(
   // "named" refuses a shared single-agent switch for the CLI; askShared returns needsConfirmation for the app until
   // every current reader is confirmed. The app's main switch omits mode and switches for all reading agents directly.
   mode?: HookSwitchMode,
-  onUndo?: (undo: () => void) => void,
+  step?: { onUndo?: (undo: () => void) => void; onShared?: (shared: HookSharedReaders) => void },
 ): HookToggleResult {
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
@@ -2973,20 +2994,18 @@ function switchHook(
       if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
     } else {
       const readers = sharedHookReaders(readBy, hook, enabled, harness);
-      if (readers && !sameReaders(readers, mode.confirmedReaders)) {
-        return {
-          hook,
-          changed: false,
-          effects: [],
-          notices: [],
-          needsConfirmation: {
-            id: hook.id,
-            name: hook.name,
-            sourceFile: hook.sourceFile,
-            requestedHarness: harness,
-            readers,
-          },
+      if (readers) {
+        const shared: HookSharedReaders = {
+          id: hook.id,
+          name: hook.name,
+          sourceFile: hook.sourceFile,
+          requestedHarness: harness,
+          readers,
         };
+        if (!sameReaders(readers, mode.confirmedReaders)) {
+          return { hook, changed: false, effects: [], notices: [], needsConfirmation: shared };
+        }
+        step?.onShared?.(shared);
       }
     }
   }
@@ -3002,7 +3021,7 @@ function switchHook(
     const move = checkedMove(home, hookMove(hook), { enabled, quarantined: hook.quarantined }, allowRoots);
     if (!move) return { hook, changed: false, effects: [], notices: [] };
     const undo = move();
-    if (undo) onUndo?.(undo);
+    if (undo) step?.onUndo?.(undo);
     changed = true;
     effects = [...new Set(hook.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
   } else if (targetState.mode === "stash") {
@@ -3011,7 +3030,7 @@ function switchHook(
         return { hook, changed: false, effects: [], notices: [] };
       }
       const { undo } = unstashInlineHookWithUndo(home, hook.id, allowRoots, options.beforeWrite, options.homes);
-      onUndo?.(undo);
+      step?.onUndo?.(undo);
       changed = true;
       effects = [...new Set(hook.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
     } else {
@@ -3019,7 +3038,7 @@ function switchHook(
         return { hook, changed: false, effects: [], notices: [] };
       }
       const { undo } = stashInlineHookWithUndo(home, hook, allowRoots, options.beforeWrite, options.homes);
-      onUndo?.(undo);
+      step?.onUndo?.(undo);
       changed = true;
       effects = [...new Set(hook.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
     }
@@ -3051,20 +3070,26 @@ export function toggleHooksMany(
       const targetState = hook.states.find((state) => state.harness === item.harness);
       if (!targetState || !targetState.canToggle || targetState.mode === "read-only") continue;
       const readers = sharedHookReaders(readBy, hook, item.enabled, item.harness);
-      if (!readers) continue;
-      // Later batch items may carry additional disclosed fallback readers (e.g. Pi index.js after moving index.ts);
-      // preflight accepts them so confirmation cannot loop, while switchHook still enforces an exact match per write.
-      const approved = index === 0
-        ? sameReaders(readers, item.confirmedReaders)
-        : coversReaders(readers, item.confirmedReaders);
-      if (!approved) needsAsk = true;
-      shared.push({
-        id: hook.id,
-        name: hook.name,
-        sourceFile: hook.sourceFile,
-        requestedHarness: item.harness,
-        readers,
-      });
+      // Compare each item's current starting readers against its confirmed starting set: a mid-batch fallback carries
+      // confirmedInitialReaders, while a removed starting reader re-prompts before any earlier hook mutates.
+      const starting: HarnessId[] = readers ?? [item.harness];
+      const expected = index > 0 && item.confirmedInitialReaders !== undefined
+        ? item.confirmedInitialReaders
+        : item.confirmedReaders;
+      if (readers || item.confirmedReaders !== undefined || item.confirmedInitialReaders !== undefined) {
+        if (item.confirmedReaders === undefined || !sameReaders(starting, expected)) {
+          needsAsk = true;
+        }
+      }
+      if (readers) {
+        shared.push({
+          id: hook.id,
+          name: hook.name,
+          sourceFile: hook.sourceFile,
+          requestedHarness: item.harness,
+          readers,
+        });
+      }
     }
     return { shared, needsAsk };
   };
@@ -3081,13 +3106,14 @@ export function toggleHooksMany(
     // Check shared readers across the whole batch before mutating any earlier single-agent item.
     if (mode?.askShared) {
       const { shared, needsAsk } = collectShared(hooks);
-      if (needsAsk) {
+      if (needsAsk && shared.length > 0) {
         return { hooks, changed: false, effects: [], notices: [], needsConfirmation: shared };
       }
     }
   }
   const done: HookToggleResult[] = [];
   const switched: Array<{ result: HookToggleResult; undo?: () => void }> = [];
+  const observed: HookSharedReaders[] = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];
     const settled: Pick<HookToggleResult, "effects" | "commands"> = done.some(ownHookSwitched) ? withProfiles(home, options, effects) : { effects };
@@ -3099,6 +3125,7 @@ export function toggleHooksMany(
         ? { askShared: true as const, ...(item.confirmedReaders !== undefined ? { confirmedReaders: item.confirmedReaders } : {}) }
         : undefined;
       let stepUndo: (() => void) | undefined;
+      let stepShared: HookSharedReaders | undefined;
       const res = switchHook(
         home,
         options,
@@ -3107,7 +3134,10 @@ export function toggleHooksMany(
         item.harness,
         libraryOps ? { ...libraryOps, ...(item.approvalHash ? { approvalHash: item.approvalHash } : {}) } : undefined,
         itemMode,
-        (undo) => { stepUndo = undo; },
+        {
+          onUndo: (undo) => { stepUndo = undo; },
+          onShared: (shared) => { stepShared = shared; },
+        },
       );
       if (res.needsConfirmation) {
         // An earlier switch in this batch (e.g. a Pi index.ts/index.js fallback) or an outside change exposed a new
@@ -3138,17 +3168,42 @@ export function toggleHooksMany(
           );
         }
         const restored = scanHooks(options.homes, home);
-        const { shared } = collectShared(restored);
-        const existing = shared.find((entry) => entry.id === res.needsConfirmation!.id && entry.requestedHarness === res.needsConfirmation!.requestedHarness);
-        if (existing) {
-          existing.readers = [...new Set([...existing.readers, ...res.needsConfirmation.readers])];
-        } else {
-          shared.push(res.needsConfirmation);
+        const { shared: atRest } = collectShared(restored);
+        const keyOf = (id: string, harness: HarnessId) => `${id}\0${harness}`;
+        const atRestByKey = new Map(atRest.map((entry) => [keyOf(entry.id, entry.requestedHarness), entry]));
+        const merged = new Map<string, HookSharedReaders>(atRest.map((entry) => [keyOf(entry.id, entry.requestedHarness), { ...entry }]));
+        // Retain every live fallback observed at earlier writes in this attempt alongside the newly blocked item,
+        // recording the restored-disk starting readers on initialReaders so the next preflight validates both.
+        for (const seen of [...observed, res.needsConfirmation]) {
+          const key = keyOf(seen.id, seen.requestedHarness);
+          const base = atRestByKey.get(key);
+          const starting: HarnessId[] = base ? base.readers : [seen.requestedHarness];
+          if (sameReaders(starting, seen.readers)) {
+            merged.set(key, base ?? seen);
+          } else {
+            const existing = merged.get(key);
+            merged.set(key, {
+              ...seen,
+              readers: [...new Set([...(existing?.readers ?? starting), ...seen.readers])],
+              initialReaders: starting,
+            });
+          }
         }
-        return { hooks: restored, changed: false, effects: [], notices: [], needsConfirmation: shared };
+        const nextShared: HookSharedReaders[] = [];
+        const emitted = new Set<string>();
+        for (const batchItem of items) {
+          if (batchItem.harness === undefined) continue;
+          const key = keyOf(batchItem.id, batchItem.harness);
+          const entry = merged.get(key);
+          if (!entry || emitted.has(key)) continue;
+          emitted.add(key);
+          nextShared.push(entry);
+        }
+        return { hooks: restored, changed: false, effects: [], notices: [], needsConfirmation: nextShared };
       }
       done.push(res);
       switched.push({ result: res, undo: stepUndo });
+      if (stepShared) observed.push(stepShared);
     }
   } catch (error) {
     // The hooks switched before this one stay switched, so the profiles must match them, and no report follows to say what
