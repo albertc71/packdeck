@@ -604,7 +604,7 @@ for (const route of ["direct", "replacement", "backup"]) test(`${route} keeps an
   const hook = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
     if (path.dirname(String(to)) === home && /^\.settings-write-.*\.json$/.test(path.basename(String(to)))) {
       const { stage } = JSON.parse(fs.readFileSync(from, "utf8"));
-      if ((route === "backup") === isBackupName(stage.copy) && !anchor) {
+      if ((route === "backup") === isBackupName(path.basename(stage.copy)) && !anchor) {
         const privateFile: string = stage.anchor;
         assert.equal(fs.statSync(privateFile).size, 0);
         fs.writeFileSync(privateFile, edited);
@@ -1093,7 +1093,8 @@ test("private-stage notices name the actual private anchor or staging cell on re
         if (fault === "missing") {
           expectedPlace = backupCell;
           fs.unlinkSync(backupAnchor);
-          // Edit live file too so stepAway is false and restore() hits settingsBackupSource returning undefined.
+          // Replace live file with a new inode so stepAway is false and restore() hits settingsBackupSource returning undefined.
+          fs.unlinkSync(file);
           fs.writeFileSync(file, '{"theme":"edited"}\n');
         } else {
           expectedPlace = backupAnchor;

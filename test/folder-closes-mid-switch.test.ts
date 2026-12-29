@@ -279,7 +279,7 @@ test("Antigravity's folder emptied while its settings file is being replaced sto
     const world = prepared(t);
     const folder = path.join(world.home, antigravity);
     const before = { files: filesOf(world.home), profiles: world.profiles() };
-    const beforeEntries = fs.readdirSync(folder).sort();
+    const originalEntries = [...new Set([...world.original.keys()].filter((file) => inside(file, [antigravity])).map((file) => path.relative(antigravity, file).split("/")[0]))].sort();
     let back: (() => void) | undefined;
     const original = fs[name] as (...args: unknown[]) => unknown;
     const step = t.mock.method(fs, name, (...args: unknown[]) => {
@@ -319,9 +319,9 @@ test("Antigravity's folder emptied while its settings file is being replaced sto
     assert.deepEqual(agentFiles(world.home), world.original, `${label}, Restore`);
     const afterEntries = fs.readdirSync(folder).sort();
     if (name === "renameSync") {
-      assert.deepEqual(afterEntries, beforeEntries, `${label}, Restore entries`);
+      assert.deepEqual(afterEntries, originalEntries, `${label}, Restore entries`);
     } else {
-      const extra = afterEntries.filter((entry) => !beforeEntries.includes(entry));
+      const extra = afterEntries.filter((entry) => !originalEntries.includes(entry));
       assert.equal(extra.length, 1, `${label}, pre-claim empty cell`);
       assert.match(extra[0], /^\.packdeck-settings-[a-zA-Z0-9]{6}$/, label);
       assert.deepEqual(fs.readdirSync(path.join(folder, extra[0])), [], `${label}, pre-claim cell is empty`);
