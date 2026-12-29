@@ -374,6 +374,7 @@ export function apply(
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => {
         if (!agent) return editOwned(home, state, file, writeOptions, mutate, confirm);
         const own = held.get(agent)!;
+        const folder = resolvedPlace(path.dirname(file));
         try {
           const place = editOwned(home, state, file, writeOptions, mutate, confirm, agent, undefined, own);
           // The next of the same agent's settings files misses this one too, in a folder that held nothing before.
@@ -382,8 +383,9 @@ export function apply(
         } catch (error) {
           // Files lost while one is being replaced fail that step by whatever it asks first, such as the file's access rules.
           // existsSync, not isFolder, which throws for a folder that closes meanwhile and would replace the error told here.
+          // A link pointed at another folder meanwhile has files missing there too, though the folder it led to lost none.
           const lost = lostFiles(options, agent, own, file);
-          if (!lost || errorMessage(error).includes(lost) || !fs.existsSync(path.dirname(file))) throw error;
+          if (!lost || errorMessage(error).includes(lost) || !fs.existsSync(path.dirname(file)) || resolvedPlace(path.dirname(file)) !== folder) throw error;
           throw new PackdeckError(`${lost}. ${errorMessage(error)}`, { cause: error });
         }
       };
