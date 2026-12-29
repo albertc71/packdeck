@@ -940,11 +940,19 @@ function grokCompatHookDirs(homes: Homes): { claude: string; cursor: string } {
 interface GrokCompatHooks {
   claude: boolean;
   cursor: boolean;
+  unreadable?: string;
 }
 
 type GrokGuardTarget =
   | { kind: "json"; stem: string; prefix: string }
-  | { kind: "toml"; prefix: string };
+  | { kind: "toml"; prefixes: Array<"user:" | "requirements/user:"> };
+
+interface GrokGuardResolution {
+  target: GrokGuardTarget | null;
+  hooksDirError?: string;
+  configError?: string;
+  candidatePrefixes: string[];
+}
 
 interface GrokGuardSnapshot {
   homes: Homes;
@@ -957,88 +965,221 @@ interface GrokGuardSnapshot {
   disabledLines: string[];
 }
 
-function readGrokCompatHooksPair(homes: Homes): GrokCompatHooks {
-  const grokConfig = path.join(homes.grok, "config.toml");
-  const warnings: DedupeWarning[] = [];
-  const grokCompat = readGrokCompatState(grokConfig, warnings, homes.userHome);
-  const unread = unreadInLibrary(grokConfig) || warnings.length > 0;
-  return {
-    claude: grokCompat.claude.hooks || unread,
-    cursor: grokCompat.cursor.hooks || unread,
-  };
+// Uses the OS canonical path for existing files so symlinks containing ".." (such as hop/../.claude/settings.json)
+// follow the same resolution order as Grok Build and distinct case-sensitive files never collapse. Falls back to
+// walking remaining symlinks from the deepest existing ancestor when a target file is absent during Restore.
+function canonicalGrokFileKey(file: string): string {
+  try {
+    return fs.realpathSync.native(file);
+  } catch {
+    // Target or a trailing segment does not exist yet (e.g. deleted file during Restore or dangling link).
+  }
+  const resolved = path.resolve(file);
+  const root = path.parse(resolved).root;
+  let current = root;
+  const queue = resolved.slice(root.length).split(path.sep).filter(Boolean);
+  for (let links = 0; queue.length > 0;) {
+    const seg = queue.shift()!;
+    if (seg === ".") continue;
+    if (seg === "..") {
+      current = path.dirname(current);
+      continue;
+    }
+    const next = path.join(current, seg);
+    try {
+      current = fs.realpathSync.native(next);
+      continue;
+    } catch {
+      // Check if next itself is a dangling symlink before keeping it as a plain missing segment.
+    }
+    let linkTarget: string | null = null;
+    try {
+      linkTarget = fs.readlinkSync(next);
+    } catch {
+      // Plain missing segment.
+    }
+    if (linkTarget !== null && links++ < 40) {
+      if (path.isAbsolute(linkTarget)) {
+        const linkRoot = path.parse(linkTarget).root;
+        current = linkRoot;
+        queue.unshift(...linkTarget.slice(linkRoot.length).split(path.sep).filter(Boolean));
+      } else {
+        // Keep raw relative segments so "hop/.." follows "hop" before applying "..".
+        queue.unshift(...linkTarget.split(/[\\/]+/).filter(Boolean));
+      }
+    } else {
+      current = next;
+    }
+  }
+  return current;
 }
 
-function grokCompatHooksFromScan(homes: Homes, grokCompat: ReturnType<typeof readGrokCompatState>): GrokCompatHooks {
-  const unread = unreadInLibrary(path.join(homes.grok, "config.toml"));
-  return {
-    claude: grokCompat.claude.hooks || unread,
-    cursor: grokCompat.cursor.hooks || unread,
-  };
+function canonicalExistingOrFallback(file: string): { key: string; unreadable?: string } {
+  try {
+    return { key: fs.realpathSync.native(file) };
+  } catch (error) {
+    if (!isGone(error)) {
+      const code = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error));
+      return { key: canonicalGrokFileKey(file), unreadable: `${file} could not be resolved (${code})` };
+    }
+    return { key: canonicalGrokFileKey(file) };
+  }
+}
+
+function readGrokCompatHooksState(homes: Homes): GrokCompatHooks {
+  const grokConfig = path.join(homes.grok, "config.toml");
+  const warnings: DedupeWarning[] = [];
+  try {
+    const lstat = fs.lstatSync(grokConfig, { throwIfNoEntry: false });
+    if (!lstat) return { claude: true, cursor: true };
+  } catch (error) {
+    if (isGone(error)) return { claude: true, cursor: true };
+    const code = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error));
+    return { claude: true, cursor: true, unreadable: `${grokConfig} could not be read (${code})` };
+  }
+  try {
+    const grokCompat = readGrokCompatState(grokConfig, warnings, homes.userHome);
+    const unreadable = warnings[0]?.message ?? (unreadInLibrary(grokConfig) ? `${grokConfig} could not be read` : undefined);
+    if (unreadable) return { claude: true, cursor: true, unreadable };
+    return { claude: grokCompat.claude.hooks, cursor: grokCompat.cursor.hooks };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { claude: true, cursor: true, unreadable: `${grokConfig} could not be read (${detail})` };
+  }
+}
+
+function grokCompatHooksFromScan(
+  homes: Homes,
+  grokCompat: ReturnType<typeof readGrokCompatState>,
+  warnings: readonly DedupeWarning[],
+): GrokCompatHooks {
+  const grokConfig = path.join(homes.grok, "config.toml");
+  const unreadable = warnings[0]?.message ?? (unreadInLibrary(grokConfig) ? `${grokConfig} could not be read` : undefined);
+  if (unreadable) return { claude: true, cursor: true, unreadable };
+  return { claude: grokCompat.claude.hooks, cursor: grokCompat.cursor.hooks };
+}
+
+function grokTargetPrefixes(target: GrokGuardTarget | null): readonly string[] {
+  if (!target) return [];
+  return target.kind === "json" ? [target.prefix] : target.prefixes;
 }
 
 function grokTargetKey(target: GrokGuardTarget | null): string {
-  return target ? `${target.kind}:${target.prefix}` : "";
+  if (!target) return "";
+  return target.kind === "json" ? `json:${target.prefix}` : `toml:${target.prefixes.join(",")}`;
 }
 
 // Grok Build 2.0.15 deduplicates JSON hook files by canonical path in load order:
 // ~/.grok/hooks/*.json (sorted by filename), ~/.claude/settings.json, ~/.claude/settings.local.json, ~/.cursor/hooks.json.
-// Returns the single effective Grok reader for sourceFile (or null when Grok does not read it).
-function resolveEffectiveGrokGuardTarget(
+// TOML files (config.toml and requirements.toml) are read separately without superseding one another.
+function resolveGrokGuardTarget(
   homes: Homes,
   sourceFile: string,
   compatHooks: GrokCompatHooks,
-): GrokGuardTarget | null {
-  const targetPlace = sameSpelling(linkPlaces(sourceFile).at(-1)!);
+): GrokGuardResolution {
+  const targetPlace = canonicalGrokFileKey(sourceFile);
   const ext = path.extname(sourceFile).toLowerCase();
 
+  const tomlPrefixes: Array<"user:" | "requirements/user:"> = [];
+  for (const [file, prefix] of [
+    [path.join(homes.grok, "config.toml"), "user:"],
+    [path.join(homes.grok, "requirements.toml"), "requirements/user:"],
+  ] as const) {
+    if (canonicalGrokFileKey(file) === targetPlace) tomlPrefixes.push(prefix);
+  }
+  if (tomlPrefixes.length > 0) {
+    return { target: { kind: "toml", prefixes: tomlPrefixes }, candidatePrefixes: [...tomlPrefixes] };
+  }
+
+  let hooksDirError: string | undefined;
   const grokHooksPath = path.join(homes.grok, "hooks");
-  const grokHooksDir = sameSpelling(linkPlaces(grokHooksPath).at(-1)!);
-  const fileDir = sameSpelling(linkPlaces(path.dirname(sourceFile)).at(-1)!);
+  const grokHooksDir = canonicalGrokFileKey(grokHooksPath);
+  const fileDir = canonicalGrokFileKey(path.dirname(sourceFile));
   const grokJsonNamesSet = new Set<string>();
   try {
     for (const entry of fs.readdirSync(grokHooksPath, { withFileTypes: true })) {
       if (entry.name.toLowerCase().endsWith(".json")) grokJsonNamesSet.add(entry.name);
     }
-  } catch {
-    // ~/.grok/hooks may be absent or unreadable; direct and compat paths still apply below.
+  } catch (error) {
+    if (!isGone(error)) {
+      const code = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error));
+      hooksDirError = `${grokHooksPath} could not be read (${code})`;
+    }
   }
   if (ext === ".json" && fileDir === grokHooksDir) {
     grokJsonNamesSet.add(path.basename(sourceFile));
   }
   const sortedGrokJson = [...grokJsonNamesSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  let grokHooksMatch: Extract<GrokGuardTarget, { kind: "json" }> | null = null;
   for (const name of sortedGrokJson) {
     const candidate = path.join(grokHooksPath, name);
-    if (sameSpelling(linkPlaces(candidate).at(-1)!) === targetPlace) {
+    const resolved = canonicalExistingOrFallback(candidate);
+    if (resolved.unreadable && !hooksDirError) hooksDirError = resolved.unreadable;
+    if (resolved.key === targetPlace) {
       const stem = name.slice(0, -".json".length);
-      return { kind: "json", stem, prefix: `global/${stem}:` };
+      grokHooksMatch = { kind: "json", stem, prefix: `global/${stem}:` };
+      break;
     }
+  }
+  if (grokHooksMatch) {
+    return {
+      target: grokHooksMatch,
+      ...(hooksDirError ? { hooksDirError } : {}),
+      candidatePrefixes: [grokHooksMatch.prefix],
+    };
   }
 
   const compatDirs = grokCompatHookDirs(homes);
-  if (compatHooks.claude) {
-    for (const [file, stem] of [
-      [path.join(compatDirs.claude, "settings.json"), "settings"],
-      [path.join(compatDirs.claude, "settings.local.json"), "settings.local"],
-    ] as const) {
-      if (sameSpelling(linkPlaces(file).at(-1)!) === targetPlace) {
-        return { kind: "json", stem, prefix: `global/${stem}:` };
-      }
+  const compatCandidates = [
+    { file: path.join(compatDirs.claude, "settings.json"), stem: "settings", group: "claude" as const },
+    { file: path.join(compatDirs.claude, "settings.local.json"), stem: "settings.local", group: "claude" as const },
+    { file: path.join(compatDirs.cursor, "hooks.json"), stem: "hooks", group: "cursor" as const },
+  ];
+  const resolvedCompat = compatCandidates.map((item) => ({
+    ...item,
+    ...canonicalExistingOrFallback(item.file),
+  }));
+  const compatPathError = resolvedCompat.find((item) => item.unreadable)?.unreadable;
+  const pickCompat = (flags: { claude: boolean; cursor: boolean }): Extract<GrokGuardTarget, { kind: "json" }> | null => {
+    for (const item of resolvedCompat) {
+      if (!flags[item.group]) continue;
+      if (item.key === targetPlace) return { kind: "json", stem: item.stem, prefix: `global/${item.stem}:` };
     }
-  }
-  if (compatHooks.cursor && sameSpelling(linkPlaces(path.join(compatDirs.cursor, "hooks.json")).at(-1)!) === targetPlace) {
-    return { kind: "json", stem: "hooks", prefix: "global/hooks:" };
+    return null;
+  };
+
+  if (!compatHooks.unreadable) {
+    const target = pickCompat(compatHooks);
+    return {
+      target,
+      ...(hooksDirError ?? compatPathError ? { hooksDirError: hooksDirError ?? compatPathError } : {}),
+      candidatePrefixes: target ? [target.prefix] : [],
+    };
   }
 
-  for (const [file, prefix] of [
-    [path.join(homes.grok, "config.toml"), "user:"],
-    [path.join(homes.grok, "requirements.toml"), "requirements/user:"],
-  ] as const) {
-    if (sameSpelling(linkPlaces(file).at(-1)!) === targetPlace) {
-      return { kind: "toml", prefix };
-    }
+  const possibleByPrefix = new Map<string, Extract<GrokGuardTarget, { kind: "json" }>>();
+  for (const flags of [
+    { claude: true, cursor: false },
+    { claude: false, cursor: true },
+    { claude: true, cursor: true },
+  ]) {
+    const matched = pickCompat(flags);
+    if (matched) possibleByPrefix.set(matched.prefix, matched);
   }
-
-  return null;
+  if (possibleByPrefix.size === 0) {
+    return {
+      target: null,
+      ...(hooksDirError ?? compatPathError ? { hooksDirError: hooksDirError ?? compatPathError } : {}),
+      candidatePrefixes: [],
+    };
+  }
+  const possible = [...possibleByPrefix.values()];
+  return {
+    target: possible[0],
+    ...(hooksDirError ?? compatPathError ? { hooksDirError: hooksDirError ?? compatPathError } : {}),
+    configError: compatHooks.unreadable,
+    candidatePrefixes: possible.map((t) => t.prefix),
+  };
 }
 
 interface MatchedJsonGrokHook {
@@ -1095,56 +1236,79 @@ function sameJsonHookSlot(occupant: MatchedJsonGrokHook, hook: HookRecord): bool
   );
 }
 
+interface PlannedStashEdit {
+  after: string | null;
+  mutations: JsonHookMutation[];
+}
+
 // Grok Build assigns global/settings, global/settings.local, and global/hooks to both its own hooks folder and
 // Claude Code / Cursor compat files, so removing such a line from disabled-hooks would re-enable a hook in both
-// whenever Grok actually loads that other distinct file under the same effective prefix.
+// whenever Grok actually loads (or, under unreadable config, might load) that other distinct file under that prefix.
 function collidingGrokDisabledFile(
   homes: Homes,
   compatHooks: GrokCompatHooks,
   stem: string,
   grokHookName: string,
   sourceFile: string,
-  plannedTexts?: ReadonlyMap<string, string | null>,
-): string | null {
+  planned?: ReadonlyMap<string, PlannedStashEdit>,
+): { file: string; reason: string } | null {
   const key = process.platform === "win32" || process.platform === "darwin" ? stem.toLowerCase() : stem;
   const compatDirs = grokCompatHookDirs(homes);
   const otherFile =
-    key === "settings" && compatHooks.claude
+    key === "settings" && (compatHooks.claude || compatHooks.unreadable)
       ? path.join(compatDirs.claude, "settings.json")
-      : key === "settings.local" && compatHooks.claude
+      : key === "settings.local" && (compatHooks.claude || compatHooks.unreadable)
         ? path.join(compatDirs.claude, "settings.local.json")
-        : key === "hooks" && compatHooks.cursor
+        : key === "hooks" && (compatHooks.cursor || compatHooks.unreadable)
           ? path.join(compatDirs.cursor, "hooks.json")
           : null;
   if (!otherFile) return null;
-  const sourcePlace = sameSpelling(linkPlaces(sourceFile).at(-1)!);
-  const otherPlace = sameSpelling(linkPlaces(otherFile).at(-1)!);
+  const sourcePlace = canonicalGrokFileKey(sourceFile);
+  const otherResolvedKey = canonicalExistingOrFallback(otherFile);
+  if (otherResolvedKey.unreadable) {
+    return {
+      file: otherFile,
+      reason: `${otherResolvedKey.unreadable}, so Packdeck cannot tell whether ${grokHookName} in ~/.grok/disabled-hooks also matches a hook in ${otherFile}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+    };
+  }
+  const otherPlace = otherResolvedKey.key;
   if (otherPlace === sourcePlace) return null;
-  const otherEffective = resolveEffectiveGrokGuardTarget(homes, otherFile, compatHooks);
-  if (!otherEffective || otherEffective.kind !== "json" || otherEffective.prefix !== `global/${stem}:`) return null;
-  if (plannedTexts?.has(otherPlace)) {
-    const planned = plannedTexts.get(otherPlace);
-    if (planned === null || planned === undefined) return null;
-    const matches = matchingJsonGrokHooks(planned, stem, grokHookName);
-    return matches === null || matches.length > 0 ? otherFile : null;
+  // When config.toml is unreadable, test the flag combination where otherFile is active and unshadowed by the other compat agent.
+  const probeFlags = compatHooks.unreadable
+    ? (key === "hooks" ? { claude: false, cursor: true } : { claude: true, cursor: false })
+    : { claude: compatHooks.claude, cursor: compatHooks.cursor };
+  const otherEffective = resolveGrokGuardTarget(homes, otherFile, probeFlags);
+  if (otherEffective.hooksDirError) {
+    return {
+      file: otherFile,
+      reason: `${otherEffective.hooksDirError}, so Packdeck cannot tell whether ${grokHookName} in ~/.grok/disabled-hooks also matches a hook in ${otherFile}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+    };
+  }
+  if (!otherEffective.target || otherEffective.target.kind !== "json" || otherEffective.target.prefix !== `global/${stem}:`) {
+    return null;
+  }
+  const formatCollision = () => (
+    compatHooks.unreadable
+      ? `${compatHooks.unreadable}, so Packdeck cannot tell whether ${grokHookName} in ~/.grok/disabled-hooks also matches a hook in ${otherFile}; edit ~/.grok/disabled-hooks by hand to avoid changing both`
+      : `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches a hook in ${otherFile}; edit ~/.grok/disabled-hooks by hand to avoid changing both`
+  );
+  if (planned?.has(otherPlace)) {
+    const after = planned.get(otherPlace)!.after;
+    if (after === null) return null;
+    const matches = matchingJsonGrokHooks(after, stem, grokHookName);
+    return matches === null || matches.length > 0 ? { file: otherFile, reason: formatCollision() } : null;
   }
   let info: fs.Stats | undefined;
   try {
     info = fs.lstatSync(otherFile, { throwIfNoEntry: false });
   } catch {
-    return otherFile;
+    return { file: otherFile, reason: formatCollision() };
   }
   if (!info) return null;
   const text = safeReadText(otherFile);
-  if (text === null) return otherFile;
+  if (text === null) return { file: otherFile, reason: formatCollision() };
   const matches = matchingJsonGrokHooks(text, stem, grokHookName);
-  return matches === null || matches.length > 0 ? otherFile : null;
-}
-
-interface PlannedStashEdit {
-  before: string | null;
-  after: string | null;
-  mutations: JsonHookMutation[];
+  return matches === null || matches.length > 0 ? { file: otherFile, reason: formatCollision() } : null;
 }
 
 // Verifies that removing grokHookName from ~/.grok/disabled-hooks still targets only the requested hook (neither
@@ -1158,11 +1322,8 @@ function grokDisabledLineSafetyReason(
     expectedSourceText?: string | null;
   },
 ): string | null {
-  const compatHooks = readGrokCompatHooksPair(homes);
-  const sourcePlace = sameSpelling(linkPlaces(hook.sourceFile).at(-1)!);
-  const plannedTexts = opts?.planned
-    ? new Map<string, string | null>([...opts.planned].map(([place, edit]) => [place, edit.after]))
-    : undefined;
+  const compatHooks = readGrokCompatHooksState(homes);
+  const sourcePlace = canonicalGrokFileKey(hook.sourceFile);
   const hookLabel = hook.command ?? hook.url ?? hook.name;
 
   if (opts?.expectedSourceText !== undefined) {
@@ -1179,10 +1340,10 @@ function grokDisabledLineSafetyReason(
   }
 
   const readCurrentOrPlanned = (file: string): { present: boolean; text: string | null } => {
-    const place = sameSpelling(linkPlaces(file).at(-1)!);
-    if (plannedTexts?.has(place)) {
-      const planned = plannedTexts.get(place) ?? null;
-      return { present: planned !== null, text: planned };
+    const place = canonicalGrokFileKey(file);
+    if (opts?.planned?.has(place)) {
+      const after = opts.planned.get(place)!.after;
+      return { present: after !== null, text: after };
     }
     let info: fs.Stats | undefined;
     try {
@@ -1194,7 +1355,9 @@ function grokDisabledLineSafetyReason(
     return { present: true, text: safeReadText(file) };
   };
 
-  const colon = grokHookName.indexOf(":");
+  // Use lastIndexOf because POSIX ~/.grok/hooks/<stem>.json stems may contain colons (e.g. team:local.json),
+  // while the canonical event/index suffix never contains a colon.
+  const colon = grokHookName.lastIndexOf(":");
   const prefix = colon >= 0 ? grokHookName.slice(0, colon) : "";
   if (prefix === "user" || prefix === "requirements/user") {
     const own = readCurrentOrPlanned(hook.sourceFile);
@@ -1278,11 +1441,34 @@ function grokDisabledLineSafetyReason(
     return `${grokHookName} in ~/.grok/disabled-hooks now matches ${occLabel} in ${hook.sourceFile} instead of ${hookLabel}; rescan hooks and try again`;
   }
 
-  const collision = collidingGrokDisabledFile(homes, compatHooks, stem, grokHookName, hook.sourceFile, plannedTexts);
-  if (collision) {
-    return `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches a hook in ${collision}; edit ~/.grok/disabled-hooks by hand to avoid changing both`;
+  const collision = collidingGrokDisabledFile(homes, compatHooks, stem, grokHookName, hook.sourceFile, opts?.planned);
+  return collision ? collision.reason : null;
+}
+
+function assertGrokReaderCertainty(
+  resolved: GrokGuardResolution,
+  disabledState: { names: Set<string>; unreadable?: string },
+  disabledFile: string,
+  sourceFile: string,
+  trackedLines: readonly string[],
+): void {
+  if (!resolved.hooksDirError && !resolved.configError) return;
+  if (disabledState.unreadable) {
+    throw new PackdeckError(`${disabledFile} could not be read (${disabledState.unreadable}); nothing was written`);
   }
-  return null;
+  const hasStandingTracked = trackedLines.some((line) => disabledState.names.has(line));
+  if (resolved.hooksDirError) {
+    const hasGlobalLine = [...disabledState.names].some((name) => name.startsWith("global/"));
+    if (hasGlobalLine || hasStandingTracked) {
+      throw new PackdeckError(`${resolved.hooksDirError}, so Packdeck cannot check whether editing ${sourceFile} would shift a disabled hook; nothing was written`);
+    }
+  }
+  if (resolved.configError) {
+    const hasCandidateLine = [...disabledState.names].some((name) => resolved.candidatePrefixes.some((p) => name.startsWith(p)));
+    if (hasCandidateLine || hasStandingTracked) {
+      throw new PackdeckError(`${resolved.configError}, so Packdeck cannot tell which Grok Build reader applies to ${sourceFile}; nothing was written`);
+    }
+  }
 }
 
 // Captures the effective Grok reader, compat settings, and relevant ~/.grok/disabled-hooks entries once before
@@ -1293,29 +1479,42 @@ function captureGrokGuardSnapshot(
   trackedLines: readonly string[] = [],
 ): GrokGuardSnapshot | undefined {
   if (!homes) return undefined;
-  const compatHooks = readGrokCompatHooksPair(homes);
-  const target = resolveEffectiveGrokGuardTarget(homes, sourceFile, compatHooks);
+  const compatHooks = readGrokCompatHooksState(homes);
+  const resolved = resolveGrokGuardTarget(homes, sourceFile, compatHooks);
   const uniqueTracked = [...new Set(trackedLines)].sort();
   const disabledFile = path.join(homes.grok, "disabled-hooks");
-  if (!target) {
-    return { homes, sourceFile, compatHooks, target, trackedLines: uniqueTracked, disabledFile, disabledNames: new Set(), disabledLines: [] };
+  if (!resolved.target && !resolved.hooksDirError && !resolved.configError) {
+    return { homes, sourceFile, compatHooks, target: null, trackedLines: uniqueTracked, disabledFile, disabledNames: new Set(), disabledLines: [] };
   }
   const disabledState = readGrokDisabledHooksState(homes.grok, homes.userHome);
+  assertGrokReaderCertainty(resolved, disabledState, disabledFile, sourceFile, uniqueTracked);
+  if (!resolved.target) {
+    return { homes, sourceFile, compatHooks, target: null, trackedLines: uniqueTracked, disabledFile, disabledNames: disabledState.names, disabledLines: [] };
+  }
   if (disabledState.unreadable) {
     throw new PackdeckError(`${disabledFile} could not be read (${disabledState.unreadable}), so Packdeck cannot check whether editing ${sourceFile} would shift a disabled hook`);
   }
+  const prefixes = grokTargetPrefixes(resolved.target);
   const trackedSet = new Set(uniqueTracked);
   const disabledLines = [...disabledState.names]
-    .filter((name) => name.startsWith(target.prefix) || trackedSet.has(name))
+    .filter((name) => prefixes.some((p) => name.startsWith(p)) || trackedSet.has(name))
     .sort();
-  return { homes, sourceFile, compatHooks, target, trackedLines: uniqueTracked, disabledFile, disabledNames: disabledState.names, disabledLines };
+  return { homes, sourceFile, compatHooks, target: resolved.target, trackedLines: uniqueTracked, disabledFile, disabledNames: disabledState.names, disabledLines };
 }
 
 function confirmGrokGuardUnchanged(snapshot: GrokGuardSnapshot): void {
-  const compatNow = readGrokCompatHooksPair(snapshot.homes);
-  const targetNow = resolveEffectiveGrokGuardTarget(snapshot.homes, snapshot.sourceFile, compatNow);
-  if (grokTargetKey(targetNow) !== grokTargetKey(snapshot.target)) {
-    if (compatNow.claude !== snapshot.compatHooks.claude || compatNow.cursor !== snapshot.compatHooks.cursor) {
+  const compatNow = readGrokCompatHooksState(snapshot.homes);
+  const resolvedNow = resolveGrokGuardTarget(snapshot.homes, snapshot.sourceFile, compatNow);
+  if (resolvedNow.hooksDirError || resolvedNow.configError) {
+    const disabledStateNow = readGrokDisabledHooksState(snapshot.homes.grok, snapshot.homes.userHome);
+    assertGrokReaderCertainty(resolvedNow, disabledStateNow, snapshot.disabledFile, snapshot.sourceFile, snapshot.trackedLines);
+  }
+  if (grokTargetKey(resolvedNow.target) !== grokTargetKey(snapshot.target)) {
+    if (
+      compatNow.claude !== snapshot.compatHooks.claude ||
+      compatNow.cursor !== snapshot.compatHooks.cursor ||
+      compatNow.unreadable !== snapshot.compatHooks.unreadable
+    ) {
       throw new PackdeckError(`config.toml changed while Packdeck was reading it; nothing was written`);
     }
     throw new PackdeckError(`${path.basename(snapshot.sourceFile)} readers changed while Packdeck was reading it; nothing was written`);
@@ -1325,9 +1524,10 @@ function confirmGrokGuardUnchanged(snapshot: GrokGuardSnapshot): void {
   if (disabledStateNow.unreadable) {
     throw new PackdeckError(`${snapshot.disabledFile} could not be read (${disabledStateNow.unreadable}); nothing was written`);
   }
+  const prefixes = grokTargetPrefixes(snapshot.target);
   const trackedSet = new Set(snapshot.trackedLines);
   const linesNow = [...disabledStateNow.names]
-    .filter((name) => name.startsWith(snapshot.target!.prefix) || trackedSet.has(name))
+    .filter((name) => prefixes.some((p) => name.startsWith(p)) || trackedSet.has(name))
     .sort();
   if (linesNow.length !== snapshot.disabledLines.length || linesNow.some((line, index) => line !== snapshot.disabledLines[index])) {
     throw new PackdeckError(`${path.basename(snapshot.disabledFile)} changed while Packdeck was reading it; nothing was written`);
@@ -1349,7 +1549,8 @@ function assertGrokDisabledHooksUnshifted(
 ): { grokDisabledLine?: string } {
   if (!snapshot || !snapshot.target) return {};
   const { target, sourceFile, disabledFile, disabledNames } = snapshot;
-  const hasPrefixLines = snapshot.disabledLines.some((line) => line.startsWith(target.prefix));
+  const prefixes = grokTargetPrefixes(target);
+  const hasPrefixLines = snapshot.disabledLines.some((line) => prefixes.some((p) => line.startsWith(p)));
   const savedStanding = Boolean(savedDisabledLine && disabledNames.has(savedDisabledLine));
   if (!hasPrefixLines && !(enabled && savedStanding)) return {};
 
@@ -1440,49 +1641,53 @@ function assertGrokDisabledHooksUnshifted(
   }
 
   if (target.kind !== "toml" || !hasPrefixLines) return {};
-  const hitsIn = (text: string | null): Array<{ grokName: string; sig: string }> => {
-    if (!text) return [];
-    const out: Array<{ grokName: string; sig: string }> = [];
-    const layout = parseTomlHookLayout(text);
-    const names = grokTomlHookNames(layout, target.prefix.slice(0, -1));
-    for (let i = 0; i < layout.hooks.length; i += 1) {
-      const item = layout.hooks[i];
-      const grokName = names.get(i);
-      if (grokName && disabledNames.has(grokName)) {
-        out.push({
-          grokName,
-          sig: JSON.stringify([item.event, item.matcher, item.type, item.command, item.args, item.url]),
-        });
+  for (const prefix of target.prefixes) {
+    if (!snapshot.disabledLines.some((line) => line.startsWith(prefix))) continue;
+    const hitsIn = (text: string | null): Array<{ grokName: string; sig: string }> => {
+      if (!text) return [];
+      const out: Array<{ grokName: string; sig: string }> = [];
+      const layout = parseTomlHookLayout(text);
+      const names = grokTomlHookNames(layout, prefix.slice(0, -1));
+      for (let i = 0; i < layout.hooks.length; i += 1) {
+        const item = layout.hooks[i];
+        const grokName = names.get(i);
+        if (grokName && disabledNames.has(grokName)) {
+          out.push({
+            grokName,
+            sig: JSON.stringify([item.event, item.matcher, item.type, item.command, item.args, item.url]),
+          });
+        }
       }
-    }
-    return out;
-  };
+      return out;
+    };
 
-  const beforeHits = hitsIn(beforeText);
-  const afterHits = hitsIn(afterText);
-  const countMap = (list: Array<{ sig: string }>) => {
-    const map = new Map<string, number>();
-    for (const { sig } of list) map.set(sig, (map.get(sig) ?? 0) + 1);
-    return map;
-  };
-  const beforeCounts = countMap(beforeHits);
-  const afterCounts = countMap(afterHits);
-  let same = beforeCounts.size === afterCounts.size;
-  if (same) {
-    for (const [sig, count] of beforeCounts) {
-      if (afterCounts.get(sig) !== count) {
-        same = false;
-        break;
+    const beforeHits = hitsIn(beforeText);
+    const afterHits = hitsIn(afterText);
+    const countMap = (list: Array<{ sig: string }>) => {
+      const map = new Map<string, number>();
+      for (const { sig } of list) map.set(sig, (map.get(sig) ?? 0) + 1);
+      return map;
+    };
+    const beforeCounts = countMap(beforeHits);
+    const afterCounts = countMap(afterHits);
+    let same = beforeCounts.size === afterCounts.size;
+    if (same) {
+      for (const [sig, count] of beforeCounts) {
+        if (afterCounts.get(sig) !== count) {
+          same = false;
+          break;
+        }
       }
     }
+    if (same) continue;
+    const affected = [...new Set([...beforeHits, ...afterHits].map(({ grokName }) => grokName))];
+    const pronoun = affected.length === 1 ? "it" : "them";
+    if (enabled && beforeHits.length === 0 && afterHits.length > 0) {
+      throw new PackdeckError(`${disabledFile} holds ${affected.join(", ")}, which would keep the restored hook disabled in ${sourceFile}; leave ${pronoun} in ${disabledFile} to keep anything sharing that line off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`);
+    }
+    throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would shift onto another hook; leave ${pronoun} in ${disabledFile} to keep the disabled hook off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`);
   }
-  if (same) return {};
-  const affected = [...new Set([...beforeHits, ...afterHits].map(({ grokName }) => grokName))];
-  const pronoun = affected.length === 1 ? "it" : "them";
-  if (enabled && beforeHits.length === 0 && afterHits.length > 0) {
-    throw new PackdeckError(`${disabledFile} holds ${affected.join(", ")}, which would keep the restored hook disabled in ${sourceFile}; leave ${pronoun} in ${disabledFile} to keep anything sharing that line off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`);
-  }
-  throw new PackdeckError(`${disabledFile} holds positional ${affected.length === 1 ? "entry" : "entries"} ${affected.join(", ")}, which editing ${sourceFile} would shift onto another hook; leave ${pronoun} in ${disabledFile} to keep the disabled hook off in Grok Build, or remove ${pronoun} first only if you want any hook covered by ${pronoun} enabled in Grok Build`);
+  return {};
 }
 
 export function stashInlineHook(
@@ -1585,7 +1790,7 @@ function scanStandardJsonHookFile(
     grokStem?: string;
     grokDisabledState?: { names: Set<string>; unreadable?: string };
     grokDisabledFile?: string;
-    grokCompat?: ReturnType<typeof readGrokCompatState>;
+    grokCompatHooks?: GrokCompatHooks;
     homes?: Homes;
     state: StateFile;
     allowManagedOnly?: boolean | null;
@@ -1676,8 +1881,8 @@ function scanStandardJsonHookFile(
                 : false;
               const status: EntityStateStatus = byPackdeck ? "off-packdeck" : "off-external";
               const sharedInFile = (grokNameCounts.get(grokHookName) ?? 0) > 1;
-              const collision = opts.homes && opts.grokCompat
-                ? collidingGrokDisabledFile(opts.homes, grokCompatHooksFromScan(opts.homes, opts.grokCompat), opts.grokStem, grokHookName, filePath)
+              const collision = opts.homes && opts.grokCompatHooks
+                ? collidingGrokDisabledFile(opts.homes, opts.grokCompatHooks, opts.grokStem, grokHookName, filePath)
                 : null;
               if (sharedInFile || collision) {
                 return {
@@ -1685,7 +1890,7 @@ function scanStandardJsonHookFile(
                   status,
                   detail: sharedInFile
                     ? `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches another hook in ${filePath}; edit ~/.grok/disabled-hooks by hand to avoid changing both`
-                    : `Disabled by ${grokHookName} in ~/.grok/disabled-hooks, which also matches a hook in ${collision}; edit ~/.grok/disabled-hooks by hand to avoid changing both`,
+                    : collision!.reason,
                   canToggle: false,
                   mode: "read-only",
                 };
@@ -2111,7 +2316,7 @@ function scanStandaloneHookDirectory(
     grokDir?: boolean;
     grokDisabledState?: { names: Set<string>; unreadable?: string };
     grokDisabledFile?: string;
-    grokCompat?: ReturnType<typeof readGrokCompatState>;
+    grokCompatHooks?: GrokCompatHooks;
     homes?: Homes;
     state: StateFile;
     allowManagedOnly?: boolean | null;
@@ -2145,7 +2350,7 @@ function scanStandaloneHookDirectory(
               grokStem: stem,
               grokDisabledState: opts.grokDisabledState,
               grokDisabledFile: opts.grokDisabledFile,
-              grokCompat: opts.grokCompat,
+              grokCompatHooks: opts.grokCompatHooks,
               homes: opts.homes,
               allowManagedOnly: opts.allowManagedOnly,
             }
@@ -3116,7 +3321,9 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
   const homeScope = homes.userHome ?? "";
   const grokDisabledState = readGrokDisabledHooksState(homes.grok, homeScope);
-  const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), undefined, homeScope);
+  const grokCompatWarnings: DedupeWarning[] = [];
+  const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), grokCompatWarnings, homeScope);
+  const grokCompatHooks = grokCompatHooksFromScan(homes, grokCompat, grokCompatWarnings);
   const forReaders = !Array.isArray(records) && records.readBy !== undefined;
   const allowManagedOnly = readAllowManagedHooksOnly(homes, { skipLeftOut: forReaders });
   // Count a left-out ~/.grok (emptied, lost or closed) as a reader of Claude Code and Cursor hooks in
@@ -3231,7 +3438,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     grokDir: true,
     grokDisabledState,
     grokDisabledFile,
-    grokCompat,
+    grokCompatHooks,
     homes,
     state,
     allowManagedOnly,
@@ -3797,8 +4004,8 @@ export function switchNamedHooks(
   const stash = [...inline].map(([place, { text, hooks }]) => stashSwitchOf(home, place, text, hooks, enabled, refuse, options.homes));
   const planned = new Map<string, PlannedStashEdit>(
     stash.map((file) => [
-      sameSpelling(linkPlaces(file.place).at(-1)!),
-      { before: file.text[0], after: file.text[1], mutations: file.mutations ?? [] },
+      canonicalGrokFileKey(file.place),
+      { after: file.text[1], mutations: file.mutations ?? [] },
     ]),
   );
   if (enabled && native.some(({ hook }) => hook.agent === "grok")) {
@@ -3818,7 +4025,7 @@ export function switchNamedHooks(
         if (agent !== "grok") return;
         for (const item of native) {
           if (item.hook.agent !== "grok") continue;
-          const sourcePlace = sameSpelling(linkPlaces(item.record.sourceFile).at(-1)!);
+          const sourcePlace = canonicalGrokFileKey(item.record.sourceFile);
           const expectedSourceText = planned.has(sourcePlace) ? planned.get(sourcePlace)!.after : item.expectedSourceText;
           const unsafe = grokDisabledLineSafetyReason(options.homes, item.record, item.hook.name, { expectedSourceText });
           if (unsafe) throw new PackdeckError(unsafe);
