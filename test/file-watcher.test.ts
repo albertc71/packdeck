@@ -277,7 +277,16 @@ test("real OS fs.watch ignores packdeck.snapshot locks, detects skill additions 
   assert.equal(watcher.activeCount(), 0);
 });
 
-test("reports edits and retargets behind links that step back through another link", { skip: process.platform === "win32" }, async (t) => {
+async function watchEvent(events: EventEmitter, edit: () => void): Promise<string[]> {
+  const change = once(events, "change", { signal: AbortSignal.timeout(5_000) });
+  edit();
+  const [event] = await change as [FsChangeEvent];
+  return event.paths;
+}
+
+const posixLinkSkip = process.platform === "win32" && "needs macOS or Linux to step back through links";
+
+test("reports edits and retargets behind links that step back through another link", { skip: posixLinkSkip }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-stepping-watch-"));
   const listed = path.join(root, "listed");
   const external = path.join(root, "external");
@@ -316,12 +325,7 @@ test("reports edits and retargets behind links that step back through another li
   });
   watcher.start();
 
-  const reported = async (edit: () => void): Promise<string[]> => {
-    const change = once(events, "change", { signal: AbortSignal.timeout(5_000) });
-    edit();
-    const [event] = await change as [FsChangeEvent];
-    return event.paths.filter((file) => files.includes(file) || file === viaFolder);
-  };
+  const reported = async (edit: () => void) => (await watchEvent(events, edit)).filter((file) => files.includes(file) || file === viaFolder);
   assert.deepEqual(await reported(() => fs.writeFileSync(target, '{"edited":true}')), [absolute, plain, relative, viaFolder].sort());
 
   assert.deepEqual(await reported(() => {
@@ -331,6 +335,39 @@ test("reports edits and retargets behind links that step back through another li
   }), [absolute, relative, viaFolder].sort());
 
   assert.deepEqual(await reported(() => fs.mkdirSync(path.join(external, "missing"))), [missing]);
+});
+
+test("re-arms a stepping link when an intermediate link's missing folder appears", { skip: posixLinkSkip }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-stepping-rearm-"));
+  const cfg = path.join(root, "cfg");
+  const listed = path.join(root, "listed");
+  const target = path.join(cfg, "settings.json");
+  const direct = path.join(listed, "settings.json");
+  const throughFolder = path.join(listed, "folder", "settings.json");
+  fs.mkdirSync(cfg);
+  fs.mkdirSync(listed);
+  fs.writeFileSync(target, "{}");
+  fs.symlinkSync("ready", path.join(cfg, "hop"));
+  fs.symlinkSync("../cfg/hop/../settings.json", direct);
+  fs.symlinkSync("../cfg/hop/..", path.dirname(throughFolder));
+
+  const events = new EventEmitter();
+  const watcher = createLiveWatcher({
+    reads: () => ({ files: [direct, target], scripts: [throughFolder], markers: [], folders: [], unfollowed: [], claudeJson: path.join(root, ".claude.json") }),
+    onChange: (event) => events.emit("change", event),
+  });
+  t.after(() => {
+    watcher.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  watcher.start();
+
+  assert.deepEqual(await watchEvent(events, () => fs.writeFileSync(target, '{"stillBroken":true}')), [target]);
+  assert.deepEqual(await watchEvent(events, () => fs.mkdirSync(path.join(cfg, "ready"))), [direct, throughFolder].sort());
+  // The worker re-arms after a snapshot; drain the report for the new watches before checking the next edit.
+  const rearmed = await watchEvent(events, () => watcher.refresh());
+  assert.ok(rearmed.includes(direct) && rearmed.includes(throughFolder));
+  assert.deepEqual(await watchEvent(events, () => fs.writeFileSync(target, '{"nowReadable":true}')), [direct, throughFolder, target].sort());
 });
 
 // Intent source: an item added before a refresh first watches its folder must show without Refresh, and each report makes
