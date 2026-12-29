@@ -102,6 +102,57 @@ function open(t: TestContext, name = "First $& Last", windows?: (home: string) =
   };
 }
 
+test("bounded check: Apply keeps identical scripts given files from different packs, but omits true repeats in the profile", (t) => {
+  const starts = process.platform === "win32" ? ["node "] : ["node ", ""];
+  for (const launcher of starts) {
+    const { homes, plugin, panel, add, allowAll } = open(t);
+    const start = `${launcher}"${ROOT}/check.mjs"`;
+    const script = "#!/usr/bin/env node\nprocess.exit(0);\n";
+    const hooks = [
+      { event: "PreToolUse", matcher: "Bash", command: `${start} "${ROOT}/rules.txt"` },
+      { event: "PostToolUse", matcher: "Bash", command: `${start} --rules="${ROOT}/rules.txt"` },
+      { event: "SessionStart", command: `${start} --literal` },
+    ];
+    add("first", [...hooks, hooks[0]], { "check.mjs": script, "rules.txt": "first rule\n" });
+    add("second", hooks, { "check.mjs": script, "rules.txt": "second rule\n" });
+    allowAll();
+    panel["packdeck.profile.create"]({ name: "Work" });
+    for (const pack of ["first", "second"]) panel["packdeck.profile.add"]({ name: "Work", pack });
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+    const read = (root: string, file: string) => JSON.parse(fs.readFileSync(path.join(root, file), "utf8"));
+    const grok = path.join(homes.grok, "plugins", "pd-work");
+    type Command = { command: string };
+    type Group = Command | { hooks: Command[] };
+    const targets: { root: string; hooks: Record<string, Group[]>; name: string }[] = [
+      { name: "Claude Code", root: plugin, hooks: read(plugin, "hooks/hooks.json").hooks },
+      { name: "Codex", root: plugin, hooks: read(plugin, "hooks/codex-hooks.json").hooks },
+      { name: "Grok Build", root: grok, hooks: read(grok, "hooks/hooks.json").hooks },
+    ];
+    // On Windows the scratch executable path can need quoting, which the Antigravity writer refuses.
+    if (process.platform !== "win32") {
+      const groups: Record<string, Group[]> = {};
+      for (const entries of Object.values(read(plugin, "hooks.json")) as Record<string, Group[]>[]) {
+        for (const [event, hooks] of Object.entries(entries)) (groups[event] ??= []).push(...hooks);
+      }
+      targets.push({ name: "Antigravity", root: plugin, hooks: groups });
+    }
+    for (const target of targets) {
+      const commands = (event: string) => (target.hooks[event] ?? []).flatMap((group) => "hooks" in group ? group.hooks : [group]).map(({ command }) => command);
+      for (const { event } of hooks.slice(0, 2)) {
+        const where = `${launcher || "direct"}, ${target.name}, ${event}`;
+        const data = commands(event).map((command) => {
+          const file = /parts\/[\da-f]+\/rules\.txt/.exec(command)?.[0];
+          assert.ok(file, where);
+          return fs.readFileSync(path.join(target.root, file), "utf8");
+        });
+        assert.deepEqual(data.sort(), ["first rule\n", "second rule\n"], where);
+      }
+      assert.equal(commands("SessionStart").length, 1, `${launcher || "direct"}, ${target.name}, literal repeat`);
+    }
+  }
+});
+
 test("bounded check: a pack's hook is a duplicate exactly when Claude Code's settings run the same script with the same arguments on the same event and matcher, whatever name the copy has (448 pairs)", (t) => {
   const node = { file: "check.mjs", text: "process.exit(0);\n" }, shell = { file: "check.sh", text: "#!/usr/bin/env sh\nexit 0\n" }, bare = { ...shell, file: "check" };
   // The words a pack starts its script with, and the two ways a person's settings may start their copy of it.
