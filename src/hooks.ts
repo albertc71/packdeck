@@ -2054,7 +2054,7 @@ function loadedPackHooks(
     }
     // Count a still-active row as running the pack's current hook only when an unconsumed entry in the copy still matches it.
     for (const id of stillActive) {
-      if (loaded.get(id)?.some((copy) => copy.harness === harness && !copy.standsBy)) continue;
+      if (loaded.get(id)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy)) continue;
       const entry = declared.get(id)!;
       const expected = libraryHookIdentity(entry.record, entry.part, harness);
       if (!expected) continue;
@@ -2193,18 +2193,20 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     return files.get(file)!;
   };
   for (const { id, where, reader } of audited) {
-    if (reader !== "antigravity" || !declaredEntries.has(id) || approved.has(id) || loaded.get(id)?.some((copy) => copy.harness === "antigravity")) continue;
+    if (reader !== "antigravity" || !declaredEntries.has(id) || approved.has(id)) continue;
+    const slug = path.basename(where);
+    if (loaded.get(id)?.some((copy) => copy.harness === "antigravity" && copy.slug === slug)) continue;
     const agentHome = path.dirname(path.dirname(where));
     const config = path.join(agentHome, "config.json");
     const settings = auditedJson(config, readingLibrary() ? readJsonSettings : pluginJson);
-    if (unreadInLibrary(config) || !antigravityPluginEnabled(settings.plugins, path.basename(where))) continue;
+    if (unreadInLibrary(config) || !antigravityPluginEnabled(settings.plugins, slug)) continue;
     const hooksFile = path.join(where, "hooks.json");
     const groups = auditedJson(hooksFile);
     if (!enabledAntigravityGroup(groups[id])) continue;
     const entry = declaredEntries.get(id)!;
     const expected = libraryHookIdentity(entry.record, entry.part, "antigravity");
-    if (expected && pluginHooks({ [id]: groups[id] }, null, hooksFile, where, "antigravity", path.basename(where), true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
-      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug: path.basename(where) }]);
+    if (expected && pluginHooks({ [id]: groups[id] }, null, hooksFile, where, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
+      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug }]);
     }
   }
   return { parts: declared, ...copies };

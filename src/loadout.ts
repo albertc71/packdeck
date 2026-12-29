@@ -2091,7 +2091,9 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       return hookScan?.inspected.get(harness)?.has(slug) ? "left-out" : "not-confirmed";
     } : undefined;
     const projectedHook: ProfileHookReader | undefined = delivered ? (slug, part) => {
-      const plan = plannedHooks?.get(slug);
+      if (isPaused || (harness === "grok" && !report.folderFound)) return "not-confirmed";
+      if (!plannedHooks) return observedHook?.(slug, part);
+      const plan = plannedHooks.get(slug);
       if (plan?.omitHooks.get(part.id)?.has(harness)) return "left-out";
       const standsBy = plan?.askHooks.get(part.id)?.has(harness) && askedProgram(part);
       return standsBy ? { standsBy } : undefined;
