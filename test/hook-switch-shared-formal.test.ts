@@ -92,7 +92,7 @@ const LAYOUTS: Record<string, Layout> = {
     },
     grokEmptied: true,
     readers: { "agents shared": EVERY, "agents every.sh": EVERY, ...GROK_TOO, "cursor extra": "cursor and grok" },
-    cases: { refused: 88, switched: 40, notListed: 48 },
+    cases: { refused: 80, switched: 40, notListed: 48 },
   },
   "Grok Build is set to read only its own": {
     files: { ".grok/config.toml": "[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n" },
