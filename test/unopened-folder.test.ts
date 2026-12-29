@@ -441,7 +441,7 @@ test("a subagent folder is named by its link, inside a closed agent's folder onl
 // script that Claude Code's settings may start, and only the duplicate check reads the second.
 const HOOK_AND_COMMAND_FOLDERS: Array<{ folder: string; file: string; inside?: string; unlisted?: true }> = [
   { folder: ".claude/hooks", file: "format.sh", unlisted: true }, { folder: ".config/opencode/hooks", file: "format.json", unlisted: true },
-  { folder: ".grok/hooks", file: "deploy.json" }, { folder: ".codex/hooks", file: "notify.sh" }, { folder: ".gemini/config/hooks", file: "screenshot.sh" },
+  { folder: ".grok/hooks", file: "deploy.json" }, { folder: ".codex/hooks", file: "notify.sh" },
   { folder: ".copilot/hooks", file: "label.sh" }, { folder: ".kimi/hooks", file: "translate.sh" }, { folder: ".kimi-code/hooks", file: "benchmark.sh" },
   { folder: ".cursor/hooks", file: "lint.sh" }, { folder: ".agents/hooks", file: "notify.sh" },
   { folder: ".pi/agent/extensions", file: "status.ts", inside: "review/index.ts" }, { folder: ".config/opencode/plugins", file: "notify.js", inside: "guard/index.ts" },
@@ -486,7 +486,7 @@ const saysOf = (folders: string[]) => ({
 // folder and still show everything else.
 // Bounded check of one rule on the real scans: whichever folders of hooks or commands, or folders inside them, cannot be
 // opened, the app and packdeck blind-spots both name exactly those, one inside another only by the outer, and show
-// everything outside them. Each of the twenty-four folders is tried alone, every two of the seven inner ones, each inner one
+// everything outside them. Each of the twenty-three folders is tried alone, every two of the seven inner ones, each inner one
 // with the one around it, and all at once.
 test("whichever hook or command folders, or folders inside them, cannot be opened, the app and packdeck blind-spots name exactly those and show everything else", { skip: readsEverything || passesThrough }, (t) => {
   const { home, at, names } = hookAndCommandFolders(t);
@@ -494,7 +494,7 @@ test("whichever hook or command folders, or folders inside them, cannot be opene
   const inner = nested.map(([, folder]) => folder);
   const folders = [...HOOK_AND_COMMAND_FOLDERS.map(({ folder }) => folder), ...inner];
   const sets = [[], ...folders.map((folder) => [folder]), ...inner.flatMap((one, index) => inner.slice(index + 1).map((two) => [one, two])), ...nested, folders];
-  assert.equal(sets.length, 54);
+  assert.equal(sets.length, 53);
   // Each listed file, with the hooks that agents' settings hold outside these folders.
   const files = [".agents/hooks.json", ".claude/settings.json", ".cursor/hooks.json", ...HOOK_AND_COMMAND_FOLDERS.flatMap(({ folder, file, inside, unlisted }) => unlisted ? [] : [file, ...(inside ? [inside] : [])].map((name) => `${folder}/${name}`))].sort();
   const others = ({ app, findings }: ReturnType<typeof names>) => ({
@@ -537,13 +537,13 @@ test("a hook or command folder is named by its link, inside a closed agent's fol
   link("team/commands", ".claude/commands/team");
   link("removed", ".pi/agent/extensions/removed");
   link(".pi/agent/extensions/itself", ".pi/agent/extensions/itself");
-  for (const file of [".codex/hooks/lib/shared.sh", ".pi/agent/extensions/node_modules/index.ts", ".pi/agent/extensions/.retired/index.ts"]) write(file, "exit 0\n");
+  for (const file of [".gemini/config/hooks/screenshot.sh", ".codex/hooks/lib/shared.sh", ".pi/agent/extensions/node_modules/index.ts", ".pi/agent/extensions/.retired/index.ts"]) write(file, "exit 0\n");
   assert.deepEqual(says(), saysOf([]));
 
   const linked = [".config/opencode/plugins/team-review", ".copilot/hooks", ".pi/agent/extensions/team-review"];
   for (const [shut, named] of [
     [["team/hooks"], [".copilot/hooks"]], [["team/review"], linked.filter((folder) => folder !== ".copilot/hooks")], [["team"], linked],
-    [["team/grok-commands", "team/commands", ".codex/hooks/lib", ".pi/agent/extensions/node_modules", ".pi/agent/extensions/.retired"], []],
+    [["team/grok-commands", "team/commands", ".gemini/config/hooks", ".codex/hooks/lib", ".pi/agent/extensions/node_modules", ".pi/agent/extensions/.retired"], []],
     [[".pi/agent/extensions/bundle/dist/pi"], [".pi/agent/extensions/bundle/dist/pi"]], [[".pi/agent/extensions/bundle/dist"], [".pi/agent/extensions/bundle/dist"]],
   ]) closed(shut.map(at), () => assert.deepEqual(says(), saysOf(named), `closed: ${shut}`));
 
