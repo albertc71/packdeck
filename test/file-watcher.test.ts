@@ -370,52 +370,72 @@ test("re-arms a stepping link when an intermediate link's missing folder appears
   assert.deepEqual(await watchEvent(events, () => fs.writeFileSync(target, '{"nowReadable":true}')), [direct, throughFolder, target].sort());
 });
 
-test("keeps watching ordinary edits alongside a ring of stepping links", { skip: posixLinkSkip }, async (t) => {
-  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-stepping-ring-")));
-  const listed = path.join(root, "listed");
-  const direct = path.join(listed, "settings.json");
-  const throughFolder = path.join(listed, "folder", "settings.json");
-  const plain = path.join(root, "settings.json");
-  const ring = Array.from({ length: 8 }, (_, i) => path.join(root, `ring-${i}`));
-  for (const [i, link] of ring.entries()) fs.symlinkSync(`ring-${(i + 1) % ring.length}/../settings.json`, link);
-  fs.mkdirSync(listed);
-  fs.writeFileSync(plain, "{}");
-  fs.mkdirSync(path.join(root, "fixed", "dots"), { recursive: true });
-  fs.symlinkSync("../ring-0/../settings.json", direct);
-  fs.symlinkSync("../ring-1/..", path.dirname(throughFolder));
+for (const shape of ["ring", "chain"] as const) {
+  test(`keeps watching ordinary edits alongside a ${shape} of stepping links`, { skip: posixLinkSkip }, async (t) => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-stepping-series-")));
+    const listed = path.join(root, "listed");
+    const direct = path.join(listed, "settings.json");
+    const throughFolder = path.join(listed, "folder", "settings.json");
+    const plain = path.join(root, "settings.json");
+    const links = Array.from({ length: shape === "ring" ? 8 : 24 }, (_, i) => path.join(root, `step-${i}`));
+    // Each link steps back once, so the repaired chain needs this much depth to stay inside the fixture.
+    const deep = path.join(root, ...links.map(() => "down"));
+    const missing = path.join(deep, "missing");
+    if (shape === "chain") fs.mkdirSync(deep, { recursive: true });
+    for (const [i, link] of links.entries()) {
+      const next = links[(i + 1) % links.length]!;
+      const text = shape === "ring" ? `${path.basename(next)}/../settings.json`
+        : `${i + 1 === links.length ? path.relative(root, missing) : path.basename(next)}/..`;
+      fs.symlinkSync(text, link);
+    }
+    fs.mkdirSync(listed);
+    fs.writeFileSync(plain, "{}");
+    fs.mkdirSync(path.join(root, "fixed", "dots"), { recursive: true });
+    fs.symlinkSync("../step-0/../settings.json", direct);
+    fs.symlinkSync("../step-0/..", path.dirname(throughFolder));
 
-  const events = new EventEmitter();
-  const inspectionLimit = 1_000;
-  let inspections = 0;
-  const watcher = createLiveWatcher({
-    reads: () => ({ files: [direct, plain], scripts: [throughFolder], markers: [], folders: [], unfollowed: [], claudeJson: path.join(root, ".claude.json") }),
-    onChange: (event) => events.emit("change", event),
-    lstat: (file) => {
-      const stat = fs.lstatSync(file, { bigint: true });
-      if (ring.includes(file) && stat.isSymbolicLink()) {
-        // Cut off a failing traversal so the test can report the regression without stalling the suite.
-        stat.isSymbolicLink = () => ++inspections <= inspectionLimit;
-      }
-      return stat;
-    },
+    const events = new EventEmitter();
+    const inspectionLimit = 1_000;
+    let inspections = 0;
+    const watcher = createLiveWatcher({
+      reads: () => ({ files: [direct, plain], scripts: [throughFolder], markers: [], folders: [], unfollowed: [], claudeJson: path.join(root, ".claude.json") }),
+      onChange: (event) => events.emit("change", event),
+      lstat: (file) => {
+        const stat = fs.lstatSync(file, { bigint: true });
+        if (links.includes(file) && stat.isSymbolicLink()) {
+          // Cut off a failing traversal so the test can report the regression without stalling the suite.
+          stat.isSymbolicLink = () => ++inspections <= inspectionLimit;
+        }
+        return stat;
+      },
+    });
+    t.after(() => {
+      watcher.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const code = shape === "ring" ? "ELOOP" : "ENOENT";
+    assert.throws(() => fs.statSync(direct), { code });
+    assert.throws(() => fs.statSync(throughFolder), { code });
+    watcher.start();
+    watcher.refresh();
+    t.diagnostic(`${inspections} ${shape} inspections across start and re-arm`);
+    assert.ok(inspections > 0 && inspections <= inspectionLimit);
+    assert.deepEqual(await watchEvent(events, () => fs.writeFileSync(plain, '{"ordinary":true}')), [plain]);
+    const aliases = [direct, throughFolder].sort();
+    if (shape === "ring") {
+      assert.deepEqual(await watchEvent(events, () => {
+        const replacement = path.join(root, "replacement");
+        fs.symlinkSync("fixed/dots", replacement);
+        fs.renameSync(replacement, links[0]!);
+      }), aliases);
+    } else {
+      assert.deepEqual(await watchEvent(events, () => fs.mkdirSync(missing)), aliases);
+      const rearmed = await watchEvent(events, () => watcher.refresh());
+      assert.ok(aliases.every((alias) => rearmed.includes(alias)));
+      assert.deepEqual(await watchEvent(events, () => fs.writeFileSync(plain, '{"readable":true}')), [plain, ...aliases].sort());
+    }
   });
-  t.after(() => {
-    watcher.dispose();
-    fs.rmSync(root, { recursive: true, force: true });
-  });
-  assert.throws(() => fs.statSync(direct), { code: "ELOOP" });
-  assert.throws(() => fs.statSync(throughFolder), { code: "ELOOP" });
-  watcher.start();
-  watcher.refresh();
-  t.diagnostic(`${inspections} ring inspections across start and re-arm`);
-  assert.ok(inspections > 0 && inspections <= inspectionLimit);
-  assert.deepEqual(await watchEvent(events, () => fs.writeFileSync(plain, '{"ordinary":true}')), [plain]);
-  assert.deepEqual(await watchEvent(events, () => {
-    const replacement = path.join(root, "replacement");
-    fs.symlinkSync("fixed/dots", replacement);
-    fs.renameSync(replacement, ring[0]!);
-  }), [direct, throughFolder].sort());
-});
+}
 
 // Intent source: an item added before a refresh first watches its folder must show without Refresh, and each report makes
 // the panel read its list and refresh again, so a folder that cannot stay watched must not keep it reloading.

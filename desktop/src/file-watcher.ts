@@ -142,17 +142,27 @@ function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) =>
     for (let at = dir, up = path.dirname(at); up !== at && !(process.platform === "darwin" && up === "/"); at = up, up = path.dirname(at)) way.push({ at, up });
     return way;
   };
+  const visits = new Map<string, Map<string, number>>();
+  const visit = (at: string, report: string, role: Counts | "ancestor", step: number) => {
+    const seen = visits.get(report) ?? new Map<string, number>();
+    visits.set(report, seen);
+    const key = `${role}\0${at}`;
+    // A missing step can restart a suffix already explored for this report; only a shorter route has more hops left.
+    if ((seen.get(key) ?? Infinity) <= step) return false;
+    seen.set(key, step);
+    return true;
+  };
   const listNearest = (dir: string, report: string, counts: Counts, step: number) => {
     const at = wayTo(dir).find(({ at, up }) => list(up, path.basename(at), report, "itself"))?.at;
     if (at && isLink(at)) followLink(at, report, counts, step);
   };
-  const targetOf = (link: string, up: string, report: string, step: number, seen?: Set<string>): string | null => {
+  const targetOf = (link: string, up: string, report: string, step: number): string | null => {
     const folder = look.realpath(up);
     const text = look.readlink(link);
     if (process.platform === "win32" || !stepsBack(text)) return path.resolve(folder, text);
     const target = spellOut(folder, text, (before) => {
       // Stepping back hides this part of the path from the final spelling, but repointing a link here changes the read.
-      listLinksOnWay(before, report, step, seen);
+      listLinksOnWay(before, report, step);
       try {
         const real = look.realpath(before);
         if (look.lstat(real).isDirectory()) return real;
@@ -168,15 +178,13 @@ function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) =>
   };
   // Lists each link on the way to a folder, and on the way to what those lead to: one that is pointed elsewhere changes
   // what is found there, and nothing in the folder it led to says so.
-  const listLinksOnWay = (dir: string, report: string, step: number, seen = new Set<string>()) => {
+  const listLinksOnWay = (dir: string, report: string, step: number) => {
     for (const { at, up } of wayTo(dir)) {
-      if (seen.has(at)) continue;
-      seen.add(at);
-      if (!isLink(at)) continue;
+      if (!isLink(at) || !visit(at, report, "ancestor", step)) continue;
       list(up, path.basename(at), report, "itself");
       try {
-        const target = targetOf(at, up, report, step, seen);
-        if (target !== null) listLinksOnWay(target, report, step, seen);
+        const target = targetOf(at, up, report, step);
+        if (target !== null) listLinksOnWay(target, report, step);
       } catch { /* It went away; the next refresh looks again. */ }
     }
   };
@@ -198,6 +206,7 @@ function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) =>
     for (let step = from; step < MAX_LINKS && isLink(at); step++) {
       // The contents of a linked folder, such as a skill kept elsewhere, need Refresh like those of a plain one.
       if (step === 0 && leadsToFolder(at)) break;
+      if (!visit(at, report, counts, step)) break;
       try {
         const target = targetOf(at, path.dirname(at), report, step);
         if (target === null) break;
