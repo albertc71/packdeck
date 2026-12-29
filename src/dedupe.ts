@@ -646,6 +646,12 @@ export function normalizeLauncher(launcher: readonly string[] | null | undefined
   return [normalizeProgramPath(launcher[0]), ...launcher.slice(1)];
 }
 
+// The writer gives each pack root its own parts folder. Keep that distinction in arguments without
+// tying the comparison to the absolute plugin path or any one agent's spelling of the plugin root.
+export function qualifyPackHookWords(words: readonly string[], alias: string): string[] {
+  return words.map((word) => word.replaceAll(ROOT_WORD, `${ROOT_WORD}/parts/${alias}`));
+}
+
 function explicitComparisonWords(argv: readonly string[]): string {
   const [first, ...rest] = argv;
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
@@ -2719,26 +2725,23 @@ export function buildProfileItems(
           // Direct executables sit in entryPoints at launch[0]; interpreter-launched pack scripts leave
           // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
           let scriptBytes: Buffer | null = null;
-          let scriptArgs = "";
           let scriptArgv: string[] | null = null;
           let scriptLauncher: string[] | null = null;
           if (hook.entryPoints.length === 1) {
             scriptBytes = hook.support.get(hook.entryPoints[0]) ?? null;
-            scriptArgv = hook.launch ? hook.launch.slice(1) : null;
-            scriptArgs = scriptArgv ? scriptArgv.join(" ") : "";
+            scriptArgv = hook.launch ? qualifyPackHookWords(hook.launch.slice(1), hook.alias) : null;
             scriptLauncher = normalizeLauncher(hook.runWith);
           } else if (hook.launch && hook.launch.length >= 2 && isInterpreterName(hook.launch[0]) && hook.named.length > 0) {
             const argPath = hook.launch[1].replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "").replaceAll("\\", "/");
             const matched = hook.named.find((rel) => rel === argPath) ?? hook.named[0];
             scriptBytes = hook.support.get(matched) ?? null;
-            scriptArgv = hook.launch.slice(2);
-            scriptArgs = scriptArgv.join(" ");
+            scriptArgv = qualifyPackHookWords(hook.launch.slice(2), hook.alias);
             scriptLauncher = normalizeLauncher([hook.program ?? hook.launch[0]]);
           }
           // The program Packdeck writes before the pack's own script, whether the pack names it or its first line does.
           const [pinned, [file = "", ...argv]] = hook.runWith ? [hook.runWith[0], hook.launch ?? []] : [hook.program, hook.launch?.slice(1) ?? []];
           const startedBytes = file.startsWith(`${ROOT_WORD}/`) ? hook.support.get(path.posix.normalize(file.slice(ROOT_WORD.length).replace(/^\/+/, ""))) : undefined;
-          const startsDirectly = pinned !== null && firstLineGives(pinned, startedBytes);
+          const directArgv = pinned !== null && firstLineGives(pinned, startedBytes) ? qualifyPackHookWords(argv, hook.alias) : null;
           const addHookItem = (
             id: string,
             entry: { entry: Record<string, unknown>; matcher?: string } | null,
@@ -2759,7 +2762,7 @@ export function buildProfileItems(
               homeWrittenOut(target, null),
               null,
               scriptBytes,
-              scriptArgs,
+              "",
               scriptArgv,
               null,
               scriptLauncher,
@@ -2767,7 +2770,7 @@ export function buildProfileItems(
             const normEvent = normalizeHookEvent(hook.event ?? "");
             const normMatcher = matcher.trim();
             const normTarget = target.trim();
-            const startedDirectly = startsDirectly ? comparableHookIdentity(hook.event ?? "", matcher, hookType, target, null, startedBytes, "", argv, null, []).sha256 : undefined;
+            const startedDirectly = directArgv ? comparableHookIdentity(hook.event ?? "", matcher, hookType, target, null, startedBytes, "", directArgv, null, []).sha256 : undefined;
             const program = ask ? askedProgram(hook) : null;
             const inCodex = program ? targetEntry(hook, "codex") : null;
             const codexCommand = inCodex && !("reason" in inCodex) ? String(inCodex.entry.command) : undefined;
