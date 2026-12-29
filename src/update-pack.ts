@@ -35,7 +35,7 @@ function current(home: string, id: string, roots: () => Iterable<string>, check:
       throw new PackdeckError(`Cannot read the original folder for ${id} as a plain folder outside the library`);
     }
   }
-  if (!local && !staged && (!pack.commit || !parseSource(source).git)) throw new PackdeckError("Cannot identify the original repository");
+  if (!local && !staged && (!pack.commit || !parseSource(source, { remoteOnly: true }).git)) throw new PackdeckError("Cannot identify the original repository");
   const active = loadProfiles(home).find((profile) => profile.on && profile.members.some((member) => member.packId === id));
   if (active) throw new PackdeckError(`Turn off ${active.name} before updating ${id}`);
   if (loadApprovals(home).some((approval) => approval.packId === id)) throw new PackdeckError(`Take back the yeses for ${id} before updating it`);
@@ -55,7 +55,7 @@ async function fetchCopy(scratch: string, old: ReturnType<typeof current>, netwo
   ensureHome(scratch);
   if (!staged) {
     const folders = pack.refresh?.folders ?? skills.map(({ folder }) => path.posix.relative(pack.sourceSubpath || ".", folder || ".") || ".");
-    return addPack(scratch, source, folders);
+    return addPack(scratch, source, folders, undefined, { remoteOnly: true });
   }
   const draft = local ? stageFolder(scratch, source) : await stageImport(scratch, source, undefined, { network, entry, recorded: true });
   if (draft.kind !== "import" || draft.packId !== pack.id) throw new PackdeckError("The source no longer identifies the same pack");
@@ -82,9 +82,9 @@ async function checkLegacyGit(old: ReturnType<typeof current>, scratch: string, 
     if (writeDigest(path.join(target, "files")) === writeDigest(packFilesRoot(pinned, pack.id))) return baseline;
     return;
   }
-  const git = parseSource(source).git;
+  const git = parseSource(source, { remoteOnly: true }).git;
   if (!git) return;
-  const baseline = addPack(pinned, source, [], { git, commit: true, branch: pack.commit, subpath: null, id: pack.id });
+  const baseline = addPack(pinned, source, [], { git, commit: true, branch: pack.commit, subpath: null, id: pack.id }, { remoteOnly: true });
   const contents = (root: string) => fs.readdirSync(root).filter((name) => name !== ".git").sort().map((name) => [name, writeDigest(path.join(root, name))]);
   if (JSON.stringify(contents(path.join(target, "files"))) === JSON.stringify(contents(packFilesRoot(pinned, pack.id)))) return baseline;
 }

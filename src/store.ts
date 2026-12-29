@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { insideClosed, isLeftOut, type ClosedFolder } from "./closed-folders.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
-import { splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
+import { matchGithubSource, splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
 import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, isDirectory, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
@@ -656,7 +656,9 @@ export function saveEntityQuarantine(home: string, entries: EntityQuarantineEntr
   atomicWrite(path.join(dir, "entities.json"), JSON.stringify(entries, null, 2) + "\n");
 }
 
-export function parseSource(source: string): {
+export type ParseSourceOptions = { remoteOnly?: boolean };
+
+export function parseSource(source: string, options?: ParseSourceOptions): {
   id: string;
   git: string | null;
   local: string | null;
@@ -666,23 +668,21 @@ export function parseSource(source: string): {
   refpath: string | null;
 } {
   const trimmed = source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "");
-  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/]+)(?:\/(tree|blob)\/(.+))?$/);
-  // A checkout path can contain the GitHub suffix, but an explicit URL or SSH address isn't a path lookup.
-  if (github && (/^(?:[a-z][a-z\d+.-]+:\/\/|[^/\\]+@github\.com:)/i.test(trimmed) || !isDirectory(source))) {
-    const repo = github[2].replace(/\.git$/, "");
-    const kind = github[3] === "blob" ? "blob" : github[3] === "tree" ? "tree" : null;
-    const refpath = github[4] ? decodeURIComponent(github[4]).replace(/\/+$/, "") : null;
+  const github = matchGithubSource(trimmed);
+  // Bare github.com/owner/repo can name a local checkout; explicit links and remoteOnly lookups skip disk probes.
+  if (github && (github.explicit || options?.remoteOnly || !isDirectory(source))) {
+    const refpath = github.rawRefpath ? decodeURIComponent(github.rawRefpath).replace(/\/+$/, "") : null;
     const naive = refpath?.match(/^([^/]+)(?:\/(.+))?$/);
     const branch = naive?.[1] ?? null;
     const subpath = naive?.[2] ?? null;
-    const id = subpath ? `${github[1]}/${repo}/${subpath}` : `${github[1]}/${repo}`;
-    return { id, git: `https://github.com/${github[1]}/${repo}.git`, local: null, subpath, branch, kind, refpath };
+    const id = subpath ? `${github.owner}/${github.repo}/${subpath}` : `${github.owner}/${github.repo}`;
+    return { id, git: `https://github.com/${github.owner}/${github.repo}.git`, local: null, subpath, branch, kind: github.kind, refpath };
   }
   // A folder's own name can hold what is dropped above, as dir/my#folder does, so the text as given is looked for too.
-  if (/^[^/\\]+\/[^/\\]+$/.test(trimmed) && !fs.existsSync(trimmed) && !fs.existsSync(source)) {
+  if (/^[^/\\]+\/[^/\\]+$/.test(trimmed) && (options?.remoteOnly || (!fs.existsSync(trimmed) && !fs.existsSync(source)))) {
     return { id: trimmed, git: `https://github.com/${trimmed}.git`, local: null, subpath: null, branch: null, kind: null, refpath: null };
   }
-  if (fs.existsSync(source)) {
+  if (!options?.remoteOnly && fs.existsSync(source)) {
     const resolved = path.resolve(source);
     return { id: path.basename(resolved), git: null, local: resolved, subpath: null, branch: null, kind: null, refpath: null };
   }
@@ -1034,8 +1034,8 @@ type LocatedSource = {
   refAmbiguous?: boolean;
 };
 
-function located(source: string): LocatedSource {
-  const parsed = parseSource(source);
+function located(source: string, options?: ParseSourceOptions): LocatedSource {
+  const parsed = parseSource(source, options);
   if (!parsed.git) {
     return { id: parsed.id, git: null, subpath: parsed.subpath, branch: parsed.branch, commit: false };
   }
@@ -1112,13 +1112,19 @@ function checkGitSubpath(directory: string, source: string, subpath: string | nu
 }
 
 // Whether a link asks for the version already saved. A branch and a tag can share a name, so their kind counts too.
-function sameVersion(existing: PackRecord, source: string, parsed: ReturnType<typeof parseSource>, asked: LocatedSource): boolean {
+function sameVersion(
+  existing: PackRecord,
+  source: string,
+  parsed: ReturnType<typeof parseSource>,
+  asked: LocatedSource,
+  options?: ParseSourceOptions,
+): boolean {
   // A marketplace entry pinned by its commit is saved with no branch name.
   const saved = existing.branch ?? existing.commit;
   if (!parsed.refpath) return !saved || (saved === existing.defaultBranch && existing.refKind !== "tag");
   if (saved !== asked.branch) return !saved;
   // A bare name is the branch when the repository has both, so only a saved tag has to ask which one it is.
-  const kind = asked.refKind ?? (existing.refKind === "tag" ? located(source).refKind : undefined);
+  const kind = asked.refKind ?? (existing.refKind === "tag" ? located(source, options).refKind : undefined);
   return !existing.refKind || !kind || kind === existing.refKind;
 }
 
@@ -1307,9 +1313,10 @@ function existingPack(
   resolved: LocatedSource | undefined,
   skillFolders: string[],
   matchedBySource = false,
+  options?: ParseSourceOptions,
 ): PackRecord {
   const reopenPresent = () => {
-    if (!matchedBySource && resolved?.git && !sameVersion(existing, source, parsed, resolved)) {
+    if (!matchedBySource && resolved?.git && !sameVersion(existing, source, parsed, resolved, options)) {
       throw new PackdeckError(`${existing.id} is already added`);
     }
     const requested = resolved ? resolved.requestedPath ?? resolved.subpath : storedSubpath(parsed, existing.branch);
@@ -1324,7 +1331,7 @@ function existingPack(
   const locatedSource = resolved !== undefined && (!parsed.git || !parsed.refpath || resolved.refKind !== undefined)
     ? resolved
     : parsed.git && parsed.refpath
-      ? located(source)
+      ? located(source, options)
       : withoutLookup(parsed);
   const binding = bindLostCopySlot(home, existing);
   return restorePackFiles(home, binding.record, source, parsed, locatedSource, skillFolders, binding);
@@ -1384,20 +1391,33 @@ function stagePackCopy(
   return stagePackCopyWithRefs(home, id, source, parsed, locatedSource, skillFolders).pack;
 }
 
-export function addPack(home: string, source: string, skillFolders: string[] = [], resolved?: LocatedSource): PackRecord {
+// Exact source equality only applies to remote packs; a bare local folder such as github.com/owner/repo
+// must match only by local folder identity, never a saved remote pack recorded under that same text.
+function sameSourcePack(pack: PackRecord, source: string, parsed: ReturnType<typeof parseSource>): boolean {
+  return parsed.local === null
+    ? pack.source === source
+    : path.isAbsolute(pack.source) && sameFolderIdentity(path.resolve(pack.source), parsed.local);
+}
+
+export function addPack(
+  home: string,
+  source: string,
+  skillFolders: string[] = [],
+  resolved?: LocatedSource,
+  options?: ParseSourceOptions,
+): PackRecord {
   ensureHome(home);
-  const parsed = parseSource(source);
+  const parsed = parseSource(source, options);
   const packs = loadPacks(home);
-  const sameSource = packs.find((pack) => pack.source === source
-    || (parsed.local !== null && path.isAbsolute(pack.source) && sameFolderIdentity(path.resolve(pack.source), parsed.local)));
-  if (sameSource) return existingPack(home, sameSource, source, parsed, resolved, skillFolders, true);
+  const sameSource = packs.find((pack) => sameSourcePack(pack, source, parsed));
+  if (sameSource) return existingPack(home, sameSource, source, parsed, resolved, skillFolders, true, options);
   if (parsed.local) {
     const byLocal = packs.find((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local!));
-    if (byLocal) return existingPack(home, byLocal, source, parsed, resolved, skillFolders, true);
+    if (byLocal) return existingPack(home, byLocal, source, parsed, resolved, skillFolders, true, options);
   }
-  const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
+  const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source, options) : withoutLookup(parsed));
   const existing = packs.find((pack) => pack.id === locatedSource.id);
-  if (existing) return existingPack(home, existing, source, parsed, locatedSource, skillFolders);
+  if (existing) return existingPack(home, existing, source, parsed, locatedSource, skillFolders, false, options);
   return stagePackCopy(home, locatedSource.id, source, parsed, locatedSource, skillFolders);
 }
 
@@ -1418,8 +1438,7 @@ export function addPackAtomic(home: string, source: string, skillFolders: string
   ensureHome(home);
   const parsed = parseSource(source);
   const packs = loadPacks(home);
-  if (packs.some((pack) => pack.source === source
-    || (parsed.local !== null && path.isAbsolute(pack.source) && sameFolderIdentity(path.resolve(pack.source), parsed.local)))) {
+  if (packs.some((pack) => sameSourcePack(pack, source, parsed))) {
     return addPack(home, source, skillFolders);
   }
   if (parsed.local && packs.some((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local!))) {
@@ -1431,7 +1450,7 @@ export function addPackAtomic(home: string, source: string, skillFolders: string
   try {
     const candidate = addPack(staging, source, skillFolders, locatedSource);
     const latestPacks = loadPacks(home);
-    const existing = latestPacks.find((pack) => pack.id === candidate.id || pack.source === source
+    const existing = latestPacks.find((pack) => pack.id === candidate.id || sameSourcePack(pack, source, parsed)
       || (parsed.local !== null && packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local)));
     if (existing) return addPack(home, source, skillFolders);
     const from = packDir(staging, candidate.id);

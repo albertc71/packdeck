@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { marketplaceRepository, matchesRecordedSource, parseLink } from "./link-source.ts";
+import { marketplaceRepository, matchesRecordedSource, matchGithubSource, parseLink } from "./link-source.ts";
 import { insideSource, packDir, packFilesRoot, readPlain, routeLeaf, sameFolderSpelledPlainly } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
 import { pluginWriteActive, replacePluginPath, watchPluginCopy, withPluginWrites, writeDigest, writeNode } from "./plugin-writes.ts";
@@ -213,8 +213,8 @@ export function existingGitRemote(source: string): { remote: string; hasSkillFil
     }
   } catch {}
   const trimmed = source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "");
-  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/]+)(?:\/(?:tree|blob)\/.+)?$/);
-  if (github) return { remote: `https://github.com/${github[1]}/${github[2].replace(/\.git$/, "")}.git`, hasSkillFilter: /#@/.test(source) };
+  const github = matchGithubSource(trimmed);
+  if (github) return { remote: `https://github.com/${github.owner}/${github.repo}.git`, hasSkillFilter: /#@/.test(source) };
   if (/^[^/\\]+\/[^/\\]+$/.test(trimmed)) return { remote: `https://github.com/${trimmed}.git`, hasSkillFilter: /#@/.test(source) };
   return null;
 }
