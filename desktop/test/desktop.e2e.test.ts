@@ -1053,10 +1053,35 @@ journey("Hooks names a rejected Antigravity file and shows its hooks on only aft
   const codex = rows.filter({ hasText: "echo codex-control" }).getByRole("switch", { checked: true });
   await codex.waitFor();
 
+  await click(page, "Compact List");
+  const compact = page.locator("tr[data-hook-id]").filter({ hasText: /echo (finish-check|guard)/ });
+  assert.equal(await compact.getByText("Not loaded", { exact: true }).count(), 2);
+  assert.equal(await compact.getByRole("switch").count(), 0);
+
+  await click(page, "Coverage Matrix");
+  const matrixRows = page.locator('[data-matrix-row-kind="hook"]');
+  const agyCells = matrixRows.filter({ hasText: /finish-check|guard/ }).locator('[data-matrix-cell$="::antigravity"]');
+  const codexCell = matrixRows.filter({ hasText: "echo codex-control" }).locator('[data-matrix-cell$="::codex"]');
+  const matrixStates = () => agyCells.evaluateAll((cells) => cells.map((cell) => cell.getAttribute("data-matrix-state")));
+  assert.deepEqual(await matrixStates(), ["not-loaded", "not-loaded"]);
+  assert.equal(await agyCells.locator('[aria-label*="Not loaded"]').count(), 2);
+  assert.equal(await agyCells.getByRole("button").count(), 0);
+  assert.equal(await codexCell.getAttribute("data-matrix-state"), "on");
+  await page.locator('[data-matrix-kind="all"]').click();
+  assert.deepEqual(await matrixStates(), ["not-loaded", "not-loaded"]);
+  await page.getByRole("combobox", { name: "Filter matrix status" }).selectOption("on");
+  assert.equal(await agyCells.count(), 0);
+  assert.equal(await codexCell.getAttribute("data-matrix-state"), "on");
+
   write(nativeStop);
   await click(page, "Refresh");
   await alert.waitFor({ state: "hidden" });
-  await inRejectedFile.getByRole("switch", { checked: true }).nth(1).waitFor();
+  await agyCells.nth(1).waitFor();
+  assert.deepEqual(await matrixStates(), ["on", "on"]);
+  assert.equal(await codexCell.getAttribute("data-matrix-state"), "on");
+  await click(page, "Compact List");
+  assert.equal(await compact.getByRole("switch", { checked: true }).count(), 2);
+  await click(page, "Card Grid");
   assert.equal(await inRejectedFile.getByRole("switch", { checked: true }).count(), 2);
   await codex.waitFor();
 
@@ -1067,6 +1092,8 @@ journey("Hooks names a rejected Antigravity file and shows its hooks on only aft
   await page.getByRole("tab", { name: /^Hooks\b/ }).click();
   await alert.getByText(/invalid JSON/).waitFor();
   assert.equal(await rows.count(), 0);
+  assert.equal(await page.getByText(/No hooks discovered|Add a pack or click Refresh/).count(), 0);
+  await page.getByRole("button", { name: "Re-scan", exact: true }).waitFor();
 });
 
 // Intent: the Library's long hook command showed part of a third line below the ellipsis at both window widths.

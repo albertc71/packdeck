@@ -2438,6 +2438,11 @@ export function scanHooks(homes: Homes, home: string, { unopened, unopenedPlugin
   if (rejected) {
     const { file, reason } = rejected;
     rejectedAntigravityFile?.(rejected);
+    const full = `Antigravity did not load ${file}: ${reason}`;
+    // Keep the full diagnosis once at file level so a huge group name is not copied into every row.
+    const detail = full.length <= 240
+      ? full
+      : `Antigravity did not load ${file.length <= 160 ? file : "this file"}; see the file warning for the full reason.`;
     for (const hook of records) {
       if (hook.sourceFile !== file) continue;
       for (const reading of hook.states) {
@@ -2445,7 +2450,7 @@ export function scanHooks(homes: Homes, home: string, { unopened, unopenedPlugin
         if (reading.status === "on") reading.status = "not-loaded";
         reading.canToggle = false;
         reading.mode = "read-only";
-        reading.detail = `Antigravity did not load ${file}: ${reason}`;
+        reading.detail = detail;
       }
     }
   }

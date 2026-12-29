@@ -95,6 +95,24 @@ test("the Hooks scan diagnoses known whole-file failures but leaves accepted for
   }
 });
 
+test("a long rejection reason is reported once, not copied into each hook state", (t) => {
+  const { own, engine } = fixture(t);
+  const name = "group-" + "x".repeat(4096);
+  fs.writeFileSync(own, JSON.stringify({ [name]: { Stop: [{}] }, guard }));
+  const warnings: string[] = [];
+  const rows = engine.hooks(undefined, undefined, ({ reason }) => warnings.push(reason));
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes(name));
+  const guards = rows.filter((item) => item.sourceFile === own);
+  assert.equal(guards.length, 2);
+  for (const row of guards) {
+    const { status, detail } = row.states[0];
+    assert.equal(status, "not-loaded");
+    assert.match(detail ?? "", /Antigravity.*did not load/);
+    assert.ok(detail && detail.length < 256, "a hook state should not repeat the file-level diagnosis");
+  }
+});
+
 test("hooks names the rejected Antigravity file without breaking JSON output, and clears the warning after correction", (t) => {
   const { own, engine, cli } = fixture(t);
   const good = handler("stop");

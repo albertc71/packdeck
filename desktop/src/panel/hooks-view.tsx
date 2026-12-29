@@ -168,8 +168,18 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
   }
 
   const unreadPack = unreadPackFilesForTab(state.data?.unreadPackFiles, "hooks")
+  const rejection = state.data?.rejectedAntigravityHookFile
 
   if (!hooks.length) {
+    if (rejection && !unreadPack.length) {
+      return (
+        <Empty className="m-auto max-w-[400px] flex-none">
+          <EmptyContent className="flex-row flex-wrap justify-center">
+            <Button variant="brand" disabled={state.busy} onClick={actions.refresh}>Re-scan</Button>
+          </EmptyContent>
+        </Empty>
+      )
+    }
     return (
       <Empty className="m-auto max-w-[400px] flex-none">
         <EmptyHeader>
