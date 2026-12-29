@@ -62,7 +62,7 @@ import { checkedMove, runAllOrNone, type QuarantineEntityInput, type SwitchStep 
 import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
+import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
 import { parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -77,6 +77,7 @@ import type {
   HookFailureAction,
   HookKind,
   HookRecord,
+  Profile,
   StashedHookEntry,
   StateFile,
 } from "./types.ts";
@@ -4141,7 +4142,7 @@ interface LoadedPackHooks {
   // A missing hook is only known to be left out once the profile's hook file has been inspected.
   inspected: Map<HarnessId, Set<string>>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
-  held: Map<HarnessId, { slug: string; identity: CanonicalIdentity; stale?: boolean; canReplace: (plan: HookDedupePlan) => boolean }[]>;
+  held: Map<HarnessId, { slug: string; profile?: Profile; skillFolder?: string; identity: CanonicalIdentity; stale?: boolean; canReplace: (plan: HookDedupePlan) => boolean }[]>;
 }
 
 function pluginJson(file: string): Record<string, unknown> {
@@ -4206,7 +4207,7 @@ function loadedPackHooks(
     return { file: hooksFile, config: declared.value };
   };
   // Antigravity can load an installed copy even when every profile is off or deleted.
-  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home), undefined, unopenedPlugins, unopenedPlugins, "hooks").plugins) {
+  for (const { harness, folder, slug, profile, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home), undefined, unopenedPlugins, unopenedPlugins, "hooks").plugins) {
     // Checking ownership can read the whole plugin. Do it once per folder, only for a possible fix.
     let owned: boolean | undefined;
     const canReplace = (plan: HookDedupePlan) => {
@@ -4255,11 +4256,12 @@ function loadedPackHooks(
       const offered = installed && codexHooks(next, slug);
       const plain = offered && pluginHooks(offered.config, null, offered.file, next, "codex", slug, true).filter((item) => !item.asksFirst);
       const copies = held.get(harness) ?? [];
-      for (const { identity, asksFirst, hookMeta } of pluginItems) {
+      for (const { identity, asksFirst, hookMeta, declaredBySkill, path: file } of pluginItems) {
         // A fallback cannot run beside the matching direct start. Counting it would mark the settings hook as running
         // twice even after the plugin installed the replacement.
         if (asksFirst || (harness === "antigravity" && !antigravityEvents.has(hookMeta!.event))) continue;
-        copies.push({ slug, identity, canReplace, stale: plain !== undefined && !plain.some((other) => sameContent(identity, other.identity)) });
+        const skillFolder = declaredBySkill ? path.basename(path.dirname(file)) : undefined;
+        copies.push({ slug, profile, skillFolder, identity, canReplace, stale: plain !== undefined && !plain.some((other) => sameContent(identity, other.identity)) });
       }
       if (copies.length) held.set(harness, copies);
     }
@@ -4743,13 +4745,20 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     if (plan && twice.harnesses.some((harness) => {
       const peers = [hook, ...same.get(readingOf(harness))!];
       if (peers.some(({ id }) => removable.has(`${harness}:${id}`))) return true;
-      // A rebuild can clear an old plugin start even when two other rows will still match. A planned
-      // standby won't repeat the start, but a skill's own hook survives without a separate plan entry.
+      // A rebuild can clear an old plugin start even when two other rows will still match.
       const selection = plan.harnesses.find((entry) => entry.harness === harness);
       if (!selection || harness === "antigravity") return false;
       return matchingCopies(harness).some((copy) => {
-        if (peers.some((row) => row.approvalStatus === "allowed" && parts.get(row.id)?.inText &&
-          copiesIn(row, harness).some(({ slug }) => slug === copy.slug))) return false;
+        // Only a whole pack writes hooks back into a skill. Another skill in the same plugin can keep
+        // the same hook even when a personal copy displaces this one.
+        if (copy.skillFolder) {
+          return !peers.some((row) => row.approvalStatus === "allowed" && parts.get(row.id)?.inText &&
+            copiesIn(row, harness).some(({ slug }) => slug === copy.slug) &&
+            copy.profile?.members.some((member) => member.packId === row.packId && isWholePackMember(member)) &&
+            selection.emittedProfileItems.some((item) => item.kind === "skill" && item.slug === copy.slug &&
+              item.skillKey === path.dirname(path.resolve(row.sourceFile)) && skillLinkName(item.name) === copy.skillFolder),
+          ) && copy.canReplace(plan);
+        }
         return !selection.emittedProfileItems.some((item) =>
           item.kind === "hook" && item.slug === copy.slug && peers.some(({ id }) => id === item.partId) &&
           !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId),
