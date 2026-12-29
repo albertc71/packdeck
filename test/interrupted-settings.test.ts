@@ -2,7 +2,7 @@
 // VISION.md: a file or folder edited by hand is left as it is and named, never overwritten or removed.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -445,6 +445,60 @@ for (const route of ["direct", "change set"]) test(`${route} finishes a publishe
   assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-") || name === ".plugin-waiting.json" || name === ".plugin-write.json"), []);
 });
 
+test("a direct publication can finish retirement when the save fails before rename", (t) => {
+  const { home, folder, file } = setup(t);
+  const { renameSync } = fs;
+  let refused = false;
+  const hook = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (!refused && /^\.settings-write-.*\.json$/.test(path.basename(String(to))) &&
+      JSON.parse(fs.readFileSync(from, "utf8")).stage?.retiring) {
+      refused = true;
+      throw Object.assign(new Error("retirement save refused"), { code: "ENOSPC" });
+    }
+    renameSync(from, to);
+  });
+  const after = '{"theme":"light"}\n';
+  try {
+    withWriteLock(home, () => {
+      atomicWriteSettings(file, pending);
+      atomicWriteSettings(file, after);
+    });
+  } finally { hook.mock.restore(); }
+  assert.ok(refused);
+  withWriteLock(home, () => {});
+  assert.equal(fs.readFileSync(file, "utf8"), after);
+  assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+  assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-")), []);
+});
+
+for (const route of ["direct", "change set", "rollback"]) test(`${route} keeps an edit made during the staging unlink`, (t) => {
+  const { home, folder, file } = setup(t);
+  const { unlinkSync } = fs;
+  const edited = '{"theme":"written during the final unlink"}\n';
+  let tripped = false;
+  const hook = t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+    unlinkSync(target);
+    const name = path.basename(String(target));
+    if (!tripped && path.dirname(String(target)) === folder && (route === "rollback" ? isBackupName(name) : name.endsWith(".tmp"))) {
+      tripped = true;
+      fs.writeFileSync(file, edited);
+    }
+  });
+  const action = () => {
+    atomicWriteSettings(file, pending);
+    if (route === "rollback") throw new Error("stop after publication");
+  };
+  try {
+    assert.throws(() => withWriteLock(home, () => route === "direct" ? action() : withPluginWrites(home, action)));
+  } finally { hook.mock.restore(); }
+  assert.ok(tripped);
+  assert.equal(fs.readFileSync(file, "utf8"), edited);
+  if (route === "rollback") {
+    assert.throws(() => withWriteLock(home, () => {}), /changed outside Packdeck|changed permissions/);
+    assert.equal(fs.readFileSync(file, "utf8"), edited);
+  }
+});
+
 test("a settings copy changed by hand stops recovery only until it is moved aside", (t) => {
   const { home, folder, file, open } = setup(t);
   const { unlinkSync } = fs;
@@ -635,6 +689,26 @@ test("a change set keeps an identical file at its staging name until the actual 
   engine.restore();
   assert.equal(fs.existsSync(copy), false);
   assert.equal(fs.readFileSync(path.join(root, "other-file"), "utf8"), pending);
+});
+
+test("recovery does not unlink an ordinary name in a settings claim", (t) => {
+  const { home, folder, closeDuringWrite, open } = setup(t);
+  const originalCopy = closeDuringWrite();
+  const record = fs.readdirSync(home).find((name) => /^\.settings-write-[0-9a-f]{64}\.json$/.test(name));
+  assert.ok(record);
+  const saved = path.join(home, record);
+  const { stage } = JSON.parse(fs.readFileSync(saved, "utf8"));
+  assert.equal(stage.copy, originalCopy);
+  const renamed = path.join(folder, "my-notes.json");
+  fs.renameSync(originalCopy, renamed);
+  fs.unlinkSync(saved);
+  const { edited: _edited, retiring: _retiring, complete: _complete, ...claimed } = { ...stage, copy: renamed };
+  const hash = createHash("sha256").update(JSON.stringify(claimed)).digest("hex");
+  fs.writeFileSync(path.join(home, `.settings-write-${hash}.json`), JSON.stringify({ stage: { ...stage, copy: renamed } }), { flag: "wx" });
+  const engine = open();
+  const notes = [...engine.restore(), ...engine.recoveryNotices()];
+  assert.ok(notes.some((notice) => notice.includes(renamed)), notes.join("\n"));
+  assert.equal(fs.readFileSync(renamed, "utf8"), pending);
 });
 
 test("recovery names and keeps an edited, replaced, linked or relocated settings copy", (t) => {

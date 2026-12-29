@@ -375,19 +375,22 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     else settingsAclOps.resetNewFileAcl(file, temporary);
     const changed = `Packdeck's pending write for ${file} changed before publication`;
     const stagedStat = stage ? assertStagedSettings(stage, changed) : assertOwnedTemp(temporary, prepared.identity, changed);
-    // Run slow external ACL probe first, then cheap in-process content and stat checks immediately before rename(2).
-    const finalConfirm = () => {
-      if (priorStat && priorAccess) {
-        assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
-        verifySettingsAclExternal(file, priorAccess);
-      }
-      options.confirm?.();
+    const confirmLive = () => {
       options.checkFolder?.();
       const now = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
       assertPlainWritableSettingsTarget(file, now);
       if (!priorStat && now) throw new Error(`${file} appeared while Packdeck was preparing to write it`);
       if (priorStat && !now) throw new Error(`${file} disappeared while Packdeck was preparing to write it`);
       if (priorStat && now && priorAccess) verifySettingsFastStat(file, priorAccess, priorStat, now);
+    };
+    // Probe ACLs before detaching the staged name; check the live inode and metadata again afterward.
+    const finalConfirm = () => {
+      if (priorStat && priorAccess) {
+        assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
+        verifySettingsAclExternal(file, priorAccess);
+      }
+      options.confirm?.();
+      confirmLive();
       if (stage) assertStagedSettings(stage, changed, stagedStat);
       else assertOwnedTemp(temporary, stagedStat, changed, { checkMetadata: true });
     };
@@ -399,6 +402,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       ...(options.expected !== undefined ? { expected: options.expected } : {}),
       confirm: finalConfirm,
       stage: stage?.stage,
+      confirmLive: stage && confirmLive,
       ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}),
     });
     stage?.finish();

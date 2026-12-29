@@ -131,14 +131,32 @@ type StageEntry = { stage: SettingsStage; identity: fs.BigIntStats };
 const stageStat = (file: string) => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 const stageChanged = (stage: SettingsStage) => new ChangedOutside(`Packdeck cannot show that ${stage.copy} is the settings copy it prepared`);
 
+const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const stagingName = new RegExp(`^\\.(.+)\\.${uuid}\\.tmp$`, "s");
+const backupName = new RegExp(`^\\.plugin-backup-${uuid}$`);
+
+export function assertSettingsStagePaths(stage: SettingsStage, copy = stage.copy, target = stage.publishTo): void {
+  const temporary = stagingName.exec(path.basename(stage.copy));
+  const backup = stage.plugin && backupName.test(path.basename(stage.copy));
+  const relative = path.relative(path.dirname(stage.copy), stage.publishTo);
+  const besideTarget = temporary?.[1] === path.basename(stage.publishTo) && relative === path.basename(stage.publishTo);
+  const backupInside = backup && relative !== "" && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
+  const cell = path.dirname(stage.anchor);
+  if (stage.copy !== path.resolve(copy) || stage.publishTo !== path.resolve(target) || (!besideTarget && !backupInside) ||
+    stage.anchor !== path.resolve(stage.anchor) || path.dirname(cell) !== stage.real ||
+    !/^\.packdeck-settings-[a-zA-Z0-9]{6}$/.test(path.basename(cell)) || path.basename(stage.anchor) !== "owned" ||
+    !stage.file || !stage.folder || !stage.cell) throw stageChanged(stage);
+}
+
 function stageEntries(stage: SettingsStage) {
+  assertSettingsStagePaths(stage);
   const parent = path.dirname(stage.copy);
   const cell = path.dirname(stage.anchor);
-  if (!path.isAbsolute(stage.copy) || path.dirname(cell) !== stage.real ||
-    !/^\.packdeck-settings-[a-zA-Z0-9]{6}$/.test(path.basename(cell)) || path.basename(stage.anchor) !== "owned" ||
-    !path.isAbsolute(stage.publishTo) || !stage.file || !stage.folder || !stage.cell) throw stageChanged(stage);
   const folderStat = fs.statSync(parent, { bigint: true, throwIfNoEntry: false });
-  if (!folderStat || identity(folderStat) !== stage.folder || !sameParentDirectory(parent, folderStat, stage.real)) return;
+  if (!folderStat || identity(folderStat) !== stage.folder || !sameParentDirectory(parent, folderStat, stage.real)) {
+    if (stageStat(stage.copy)) throw stageChanged(stage);
+    return;
+  }
   const cellStat = stageStat(cell);
   if (cellStat && (!cellStat.isDirectory() || identity(cellStat) !== stage.cell)) throw stageChanged(stage);
   const copy = stageStat(stage.copy);
@@ -228,7 +246,7 @@ function removeSettingsCell(anchor: string, cell: string): void {
 
 // Preserve access inheritance at the exposed name, but publish from the private name so a live
 // settings file never has two links, even if the process stops during rename.
-export function publishSettingsStage(stage: SettingsStage, target: string): void {
+export function prepareSettingsPublication(stage: SettingsStage, target: string): () => void {
   const at = stageEntries(stage);
   if (path.resolve(target) !== stage.publishTo || !at?.anchor || (at.copy && (!at.owned || at.anchor.nlink !== 2n)) || (!at.copy && at.anchor.nlink !== 1n)) throw stageChanged(stage);
   if (at.copy) fs.unlinkSync(stage.copy);
@@ -236,9 +254,11 @@ export function publishSettingsStage(stage: SettingsStage, target: string): void
   if (!single?.anchor || single.anchor.nlink !== 1n || single.copy ||
     single.anchor.mode !== at.anchor.mode || single.anchor.uid !== at.anchor.uid || single.anchor.gid !== at.anchor.gid) throw stageChanged(stage);
   checkStageBytes(stage, stage.anchor, single.anchor, false, true);
-  fs.renameSync(stage.anchor, target);
-  // A later write may replace the published inode before this empty staging folder can be removed.
-  stage.retiring = true;
+  return () => {
+    fs.renameSync(stage.anchor, target);
+    // A later write may replace the published inode before this empty staging folder can be removed.
+    stage.retiring = true;
+  };
 }
 
 export function createSettingsStage(source: string, copy: string, bytes: string | Buffer, writeVia: "path" | "fd", target: string, owner: number | undefined,
@@ -308,9 +328,12 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
   return {
     stage, identity: created, cleanup: clean,
     finish() {
-      // Publication has already finished. A failed bookkeeping write must not make it look like the rename failed.
+      // The rename already succeeded. A failed retirement save must not strand an empty cell
+      // that can still be removed before another write replaces the published inode.
+      if (stage.retiring) {
+        try { record.save(); } catch { /* Try the verified retirement even if the save failed. */ }
+      }
       try {
-        if (stage.retiring) record.save();
         if (cleanSettingsStage(stage, record.save)) record.forget();
       } catch { /* Recovery still has the stage. */ }
     },
