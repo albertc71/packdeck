@@ -55,7 +55,7 @@ import { isRecord, MAX_SCAN_FILE_BYTES, parseJsonOrJsonc } from "./hook-settings
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, packPreToolUseHasWrongCase, PARTS_RECORD, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
+import { checkedMove, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
@@ -3185,13 +3185,13 @@ function assertGrokDisabledHooksUnshifted(
   return editedBeforeLines.length > 0 ? { grokDisabledLines: editedBeforeLines } : {};
 }
 
-export function stashInlineHook(
+function stashInlineHookWithUndo(
   home: string,
   hook: HookRecord,
   allowRoots: string[],
   beforeWrite?: (file: string) => void,
   homes?: Homes,
-): StashedHookEntry {
+): { entry: StashedHookEntry; undo: () => void } {
   const place = settingsPlace(hook.sourceFile, allowRoots);
   if (!fs.existsSync(place)) {
     throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`);
@@ -3206,7 +3206,7 @@ export function stashInlineHook(
     entry.grokDisabledLine = grokDisabledLines[0];
     if (grokDisabledLines.length > 1) entry.grokDisabledLines = grokDisabledLines;
   }
-  writeStashSwitch(
+  const undo = writeStashSwitch(
     home,
     {
       sourceFile: hook.sourceFile,
@@ -3220,17 +3220,27 @@ export function stashInlineHook(
     allowRoots,
     beforeWrite,
   );
-  return entry;
+  return { entry, undo };
 }
 
-export function unstashInlineHook(
+export function stashInlineHook(
+  home: string,
+  hook: HookRecord,
+  allowRoots: string[],
+  beforeWrite?: (file: string) => void,
+  homes?: Homes,
+): StashedHookEntry {
+  return stashInlineHookWithUndo(home, hook, allowRoots, beforeWrite, homes).entry;
+}
+
+function unstashInlineHookWithUndo(
   home: string,
   id: string,
   allowRoots: string[],
   beforeWrite?: (file: string) => void,
   homes?: Homes,
   run?: RestoreRun,
-): StashedHookEntry {
+): { entry: StashedHookEntry; undo: () => void } {
   const allStashed = readStashedHooksStrict(home);
   const entry = allStashed.find((item) => item.id === id);
   if (!entry) throw new PackdeckError(`no stashed hook found for ${id}`);
@@ -3246,9 +3256,9 @@ export function unstashInlineHook(
   assertGrokDisabledHooksUnshifted(grokGuard, currentText, nextText, true, mutation, savedLines);
   if (run?.dry) {
     run.leftOut(place, nextText);
-    return entry;
+    return { entry, undo: () => {} };
   }
-  writeStashSwitch(
+  const undo = writeStashSwitch(
     home,
     {
       sourceFile: entry.sourceFile,
@@ -3262,7 +3272,18 @@ export function unstashInlineHook(
     allowRoots,
     beforeWrite,
   );
-  return entry;
+  return { entry, undo };
+}
+
+export function unstashInlineHook(
+  home: string,
+  id: string,
+  allowRoots: string[],
+  beforeWrite?: (file: string) => void,
+  homes?: Homes,
+  run?: RestoreRun,
+): StashedHookEntry {
+  return unstashInlineHookWithUndo(home, id, allowRoots, beforeWrite, homes, run).entry;
 }
 
 export function restoreAllStashedHooks(
@@ -4825,6 +4846,12 @@ function sameReaders(readers: readonly HarnessId[], confirmed?: readonly Harness
   return seen.size === readers.length && readers.every((agent) => seen.has(agent));
 }
 
+function coversReaders(readers: readonly HarnessId[], confirmed?: readonly HarnessId[]): boolean {
+  if (!confirmed) return false;
+  const seen = new Set(confirmed);
+  return readers.every((agent) => seen.has(agent));
+}
+
 // Which agents currently read the same file or folder as this hook when switching it for harness would affect another
 // agent too, or null when the switch affects harness alone or changes nothing. Looked up live: a saved record only
 // names readers from when the hook was switched off, and a link can lead another agent to the same file. An agent's
@@ -5189,9 +5216,20 @@ export interface HooksToggleManyResult {
   needsConfirmation?: HookSharedReaders[];
 }
 
-export function toggleHook(...args: Parameters<typeof switchHook>): HookToggleResult {
-  const [home, options] = args;
-  const result = switchHook(...args);
+export function toggleHook(
+  home: string,
+  options: ApplyOptions,
+  id: string,
+  enabled: boolean,
+  harness?: HarnessId,
+  libraryOps?: {
+    allowPart: (partId: string, hash: string) => { effects: string[] };
+    denyPart: (partId: string) => { effects: string[] };
+    approvalHash?: string;
+  },
+  mode?: HookSwitchMode,
+): HookToggleResult {
+  const result = switchHook(home, options, id, enabled, harness, libraryOps, mode);
   return {
     ...result,
     hook: publicHookRecord(result.hook),
@@ -5263,6 +5301,7 @@ function switchHook(
   // "named" refuses a shared single-agent switch for the CLI; askShared returns needsConfirmation for the app until
   // every current reader is confirmed. The app's main switch omits mode and switches for all reading agents directly.
   mode?: HookSwitchMode,
+  onUndo?: (undo: () => void) => void,
 ): HookToggleResult {
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
@@ -5364,36 +5403,27 @@ function switchHook(
       : undefined;
     ({ changed, effects } = switchNativeHooks(home, options, [own], enabled, confirmNative));
   } else if (targetState.mode === "quarantine") {
-    if (enabled) {
-      const qEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "hook" && item.id === hook.id);
-      if (!qEntry) {
-        if (!hook.quarantined) return { hook, changed: false, effects: [], notices: [] };
-        throw new PackdeckError(`quarantined hook record missing for ${hook.id}`);
-      }
-      restoreQuarantinedEntity(home, qEntry, allowRoots);
-      changed = true;
-      effects = [...new Set(hook.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
-    } else {
-      if (hook.quarantined) {
-        return { hook, changed: false, effects: [], notices: [] };
-      }
-      quarantineEntity(home, hookMove(hook), allowRoots);
-      changed = true;
-      effects = [...new Set(hook.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
-    }
+    const move = checkedMove(home, hookMove(hook), { enabled, quarantined: hook.quarantined }, allowRoots);
+    if (!move) return { hook, changed: false, effects: [], notices: [] };
+    const undo = move();
+    if (undo) onUndo?.(undo);
+    changed = true;
+    effects = [...new Set(hook.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
   } else if (targetState.mode === "stash") {
     if (enabled) {
       if (!hook.stashed) {
         return { hook, changed: false, effects: [], notices: [] };
       }
-      unstashInlineHook(home, hook.id, allowRoots, options.beforeWrite, options.homes);
+      const { undo } = unstashInlineHookWithUndo(home, hook.id, allowRoots, options.beforeWrite, options.homes);
+      onUndo?.(undo);
       changed = true;
       effects = [...new Set(hook.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
     } else {
       if (hook.stashed) {
         return { hook, changed: false, effects: [], notices: [] };
       }
-      stashInlineHook(home, hook, allowRoots, options.beforeWrite, options.homes);
+      const { undo } = stashInlineHookWithUndo(home, hook, allowRoots, options.beforeWrite, options.homes);
+      onUndo?.(undo);
       changed = true;
       effects = [...new Set(hook.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
     }
@@ -5426,7 +5456,8 @@ export function toggleHooksMany(
     const readBy = hookReaders(options.homes, home);
     const shared: HookSharedReaders[] = [];
     let needsAsk = false;
-    for (const item of items) {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index]!;
       if (item.harness === undefined) continue;
       const hook = hooks.find((candidate) => candidate.id === item.id);
       if (!hook || hook.enforced || hook.sourceKind === "library") continue;
@@ -5434,7 +5465,12 @@ export function toggleHooksMany(
       if (!targetState || !targetState.canToggle || targetState.mode === "read-only") continue;
       const readers = sharedHookReaders(readBy, hook, item.enabled, item.harness);
       if (!readers) continue;
-      if (!sameReaders(readers, item.confirmedReaders)) needsAsk = true;
+      // Later batch items may carry additional disclosed fallback readers (e.g. Pi index.js after moving index.ts);
+      // preflight accepts them so confirmation cannot loop, while switchHook still enforces an exact match per write.
+      const approved = index === 0
+        ? sameReaders(readers, item.confirmedReaders)
+        : coversReaders(readers, item.confirmedReaders);
+      if (!approved) needsAsk = true;
       shared.push({
         id: hook.id,
         name: hook.name,
@@ -5464,7 +5500,7 @@ export function toggleHooksMany(
     }
   }
   const done: HookToggleResult[] = [];
-  const switched: Array<{ item: HookBatchItem; result: HookToggleResult }> = [];
+  const switched: Array<{ result: HookToggleResult; undo?: () => void }> = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];
     const settled: Pick<HookToggleResult, "effects" | "commands"> = done.some(ownHookSwitched) ? withProfiles(home, options, effects) : { effects };
@@ -5475,6 +5511,7 @@ export function toggleHooksMany(
       const itemMode = mode?.askShared && item.harness !== undefined
         ? { askShared: true as const, ...(item.confirmedReaders !== undefined ? { confirmedReaders: item.confirmedReaders } : {}) }
         : undefined;
+      let stepUndo: (() => void) | undefined;
       const res = switchHook(
         home,
         options,
@@ -5483,25 +5520,25 @@ export function toggleHooksMany(
         item.harness,
         libraryOps ? { ...libraryOps, ...(item.approvalHash ? { approvalHash: item.approvalHash } : {}) } : undefined,
         itemMode,
+        (undo) => { stepUndo = undo; },
       );
       if (res.needsConfirmation) {
         // An earlier switch in this batch (e.g. a Pi index.ts/index.js fallback) or an outside change exposed a new
-        // reader before this write. Undo earlier switches in reverse order so nothing changes without confirmation.
+        // reader before this write. Reverse earlier switches with their checked undo closures so hand edits stay intact.
         const stuck: string[] = [];
         const remaining: HookToggleResult[] = [];
         for (const prev of [...switched].reverse()) {
           if (!prev.result.changed) continue;
+          if (!prev.undo) {
+            stuck.push(`${prev.result.hook.name} (${prev.result.hook.sourceFile}: no exact undo available)`);
+            remaining.push(prev.result);
+            continue;
+          }
           try {
-            switchHook(
-              home,
-              options,
-              prev.item.id,
-              !prev.item.enabled,
-              prev.item.harness,
-              libraryOps ? { ...libraryOps, ...(prev.item.approvalHash ? { approvalHash: prev.item.approvalHash } : {}) } : undefined,
-            );
-          } catch {
-            stuck.push(prev.result.hook.name);
+            prev.undo();
+          } catch (failure) {
+            const why = failure instanceof Error ? failure.message : String(failure);
+            stuck.push(`${prev.result.hook.name} (${why})`);
             remaining.push(prev.result);
           }
         }
@@ -5510,7 +5547,7 @@ export function toggleHooksMany(
           done.push(...remaining.reverse());
           const names = hookAgentList.format(res.needsConfirmation.readers);
           throw new PackdeckError(
-            `Stopped before switching ${res.needsConfirmation.name} (${res.needsConfirmation.sourceFile}) because ${names} now read${res.needsConfirmation.readers.length === 1 ? "s" : ""} it; could not undo earlier switch${stuck.length === 1 ? "" : "es"} for ${hookAgentList.format(stuck.reverse())}`,
+            `Stopped before switching ${res.needsConfirmation.name} (${res.needsConfirmation.sourceFile}) because ${names} now read${res.needsConfirmation.readers.length === 1 ? "s" : ""} it; could not safely undo earlier switch${stuck.length === 1 ? "" : "es"}: ${stuck.reverse().join("; ")}`,
           );
         }
         const restored = scanHooks(options.homes, home);
@@ -5524,7 +5561,7 @@ export function toggleHooksMany(
         return { hooks: restored, changed: false, effects: [], notices: [], needsConfirmation: shared };
       }
       done.push(res);
-      switched.push({ item, result: res });
+      switched.push({ result: res, undo: stepUndo });
     }
   } catch (error) {
     // The hooks switched before this one stay switched, so the profiles must match them, and no report follows to say what
