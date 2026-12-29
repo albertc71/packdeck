@@ -24,7 +24,7 @@ import {
   windowsSecurityBackendCommand,
   windowsSecurityClmReadCommand,
 } from "../src/settings-access.ts";
-import { atomicWriteSettings } from "../src/transaction.ts";
+import { atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
 import { candidateNode } from "../src/windows-job.ts";
 import { plainFolder, scratchFolder } from "./scratch-folder.ts";
@@ -473,7 +473,7 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "bad-protocol");
   assert.throws(() => settingsAclOps.readWindowsSecurity([target]), /protocol mismatch/);
 
-  // A blocked PowerShell startup and a stalled permission request used to share one deadline.
+  // A cold helper has no request to replay. A stalled reply can follow a write that already took effect.
   settingsAclOps.closeWindowsHelper();
   settingsAclOps.startupTimeoutMs = 200;
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "no-start");
@@ -509,8 +509,8 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
   assert.equal(fs.readFileSync(`${stateFile}.requests`, "utf8"), "read\nset\n", "a stalled request must not be replayed");
 });
 
-// Windows readers blocked both publication and rollback. VISION.md requires a change
-// to undo its own work without replacing a hand edit, even when a reader delays it.
+// VISION.md: edits during a sharing wait must be kept and named, including edits
+// to copies Packdeck would otherwise remove on refusal or later recovery.
 test("bounded check: Windows sharing waits recheck settings on direct writes, journaled writes and rollback", (t) => {
   const platform = process.platform;
   t.after(() => { Object.defineProperty(process, "platform", { value: platform }); });
@@ -518,13 +518,17 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
   Object.defineProperty(process, "platform", { value: "win32" });
   const before = '{"theme":"dark"}\n', after = '{"theme":"light"}\n', edit = '{"theme":"auto"}\n';
   for (const route of ["direct", "journal", "rollback"]) {
-    for (const event of ["released", "denied", "edit", "copy", "permissions", "folder", "disk full"]) {
+    const events = ["released", "denied", "edit", "copy", "emptied", "permissions", "folder", "disk full"];
+    if (route === "journal") events.push("backup");
+    for (const event of events) {
       const dir = scratchFolder(t, "packdeck-reader-");
       const file = path.join(dir, "settings.json");
       fs.writeFileSync(file, before);
       const rollback = route === "rollback";
       const live = rollback ? after : before;
       let attempts = 0;
+      let blocked = "", editedCopy = "", refusal = "";
+      const copyEdit = event === "emptied" ? "" : edit;
       const rename = fs.renameSync;
       t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
         if (to !== file || path.basename(String(from)).startsWith(".plugin-backup-") !== rollback) return rename(from, to);
@@ -532,8 +536,18 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
         if (attempts > 1 && event !== "denied") return rename(from, to);
         assert.ok(attempts < 50, "persistent denial must stop");
         assert.equal(fs.readFileSync(file, "utf8"), live);
+        blocked = String(from);
+        const code = event === "disk full" ? "ENOSPC" : "EPERM";
+        throw Object.assign(new Error(code), { code });
+      });
+      // Only the backoff uses a single word. The security worker still needs its real waits.
+      const wait = Atomics.wait;
+      t.mock.method(Atomics, "wait", (signal: Int32Array, ...args: number[]) => {
+        if (!blocked || signal.length !== 1) return Reflect.apply(wait, Atomics, [signal, ...args]);
         if (event === "edit") fs.writeFileSync(file, edit);
-        if (event === "copy") fs.writeFileSync(from, edit);
+        if (event === "copy" || event === "emptied") editedCopy = blocked;
+        if (event === "backup") editedCopy = path.join(dir, fs.readdirSync(dir).find((name) => name.startsWith(".plugin-backup-"))!);
+        if (editedCopy) fs.writeFileSync(editedCopy, copyEdit);
         if (event === "permissions") fs.chmodSync(file, 0o444);
         if (event === "folder") {
           const stat = fs.lstatSync;
@@ -542,8 +556,8 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
             return Reflect.apply(stat, fs, args);
           });
         }
-        const code = event === "disk full" ? "ENOSPC" : "EPERM";
-        throw Object.assign(new Error(code), { code });
+        blocked = "";
+        return "timed-out";
       });
       const write = () => {
         atomicWriteSettings(file, after, {
@@ -552,11 +566,14 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
         });
         if (rollback) throw new Error("abort after publication");
       };
-      const run = () => route === "direct" ? write() : withPluginWrites(dir, write);
+      const run = () => route === "direct" ? withWriteLock(dir, write) : withPluginWrites(dir, write);
       try {
         if (event === "released" && !rollback) run();
         else if (event === "released") assert.throws(run, /^Error: abort after publication$/);
-        else assert.throws(run, /EPERM|EACCES|ENOSPC|changed|edited|folder closed/);
+        else assert.throws(run, (error: unknown) => {
+          refusal = String(error);
+          return /EPERM|EACCES|ENOSPC|changed|edited|folder closed/.test(refusal);
+        });
       } finally {
         t.mock.restoreAll();
         if (event === "permissions") fs.chmodSync(file, 0o600);
@@ -566,9 +583,22 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
       else assert.equal(attempts, event === "released" ? 2 : 1, label);
       const wanted = event === "edit" ? edit : event === "released" ? (rollback ? before : after) : live;
       assert.equal(fs.readFileSync(file, "utf8"), wanted, label);
+      if (event === "copy" || event === "emptied" || event === "backup") {
+        assert.ok(editedCopy && refusal.includes(path.basename(editedCopy)), `${label}: missing copy name in ${refusal}`);
+        assert.equal(fs.readFileSync(editedCopy, "utf8"), copyEdit, label);
+        const recover = () => withWriteLock(dir, () => {});
+        if (route === "direct" || event === "backup") recover();
+        else assert.throws(recover, (error: unknown) => String(error).includes(path.basename(editedCopy)), label);
+        assert.equal(fs.readFileSync(editedCopy, "utf8"), copyEdit, label);
+        assert.equal(fs.readFileSync(file, "utf8"), wanted, label);
+      }
       if (event === "denied" && rollback) {
         recoverPluginWrites(dir);
         assert.equal(fs.readFileSync(file, "utf8"), before);
+      }
+      if ((!rollback && event !== "folder") || (rollback && ["released", "denied"].includes(event))) {
+        const copies = fs.readdirSync(dir).filter((name) => name.endsWith(".tmp") || name.startsWith(".plugin-backup-"));
+        assert.deepEqual(copies, editedCopy ? [path.basename(editedCopy)] : [], label);
       }
     }
   }

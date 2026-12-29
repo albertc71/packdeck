@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
+import { readPlain } from "./paths.ts";
 import { nodeArgs, nodeWithFfi, powershellLimitedNote, withoutNodeVariables } from "./windows-job.ts";
 
 // Capture the real host OS at module load so tests overriding process.platform for path rules still invoke this host's OS tools.
@@ -94,7 +95,7 @@ export function cleanupOwnedFile(
   identity: fs.BigIntStats | undefined,
   checkFolder?: () => void,
   expectedOwners = settingsCopyOwners(),
-  { expectEmpty = false }: { expectEmpty?: boolean } = {},
+  { expectEmpty = false, expected }: { expectEmpty?: boolean; expected?: string | Buffer } = {},
 ): boolean {
   // Verify parent folder identity and owned inode before unlinking so a moved folder or external collision never removes an unowned path.
   checkFolder?.();
@@ -104,8 +105,14 @@ export function cleanupOwnedFile(
   if (!identity) throw new Error("temporary file ownership could not be verified");
   if (identity.ino !== 0n && (now.dev !== identity.dev || now.ino !== identity.ino || now.birthtimeNs !== identity.birthtimeNs)) throw new Error("temporary file was replaced");
   if (!now.isFile() || now.nlink !== 1n) throw new Error("temporary path is no longer an owned plain file");
-  if (POSIX && expectedOwners.length && !expectedOwners.includes(Number(now.uid))) throw new Error("temporary file is no longer owned by the expected user");
+  if (POSIX && expectedOwners.length && !expectedOwners.includes(Number(now.uid))) throw new Error("temporary file is no longer owned by this user");
   if (expectEmpty && now.size !== 0n) throw new ChangedOutside(`${targetPath} was edited before its settings claim was saved`);
+  if (expected !== undefined) {
+    const bytes = typeof expected === "string" ? Buffer.from(expected) : expected;
+    if (now.size !== BigInt(bytes.length) || !readPlain(targetPath, targetPath, now, (fd) => fs.readFileSync(fd)).equals(bytes)) {
+      throw new ChangedOutside(`Packdeck kept ${targetPath}, which changed before cleanup`);
+    }
+  }
   try {
     fs.unlinkSync(targetPath);
     return true;
@@ -1059,6 +1066,7 @@ export function createPrivateOwnedFile(
   const fd = fs.openSync(stage?.anchor ?? targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
   let owned: OwnedFileHandle | undefined;
   let linked = false;
+  let complete = false;
   try {
     let writable = targetPath;
     let links: 1n | 2n = 1n;
@@ -1068,7 +1076,7 @@ export function createPrivateOwnedFile(
         identity, parentStat, parentReal,
         cleanup(overrideCheckFolder) {
           if (stage) stage.cleanup(overrideCheckFolder ?? checkFolder);
-          else cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder, settingsCopyOwners(Number(identity.uid)));
+          else cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder, settingsCopyOwners(Number(identity.uid)), { expected: complete ? contents : undefined });
         },
       };
       owned = handle;
@@ -1087,6 +1095,7 @@ export function createPrivateOwnedFile(
       }
       if (writeVia === "path" && POSIX) {
         fs.writeFileSync(writable, contents, { flag: "r+", flush: true });
+        complete = true;
       } else {
         const opened = fs.fstatSync(fd, { bigint: true });
         if (!opened.isFile() || opened.nlink !== links || (identity.ino !== 0n && (opened.dev !== identity.dev || opened.ino !== identity.ino || opened.birthtimeNs !== identity.birthtimeNs))) {
@@ -1094,10 +1103,12 @@ export function createPrivateOwnedFile(
         }
         if (writeVia === "path") {
           fs.writeFileSync(fd, contents, { flag: "r+", flush: true });
+          complete = true;
           fs.fsyncSync(fd);
         } else {
           const buf = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
           for (let offset = 0; offset < buf.length; ) offset += fs.writeSync(fd, buf, offset, buf.length - offset);
+          complete = true;
           fs.fsyncSync(fd);
         }
       }
