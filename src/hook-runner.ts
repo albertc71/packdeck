@@ -490,12 +490,14 @@ function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undef
   const norm = normalizeHookEvent(rawEvent ?? "");
   if (dialect === "cursor") {
     if (!norm || norm === "pretooluse" || norm === "beforeshellexecution" || norm === "hookscript") return "beforeShellExecution";
-    if (norm === "posttooluse" || norm === "aftershellexecution") return "afterShellExecution";
+    if (norm === "posttooluse") return "postToolUse";
+    if (norm === "aftershellexecution") return "afterShellExecution";
     if (norm === "beforereadfile") return "beforeReadFile";
     if (norm === "afterfileedit") return "afterFileEdit";
     if (norm === "beforemcpexecution") return "beforeMCPExecution";
     if (norm === "userpromptsubmit" || norm === "beforesubmitprompt") return "beforeSubmitPrompt";
-    if (norm === "stop" || norm === "sessionend") return "stop";
+    if (norm === "stop") return "stop";
+    if (norm === "sessionend") return "sessionEnd";
     return rawEvent?.trim() || "beforeShellExecution";
   }
   if (dialect === "copilot") {
@@ -639,6 +641,23 @@ export function buildHookStdinPreset(
       workspace_roots: [cwd],
       cwd,
     };
+    if (canonicalEvent === "postToolUse") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${DESKTOP} postToolUse`,
+        description: `After a ${DESKTOP} tool call completes`,
+        payload: {
+          ...common,
+          tool_name: toolName,
+          tool_input: toolInput,
+          // Cursor documents tool_output as a JSON-stringified result string rather than an object.
+          tool_output: JSON.stringify({ exitCode: 0, stdout: "hello\n" }),
+          tool_use_id: "toolu_packdeck_01",
+          duration: 12,
+        },
+      };
+    }
     if (canonicalEvent === "afterShellExecution") {
       return {
         dialect,
@@ -686,6 +705,22 @@ export function buildHookStdinPreset(
         label: `${DESKTOP} beforeSubmitPrompt`,
         description: `Before submitting a prompt in ${DESKTOP}`,
         payload: { ...common, prompt: "Inspect the workspace." },
+      };
+    }
+    if (canonicalEvent === "sessionEnd") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${DESKTOP} sessionEnd`,
+        description: `When a ${DESKTOP} session ends`,
+        payload: {
+          ...common,
+          session_id: "packdeck-test-session",
+          reason: "completed",
+          duration_ms: 1200,
+          is_background_agent: false,
+          final_status: "completed",
+        },
       };
     }
     if (canonicalEvent === "stop") {
@@ -1071,11 +1106,13 @@ const DIALECT_PRESET_EVENTS: Record<HookDialect, string[]> = {
   cursor: [
     "beforeShellExecution",
     "afterShellExecution",
+    "postToolUse",
     "beforeReadFile",
     "afterFileEdit",
     "beforeMCPExecution",
     "beforeSubmitPrompt",
     "stop",
+    "sessionEnd",
   ],
   copilot: [
     "preToolUse",
