@@ -74,10 +74,10 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent, pluginOnly =
 // distinguishes a name someone removed from a name that can still come back with the original inode.
 export type SettingsStage = {
   copy: string; anchor: string; real: string; folder: string; cell: string; file: string;
-  expected: string; size: number; owners: number[]; publishTo: string; plugin?: true; complete?: true; edited?: true; retiring?: true;
+  expected: string; size: number; owners: number[]; publishTo: string; plugin?: true; privateOnly?: true; complete?: true; edited?: true; retiring?: true;
 };
 
-function stageRecordName({ edited: _edited, retiring: _retiring, complete: _complete, ...stage }: SettingsStage): string {
+function stageRecordName({ edited: _edited, retiring: _retiring, complete: _complete, privateOnly: _privateOnly, ...stage }: SettingsStage): string {
   const name = recordName(JSON.stringify(stage));
   return stage.plugin ? name.replace(".settings-write-", ".settings-write-plugin-") : name;
 }
@@ -87,19 +87,15 @@ export function settingsStageRecord(home: string, stage: SettingsStage, saved?: 
   const record = path.join(home, name);
   return {
     save() {
-      const text = JSON.stringify({ stage });
-      if (!saved) {
-        fs.writeFileSync(record, text, { flag: "wx", mode: 0o600, flush: true });
-        saved = stageStat(record);
-        return;
-      }
-      if (!sameEntry(saved, stageStat(record) ?? null)) throw new Error("the recovery record changed");
-      const pending = path.join(home, `${name}.${randomUUID()}.next`);
+      const lock = path.join(home, ".write-lock");
+      // A writer stops with either a complete claim or a draft that is retired with its lock.
+      const pending = path.join(stageStat(lock)?.isDirectory() ? lock : home, `${name}.${randomUUID()}.next`);
       try {
-        fs.writeFileSync(pending, text, { flag: "wx", mode: 0o600, flush: true });
+        fs.writeFileSync(pending, JSON.stringify({ stage }), { flag: "wx", mode: 0o600, flush: true });
+        const current = stageStat(record);
+        if (saved ? !sameEntry(saved, current ?? null) : current !== undefined) throw new Error("the recovery record changed");
         fs.renameSync(pending, record);
-      }
-      finally { fs.rmSync(pending, { force: true }); }
+      } finally { fs.rmSync(pending, { force: true }); }
       saved = stageStat(record);
     },
     unrecorded: () => stageStat(record) === undefined,
@@ -178,16 +174,19 @@ export function settingsBackupSource(stage: SettingsStage): string | undefined {
   const at = stageEntries(stage);
   if (!at) return;
   if (at.copy) {
-    if (!at.owned || !at.anchor || at.owned.nlink !== 2n) throw stageChanged(stage);
+    if (stage.privateOnly || !at.owned || !at.anchor || at.owned.nlink !== 2n) throw stageChanged(stage);
     return stage.copy;
   }
   if (at.anchor?.nlink === 1n) return stage.anchor;
 }
 
+export const settingsStagingPath = (stage: SettingsStage): string => stage.privateOnly ? stage.anchor : stage.copy;
+
 export function assertStagedSettings({ stage, identity }: StageEntry, message: string, before?: fs.BigIntStats): fs.BigIntStats {
   const entries = stageEntries(stage);
-  if (!entries?.anchor || entries.anchor.nlink !== 2n) throw new ChangedOutside(message);
-  return assertOwnedTemp(stage.copy, before ?? identity, message, { links: 2n, checkMetadata: before !== undefined });
+  const links = stage.privateOnly ? 1n : 2n;
+  if (!entries?.anchor || entries.anchor.nlink !== links || (stage.privateOnly && entries.copy)) throw new ChangedOutside(message);
+  return assertOwnedTemp(settingsStagingPath(stage), before ?? identity, message, { links, checkMetadata: before !== undefined });
 }
 
 function checkStageBytes(stage: SettingsStage, file: string, info: fs.BigIntStats, creatorOnly: boolean, finished = stage.complete): void {
@@ -206,7 +205,7 @@ export function cleanSettingsStage(stage: SettingsStage, save: () => void, creat
   };
   let at = stageEntries(stage);
   if (!at) return false;
-  if (at.copy && !at.owned) throw stageChanged(stage);
+  if (at.copy && (stage.privateOnly || !at.owned)) throw stageChanged(stage);
   if (at.owned) {
     if (at.owned.nlink !== (at.anchor ? 2n : 1n)) throw stageChanged(stage);
     try { checkStageBytes(stage, stage.copy, at.owned, creatorOnly); }
@@ -248,7 +247,7 @@ function removeSettingsCell(anchor: string, cell: string): void {
 // settings file never has two links, even if the process stops during rename.
 export function prepareSettingsPublication(stage: SettingsStage, target: string): () => void {
   const at = stageEntries(stage);
-  if (path.resolve(target) !== stage.publishTo || !at?.anchor || (at.copy && (!at.owned || at.anchor.nlink !== 2n)) || (!at.copy && at.anchor.nlink !== 1n)) throw stageChanged(stage);
+  if (path.resolve(target) !== stage.publishTo || !at?.anchor || (at.copy && (stage.privateOnly || !at.owned || at.anchor.nlink !== 2n)) || (!at.copy && at.anchor.nlink !== 1n)) throw stageChanged(stage);
   if (at.copy) fs.unlinkSync(stage.copy);
   const single = stageEntries(stage);
   if (!single?.anchor || single.anchor.nlink !== 1n || single.copy ||
@@ -299,7 +298,16 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
         const exposed = stageEntries(stage);
         if (!exposed?.anchor || exposed.copy) throw stageChanged(stage);
         assertOwnedTemp(anchor, owned.identity, `Packdeck's private staging file for ${source} changed before exposure`, { expectZero: true });
-        fs.linkSync(anchor, copy);
+        try {
+          fs.linkSync(anchor, copy);
+          return true;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if ((code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "ENOSYS" && code !== "EPERM") || stageStat(copy)) throw error;
+          // Keep the single verified inode in its private folder when the volume cannot link it.
+          stage.privateOnly = true;
+          return false;
+        }
       },
     });
     if (!stage || !record || !created) throw new Error(`Packdeck could not record its staged settings for ${source}`);

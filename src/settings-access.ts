@@ -463,13 +463,14 @@ export function createPrivateOwnedFile(
   contents: string | Buffer,
   writeVia: "path" | "fd",
   checkFolder?: () => void,
-  stage?: { anchor: string; expose: (owned: OwnedFileHandle) => void; cleanup: (checkFolder?: () => void) => void },
+  stage?: { anchor: string; expose: (owned: OwnedFileHandle) => boolean; cleanup: (checkFolder?: () => void) => void },
 ): OwnedFileHandle {
   const parent = path.dirname(targetPath);
   const parentStat = fs.statSync(parent, { bigint: true });
   const parentReal = fs.realpathSync.native(parent);
   const fd = fs.openSync(stage?.anchor ?? targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
   let owned: OwnedFileHandle | undefined;
+  let linked = false;
   try {
     try {
       const identity = fs.fstatSync(fd, { bigint: true });
@@ -481,7 +482,7 @@ export function createPrivateOwnedFile(
         },
       };
       owned = handle;
-      stage?.expose(handle);
+      linked = stage?.expose(handle) ?? false;
       if (POSIX) fs.fchmodSync(fd, 0o600);
     } catch (error) {
       try { fs.closeSync(fd); } catch { /* report original error */ }
@@ -489,14 +490,15 @@ export function createPrivateOwnedFile(
     }
     fs.closeSync(fd);
     const { identity } = owned;
-    const links = stage ? 2n : 1n;
-    settingsAclOps.ensurePrivateStaging(sourceFile, targetPath, identity, links);
-    assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
-    if (stage) assertOwnedTemp(stage.anchor, identity, `Packdeck's private witness for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
+    const links = linked ? 2n : 1n;
+    const writable = stage && !linked ? stage.anchor : targetPath;
+    settingsAclOps.ensurePrivateStaging(sourceFile, writable, identity, links);
+    assertOwnedTemp(writable, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
+    if (stage && linked) assertOwnedTemp(stage.anchor, identity, `Packdeck's private witness for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
     if (writeVia === "path") {
-      fs.writeFileSync(targetPath, contents, { flag: "r+", flush: true });
+      fs.writeFileSync(writable, contents, { flag: "r+", flush: true });
     } else {
-      const writeFd = fs.openSync(targetPath, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      const writeFd = fs.openSync(writable, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0));
       try {
         const opened = fs.fstatSync(writeFd, { bigint: true });
         if (!opened.isFile() || opened.nlink !== links || (identity.ino !== 0n && (opened.dev !== identity.dev || opened.ino !== identity.ino || opened.birthtimeNs !== identity.birthtimeNs))) {
@@ -507,7 +509,7 @@ export function createPrivateOwnedFile(
         fs.fsyncSync(writeFd);
       } finally { fs.closeSync(writeFd); }
     }
-    assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`, { links });
+    assertOwnedTemp(writable, identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`, { links });
     return owned;
   } catch (error) {
     try { owned?.cleanup(); } catch (cleanupError) {

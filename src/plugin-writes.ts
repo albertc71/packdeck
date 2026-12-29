@@ -14,7 +14,7 @@ import {
   verifySettingsFastStat,
   type SettingsAccess,
 } from "./settings-access.ts";
-import { assertSettingsStagePaths, assertStagedSettings, cleanSettingsStage, createSettingsStage, settingsStageRecord, prepareSettingsPublication, recoverSettingsCopy, settingsBackupSource, settingsStageAway, transferSettingsStage, type SettingsStage } from "./settings-staging.ts";
+import { assertSettingsStagePaths, assertStagedSettings, cleanSettingsStage, createSettingsStage, settingsStageRecord, prepareSettingsPublication, recoverSettingsCopy, settingsBackupSource, settingsStageAway, settingsStagingPath, transferSettingsStage, type SettingsStage } from "./settings-staging.ts";
 import { readPlain } from "./paths.ts";
 import { isGone } from "./skills.ts";
 import type { FileJournal } from "./types.ts";
@@ -237,11 +237,12 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   }
   file = path.resolve(file);
   checkWriteRoute(file);
-  if (source !== undefined) checkWriteRoute(source);
+  const sourceFile = options.stage ? settingsStagingPath(options.stage) : source;
+  if (sourceFile !== undefined) checkWriteRoute(sourceFile);
   const prepared = source === undefined ? undefined : preparedAt(source);
   const old = writeDigest(file);
   if (options.expected !== undefined && old !== options.expected) throw new Error(`${file} no longer matches the checked contents`);
-  const replacement = source === undefined ? ABSENT : readTree(source);
+  const replacement = sourceFile === undefined ? ABSENT : readTree(sourceFile);
   const next = treeDigest(replacement);
   const trackedSource = source === undefined ? undefined : current.expected.get(path.resolve(source));
   if (trackedSource !== undefined && treeDigest(trackedSource) !== next) throw new Error(`${source} no longer matches the checked contents`);
@@ -272,12 +273,12 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   const folderNode = node(path.dirname(file));
   // A folder checked as Packdeck's is replaced only while it is still that folder, not one with the same bytes.
   if (options.expectedNode !== undefined && oldNode !== options.expectedNode) throw new Error(`${file} is no longer the folder that was checked`);
-  const nextNode = source === undefined ? null : node(source);
+  const nextNode = sourceFile === undefined ? null : node(sourceFile);
   const settingsAccess = options.settingsAccess;
   let backupNode: string | null | undefined;
   let stagedBackup: ReturnType<typeof createSettingsStage> | undefined;
   let backupStat: fs.BigIntStats | undefined;
-  const publishedNode = settingsAccess ? (source === undefined ? null : prepared?.settings ? prepared.settings.inode ?? null : fileNode(source)) : undefined;
+  const publishedNode = settingsAccess ? (sourceFile === undefined ? null : prepared?.settings ? prepared.settings.inode ?? null : fileNode(sourceFile)) : undefined;
   const backupChanged = `the recovery copy for ${file} changed while Packdeck prepared it`;
   if (old !== ABSENT && !parked) {
     if (settingsAccess) {
@@ -285,8 +286,9 @@ export function replacePluginPath(file: string, source?: string, options: { expe
       const before = fs.readFileSync(file);
       stagedBackup = createSettingsStage(file, backup, before, "fd", file, settingsAccess.uid, preparePluginSettingsCopy);
       try {
-        applySettingsAccess(file, backup, settingsAccess);
-        if (writeDigest(backup) !== old) throw new ChangedOutside(backupChanged);
+        const backupFile = settingsStagingPath(stagedBackup.stage);
+        applySettingsAccess(file, backupFile, settingsAccess);
+        if (writeDigest(backupFile) !== old) throw new ChangedOutside(backupChanged);
         backupStat = assertStagedSettings(stagedBackup, backupChanged);
         backupNode = nodeId(stagedBackup.identity);
       } catch (error) {
@@ -328,7 +330,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   save(current.home, current.pending);
   let publish: (() => void) | undefined;
   try {
-    if (source !== undefined && (writeDigest(source) !== next || node(source) !== nextNode || (publishedNode && fileNode(source) !== publishedNode))) {
+    if (sourceFile !== undefined && (writeDigest(sourceFile) !== next || node(sourceFile) !== nextNode || (publishedNode && fileNode(sourceFile) !== publishedNode))) {
       throw new Error(`${file} or its replacement changed before it could be written`);
     }
     checkWriteRoute(file);

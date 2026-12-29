@@ -336,7 +336,7 @@ for (const lateOriginal of [false, true]) test(`moving a substitute aside distin
   assert.ok(!fs.existsSync(path.join(home, ".plugin-write.json")));
 });
 
-for (const route of ["direct", "replacement", "backup"]) test(`restart recovers a private ${route} after record and cleanup failures`, (t) => {
+for (const route of ["direct", "replacement", "backup"]) for (const failureMode of ["after a complete claim", "with a short first claim"]) test(`restart recovers a private ${route} ${failureMode}`, (t) => {
   const root = scratchFolder(t, "packdeck-staging-restart-");
   const home = path.join(root, "library");
   const secondVolume = process.env.PACKDECK_TEST_SECOND_VOLUME;
@@ -355,19 +355,29 @@ for (const route of ["direct", "replacement", "backup"]) test(`restart recovers 
     import path from 'node:path';
     import { withPluginWrites } from ${JSON.stringify(new URL("../src/plugin-writes.ts", import.meta.url).href)};
     import { atomicWriteSettings, withWriteLock } from ${JSON.stringify(new URL("../src/transaction.ts", import.meta.url).href)};
-    const [home, file, route, bytes, phase] = process.argv.slice(1);
-    const { writeFileSync, renameSync, unlinkSync } = fs;
+    const [home, file, route, bytes, phase, failureMode] = process.argv.slice(1);
+    const { renameSync, unlinkSync, writeFileSync } = fs;
     const failure = Object.assign(new Error('the library refused the settings record'), { code: 'ENOSPC' });
     let failedCopy;
-    if (phase === 'fail') {
-      fs.writeFileSync = (target, ...args) => {
-        writeFileSync(target, ...args);
-        if (!failedCopy && route === 'direct' && /^\\.settings-write-.+\\.json$/.test(path.basename(String(target)))) {
-          failedCopy = JSON.parse(String(args[0])).stage.copy;
+    if (phase === 'fail' && failureMode === 'with a short first claim') {
+      fs.writeFileSync = (target, data, options) => {
+        if (!failedCopy && /^\\.settings-write-.*\\.json(?:\\..*\\.next)?$/.test(path.basename(String(target)))) {
+          const claim = JSON.parse(String(data)).stage;
+          if ((route === 'backup') === path.basename(claim.copy).startsWith('.plugin-backup-')) {
+            failedCopy = claim.copy;
+            writeFileSync(target, String(data).slice(0, 16), options);
+            throw failure;
+          }
+        }
+        return writeFileSync(target, data, options);
+      };
+    } else if (phase === 'fail') {
+      fs.renameSync = (from, to) => {
+        if (!failedCopy && route === 'direct' && /^\\.settings-write-.+\\.json$/.test(path.basename(String(to)))) {
+          failedCopy = JSON.parse(fs.readFileSync(from, 'utf8')).stage.copy;
+          renameSync(from, to);
           throw failure;
         }
-      };
-      fs.renameSync = (from, to) => {
         if (route !== 'direct' && to === path.join(home, '.plugin-write.json')) {
           const journal = JSON.parse(fs.readFileSync(from, 'utf8'));
           const candidate = journal.prepared?.find(copy => copy.settings?.inode && (route === 'backup') === path.basename(copy.path).startsWith('.plugin-backup-'));
@@ -396,13 +406,13 @@ for (const route of ["direct", "replacement", "backup"]) test(`restart recovers 
     }
   `;
   const run = (phase: string) => {
-    const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script, home, file, route, pending, phase],
+    const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script, home, file, route, pending, phase, failureMode],
       { env: { ...stripAgentEnv(), HOME: root, USERPROFILE: root }, encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
   };
   run("fail");
   const entries = fs.readdirSync(folder);
-  assert.ok(entries.some(isStageCell), "the failed writer could not clean its private preparation");
+  assert.equal(entries.some(isStageCell), failureMode === "after a complete claim", "only a failed cleanup leaves a private cell for restart");
   assert.equal(fs.readFileSync(other, "utf8"), "");
   assert.equal(fs.readFileSync(file, "utf8"), original);
   run("recover");
@@ -443,6 +453,55 @@ for (const route of ["direct", "change set"]) test(`${route} finishes a publishe
   assert.equal(fs.readFileSync(file, "utf8"), after);
   assert.equal(fs.lstatSync(file).nlink, 1);
   assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-") || name === ".plugin-waiting.json" || name === ".plugin-write.json"), []);
+});
+
+for (const route of ["direct", "change set"]) test(`${route} switches and restores on a volume that refuses hard links`, (t) => {
+  const { home, folder, file, open, emptyFolder } = setup(t);
+  const { linkSync } = fs;
+  let refused = 0;
+  const links = t.mock.method(fs, "linkSync", (source: fs.PathLike, target: fs.PathLike) => {
+    if (isStageCell(path.basename(path.dirname(String(source)))) && path.dirname(String(target)) === folder) {
+      refused++;
+      throw Object.assign(new Error("volume cannot make hard links"), { code: "ENOTSUP" });
+    }
+    linkSync(source, target);
+  });
+  const select = (action: () => void) => withWriteLock(home, () => route === "direct" ? action() : withPluginWrites(home, action));
+  try {
+    let putBack: (() => void) | undefined;
+    const { renameSync } = fs;
+    const stop = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (!putBack && to === file && isStageCell(path.basename(path.dirname(String(from))))) {
+        putBack = emptyFolder();
+        throw new Error("agent settings disappeared before publication");
+      }
+      renameSync(from, to);
+    });
+    try { assert.throws(() => select(() => atomicWriteSettings(file, pending)), /agent settings disappeared/); }
+    finally { stop.mock.restore(); }
+    assert.ok(putBack);
+    putBack();
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+    withWriteLock(home, () => {});
+    assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+    if (route === "change set") {
+      assert.throws(() => select(() => {
+        atomicWriteSettings(file, pending);
+        throw new Error("stop after publication");
+      }), /stop after publication/);
+      assert.equal(fs.readFileSync(file, "utf8"), original);
+      assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+    }
+    const engine = open();
+    if (route === "direct") engine.on("Daily");
+    else switchSet(engine);
+    assert.notEqual(fs.readFileSync(file, "utf8"), original);
+    assert.equal(fs.lstatSync(file).nlink, 1);
+    engine.restore();
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+    assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+    assert.ok(refused >= (route === "direct" ? 3 : 5));
+  } finally { links.mock.restore(); }
 });
 
 test("a direct publication can finish retirement when the save fails before rename", (t) => {

@@ -368,24 +368,21 @@ for (const copyKind of ["replacement", "backup"]) for (const stop of ["preparati
     assert.ok(ok);
     const before = filesIn(root);
     let interrupted = false;
-    const { renameSync, writeFileSync } = fs;
+    const { renameSync } = fs;
     const forThisCopy = (copy: string) => path.dirname(copy) === homes.claude && (copyKind === "backup") === path.basename(copy).startsWith(".plugin-backup-");
     const full = () => Object.assign(new Error("the settings recovery record is full"), { code: "ENOSPC" });
-    t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof writeFileSync>) => {
-      const [file, bytes] = args;
-      if (!interrupted && stop === "preparation" && typeof file === "string" && path.dirname(file) === homes.packdeck && /^\.settings-write-plugin-.+\.json$/.test(path.basename(file))) {
-        const { stage } = JSON.parse(String(bytes));
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      const target = String(to);
+      if (!interrupted && stop === "preparation" && path.dirname(target) === homes.packdeck && /^\.settings-write-plugin-.+\.json$/.test(path.basename(target))) {
+        const { stage } = JSON.parse(fs.readFileSync(from, "utf8"));
         if (forThisCopy(stage.copy)) {
           assert.equal(fs.existsSync(stage.copy), false);
           assert.equal(fs.statSync(stage.anchor).size, 0);
-          if (didSave) writeFileSync(...args);
+          if (didSave) renameSync(from, to);
           interrupted = true;
           throw full();
         }
       }
-      writeFileSync(...args);
-    });
-    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
       if (!interrupted && stop === "handoff" && to === path.join(homes.packdeck, ".plugin-write.json")) {
         const { prepared = [] } = JSON.parse(fs.readFileSync(from, "utf8")) as { prepared?: { path: string; settings?: { stage?: { anchor: string } } }[] };
         const copy = prepared.find((item) => item.settings?.stage && forThisCopy(item.path));
