@@ -753,7 +753,12 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         if (parsed.verify) {
           const results = await engine.verifyHookGuardrails(parsed.id, previewHash, controller.signal);
           if (asJson) emit(results);
-          else for (const result of results) console.log(`${result.passed ? "PASS" : "FAIL"}  ${visible(result.name)}: expected ${result.expect}, observed ${result.actual}`);
+          else {
+            for (const result of results) {
+              console.log(`${result.passed ? "PASS" : "FAIL"}  ${visible(result.name)}: expected ${result.expect}, observed ${result.actual}`);
+              if (result.blockNote) console.log(`      ${visible(result.blockNote)}`);
+            }
+          }
           if (results.some((result) => !result.passed)) process.exitCode = 1;
           return;
         }
@@ -1941,7 +1946,9 @@ function printHookTestResult(result: HookTestResult): void {
     : result.httpStatus !== null
       ? `HTTP ${result.httpStatus}`
       : `exit ${result.exitCode ?? "null"}${result.signal ? ` (${result.signal})` : ""}`;
-  console.log(`Verdict:  ${result.verdict.kind}${result.verdict.blocksAction ? " (blocks action)" : ""}`);
+  const { kind, blocksAction, blockNote } = result.verdict;
+  console.log(`Verdict:  ${kind}${blocksAction ? " (blocks action)" : kind === "deny" || kind === "fail-closed" ? " (does not block)" : ""}`);
+  if (blockNote) console.log(`Blocking: ${visible(blockNote)}`);
   console.log(`Status:   ${statusPart}  duration: ${result.durationMs}ms  dialect: ${result.dialect}  event: ${visible(result.event)}`);
   if (result.verdict.reason) console.log(`Reason:   ${visible(result.verdict.reason)}`);
   if (result.verdict.updatedInput !== undefined) {

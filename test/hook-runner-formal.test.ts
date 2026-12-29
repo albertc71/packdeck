@@ -408,6 +408,9 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
     const event = dialect === "cursor" ? "beforeShellExecution" : dialect === "copilot" ? "preToolUse" : "PreToolUse";
     for (const failClosed of [false, true]) {
       const expectedFail = failClosed ? "fail-closed" : "fail-open";
+      // For the failure policy each case supplies, not an agent's own default: Copilot documents that a timeout never
+      // blocks.
+      const timeoutBlocks = failClosed && dialect !== "copilot";
 
       // Timeout, cancel, output flood, exit 1, exit 2
       const vCancel = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", failClosed, cancelled: true });
@@ -417,7 +420,7 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
 
       const vTimeout = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", failClosed, timedOut: true });
       assert.equal(vTimeout.kind, expectedFail);
-      assert.equal(vTimeout.blocksAction, failClosed);
+      assert.equal(vTimeout.blocksAction, timeoutBlocks);
       verdictCases += 1;
 
       const vFlood = parseHookVerdict({ dialect, event, exitCode: 0, stdout: "{}", stderr: "", failClosed, outputLimitExceeded: true });
