@@ -3382,13 +3382,16 @@ function probeAntigravityEntry(
 
 // The copies Antigravity holds under a name no profile has now. Another plugin's name can start with pd- too, so one of
 // three things must tie the copy to Packdeck. Its own list of parts is often the only one left: removing a pack takes the
-// generated plugin away, and a copy the person installed has no record.
+// generated plugin away, and a copy the person installed has no record. A closed copy hides that list, so dedupe warns on any
+// closed pd-* copy it cannot inspect, while a caller watching unopened folders hears of it only when one of the other two ties
+// it to Packdeck.
 export function formerAntigravityCopies(
   home: string,
   gemini: string,
   current: ReadonlySet<string>,
   recorded: readonly string[],
   warnings?: DedupeWarning[],
+  options?: { loads?: (slug: string) => boolean; onClosed?: (slug: string, folder: string, closed: ClosedFolder) => void },
 ): { slug: string; folder: string }[] {
   const root = path.join(gemini, "plugins");
   const generated = path.join(home, "generated", "marketplace", "plugins");
@@ -3407,8 +3410,20 @@ export function formerAntigravityCopies(
     const known = new Set(recorded.map(normalizePath));
     const found: { slug: string; folder: string }[] = [];
     for (const slug of slugs) {
+      if (options?.loads && !options.loads(slug)) continue;
       const folder = path.join(root, slug);
       if (!probeAntigravityEntry(folder, "dir", folder, warnings)) continue;
+      if (options?.onClosed) {
+        const closed = outermostClosed(folder);
+        if (closed) {
+          // Nothing Packdeck writes depends on a former profile's copy, so a closed one is only warned of, as Codex's copy is.
+          pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: closed.path, message: `${closed.path} could not be read (${closed.error.code ?? "error"})` });
+          if (closed.path === folder && (known.has(normalizePath(path.join(place, slug))) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings))) {
+            options.onClosed(slug, folder, closed);
+          }
+          continue;
+        }
+      }
       if (!probeAntigravityEntry(path.join(folder, "hooks.json"), "file", folder, warnings)) continue;
       const tied = known.has(normalizePath(path.join(place, slug)))
         || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings)
@@ -3466,8 +3481,10 @@ export function loadedPlugins(
     }));
   if (!homes.inactiveAgents?.includes("antigravity")) {
     const current = new Set(profiles.map(({ name }) => pluginSlug(name)));
-    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, Object.keys(state.antigravityCopies ?? {}), warnings)) {
-      if (places.antigravity.loads(slug, false)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
+    const loads = (slug: string) => places.antigravity.loads(slug, false);
+    const onClosed = unopenedPlugin && ((_slug: string, _folder: string, closed: ClosedFolder) => unopenedPlugin(closed.path, closed.error));
+    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, Object.keys(state.antigravityCopies ?? {}), warnings, { loads, onClosed })) {
+      plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
     }
   }
   return { plugins, grokFallbacks };
@@ -3592,12 +3609,13 @@ function closedAround(error: unknown): ClosedFolder | undefined {
 // For the duplicate fix, before it writes anything: the check after it stops at a closed folder in a plugin an agent loads,
 // and by then the agents' files would have changed. The fix changes no setting of a copy it cannot read, so that check
 // meets the same copies. It writes Packdeck's own generated folders again, which opens a closed one, and the check passes
-// over the copy installed in Codex, so neither stops it here. Any other error is that check's, since the fix may mend it.
+// over the copy installed in Codex and one kept for a former profile, so none of these stops it here. Any other error is
+// that check's, since the fix may mend it.
 export function assertPluginsOpen(home: string, registered: Homes): void {
   const homes = whileShowing(() => withPresentAgents(registered));
   const outcome = " and changed nothing";
   for (const { harness, folder, profile, slug } of loadedPlugins(home, homes, loadProfiles(home), undefined, stopAt("grok", outcome)).plugins) {
-    if (harness !== "grok" && harness !== "antigravity") continue;
+    if (!profile || (harness !== "grok" && harness !== "antigravity")) continue;
     try {
       scanPublishedPluginForHarness(folder, profile, slug, harness, []);
     } catch (error) {
@@ -3612,7 +3630,7 @@ export function runDedupeCheck(
   registered: Homes,
   // While showing, unopened hears of Grok Build's plugins folder and unopenedPlugin of a profile's plugin, or a folder in
   // it, that could not be looked inside. A check that does not only show stops there instead, except at the copy installed
-  // in Codex, which it warns of and passes over.
+  // in Codex and at one kept for a former profile, which it warns of and passes over.
   options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: DiscoverOptions["unopened"] },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the

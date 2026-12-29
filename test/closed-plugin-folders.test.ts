@@ -170,6 +170,40 @@ test("beside a closed folder of one profile's plugin every switch still goes thr
   }
 });
 
+// Antigravity keeps a copy under the name of a deleted profile. Nothing Packdeck writes depends on it, so a closed one is
+// named and stops nothing; the duplicate check warns on any closed pd-* copy it cannot inspect, while the app and
+// packdeck hooks name it only when something outside it ties it to Packdeck and Antigravity still loads it.
+test("a closed copy that Antigravity keeps for a deleted profile is named in the app, by the duplicate check and by packdeck hooks, and Deduplicate goes on", { skip }, (t) => {
+  const { homes, engine, at, snapshot, requests } = daily(t, false);
+  engine.deleteProfile("Daily");
+  const other = ".gemini/config/plugins/pd-other";
+  fs.cpSync(at(ANTIGRAVITY), at(other), { recursive: true });
+  const named = () => {
+    const heard: string[] = [];
+    engine.hooks(undefined, undefined, undefined, (folder) => heard.push(folder));
+    return {
+      app: snapshot().unopenedFolders,
+      check: engine.dedupe().warnings.filter(({ path: folder }) => folder?.startsWith(at(".gemini/config/plugins"))).map(({ message }) => message),
+      hooks: [...new Set(heard)],
+    };
+  };
+  const nothing = { app: [], check: [], hooks: [] };
+  const skills = snapshot().installed.length;
+  assert.deepEqual(named(), nothing, "with every folder open");
+  for (const [how, deny] of Object.entries({ closed: denyRead, "listable only": denyEntry })) closed([at(ANTIGRAVITY), at(other)], () => {
+    assert.deepEqual(named(), {
+      app: [{ path: at(ANTIGRAVITY), code: "EACCES", profilePlugin: true }],
+      check: [`${at(ANTIGRAVITY)} could not be read (EACCES)`, `${at(other)} could not be read (EACCES)`],
+      hooks: [at(ANTIGRAVITY)],
+    }, how);
+    assert.equal(snapshot().installed.length, skills, how);
+    requests["packdeck.dedupe"]({ fix: true });
+  }, deny);
+  const config = path.join(homes.gemini, "config.json");
+  fs.writeFileSync(config, JSON.stringify({ plugins: { "pd-daily": false } }));
+  closed([at(ANTIGRAVITY)], () => assert.deepEqual(named(), nothing, "Antigravity does not load it"));
+});
+
 // Listing the hooks takes Claude Code's skills from that manifest, and a hook switch lists them before it writes.
 test("a hook switch beside the closed manifest folder of a profile's plugin is refused by that folder's name and changes nothing", { skip }, (t) => {
   const { at, engine, snapshot, files } = daily(t, true);
