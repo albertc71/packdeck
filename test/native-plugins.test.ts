@@ -576,6 +576,27 @@ test("declared MCP file paths follow each agent's path rules on this platform", 
   assert.deepEqual(Object.fromEntries(report.plugins.map(({ id, parts }) => [id, parts.mcpServers])), expected);
 });
 
+test("Claude plugin skills and hooks keep their portable manifest path rules", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const installed: Record<string, unknown> = {};
+  for (const [name, fields] of [
+    ["at-root", { skills: "./" }],
+    ["out-and-back", { skills: "../out-and-back/review", hooks: "../out-and-back/custom-hooks.json" }],
+  ] as const) {
+    const folder = path.join(homes.claude, "plugins", "cache", "tools", name);
+    installed[`${name}@tools`] = [{ scope: "user", installPath: folder }];
+    writeJson(path.join(folder, ".claude-plugin", "plugin.json"), { name, ...fields });
+    writeText(path.join(folder, "review", "SKILL.md"), "---\nname: review\n---\n");
+    writeJson(path.join(folder, "custom-hooks.json"), { hooks: { Stop: [{ hooks: [{ type: "command", command: "echo done" }] }] } });
+  }
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), { version: 2, plugins: installed });
+  const { plugins } = scanNativePlugins(homes, homes.packdeck);
+  assert.deepEqual(Object.fromEntries(plugins.map(({ id, parts, warnings }) => [id, [parts.skills, parts.hooks.count, warnings]])), {
+    "claude:at-root@tools": [["review"], 0, []],
+    "claude:out-and-back@tools": [[], 0, ["Skipped unsafe skill path in manifest: ../out-and-back/review"]],
+  });
+});
+
 test("a rejected Claude manifest contributes no MCP servers in either installed layout", (t) => {
   const homes = defaultHomes(makeTemp(t));
   const installed: Record<string, unknown> = {};

@@ -863,12 +863,17 @@ function resolveManifestSubpath(
   realRoot: string,
   convention: "portable" | "native" = "portable",
 ): { status: "inside"; full: string; realPath: string } | { status: "outside" } | { status: "gone" } | { status: "closed"; folder: string; error: NodeJS.ErrnoException } | { status: "invalid" } {
-  const normalized = convention === "native" ? path.normalize(rel) : path.posix.normalize(rel.replaceAll("\\", "/"));
-  if (path.isAbsolute(normalized) || ((convention === "portable" || process.platform === "win32") && /^[A-Za-z]:/.test(normalized))) {
+  const native = convention === "native";
+  const normalized = native ? path.normalize(rel) : path.posix.normalize(rel.replaceAll("\\", "/"));
+  if (path.isAbsolute(normalized) || ((!native || process.platform === "win32") && /^[A-Za-z]:/.test(normalized))) {
     return { status: "invalid" };
   }
-  const full = convention === "native" ? path.resolve(root, normalized) : path.resolve(root, ...normalized.split("/"));
-  if (full === path.resolve(root) || !insideRoot(full, [root])) return { status: "invalid" };
+  // Portable directory declarations can refer to the plugin root as "./", but never via a leading parent component.
+  if (!native && (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../"))) {
+    return { status: "invalid" };
+  }
+  const full = native ? path.resolve(root, normalized) : path.resolve(root, ...normalized.split("/"));
+  if ((native && full === path.resolve(root)) || !insideRoot(full, [root])) return { status: "invalid" };
   const resolved = resolveWithinPlugin(full, root, realRoot);
   return resolved.status === "inside" ? { status: "inside", full, realPath: resolved.realPath } : resolved;
 }
