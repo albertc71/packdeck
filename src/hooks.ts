@@ -279,8 +279,7 @@ function isDedicatedHooksJson(sourceFile: string): boolean {
 export function readClaudeUserEnvValue(claudeHome: string, key: string): { value?: string; warning?: string } {
   const file = path.join(claudeHome, "settings.json");
   try {
-    const text = readScanText(file);
-    const settings = parseJsonOrJsonc(text)?.value;
+    const settings: unknown = JSON.parse(readScanText(file));
     if (!isRecord(settings)) throw new SyntaxError("expected a JSON object");
     const env = settings.env;
     const value = isRecord(env) && Object.hasOwn(env, key) ? env[key] : undefined;

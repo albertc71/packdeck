@@ -121,11 +121,17 @@ test("a malformed or unreadable Claude user settings file is named in the previe
   const missing = preview();
   assert.equal(missing.timeoutMaxMs, 8_000);
   assert.ok(!missing.warnings.some((warning) => warning.includes("settings.json")));
-  fs.writeFileSync(settings, '{"env": {"ANTHROPIC_AUTH_TOKEN": "credential-shaped-fixture",');
-  const invalid = preview();
-  assert.equal(invalid.timeoutMaxMs, 8_000);
-  assert.ok(invalid.warnings.some((warning) => warning.includes("settings.json") && warning.includes("invalid JSON")));
-  assert.ok(!invalid.warnings.join("\n").includes("credential-shaped-fixture"));
+  for (const contents of [
+    '{"env": {"ANTHROPIC_AUTH_TOKEN": "credential-shaped-fixture",',
+    `{"env": {"${CLAUDE_TIMEOUT}": "2000",}}`,
+    `{ /* work settings */ "env": {"${CLAUDE_TIMEOUT}": "2000"}}`,
+  ]) {
+    fs.writeFileSync(settings, contents);
+    const invalid = preview();
+    assert.equal(invalid.timeoutMaxMs, 8_000, "invalid JSON must fall back to the launch value");
+    assert.ok(invalid.warnings.some((warning) => warning.includes("settings.json") && warning.includes("invalid JSON")));
+    assert.ok(!invalid.warnings.join("\n").includes("credential-shaped-fixture"));
+  }
   absent();
   fs.mkdirSync(settings);
   assert.ok(preview().warnings.some((warning) => warning.includes("settings.json") && warning.includes("not a regular file")));
