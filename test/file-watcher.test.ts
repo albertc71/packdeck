@@ -1,6 +1,7 @@
 // Bounded, symlink-safe, debounced live filesystem watcher checks.
 // Intent source: PACK-414 goal and PACK-394 matrix_watcher spec.
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -274,6 +275,62 @@ test("real OS fs.watch ignores packdeck.snapshot locks, detects skill additions 
 
   watcher.dispose();
   assert.equal(watcher.activeCount(), 0);
+});
+
+test("reports edits and retargets behind links that step back through another link", { skip: process.platform === "win32" }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-stepping-watch-"));
+  const listed = path.join(root, "listed");
+  const external = path.join(root, "external");
+  const dots = path.join(external, "dots");
+  const target = path.join(external, "settings.json");
+  const relative = path.join(listed, "relative.json");
+  const absolute = path.join(listed, "absolute.json");
+  const plain = path.join(listed, "plain.json");
+  const viaFolder = path.join(listed, "via-folder", "settings.json");
+  const missing = path.join(listed, "missing.json");
+  const notFolder = path.join(listed, "not-folder.json");
+  fs.mkdirSync(listed);
+  fs.mkdirSync(dots, { recursive: true });
+  const alternate = path.join(root, "alternate");
+  fs.mkdirSync(path.join(alternate, "dots"), { recursive: true });
+  fs.writeFileSync(path.join(alternate, "settings.json"), '{"alternate":true}');
+  fs.writeFileSync(path.join(external, "file"), "not a folder");
+  fs.writeFileSync(target, "{}");
+  fs.symlinkSync("../external/dots", path.join(listed, "dots"));
+  fs.symlinkSync("dots/../settings.json", relative);
+  fs.symlinkSync(`${listed}/dots/../settings.json`, absolute);
+  fs.symlinkSync("../external/settings.json", plain);
+  fs.symlinkSync("dots/..", path.dirname(viaFolder));
+  fs.symlinkSync("../external/missing/../settings.json", missing);
+  fs.symlinkSync("../external/file/../settings.json", notFolder);
+
+  const events = new EventEmitter();
+  const files = [relative, absolute, plain, missing, notFolder];
+  const watcher = createLiveWatcher({
+    reads: () => ({ files, scripts: [viaFolder], markers: [], folders: [], unfollowed: [], claudeJson: path.join(root, ".claude.json") }),
+    onChange: (event) => events.emit("change", event),
+  });
+  t.after(() => {
+    watcher.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  watcher.start();
+
+  const reported = async (edit: () => void): Promise<string[]> => {
+    const change = once(events, "change", { signal: AbortSignal.timeout(5_000) });
+    edit();
+    const [event] = await change as [FsChangeEvent];
+    return event.paths.filter((file) => files.includes(file) || file === viaFolder);
+  };
+  assert.deepEqual(await reported(() => fs.writeFileSync(target, '{"edited":true}')), [absolute, plain, relative, viaFolder].sort());
+
+  assert.deepEqual(await reported(() => {
+    const next = path.join(listed, "next");
+    fs.symlinkSync("../alternate/dots", next);
+    fs.renameSync(next, path.join(listed, "dots"));
+  }), [absolute, relative, viaFolder].sort());
+
+  assert.deepEqual(await reported(() => fs.mkdirSync(path.join(external, "missing"))), [missing]);
 });
 
 // Intent source: an item added before a refresh first watches its folder must show without Refresh, and each report makes

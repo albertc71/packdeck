@@ -10,7 +10,7 @@ import { hookReads, oncePerFile } from "../../src/hooks.ts";
 import { homesFromEnv, pluginSlug, withCustomSkillRoots } from "../../src/paths.ts";
 import { loadPlugins, type Plugin } from "../../src/plugins.ts";
 import { claudeServersDigest, rebuildReads, type RebuildReads } from "../../src/rebuild-reads.ts";
-import { resolveLinks } from "../../src/resolve-links.ts";
+import { resolveLinks, spellOut, stepsBack } from "../../src/resolve-links.ts";
 import { loadProfiles, loadSettings } from "../../src/store.ts";
 import { MAX_PENDING_PATHS, type FsChangeEvent } from "./requests.ts";
 
@@ -142,6 +142,24 @@ function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) =>
     for (let at = dir, up = path.dirname(at); up !== at && !(process.platform === "darwin" && up === "/"); at = up, up = path.dirname(at)) way.push({ at, up });
     return way;
   };
+  const listNearest = (dir: string, report: string) => wayTo(dir).find(({ at, up }) => list(up, path.basename(at), report, "itself"))?.at;
+  const targetOf = (link: string, up: string, report: string, seen?: Set<string>): string | null => {
+    const folder = look.realpath(up);
+    const text = look.readlink(link);
+    if (process.platform === "win32" || !stepsBack(text)) return path.resolve(folder, text);
+    const target = spellOut(folder, text, (before) => {
+      // Stepping back hides this part of the path from the final spelling, but repointing a link here changes the read.
+      listLinksOnWay(before, report, seen);
+      try {
+        const real = look.realpath(before);
+        if (look.lstat(real).isDirectory()) return real;
+      } catch { /* The step may open later if this entry changes. */ }
+      listNearest(before, report);
+      return undefined;
+    });
+    // If the system could not step back, normalizing this spelling would watch a file the link does not open.
+    return stepsBack(target) ? null : target;
+  };
   // Lists each link on the way to a folder, and on the way to what those lead to: one that is pointed elsewhere changes
   // what is found there, and nothing in the folder it led to says so.
   const listLinksOnWay = (dir: string, report: string, seen = new Set<string>()) => {
@@ -150,7 +168,10 @@ function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) =>
       seen.add(at);
       if (!isLink(at)) continue;
       list(up, path.basename(at), report, "itself");
-      try { listLinksOnWay(path.resolve(look.realpath(up), look.readlink(at)), report, seen); } catch { /* It went away; the next refresh looks again. */ }
+      try {
+        const target = targetOf(at, up, report, seen);
+        if (target !== null) listLinksOnWay(target, report, seen);
+      } catch { /* It went away; the next refresh looks again. */ }
     }
   };
   // Lists a file whose folder may not be there yet: then the first missing part of its path counts, and once that is made
@@ -159,12 +180,8 @@ function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) =>
     const listed = list(dir, name, report, counts);
     listLinksOnWay(dir, report);
     if (listed) return;
-    for (const { at, up } of wayTo(dir)) {
-      if (!list(up, path.basename(at), report, "itself")) continue;
-      // A link to a folder that is not there yet.
-      if (isLink(at)) followLink(at, report, counts, step);
-      return;
-    }
+    const at = listNearest(dir, report);
+    if (at && isLink(at)) followLink(at, report, counts, step);
   };
   const isLink = (target: string) => {
     try { return look.lstat(target).isSymbolicLink(); } catch { return false; }
@@ -178,7 +195,9 @@ function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) =>
       // The contents of a linked folder, such as a skill kept elsewhere, need Refresh like those of a plain one.
       if (step === 0 && leadsToFolder(at)) break;
       try {
-        at = path.resolve(look.realpath(path.dirname(at)), look.readlink(at));
+        const target = targetOf(at, path.dirname(at), report);
+        if (target === null) break;
+        at = target;
       } catch {
         break;
       }
