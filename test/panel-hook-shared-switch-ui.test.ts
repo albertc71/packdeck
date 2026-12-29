@@ -174,7 +174,7 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
 
   findCard("style").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:antigravity:"]')!.click();
   await idle();
-  assert.equal(dialog(), null, "Antigravity native switch opens no dialog");
+  assert.ok(!dialog(), "Antigravity native switch opens no dialog");
   assert.match(fs.readFileSync(geminiFile, "utf8"), /"enabled":\s*false/);
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
   findCard("style").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:antigravity:"]')!.click();
@@ -183,7 +183,7 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
 
   findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
   await idle();
-  assert.equal(dialog(), null, "Grok-only hook opens no dialog");
+  assert.ok(!dialog(), "Grok-only hook opens no dialog");
   assert.equal(fs.readFileSync(grokFile, "utf8").includes("echo grok-ok"), false);
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
   findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
@@ -192,7 +192,7 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
 
   findCard("echo codex").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:codex:"]')!.click();
   await idle();
-  assert.equal(dialog(), null, "Codex-only hook opens no dialog");
+  assert.ok(!dialog(), "Codex-only hook opens no dialog");
   assert.equal(fs.readFileSync(codexFile, "utf8").includes("echo codex"), false);
   findCard("echo codex").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:codex:"]')!.click();
   await idle();
@@ -200,7 +200,7 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
 
   findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-switch:"]')!.click();
   await idle();
-  assert.equal(dialog(), null, "main hook switch opens no single-agent dialog");
+  assert.ok(!dialog(), "main hook switch opens no single-agent dialog");
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
   findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-switch:"]')!.click();
   await idle();
@@ -245,7 +245,7 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 8-agent .a
   assert.ok(headerSwitch);
   headerSwitch.click();
   await idle();
-  assert.equal(dialog(), null, "Inspector header main switch opens no dialog");
+  assert.ok(!dialog(), "Inspector header main switch opens no dialog");
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 
   doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
