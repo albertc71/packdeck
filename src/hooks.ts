@@ -921,11 +921,194 @@ function createdEntryIdentity(stat: fs.BigIntStats, kind: "dir" | "file"): strin
     : null;
 }
 
-// Writes the file and the records of its stashed hooks, and gives what puts both back. A record is saved before its hook
-// leaves the file and dropped only once the hook is back, so a crash never loses it.
+function canonicalJsonValue(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJsonValue).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonValue(record[k])}`).join(",")}}`;
+}
+
+// Counts canonical hook occurrences in a settings file so failed undo reconciliation can distinguish a still-live
+// hook (e.g., after a harmless trailing-newline hand edit) from a deleted hook without duplicating live commands.
+function extractSettingsOccurrenceCounts(format: "json" | "toml", text: string | null): Map<string, number> | null {
+  const counts = new Map<string, number>();
+  if (text === null || text.trim() === "") return counts;
+  if (format === "json") {
+    const parsed = parseJsonOrJsonc(text);
+    if (!parsed || !isRecord(parsed.value)) return null;
+    const hooksObj = parsed.value.hooks;
+    if (hooksObj === undefined) return counts;
+    if (!isRecord(hooksObj)) return null;
+    for (const [rawEvent, list] of Object.entries(hooksObj)) {
+      if (!Array.isArray(list)) continue;
+      for (const group of list) {
+        if (!isRecord(group)) continue;
+        if (Array.isArray(group.hooks)) {
+          const groupMeta: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(group)) {
+            if (k === "hooks") continue;
+            if (k === "matcher" && (v === "" || v === undefined)) continue;
+            groupMeta[k] = v;
+          }
+          const metaKey = canonicalJsonValue(groupMeta);
+          for (const handler of group.hooks) {
+            const sig = `json-grouped\0${rawEvent}\0${metaKey}\0${canonicalJsonValue(handler)}`;
+            counts.set(sig, (counts.get(sig) ?? 0) + 1);
+          }
+        } else {
+          const sig = `json-flat\0${rawEvent}\0${canonicalJsonValue(group)}`;
+          counts.set(sig, (counts.get(sig) ?? 0) + 1);
+        }
+      }
+    }
+    return counts;
+  }
+  let layout: ReturnType<typeof parseTomlHookLayout>;
+  try {
+    layout = parseTomlHookLayout(text);
+  } catch {
+    return null;
+  }
+  for (const item of layout.hooks) {
+    const sig = `toml\0${JSON.stringify([
+      item.event.toLowerCase(),
+      item.matcher ?? "",
+      item.type ?? "command",
+      item.command ?? null,
+      item.args ?? null,
+      item.url ?? null,
+      item.timeout ?? null,
+      item.failClosed ?? null,
+      item.env ? canonicalJsonValue(item.env) : null,
+    ])}`;
+    counts.set(sig, (counts.get(sig) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function reconcileMissingStashIds(
+  format: "json" | "toml" | undefined,
+  place: string,
+  expectedText: string | null,
+  steps: readonly StashSwitchStep[],
+  allEntryIds: ReadonlySet<string>,
+): Set<string> {
+  if (expectedText === null) return new Set(allEntryIds);
+  let diskText: string;
+  try {
+    const stat = fs.lstatSync(place, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile()) return new Set(allEntryIds);
+    diskText = fs.readFileSync(place, "utf8");
+  } catch {
+    return new Set(allEntryIds);
+  }
+  if (diskText === expectedText) return new Set();
+  if (!format || steps.length === 0) return new Set(allEntryIds);
+  const afterCounts = extractSettingsOccurrenceCounts(format, expectedText);
+  const diskCounts = extractSettingsOccurrenceCounts(format, diskText);
+  if (!afterCounts || !diskCounts) return new Set(allEntryIds);
+  const bySig = new Map<string, string[]>();
+  for (const step of steps) {
+    const cBefore = extractSettingsOccurrenceCounts(format, step.before);
+    const cAfter = extractSettingsOccurrenceCounts(format, step.after);
+    if (!cBefore || !cAfter) return new Set(allEntryIds);
+    let addedSig: string | undefined;
+    for (const [sig, count] of cAfter) {
+      if (count > (cBefore.get(sig) ?? 0)) {
+        addedSig = sig;
+        break;
+      }
+    }
+    if (!addedSig) return new Set(allEntryIds);
+    let list = bySig.get(addedSig);
+    if (!list) { list = []; bySig.set(addedSig, list); }
+    list.push(step.entryId);
+  }
+  const missing = new Set<string>();
+  for (const [sig, ids] of bySig) {
+    const afterCount = afterCounts.get(sig) ?? 0;
+    const diskCount = diskCounts.get(sig) ?? 0;
+    const missingCount = Math.min(ids.length, Math.max(0, afterCount - diskCount));
+    for (let i = 0; i < missingCount; i += 1) missing.add(ids[i]);
+  }
+  return missing;
+}
+
+// Writes the file and the records of its stashed hooks using one checked transition forward and backward. When
+// removing hooks from settings, the up-to-date stash record (including any newly covering disabled-hooks lines) is
+// secured before touching settings and confirmed unchanged at publication; failed undo reconciles live occurrences
+// so missing commands stay recoverable without duplicating live ones.
 function writeStashSwitch(home: string, { sourceFile, place, text, entries, enabled, grokGuard, steps }: StashSwitch, allowRoots: string[], beforeWrite?: (file: string) => void): () => void {
   const createdDirs: Array<{ path: string; identity: string | null }> = [];
   let publishedFile: { path: string; identity: string | null; created: boolean } | null = null;
+  const format = entries[0]?.format;
+  const file = path.join(home, STASH_FILE);
+  const recorded = fs.existsSync(file);
+  const entryIds = new Set(entries.map(({ id }) => id));
+  const initialStash = readStashedHooksStrict(home);
+  const initialOrder = initialStash.map(({ id }) => id);
+  const ownOriginal = initialStash.filter(({ id }) => entryIds.has(id));
+  const existingSavedMap = new Map<string, string[]>(
+    (enabled ? (ownOriginal.length > 0 ? ownOriginal : entries) : entries).map((e) => [e.id, savedGrokDisabledLines(e)]),
+  );
+
+  const save = (records: StashedHookEntry[]) => {
+    if (recorded || records.length) saveStashedHooks(home, records);
+    else fs.rmSync(file, { force: true });
+  };
+  const mergeCovered = (list: StashedHookEntry[], covered?: ReadonlyMap<string, string[]>): StashedHookEntry[] => {
+    if (!covered || covered.size === 0) return list;
+    return list.map((entry) => {
+      const extra = covered.get(entry.id);
+      if (!extra || extra.length === 0) return entry;
+      const merged = [...new Set([...savedGrokDisabledLines(entry), ...extra])];
+      return {
+        ...entry,
+        grokDisabledLine: merged[0],
+        ...(merged.length > 1 ? { grokDisabledLines: merged } : {}),
+      };
+    });
+  };
+  const hasNewCovered = (beforeCovered: ReadonlyMap<string, string[]>, afterCovered: ReadonlyMap<string, string[]>): boolean => {
+    for (const [id, lines] of afterCovered) {
+      const prev = new Set(beforeCovered.get(id) ?? []);
+      if (lines.some((line) => !prev.has(line))) return true;
+    }
+    return false;
+  };
+  // Update only this step's own stash entries against the live strict stash read so a refused sibling undo or
+  // transient read failure never overwrites unrelated backups, preserving original relative entry order on undo.
+  const addOwnEntries = (covered?: ReadonlyMap<string, string[]>, onlyIds?: ReadonlySet<string>) => {
+    const base = readStashedHooksStrict(home).filter((item) => !entryIds.has(item.id));
+    const sourceList = enabled ? (ownOriginal.length > 0 ? ownOriginal : entries) : entries;
+    const filtered = onlyIds ? sourceList.filter((item) => onlyIds.has(item.id)) : sourceList;
+    const toInsert = mergeCovered(filtered, covered);
+    if (!enabled) {
+      save([...base, ...toInsert]);
+      return;
+    }
+    const next = [...base];
+    const rank = new Map(initialOrder.map((id, idx) => [id, idx]));
+    for (const entry of toInsert) {
+      const myRank = rank.get(entry.id);
+      if (myRank === undefined) {
+        next.push(entry);
+        continue;
+      }
+      const insertAt = next.findIndex((item) => {
+        const r = rank.get(item.id);
+        return r !== undefined && r > myRank;
+      });
+      if (insertAt === -1) next.push(entry);
+      else next.splice(insertAt, 0, entry);
+    }
+    save(next);
+  };
+  const dropOwnEntries = () => {
+    save(readStashedHooksStrict(home).filter((item) => !entryIds.has(item.id)));
+  };
+
   const cleanupCreatedDirs = (): string[] => {
     const problems: string[] = [];
     while (createdDirs.length > 0) {
@@ -965,6 +1148,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     }
     return problems;
   };
+
   const assertPublishedOwned = () => {
     for (const { path: dir, identity } of createdDirs) {
       let stat: fs.BigIntStats | undefined;
@@ -1002,9 +1186,22 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       }
     }
   };
-  const assertRollbackGrokEditSafe = (direction: "inverse" | "reapply"): Map<string, string[]> => {
+
+  const assertSourceUnchanged = (expectedBefore: string | null, isRollback: boolean) => {
+    if (isRollback) assertPublishedOwned();
+    if (settingsPlace(sourceFile, allowRoots) !== place) {
+      throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
+    }
+    const now = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
+    if (now !== expectedBefore) {
+      throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`);
+    }
+  };
+
+  const prepareGuard = (direction: "forward" | "inverse" | "reapply"): { guard: GrokGuardSnapshot | undefined; covered: Map<string, string[]> } => {
     const covered = new Map<string, string[]>();
-    if (!grokGuard || steps.length === 0) return covered;
+    if (direction === "forward") return { guard: grokGuard, covered };
+    if (!grokGuard || steps.length === 0) return { guard: undefined, covered };
     const replayEnabled = direction === "inverse" ? !enabled : enabled;
     const orderedSteps = direction === "inverse" ? [...steps].reverse() : steps;
     const trackedLines = replayEnabled ? orderedSteps.flatMap((s) => s.savedDisabledLines) : [];
@@ -1024,51 +1221,24 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
         covered.set(step.entryId, [...new Set([...(covered.get(step.entryId) ?? []), ...grokDisabledLines])]);
       }
     }
-    return covered;
+    return { guard: liveSnapshot, covered };
   };
-  const write = ([before, after]: StashSwitch["text"], direction: "forward" | "inverse" | "reapply"): Map<string, string[]> => {
-    const rollback = direction !== "forward";
-    let preMkdirStates: GrokReaderStates | undefined;
-    let rollbackCovered = new Map<string, string[]>();
+
+  const commitSettingsWrite = (fromText: string | null, toText: string | null, guard: GrokGuardSnapshot | undefined, isRollback: boolean) => {
+    let preWriteStates: GrokReaderStates | undefined;
     const checkUnchanged = () => {
-      if (rollback) assertPublishedOwned();
-      if (settingsPlace(sourceFile, allowRoots) !== place) {
-        throw new PackdeckError(`${path.basename(place)} moved while Packdeck was reading it; nothing was written`);
-      }
-      const now = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
-      if (now !== before) {
-        throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`);
-      }
-      if (direction === "forward") {
-        if (grokGuard) confirmGrokGuardUnchanged(grokGuard, preMkdirStates);
-      } else {
-        rollbackCovered = assertRollbackGrokEditSafe(direction);
-      }
+      assertSourceUnchanged(fromText, isRollback);
+      if (guard) confirmGrokGuardUnchanged(guard, preWriteStates);
     };
-    if (after === null) {
-      let placeStat: fs.BigIntStats | undefined;
-      try {
-        placeStat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
-      } catch (error) {
-        if (!isGone(error)) throw error;
-      }
-      // If a newly created destination (or its parent) is already gone, nothing remains to delete; keep its stash.
-      if (!placeStat) {
-        publishedFile = null;
-        return rollbackCovered;
-      }
-      assertPublishedOwned();
+    if (toText === null) {
       checkUnchanged();
       fs.rmSync(place);
       publishedFile = null;
-      return rollbackCovered;
+      return;
     }
-    if (rollback) {
-      assertPublishedOwned();
-      rollbackCovered = assertRollbackGrokEditSafe(direction);
+    if (!isRollback && guard?.createdPlaces?.size) {
+      preWriteStates = discoverGrokReaderStates(guard.homes, readGrokCompatHooksState(guard.homes));
     }
-    // Check before creating missing parent directories and carry nonzero (dev, ino, birthtimeNs) of every created
-    // parent and verified staged write so partial mkdir, staging, stash-save, or batch rollback touches only our items.
     const toCreate: string[] = [];
     for (let dir = path.dirname(place); ; dir = path.dirname(dir)) {
       if (fs.lstatSync(dir, { throwIfNoEntry: false })) break;
@@ -1076,12 +1246,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       const parent = path.dirname(dir);
       if (parent === dir) break;
     }
-    if (toCreate.length > 0) {
-      if (direction === "forward" && grokGuard?.createdPlaces?.size) {
-        preMkdirStates = discoverGrokReaderStates(grokGuard.homes, readGrokCompatHooksState(grokGuard.homes));
-      }
-      checkUnchanged();
-    }
+    if (toCreate.length > 0) checkUnchanged();
     toCreate.reverse();
     try {
       for (const dir of toCreate) {
@@ -1095,16 +1260,15 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
         createdDirs.push({ path: dir, identity: createdEntryIdentity(stat, "dir") });
       }
       let publishedStat: fs.BigIntStats | undefined;
-      atomicWriteSettings(place, after, {
+      atomicWriteSettings(place, toText, {
         confirm: checkUnchanged,
         onPublishedStat: (stat) => { publishedStat = stat; },
       });
       publishedFile = {
         path: place,
         identity: publishedStat ? createdEntryIdentity(publishedStat, "file") : null,
-        created: before === null,
+        created: fromText === null,
       };
-      return rollbackCovered;
     } catch (error) {
       const problems = cleanupCreatedDirs();
       if (problems.length > 0 && error instanceof Error) {
@@ -1113,114 +1277,94 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       throw error;
     }
   };
-  const file = path.join(home, STASH_FILE);
-  const recorded = fs.existsSync(file);
-  const entryIds = new Set(entries.map(({ id }) => id));
-  const initialStash = readStashedHooksStrict(home);
-  const initialOrder = initialStash.map(({ id }) => id);
-  const ownOriginal = initialStash.filter(({ id }) => entryIds.has(id));
-  const save = (records: StashedHookEntry[]) => {
-    if (recorded || records.length) saveStashedHooks(home, records);
-    else fs.rmSync(file, { force: true });
-  };
-  const mergeCovered = (list: StashedHookEntry[], covered?: ReadonlyMap<string, string[]>): StashedHookEntry[] => {
-    if (!covered || covered.size === 0) return list;
-    return list.map((entry) => {
-      const extra = covered.get(entry.id);
-      if (!extra || extra.length === 0) return entry;
-      const merged = [...new Set([...savedGrokDisabledLines(entry), ...extra])];
-      return {
-        ...entry,
-        grokDisabledLine: merged[0],
-        ...(merged.length > 1 ? { grokDisabledLines: merged } : {}),
-      };
-    });
-  };
-  const hasNewCovered = (beforeCovered: ReadonlyMap<string, string[]> | undefined, afterCovered: ReadonlyMap<string, string[]>): boolean => {
-    for (const [id, lines] of afterCovered) {
-      const prev = new Set(beforeCovered?.get(id) ?? []);
-      if (lines.some((line) => !prev.has(line))) return true;
-    }
-    return false;
-  };
-  // Update only this step's own stash entries against the live strict stash read so a refused sibling undo or
-  // transient read failure never overwrites unrelated backups, preserving original relative entry order on undo.
-  const addOwnEntries = (covered?: ReadonlyMap<string, string[]>) => {
-    const base = readStashedHooksStrict(home).filter((item) => !entryIds.has(item.id));
-    if (!enabled) {
-      save([...base, ...mergeCovered(entries, covered)]);
-      return;
-    }
-    const next = [...base];
-    const rank = new Map(initialOrder.map((id, idx) => [id, idx]));
-    for (const entry of mergeCovered(ownOriginal.length > 0 ? ownOriginal : entries, covered)) {
-      const myRank = rank.get(entry.id);
-      if (myRank === undefined) {
-        next.push(entry);
-        continue;
+
+  const reconcileStashAfterFailedRemoval = (
+    error: unknown,
+    expectedText: string | null,
+    stashWritten: boolean,
+    covered: ReadonlyMap<string, string[]> | undefined,
+  ) => {
+    const missingIds = reconcileMissingStashIds(format, place, expectedText, steps, entryIds);
+    try {
+      if (missingIds.size === 0) {
+        if (stashWritten) dropOwnEntries();
+      } else if (!stashWritten || missingIds.size < entryIds.size) {
+        addOwnEntries(covered, missingIds);
+        if (error instanceof Error) error.message += "; kept stashed record";
+      } else if (error instanceof Error) {
+        error.message += "; kept stashed record";
       }
-      const insertAt = next.findIndex((item) => {
-        const r = rank.get(item.id);
-        return r !== undefined && r > myRank;
-      });
-      if (insertAt === -1) next.push(entry);
-      else next.splice(insertAt, 0, entry);
-    }
-    save(next);
-  };
-  const dropOwnEntries = () => {
-    save(readStashedHooksStrict(home).filter((item) => !entryIds.has(item.id)));
-  };
-  const stillPublishedOnDisk = (expectedText: string | null): boolean => {
-    if (expectedText === null) return false;
-    try {
-      const stat = fs.lstatSync(place, { throwIfNoEntry: false });
-      if (!stat || !stat.isFile()) return false;
-      return fs.readFileSync(place, "utf8") === expectedText;
-    } catch {
-      return false;
+    } catch (stashError) {
+      if (error instanceof Error) {
+        error.message += `; could not reconcile stashed hook record: ${stashError instanceof Error ? stashError.message : String(stashError)}`;
+      }
     }
   };
-  const swap = (off: boolean, nextText: StashSwitch["text"], direction: "forward" | "inverse") => {
-    const rollbackDirection: "inverse" | "reapply" = direction === "forward" ? "inverse" : "reapply";
-    let preCovered: Map<string, string[]> | undefined;
-    if (off && direction === "inverse" && grokGuard && steps.length > 0 && stillPublishedOnDisk(nextText[0])) {
-      preCovered = assertRollbackGrokEditSafe("inverse");
-    }
-    if (off) addOwnEntries(preCovered);
-    let finalCovered = new Map<string, string[]>();
-    try {
-      finalCovered = write(nextText, direction);
-    } catch (error) {
-      if (off) {
-        const dropRecord = direction === "forward" || stillPublishedOnDisk(nextText[0]);
-        if (dropRecord) {
-          try {
-            dropOwnEntries();
-          } catch (dropError) {
-            if (error instanceof Error) {
-              error.message += `; could not revert stashed hook record: ${dropError instanceof Error ? dropError.message : String(dropError)}`;
-            }
-          }
-        } else if (error instanceof Error) {
-          error.message += "; kept stashed record";
+
+  const transition = (
+    removingFromSettings: boolean,
+    fromText: string | null,
+    toText: string | null,
+    direction: "forward" | "inverse" | "reapply",
+    alreadyInStash: boolean,
+  ) => {
+    const isRollback = direction !== "forward";
+    if (removingFromSettings) {
+      if (isRollback && toText === null) {
+        let placeStat: fs.BigIntStats | undefined;
+        try {
+          placeStat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+        } catch (error) {
+          if (!isGone(error)) throw error;
+        }
+        if (!placeStat) {
+          publishedFile = null;
+          if (!alreadyInStash) addOwnEntries();
+          return;
         }
       }
-      throw error;
-    }
-    if (off) {
-      if (direction === "inverse" && hasNewCovered(preCovered, finalCovered)) {
-        addOwnEntries(finalCovered);
+      if (isRollback) {
+        try {
+          assertSourceUnchanged(fromText, true);
+        } catch (error) {
+          if (!alreadyInStash) reconcileStashAfterFailedRemoval(error, fromText, false, undefined);
+          throw error;
+        }
+      }
+      const { guard, covered } = prepareGuard(direction);
+      const needsStashWrite = !alreadyInStash || hasNewCovered(existingSavedMap, covered);
+      if (needsStashWrite) addOwnEntries(covered);
+      try {
+        commitSettingsWrite(fromText, toText, guard, isRollback);
+      } catch (error) {
+        if (!alreadyInStash) {
+          if (direction === "forward") {
+            try {
+              dropOwnEntries();
+            } catch (dropError) {
+              if (error instanceof Error) {
+                error.message += `; could not revert stashed hook record: ${dropError instanceof Error ? dropError.message : String(dropError)}`;
+              }
+            }
+          } else {
+            reconcileStashAfterFailedRemoval(error, fromText, needsStashWrite, covered);
+          }
+        }
+        throw error;
       }
       return;
     }
+
+    if (isRollback) assertSourceUnchanged(fromText, true);
+    const { guard } = prepareGuard(direction);
+    commitSettingsWrite(fromText, toText, guard, isRollback);
     try {
       dropOwnEntries();
     } catch (error) {
+      const rollbackDirection: "inverse" | "reapply" = direction === "forward" ? "inverse" : "reapply";
       let rollbackFailed = false;
-      let rollbackCovered = new Map<string, string[]>();
       try {
-        rollbackCovered = write([nextText[1], nextText[0]], rollbackDirection);
+        transition(true, toText, fromText, rollbackDirection, true);
       } catch (rollbackError) {
         rollbackFailed = true;
         if (error instanceof Error) {
@@ -1228,15 +1372,6 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
         }
       }
       if (!rollbackFailed) {
-        if (rollbackCovered.size > 0) {
-          try {
-            addOwnEntries(rollbackCovered);
-          } catch (stashUpdateError) {
-            if (error instanceof Error) {
-              error.message += `; could not record disabled-hooks line on stashed hook: ${stashUpdateError instanceof Error ? stashUpdateError.message : String(stashUpdateError)}`;
-            }
-          }
-        }
         const problems = cleanupCreatedDirs();
         if (problems.length > 0 && error instanceof Error) {
           error.message += `; ${problems.join("; ")}`;
@@ -1245,10 +1380,11 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       throw error;
     }
   };
+
   beforeWrite?.(place);
-  swap(!enabled, text, "forward");
+  transition(!enabled, text[0], text[1], "forward", false);
   return () => {
-    swap(enabled, [text[1], text[0]], "inverse");
+    transition(enabled, text[1], text[0], "inverse", false);
     const problems = cleanupCreatedDirs();
     if (problems.length > 0) throw new PackdeckError(problems.join("; "));
   };
@@ -1729,6 +1865,8 @@ interface GrokBatchPlan {
   createdPlaces: ReadonlySet<string>;
   beforeStates: GrokReaderStates;
   plannedStates: GrokReaderStates;
+  disabledNames: ReadonlySet<string>;
+  preflightOffOccurrences: ReadonlySet<string>;
 }
 
 interface GrokGuardSnapshot {
@@ -1738,6 +1876,7 @@ interface GrokGuardSnapshot {
   createdPlaces?: ReadonlySet<string>;
   excludedPlaces?: ReadonlySet<string>;
   beforeStates?: GrokReaderStates;
+  preflightOffOccurrences?: ReadonlySet<string>;
   batchChecks?: ReadonlyArray<{ guard: GrokGuardSnapshot; expectedTarget: GrokGuardTarget | null; previousTarget?: GrokGuardTarget | null }>;
   target: GrokGuardTarget | null;
   trackedLines: string[];
@@ -2139,9 +2278,71 @@ function grokDisabledLineSafetyReason(
   });
 }
 
+function grokSlotOccurrenceKey(slot: GrokHookSlot): string {
+  return JSON.stringify([
+    slot.rawEvent,
+    slot.groupIndex,
+    slot.hookIndex,
+    slot.validHookIndex,
+    slot.matcher ?? null,
+    slot.kind,
+    slot.command ?? null,
+    slot.url ?? null,
+    Boolean(slot.prompt),
+    slot.shell ?? null,
+    slot.timeout ?? null,
+    slot.failClosed ?? null,
+    slot.explicitArgv ? (slot.argv ?? null) : null,
+    slot.env ? canonicalJsonValue(slot.env) : null,
+  ]);
+}
+
+function recordDisabledOccurrences(
+  out: Set<string>,
+  tableIndex: number,
+  reader: GrokJsonReader | GrokTomlReader,
+  text: string | null,
+  disabledNames: ReadonlySet<string>,
+): void {
+  if (text === null || disabledNames.size === 0) return;
+  if (![...disabledNames].some((name) => name.startsWith(reader.prefix))) return;
+  const slots = extractGrokReaderSlots(reader, text);
+  if (!slots) return;
+  for (const slot of slots) {
+    if (disabledNames.has(slot.grokName)) {
+      out.add(`${tableIndex}\0${reader.realPath}\0${reader.prefix}\0${slot.grokName}\0${grokSlotOccurrenceKey(slot)}`);
+    }
+  }
+}
+
+// Captures the exact disabled hook occurrences present before Restore starts so directory cleanup distinguishes
+// genuine reinstatement of an already-disabled occurrence from newly disabling a different or added command.
+function capturePreflightOffOccurrences(
+  states: GrokReaderStates | undefined,
+  disabledNames: ReadonlySet<string>,
+): Set<string> {
+  const out = new Set<string>();
+  if (!states || disabledNames.size === 0) return out;
+  for (let k = 0; k < states.tables.length; k += 1) {
+    const table = states.tables[k];
+    for (const reader of table.json) {
+      if (![...disabledNames].some((name) => name.startsWith(reader.prefix))) continue;
+      recordDisabledOccurrences(out, k, reader, safeReadText(reader.realPath), disabledNames);
+    }
+    if (k === 0) {
+      for (const reader of table.toml) {
+        if (![...disabledNames].some((name) => name.startsWith(reader.prefix))) continue;
+        recordDisabledOccurrences(out, 0, reader, safeReadText(reader.realPath), disabledNames);
+      }
+    }
+  }
+  return out;
+}
+
 // Creating missing parent directories during Restore (such as ~/.cursor) can make a previously-broken symlink
 // reachable and change which prefix Grok uses for another existing file (such as ~/.claude/settings.json). Compare
-// actual and planned reader tables across every other file and refuse before mkdir if any disabled hook would flip.
+// actual outgoing and incoming occurrences across every affected file, refusing before mkdir/write or keeping a
+// directory on cleanup if any non-reinstated disabled occurrence would change.
 function assertRestoreDoesNotRedirectOtherReaders(
   homes: Homes,
   compatHooks: GrokCompatHooks,
@@ -2151,16 +2352,12 @@ function assertRestoreDoesNotRedirectOtherReaders(
   sourceFile: string,
   excludedPlaces: ReadonlySet<string>,
   opts?: {
-    preflight?: {
-      states?: GrokReaderStates;
-      disabledNames: ReadonlySet<string>;
-      plannedPrefixesByReal?: ReadonlyMap<string, ReadonlySet<string>>;
-    };
+    preflightOffOccurrences?: ReadonlySet<string>;
     action?: "restoring" | "removing";
   },
 ): void {
   const action = opts?.action ?? "restoring";
-  const preflight = opts?.preflight;
+  const preflightOffOccurrences = opts?.preflightOffOccurrences;
   const createdRealPaths = new Set<string>();
   for (const place of excludedPlaces) {
     let res = afterStates.pathCache.get(place);
@@ -2221,8 +2418,6 @@ function assertRestoreDoesNotRedirectOtherReaders(
       const allPos = new Set([...beforeByPos.keys(), ...afterByPos.keys()]);
       const unmasked: Array<{ grokName: string; label: string }> = [];
       const newlyDisabled: Array<{ grokName: string; label: string }> = [];
-      const preflightJsonPrefix = preflight?.states?.tables[k]?.json.find((r) => r.realPath === rp)?.prefix;
-      const plannedJsonPrefixes = preflight?.plannedPrefixesByReal?.get(rp);
       for (const pos of allPos) {
         const b = beforeByPos.get(pos);
         const a = afterByPos.get(pos);
@@ -2231,11 +2426,8 @@ function assertRestoreDoesNotRedirectOtherReaders(
         if (wasOff === nowOff) continue;
         if (wasOff && b) unmasked.push({ grokName: b.grokName, label: b.label });
         else if (nowOff && a) {
-          const hadPrefixAtPreflight = preflightJsonPrefix !== undefined
-            ? preflightJsonPrefix === afterReader?.prefix
-            : Boolean(afterReader && plannedJsonPrefixes?.has(afterReader.prefix));
-          const reinstating = Boolean(preflight && afterReader && preflight.disabledNames.has(a.grokName) && hadPrefixAtPreflight);
-          if (!reinstating) newlyDisabled.push({ grokName: a.grokName, label: a.label });
+          const occKey = `${k}\0${rp}\0${afterReader?.prefix ?? ""}\0${a.grokName}\0${grokSlotOccurrenceKey(a)}`;
+          if (!preflightOffOccurrences?.has(occKey)) newlyDisabled.push({ grokName: a.grokName, label: a.label });
         }
       }
       if (unmasked.length > 0 || newlyDisabled.length > 0) {
@@ -2306,14 +2498,12 @@ function assertRestoreDoesNotRedirectOtherReaders(
           if (slots === null) {
             throw new PackdeckError(`${rp} could not be parsed, so Packdeck cannot check whether ${action} ${sourceFile} would change a disabled hook in ${rp}; nothing was written`);
           }
-          const preflightTomlReaders = preflight?.states?.tables[0]?.toml.filter((r) => r.realPath === rp);
-          const preflightHadTomlReader = preflightTomlReaders && preflightTomlReaders.length > 0
-            ? preflightTomlReaders.some((r) => r.prefix === reader.prefix)
-            : Boolean(preflight?.plannedPrefixesByReal?.get(rp)?.has(reader.prefix));
-          const hits = slots.filter((s) =>
-            dis.names.has(s.grokName) &&
-            !(added && preflight && preflightHadTomlReader && preflight.disabledNames.has(s.grokName)),
-          );
+          const hits = slots.filter((s) => {
+            if (!dis.names.has(s.grokName)) return false;
+            if (!added) return true;
+            const occKey = `0\0${rp}\0${reader.prefix}\0${s.grokName}\0${grokSlotOccurrenceKey(s)}`;
+            return !preflightOffOccurrences?.has(occKey);
+          });
           if (hits.length > 0) {
             const affected = [...new Set(hits.map((s) => s.grokName))];
             const labels = [...new Set(hits.map((s) => s.label))];
@@ -2335,18 +2525,8 @@ function assertRemovingDirDoesNotChangeDisabledHooks(grokGuard: GrokGuardSnapsho
   const compatNow = readGrokCompatHooksState(grokGuard.homes);
   const beforeStates = discoverGrokReaderStates(grokGuard.homes, compatNow);
   const afterStates = discoverGrokReaderStates(grokGuard.homes, compatNow, undefined, buildRemovedDirOverlay(dir));
-  const plannedPrefixesByReal = new Map<string, Set<string>>();
-  for (const { guard } of grokGuard.batchChecks ?? [{ guard: grokGuard }]) {
-    if (!guard.target) continue;
-    const readers = guard.target.kind === "json" ? [guard.target.reader] : guard.target.readers;
-    for (const reader of readers) {
-      let set = plannedPrefixesByReal.get(reader.realPath);
-      if (!set) { set = new Set(); plannedPrefixesByReal.set(reader.realPath, set); }
-      set.add(reader.prefix);
-    }
-  }
   assertRestoreDoesNotRedirectOtherReaders(grokGuard.homes, compatNow, grokGuard.disabledFile, beforeStates, afterStates, dir, new Set(), {
-    preflight: { states: grokGuard.beforeStates, disabledNames: grokGuard.disabledNames, plannedPrefixesByReal },
+    preflightOffOccurrences: grokGuard.preflightOffOccurrences,
     action: "removing",
   });
 }
@@ -2400,15 +2580,27 @@ function captureGrokGuardSnapshot(
   const resolved = lookupGrokGuardTarget(homes, sourceFile, compatHooks, createdPlaces, plannedStates);
   const uniqueTracked = [...new Set(trackedLines)].sort();
   if (!resolved.target && resolved.readerErrors.length === 0 && !resolved.configError) {
-    const disabledNames = createdPlaces && createdPlaces.size > 0
-      ? readGrokDisabledHooksState(homes.grok, homes.userHome).names
-      : new Set<string>();
-    return { homes, sourceFile, compatHooks, createdPlaces, beforeStates, target: null, trackedLines: uniqueTracked, disabledFile, disabledNames, disabledLines: [] };
+    const disabledNames = isPlan
+      ? new Set(createdPlacesOrPlan.disabledNames)
+      : createdPlaces && createdPlaces.size > 0
+        ? readGrokDisabledHooksState(homes.grok, homes.userHome).names
+        : new Set<string>();
+    const preflightOffOccurrences = isPlan
+      ? createdPlacesOrPlan.preflightOffOccurrences
+      : createdPlaces && createdPlaces.size > 0
+        ? capturePreflightOffOccurrences(beforeStates, disabledNames)
+        : undefined;
+    return { homes, sourceFile, compatHooks, createdPlaces, beforeStates, preflightOffOccurrences, target: null, trackedLines: uniqueTracked, disabledFile, disabledNames, disabledLines: [] };
   }
   const disabledState = readGrokDisabledHooksState(homes.grok, homes.userHome);
   assertGrokReaderCertainty(resolved, disabledState, disabledFile, sourceFile, uniqueTracked);
+  const preflightOffOccurrences = isPlan
+    ? createdPlacesOrPlan.preflightOffOccurrences
+    : createdPlaces && createdPlaces.size > 0
+      ? capturePreflightOffOccurrences(beforeStates, disabledState.names)
+      : undefined;
   if (!resolved.target) {
-    return { homes, sourceFile, compatHooks, createdPlaces, beforeStates, target: null, trackedLines: uniqueTracked, disabledFile, disabledNames: disabledState.names, disabledLines: [] };
+    return { homes, sourceFile, compatHooks, createdPlaces, beforeStates, preflightOffOccurrences, target: null, trackedLines: uniqueTracked, disabledFile, disabledNames: disabledState.names, disabledLines: [] };
   }
   if (disabledState.unreadable) {
     throw new PackdeckError(`${disabledFile} could not be read (${disabledState.unreadable}), so Packdeck cannot check whether editing ${sourceFile} would shift a disabled hook`);
@@ -2418,7 +2610,7 @@ function captureGrokGuardSnapshot(
   const disabledLines = [...disabledState.names]
     .filter((name) => prefixes.some((p) => name.startsWith(p)) || trackedSet.has(name))
     .sort();
-  return { homes, sourceFile, compatHooks, createdPlaces, beforeStates, target: resolved.target, trackedLines: uniqueTracked, disabledFile, disabledNames: disabledState.names, disabledLines };
+  return { homes, sourceFile, compatHooks, createdPlaces, beforeStates, preflightOffOccurrences, target: resolved.target, trackedLines: uniqueTracked, disabledFile, disabledNames: disabledState.names, disabledLines };
 }
 
 // A reader prefix rename (e.g., global/hooks: <-> global/link-cursor:) is harmless only when ~/.grok/disabled-hooks
@@ -2494,7 +2686,7 @@ function confirmGrokGuardUnchanged(snapshot: GrokGuardSnapshot, preMkdirStates?:
         preMkdirStates,
         plannedStatesNow,
         snapshot.sourceFile,
-        excluded,
+        createdPlaces ?? excluded,
       );
     }
   } else if (checks.length > 1) {
@@ -5032,7 +5224,9 @@ export function switchNamedHooks(
         const compatHooks = readGrokCompatHooksState(options.homes);
         const beforeStates = discoverGrokReaderStates(options.homes, compatHooks);
         const plannedStates = discoverGrokReaderStates(options.homes, compatHooks, batchCreatedPlaces);
-        return { compatHooks, createdPlaces: batchCreatedPlaces, beforeStates, plannedStates };
+        const disabledNames = readGrokDisabledHooksState(options.homes.grok, options.homes.userHome).names;
+        const preflightOffOccurrences = capturePreflightOffOccurrences(beforeStates, disabledNames);
+        return { compatHooks, createdPlaces: batchCreatedPlaces, beforeStates, plannedStates, disabledNames, preflightOffOccurrences };
       })()
     : undefined;
   // Evaluate every file in the batch against the complete planned reader table so a combined restore is not refused
@@ -5153,6 +5347,8 @@ export function switchNamedHooks(
   {
     const publishedCreated = new Set<string>();
     const publishedGuards: GrokGuardSnapshot[] = [];
+    const stepPreflightOff = new Set<string>(batchPlan?.preflightOffOccurrences ?? []);
+    const batchDisabledNames = batchPlan?.disabledNames ?? new Set<string>();
     for (let i = 0; i < orderedStash.length; i += 1) {
       const file = orderedStash[i];
       const ownCreated = enabled && file.text[0] === null ? new Set([file.place]) : undefined;
@@ -5163,6 +5359,7 @@ export function switchNamedHooks(
       const prevStepTargets = i > 0 ? orderedStepTargets[i - 1] : undefined;
       file.grokGuard.createdPlaces = ownCreated;
       file.grokGuard.excludedPlaces = publishedCreated.size > 0 ? new Set(publishedCreated) : undefined;
+      if (batchPlan) file.grokGuard.preflightOffOccurrences = new Set(stepPreflightOff);
       const hasIntermediateTarget = stepTargets !== undefined && publishedGuards.some(
         (g) => stepTargets.has(g) && grokTargetKey(stepTargets.get(g) ?? null) !== grokTargetKey(g.target),
       );
@@ -5173,6 +5370,19 @@ export function switchNamedHooks(
             ...(prevStepTargets && prevStepTargets.has(g) ? { previousTarget: prevStepTargets.get(g)! } : {}),
           }))
         : undefined;
+      if (batchPlan && batchDisabledNames.size > 0 && file.text[1] !== null) {
+        const targets = [
+          file.grokGuard.target,
+          ...(stepTargets && stepTargets.has(file.grokGuard) ? [stepTargets.get(file.grokGuard)!] : []),
+        ];
+        for (const target of targets) {
+          if (!target) continue;
+          const readers = target.kind === "json" ? [target.reader] : target.readers;
+          for (const reader of readers) {
+            recordDisabledOccurrences(stepPreflightOff, 0, reader, file.text[1], batchDisabledNames);
+          }
+        }
+      }
     }
   }
   const planned = new Map<string, PlannedStashEdit>(

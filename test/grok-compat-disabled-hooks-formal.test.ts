@@ -2148,7 +2148,11 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
           };
         }
         try {
-          assert.throws(() => engine.switchNamedHooks([cursorId, codexId], true), /readers changed/, stage);
+          assert.throws(
+            () => engine.switchNamedHooks([cursorId, codexId], true),
+            /readers changed|would change .*from global\/hooks: to global\/linked:, shifting off echo cursor-only/,
+            stage,
+          );
         } finally {
           settingsAclOps.ensurePrivateStaging = origEnsure;
         }
@@ -2416,6 +2420,59 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         assert.ok(activeTargets(independentGrokHooks(home)).includes("grok:linked.json|pre_tool_use|echo claude-hook"));
       }
 
+      // Failed staging cleanup must distinguish reinstating an identical pre-existing disabled occurrence from
+      // disabling a newly appended or replaced Claude command whose slot happened to exist on a different file.
+      for (const variant of ["appended-slot", "replaced-command"] as const) {
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-staging-cleanup-occurrence-${variant}-`);
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        write(".grok/hooks/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo native-0", "echo native-1"]));
+        write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[1]\n");
+        write(
+          ".claude/settings.json",
+          makeGroupJson(COMPAT_FILES[0], variant === "appended-slot" ? ["echo claude-0"] : ["echo claude-0", "echo claude-old-off"]),
+        );
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        fs.mkdirSync(hooksDir, { recursive: true });
+        if (variant === "appended-slot") {
+          fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "linked.json"));
+        }
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        engine.toggleHook(cursorId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+
+        const origEnsure = settingsAclOps.ensurePrivateStaging;
+        let injected = false;
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          if (sourceFile === cursorPath && !injected) {
+            injected = true;
+            if (variant === "replaced-command") {
+              fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "linked.json"));
+            }
+            write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claude-0", "echo claude-new"]));
+            throw new Error("simulated staging failure");
+          }
+          return origEnsure(sourceFile, target, identity);
+        };
+        try {
+          assert.throws(
+            () => engine.toggleHook(cursorId, true),
+            /simulated staging failure.*kept .*\.cursor so another hook does not go off in Grok Build/,
+            variant,
+          );
+        } finally {
+          settingsAclOps.ensurePrivateStaging = origEnsure;
+        }
+        assert.equal(injected, true, variant);
+        assert.equal(fs.existsSync(cursorDir), true, variant);
+        assert.equal(fs.existsSync(cursorPath), false, variant);
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [cursorId], variant);
+        assert.ok(activeTargets(independentGrokHooks(home)).includes("grok:linked.json|pre_tool_use|echo claude-new"), variant);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["grok:settings.json|pre_tool_use|echo native-1"], variant);
+      }
+
       // When undo removes a newly restored hook after a new disabled-hooks line covered it, the re-stashed record
       // must keep that covering line so a later restore onto another slot refuses rather than running the hook.
       {
@@ -2445,6 +2502,86 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
           () => engine.toggleHook(noisyId, true),
           /global\/settings:pre_tool_use\[0\]\.hooks\[1\].*global\/settings:pre_tool_use\[0\]\.hooks\[0\] where Grok Build would run it/,
         );
+      }
+
+      // If saving the newly covering disabled-hooks protection keeps failing on compensation rollback, Packdeck must
+      // stop without removing noisy from settings.json so noisy stays off once writes recover; similarly, if a new
+      // covering line arrives while batch undo is staged, undo must refuse before removing noisy.
+      {
+        const { home, write, engine } = openFixture(t, "packdeck-compat-stash-save-persistent-failure-keeps-hook-");
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const stashFile = path.join(home, ".packdeck", "disabled-hooks.json");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo log", "echo noisy"]));
+        const logId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo log")!.id;
+        const noisyId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo noisy")!.id;
+        engine.toggleHook(noisyId, false);
+
+        const origRename = fs.renameSync;
+        let failures = 0;
+        t.mock.method(fs, "renameSync", (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+          if (path.resolve(String(newPath)) === path.resolve(stashFile)) {
+            failures += 1;
+            if (failures === 1) write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[1]\n");
+            throw new Error("simulated persistent stash save failure");
+          }
+          return origRename(oldPath, newPath);
+        });
+        try {
+          assert.throws(
+            () => engine.toggleHook(noisyId, true),
+            /simulated persistent stash save failure.*rollback failed: simulated persistent stash save failure/,
+          );
+        } finally {
+          t.mock.restoreAll();
+        }
+        assert.equal(failures, 2);
+        assert.ok(fs.readFileSync(claudePath, "utf8").includes("echo noisy"));
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+        assert.throws(() => engine.toggleHook(logId, false), /global\/settings:pre_tool_use\[0\]\.hooks\[1\]/);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+        assert.equal(activeTargets(independentGrokHooks(home)).includes("claude:settings.json|pre_tool_use|echo noisy"), false);
+      }
+
+      {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-undo-staging-new-off-line-", (file) => { onWrite?.(file); });
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const codexPath = path.join(home, ".codex", "hooks.json");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo log", "echo noisy"]));
+        write(".codex/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]));
+        const noisyId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo noisy")!.id;
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        engine.toggleHook(noisyId, false);
+        engine.toggleHook(codexId, false);
+
+        let codexFailed = false;
+        let injectedDuringUndo = false;
+        const origEnsure = settingsAclOps.ensurePrivateStaging;
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          if (codexFailed && sourceFile === claudePath && !injectedDuringUndo) {
+            injectedDuringUndo = true;
+            write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[1]\n");
+          }
+          return origEnsure(sourceFile, target, identity);
+        };
+        onWrite = (file) => {
+          if (file === codexPath) {
+            codexFailed = true;
+            throw new Error("simulated codex failure");
+          }
+        };
+        try {
+          assert.throws(
+            () => engine.switchNamedHooks([noisyId, codexId], true),
+            /simulated codex failure.*disabled-hooks changed/,
+          );
+        } finally {
+          settingsAclOps.ensurePrivateStaging = origEnsure;
+        }
+        assert.equal(injectedDuringUndo, true);
+        assert.ok(fs.readFileSync(claudePath, "utf8").includes("echo noisy"));
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [codexId]);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
       }
 
       // Stash-save compensation rollback must also record a newly covering disabled line on the retained stash entry.
@@ -2483,6 +2620,86 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         );
       }
 
+      // If saving the newly covering disabled-hooks protection keeps failing on compensation rollback, Packdeck must
+      // stop without removing noisy from settings.json so noisy stays off once writes recover; similarly, if a new
+      // covering line arrives while batch undo is staged, undo must refuse before removing noisy.
+      {
+        const { home, write, engine } = openFixture(t, "packdeck-compat-stash-save-persistent-failure-keeps-hook-");
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const stashFile = path.join(home, ".packdeck", "disabled-hooks.json");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo log", "echo noisy"]));
+        const logId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo log")!.id;
+        const noisyId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo noisy")!.id;
+        engine.toggleHook(noisyId, false);
+
+        const origRename = fs.renameSync;
+        let failures = 0;
+        t.mock.method(fs, "renameSync", (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+          if (path.resolve(String(newPath)) === path.resolve(stashFile)) {
+            failures += 1;
+            if (failures === 1) write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[1]\n");
+            throw new Error("simulated persistent stash save failure");
+          }
+          return origRename(oldPath, newPath);
+        });
+        try {
+          assert.throws(
+            () => engine.toggleHook(noisyId, true),
+            /simulated persistent stash save failure.*rollback failed: simulated persistent stash save failure/,
+          );
+        } finally {
+          t.mock.restoreAll();
+        }
+        assert.equal(failures, 2);
+        assert.ok(fs.readFileSync(claudePath, "utf8").includes("echo noisy"));
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+        assert.throws(() => engine.toggleHook(logId, false), /global\/settings:pre_tool_use\[0\]\.hooks\[1\]/);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+        assert.equal(activeTargets(independentGrokHooks(home)).includes("claude:settings.json|pre_tool_use|echo noisy"), false);
+      }
+
+      {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-undo-staging-new-off-line-", (file) => { onWrite?.(file); });
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const codexPath = path.join(home, ".codex", "hooks.json");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo log", "echo noisy"]));
+        write(".codex/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]));
+        const noisyId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo noisy")!.id;
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        engine.toggleHook(noisyId, false);
+        engine.toggleHook(codexId, false);
+
+        let codexFailed = false;
+        let injectedDuringUndo = false;
+        const origEnsure = settingsAclOps.ensurePrivateStaging;
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          if (codexFailed && sourceFile === claudePath && !injectedDuringUndo) {
+            injectedDuringUndo = true;
+            write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[1]\n");
+          }
+          return origEnsure(sourceFile, target, identity);
+        };
+        onWrite = (file) => {
+          if (file === codexPath) {
+            codexFailed = true;
+            throw new Error("simulated codex failure");
+          }
+        };
+        try {
+          assert.throws(
+            () => engine.switchNamedHooks([noisyId, codexId], true),
+            /simulated codex failure.*disabled-hooks changed/,
+          );
+        } finally {
+          settingsAclOps.ensurePrivateStaging = origEnsure;
+        }
+        assert.equal(injectedDuringUndo, true);
+        assert.ok(fs.readFileSync(claudePath, "utf8").includes("echo noisy"));
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [codexId]);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+      }
+
       // Restoring into existing emptied files when the middle file is deleted before the third fails must retain the
       // middle hook's stash record, leave the missing file untouched, and restore all three stash entries cleanly.
       {
@@ -2516,6 +2733,83 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         assert.equal(fs.readFileSync(claudePath, "utf8"), emptiedClaude);
         assert.equal(fs.existsSync(cursorPath), false);
         assert.deepEqual(loadStashedHooks(homes.packdeck), stashedBefore);
+      }
+
+      // If a harmless hand edit (such as appending a newline) leaves a restored hook live on disk when a later batch
+      // step fails, undo must leave the hand edit alone without re-stashing the still-live hook (so a later Restore
+      // never duplicates it), while a partial hand edit that deletes one of two hooks retains only the missing hook.
+      {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-undo-newline-no-duplicate-", (file) => { onWrite?.(file); });
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const cursorPath = path.join(home, ".cursor", "hooks.json");
+        const codexPath = path.join(home, ".codex", "hooks.json");
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claude-only"]));
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        write(".codex/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]));
+        const claudeId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo claude-only")!.id;
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        engine.toggleHook(claudeId, false);
+        engine.toggleHook(cursorId, false);
+        engine.toggleHook(codexId, false);
+        const emptiedClaude = fs.readFileSync(claudePath, "utf8");
+        let handEditedCursor = "";
+
+        onWrite = (file) => {
+          if (file === codexPath) {
+            fs.appendFileSync(cursorPath, "\n");
+            handEditedCursor = fs.readFileSync(cursorPath, "utf8");
+            throw new Error("simulated codex failure");
+          }
+        };
+        assert.throws(
+          () => engine.switchNamedHooks([claudeId, cursorId, codexId], true),
+          (err: Error) =>
+            /simulated codex failure/.test(err.message) &&
+            /hooks\.json changed/.test(err.message) &&
+            !err.message.includes("kept stashed record"),
+        );
+        assert.equal(fs.readFileSync(claudePath, "utf8"), emptiedClaude);
+        assert.equal(fs.readFileSync(cursorPath, "utf8"), handEditedCursor);
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [claudeId, codexId]);
+        onWrite = undefined;
+        engine.restore(true);
+        assert.equal(loadStashedHooks(homes.packdeck).length, 0);
+        const cursorHooksAfter = engine.hooks().filter((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only");
+        assert.equal(cursorHooksAfter.length, 1);
+      }
+
+      {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-undo-partial-hand-edit-", (file) => { onWrite?.(file); });
+        const cursorPath = path.join(home, ".cursor", "hooks.json");
+        const codexPath = path.join(home, ".codex", "hooks.json");
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-a", "echo cursor-b"]));
+        write(".codex/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]));
+        const cursorAId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-a")!.id;
+        const cursorBId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-b")!.id;
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        engine.toggleHook(cursorAId, false);
+        engine.toggleHook(cursorBId, false);
+        engine.toggleHook(codexId, false);
+
+        onWrite = (file) => {
+          if (file === codexPath) {
+            write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-b"]) + "\n");
+            throw new Error("simulated codex failure");
+          }
+        };
+        assert.throws(
+          () => engine.switchNamedHooks([cursorAId, cursorBId, codexId], true),
+          /simulated codex failure.*hooks\.json changed.*kept stashed record/,
+        );
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [cursorAId, codexId]);
+        onWrite = undefined;
+        engine.restore(true);
+        assert.equal(loadStashedHooks(homes.packdeck).length, 0);
+        const cursorCmds = engine.hooks().filter((h) => h.sourceFile === cursorPath).map((h) => h.command).sort();
+        assert.deepEqual(cursorCmds, ["echo cursor-a", "echo cursor-b"]);
       }
 
       // A live read error (EIO) on disabled-hooks.json after publishing settings on Restore must fail closed and roll
@@ -2891,7 +3185,7 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
               ? /kept .*\.claude so another hook does not go off in Grok Build/
               : label === "step1-final-prefix-staging"
                 ? /kept .*\.claude so the disabled hook stays off in Grok Build/
-                : /readers changed|disabled-hooks changed/;
+                : /readers changed|disabled-hooks changed|would change .*from global\/hooks: to global\/link-cursor:/;
           assert.throws(() => engine.switchNamedHooks([cursorId, claudeId], true), expectedErr, label);
         } finally {
           settingsAclOps.ensurePrivateStaging = origEnsure;
@@ -2914,6 +3208,74 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
             "global/link-cursor:pre_tool_use[0].hooks[0]",
             label,
           );
+        }
+      }
+
+      // If a command matching an existing outgoing-reader disabled line (global/hooks:post_tool_use[0].hooks[0]) is
+      // added to the already-published Cursor file before Claude creates ~/.claude, Claude must refuse before mkdir
+      // (or before renameSync during staging) without enabling that command or duplicating Cursor's stash record.
+      for (const stage of ["beforeWrite", "ensurePrivateStaging"] as const) {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-prereq-cycle-late-hook-${stage}-`, (file) => { onWrite?.(file); });
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const claudeDir = path.join(home, ".claude");
+        const claudePath = path.join(claudeDir, "settings.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claude-only"]));
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.symlinkSync("../../.claude/../.cursor/hooks.json", path.join(hooksDir, "link-cursor.json"));
+        fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "link-claude.json"));
+        write(".grok/disabled-hooks", "global/hooks:post_tool_use[0].hooks[0]\nglobal/settings:post_tool_use[0].hooks[0]\n");
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        const claudeId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo claude-only")!.id;
+        engine.toggleHook(cursorId, false);
+        engine.toggleHook(claudeId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+        fs.rmSync(claudeDir, { recursive: true });
+
+        const addPostToolUse = () => {
+          const doc = JSON.parse(fs.readFileSync(cursorPath, "utf8")) as { version?: number; hooks: Record<string, unknown> };
+          doc.hooks.PostToolUse = [{ matcher: "Shell", hooks: [{ type: "command", command: "echo late-post" }] }];
+          fs.writeFileSync(cursorPath, JSON.stringify(doc, null, 2) + "\n");
+        };
+        const origEnsure = settingsAclOps.ensurePrivateStaging;
+        let injected = false;
+        if (stage === "beforeWrite") {
+          onWrite = (file) => {
+            if (file === claudePath && !injected) {
+              injected = true;
+              addPostToolUse();
+            }
+          };
+        } else {
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+            if (sourceFile === claudePath && !injected) {
+              injected = true;
+              addPostToolUse();
+            }
+            return origEnsure(sourceFile, target, identity);
+          };
+        }
+        try {
+          assert.throws(
+            () => engine.switchNamedHooks([cursorId, claudeId], true),
+            /global\/hooks:post_tool_use\[0\]\.hooks\[0\].*shifting off echo late-post/,
+            stage,
+          );
+        } finally {
+          settingsAclOps.ensurePrivateStaging = origEnsure;
+        }
+        assert.equal(injected, true, stage);
+        assert.equal(fs.existsSync(claudePath), false, stage);
+        assert.equal(fs.existsSync(claudeDir), stage === "ensurePrivateStaging", stage);
+        assert.equal(fs.existsSync(cursorPath), true, stage);
+        assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [claudeId], stage);
+        if (stage === "beforeWrite") {
+          assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["cursor:hooks.json|post_tool_use|echo late-post"], stage);
+          assert.equal(activeTargets(independentGrokHooks(home)).some((entry) => entry.includes("echo late-post")), false, stage);
         }
       }
 
