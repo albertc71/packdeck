@@ -725,9 +725,8 @@ export function toggleAgent(
   mode?: "named",
   told?: HarnessId[],
 ): AgentToggleResult {
-  const agents = scanAgents(options.homes, home);
-  const shared = untoldAgents(options, agents, [{ id, enabled, harness, told }]);
-  if (shared.length) return { agent: agents.find((item) => item.id === id)!, changed: false, effects: [], notices: [], commands: [], shared };
+  const untold = untoldAgents(home, options, [{ id, enabled, harness, told }]);
+  if (untold) return { agent: untold.agents.find((item) => item.id === id)!, changed: false, effects: [], notices: [], commands: [], shared: untold.shared };
   const { moved, ...result } = switchAgent(home, options, id, enabled, harness, mode);
   const { effects, commands } = withProfiles(home, options, result.effects, moved ? [result.agent] : []);
   return { ...result, effects, commands };
@@ -840,9 +839,10 @@ function switchAgent(
 export type AgentSwitch = { id: string; enabled: boolean; harness?: HarnessId; told?: HarnessId[] };
 
 // Every subagent here that a switch for one agent would change for others too, once any of them reaches an agent the
-// person was not told of, so that one question covers the whole selection.
-function untoldAgents(options: ApplyOptions, agents: AgentRecord[], items: AgentSwitch[]): SharedAgentSwitch[] {
-  if (!items.some((item) => item.harness && item.told)) return [];
+// person was not told of, so that one question covers the whole selection. Null when the switch can go ahead.
+function untoldAgents(home: string, options: ApplyOptions, items: AgentSwitch[]): { agents: AgentRecord[]; shared: SharedAgentSwitch[] } | null {
+  if (!items.some((item) => item.harness && item.told)) return null;
+  const agents = scanAgents(options.homes, home);
   const readBy = agentReaders(options.homes);
   let untold = false;
   const shared = items.flatMap(({ id, enabled, harness, told }): SharedAgentSwitch[] => {
@@ -853,7 +853,7 @@ function untoldAgents(options: ApplyOptions, agents: AgentRecord[], items: Agent
     untold ||= readers.some((reader) => !told.includes(reader));
     return [{ id, name: agent.name, target: agent.quarantineTarget ?? agent.sourceFile, readers }];
   });
-  return untold ? shared : [];
+  return untold ? { agents, shared } : null;
 }
 
 // Unlike a selection in the app, a command names every id it expects the exit status to cover. Check them
@@ -935,9 +935,8 @@ export function toggleAgentsMany(
   mode?: "named",
 ): { agents: AgentRecord[]; changed: boolean; effects: string[]; notices: string[]; commands: ApplyReport["commands"]; shared?: SharedAgentSwitch[] } {
   if (mode === "named") return switchNamedAgents(home, options, items);
-  const listed = scanAgents(options.homes, home);
-  const shared = untoldAgents(options, listed, items);
-  if (shared.length) return { agents: listed, changed: false, effects: [], notices: [], commands: [], shared };
+  const untold = untoldAgents(home, options, items);
+  if (untold) return { ...untold, changed: false, effects: [], notices: [], commands: [] };
   const done: ReturnType<typeof switchAgent>[] = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];
