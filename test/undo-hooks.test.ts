@@ -5,6 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import type { StateFile } from "../src/types.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
