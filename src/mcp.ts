@@ -8,12 +8,14 @@ import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import type { SettingsReader } from "./harness-state.ts";
+import { looksLikePath, sensitiveName } from "./doctor.ts";
 import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
+import { readPlainFile } from "./mcp-translate.ts";
 import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError, settingsRead } from "./store.ts";
-import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, tomlMcpServerDefinition } from "./toml-edit.ts";
+import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, splitTomlHeader, tomlMcpServerDefinition, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
   DuplicateStatus,
@@ -35,7 +37,12 @@ export const RAW_MCP_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_STASH_FILE_BYTES = 8 * 1024 * 1024;
 
 const SENSITIVE_ARG_FLAG_RE = /^--?(?:api[-_]?key|apikey|token|access[-_]?token|auth[-_]?token|bearer|secret|client[-_]?secret|password|passwd|passphrase|auth|authorization|credential|private[-_]?key|session[-_]?key|cookie)$/i;
+const PASS_NAME_RE = /(?:^|[-_])pass$/i;
 const SENSITIVE_QUERY_KEY_RE = /(?:key|token|secret|pass|auth|sig|signature|credential|session|bearer|cookie|jwt)/i;
+
+export function isSecretSettingName(name: string): boolean {
+  return sensitiveName(name) || PASS_NAME_RE.test(name);
+}
 
 function sha256Text(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -198,12 +205,20 @@ function guardedWriteMcpFile(
   atomicWriteSettings(place, nextText, { confirm: check });
 }
 
+export function isWideOnlySensitiveFlag(flag: string): boolean {
+  return !SENSITIVE_ARG_FLAG_RE.test(flag) && flag.startsWith("-") && isSecretSettingName(flag.replace(/^--?/, ""));
+}
+
 function redactArg(arg: string, prevArg?: string): { text: string; hidden: boolean } {
-  if (prevArg && SENSITIVE_ARG_FLAG_RE.test(prevArg)) return { text: HIDDEN_VALUE, hidden: true };
+  if (prevArg && !/^--[A-Za-z]/.test(arg) && !prevArg.includes("=")) {
+    if (SENSITIVE_ARG_FLAG_RE.test(prevArg) || (isWideOnlySensitiveFlag(prevArg) && !looksLikePath(arg))) {
+      return { text: HIDDEN_VALUE, hidden: true };
+    }
+  }
   const eqAt = arg.indexOf("=");
   if (eqAt > 0) {
     const left = arg.slice(0, eqAt);
-    if (SENSITIVE_ARG_FLAG_RE.test(left) || isSensitiveEnvVar(left)) {
+    if (SENSITIVE_ARG_FLAG_RE.test(left) || isSensitiveEnvVar(left) || (left.startsWith("-") && PASS_NAME_RE.test(left.replace(/^--?/, "")))) {
       return { text: `${left}=${HIDDEN_VALUE}`, hidden: true };
     }
     if (arg.slice(eqAt + 1).includes("://")) {
@@ -1606,6 +1621,143 @@ export function assertUnambiguousMcpJson(text: string): void {
   assertJsoncEditable(text, []);
 }
 
+function assertNoDuplicateKeysRecursiveJsonc(text: string, span: { open: number; close: number }, label: string): void {
+  if (hasDuplicateKeysInObjectJsonc(text, span)) {
+    throw new PackdeckError(`${label} contains duplicate keys; refusing to read`);
+  }
+  for (const prop of listPropertiesInObjectJsonc(text, span)) {
+    if (text[prop.valueStart] === "{") {
+      assertNoDuplicateKeysRecursiveJsonc(text, { open: prop.valueStart, close: matchingBracketJsonc(text, prop.valueStart, "{", "}") }, `${label}.${prop.key}`);
+    }
+  }
+}
+
+export interface RawInstalledMcpSource {
+  id: string;
+  name: string;
+  harnesses: HarnessId[];
+  file: string;
+  opencodeStyle: boolean;
+  rawEntry: Record<string, unknown>;
+  entrySha256: string;
+}
+
+type InstalledMcpLocation =
+  | { kind: "json"; source: JsonMcpSource; serverKey: string }
+  | { kind: "toml"; harness: "codex" | "grok"; file: string; serverName: string };
+
+function lookupInstalledMcpLocation(homes: Homes, id: string): InstalledMcpLocation | null {
+  const jsonSource = jsonMcpSources(homes).find((s) => id.startsWith(`${s.idPrefix}:mcp:`));
+  if (jsonSource) {
+    return { kind: "json", source: jsonSource, serverKey: id.slice(`${jsonSource.idPrefix}:mcp:`.length) };
+  }
+  if (id.startsWith("codex:mcp:") || id.startsWith("grok:mcp:")) {
+    const isCodex = id.startsWith("codex:mcp:");
+    const harness = isCodex ? "codex" : "grok";
+    const resolved = resolveHarnessHomes(homes);
+    return {
+      kind: "toml",
+      harness,
+      file: path.join(isCodex ? resolved.codex : resolved.grok, "config.toml"),
+      serverName: id.slice(isCodex ? "codex:mcp:".length : "grok:mcp:".length),
+    };
+  }
+  return null;
+}
+
+function hasDuplicateTomlMcpKeys(text: string, serverName: string): boolean {
+  let header: string[] = [];
+  const seen = new Map<string, Set<string>>();
+  for (const statement of tomlStatements(text)) {
+    if ("header" in statement) {
+      const parts = splitTomlHeader(statement.header);
+      if (!parts) return true;
+      header = parts;
+      continue;
+    }
+    if (!statement.keys) return true;
+    const full = [...header, ...statement.keys];
+    if (full[0] !== "mcp_servers" || full[1] !== serverName) continue;
+    const parentKey = JSON.stringify(full.slice(0, -1));
+    const leaf = full[full.length - 1];
+    const bucket = seen.get(parentKey) ?? new Set<string>();
+    if (bucket.has(leaf)) return true;
+    bucket.add(leaf);
+    seen.set(parentKey, bucket);
+  }
+  return false;
+}
+
+// Reads a single installed MCP server entry directly from its plain settings file without redacting values,
+// strictly for server-side translation into src/mcp-translate.ts.
+export function readRawInstalledMcpSource(homes: Homes, id: string): RawInstalledMcpSource | null {
+  const located = lookupInstalledMcpLocation(homes, id);
+  if (!located) return null;
+  if (located.kind === "json") {
+    const { source: jsonSource, serverKey } = located;
+    const text = readPlainFile(jsonSource.filePath, MAX_SCAN_FILE_BYTES);
+    if (text === null) return null;
+    const parsed = parseJsonOrJsonc(text);
+    if (!parsed || !isRecord(parsed.value)) {
+      throw new PackdeckError(`${jsonSource.relativePath} could not be parsed as a JSON object`);
+    }
+    assertJsoncEditable(text, [jsonSource.containerKey], serverKey);
+    const entrySpan = findObjectSpanJsonc(text, [jsonSource.containerKey, serverKey]);
+    if (!entrySpan) return null;
+    assertNoDuplicateKeysRecursiveJsonc(text, entrySpan, serverKey);
+    const container = parsed.value[jsonSource.containerKey];
+    const rawEntry = isRecord(container) ? container[serverKey] : null;
+    if (!isRecord(rawEntry)) return null;
+    return {
+      id,
+      name: serverKey,
+      harnesses: jsonSource.harnesses,
+      file: jsonSource.filePath,
+      opencodeStyle: Boolean(jsonSource.opencodeStyle),
+      rawEntry,
+      entrySha256: sha256Text(JSON.stringify(sortKeysDeep(rawEntry))),
+    };
+  }
+  const { harness, file, serverName } = located;
+  const text = readPlainFile(file, MAX_SCAN_FILE_BYTES);
+  if (text === null) return null;
+  let def: ReturnType<typeof tomlMcpServerDefinition> = null;
+  try {
+    def = tomlMcpServerDefinition(text, serverName);
+  } catch {
+    throw new PackdeckError(`${harness} config.toml could not be parsed safely`);
+  }
+  if (def?.ambiguous) {
+    throw new PackdeckError(`${harness} config.toml defines "${serverName}" ambiguously (${def.ambiguousReason ?? "cannot be read safely"})`);
+  }
+  let trees: ReturnType<typeof readTomlMcpServerTrees> = null;
+  try {
+    trees = readTomlMcpServerTrees(text);
+  } catch {
+    throw new PackdeckError(`${harness} config.toml could not be parsed safely`);
+  }
+  if (!trees) throw new PackdeckError(`${harness} config.toml could not be parsed safely`);
+  const found = trees.find((item) => item.name === serverName);
+  if (!found) return null;
+  try {
+    if (hasDuplicateTomlMcpKeys(text, serverName)) {
+      throw new PackdeckError(`${harness} config.toml defines duplicate keys for "${serverName}"`);
+    }
+  } catch (error) {
+    if (error instanceof PackdeckError) throw error;
+    throw new PackdeckError(`${harness} config.toml could not be parsed safely`);
+  }
+  return {
+    id,
+    name: serverName,
+    harnesses: [harness],
+    file,
+    opencodeStyle: false,
+    rawEntry: found.values,
+    entrySha256: sha256Text(JSON.stringify(sortKeysDeep(found.values))),
+  };
+}
+
 // The translator owns a single insertion, never a reserialization of the existing settings.
 export function insertMcpJson(text: string, container: string, name: string, value: unknown): { at: number; added: string; scope: string[] } | null {
   const parsed = parseJsonOrJsonc(text);
@@ -2398,9 +2550,9 @@ export function restoreAllStashedMcpServers(
 // Resolves the single selected MCP server directly from its config file or pack without running a full inventory scan.
 export function readMcpServerSource(homes: Homes, home: string, id: string): McpSourceRead {
   let mcp: McpServerRecord | undefined;
-  const jsonSource = jsonMcpSources(homes).find((s) => id.startsWith(`${s.idPrefix}:mcp:`));
-  if (jsonSource) {
-    const serverKey = id.slice(`${jsonSource.idPrefix}:mcp:`.length);
+  const located = lookupInstalledMcpLocation(homes, id);
+  if (located?.kind === "json") {
+    const { source: jsonSource, serverKey } = located;
     const raw = safeReadText(jsonSource.filePath);
     if (raw) {
       const parsed = parseJsonOrJsonc(raw);
@@ -2423,12 +2575,8 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
       }
     }
   }
-  if (!mcp && (id.startsWith("codex:mcp:") || id.startsWith("grok:mcp:"))) {
-    const isCodex = id.startsWith("codex:mcp:");
-    const prefix = isCodex ? "codex:mcp:" : "grok:mcp:";
-    const serverName = id.slice(prefix.length);
-    const resolved = resolveHarnessHomes(homes);
-    const filePath = path.join(isCodex ? resolved.codex : resolved.grok, "config.toml");
+  if (!mcp && located?.kind === "toml") {
+    const { harness, file: filePath, serverName } = located;
     const raw = safeReadText(filePath);
     if (raw) {
       const server = parseTomlMcpServers(raw).find((s) => s.name === serverName);
@@ -2437,11 +2585,11 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
           id,
           name: server.name,
           storage: "toml-mcp-servers",
-          rootId: isCodex ? "codex" : "grok",
-          packId: isCodex ? "installed:codex" : "installed:grok",
+          rootId: harness,
+          packId: `installed:${harness}`,
           sourceFile: filePath,
           relativePath: "config.toml",
-          harnesses: [isCodex ? "codex" : "grok"],
+          harnesses: [harness],
           enabled: server.enabled !== false,
           readOnlyReason: server.canEditEnabled ? undefined : server.readOnlyReason,
         });

@@ -84,15 +84,15 @@ function isLiteralSecretValue(value: string): boolean {
   return text !== "" && !isReference(text) && !PLAIN_WORDS.test(text) && !looksLikePath(text);
 }
 
-function looksLikePath(value: string): boolean {
-  return /^(?:[~.]?[\\/]|[A-Za-z]:[\\/])/.test(value.trim());
+export function looksLikePath(value: string): boolean {
+  return /^(?:~?[\\/]|(?:\.\.?[\\/])|[A-Za-z]:[\\/])/.test(value.trim());
 }
 
-function hasTokenShape(value: string): boolean {
+export function hasTokenShape(value: string): boolean {
   return TOKEN_SHAPES.some((shape) => shape.test(value));
 }
 
-function sensitiveName(name: string): boolean {
+export function sensitiveName(name: string): boolean {
   if (NOT_A_SECRET_NAME.test(name) || NOT_A_SECRET_CAMEL.test(name)) return false;
   return SENSITIVE_NAME.test(name) || SENSITIVE_CAMEL.test(name);
 }

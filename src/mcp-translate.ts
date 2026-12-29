@@ -18,8 +18,8 @@ const JOURNAL = "translated-mcp.json";
 const SETTINGS_LIMIT = 2 * 1024 * 1024;
 const MCP_SPEC_LIMIT = 32 * 1024;
 const JOURNAL_LIMIT = 8 * 1024 * 1024;
-const SERVER_NAME = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+export const SERVER_NAME = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
+export const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const UNSAFE_TEXT = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}${}`]|%[A-Za-z_]\w*%/u;
 const SECRET_ARG = /(?:^(?:bearer\s|--?headers?(?:=|$))|\b(?:gh[pousr]_|github_pat_|sk-[a-z0-9_-]{12}|xox[baprs]-|AKIA[A-Z0-9]{16}))/i;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -77,6 +77,8 @@ function serverSpec(bytes: Buffer): Server {
     throw new PackdeckError("http needs an HTTPS URL without embedded credentials, secret parameters or fragments (HTTP is allowed only for unauthenticated loopback)");
   }
 }
+
+export const TRANSLATION_HARNESSES = ["claude", "codex", "grok", "antigravity", "opencode", "gemini-cli"] as const;
 
 type Target = { key: string; harness: string; file: string; folder: string; format: "toml" | "json" | "jsonc"; container: "mcpServers" | "mcp"; alternate?: string };
 
@@ -139,15 +141,30 @@ function nativeEntry(target: Target, spec: Server, program: string | null): Reco
 
 type Snapshot = { file: string; parent: fs.BigIntStats; stat?: fs.BigIntStats; text: string | null; sha256: string | null };
 
+function statPlainFile(file: string, limit: number, missingOk: true): { parent: fs.BigIntStats; stat: fs.BigIntStats | undefined };
+function statPlainFile(file: string, limit: number, missingOk: false): { parent: fs.BigIntStats; stat: fs.BigIntStats | undefined } | null;
+function statPlainFile(file: string, limit: number, missingOk: boolean): { parent: fs.BigIntStats; stat: fs.BigIntStats | undefined } | null {
+  const folder = path.dirname(file);
+  const parent = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
+  if (!parent && !missingOk) return null;
+  if (!parent || !parent.isDirectory() || parent.ino === 0n) throw new PackdeckError("the settings folder cannot be identified safely");
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return missingOk ? { parent, stat } : null;
+  if (!stat.isFile() || stat.nlink !== 1n || stat.ino === 0n || stat.size > limit) throw new PackdeckError("not a plain unlinked file within the size limit");
+  return { parent, stat };
+}
+
 function read(file: string, limit: number): Snapshot {
   checkWriteRoute(file);
-  const folder = path.dirname(file);
-  const parent = fs.lstatSync(folder, { bigint: true });
-  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!parent.isDirectory() || parent.ino === 0n) throw new PackdeckError("the settings folder cannot be identified safely");
+  const { parent, stat } = statPlainFile(file, limit, true);
   if (!stat) return { file, parent, text: null, sha256: null };
-  if (!stat.isFile() || stat.nlink !== 1n || stat.ino === 0n || stat.size > limit) throw new PackdeckError("not a plain unlinked file within the size limit");
   return { file, parent, stat, ...readText(file, stat) };
+}
+
+export function readPlainFile(file: string, limit: number): string | null {
+  const checked = statPlainFile(file, limit, false);
+  if (!checked?.stat) return null;
+  return readText(file, checked.stat).text;
 }
 
 function readText(file: string, stat: fs.BigIntStats): { text: string; sha256: string } {
@@ -262,22 +279,31 @@ function programDigest(program: string): string {
   } finally { fs.closeSync(fd); }
 }
 
-function plan(bytes: Buffer, options: Options) {
+export type ReviewedProgram = { path: string; file: string; sha256: string };
+
+function reviewProgramForSpec(spec: Server, options: Options): ReviewedProgram | null {
+  if (spec.transport !== "stdio") return null;
+  const launch = reviewInstalledServerLaunch([spec.command, ...spec.args], Object.fromEntries(spec.envVars.map((key) => [key, ""])), packageRunnersAllowed(options.home));
+  if (!plainWord(launch.path) || !plainWord(launch.file)) throw new PackdeckError("the installed program path is not portable without interpolation");
+  return { ...launch, sha256: programDigest(launch.file) };
+}
+
+export function reviewTranslationProgram(bytes: Buffer, options: Options): ReviewedProgram | null {
+  return reviewProgramForSpec(serverSpec(bytes), options);
+}
+
+function plan(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[], preReviewedProgram?: ReviewedProgram | null) {
   const spec = serverSpec(bytes);
   const journal = loadJournal(options.home);
   const stashed = loadStashedMcp(options.home);
-  let program: { path: string; file: string; sha256: string } | null = null;
-  if (spec.transport === "stdio") {
-    const launch = reviewInstalledServerLaunch([spec.command, ...spec.args], Object.fromEntries(spec.envVars.map((key) => [key, ""])), packageRunnersAllowed(options.home));
-    if (!plainWord(launch.path) || !plainWord(launch.file)) throw new PackdeckError("the installed program path is not portable without interpolation");
-    program = { ...launch, sha256: programDigest(launch.file) };
-  }
+  const program = preReviewedProgram !== undefined ? preReviewedProgram : reviewProgramForSpec(spec, options);
   const changes: Array<{ target: Target; before: Snapshot; edit: Added; next: string }> = [];
   const skipped: Array<{ harness: string; reason: string }> = [];
   const found = targets(options.homes);
   const paths = new Set<string>();
   for (const target of found) {
     const { harness } = target;
+    if (onlyHarnesses && !onlyHarnesses.includes(harness)) continue;
     if (target.key === "opencode-jsonc" && !exists(target.file)) continue;
     if (target.key === "opencode-json" && exists(found.find((item) => item.key === "opencode-jsonc")!.file)) continue;
     let reason = !detected(target, options.homes) ? "not detected" : options.homes.inactiveAgents?.includes(harness) ? "paused in Packdeck" : null;
@@ -319,8 +345,8 @@ function plan(bytes: Buffer, options: Options) {
   return { journal, changes, preview: { ...shown, sha256: digest(JSON.stringify(shown)) } };
 }
 
-export function previewMcpTranslation(bytes: Buffer, options: Options) {
-  return plan(bytes, options).preview;
+export function previewMcpTranslation(bytes: Buffer, options: Options, onlyHarnesses?: readonly string[], reviewedProgram?: ReviewedProgram | null) {
+  return plan(bytes, options, onlyHarnesses, reviewedProgram).preview;
 }
 
 function publish(before: Snapshot, next: string | null, options: Options): void {
@@ -331,9 +357,9 @@ function publish(before: Snapshot, next: string | null, options: Options): void 
   else atomicWriteSettings(before.file, next, { confirm: check, checkFolder: () => checkWriteRoute(before.file), createMode: process.platform === "win32" ? undefined : 0o600 });
 }
 
-export function applyMcpTranslation(bytes: Buffer, approved: string, options: Options) {
+export function applyMcpTranslation(bytes: Buffer, approved: string, options: Options, onlyHarnesses?: readonly string[], reviewedProgram?: ReviewedProgram | null) {
   if (!SHA256.test(approved)) throw new PackdeckError("MCP translation needs approval for the preview SHA-256");
-  const { journal, changes, preview } = plan(bytes, options);
+  const { journal, changes, preview } = plan(bytes, options, onlyHarnesses, reviewedProgram);
   if (preview.sha256 !== approved) throw new PackdeckError("the MCP translation changed; preview it again before applying");
   if (changes.length === 0) throw new PackdeckError("there are no writable destinations in this MCP preview");
   return withPluginWrites(options.home, () => {

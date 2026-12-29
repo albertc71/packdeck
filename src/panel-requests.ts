@@ -624,6 +624,14 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.toggleMcpServer(id, enabled, harness, approvalHash),
     "packdeck.mcp.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }> }) =>
       engine.toggleMcpServersMany(items),
+    "packdeck.mcp.copy.preview": ({ id, targetHarness }: { id: string; targetHarness?: HarnessId }) =>
+      engine.previewMcpCopy(id, targetHarness),
+    "packdeck.mcp.copy.apply": ({ id, targetHarness, previewHash }: { id: string; targetHarness: HarnessId; previewHash: string }) => {
+      if (typeof previewHash !== "string" || !PREVIEW_HASH_RE.test(previewHash)) {
+        throw new PackdeckError("packdeck.mcp.copy.apply requires the exact 64-character previewHash returned by packdeck.mcp.copy.preview");
+      }
+      return engine.applyMcpCopy(id, targetHarness, previewHash);
+    },
     "packdeck.commands.list": ({ harness, sourceKind }: { harness?: HarnessId; sourceKind?: "installed" | "library" } = {}) =>
       engine.commands({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}) }),
     "packdeck.commands.read": ({ id }: { id: string }) => engine.readCommand(id),

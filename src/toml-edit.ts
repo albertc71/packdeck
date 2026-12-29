@@ -447,6 +447,18 @@ function keyName(spelling: string): string | null {
   }
 }
 
+export function splitTomlHeader(header: string): string[] | null {
+  const isArray = header.startsWith("[[");
+  const inner = header.slice(isArray ? 2 : 1, isArray ? -2 : -1);
+  const parts: string[] = [];
+  for (const [token] of inner.matchAll(headerKey)) {
+    const decoded = keyName(token);
+    if (decoded === null) return null;
+    parts.push(decoded);
+  }
+  return parts;
+}
+
 // A key is matched by what it names, however it is spelled, and only on a line that is not inside a multiline string.
 export function findAssignment(body: string, key: string): { start: number; end: number; indent: string; raw: string } | null {
   let lex: Lex = { quote: null, depth: 0 };

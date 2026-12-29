@@ -6948,6 +6948,231 @@ journey("turning on a clashing profile opens the preview and names the clash bef
   await idle(page);
 });
 
+// Source: PACK-1361 — Copy an installed tool server to another agent in the app, reusing src/mcp-translate.ts,
+// naming left-out values, unsupported settings, and key-like parts above the exact text, hiding absent agents,
+// showing the success toast and single-prefixed reload row, refusing stale or failed previews without showing the
+// previous agent's text, and restoring byte for byte.
+journey("copying an installed tool server previews exact text, guards secrets, refuses stale confirms, and restores byte for byte", { timeout: 180_000 + 4 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = fs.realpathSync.native(scratchRoot(t));
+  const env = scratch(root);
+  const grokSystem = path.join(root, "grok-system");
+  const geminiHome = path.join(root, ".gemini", "antigravity");
+  const geminiCliHome = path.join(root, ".gemini");
+  const opencodeHome = path.join(root, ".config", "opencode");
+  for (const dir of [grokSystem, geminiHome, geminiCliHome]) fs.mkdirSync(dir, { recursive: true });
+  env.PACKDECK_GROK_SYSTEM_DIR = grokSystem;
+  env.PACKDECK_GEMINI_HOME = geminiHome;
+  env.PACKDECK_GEMINI_CLI_HOME = geminiCliHome;
+  env.PACKDECK_OPENCODE_HOME = opencodeHome;
+
+  const secretHeader = "SENTINEL_E2E_HDR_9182";
+  const secretKey = "SENTINEL_E2E_XAPI_7364";
+  const secretEnv = "SENTINEL_E2E_ENV_5521";
+  const secretSse = "SENTINEL_E2E_SSE_3319";
+  const pathKey = "a1b2c3d4e5f67890abcd12";
+  const claudeJson = path.join(root, ".claude.json");
+  const codexToml = path.join(env.PACKDECK_CODEX_HOME!, "config.toml");
+  const grokToml = path.join(env.PACKDECK_GROK_HOME!, "config.toml");
+  const antigravityJson = path.join(geminiHome, "mcp_config.json");
+  const geminiCliSettings = path.join(geminiCliHome, "settings.json");
+
+  const initialCodex = '# Work profile\r\nmodel = "gpt-5.4"\r\n[mcp_servers.sentry]\r\nurl = "https://mcp.sentry.dev/mcp"';
+  const initialGrok = '# Work profile\n[mcp_servers.sentry]\nurl = "https://mcp.sentry.dev/mcp"\n';
+  const initialAntigravity = '{"mcpServers":{"sentry":{"serverUrl":"https://mcp.sentry.dev/mcp"}}}\n';
+  fs.writeFileSync(codexToml, initialCodex);
+  fs.writeFileSync(grokToml, initialGrok);
+  fs.writeFileSync(antigravityJson, initialAntigravity);
+  fs.writeFileSync(path.join(geminiCliHome, "GEMINI.md"), "# Workflow\n");
+
+  const initialClaudeJson = JSON.stringify({
+    hasCompletedOnboarding: true,
+    mcpServers: {
+      linear: {
+        type: "http",
+        url: "https://mcp.linear.app/mcp",
+        headers: { Authorization: "Bearer ${LINEAR_MCP_TOKEN}" },
+      },
+      mixed: {
+        type: "http",
+        url: `https://mcp.mixed.example/mcp/${pathKey}`,
+        cwd: "/workspace/mixed",
+        timeout: 30,
+        disabled: false,
+        headers: { Authorization: `Bearer ${secretHeader}`, "X-Api-Key": secretKey },
+        env: { API_TOKEN: secretEnv },
+      },
+      legacy_sse: {
+        type: "sse",
+        url: `https://events.example.test/sse?token=${secretSse}`,
+      },
+    },
+  }, null, 2) + "\n";
+  fs.writeFileSync(claudeJson, initialClaudeJson);
+
+  const digest = (file: string) => (fs.existsSync(file) ? createHash("sha256").update(fs.readFileSync(file)).digest("hex") : null);
+  const preCodexHash = digest(codexToml);
+  const preGrokHash = digest(grokToml);
+  const preAntigravityHash = digest(antigravityJson);
+
+  const app = await launch(root, env);
+  const { page } = app;
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+
+  // 1. Pick linear, confirm absent OpenCode is hidden and installed agents show state words, preview Codex, cancel writes nothing.
+  await openItem(page, page.locator('[data-mcp-id="claude-json:mcp:linear"]'));
+  await page.getByTestId("mcp-copy-open").click();
+  const dialog = page.getByTestId("mcp-copy-dialog");
+  await dialog.waitFor();
+  assert.equal(await page.getByTestId("mcp-copy-target:opencode").count(), 0, "absent agents are not offered");
+  assert.match(await page.getByTestId("mcp-copy-target:codex").innerText(), /Ready/);
+  assert.match(await page.getByTestId("mcp-copy-target:gemini-cli").innerText(), /New file/);
+  assert.match(await page.getByTestId("mcp-copy-target:antigravity").innerText(), /Unavailable/);
+
+  await page.getByTestId("mcp-copy-target:codex").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  assert.equal(await page.getByTestId("mcp-copy-file").innerText(), codexToml);
+  assert.match(await page.getByTestId("mcp-copy-env-refs").innerText(), /LINEAR_MCP_TOKEN/);
+  const previewAdded = (await page.getByTestId("mcp-copy-added").textContent()) ?? "";
+  assert.match(previewAdded, /\[mcp_servers\.linear\]/);
+  assert.match(previewAdded, /bearer_token_env_var = "LINEAR_MCP_TOKEN"/);
+
+  // Cancel writes nothing.
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(digest(codexToml), preCodexHash);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME!, "translated-mcp.json")), false);
+
+  // Reopen, inspect Antigravity (unable to read env vars), verify failed preview clears previous agent text.
+  await page.getByTestId("mcp-copy-open").click();
+  await dialog.waitFor();
+  await page.getByTestId("mcp-copy-target:antigravity").click();
+  await page.getByTestId("mcp-copy-skipped").waitFor();
+  const skippedText = await page.getByTestId("mcp-copy-skipped").innerText();
+  assert.match(skippedText, /environment variables/i);
+  assert.equal(skippedText.includes(".."), false, "skip reason must have one full stop");
+  assert.equal(await page.getByTestId("mcp-copy-values-left-out").count(), 0, "unavailable target shows no copy lists");
+  assert.equal(await page.getByTestId("mcp-copy-env-refs").count(), 0, "unavailable target shows no env refs list");
+  assert.equal(await page.getByTestId("mcp-copy-confirm").isDisabled(), true);
+
+  await page.getByTestId("mcp-copy-target:codex").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  fs.writeFileSync(claudeJson, JSON.stringify({ hasCompletedOnboarding: true, mcpServers: {} }, null, 2) + "\n");
+  await page.getByTestId("mcp-copy-target:grok").click();
+  await page.getByTestId("mcp-copy-error").waitFor();
+  assert.equal(await page.getByTestId("mcp-copy-added").count(), 0, "failed preview clears previous agent text");
+  assert.equal(await page.getByTestId("mcp-copy-refresh").count(), 1, "Refresh preview shown after any error");
+  fs.writeFileSync(claudeJson, initialClaudeJson);
+  await page.getByTestId("mcp-copy-target:codex").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+
+  // Mutate target between preview and confirm -> must refuse stale confirm without writing.
+  const staleCodex = initialCodex + "\r\n# concurrent";
+  fs.writeFileSync(codexToml, staleCodex);
+  await page.getByTestId("mcp-copy-confirm").click();
+  await page.getByTestId("mcp-copy-error").waitFor();
+  assert.match(await page.getByTestId("mcp-copy-error").innerText(), /changed since you previewed/i);
+  assert.equal(fs.readFileSync(codexToml, "utf8"), staleCodex);
+  assert.equal(fs.existsSync(path.join(env.PACKDECK_HOME!, "translated-mcp.json")), false);
+
+  // Restore exact CRLF no-trailing-newline content, refresh preview, confirm Codex copy, verify toast + single-prefixed reload row.
+  fs.writeFileSync(codexToml, initialCodex);
+  await page.getByTestId("mcp-copy-refresh").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  await page.getByTestId("mcp-copy-confirm").click();
+  await dialog.waitFor({ state: "detached" });
+  await idle(page);
+
+  await page.getByText(/Copied linear to Codex\. Restore in Settings takes it back together with everything else Packdeck changed\./).waitFor();
+  const bodyText = await page.locator("body").innerText();
+  assert.equal(bodyText.includes("Codex: Codex:"), false, "reload line must not repeat the agent name");
+  await page.locator('[data-focus-key="nav:profiles"]').click();
+  const reloadNeed = page.locator('[data-need="reload"]');
+  await reloadNeed.waitFor();
+  const reloadButton = reloadNeed.locator("button").first();
+  if ((await reloadButton.count()) > 0 && (await reloadNeed.locator('[aria-label="How to tell each agent"]').count()) === 0) {
+    await reloadButton.click();
+  }
+  const reloadList = reloadNeed.locator('[aria-label="How to tell each agent"]');
+  await reloadList.waitFor();
+  assert.match(await reloadList.innerText(), /Codex/);
+  assert.match(await reloadList.innerText(), /start a new|restart/i);
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+  await openItem(page, page.locator('[data-mcp-id="claude-json:mcp:linear"]'));
+
+  assert.ok(fs.readFileSync(codexToml, "utf8").includes(previewAdded));
+  assert.equal(digest(grokToml), preGrokHash);
+  assert.equal(digest(antigravityJson), preAntigravityHash);
+  assert.equal(fs.existsSync(geminiCliSettings), false);
+
+  // 2. Copy linear to Gemini CLI where settings.json did not exist yet (GEMINI.md present).
+  await page.getByTestId("mcp-copy-open").click();
+  await dialog.waitFor();
+  await page.getByTestId("mcp-copy-target:gemini-cli").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  assert.equal(await page.getByTestId("mcp-copy-file").innerText(), geminiCliSettings);
+  await page.getByTestId("mcp-copy-confirm").click();
+  await dialog.waitFor({ state: "detached" });
+  await idle(page);
+  assert.equal(fs.existsSync(geminiCliSettings), true);
+
+  // 3. Mixed server: names key-like path part, left-out values, and unsupported settings ABOVE exact text without leaking values.
+  await closeInspector(page);
+  await openItem(page, page.locator('[data-mcp-id="claude-json:mcp:mixed"]'));
+  await page.getByTestId("mcp-copy-open").click();
+  await dialog.waitFor();
+  await page.getByTestId("mcp-copy-target:grok").click();
+  await page.getByTestId("mcp-copy-added").waitFor();
+  const mixedText = await dialog.innerText();
+  for (const secret of [secretHeader, secretKey, secretEnv]) assert.equal(mixedText.includes(secret), false);
+  for (const key of ["Address path part 2", "headers.Authorization", "headers.X-Api-Key", "env.API_TOKEN", "cwd", "timeout", "disabled"]) {
+    assert.ok(mixedText.includes(key), `expected ${key} named in dialog`);
+  }
+  assert.equal(mixedText.includes("Not read, shown, or copied"), false, "must not claim values were not read");
+  assert.ok(mixedText.includes("Not shown or copied"));
+  const asWrittenText = await page.getByTestId("mcp-copy-as-written").innerText();
+  assert.equal(asWrittenText.includes("Looks like a key and will be copied as written"), false, "must not repeat key warning per row");
+  const orderOk = await page.evaluate(() => {
+    const asWritten = document.querySelector('[data-testid="mcp-copy-as-written"]');
+    const leftOut = document.querySelector('[data-testid="mcp-copy-values-left-out"]');
+    const unsupported = document.querySelector('[data-testid="mcp-copy-unsupported"]');
+    const added = document.querySelector('[data-testid="mcp-copy-added"]');
+    return Boolean(asWritten && leftOut && unsupported && added &&
+      (asWritten.compareDocumentPosition(added) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+      (leftOut.compareDocumentPosition(added) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+      (unsupported.compareDocumentPosition(added) & Node.DOCUMENT_POSITION_FOLLOWING));
+  });
+  assert.equal(orderOk, true, "warnings and left-out lists must appear before exact text");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
+
+  // 4. Legacy event-stream server: refused in plain words without leaking URL secret sentinel.
+  await closeInspector(page);
+  await openItem(page, page.locator('[data-mcp-id="claude-json:mcp:legacy_sse"]'));
+  await page.getByTestId("mcp-copy-open").click();
+  await dialog.waitFor();
+  await page.getByTestId("mcp-copy-refusal").waitFor();
+  const sseText = await dialog.innerText();
+  assert.match(sseText, /Legacy event-stream/i);
+  assert.equal(sseText.includes(secretSse), false);
+  assert.equal(await page.getByTestId("mcp-copy-values-left-out").count(), 0, "refused server shows no copy lists");
+  assert.equal(await page.getByTestId("mcp-copy-unsupported").count(), 0, "refused server shows no unsupported list");
+  assert.equal(await page.getByTestId("mcp-copy-confirm").isDisabled(), true);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog.waitFor({ state: "detached" });
+
+  // 5. Restore from Settings: Codex returns to exact CRLF bytes without trailing newline, Gemini CLI file removed.
+  await page.locator('[data-focus-key="nav:settings"]').click();
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  await idle(page);
+  assert.equal(digest(codexToml), preCodexHash);
+  assert.equal(fs.existsSync(geminiCliSettings), false);
+  const journal = JSON.parse(fs.readFileSync(path.join(env.PACKDECK_HOME!, "translated-mcp.json"), "utf8"));
+  assert.equal(journal.entries.length, 0);
+});
+
 // Stays last: journey() refuses any journey declared after this reads its list.
 independentRead = true;
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {

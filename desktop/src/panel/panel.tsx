@@ -60,6 +60,7 @@ const Settings = onFirstOpen(() => import("./settings").then((m) => m.Settings))
 const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null })
 const DraftFiles = onFirstOpen(() => import("./draft-files").then((m) => m.DraftFiles), { reader: null })
 const TerminalLaunchDialog = onFirstOpen(() => import("./terminal-launch-dialog").then((m) => m.TerminalLaunchDialog), { terminalTarget: null })
+const McpCopyDialog = onFirstOpen(() => import("./mcp-copy-dialog").then((m) => m.McpCopyDialog), { copyMcpTarget: null })
 const AskDock = onFirstOpen(() => import("./ask-packdeck").then((m) => m.AskDock), { askDock: false })
 // Memoized: the results tell the dialog which one is highlighted, and drawing that must not rank them all again.
 const PaletteResults = React.memo(onFirstOpen(() => import("./command-palette").then((m) => m.PaletteResults), { paletteOpen: false }))
@@ -123,8 +124,8 @@ function CommandPalette() {
   React.useEffect(() => {
     if (!on) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff || state.terminalTarget) return
-      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.paletteOpen && !state.terminalTarget) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff || state.terminalTarget || state.copyMcpTarget) return
+      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.paletteOpen && !state.terminalTarget && !state.copyMcpTarget) {
         const search = document.querySelector<HTMLInputElement>("#skills-search")
         if (search) {
           event.preventDefault()
@@ -139,7 +140,7 @@ function CommandPalette() {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [set, state.view, state.confirmOff, state.paletteOpen, state.terminalTarget, on])
+  }, [set, state.view, state.confirmOff, state.paletteOpen, state.terminalTarget, state.copyMcpTarget, on])
 
   return state.paletteOpen && on ? <PaletteDialog /> : null
 }
@@ -259,6 +260,7 @@ function Panel() {
           {state.data && state.reader && !draft ? <ItemPanel><Reader /></ItemPanel> : docked && state.data ? <AskDock /> : null}
         </div>
         {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
+        {state.copyMcpTarget ? <McpCopyDialog target={state.copyMcpTarget} /> : null}
         <CommandPalette />
         {state.addOpen ? <Dialog open onOpenChange={(open) => { if (!open && !acting(state)) set({ addOpen: false, addThread: "" }) }}>
           <DialogContent className="flex max-h-[90vh] max-w-[760px] flex-col overflow-auto">
