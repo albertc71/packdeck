@@ -3567,6 +3567,22 @@ function scanPublishedPluginForHarness(
   return items;
 }
 
+function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean): string {
+  const what = `${pub.kind} ${pub.name}`;
+  if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} ${writtenAgain ? "declares" : "still declares"} ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; ${writtenAgain ? "Packdeck leaves both in place" : "run packdeck dedupe --fix to regenerate"}`;
+  if (twin.sourceKind === "root") {
+    if (writtenAgain && harness !== "antigravity") return `${installedInCodex ? `The copy of ${pub.slug} installed in Codex` : `Published plugin ${pub.slug}`} carries ${what}, which ${harness} also loads from ${twin.root}; Packdeck leaves both in place`;
+    if (installedInCodex) return `The copy of ${pub.slug} installed in Codex still carries ${what} while Codex also loads it from ${twin.root}; run packdeck dedupe --fix to install the plugin again`;
+    return harness === "antigravity"
+      ? `The copy of ${pub.slug} installed in Antigravity still carries ${what} while Antigravity also loads it from ${twin.root}; Packdeck leaves that copy in place`
+      : `Published plugin ${pub.slug} still carries ${what} for ${harness} while ${harness} also loads it from ${twin.root}; run packdeck dedupe --fix to regenerate`;
+  }
+  if (harness === "antigravity") return `The copy of ${pub.slug} installed in Antigravity carries ${what}, which Antigravity also loads from ${twin.root}; Packdeck leaves both in place`;
+  return twin.slug === pub.slug
+    ? `Published plugin ${pub.slug} carries ${what} twice for ${harness}; run packdeck dedupe --fix to regenerate`
+    : `Profile ${pub.profileName ?? pub.slug} emits the same ${what} as profile ${twin.profileName ?? twin.slug} for ${harness}`;
+}
+
 // The closed folder that made a read of a plugin fail, or undefined when the error has another cause.
 function closedAround(error: unknown): ClosedFolder | undefined {
   const { path: at } = error as NodeJS.ErrnoException;
@@ -3589,22 +3605,6 @@ export function assertPluginsOpen(home: string, registered: Homes): void {
       if (closed) throw cannotCheckPlugins(harness, closed, outcome);
     }
   }
-}
-
-function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean): string {
-  const what = `${pub.kind} ${pub.name}`;
-  if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} ${writtenAgain ? "declares" : "still declares"} ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; ${writtenAgain ? "Packdeck leaves both in place" : "run packdeck dedupe --fix to regenerate"}`;
-  if (twin.sourceKind === "root") {
-    if (writtenAgain && harness !== "antigravity") return `${installedInCodex ? `The copy of ${pub.slug} installed in Codex` : `Published plugin ${pub.slug}`} carries ${what}, which ${harness} also loads from ${twin.root}; Packdeck leaves both in place`;
-    if (installedInCodex) return `The copy of ${pub.slug} installed in Codex still carries ${what} while Codex also loads it from ${twin.root}; run packdeck dedupe --fix to install the plugin again`;
-    return harness === "antigravity"
-      ? `The copy of ${pub.slug} installed in Antigravity still carries ${what} while Antigravity also loads it from ${twin.root}; Packdeck leaves that copy in place`
-      : `Published plugin ${pub.slug} still carries ${what} for ${harness} while ${harness} also loads it from ${twin.root}; run packdeck dedupe --fix to regenerate`;
-  }
-  if (harness === "antigravity") return `The copy of ${pub.slug} installed in Antigravity carries ${what}, which Antigravity also loads from ${twin.root}; Packdeck leaves both in place`;
-  return twin.slug === pub.slug
-    ? `Published plugin ${pub.slug} carries ${what} twice for ${harness}; run packdeck dedupe --fix to regenerate`
-    : `Profile ${pub.profileName ?? pub.slug} emits the same ${what} as profile ${twin.profileName ?? twin.slug} for ${harness}`;
 }
 
 export function runDedupeCheck(
