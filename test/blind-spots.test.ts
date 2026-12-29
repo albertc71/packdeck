@@ -247,6 +247,10 @@ function profileFixture(t: test.TestContext) {
   // This one is switched off for Codex below, which leaves its name to the command there.
   writeSkill(path.join(pack, "skills", "audit"), "audit", "Audit dependencies");
   command(path.join(pack, "commands", "audit.md"), "Audit the release");
+  // This one is off for Antigravity, so its command is a skill there and nothing in Codex.
+  fs.mkdirSync(homes.gemini);
+  writeSkill(path.join(pack, "skills", "tag"), "tag", "Pick a version");
+  command(path.join(pack, "commands", "tag.md"), "Tag the release");
   command(path.join(pack, "commands", "ops", "verify.md"), "Check the published manifest");
   command(path.join(other, "commands", "tidy.md"), "Tidy the release branch");
   command(path.join(other, "commands", "unpicked.md"), "Not in the profile");
@@ -254,7 +258,7 @@ function profileFixture(t: test.TestContext) {
   writeSkill(path.join(homes.codex, "skills", "notes"), "notes", "Keep notes");
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [tmp], registerWithCli: false });
   const [whole, partial] = [pack, other].map((folder) => engine.add(folder, []).id);
-  engine.skillSwitchMany([{ packId: whole, name: "audit", harness: "codex", enabled: false }]);
+  engine.skillSwitchMany([{ packId: whole, name: "audit", harness: "codex", enabled: false }, { packId: whole, name: "tag", harness: "antigravity", enabled: false }]);
   engine.createProfile("Release");
   engine.addToProfile("Release", whole);
   engine.addToProfile("Release", partial, undefined, undefined, { kind: "command", memberName: "tidy" });
@@ -279,6 +283,7 @@ test("blind-spots counts a profile's skills and commands under the names and pat
     ["pd-release:changelog", cached("skills", "changelog", "SKILL.md"), "Draft release notes".length],
     ["pd-release:review", cached("codex-skills", "review", "SKILL.md"), "Review changes".length],
     ["pd-release:audit", cached("codex-skills", "audit", "SKILL.md"), "Audit the release".length],
+    ["pd-release:tag", cached("codex-skills", "tag", "SKILL.md"), "Pick a version".length],
     ["pd-release:ops-verify", cached("command-skills", "ops-verify", "SKILL.md"), "Check the published manifest".length],
     ["pd-release:tidy", cached("command-skills", "tidy", "SKILL.md"), "Tidy the release branch".length],
     ["pd-release:ship", cached("command-skills", "ship", "SKILL.md"), "Ship the release".length],
@@ -315,10 +320,15 @@ test("blind-spots names the commands it could not read for Codex, and only for a
   const record = path.join(generated, ".packdeck-commands.json");
   const list = fs.readFileSync(record);
   const cache = path.dirname(cached());
-  const names = () => codex().audit.warnings.map((warning) => warning.path);
+  const names = () => codex().audit.warnings.map((warning) => {
+    assert.ok(!warning.message.includes(warning.path!), `the report prints the path once: ${warning.message}`);
+    return warning.path;
+  });
   assert.deepEqual(names(), []);
 
-  for (const damaged of ["{", "{}", JSON.stringify({ commands: [{ id: "x", file: "../x", sha256: "" }] })]) {
+  const row = { id: "x", file: "commands/x.md", sha256: "0".repeat(64), skillSha256: "0".repeat(64) };
+  const misplaced = ["command-skills", "codex-skills/x", "skills/x/SKILL.md", "command-skills/x/y/SKILL.md", ""].map((skillFile) => ({ ...row, skillFile }));
+  for (const damaged of ["{", "{}", ...[{ ...row, file: "../x" }, ...misplaced].map((item) => JSON.stringify({ commands: [item] }))]) {
     fs.writeFileSync(record, damaged);
     assert.deepEqual(names(), [record], damaged);
   }
@@ -346,8 +356,20 @@ test("blind-spots names the commands it could not read for Codex, and only for a
     }
   }
 
-  // This profile holds only a copy for Codex of a skill Claude Code has, and no command.
   engine.off("Release");
+  // Here the skill that is switched off for Codex leaves its command a skill in the folder for Codex alone.
+  engine.createProfile("Audit");
+  engine.addToProfile("Audit", whole, "audit");
+  engine.addToProfile("Audit", whole, undefined, undefined, { kind: "command", memberName: "audit" });
+  engine.on("Audit");
+  const audit = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-audit");
+  assert.deepEqual([names(), ["codex-skills", "command-skills"].map((folder) => fs.existsSync(path.join(audit, folder)))], [[], [true, false]]);
+  assert.ok(codex().listing.largest.some(({ skill }) => skill === "pd-audit:audit"));
+  fs.rmSync(path.join(audit, ".packdeck-commands.json"));
+  assert.deepEqual(names(), [path.join(audit, ".packdeck-commands.json")]);
+  engine.off("Audit");
+
+  // This profile holds only a copy for Codex of a skill Claude Code has, and no command.
   engine.createProfile("Skills");
   engine.addToProfile("Skills", whole, "review");
   engine.on("Skills");

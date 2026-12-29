@@ -233,6 +233,8 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], hom
 
 const MAX_COMMANDS_RECORD_BYTES = 8 * 1024 * 1024;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+// Every place a published command's skill can have, which says by its folder which agents load it.
+const COMMAND_SKILL_FILE_RE = /^(?:command|codex|antigravity)-skills\/[^/]+\/SKILL\.md$/;
 
 interface EmittedCommandRecord {
   id: string;
@@ -329,7 +331,7 @@ function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loa
         const hasSkillSha = rec.skillSha256 !== undefined;
         const skillValid =
           (!hasSkillFile && !hasSkillSha) ||
-          (isSafeRelativeCommandPath(rec.skillFile) && typeof rec.skillSha256 === "string" && SHA256_HEX_RE.test(rec.skillSha256));
+          (isSafeRelativeCommandPath(rec.skillFile) && COMMAND_SKILL_FILE_RE.test(rec.skillFile) && typeof rec.skillSha256 === "string" && SHA256_HEX_RE.test(rec.skillSha256));
         if (!skillValid) {
           hadInvalidRow = true;
         }
@@ -372,13 +374,13 @@ export function codexCommandSkills(homes: Homes, home: string, unread: LoadoutWa
     const slug = pluginSlug(profileName);
     const pluginDir = path.join(home, "generated", "marketplace", "plugins", slug);
     const record = path.join(pluginDir, COMMANDS_RECORD);
-    // The index also doubts a profile that published no command at all, which has neither of these.
-    if (index.unavailable.has(profileName) && [record, path.join(pluginDir, "command-skills")].some(mayExist)) {
+    // The index also doubts a profile that published no command at all, which has none of these.
+    if (index.unavailable.has(profileName) && [record, path.join(pluginDir, "commands"), path.join(pluginDir, "command-skills")].some(mayExist)) {
       unread.push({ path: record, scope: "library", message: `Could not read which commands the profile ${profileName} published, so commands may be missing from Codex's total` });
     }
     for (const { skillFile } of index.byProfile.get(profileName) ?? []) {
-      const [folder, name] = skillFile?.split("/") ?? [];
-      if (!skillFile || (folder !== "command-skills" && folder !== "codex-skills")) continue;
+      if (!skillFile || skillFile.startsWith("antigravity-skills/")) continue;
+      const name = skillFile.split("/")[1];
       add("library", path.join(pluginDir, skillFile), pluginDir, {
         name: codexPluginSkillName(profileName, name),
         sourceLabel: `profile:${profileName} (command)`,
@@ -387,7 +389,8 @@ export function codexCommandSkills(homes: Homes, home: string, unread: LoadoutWa
     }
     const warnings: DedupeWarning[] = [];
     const copy = codexCopy(homes.codex, slug, warnings);
-    unread.push(...warnings.map(({ path: at, message }) => ({ path: at, scope: "user" as const, message })));
+    // The message opens with the path, which whoever prints a warning puts before it.
+    unread.push(...warnings.map(({ path: at, message }) => ({ path: at, scope: "user" as const, message: message.replace(`${at} `, "") })));
     if (copy === undefined) continue;
     const made = path.join(copy, ".codex-plugin", "migrated-command-skills");
     const unopened = (folder: string, error: NodeJS.ErrnoException) => {
