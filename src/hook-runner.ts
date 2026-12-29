@@ -1617,13 +1617,15 @@ function resolvePreviewInternal(
   }
 
   const hookTimeout = hook.timeout ?? (typeof part?.entry.timeout === "number" ? part.entry.timeout : undefined);
+  const timeoutOverride = readSessionEndTimeoutOverride(homes, dialect, event, baseEnv);
+  if (timeoutOverride.warning) warnings.push(timeoutOverride.warning);
   const timeoutContext = {
     dialect,
     event,
     kind: hook.kind,
     agentHook: Boolean(hook.kind === "command" && hook.prompt),
     sourceKind: hook.sourceKind,
-    userSessionEndTimeoutMs: readSessionEndTimeoutOverride(homes, dialect, event, baseEnv),
+    userSessionEndTimeoutMs: timeoutOverride.ms,
   };
   const timeoutResolved = resolveTimeoutMs(hookTimeout, { ...options, ...timeoutContext });
   const baseTimeoutResolved = resolveTimeoutMs(hookTimeout, timeoutContext);
