@@ -454,7 +454,6 @@ test("every event Test Run offers is one its agent documents, and a Copilot stop
   assert.deepEqual([event, verdict.blocksAction, verdict.blockNote], ["PreSkillShellCommand", true, undefined]);
 });
 
-// Permission-request hooks: allow, Claude rewrite vs Codex invalid-json on updatedInput, malformed behavior, and CLI flow.
 test("permission request hooks handle allow, Claude rewrite vs Codex invalid-json on updatedInput, malformed behavior, and CLI end-to-end denials and saved guardrails", (t) => {
   for (const [dialect, event, stdout] of [
     ["claude", "PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } })],
@@ -544,6 +543,78 @@ test("permission request hooks handle allow, Claude rewrite vs Codex invalid-jso
     const v = parseHookVerdict({ dialect, event, exitCode: 0, stdout: JSON.stringify(payload), stderr: "" });
     assert.equal(v.kind, "invalid-json", `${dialect} ${event} ${JSON.stringify(payload)}`);
   }
+
+  // Codex rejects hookSpecificOutput.decision on events other than PermissionRequest (deny_unknown_fields), blocking when fail-closed.
+  for (const event of ["PreToolUse", "Stop", "UserPromptSubmit"] as const) {
+    for (const hookEventName of [event, "PermissionRequest"]) {
+      const stdout = JSON.stringify({ hookSpecificOutput: { hookEventName, decision: { behavior: "allow" } } });
+      const openV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout, stderr: "" });
+      assert.equal(openV.kind, "invalid-json", `codex ${event} (${hookEventName}) decision allow fail-open`);
+      assert.equal(openV.blocksAction, false, `codex ${event} (${hookEventName}) decision allow fail-open`);
+      const closedV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout, stderr: "", failClosed: true });
+      assert.equal(closedV.kind, "invalid-json", `codex ${event} (${hookEventName}) decision allow fail-closed`);
+      assert.equal(closedV.blocksAction, true, `codex ${event} (${hookEventName}) decision allow fail-closed`);
+    }
+  }
+
+  // Claude Code and Codex both require hookEventName: "PermissionRequest" on hookSpecificOutput before honoring an allow or rewrite.
+  for (const [dialect, payload] of [
+    ["claude", { hookSpecificOutput: { decision: { behavior: "allow" } } }],
+    ["claude", { hookSpecificOutput: { hookEventName: "PreToolUse", decision: { behavior: "allow" } } }],
+    ["claude", { hookSpecificOutput: { decision: { behavior: "allow", updatedInput: { command: "npm run lint" } } } }],
+    ["codex", { hookSpecificOutput: { decision: { behavior: "allow" } } }],
+    ["codex", { hookSpecificOutput: { hookEventName: "PreToolUse", decision: { behavior: "allow" } } }],
+  ] as const) {
+    const stdout = JSON.stringify(payload);
+    const openV = parseHookVerdict({ dialect, event: "PermissionRequest", exitCode: 0, stdout, stderr: "" });
+    assert.equal(openV.kind, "invalid-json", `${dialect} allow without hookEventName fail-open`);
+    assert.equal(openV.blocksAction, false);
+    assert.match(openV.parseError ?? "", /hookEventName/);
+    const closedV = parseHookVerdict({ dialect, event: "PermissionRequest", exitCode: 0, stdout, stderr: "", failClosed: true });
+    assert.equal(closedV.kind, "invalid-json", `${dialect} allow without hookEventName fail-closed`);
+    assert.equal(closedV.blocksAction, true);
+  }
+
+  // On non-permissionRequest Copilot events, unsupported behavior/message fields do not override documented decisions or reasons.
+  const copilotStop = parseHookVerdict({
+    dialect: "copilot",
+    event: "agentStop",
+    exitCode: 0,
+    stdout: JSON.stringify({ decision: "block", reason: "Run the tests first.", message: "Unrelated message." }),
+    stderr: "",
+  });
+  assert.deepEqual({ kind: copilotStop.kind, blocksAction: copilotStop.blocksAction, reason: copilotStop.reason }, {
+    kind: "deny",
+    blocksAction: true,
+    reason: "Run the tests first.",
+  });
+  for (const [event, payload] of [
+    ["preToolUse", { behavior: "stop" }],
+    ["preToolUse", { behavior: 123 }],
+    ["agentStop", { behavior: "stop" }],
+    ["preToolUse", { permissionDecision: "allow", behavior: "deny" }],
+  ] as const) {
+    const v = parseHookVerdict({ dialect: "copilot", event, exitCode: 0, stdout: JSON.stringify(payload), stderr: "" });
+    assert.equal(v.kind, "allow", `copilot ${event} ${JSON.stringify(payload)}`);
+  }
+  const copilotPreAsk = parseHookVerdict({
+    dialect: "copilot",
+    event: "preToolUse",
+    exitCode: 0,
+    stdout: JSON.stringify({ permissionDecision: "ask", behavior: "deny" }),
+    stderr: "",
+  });
+  assert.equal(copilotPreAsk.kind, "ask");
+  assert.equal(copilotPreAsk.blocksAction, false);
+  const copilotPreRewrite = parseHookVerdict({
+    dialect: "copilot",
+    event: "preToolUse",
+    exitCode: 0,
+    stdout: JSON.stringify({ modifiedArgs: { command: "ls" }, behavior: "deny" }),
+    stderr: "",
+  });
+  assert.equal(copilotPreRewrite.kind, "rewrite");
+  assert.deepEqual(copilotPreRewrite.updatedInput, { command: "ls" });
 
   const root = scratchFolder(t, "packdeck-perm-cli-");
   const homes = { ...defaultHomes(root), grokSystem: path.join(root, "etc-grok") };

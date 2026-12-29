@@ -71,8 +71,6 @@ test("Test Run says that a hook cannot block Codex Interrupt, also beside a save
   assert.deepEqual(await testRun("PreToolUse"), { badge: "Deny · blocks action", cannotBlock: undefined });
 });
 
-// Permission-request denials across Claude Code, Codex, and Copilot must show as blocking in Test Run and Saved guardrails,
-// while Codex updatedInput fails as Invalid JSON instead of rewriting.
 test("Test Run reads documented PermissionRequest denials as blocking across Claude Code, Codex, and Copilot and handles updatedInput and Saved guardrails", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
