@@ -21,6 +21,7 @@ import {
   antigravityPluginEnabled,
   antigravityRuns,
   canonicalHookIdentity,
+  codexRuns,
   comparableMatcher,
   enabledAntigravityGroup,
   grokPolicyFiles,
@@ -1999,9 +2000,10 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   // A yes alone runs nothing, and a still-active copy runs the pack's current hook only while that loaded copy still holds it.
   // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
   const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
-  // Antigravity ignores a settings hook whose event name it does not take, though the hook's own switch says on.
+  // Antigravity and Codex ignore a settings hook whose event name they do not take, though the hook's own switch says on.
+  const takes: Partial<Record<HarnessId, (event: string) => boolean>> = { antigravity: antigravityRuns, codex: codexRuns };
   const readIn = (hook: HookRecord) =>
-    hook.states.filter((s) => s.harness !== "antigravity" || isHookFile(hook) || parts.has(hook.id) || antigravityRuns(hook.rawEvent ?? hook.event));
+    hook.states.filter((s) => isHookFile(hook) || parts.has(hook.id) || takes[s.harness]?.(hook.rawEvent ?? hook.event) !== false);
   const runsIn = (hook: HookRecord) =>
     readIn(hook).filter((s) => {
       if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
