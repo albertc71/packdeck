@@ -168,6 +168,27 @@ test("a pack pinned by its commit alone is not given back for another version", 
   }
 });
 
+// Intent: packdeck add dir/my#folder adds that folder when it exists, as dir/plain and ./dir/my#folder already do.
+test("packdeck add reads a relative folder as that folder when its name also reads as a GitHub link", async (t) => {
+  const { root, library } = await repository(t);
+  const before = process.cwd();
+  process.chdir(root);
+  // Restored here, not in t.after: Windows cannot remove the scratch folder while the process is in it.
+  try {
+    for (const typed of [`${packId}#v1.2`, `${packId}.git`]) {
+      const skill = path.join(root, typed, "release-notes");
+      fs.mkdirSync(skill, { recursive: true });
+      fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: release-notes\ndescription: Write the notes for a tagged release.\n---\n\nList what changed for people first.\n");
+      const pack = library().engine.add(typed);
+      assert.equal(pack.source, path.join(root, typed));
+      assert.equal(pack.commit, null);
+      assert.deepEqual(pack.skills.map(({ name }) => name), ["release-notes"]);
+    }
+  } finally {
+    process.chdir(before);
+  }
+});
+
 test("packdeck add names an ignored # part on standard error and keeps its JSON as it was", async (t) => {
   const { root, env, library } = await repository(t);
   const run = (link: string) => {
