@@ -2168,14 +2168,12 @@ test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.
   }
   assert.equal(checked, 14 * 7);
 
-  // Codex 0.180.0 ignores a command beside a hooks array and parses no hooks when hooks is not an array.
+  // Codex 0.180.0 ignores a command beside a hooks array, and refuses the whole file when hooks is null, loading nothing from it.
   write(codex, JSON.stringify({
     hooks: {
       PreToolUse: [
         { command: "echo empty-arr", hooks: [] },
         { command: "echo empty-arr", hooks: [] },
-        { command: "echo null-hooks", hooks: null },
-        { command: "echo null-hooks", hooks: null },
         { command: "echo extra-group", hooks: [{ type: "command", command: "echo inner-only" }] },
         { command: "echo extra-group", hooks: [{ type: "command", command: "echo inner-only" }] },
       ],
@@ -2188,6 +2186,18 @@ test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.
     edgeRows.filter(({ duplicateStatus }) => duplicateStatus.status !== "unique").map(({ command, duplicateStatus: { harnesses } }) => `${command}:${harnesses}`),
     ["echo inner-only:codex", "echo inner-only:codex"],
   );
+
+  // Kept in a file of its own with no groups: Codex refuses any hooks.json containing hooks: null as a whole.
+  write(codex, JSON.stringify({
+    hooks: {
+      PreToolUse: [
+        { command: "echo null-hooks", hooks: null },
+        { command: "echo null-hooks", hooks: null },
+      ],
+    },
+  }));
+  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook"), [], "dedupe: hooks: null file alone");
+  assert.deepEqual(list("installed").map(({ duplicateStatus: { status } }) => status), ["unique", "unique"], "Hooks list: hooks: null file alone");
   fs.rmSync(codex);
 
   write(claude, JSON.stringify({ hooks: { PreToolUse: [flat("echo claude-flat"), flat("echo claude-flat")] } }));
@@ -2212,26 +2222,25 @@ test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.
 // (neither omitted nor put on standby), and neither hook should be marked as a duplicate for Codex.
 // Rule: a profile's Codex plugin leaves out an approved pack hook (and the Hooks list marks it for Codex) exactly when
 // Codex's hooks.json holds the same hook inside a group with its own hooks list on a Codex event.
-test("bounded check: the Codex plugin leaves out a pack's hook only when Codex's hooks.json holds it inside a group, and keeps it plainly beside a flat entry (14 events, 6 shapes, after-switch, direct script, and Claude Code control)", (t) => {
+test("bounded check: the Codex plugin leaves out a pack's hook only when Codex's hooks.json holds it inside a group, and keeps it plainly beside a flat entry (14 events, 5 shapes plus separate null-hooks file, after-switch, direct script, and Claude Code control)", (t) => {
   const events = [...codexSupported];
   assert.equal(events.length, 14);
   const shapes: Array<{ name: string; matcher?: string; entries: (command: string) => unknown[]; omitted: boolean }> = [
     { name: "flat", entries: (command) => [{ type: "command", command }], omitted: false },
     { name: "flat with matcher", matcher: "Bash", entries: (command) => [{ matcher: "Bash", type: "command", command }], omitted: false },
     { name: "flat without type", entries: (command) => [{ command }], omitted: false },
-    { name: "flat with hooks null", entries: (command) => [{ type: "command", command, hooks: null }], omitted: false },
     { name: "grouped", entries: (command) => [{ hooks: [{ type: "command", command }] }], omitted: true },
     { name: "flat plus grouped", entries: (command) => [{ type: "command", command }, { hooks: [{ type: "command", command }] }], omitted: true },
   ];
 
-  const { homes, plugin, panel, add, allowAll, profileOn, held, list, reported } = open(t);
+  const { homes, plugin, add, allowAll, profileOn, list, reported } = open(t);
   const items = events.flatMap((event, ei) => shapes.map((shape, si) => ({
     event,
     shape,
     word: `shape-${ei}-${si}.`,
     command: `echo shape-${ei}-${si}.`,
   })));
-  assert.equal(items.length, 14 * 6);
+  assert.equal(items.length, 14 * 5);
 
   const codexHooksObj: Record<string, unknown[]> = {};
   for (const { event, shape, command } of items) {
@@ -2264,6 +2273,25 @@ test("bounded check: the Codex plugin leaves out a pack's hook only when Codex's
     }
   }
   assert.deepEqual(reported(), [], "no active duplicates when profile switched on beside flat and grouped Codex hooks");
+
+  // Kept in a hooks.json of its own with no groups: Codex refuses any file containing hooks: null as a whole.
+  const nullHome = open(t);
+  write(path.join(nullHome.homes.codex, "hooks.json"), JSON.stringify({
+    hooks: Object.fromEntries(events.map((event, idx) => [event, [{ type: "command", command: `echo null-${idx}.`, hooks: null }]])),
+  }));
+  nullHome.add("guard", events.map((event, idx) => ({ event, command: `echo null-${idx}.` })));
+  nullHome.allowAll();
+  nullHome.profileOn();
+  const nullPlugin = fs.readFileSync(path.join(nullHome.plugin, "hooks", "codex-hooks.json"), "utf8");
+  for (const [idx, event] of events.entries()) {
+    assert.ok(nullPlugin.includes(` null-${idx}.`), `pack hook reaches codex-hooks.json beside hooks: null (${event})`);
+  }
+  assert.deepEqual(nullHome.reported(), [], "no active duplicates beside hooks: null file");
+  assert.deepEqual(
+    [...new Set([...nullHome.list("library"), ...nullHome.list("installed")].map((row) => row.duplicateStatus.status))],
+    ["unique"],
+    "Hooks list stays unique beside hooks: null file",
+  );
 
   const afterHome = open(t);
   afterHome.add("guard", [{ event: "PreToolUse", command: "echo after-flat" }]);

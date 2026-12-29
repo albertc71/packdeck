@@ -1704,13 +1704,9 @@ export function codexRuns(event: string, flatEntry = false): boolean {
   return !flatEntry && CODEX_EVENTS.has(event);
 }
 
-function runHooks(group: object, runs: (event: string) => boolean, groupedOnly = false): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(group).filter(([event]) => runs(event)).map(([event, value]) => [
-    event,
-    groupedOnly && Array.isArray(value)
-      ? value.filter((entry) => !!entry && typeof entry === "object" && !Array.isArray(entry) && Array.isArray((entry as Record<string, unknown>).hooks))
-      : value,
-  ]));
+function runHooks(group: object, runs: (event: string, flat?: boolean) => boolean): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(group).flatMap(([event, value]) =>
+    !runs(event) ? [] : [[event, Array.isArray(value) ? value.filter((entry) => runs(event, !Array.isArray((entry as { hooks?: unknown } | null)?.hooks))) : value]]));
 }
 
 // agy plugin validate 1.6.4 reads a hooks.json with a $schema only as an Agent Plugins file whose plugin.json declares
@@ -2556,7 +2552,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
 
   const codexHooks = path.join(homes.codex, "hooks.json");
   const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope);
-  if (codexParsed) extractHooksFromObject({ hooks: runHooks(Object(codexParsed.hooks), codexRuns, true) }, "codex", codexHooks, items, homes.codex, hookHome);
+  if (codexParsed) extractHooksFromObject({ hooks: runHooks(Object(codexParsed.hooks), codexRuns) }, "codex", codexHooks, items, homes.codex, hookHome);
 
   const geminiHooks = path.join(homes.gemini, "hooks.json");
   const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity", homeScope);
