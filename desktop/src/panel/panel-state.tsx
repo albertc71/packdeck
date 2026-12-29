@@ -73,7 +73,9 @@ export type ReaderTarget =
   | { kind: "mcp"; mcpId: string; from: View; key?: string }
   | { kind: "command"; commandId: string; from: View; key?: string }
 export type LinkedSkillOff = { pack: string; path: string; name: string; harness?: HarnessId | "all"; reason: string; warning: string }
-export type SharedHookConfirm = {
+// A switch for one agent that changed nothing yet, since the engine named other agents that read the same thing.
+export type SharedSwitch = {
+  kind: "hook" | "subagent"
   enabled: boolean
   requestedHarness: HarnessId
   items: HookSharedReaders[]
@@ -83,8 +85,6 @@ export type SharedHookConfirm = {
   }
   readersChanged?: boolean
 }
-// A press for one agent that switched nothing, since the engine named other agents that read the same subagents.
-export type SharedSwitch = { items: AgentSwitch[]; batch: boolean; shared: SharedAgentSwitch[] }
 // How long Undo stays, and the longest a held one stays once let go.
 export const UNDO_MS = 6000
 export const HEALTH_SETTLE_MS = 1000
@@ -151,7 +151,6 @@ export type State = {
   readerRefreshing: boolean
   confirmPack: string
   confirmOff: "skills" | "profiles" | LinkedSkillOff | null
-  confirmSharedHook: SharedHookConfirm | null
   sharedSwitch: SharedSwitch | null
   profileImpact: ProfileImpactRequest | null
   focusConnections: boolean
@@ -275,7 +274,7 @@ const initial: State = {
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, confirmSharedHook: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false,
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false,
   profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, clipboardFailed: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
@@ -580,7 +579,7 @@ function usePanelState() {
         const nextData = done.data ?? s.data
         const nextDrafts = done.drafts ?? s.drafts
         const sending = attached ? { ...s.sending, ...attached } : s.sending
-        const nav = restored.length && deferredTrayCommands.current.length === 0 && s.view === "profiles" && !s.profileOpen && !s.confirmOff && !s.confirmSharedHook && !s.profileImpact && !s.reader
+        const nav = restored.length && deferredTrayCommands.current.length === 0 && s.view === "profiles" && !s.profileOpen && !s.confirmOff && !s.sharedSwitch && !s.profileImpact && !s.reader
           ? initialSendViewPatch(restored, nextData, nextDrafts, s)
           : {}
         return applySnapshotPatch(s, {
@@ -841,7 +840,7 @@ function usePanelState() {
   }, [updatePlan])
 
   const sendViewPatch = ({ target, scope, send }: Pick<ActiveSend, "target" | "scope" | "send">, data: Snapshot | null, drafts: DraftSummary[], current: State): Partial<State> => {
-    const clear = { reader: null, confirmPack: "", confirmSharedHook: null, focusConnections: false, focusAgents: false, revealSend: send }
+    const clear = { reader: null, confirmPack: "", sharedSwitch: null, focusConnections: false, focusAgents: false, revealSend: send }
     if (scope === "draft") {
       if (viewOn(data, "studio")) {
         const known = drafts.some((d) => d.id === target) || Boolean(current.sending[target])
@@ -1110,7 +1109,8 @@ function usePanelState() {
     if (kept) set({ confirmOff: { pack: item.packId, path: item.relativePath, name: item.name, harness, reason: kept.detail!, warning: kept.offAnyway! } })
     return Boolean(kept)
   }
-  const runSharedHookSwitch = (
+  const runSharedSwitch = (
+    kind: SharedSwitch["kind"],
     send: () => Promise<unknown>,
     activity: string,
     opts: {
@@ -1121,12 +1121,13 @@ function usePanelState() {
     },
   ) =>
     void run(send, activity, undefined, undefined, ({ value, error }) => {
-      if (error) return opts.confirming ? { confirmSharedHook: null } : undefined
+      if (error) return opts.confirming ? { sharedSwitch: null } : undefined
       const { needsConfirmation: raw, leftOut } = (value ?? {}) as { needsConfirmation?: HookSharedReaders | HookSharedReaders[]; leftOut?: HookLeftOut[] }
       const items = Array.isArray(raw) ? raw : raw ? [raw] : []
       if (items.length && (opts.requestedHarness || items[0]?.requestedHarness)) {
         return {
-          confirmSharedHook: {
+          sharedSwitch: {
+            kind,
             enabled: opts.enabled,
             requestedHarness: opts.requestedHarness ?? items[0]!.requestedHarness,
             items,
@@ -1136,22 +1137,22 @@ function usePanelState() {
           },
         }
       }
-      return opts.confirming ? { confirmSharedHook: null } : undefined
+      return opts.confirming ? { sharedSwitch: null } : undefined
     })
-  // The question opens once the run is over, because the run gives the pressed control its focus back, and the dialog
-  // returns focus to whatever had it.
-  const switchSubagents = async (items: AgentSwitch[], batch: boolean) => {
-    const [{ id, enabled: on, harness, told }] = items
-    const activity = batch
-      ? `${on ? "Enabling" : "Disabling"} ${count(items.length, "agent")}`
-      : `Switching agent ${subagents.find((item) => item.id === id)?.name ?? id} ${on ? "on" : "off"}${harness && !told ? ` for ${labels[harness] ?? harness}` : ""}`
-    let shared: SharedAgentSwitch[] | undefined
-    await run(async () => {
-      const result = await (batch ? request("packdeck.agents.toggleMany", { items }) : request("packdeck.agents.toggle", items[0]))
-      shared = result?.shared
-      return result
-    }, activity)
-    if (shared) set({ sharedSwitch: { items, batch, shared } })
+  const switchSubagents = (items: AgentSwitch[], batch: boolean, confirming = false) => {
+    const [{ id, enabled, harness }] = items
+    runSharedSwitch(
+      "subagent",
+      async () => {
+        const result = await (batch ? request("packdeck.agents.toggleMany", { items }) : request("packdeck.agents.toggle", items[0]))
+        const shared = result?.shared as SharedAgentSwitch[] | undefined
+        return { ...result, needsConfirmation: shared?.map(({ target, ...item }) => ({ ...item, sourceFile: target, requestedHarness: harness })) }
+      },
+      batch
+        ? `${enabled ? "Enabling" : "Disabling"} ${count(items.length, "agent")}`
+        : `Switching agent ${subagents.find((item) => item.id === id)?.name ?? id} ${enabled ? "on" : "off"}${harness && !confirming ? ` for ${labels[harness] ?? harness}` : ""}`,
+      { enabled, requestedHarness: harness, ...(batch ? { batchTargets: items } : {}), confirming },
+    )
   }
   const actions = {
     go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => {
@@ -1162,13 +1163,13 @@ function usePanelState() {
         ...(nextHubTab ? { hubTab: nextHubTab, ...(nextHubTab !== s.hubTab ? { selectedKeys: [] } : {}) } : {}),
         reader: null,
         confirmPack: "",
-        confirmSharedHook: null,
+        sharedSwitch: null,
         focusConnections: false,
         focusAgents: false,
         ...(view === "profiles" ? { profileOpen: "" } : {}),
       }))
     },
-    setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "", confirmSharedHook: null }),
+    setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "", sharedSwitch: null }),
     toggleProfile: (name: string, nextEnabled: boolean, preview = false, notes?: string[]) => {
       const profile = profileFor(name)
       const projected = switchClashes(profiles, [{ name, enabled: nextEnabled }], allClashes, clashes, false)
@@ -1207,7 +1208,7 @@ function usePanelState() {
       const change: ChangeSet = { operations: switches.map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
       void run(() => applyChecked(change).catch(actions.refreshAfterSwitchRefusal), "Undoing the switch", undoOf("Undone", back.profiles))
     },
-    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", confirmSharedHook: null }),
+    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", sharedSwitch: null }),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
       const p = packFor(pack)
@@ -1231,22 +1232,31 @@ function usePanelState() {
       const what = hook?.name ?? id
       const forAgent = harness ? ` for ${labels[harness] ?? harness}` : ""
       const singleAgent = Boolean(opts?.singleAgent && harness)
-      runSharedHookSwitch(
+      runSharedSwitch(
+        "hook",
         () => request("packdeck.hooks.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}), ...(singleAgent ? { singleAgent: true } : {}) }),
         `Switching hook ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
         { enabled: nextEnabled, requestedHarness: harness },
       )
     },
     toggleHooksBatch: (items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean, singleAgentHarness?: HarnessId) =>
-      runSharedHookSwitch(
+      runSharedSwitch(
+        "hook",
         () => request("packdeck.hooks.toggleMany", { items, ...(singleAgentHarness ? { singleAgent: true } : {}) }),
         `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "hook")}`,
         { enabled: nextEnabled, requestedHarness: singleAgentHarness, ...(singleAgentHarness ? { batchTargets: items } : {}) },
       ),
-    cancelSharedHook: () => set({ confirmSharedHook: null }),
-    confirmSharedHook: () => {
-      const confirm = state.confirmSharedHook
+    cancelSharedSwitch: () => set({ sharedSwitch: null }),
+    confirmSharedSwitch: () => {
+      const confirm = state.sharedSwitch
       if (!confirm) return
+      if (confirm.kind === "subagent") {
+        const { batch, items, enabled, requestedHarness } = confirm
+        const targets = batch?.targets ?? [{ id: items[0]!.id, enabled, harness: requestedHarness }]
+        // Names the agents this question showed, so the engine asks once more if another one reads it by then.
+        switchSubagents(targets.map((target) => ({ ...target, told: items.find(({ id }) => id === target.id)?.readers })), Boolean(batch), true)
+        return
+      }
       if (confirm.batch) {
         // Derive confirmedReaders solely from what the current dialog shows; never carry approvals from an earlier prompt.
         const sendTargets = confirm.batch.targets.map((targetItem) => {
@@ -1259,7 +1269,8 @@ function usePanelState() {
               }
             : targetItem
         })
-        runSharedHookSwitch(
+        runSharedSwitch(
+          "hook",
           () => request("packdeck.hooks.toggleMany", { items: sendTargets, singleAgent: true }),
           `${confirm.enabled ? "Enabling" : "Disabling"} ${count(sendTargets.length, "hook")}`,
           { enabled: confirm.enabled, requestedHarness: confirm.requestedHarness, batchTargets: confirm.batch.targets, confirming: true },
@@ -1268,7 +1279,8 @@ function usePanelState() {
       }
       const item = confirm.items[0]
       if (!item) return
-      runSharedHookSwitch(
+      runSharedSwitch(
+        "hook",
         () => request("packdeck.hooks.toggle", {
           id: item.id,
           enabled: confirm.enabled,
@@ -1292,13 +1304,8 @@ function usePanelState() {
       ),
     // Without harness, the switch is for every agent that reads the subagent.
     toggleAgentEntity: (id: string, nextEnabled: boolean, harness?: HarnessId) =>
-      void switchSubagents([{ id, enabled: nextEnabled, ...(harness ? { harness } : {}) }], false),
-    toggleAgentsBatch: (items: AgentSwitch[]) => void switchSubagents(items, true),
-    // Sends the press again with the agents the person was shown, so the engine asks once more if another one reads it by then.
-    confirmSharedSwitch: ({ items, batch, shared }: SharedSwitch) => {
-      set({ sharedSwitch: null })
-      void switchSubagents(items.map((item) => ({ ...item, told: shared.find(({ id }) => id === item.id)?.readers })), batch)
-    },
+      switchSubagents([{ id, enabled: nextEnabled, ...(harness ? { harness } : {}) }], false),
+    toggleAgentsBatch: (items: AgentSwitch[]) => switchSubagents(items, true),
     toggleMcp: (id: string, nextEnabled: boolean, harness?: HarnessId) => {
       const mcp = mcpServers.find((item) => item.id === id)
       const what = mcp?.name ?? id
@@ -1635,7 +1642,7 @@ function usePanelState() {
       readSeq.current++
       if (state.reader?.key && readerTrigger.current) focus.current = readerTrigger.current
       readerTrigger.current = null
-      set({ reader: null, confirmSharedHook: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null })
+      set({ reader: null, sharedSwitch: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null })
     },
     openTerminalTest: (target: TerminalTestTarget) => {
       set({ terminalTarget: target })
@@ -1644,8 +1651,8 @@ function usePanelState() {
       set({ terminalTarget: null })
     },
     // Create opens on its composer, or on a thread.
-    studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", confirmSharedHook: null })),
-    openThread: (id: string) => set({ view: "studio", thread: id, reader: null, confirmSharedHook: null }),
+    studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", sharedSwitch: null })),
+    openThread: (id: string) => set({ view: "studio", thread: id, reader: null, sharedSwitch: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
     refreshAfterSwitchRefusal: async (error: unknown): Promise<never> => {
@@ -1839,7 +1846,7 @@ function usePanelState() {
   const hasData = React.useRef(false)
   hasData.current = state.data !== null
   const trayModalOpen = React.useRef(false)
-  trayModalOpen.current = Boolean(state.profileImpact || state.confirmOff || state.confirmSharedHook || state.sharedSwitch)
+  trayModalOpen.current = Boolean(state.profileImpact || state.confirmOff || state.sharedSwitch)
   const deferredTrayCommands = React.useRef<TrayCommand[]>([])
   const trayPendingReady = React.useRef<Promise<void>>(Promise.resolve())
   const dispatchTrayCommand = React.useCallback((command: TrayCommand) => {
@@ -1879,7 +1886,7 @@ function usePanelState() {
     }
   }, [dispatchTrayCommand])
   React.useEffect(() => {
-    if (state.busy || !state.data || state.profileImpact || state.confirmOff || state.confirmSharedHook || state.sharedSwitch || deferredTrayCommands.current.length === 0) return
+    if (state.busy || !state.data || state.profileImpact || state.confirmOff || state.sharedSwitch || deferredTrayCommands.current.length === 0) return
     // Dispatch outside React's effect pass so set and run's flushSync updates flush immediately.
     const timer = setTimeout(() => {
       if (busy.current || !hasData.current || trayModalOpen.current || deferredTrayCommands.current.length === 0) return
@@ -1887,7 +1894,7 @@ function usePanelState() {
       dispatchTrayCommand(next)
     }, 0)
     return () => clearTimeout(timer)
-  }, [state.busy, state.data, state.profileImpact, state.confirmOff, state.confirmSharedHook, state.sharedSwitch, dispatchTrayCommand])
+  }, [state.busy, state.data, state.profileImpact, state.confirmOff, state.sharedSwitch, dispatchTrayCommand])
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, showLastLibrary, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,

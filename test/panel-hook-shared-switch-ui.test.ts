@@ -531,7 +531,7 @@ test("Batch reprompt drops approvals from earlier prompts when a symlink moves A
   assert.equal(fs.existsSync(betaFile), false);
 });
 
-test("Two-bundle Pi fallback completes through SharedHookSwitchDialog with confirmedInitialReaders", async (t) => {
+test("Two-bundle Pi fallback completes through the shared-switch question with confirmedInitialReaders", async (t) => {
   if (!canLinkFiles(t, scratchFolder(t, "packdeck-ui-two-bundle-probe-"))) return;
   const { at, doc, dom, idle, findCard, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withTwoPiBundles: true });
 

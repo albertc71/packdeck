@@ -23,8 +23,7 @@ import { Live } from "./live-reply"
 import { PanelSidebar, ViewHead } from "./shell"
 import { Skills } from "./skills"
 import { BottomMessage } from "./undo"
-import { SharedHookSwitchDialog } from "./shared-hook-dialog"
-import { SharedSubagentSwitch } from "./shared-subagent-switch"
+import { SharedSwitchDialog } from "./shared-switch-dialog"
 import { SwitchOffAnyway } from "./switch-off-anyway"
 
 declare const INLINE_PANEL: boolean
@@ -129,7 +128,7 @@ function CommandPalette() {
   React.useEffect(() => {
     if (!on) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff || state.confirmSharedHook || state.sharedSwitch || state.terminalTarget) return
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff || state.sharedSwitch || state.terminalTarget) return
       if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen && !state.terminalTarget) {
         const search = document.querySelector<HTMLInputElement>("#skills-search, #input-search")
         if (search) {
@@ -145,7 +144,7 @@ function CommandPalette() {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [set, state.view, state.confirmOff, state.confirmSharedHook, state.sharedSwitch, state.reader, state.paletteOpen, state.terminalTarget, on])
+  }, [set, state.view, state.confirmOff, state.sharedSwitch, state.reader, state.paletteOpen, state.terminalTarget, on])
 
   return state.paletteOpen && on ? <PaletteDialog /> : null
 }
@@ -155,7 +154,7 @@ function useAskShortcut() {
   const { state, actions } = usePanel()
   const toggle = React.useRef(actions.toggleAskPackdeck)
   toggle.current = actions.toggleAskPackdeck
-  const blocked = Boolean(state.confirmOff || state.confirmSharedHook || state.sharedSwitch)
+  const blocked = Boolean(state.confirmOff || state.sharedSwitch)
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || blocked || event.key.toLowerCase() !== "j") return
@@ -273,8 +272,7 @@ function Panel() {
           </DialogContent>
         </Dialog> : null}
         {typeof state.confirmOff === "string" ? <ConfirmOff what={state.confirmOff} /> : state.confirmOff && !state.reader ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
-        {state.confirmSharedHook && !state.reader ? <SharedHookSwitchDialog confirm={state.confirmSharedHook} /> : null}
-        {state.sharedSwitch && !state.reader ? <SharedSubagentSwitch asked={state.sharedSwitch} /> : null}
+        {state.sharedSwitch && !state.reader ? <SharedSwitchDialog confirm={state.sharedSwitch} /> : null}
         {state.profileImpact ? <ProfileImpact /> : null}
         {state.create ? <CreateProfileDialog /> : null}
         {state.restoreOpen ? <RestoreDialog /> : null}
