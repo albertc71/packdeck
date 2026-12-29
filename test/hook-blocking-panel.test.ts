@@ -286,9 +286,11 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   const crash = path.join(dir, "crash.mjs");
   const badJson = path.join(dir, "bad-json.mjs");
+  const claudeStopFb = path.join(dir, "claude-stop-fb.mjs");
   const grokStopFb = path.join(dir, "grok-stop-fb.mjs");
   fs.writeFileSync(crash, 'process.stderr.write("Missing policy module");\nprocess.exit(1);\n');
   fs.writeFileSync(badJson, 'process.stdout.write("{broken json\\n");\n');
+  fs.writeFileSync(claudeStopFb, 'console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "Stop", additionalContext: "Run the tests first." } }));\nprocess.exit(1);\n');
   fs.writeFileSync(grokStopFb, 'console.log(JSON.stringify({ hookSpecificOutput: { additionalContext: "Run the tests first." } }));\nprocess.exit(1);\n');
   const cmd = (script: string, extra: Record<string, unknown> = {}) => ({
     type: "command",
@@ -297,6 +299,7 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   });
 
   fs.mkdirSync(homes.claude, { recursive: true });
+  fs.mkdirSync(homes.codex, { recursive: true });
   fs.mkdirSync(path.join(homes.grok, "hooks"), { recursive: true });
   fs.mkdirSync(path.join(homes.copilot!, "hooks"), { recursive: true });
   fs.mkdirSync(homes.cursor!, { recursive: true });
@@ -304,9 +307,18 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
     hooks: {
       PreToolUse: [
         { matcher: "Bash", hooks: [cmd(crash, { onFailure: "block" })] },
+        { matcher: "AsyncBash", hooks: [cmd(crash, { onFailure: "block", async: true })] },
         { matcher: "Write", hooks: [cmd(crash, { failClosed: true })] },
       ],
-      Stop: [{ hooks: [cmd(crash, { onFailure: "block" })] }],
+      Stop: [{ hooks: [cmd(crash, { onFailure: "block" }), cmd(claudeStopFb, { onFailure: "block" })] }],
+    },
+  }));
+  fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [
+        { matcher: "Bash", hooks: [cmd(crash, { onFailure: "block" })] },
+        { matcher: "AsyncBash", hooks: [cmd(crash, { onFailure: "block", async: true })] },
+      ],
     },
   }));
   fs.writeFileSync(path.join(homes.grok, "hooks", "stop.json"), JSON.stringify({
@@ -348,9 +360,13 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   };
 
   const allHooks = engine.hooks();
-  const claudeBlock = allHooks.find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.onFailure === "block")!;
+  const claudeBlock = allHooks.find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.matcher === "Bash")!;
+  const claudeAsync = allHooks.find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.matcher === "AsyncBash")!;
   const claudeIgnored = allHooks.find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.failClosed === true)!;
-  const claudeStop = allHooks.find((h) => h.rootId === "claude" && h.event === "Stop")!;
+  const claudeStop = allHooks.find((h) => h.rootId === "claude" && h.event === "Stop" && h.command?.includes("crash.mjs"))!;
+  const claudeStopFbHook = allHooks.find((h) => h.rootId === "claude" && h.event === "Stop" && h.command?.includes("claude-stop-fb.mjs"))!;
+  const codexBlock = allHooks.find((h) => h.rootId === "codex" && h.matcher === "Bash")!;
+  const codexAsync = allHooks.find((h) => h.rootId === "codex" && h.matcher === "AsyncBash")!;
   const grokStop = allHooks.find((h) => h.rootId === "grok" && h.event === "Stop")!;
   const copilotPre = allHooks.find((h) => h.rootId === "copilot" && h.rawEvent === "preToolUse")!;
   const copilotStand = allHooks.find((h) => h.rootId === "copilot" && h.storage === "standalone-file")!;
@@ -363,6 +379,12 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   assert.equal(rClaudeBlock.badge, "Fail closed · blocks action");
   assert.match(rClaudeBlock.overviewText, /Fail policy & timeoutFail-closed/);
 
+  const rClaudeAsync = await inspectHook(claudeAsync.id);
+  assert.equal(rClaudeAsync.badge, "Fail open");
+  assert.match(rClaudeAsync.previewText, /Claude Code ignores onFailure: "block" on background/);
+  assert.match(rClaudeAsync.resultText, /A background command hook cannot block PreToolUse in Claude Code\./);
+  assert.match(rClaudeAsync.overviewText, /Fail policy & timeoutFail-open \(background\)/);
+
   const rClaudeIgnored = await inspectHook(claudeIgnored.id);
   assert.equal(rClaudeIgnored.badge, "Fail open");
   assert.match(rClaudeIgnored.previewText, /Claude Code ignores failClosed; set onFailure to "block"/);
@@ -372,6 +394,20 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   assert.equal(rClaudeStop.badge, "Fail closed · does not block");
   assert.match(rClaudeStop.resultText, /Claude Code's documentation does not say that a failed hook blocks Stop\./);
   assert.match(rClaudeStop.overviewText, /Fail policy & timeoutFail-closed \(does not block\)/);
+
+  const rClaudeStopFb = await inspectHook(claudeStopFbHook.id);
+  assert.equal(rClaudeStopFb.badge, "Inject · blocks action");
+  assert.match(rClaudeStopFb.resultText, /Run the tests first\./);
+
+  const rCodexBlock = await inspectHook(codexBlock.id);
+  assert.equal(rCodexBlock.badge, "Fail closed · blocks action");
+  assert.match(rCodexBlock.overviewText, /Fail policy & timeoutFail-closed/);
+
+  const rCodexAsync = await inspectHook(codexAsync.id);
+  assert.equal(rCodexAsync.badge, "Fail open");
+  assert.match(rCodexAsync.previewText, /Codex skips async command hooks configured with onFailure: "block"/);
+  assert.match(rCodexAsync.resultText, /Codex skips async command hooks configured with onFailure: "block"\./);
+  assert.match(rCodexAsync.overviewText, /Fail policy & timeoutFail-open \(async, skipped\)/);
 
   const rGrokStop = await inspectHook(grokStop.id);
   assert.equal(rGrokStop.badge, "Inject · blocks action");

@@ -1151,6 +1151,20 @@ hooks = [{ type = "http", url = "${baseUrl}/grok", failClosed = true, headers = 
       () => panel["packdeck.hook.test"]({ id: jsonArgsHook.id, previewHash: beforeOnFailureEdit.previewHash }),
       /preview changed/i,
     );
+    const beforeAsyncEdit = panel["packdeck.hook.preview"]({ id: jsonArgsHook.id });
+    claudeDoc.hooks.PreToolUse[0].hooks[0].async = true;
+    fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeDoc, null, 2));
+    await assert.rejects(
+      () => panel["packdeck.hook.test"]({ id: jsonArgsHook.id, previewHash: beforeAsyncEdit.previewHash }),
+      /preview changed/i,
+    );
+    const beforeRewakeEdit = panel["packdeck.hook.preview"]({ id: jsonArgsHook.id });
+    claudeDoc.hooks.PreToolUse[0].hooks[0].asyncRewake = true;
+    fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeDoc, null, 2));
+    await assert.rejects(
+      () => panel["packdeck.hook.test"]({ id: jsonArgsHook.id, previewHash: beforeRewakeEdit.previewHash }),
+      /preview changed/i,
+    );
 
     // 4. Shell syntax detection routes backslash-escaped words, subshells, brace expressions, and comments to shell
     assert.equal(needsShellExecution("echo foo\\ bar", "linux"), true);

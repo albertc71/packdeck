@@ -374,6 +374,8 @@ export interface EntityQuarantineEntry {
     timeout?: number;
     failClosed?: boolean;
     onFailure?: HookFailureAction;
+    async?: boolean;
+    asyncRewake?: boolean;
     description?: string;
     model?: string;
     tools?: string[];

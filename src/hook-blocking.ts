@@ -9,6 +9,9 @@ export interface HookFailureConfig {
   failClosed?: boolean;
   onFailure?: HookFailureAction;
   enforced?: boolean;
+  prompt?: boolean;
+  async?: boolean;
+  asyncRewake?: boolean;
 }
 
 export function normalizeHookEvent(event: string): string {
@@ -17,6 +20,31 @@ export function normalizeHookEvent(event: string): string {
 
 export function parseHookOnFailure(value: unknown): HookFailureAction | undefined {
   return value === "block" || value === "continue" ? value : undefined;
+}
+
+export function parseHookBackground(
+  record: Record<string, unknown>,
+  kind: string,
+): { async?: true; asyncRewake?: true } {
+  if (kind.toLowerCase() !== "command") return {};
+  return {
+    ...(record.async === true ? { async: true as const } : {}),
+    ...(record.asyncRewake === true ? { asyncRewake: true as const } : {}),
+  };
+}
+
+// Claude Code treats async and asyncRewake on command hooks as background runs that cannot block (and ignores both on
+// Interrupt, which cannot be blocked anyway); asyncRewake still wakes Claude on exit code 2. Codex treats async on
+// command hooks as background runs that drop Stop and Feedback and skips async commands configured with onFailure: block.
+export function isBackgroundCommand(
+  dialect: HookDialect,
+  config: HookFailureConfig,
+  kind: HookKind = "command",
+): boolean {
+  if (kind !== "command" || config.prompt === true) return false;
+  if (dialect === "claude") return config.async === true || config.asyncRewake === true;
+  if (dialect === "codex") return config.async === true;
+  return false;
 }
 
 export function isHookDialect(value: unknown): value is HookDialect {
@@ -38,11 +66,11 @@ export function inferHookDialect(hook: Pick<HookRecord, "rootId" | "harnesses">)
 }
 
 // Whether the hook's own declaration asks this agent to block on failure. Fields an agent does not document are ignored.
-export function configuredFailClosed(dialect: HookDialect, config: HookFailureConfig): boolean {
+export function configuredFailClosed(dialect: HookDialect, config: HookFailureConfig, kind: HookKind = "command"): boolean {
   switch (dialect) {
     case "claude":
     case "codex":
-      return config.onFailure === "block";
+      return !isBackgroundCommand(dialect, config, kind) && config.onFailure === "block";
     case "grok":
       return config.failClosed !== undefined ? config.failClosed : config.onFailure === "block";
     case "cursor":
@@ -114,7 +142,8 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
     ["PreSkillShellCommand", "exit code 2", "permissionDecision: deny", "decision: block", "continue: false", ...FAILED],
     ["UserPromptSubmit UserPromptExpansion PostToolBatch", "exit code 2", "decision: block", "continue: false", ...FAILED],
     ["PreCompact TaskCreated ConfigChange Elicitation ElicitationResult", "exit code 2", "decision: block", ...FAILED],
-    ["Stop SubagentStop TeammateIdle", "exit code 2", "decision: block", ENDS_TURN],
+    ["Stop SubagentStop", "exit code 2", "decision: block", "additionalContext", ENDS_TURN],
+    ["TeammateIdle", "exit code 2", "decision: block", ENDS_TURN],
     ["TaskCompleted", "exit code 2", "decision: block"],
     ["WorktreeCreate WorktreeRemove", "exit code 2", ...FAILED],
     ["PermissionRequest", "decision.behavior: deny", ...FAILED],
@@ -315,19 +344,26 @@ export function canonicalEventForDialect(dialect: HookDialect, rawEvent: string 
 
 // Baseline failure policy for non-failure verdicts and HTTP dry-runs.
 export function defaultFailPolicy(dialect: HookDialect, event: string, kind: HookKind, config: HookFailureConfig): "fail-open" | "fail-closed" {
-  if (configuredFailClosed(dialect, config)) return "fail-closed";
+  if (isBackgroundCommand(dialect, config, kind)) return "fail-open";
+  if (configuredFailClosed(dialect, config, kind)) return "fail-closed";
   const defaults = DEFAULT_FAIL_BLOCKING[dialect].get(normalizeHookEvent(event));
   if (!defaults?.length) return "fail-open";
   const execFailure: BlockingAnswer = kind === "http" ? "a failed HTTP hook" : "a failed hook";
   return defaults.includes(execFailure) ? "fail-closed" : "fail-open";
 }
 
-// Claude Code WorktreeCreate fails when a hook produces no path; Grok Build desktop treats empty stdout as a failure
-// when failClosed is true on events that gate an action.
-export function emptyStdoutFailsClosed(dialect: HookDialect, event: string, config: HookFailureConfig): boolean {
+// Claude Code WorktreeCreate fails when a synchronous hook produces no path; Grok Build desktop treats empty stdout as a
+// failure when failClosed is true on events that gate an action.
+export function emptyStdoutFailsClosed(
+  dialect: HookDialect,
+  event: string,
+  config: HookFailureConfig,
+  kind: HookKind = "command",
+): boolean {
+  if (isBackgroundCommand(dialect, config, kind)) return false;
   const norm = normalizeHookEvent(event);
   if (dialect === "claude" && norm === "worktreecreate") return true;
-  if (dialect !== "cursor" || !configuredFailClosed(dialect, config)) return false;
+  if (dialect !== "cursor" || !configuredFailClosed(dialect, config, kind)) return false;
   const rule = BLOCKING[dialect].get(norm)?.rule;
   return Boolean(rule?.includes("unusable output"));
 }
@@ -339,6 +375,32 @@ export function ignoredFailureSettingWarning(
   kind: HookKind = "command",
 ): string | null {
   const agent = agentName(dialect);
+  if (isBackgroundCommand(dialect, config, kind)) {
+    if (dialect === "claude") {
+      if (config.onFailure === "block" && config.failClosed === true) {
+        return `${agent} ignores failClosed and onFailure: "block" on background (async/asyncRewake) command hooks.`;
+      }
+      if (config.onFailure === "block") {
+        return `${agent} ignores onFailure: "block" on background (async/asyncRewake) command hooks.`;
+      }
+      if (config.failClosed === true) {
+        return `${agent} ignores failClosed; background command hooks cannot block on failure.`;
+      }
+      return null;
+    }
+    if (dialect === "codex") {
+      if (config.onFailure === "block" && config.failClosed === true) {
+        return `${agent} ignores failClosed and skips async command hooks configured with onFailure: "block".`;
+      }
+      if (config.onFailure === "block") {
+        return `${agent} skips async command hooks configured with onFailure: "block".`;
+      }
+      if (config.failClosed === true) {
+        return `${agent} ignores failClosed; async command hooks cannot use onFailure: "block".`;
+      }
+      return null;
+    }
+  }
   const canBlock = event === undefined || failureSettingCanBlock(dialect, event, kind);
   if ((dialect === "claude" || dialect === "codex") && config.failClosed === true && config.onFailure === undefined) {
     return canBlock
@@ -366,13 +428,16 @@ export function ignoredFailureSettingWarning(
 }
 
 export function hookFailPolicyLabel(
-  hook: Pick<HookRecord, "rootId" | "harnesses" | "event" | "rawEvent" | "kind" | "failClosed" | "onFailure" | "enforced">,
+  hook: Pick<HookRecord, "rootId" | "harnesses" | "event" | "rawEvent" | "kind" | "prompt" | "failClosed" | "onFailure" | "enforced" | "async" | "asyncRewake">,
 ): string {
   const dialect = inferHookDialect(hook);
   const event = canonicalEventForDialect(dialect, hook.rawEvent ?? hook.event);
   const norm = normalizeHookEvent(event);
+  if (isBackgroundCommand(dialect, hook, hook.kind)) {
+    return dialect === "codex" && hook.onFailure === "block" ? "Fail-open (async, skipped)" : "Fail-open (background)";
+  }
   const execFailure: BlockingAnswer = hook.kind === "http" ? "a failed HTTP hook" : "a failed hook";
-  if (configuredFailClosed(dialect, hook)) {
+  if (configuredFailClosed(dialect, hook, hook.kind)) {
     return failureSettingCanBlock(dialect, event, hook.kind) ? "Fail-closed" : "Fail-closed (does not block)";
   }
   const defaults = DEFAULT_FAIL_BLOCKING[dialect].get(norm);
@@ -400,11 +465,31 @@ export function parseJsonObject(text: string): Record<string, unknown> | null {
 
 // Codex refuses a whole answer over one decision field or value that the event does not take, even when the rest of the
 // answer would block.
-function codexRefuses(event: string, rule: Documented[], json: Record<string, unknown>, nested: Record<string, unknown>): boolean {
+function codexRefusedField(event: string, rule: Documented[], json: Record<string, unknown>, nested: Record<string, unknown>): string | null {
   const decisions: unknown[] = [null, undefined, ...(rule.includes("decision: block") ? ["block"] : []), ...(event === "PreToolUse" ? ["approve"] : [])];
-  return !decisions.includes(json.decision) || (event !== "PreToolUse" && nested.permissionDecision != null)
-    || (event !== "PermissionRequest" && nested.decision != null)
-    || json.permissionDecision != null || json.permission != null || json.terminationBehavior != null;
+  if (json.permissionDecision != null) return "permissionDecision";
+  if (event !== "PreToolUse" && nested.permissionDecision != null) return "permissionDecision";
+  if (event !== "PermissionRequest" && nested.decision != null) return "hookSpecificOutput.decision";
+  if (json.permission != null) return "permission";
+  if (json.terminationBehavior != null) return "terminationBehavior";
+  if (!decisions.includes(json.decision)) return `decision: "${String(json.decision)}"`;
+  return null;
+}
+
+function codexRefuses(event: string, rule: Documented[], json: Record<string, unknown>, nested: Record<string, unknown>): boolean {
+  return codexRefusedField(event, rule, json, nested) !== null;
+}
+
+export function codexRejectsResponse(event: string, json: Record<string, unknown>): string | null {
+  const docEvent = documentedEvent("codex", event);
+  const rule = BLOCKING.codex.get(normalizeHookEvent(event))?.rule ?? [];
+  const nested = isRecord(json.hookSpecificOutput) ? json.hookSpecificOutput : {};
+  const refused = codexRefusedField(docEvent, rule, json, nested);
+  if (refused) return `Codex ${docEvent} does not support ${refused}`;
+  if (docEvent !== "PreToolUse" && (nested.updatedInput != null || json.updatedInput != null || json.updated_input != null)) {
+    return `Codex ${docEvent} does not support updatedInput`;
+  }
+  return null;
 }
 
 // Every answer in the JSON a hook printed, matched exactly as the agents spell them.
@@ -448,10 +533,17 @@ function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: 
       return ["a denial sent with suppressOutput or updatedMCPToolOutput"];
     }
   }
+  if (dialect === "claude" && (
+    answers.includes("permissionDecision: deny without a matching hookEventName")
+    || answers.includes("decision.behavior: deny without a matching hookEventName")
+  )) return answers;
   if (json.continue === false) answers.push("continue: false");
-  // Grok Build takes this from a stop hook as feedback to act on, unless the same answer has a decision it cannot read.
-  if (dialect === "grok" && typeof nested.additionalContext === "string" && nested.additionalContext.trim()
-    && [undefined, null, "approve", "block"].includes(json.decision as string)) answers.push("additionalContext");
+  // Grok Build and Claude Code (with matching hookEventName on Stop/SubagentStop) take nonempty additionalContext from
+  // a stop hook as feedback that keeps the agent working.
+  if (typeof nested.additionalContext === "string" && nested.additionalContext.trim() && (
+    (dialect === "grok" && [undefined, null, "approve", "block"].includes(json.decision as string))
+    || (dialect === "claude" && (event === "Stop" || event === "SubagentStop") && named && [undefined, null, "block"].includes(json.decision as string))
+  )) answers.push("additionalContext");
   // A lone answer that the event does not take is named itself.
   const sibling = answers.length > 1 || answers[0] === "continue: false" || rule.includes(answers[0]);
   if (dialect === "codex" && sibling && codexRefuses(event, rule, json, nested)) return ["a denial sent with an unsupported decision"];
@@ -482,8 +574,9 @@ function exitAnswers(outcome: HookOutcome, rule: Documented[]): BlockingAnswer[]
 // Grok Build desktop permission event, and otherwise only when the hook's documented setting asks to fail closed.
 function failsOnDenial(outcome: HookOutcome, rule: Documented[], answers: BlockingAnswer[], json: Record<string, unknown>): boolean {
   const { dialect, event, exitCode } = outcome;
+  const kind: HookKind = outcome.httpStatus !== undefined ? "http" : "command";
   if (dialect === "cursor") return exitCode === 0 && rule.includes("permission: deny") && !["allow", "deny", "ask"].includes(json.permission as string);
-  if (!configuredFailClosed(dialect, outcome)) return false;
+  if (!configuredFailClosed(dialect, outcome, kind)) return false;
   // Codex refuses every denial that an event does not take, but a subagent's start accepts continue: false and ignores it.
   if (dialect === "codex") return event !== "SubagentStart" || answers[0] !== "continue: false";
   return dialect === "claude" && (
@@ -509,7 +602,9 @@ function failureAnswer(outcome: HookOutcome, rule: Documented[]): BlockingAnswer
 }
 
 export function failureFailsClosed(outcome: HookOutcome): boolean {
-  if (configuredFailClosed(outcome.dialect, outcome)) return true;
+  const kind: HookKind = outcome.httpStatus !== undefined ? "http" : "command";
+  if (isBackgroundCommand(outcome.dialect, outcome, kind)) return false;
+  if (configuredFailClosed(outcome.dialect, outcome, kind)) return true;
   const norm = normalizeHookEvent(outcome.event);
   const defaults = DEFAULT_FAIL_BLOCKING[outcome.dialect].get(norm);
   if (!defaults?.length) return false;
@@ -526,17 +621,6 @@ function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parse
   return [failureAnswer(outcome, rule)];
 }
 
-// Claude Code treats async and asyncRewake on command hooks as background runs that cannot block (and ignores both on
-// Interrupt, which cannot be blocked anyway); asyncRewake still wakes Claude on exit code 2. Codex treats async on
-// command hooks as background runs that drop Stop and Feedback (and runs SessionEnd synchronously, which cannot be
-// blocked anyway).
-function isBackgroundCommand(outcome: HookOutcome): boolean {
-  if (outcome.httpStatus !== undefined || outcome.prompt) return false;
-  if (outcome.dialect === "claude") return Boolean(outcome.async || outcome.asyncRewake);
-  if (outcome.dialect === "codex") return Boolean(outcome.async);
-  return false;
-}
-
 // Whether the agent documents that this hook's answer blocks the event, and the sentence to show when the badge alone
 // would mislead. A hook that did not try to block has a sentence only on an event nothing can block or for a background
 // command hook in Claude Code or Codex.
@@ -546,7 +630,11 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
   const cannot = `A hook cannot block ${event} in ${agent}`;
   const rule = BLOCKING[dialect].get(normalizeHookEvent(event))?.rule;
   if (rule?.length === 0) return { blocks: false, note: `${cannot}.` };
-  if (isBackgroundCommand(outcome)) {
+  const kind: HookKind = outcome.httpStatus !== undefined ? "http" : "command";
+  if (isBackgroundCommand(dialect, outcome, kind)) {
+    if (dialect === "codex" && outcome.onFailure === "block") {
+      return { blocks: false, note: 'Codex skips async command hooks configured with onFailure: "block".' };
+    }
     const note = `A background command hook cannot block ${event} in ${agent}`;
     return {
       blocks: false,
