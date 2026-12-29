@@ -799,11 +799,16 @@ test("restoring legacy shared hooks reports restored files, not active switches 
     const engine = openTestEngine(homes);
     const settings = path.join(homes.claude, "settings.json");
     const json = path.join(homes.agents!, "hooks.json");
-    const script = path.join(homes.agents!, "hooks", "guard.sh");
-    const content = '{ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "echo legacy" }] }] } }\n';
+    const privateText = "private-hook-text";
+    const control = "\u001b";
+    const bidi = "\u202e";
+    const scriptName = `guard${bidi}.sh`;
+    const script = path.join(homes.agents!, "hooks", scriptName);
+    const content = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: `echo ${privateText}${control}[31m` }] }] } }, null, 2) + "\n";
     const scriptContent = "#!/bin/sh\nexit 0\n";
     const inlineId = "agents:json:Stop:0:0";
-    const scriptId = "agents:file:hooks/guard.sh";
+    const scriptId = `agents:file:hooks/${scriptName}`;
+    const label = (text: string) => JSON.stringify(text).replaceAll(bidi, "\\u202e");
     const allowRoots = entityAllowRoots(homes);
     fs.mkdirSync(path.dirname(script), { recursive: true });
     fs.writeFileSync(settings, content);
@@ -816,9 +821,10 @@ test("restoring legacy shared hooks reports restored files, not active switches 
       stashInlineHook(homes.packdeck, { ...hook, id: inlineId, rootId: "agents", sourceFile: json }, allowRoots);
       quarantineEntity(homes.packdeck, {
         entityKind: "hook", id: scriptId, rootId: "agents", packId: "installed:agents",
-        relativePath: "hooks/guard.sh", name: "guard.sh", targetPath: script, harness: "claude", harnesses: ["claude", "grok"],
+        relativePath: `hooks/${scriptName}`, name: scriptName, targetPath: script, harness: "claude", harnesses: ["claude", "grok"],
       }, allowRoots);
       const ids = [inlineId, scriptId];
+      const previousCount = engine.switchReceipts().receipts.length;
       const results = route === "single" ? ids.map((id) => engine.toggleHook(id, true))
         : route === "panel batch" ? [engine.toggleHooksMany(ids.map((id) => ({ id, enabled: true })))]
         : [engine.switchNamedHooks(ids, true)];
@@ -833,13 +839,18 @@ test("restoring legacy shared hooks reports restored files, not active switches 
       }
       const notices = results.flatMap((result) => result.notices);
       const { receipts } = engine.switchReceipts();
-      const summaries = receipts.slice(0, results.length).flatMap(({ summary }) => summary);
-      for (const file of [json, script]) {
-        const notice = notices.find((line) => line.startsWith("Restored ") && line.includes(file));
+      assert.equal(receipts.length, previousCount + results.length, `fresh receipts: ${route}`);
+      const fresh = receipts.slice(0, results.length);
+      const summaries = fresh.flatMap(({ summary }) => summary);
+      for (const line of [...notices, ...summaries, ...fresh.map(({ action }) => action)]) {
+        assert.ok(![privateText, control, bidi].some((text) => line.includes(text)), `private or invisible text in ${route}`);
+      }
+      for (const [id, file] of [[inlineId, json], [scriptId, script]]) {
+        const notice = notices.find((line) => line.startsWith(`Restored hook ${label(id)} to ${label(file)}.`));
         assert.ok(notice, route);
         assert.ok(summaries.includes(notice), route);
       }
-      for (const { recovery } of receipts.slice(0, results.length)) assert.match(recovery, /restored shared hook is no longer listed/i, route);
+      for (const { recovery } of fresh) assert.match(recovery, /restored shared hook is no longer listed/i, route);
       assert.equal(fs.readFileSync(json, "utf8"), content, route);
       assert.equal(fs.readFileSync(script, "utf8"), scriptContent, route);
       assert.deepEqual(loadStashedHooks(homes.packdeck), [], route);

@@ -54,7 +54,7 @@ import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedPr
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
 import { parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -2870,8 +2870,8 @@ export function toggleHook(...args: Parameters<typeof switchHook>): HookToggleRe
 const ownHookSwitched = ({ changed, hook }: HookToggleResult) => changed && hook.sourceKind !== "library";
 
 const legacySharedRestore = (hook: HookRecord, enabled: boolean) => enabled && hook.rootId === "agents" && (hook.stashed || hook.quarantined);
-const sharedRestoreNotice = ({ name, sourceFile }: HookRecord) =>
-  `Restored ${name} to ${sourceFile}. It is not listed as an active hook.`;
+const sharedRestoreNotice = ({ id, sourceFile }: HookRecord) =>
+  `Restored hook ${visible(JSON.stringify(id))} to ${visible(JSON.stringify(sourceFile))}. It is not listed as an active hook.`;
 
 function withProfiles(home: string, options: ApplyOptions, effects: string[]): Pick<HookToggleResult, "effects" | "commands"> {
   const after = applyAfterHookSwitch(home, options);

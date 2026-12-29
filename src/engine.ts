@@ -4013,7 +4013,8 @@ export function openEngine(options: EngineOptions) {
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
       const result = besideLost(() => engine.toggleHook(...args));
       const [id, on, harness] = args;
-      recordHookSwitchReceipt(options.home, `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
+      const action = result.notices.length ? "Restore shared hook" : `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`;
+      recordHookSwitchReceipt(options.home, action, result, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
