@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scanAgents } from "./agents.ts";
+import { antigravitySwitchPreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher } from "./dedupe.ts";
+import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
@@ -12,7 +13,7 @@ import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
-import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { antigravityGroupHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, commandSkill, isPackInterpreter, packParts, ROOT_WORD, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
@@ -21,7 +22,7 @@ import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types
 
 export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
 export type LoadoutScope = "workspace" | "installed" | "profile" | "policy";
-export type LoadoutResolution = "active" | "shadowed" | "duplicate" | "disabled" | "needs-approval" | "refused";
+export type LoadoutResolution = "active" | "shadowed" | "duplicate" | "comparison" | "disabled" | "needs-approval" | "refused";
 export type LoadoutCostKind = "prompt-description" | "config-metadata";
 
 export const WORKSPACE_OVERRIDE_DIRS = [
@@ -117,7 +118,7 @@ export interface RawLoadoutEntry {
   // For a skill of a profile, its place among the skills the profile holds.
   profileOrder?: number;
   eligible: boolean;
-  ineligibleResolution?: "disabled" | "needs-approval" | "refused";
+  ineligibleResolution?: "comparison" | "disabled" | "needs-approval" | "refused";
   statusDetail?: string;
   contentHash?: string;
   // Set for an agent that loads every same-named copy: the folder's real place, since one reached twice loads once.
@@ -150,6 +151,7 @@ export interface LoadoutEntry {
   rootId: string;
   precedenceRank: number;
   resolution: LoadoutResolution;
+  match?: { id: string; sourceLabel: string };
   winnerId?: string;
   winnerReason?: string;
   shadowedBy?: string;
@@ -181,6 +183,7 @@ export interface LoadoutKindTotals {
   active: number;
   shadowed: number;
   duplicate: number;
+  comparison: number;
   disabled: number;
   needsApproval: number;
   refused: number;
@@ -311,6 +314,7 @@ function emptyKindTotals(): LoadoutKindTotals {
     active: 0,
     shadowed: 0,
     duplicate: 0,
+    comparison: 0,
     disabled: 0,
     needsApproval: 0,
     refused: 0,
@@ -344,6 +348,9 @@ export function summarizeLoadoutEntries(entries: readonly LoadoutEntry[]): Loado
       bucket.loaded++;
       overall.duplicate++;
       overall.loaded++;
+    } else if (entry.resolution === "comparison") {
+      bucket.comparison++;
+      overall.comparison++;
     } else if (entry.resolution === "shadowed") {
       bucket.shadowed++;
       overall.shadowed++;
@@ -390,8 +397,8 @@ function compareRawCandidates(a: RawLoadoutEntry, b: RawLoadoutEntry): number {
 }
 
 // Pure, order-independent resolution aligned with selectHarnessDedupe in src/dedupe.ts:
-// - Ineligible entries (disabled, needs-approval, refused) never load and never shadow eligible entries.
-// - Hooks combine across roots: matching hooks both run (flagged duplicate for 2x execution), never shadowed.
+// - Ineligible entries never load and never shadow eligible entries.
+// - Enabled hooks combine across roots; a profile comparison can match one without adding another loaded hook.
 // - Skills/agents: higher-precedence non-profile roots shadow same-name lower-precedence roots.
 //   A profile copy sharing a name with a non-profile winner is shadowed only when content matches
 //   (dedupe omits identical copies); different-content profile copies both load as duplicate.
@@ -450,7 +457,9 @@ export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): L
             toResolvedEntry(candidate, "duplicate", true, {
               winnerId: winner.id,
               shadowedBy: winner.sourceLabel,
-              winnerReason: `Hooks combine across roots; matches ${winner.sourceLabel} (runs twice)`,
+              winnerReason: candidate.rootId === "gemini"
+                ? `Matches ${winner.sourceLabel}. Both hooks may run.`
+                : `Hooks combine across roots; matches ${winner.sourceLabel} (runs twice)`,
             }),
           );
           continue;
@@ -483,8 +492,18 @@ export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): L
       }
     }
 
+    // Prefer an installed match. Without one, compare later declarations with the first compatible profile hook,
+    // never a disabled settings group or a hook that still needs approval.
+    let comparisonTarget = winner;
     for (const candidate of ineligible) {
-      resolved.push(toResolvedEntry(candidate, candidate.ineligibleResolution ?? "disabled", false));
+      const entry = toResolvedEntry(candidate, candidate.ineligibleResolution ?? "disabled", false);
+      if (entry.resolution === "comparison") {
+        if (comparisonTarget) entry.match = { id: comparisonTarget.id, sourceLabel: comparisonTarget.sourceLabel };
+        const match = comparisonTarget ? `Matches ${comparisonTarget.sourceLabel}. ` : "";
+        entry.statusDetail = `${match}Packdeck does not install this hook.`;
+        comparisonTarget ??= candidate;
+      }
+      resolved.push(entry);
     }
   }
 
@@ -508,6 +527,7 @@ function resolutionOrder(resolution: LoadoutResolution): number {
     case "needs-approval": return 3;
     case "refused": return 4;
     case "disabled": return 5;
+    case "comparison": return 6;
   }
 }
 
@@ -606,6 +626,7 @@ function safeReadUtf8(
   maxBytes = MAX_READ_BYTES,
   warnings?: LoadoutWarning[],
   scope: LoadoutWarning["scope"] = "user",
+  missing?: () => void,
 ): { text: string; size: number } | null {
   try {
     const stat = fs.statSync(filePath);
@@ -624,6 +645,7 @@ function safeReadUtf8(
     return { text: buf.toString("utf8"), size: buf.byteLength };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") missing?.();
     if (code !== "ENOENT" && code !== "ENOTDIR") {
       warnings?.push({ path: filePath, scope, message: `Could not read ${path.basename(filePath)}: ${code ?? String(error)}` });
     }
@@ -841,6 +863,101 @@ function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; 
     ? `${hook.event}${hook.matcher ? ` [${hook.matcher}]` : ""} http -> ${target}`
     : `${hook.event}${hook.matcher ? ` [${hook.matcher}]` : ""} ${target}`;
   return { name, summary };
+}
+
+function installedHookFields(hook: Parameters<typeof safeHookDisplay>[0], sourcePath: string, homeReader: HomeReader | null) {
+  const display = safeHookDisplay(hook);
+  const safeBytes = Buffer.byteLength(display.summary, "utf8");
+  const target = hook.command ?? (hook.url ? redactUrlOrigin(hook.url) : sourcePath);
+  return {
+    identityKey: hookIdentityKey(hook.event, hook.matcher, hook.kind, target, {
+      argv: hook.explicitArgv ? hook.argv : undefined,
+      home: hook.kind === "command" && hook.command !== undefined ? homeReader : null,
+    }),
+    kind: "hook" as const,
+    name: display.name,
+    sourcePath,
+    event: hook.event,
+    ...(hook.matcher ? { matcher: hook.matcher } : {}),
+    commandSummary: display.summary,
+    costKind: "config-metadata" as const,
+    descriptionBytes: safeBytes,
+    descriptionTokens: estimateTokens(safeBytes),
+    totalFileBytes: safeBytes,
+    totalFileTokens: estimateTokens(safeBytes),
+    costSource: "config-only (command args and URL path redacted)",
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// An absent config means no explicit disable. An unreadable one cannot establish that the plugin is enabled.
+function antigravityJson(file: string, warnings: LoadoutWarning[]): Record<string, unknown> | null {
+  let missing = false;
+  const read = safeReadUtf8(file, MAX_READ_BYTES, undefined, "user", () => { missing = true; });
+  if (missing) return {};
+  const value = read && read.size <= MAX_READ_BYTES ? parseJsonOrJsonc(read.text)?.value : null;
+  if (isRecord(value)) return value;
+  warnings.push({ scope: "user", path: file, message: "Could not check Antigravity plugin hooks" });
+  return null;
+}
+
+// The installed copy can outlive a switch or contain different hooks. Read it once outside profile projections,
+// even for a profile that is off, and never substitute the generated file or its list of part ids.
+function antigravityCopies(home: string, gemini: string, packs: PackRecord[], profiles: Profile[], reloadStatus: string, warnings: LoadoutWarning[], homeReader: HomeReader | null) {
+  const hooks: { slug: string; enabled: boolean; entry: RawLoadoutEntry }[] = [];
+  const configFile = path.join(gemini, "config.json");
+  let plugins: Record<string, unknown> | undefined;
+  for (const slug of new Set(profiles.map((profile) => pluginSlug(profile.name)))) {
+    const relative = `plugins/${slug}/hooks.json`;
+    const file = path.join(gemini, relative);
+    const groups = antigravityJson(file, warnings);
+    if (!groups || !Object.keys(groups).length) continue;
+    if (!plugins) {
+      const config = antigravityJson(configFile, warnings);
+      if (!config) break;
+      if (config.plugins !== undefined && !isRecord(config.plugins)) {
+        warnings.push({ scope: "user", path: configFile, message: "Could not read Antigravity plugin settings" });
+        break;
+      }
+      plugins = config.plugins ?? {};
+    }
+    const enabled = antigravityPluginSetting(plugins[slug]);
+    if (enabled === undefined) {
+      warnings.push({ scope: "user", path: configFile, message: `Unknown Antigravity plugin setting for ${slug}` });
+      continue;
+    }
+    const manifest = groups.$schema === undefined ? null : antigravityJson(path.join(gemini, "plugins", slug, "plugin.json"), warnings);
+    let index = 0;
+    for (const group of antigravityCopyHooks(groups, manifest)) {
+      const reason = group.enabled ? undefined : "Hook group disabled in hooks.json";
+      for (const { normEvent, matcher, details } of antigravityGroupHooks(group.events)) {
+        const entry: RawLoadoutEntry = {
+          ...installedHookFields({ ...details, event: normEvent, matcher }, file, homeReader),
+          id: `hook:antigravity:plugin:${slug}:${index++}`,
+          scope: "installed",
+          sourceLabel: `gemini/${relative}`,
+          rootId: "gemini",
+          packId: "installed:gemini",
+          precedenceRank: 30,
+          eligible: !reason,
+          ...(reason ? { ineligibleResolution: "disabled" as const, statusDetail: reason } : {}),
+          reloadStatus,
+        };
+        hooks.push({ slug, enabled, entry });
+      }
+    }
+  }
+  if (!plugins || !hooks.length) return () => [];
+  const preview = antigravitySwitchPreview(home, gemini, packs, plugins, new Set(hooks.map((hook) => hook.slug)));
+  return (flipped?: Profile[]): RawLoadoutEntry[] => {
+    const desired = flipped && preview(flipped);
+    return hooks.map(({ slug, enabled, entry }) => (desired?.get(slug) ?? enabled) ? entry : {
+      ...entry, eligible: false, ineligibleResolution: "disabled", statusDetail: "Plugin disabled in config.json",
+    });
+  };
 }
 
 interface HookCommandIdentity {
@@ -1615,12 +1732,14 @@ function execPartToHookEntry(
     sourcePath: `${packId}/${hookPart.config}`,
     rootId: profileName ? `profile:${profileName}` : `library:${packId}`,
     precedenceRank: 40,
-    eligible: !isRefused && isApproved,
+    eligible: !isRefused && isApproved && harness !== "antigravity",
     ...(isRefused
       ? { ineligibleResolution: "refused" as const, statusDetail: `Refused: ${hookPart.refused}` }
       : !isApproved
-        ? { ineligibleResolution: "needs-approval" as const, statusDetail: "Needs exact-byte approval before loading" }
-        : {}),
+        ? { ineligibleResolution: "needs-approval" as const, statusDetail: harness === "antigravity" ? "Needs exact-byte approval" : "Needs exact-byte approval before loading" }
+        : harness === "antigravity"
+          ? { ineligibleResolution: "comparison" as const }
+          : {}),
     event: hookPart.event,
     ...(matcher ? { matcher } : {}),
     commandSummary: display.summary,
@@ -1831,47 +1950,35 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const state = hook.states.find((s) => s.harness === harness);
       if (!state && !hook.harnesses.includes(harness)) continue;
       const rank = hook.enforced ? 0 : 20 + (hookOrder.get(hook.rootId) ?? 5);
-      const eligible = hook.enforced ? true : (!hook.quarantined && !hook.stashed && state?.status === "on");
+      // An Agent Plugins copy can run UserPromptSubmit even though the same event in personal settings is ignored.
+      const writtenEvent = hook.rawEvent ?? hook.event;
+      const ignored = harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(writtenEvent);
+      const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && state?.status === "on");
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
-      const display = safeHookDisplay(hook);
-      const safeBytes = Buffer.byteLength(display.summary, "utf8");
-      const target = hook.command ?? (hook.url ? redactUrlOrigin(hook.url) : hook.sourceFile);
-      const isShellCommand = hook.kind === "command" && hook.command !== undefined && hook.storage !== "standalone-file";
       const homeReader = harness === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
       baseRaw.push({
-        id: `hook:${harness}:${hook.id}`,
-        identityKey: hookIdentityKey(
-          hook.event,
-          hook.matcher,
-          hook.kind,
-          target,
-          { argv: hook.explicitArgv ? hook.argv : undefined, home: isShellCommand ? homeReader : null },
+        ...installedHookFields(
+          ignored ? { ...hook, event: writtenEvent } : hook,
+          hook.sourceFile,
+          hook.storage === "standalone-file" ? null : homeReader,
         ),
-        kind: "hook",
-        name: display.name,
+        id: `hook:${harness}:${hook.id}`,
         scope: hook.enforced ? "policy" : "installed",
         sourceLabel: hook.enforced ? "policy" : `${hook.rootId}/${hook.relativePath}`,
-        sourcePath: hook.sourceFile,
         rootId: hook.rootId,
         precedenceRank: rank,
         eligible,
         ...(!eligible ? { ineligibleResolution: "disabled" as const } : {}),
-        ...(statusDetail ? { statusDetail } : {}),
-        event: hook.event,
-        ...(hook.matcher ? { matcher: hook.matcher } : {}),
-        commandSummary: display.summary,
+        ...(ignored ? { statusDetail: `Antigravity ignores ${writtenEvent} in settings` } : statusDetail ? { statusDetail } : {}),
         packId: hook.packId,
-        costKind: "config-metadata",
-        descriptionBytes: safeBytes,
-        descriptionTokens: estimateTokens(safeBytes),
-        totalFileBytes: safeBytes,
-        totalFileTokens: estimateTokens(safeBytes),
-        costSource: "config-only (command args and URL path redacted)",
         reloadStatus: reloadDetail,
       });
     }
+    const copyHooks = harness === "antigravity" && !report.folderClosed && !isPaused
+      ? antigravityCopies(home, homes.gemini, packs, profiles, reloadDetail, warnings, hookHome.everywhere)
+      : () => [];
 
     // Installed subagents / personas
     const agentOrder = new Map((AGENT_ROOTS[harness] ?? []).map((r, idx) => [r, idx]));
@@ -1933,7 +2040,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
     const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, warnings);
     // A closed folder holds the settings that decide what its agent loads, also from ~/.agents, a project or a profile that
     // is on, so nothing is listed for that agent.
-    const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
+    const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...copyHooks(), ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
     const totals = summarizeLoadoutEntries(entries);
 
     // What-if preview: flip one profile at a time and re-run resolution including library hooks.
@@ -1941,7 +2048,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       ? profiles.map((profile) => {
           const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
           const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, []);
-          const projected = resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
+          const projected = resolveLoadoutEntries([...baseRaw, ...copyHooks(flippedProfiles), ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
           const projectedTotals = summarizeLoadoutEntries(projected);
           return computeProfileImpact(profile.name, profile.on, entries, totals, projected, projectedTotals);
         })
@@ -2033,6 +2140,10 @@ export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): 
     if (agent.descriptionsOmitted && agent.totals.byKind.skill.loaded > 0) lines.push(`  skills: ${CODEX_OMITS_DESCRIPTIONS}`);
     for (const entry of agent.entries) {
       const tag = entry.resolution === "active" ? "ON" : entry.resolution.toUpperCase();
+      if (entry.resolution === "comparison") {
+        lines.push(`  [${tag}] ${entry.kind} ${entry.name} — ${entry.sourceLabel}. ${entry.statusDetail}`);
+        continue;
+      }
       const extra = entry.shadowedBy ? ` (winner: ${entry.shadowedBy})` : entry.statusDetail ? ` (${entry.statusDetail})` : "";
       const cost = entry.costKind === "config-metadata"
         ? `${entry.descriptionBytes} B config-only`
