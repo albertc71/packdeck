@@ -143,18 +143,18 @@ def stage(*args, **kwargs):
     return copytree(*args, **kwargs)
 
 def remove(*args, **kwargs):
-    if phase in ('staging', 'cleanup'):
+    if phase in ('staging', 'cleanup', 'failed-cleanup'):
         signal.raise_signal(signal.SIGTERM)
     return rmtree(*args, **kwargs)
 
-script = 'kill -TERM "$PPID"; exit 1' if phase == 'sandbox' else 'echo "CHECK complete"'
+script = {'sandbox': 'kill -TERM "$PPID"; exit 1', 'failed-cleanup': 'exit 1'}.get(phase, 'echo "CHECK complete"')
 sys.argv = [launcher, cache, 'guards']
 with patch.object(tempfile, 'mkdtemp', allocate), patch.object(shutil, 'copytree', stage), \
      patch.object(shutil, 'rmtree', remove), patch.object(shutil, 'which', return_value='/usr/bin/node'), \
      patch.object(linux, 'command', return_value=['/bin/sh', '-c', script]):
     runpy.run_path(launcher, run_name='__main__')
 '''
-        for phase in ('allocation', 'staging', 'sandbox', 'cleanup', 'normal'):
+        for phase in ('allocation', 'staging', 'sandbox', 'cleanup', 'failed-cleanup', 'normal'):
             with self.subTest(phase=phase):
                 tmp = self.scratch / phase
                 sibling = tmp / 'packdeck-other'

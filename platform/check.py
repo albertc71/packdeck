@@ -66,8 +66,8 @@ def round_resources(native_linux):
     finally:
         if native_linux:
             signal.signal(signal.SIGTERM, previous)
-    if stopping:
-        raise RoundTerminated
+        if stopping:
+            raise RoundTerminated
 
 
 def main():
