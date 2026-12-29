@@ -56,7 +56,7 @@ Yes records live in `approvals.json` in the Packdeck home. A yes is saved before
 
 ## Antigravity copies
 
-A switch, approval or withdrawal does not run `agy`. Existing Antigravity plugin copies are left in place and can still run hooks or tool servers; Packdeck reports copies it finds and preserves its ownership records. `packdeck hooks` and `packdeck dedupe` count a profile's copy there as loaded unless Antigravity's `config.json` disables it, and `packdeck dedupe --fix` does not change it.
+A switch, approval or withdrawal does not run `agy`. Existing Antigravity plugin copies are left in place and can still run hooks or tool servers; Packdeck reports copies it finds and preserves its ownership records. `packdeck hooks` and `packdeck dedupe` count a profile's copy there as loaded unless Antigravity's `config.json` disables it, and `packdeck dedupe --fix` does not change it. After you rename or delete the profile, they still count the hooks in the copy under its old name, as long as Packdeck recorded that copy, still has the plugin it generated under that name, or finds its own list of parts in the copy.
 
 ## Settings files
 
