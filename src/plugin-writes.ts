@@ -1438,10 +1438,19 @@ function finishWaiting(home: string): boolean {
   for (const { id, phase } of readWaiting(home).toReversed()) {
     const sets = readWaiting(home);
     const set = sets.find((item) => sameSet(item, { version: 1, id, phase, steps: [] }))!;
-    const copies = set.prepared!.filter((copy) => opens(path.dirname(copy.path)) && !preparedAway(home, copy));
+    const checked = new Map<string, boolean>();
+    const canRecover = (file: string) => {
+      const folder = path.dirname(file);
+      const known = checked.get(folder);
+      if (known !== undefined) return known;
+      const open = opens(folder);
+      checked.set(folder, open);
+      return open;
+    };
+    const copies = set.prepared!.filter((copy) => canRecover(copy.path) && !preparedAway(home, copy));
     const still = set.prepared!.filter((copy) => !copies.includes(copy)).map((copy) => copy.path);
     const steps = set.steps.toReversed().filter((step) => {
-      if (opens(path.dirname(step.file)) && !stepAway(home, step, phase) && !still.some((file) => overlaps(file, step.file))) return true;
+      if (canRecover(step.file) && !stepAway(home, step, phase) && !still.some((file) => overlaps(file, step.file))) return true;
       still.push(step.file);
       return false;
     }).reverse();

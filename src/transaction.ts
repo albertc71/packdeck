@@ -398,7 +398,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     replacePluginPath(file, temporary, {
       ...(options.expected !== undefined ? { expected: options.expected } : {}),
       confirm: finalConfirm,
-      stage,
+      stage: stage?.stage,
       ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}),
     });
     stage?.finish();

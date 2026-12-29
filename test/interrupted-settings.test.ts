@@ -413,6 +413,38 @@ for (const route of ["direct", "replacement", "backup"]) test(`restart recovers 
   assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-") || name.startsWith(".plugin-write")), []);
 });
 
+for (const route of ["direct", "change set"]) test(`${route} finishes a published claim even after the next write replaces its inode`, (t) => {
+  const { home, folder, file } = setup(t);
+  const { renameSync, lstatSync } = fs;
+  const after = '{"theme":"light"}\n';
+  const closed = new Set<string>();
+  let stopped = false;
+  const hooks = [t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    renameSync(from, to);
+    if (to === file && isStageCell(path.basename(path.dirname(String(from))))) closed.add(path.dirname(String(from)));
+  }), t.mock.method(fs, "lstatSync", ((at: fs.PathLike, options?: fs.StatSyncOptions) => {
+    if (closed.has(String(at))) {
+      stopped = true;
+      throw Object.assign(new Error("could not read the empty staging folder"), { code: "EACCES" });
+    }
+    return lstatSync(at, options);
+  }) as typeof fs.lstatSync)];
+  const writeTwice = () => {
+    atomicWriteSettings(file, pending);
+    const first = fs.lstatSync(file, { bigint: true }).ino;
+    atomicWriteSettings(file, after);
+    assert.notEqual(fs.lstatSync(file, { bigint: true }).ino, first);
+  };
+  try { withWriteLock(home, () => route === "direct" ? writeTwice() : withPluginWrites(home, writeTwice)); }
+  finally { for (const hook of hooks) hook.mock.restore(); }
+  assert.equal(stopped, true);
+  withWriteLock(home, () => {});
+  assert.deepEqual(fs.readdirSync(folder), ["settings.json"]);
+  assert.equal(fs.readFileSync(file, "utf8"), after);
+  assert.equal(fs.lstatSync(file).nlink, 1);
+  assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-") || name === ".plugin-waiting.json" || name === ".plugin-write.json"), []);
+});
+
 test("a settings copy changed by hand stops recovery only until it is moved aside", (t) => {
   const { home, folder, file, open } = setup(t);
   const { unlinkSync } = fs;

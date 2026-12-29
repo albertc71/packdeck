@@ -126,7 +126,7 @@ export function transferSettingsStage(home: string, stage: SettingsStage): void 
   retire(file, found);
 }
 
-type StageEntry = SettingsStage & { identity: fs.BigIntStats };
+type StageEntry = { stage: SettingsStage; identity: fs.BigIntStats };
 
 const stageStat = (file: string) => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 const stageChanged = (stage: SettingsStage) => new ChangedOutside(`Packdeck cannot show that ${stage.copy} is the settings copy it prepared`);
@@ -166,10 +166,10 @@ export function settingsBackupSource(stage: SettingsStage): string | undefined {
   if (at.anchor?.nlink === 1n) return stage.anchor;
 }
 
-export function assertStagedSettings(stage: StageEntry, message: string, before?: fs.BigIntStats): fs.BigIntStats {
+export function assertStagedSettings({ stage, identity }: StageEntry, message: string, before?: fs.BigIntStats): fs.BigIntStats {
   const entries = stageEntries(stage);
   if (!entries?.anchor || entries.anchor.nlink !== 2n) throw new ChangedOutside(message);
-  return assertOwnedTemp(stage.copy, before ?? stage.identity, message, { links: 2n, checkMetadata: before !== undefined });
+  return assertOwnedTemp(stage.copy, before ?? identity, message, { links: 2n, checkMetadata: before !== undefined });
 }
 
 function checkStageBytes(stage: SettingsStage, file: string, info: fs.BigIntStats, creatorOnly: boolean, finished = stage.complete): void {
@@ -237,6 +237,8 @@ export function publishSettingsStage(stage: SettingsStage, target: string): void
     single.anchor.mode !== at.anchor.mode || single.anchor.uid !== at.anchor.uid || single.anchor.gid !== at.anchor.gid) throw stageChanged(stage);
   checkStageBytes(stage, stage.anchor, single.anchor, false, true);
   fs.renameSync(stage.anchor, target);
+  // A later write may replace the published inode before this empty staging folder can be removed.
+  stage.retiring = true;
 }
 
 export function createSettingsStage(source: string, copy: string, bytes: string | Buffer, writeVia: "path" | "fd", target: string, owner: number | undefined,
@@ -304,10 +306,13 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
     throw error;
   }
   return {
-    ...stage, identity: created, cleanup: clean,
+    stage, identity: created, cleanup: clean,
     finish() {
       // Publication has already finished. A failed bookkeeping write must not make it look like the rename failed.
-      try { if (cleanSettingsStage(stage, record.save)) record.forget(); } catch { /* Recovery still has the stage. */ }
+      try {
+        if (stage.retiring) record.save();
+        if (cleanSettingsStage(stage, record.save)) record.forget();
+      } catch { /* Recovery still has the stage. */ }
     },
   };
 }
