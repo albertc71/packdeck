@@ -6837,7 +6837,8 @@ test("Open in terminal on a profile's page starts an agent with that profile and
   const settings = [path.join(root, "claude", "settings.json"), path.join(root, "codex", "config.toml")];
   const before = settings.map((file) => fs.readFileSync(file, "utf8"));
 
-  const { app, page } = await launch(root, env);
+  const app = await launch(root, env);
+  const { page } = app;
   const dialog = page.locator('[data-testid="terminal-launch-dialog"]');
   const submit = dialog.locator('[data-testid="terminal-launch-submit"]');
   await openProfile(page, "Writing");
