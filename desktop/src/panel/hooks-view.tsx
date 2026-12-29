@@ -31,7 +31,9 @@ import {
   activeHookDuplicateLabel,
   hookStatusLabel,
   hookTagKey,
+  nameList,
   selectBatchHookTargets,
+  sharedHookAgents,
   unreadPackFilesForTab,
 } from "./hub-shared"
 import { oldAgentNames } from "../../../src/harness-registry"
@@ -343,7 +345,7 @@ function HooksBatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || enableSel.targets.length === 0}
-          onClick={() => actions.toggleHooksBatch(enableSel.targets, true)}
+          onClick={() => actions.toggleHooksBatch(enableSel.targets, true, activeHarness)}
         >
           Enable
         </Button>
@@ -352,7 +354,7 @@ function HooksBatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || disableSel.targets.length === 0}
-          onClick={() => actions.toggleHooksBatch(disableSel.targets, false)}
+          onClick={() => actions.toggleHooksBatch(disableSel.targets, false, activeHarness)}
         >
           Disable
         </Button>
@@ -454,6 +456,8 @@ function HookHarnessPills({ hook }: { hook: HookRecord }) {
             </Badge>
           )
         }
+        const shared = sharedHookAgents(hook, st.harness)
+        const sharedNames = shared.length > 0 ? nameList(shared.map((id) => labels[id] ?? id)) : ""
         const style = st.status === "quarantined" || st.status === "stashed" || st.status === "off-external"
           ? "border-warning-border bg-warning-soft text-warning-foreground hover:bg-warning-soft/80"
           : isOn
@@ -465,12 +469,14 @@ function HookHarnessPills({ hook }: { hook: HookRecord }) {
             type="button"
             variant="outline"
             size="xs"
-            title={st.detail ?? `Toggle ${hook.name} for ${name} (${st.mode})`}
-            aria-label={`Toggle ${hook.name} for ${name}: currently ${text}`}
+            title={st.detail ?? (sharedNames
+              ? `Switch ${hook.name} ${isOn ? "off" : "on"} (shared by ${sharedNames}; asks before changing)`
+              : `Switch ${hook.name} ${isOn ? "off" : "on"} for ${name}`)}
+            aria-label={`Toggle ${hook.name} for ${name}: currently ${text}${sharedNames ? `. Shared by ${sharedNames}` : ""}`}
             aria-pressed={isOn}
             disabled={busy}
             data-focus-key={`hook-agent:${st.harness}:${hook.id}`}
-            onClick={() => actions.toggleHook(hook.id, !isOn, st.harness)}
+            onClick={() => actions.toggleHook(hook.id, !isOn, st.harness, { singleAgent: true })}
             className={`max-w-full gap-1 rounded-md px-1.5 text-[11px] ${style}`}
           >
             <HarnessIcon harness={st.harness} className="size-3" />

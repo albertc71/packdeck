@@ -15,6 +15,7 @@ import { CommandInspector } from "./command-inspector"
 import { HookInspector } from "./hook-inspector"
 import { CapabilityReach } from "./reach-card"
 import { McpInspector } from "./mcp-inspector"
+import { SharedHookSwitchDialog } from "./shared-hook-dialog"
 import { SwitchOffAnyway } from "./switch-off-anyway"
 import { TerminalLaunchDialog } from "./terminal-launch-dialog"
 
@@ -157,7 +158,7 @@ export function Reader() {
           ? `Inspect MCP server ${r.mcpId}`
           : `Inspect command ${r.commandId}`
     return (
-      <Dialog open onOpenChange={(open) => { if (!open && !state.terminalTarget) actions.closeReader() }}>
+      <Dialog open onOpenChange={(open) => { if (!open && !state.terminalTarget ) actions.closeReader() }}>
         <DialogContent
           showCloseButton={false}
           aria-label={label}
@@ -171,6 +172,7 @@ export function Reader() {
           <PanelMessage />
         </DialogContent>
         {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
+        
       </Dialog>
     )
   }

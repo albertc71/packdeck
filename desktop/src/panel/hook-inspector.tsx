@@ -58,6 +58,7 @@ import {
   hookTagKey,
   hookTestInputKey,
   isAlwaysBlockedHookEnv,
+  sharedHookAgents,
   timeoutPresetOptions,
   type HookTestInputState,
 } from "./hub-shared"
@@ -398,6 +399,11 @@ export function HookInspector({ hookId }: { hookId: string }) {
 
             <section className="flex flex-col gap-2">
               <Cap>Per-agent status</Cap>
+              {hook.states.some((st) => sharedHookAgents(hook, st.harness).length > 0) ? (
+                <p data-testid="hook-shared-agents-note" className="text-xs text-muted-foreground">
+                  These agents read this hook from one file. Switching it from any agent below asks before changing it for all of them.
+                </p>
+              ) : null}
               <div className="flex flex-col gap-1.5">
                 {hook.states.map((st) => {
                   const name = labels[st.harness] ?? st.harness
@@ -416,7 +422,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                           checked={stateOn}
                           label={`Toggle ${hook.name} for ${name}`}
                           disabled={busy}
-                          onChange={() => actions.toggleHook(hook.id, !stateOn, st.harness)}
+                          onChange={() => actions.toggleHook(hook.id, !stateOn, st.harness, { singleAgent: true })}
                         />
                       ) : (
                         <Badge variant={hook.enforced ? "warning" : "secondary"} className="gap-1 text-[10.5px]">
