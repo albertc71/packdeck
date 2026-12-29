@@ -343,13 +343,14 @@ test("blind-spots names the commands it could not read for Codex, and only for a
   const record = path.join(generated, ".packdeck-commands.json");
   const list = fs.readFileSync(record);
   const cache = path.dirname(cached());
-  const names = () => codex().audit.warnings.flatMap((warning) => {
-    if (warning.path === undefined) {
-      assert.match(warning.message, /^Could not verify command publication for (?:Release|Audit) on /);
-      return [];
+  const releaseUnverified = "Could not verify command publication for Release on Claude Code, Codex";
+  const auditUnverified = "Could not verify command publication for Audit on Claude Code, Codex";
+  const names = () => codex().audit.warnings.map((warning) => {
+    if (warning.path !== undefined) {
+      assert.ok(!warning.message.includes(warning.path), `the report prints the path once: ${warning.message}`);
+      return warning.path;
     }
-    assert.ok(!warning.message.includes(warning.path), `the report prints the path once: ${warning.message}`);
-    return [warning.path];
+    return warning.message;
   });
   assert.deepEqual(names(), []);
 
@@ -357,27 +358,27 @@ test("blind-spots names the commands it could not read for Codex, and only for a
   const misplaced = ["command-skills", "codex-skills/x", "skills/x/SKILL.md", "command-skills/x/y/SKILL.md", "command-skills/x\\y/SKILL.md", ""].map((skillFile) => ({ ...row, skillFile }));
   for (const damaged of ["{", "{}", ...[{ ...row, file: "../x" }, ...misplaced].map((item) => JSON.stringify({ commands: [item] }))]) {
     fs.writeFileSync(record, damaged);
-    assert.deepEqual(names(), [record], damaged);
+    assert.deepEqual(names(), [releaseUnverified, record], damaged);
   }
   fs.rmSync(record);
-  assert.deepEqual(names(), [record], "a missing list beside published commands");
+  assert.deepEqual(names(), [releaseUnverified, record], "a missing list beside published commands");
   fs.writeFileSync(record, list);
 
   const published = path.join(generated, "command-skills", "ops-verify", "SKILL.md");
   const text = fs.readFileSync(published);
   fs.rmSync(published);
-  assert.deepEqual(names(), [published]);
+  assert.deepEqual(names(), [releaseUnverified, published]);
   fs.writeFileSync(published, text);
 
   const made = cached(".codex-plugin", "migrated-command-skills");
   fs.mkdirSync(path.join(made, "source-command-ship"), { recursive: true });
-  assert.deepEqual(names(), [path.join(made, "source-command-ship", "SKILL.md")]);
+  assert.deepEqual(names(), [releaseUnverified, path.join(made, "source-command-ship", "SKILL.md")]);
   // A link to itself is a folder that is there and cannot be listed, whoever runs the test. Windows may refuse to make one.
   if (process.platform !== "win32") {
     for (const place of [made, cache]) {
       fs.rmSync(place, { recursive: true });
       fs.symlinkSync(place, place);
-      assert.deepEqual(names(), [place]);
+      assert.deepEqual(names(), [releaseUnverified, place]);
       fs.rmSync(place);
       fs.mkdirSync(place, { recursive: true });
     }
@@ -393,7 +394,7 @@ test("blind-spots names the commands it could not read for Codex, and only for a
   assert.deepEqual([names(), ["codex-skills", "command-skills"].map((folder) => fs.existsSync(path.join(audit, folder)))], [[], [true, false]]);
   assert.ok(codex().listing.largest.some(({ skill }) => skill === "pd-audit:audit"));
   fs.rmSync(path.join(audit, ".packdeck-commands.json"));
-  assert.deepEqual(names(), [path.join(audit, ".packdeck-commands.json")]);
+  assert.deepEqual(names(), [auditUnverified, path.join(audit, ".packdeck-commands.json")]);
   engine.off("Audit");
 
   // This profile holds only a copy for Codex of a skill Claude Code has, and no command.
