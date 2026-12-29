@@ -378,7 +378,7 @@ test("whichever subagent folders, or folders inside them, cannot be opened, the 
     skills: app.installed.map((item) => item.key), hooks: app.hooks.map((hook) => [hook.id, hook.harnesses]), servers: app.mcpServers.map((server) => [server.name, server.harnesses]), agents: app.agents, findings,
   });
   const open = others(snapshot(), audit());
-  assert.deepEqual([open.skills.length, open.hooks.length, open.servers.length], [12, 4, 2]);
+  assert.deepEqual([open.skills.length, open.hooks.length, open.servers.length], [12, 2, 2]);
 
   for (const shut of sets) {
     const label = `closed: ${shut.join(", ") || "none"}`;

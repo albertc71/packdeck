@@ -2083,29 +2083,63 @@ test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.
   }
 });
 
-test("neither shared hook path alters the native hook list or duplicate count", (t) => {
+// Rule: for each of the seven agents, adding personal hooks in ~/.agents/hooks.json or ~/.agents/hooks/ must not change
+// the active Hooks list or duplicate results, whether or not the agent's native settings contain the same hook.
+test("bounded check: neither shared hook path alters the native hook list or duplicate count for any of the seven agents", (t) => {
   const { homes, panel, list } = open(t);
-  const hook = { event: "Stop", command: "echo same-check" };
-  const claude = path.join(homes.claude, "settings.json");
-  const shared = [path.join(homes.agents, "hooks.json"), path.join(homes.agents, "hooks", "extra.json")];
-  const compat = path.join(homes.grok, "config.toml");
-  for (const grokReadsClaude of [false, true]) {
-    write(compat, `[compat.claude]\nhooks = ${grokReadsClaude}\n`);
-    const readers = grokReadsClaude ? ["claude", "grok"] : ["claude"];
-    for (const nativeCopies of [0, 1, 2]) for (const inFile of [0, 1, 2]) for (const inDirectory of [0, 1, 2]) {
-      const label = `${nativeCopies} native, ${inFile} in shared file, ${inDirectory} in shared directory, Grok compatibility ${grokReadsClaude}`;
-      for (const [file, copies] of [[claude, nativeCopies], [shared[0], inFile], [shared[1], inDirectory]] as const) {
-        if (copies) write(file, declared(Array(copies).fill(hook)));
-        else fs.rmSync(file, { force: true });
+  const command = "echo same-check";
+  const hook = { event: "PreToolUse", command };
+  const json = (copies: number) => declared(Array(copies).fill(hook));
+  const flat = (copies: number) => JSON.stringify({ version: 1, hooks: { preToolUse: Array(copies).fill({ type: "command", command }) } });
+  const toml = (copies: number) => `[[hooks]]\nevent = "PreToolUse"\ncommand = "${command}"\n`.repeat(copies);
+  const sharedFile = path.join(homes.agents!, "hooks.json");
+  const sharedJson = path.join(homes.agents!, "hooks", "extra.json");
+  const sharedScript = path.join(homes.agents!, "hooks", "extra.sh");
+  const layouts = [
+    { native: path.join(homes.claude, "settings.json"), readers: ["claude"], text: json },
+    { native: path.join(homes.claude, "settings.json"), readers: ["claude", "grok"], text: json },
+    { native: path.join(homes.codex, "hooks.json"), readers: ["codex"], text: json },
+    { native: path.join(homes.grok, "hooks", "native.json"), readers: ["grok"], text: json },
+    { native: path.join(homes.cursor!, "hooks.json"), readers: ["cursor"], text: flat },
+    { native: path.join(homes.copilot!, "hooks", "native.json"), readers: ["copilot"], text: flat },
+    { native: path.join(homes.kimiCode!, "config.toml"), readers: ["kimi"], text: toml },
+    { native: path.join(homes.opencode!, "plugins", "guard.ts"), readers: ["opencode"], text: null },
+  ];
+  const place = (file: string, text: string | null) => {
+    if (text === null) fs.rmSync(file, { force: true });
+    else write(file, text);
+  };
+  let checked = 0;
+  for (const { native, readers, text } of layouts) {
+    write(path.join(homes.grok, "config.toml"), `[compat.claude]\nhooks = ${readers.length > 1}\n[compat.cursor]\nhooks = false\n`);
+    for (const nativeCopies of [0, 1, 2]) {
+      // OpenCode's plugin code is visible, but the duplicate check cannot count its runtime handlers statically.
+      const secondPlugin = path.join(path.dirname(native), "other.ts");
+      const plugin = 'export default () => ({ "tool.execute.before": async () => {} });\n';
+      place(native, nativeCopies ? text?.(nativeCopies) ?? plugin : null);
+      if (!text) place(secondPlugin, nativeCopies === 2 ? plugin.replace("tool.execute.before", "tool.execute.after") : null);
+      const files = Array.from({ length: nativeCopies }, (_, index) => !text && index === 1 ? secondPlugin : native);
+      const duplicates = nativeCopies === 2 && text ? readers : [];
+      for (const inFile of [0, 1, 2]) for (const inDirectory of [0, 1, 2]) for (const script of [false, true]) {
+        const label = `${readers.join("+")}: ${nativeCopies} native, ${inFile} in shared file, ${inDirectory} in shared directory, standalone script ${script}`;
+        place(sharedFile, inFile ? json(inFile) : null);
+        place(sharedJson, inDirectory ? json(inDirectory) : null);
+        place(sharedScript, script ? "#!/bin/sh\necho same-check\n" : null);
+        const rows = list("installed");
+        assert.deepEqual(rows.map(({ sourceFile, harnesses }) => [sourceFile, harnesses]).sort(), files.map((file) => [file, readers]).sort(), label);
+        for (const { duplicateStatus } of rows) {
+          assert.equal(duplicateStatus.status, duplicates.length ? "active-duplicate" : "unique", label);
+          assert.deepEqual(duplicateStatus.harnesses ?? [], duplicates, label);
+        }
+        const reported = panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness }) => harness).sort();
+        assert.deepEqual(reported, duplicates, label);
+        checked++;
       }
-      const rows = list("installed");
-      assert.deepEqual(rows.map(({ sourceFile, harnesses }) => [sourceFile, harnesses]), Array(nativeCopies).fill([claude, readers]), label);
-      const duplicates = nativeCopies === 2 ? readers : [];
-      for (const { duplicateStatus } of rows) assert.deepEqual(duplicateStatus.harnesses ?? [], duplicates, label);
-      const reported = panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness }) => harness).sort();
-      assert.deepEqual(reported, duplicates, label);
+      if (!text) place(secondPlugin, null);
     }
+    place(native, null);
   }
+  assert.equal(checked, 432);
 });
 
 // Intent: README.md, Agents and folders: a profile's plugin leaves out a hook the agent already loads, since a hook that
