@@ -16,13 +16,13 @@ import { scratchFolder } from "./scratch-folder.ts";
 // exactly when that file does not hold it. The equality alone would still hold if a matcher vanished from both, so where
 // each agent has one is checked apart. Not covered: hooks in front matter, commands with words that need quoting, and a
 // hook written to ask for its script's program first, a question the preview leaves out.
-test("bounded check: packdeck parts shows each agent a pack's hook as that agent's file of the plugin holds it (3 agents, 6 events, no matcher, *, a session source and every one or two of 10 tools)", (t) => {
+test("bounded check: packdeck parts shows each agent a pack's hook as that agent's file of the plugin holds it (3 agents, 8 events, no matcher, *, a session source and every one or two of 10 tools)", (t) => {
   const root = scratchFolder(t, "packdeck-parts-preview-");
   const bin = path.join(root, "bin");
   writeExecutableStandIn(bin, "echo");
   t.after(scopeExecutableSearch(bin));
-  // Antigravity has the first four events, and Codex all but the last.
-  const events = ["PreToolUse", "PostToolUse", "SessionStart", "Stop", "UserPromptSubmit", "Notification"];
+  // Antigravity has the first six events. Codex has all but PreInvocation, PostInvocation and Notification.
+  const events = ["PreToolUse", "PostToolUse", "SessionStart", "Stop", "PreInvocation", "PostInvocation", "UserPromptSubmit", "Notification"];
   // Packdeck knows no Antigravity name for the last tool or for the session source.
   const tools = ["Bash", "Edit", "MultiEdit", "Write", "Read", "Grep", "Glob", "WebFetch", "Task", "NotebookEdit"];
   const matchers = [undefined, "*", "startup", ...tools, ...tools.flatMap((first, index) => tools.slice(index + 1).map((second) => `${first}|${second}`))];
@@ -66,5 +66,5 @@ test("bounded check: packdeck parts shows each agent a pack's hook as that agent
     written[form] = inFile.size;
   }
   // Of the 58 matchers, 11 name something Packdeck has no Antigravity name for.
-  assert.deepEqual(written, { claude: 6 * 58, codex: 5 * 58, antigravity: 4 * (58 - 11) });
+  assert.deepEqual(written, { claude: 8 * 58, codex: 5 * 58, antigravity: 6 * (58 - 11) });
 });
