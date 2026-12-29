@@ -303,14 +303,29 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
       },
     });
     if (!stage || !record || !created) throw new Error(`Packdeck could not record its staged settings for ${source}`);
-    stage.complete = true;
-    try { record.save(); }
+    const ready = stage;
+    const saved = record;
+    ready.complete = true;
+    try { saved.save(); }
     catch (error) {
       try { clean(checkFolder); } catch (cleanup) {
         if (error instanceof Error) error.message += `; Packdeck kept ${copy}: ${String(cleanup)}`;
       }
       throw error;
     }
+    return {
+      stage: ready, identity: created, cleanup: clean,
+      finish() {
+        // The rename already succeeded. A failed retirement save must not strand an empty cell
+        // that can still be removed before another write replaces the published inode.
+        if (ready.retiring) {
+          try { saved.save(); } catch { /* Try the verified retirement even if the save failed. */ }
+        }
+        try {
+          if (cleanSettingsStage(ready, saved.save)) saved.forget();
+        } catch { /* Recovery still has the stage. */ }
+      },
+    };
   } catch (error) {
     if (cellId && !armed) {
       try {
@@ -325,17 +340,4 @@ export function createSettingsStage(source: string, copy: string, bytes: string 
     }
     throw error;
   }
-  return {
-    stage, identity: created, cleanup: clean,
-    finish() {
-      // The rename already succeeded. A failed retirement save must not strand an empty cell
-      // that can still be removed before another write replaces the published inode.
-      if (stage.retiring) {
-        try { record.save(); } catch { /* Try the verified retirement even if the save failed. */ }
-      }
-      try {
-        if (cleanSettingsStage(stage, record.save)) record.forget();
-      } catch { /* Recovery still has the stage. */ }
-    },
-  };
 }
