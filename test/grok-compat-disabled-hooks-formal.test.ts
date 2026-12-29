@@ -12,21 +12,9 @@ import { openEngine } from "../src/engine.ts";
 import { loadStashedHooks } from "../src/hooks.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { settingsAclOps } from "../src/settings-access.ts";
+import { caseSensitive } from "./case-folders.ts";
 import { commandHome } from "./command-home.ts";
 import { independentGrokHooks, type GrokOracleHook } from "./grok-loader-oracle.ts";
-
-function isDirCaseSensitive(dir: string): boolean {
-  const upper = path.join(dir, ".packdeck-case-Probe");
-  const lower = path.join(dir, ".packdeck-case-probe");
-  fs.mkdirSync(upper);
-  try {
-    fs.mkdirSync(lower, { recursive: true });
-    return fs.readdirSync(dir).filter((name) => name.toLowerCase() === ".packdeck-case-probe").length === 2;
-  } finally {
-    fs.rmSync(upper, { recursive: true, force: true });
-    fs.rmSync(lower, { recursive: true, force: true });
-  }
-}
 
 const activeTargets = (items: GrokOracleHook[]) =>
   items.filter((h) => !h.disabled).map((h) => `${h.source}|${h.event}|${h.command}`).sort();
@@ -1965,7 +1953,13 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         onWrite = undefined;
       }
 
-      for (const mode of ["batch-file-replaced", "stash-save-dir-replaced"] as const) {
+      for (const mode of [
+        "batch-file-replaced",
+        "batch-file-replaced-post-rename",
+        "batch-existing-file-replaced",
+        "stash-save-existing-file-replaced",
+        "stash-save-dir-replaced",
+      ] as const) {
         let onWrite: ((file: string) => void) | undefined;
         const { home, homes, write, engine } = openFixture(t, `packdeck-compat-undo-replace-${mode}-`, (file) => { onWrite?.(file); });
         const cursorDir = path.join(home, ".cursor");
@@ -1999,6 +1993,87 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
             () => engine.switchNamedHooks([cursorId, codexId], true),
             /simulated codex failure.*was replaced after Packdeck created it.*left untouched/,
           );
+          assert.equal(fs.readFileSync(cursorPath, "utf8"), replacedBytes);
+          assert.equal(fs.lstatSync(cursorPath, { bigint: true }).ino, replacedFileIno);
+        } else if (mode === "batch-file-replaced-post-rename") {
+          // Substituting an identical copy immediately after renameSync to cursorPath must still be caught by the
+          // verified staged identity from atomicWriteSettings rather than adopting the replacement's identity.
+          write(".cursor/keep.txt", "keep\n");
+          fs.rmSync(cursorPath);
+          fs.rmSync(codexDir, { recursive: true });
+          const fileAside = path.join(cursorDir, "hooks.aside.json");
+          const origRename = fs.renameSync;
+          let replacedFileIno = 0n;
+          let replacedBytes = "";
+          t.mock.method(fs, "renameSync", (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+            origRename(oldPath, newPath);
+            if (path.resolve(String(newPath)) === path.resolve(cursorPath) && replacedFileIno === 0n) {
+              replacedBytes = fs.readFileSync(cursorPath, "utf8");
+              origRename(cursorPath, fileAside);
+              fs.writeFileSync(cursorPath, replacedBytes);
+              replacedFileIno = fs.lstatSync(cursorPath, { bigint: true }).ino;
+            }
+          });
+          onWrite = (file) => {
+            if (file === codexPath) throw new Error("simulated codex failure");
+          };
+          try {
+            assert.throws(
+              () => engine.switchNamedHooks([cursorId, codexId], true),
+              /simulated codex failure.*was replaced after Packdeck created it.*left untouched/,
+            );
+          } finally {
+            t.mock.restoreAll();
+          }
+          assert.notEqual(replacedFileIno, 0n);
+          assert.equal(fs.readFileSync(cursorPath, "utf8"), replacedBytes);
+          assert.equal(fs.lstatSync(cursorPath, { bigint: true }).ino, replacedFileIno);
+        } else if (mode === "batch-existing-file-replaced") {
+          // Retaining the existing empty hooks.json means rollback overwrites rather than deletes; it must still check
+          // the staged identity before overwriting a replacement copy.
+          fs.rmSync(codexDir, { recursive: true });
+          const fileAside = path.join(cursorDir, "hooks.aside.json");
+          let replacedFileIno = 0n;
+          let replacedBytes = "";
+          onWrite = (file) => {
+            if (file === codexPath) {
+              replacedBytes = fs.readFileSync(cursorPath, "utf8");
+              fs.renameSync(cursorPath, fileAside);
+              fs.writeFileSync(cursorPath, replacedBytes);
+              replacedFileIno = fs.lstatSync(cursorPath, { bigint: true }).ino;
+              throw new Error("simulated codex failure");
+            }
+          };
+          assert.throws(
+            () => engine.switchNamedHooks([cursorId, codexId], true),
+            /simulated codex failure.*was replaced after Packdeck wrote it.*left untouched/,
+          );
+          assert.equal(fs.readFileSync(cursorPath, "utf8"), replacedBytes);
+          assert.equal(fs.lstatSync(cursorPath, { bigint: true }).ino, replacedFileIno);
+        } else if (mode === "stash-save-existing-file-replaced") {
+          const stashFile = path.join(homes.packdeck, "disabled-hooks.json");
+          const fileAside = path.join(cursorDir, "hooks.aside.json");
+          const origRename = fs.renameSync;
+          let replacedFileIno = 0n;
+          let replacedBytes = "";
+          t.mock.method(fs, "renameSync", (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+            if (path.resolve(String(newPath)) === path.resolve(stashFile) && replacedFileIno === 0n) {
+              replacedBytes = fs.readFileSync(cursorPath, "utf8");
+              origRename(cursorPath, fileAside);
+              fs.writeFileSync(cursorPath, replacedBytes);
+              replacedFileIno = fs.lstatSync(cursorPath, { bigint: true }).ino;
+              throw new Error("simulated stash save failure");
+            }
+            return origRename(oldPath, newPath);
+          });
+          try {
+            assert.throws(
+              () => engine.toggleHook(cursorId, true),
+              /simulated stash save failure.*was replaced after Packdeck wrote it.*left untouched/,
+            );
+          } finally {
+            t.mock.restoreAll();
+          }
           assert.equal(fs.readFileSync(cursorPath, "utf8"), replacedBytes);
           assert.equal(fs.lstatSync(cursorPath, { bigint: true }).ino, replacedFileIno);
         } else {
@@ -2085,9 +2160,15 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
       }
 
       // A combined batch whose created directories restore the exact saved reader (global/linked via ~/.codex)
-      // must succeed rather than being refused by a single-file preflight view.
+      // must publish prerequisite ~/.codex before ~/.cursor in both ID orders so echo cursor-only never becomes
+      // active between steps, and must check actual on-disk reachability at publication and undo.
       for (const order of ["codex-first", "cursor-first"] as const) {
-        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-batch-complete-plan-${order}-`);
+        const writeOrder: string[] = [];
+        const activeAtWrite: string[][] = [];
+        const { home, homes, write, engine } = openFixture(t, `packdeck-compat-batch-complete-plan-${order}-`, (file) => {
+          writeOrder.push(file);
+          activeAtWrite.push(activeTargets(independentGrokHooks(home)));
+        });
         const cursorDir = path.join(home, ".cursor");
         const cursorPath = path.join(cursorDir, "hooks.json");
         const codexDir = path.join(home, ".codex");
@@ -2111,7 +2192,11 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         fs.rmSync(cursorDir, { recursive: true });
         fs.rmSync(codexDir, { recursive: true });
 
+        writeOrder.length = 0;
+        activeAtWrite.length = 0;
         engine.switchNamedHooks(order === "codex-first" ? [codexId, cursorId] : [cursorId, codexId], true);
+        assert.deepEqual(writeOrder, [codexPath, cursorPath], order);
+        assert.deepEqual(activeAtWrite, [[], []], order);
         assert.equal(fs.existsSync(cursorPath), true, order);
         assert.equal(fs.existsSync(codexPath), true, order);
         assert.equal(loadStashedHooks(homes.packdeck).length, 0, order);
@@ -2120,6 +2205,152 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
           ["grok:linked.json|pre_tool_use|echo cursor-only"],
           order,
         );
+      }
+
+      // If prerequisite ~/.codex vanishes before Cursor publishes, Cursor must not trust a future/virtual ~/.codex.
+      {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, write, engine } = openFixture(t, "packdeck-compat-prereq-vanish-", (file) => { onWrite?.(file); });
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const codexDir = path.join(home, ".codex");
+        const codexPath = path.join(codexDir, "hooks.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        write(".codex/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]));
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.symlinkSync("../../.codex/../.cursor/hooks.json", path.join(hooksDir, "linked.json"));
+        write(".grok/disabled-hooks", "global/linked:pre_tool_use[0].hooks[0]\n");
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        engine.toggleHook(cursorId, false);
+        engine.toggleHook(codexId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+        fs.rmSync(codexDir, { recursive: true });
+
+        onWrite = (file) => {
+          if (file === cursorPath) fs.rmSync(codexDir, { recursive: true });
+        };
+        assert.throws(() => engine.switchNamedHooks([cursorId, codexId], true), /readers changed/);
+        assert.equal(fs.existsSync(cursorDir), false);
+        assert.equal(fs.existsSync(codexDir), false);
+        assert.deepEqual(activeTargets(independentGrokHooks(home)), []);
+      }
+
+      // If undo of Cursor leaves a replaced hooks.json on disk, undo of Codex must keep ~/.codex so Cursor stays off.
+      {
+        let onWrite: ((file: string) => void) | undefined;
+        const { home, write, engine } = openFixture(t, "packdeck-compat-prereq-undo-keeps-dir-", (file) => { onWrite?.(file); });
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const codexDir = path.join(home, ".codex");
+        const codexPath = path.join(codexDir, "hooks.json");
+        const copilotDir = path.join(home, ".copilot");
+        const copilotPath = path.join(copilotDir, "hooks.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        write(".codex/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]));
+        write(".copilot/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo copilot-only"]));
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.symlinkSync("../../.codex/../.cursor/hooks.json", path.join(hooksDir, "linked.json"));
+        write(".grok/disabled-hooks", "global/linked:pre_tool_use[0].hooks[0]\n");
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        const copilotId = engine.hooks().find((h) => h.sourceFile === copilotPath && h.command === "echo copilot-only")!.id;
+        engine.toggleHook(cursorId, false);
+        engine.toggleHook(codexId, false);
+        engine.toggleHook(copilotId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+        fs.rmSync(codexDir, { recursive: true });
+        fs.rmSync(copilotDir, { recursive: true });
+
+        const cursorAside = path.join(cursorDir, "hooks.aside.json");
+        onWrite = (file) => {
+          if (file === copilotPath) {
+            const bytes = fs.readFileSync(cursorPath, "utf8");
+            fs.renameSync(cursorPath, cursorAside);
+            fs.writeFileSync(cursorPath, bytes);
+            throw new Error("simulated copilot failure");
+          }
+        };
+        assert.throws(
+          () => engine.switchNamedHooks([cursorId, codexId, copilotId], true),
+          /simulated copilot failure.*was replaced after Packdeck created it.*removing .*\.codex would change .*shifting off echo cursor-only/,
+        );
+        assert.equal(fs.existsSync(cursorPath), true);
+        assert.equal(fs.existsSync(codexDir), true);
+        assert.equal(fs.existsSync(codexPath), false);
+        assert.deepEqual(activeTargets(independentGrokHooks(home)), []);
+        assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["grok:linked.json|pre_tool_use|echo cursor-only"]);
+      }
+
+      // Mutual missing-folder cycle between two restores cannot be published sequentially without exposing a hook.
+      {
+        const { home, write, engine } = openFixture(t, "packdeck-compat-prereq-cycle-");
+        const cursorDir = path.join(home, ".cursor");
+        const cursorPath = path.join(cursorDir, "hooks.json");
+        const claudeDir = path.join(home, ".claude");
+        const claudePath = path.join(claudeDir, "settings.json");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        write(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo cursor-only"]));
+        write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claude-only"]));
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.symlinkSync("../../.claude/../.cursor/hooks.json", path.join(hooksDir, "link-cursor.json"));
+        fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "link-claude.json"));
+        write(".grok/disabled-hooks", "global/link-cursor:pre_tool_use[0].hooks[0]\nglobal/link-claude:pre_tool_use[0].hooks[0]\n");
+
+        const cursorId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo cursor-only")!.id;
+        const claudeId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo claude-only")!.id;
+        engine.toggleHook(cursorId, false);
+        engine.toggleHook(claudeId, false);
+        fs.rmSync(cursorDir, { recursive: true });
+        fs.rmSync(claudeDir, { recursive: true });
+
+        assert.throws(
+          () => engine.switchNamedHooks([cursorId, claudeId], true),
+          /cycle.*nothing was switched$/,
+        );
+        assert.equal(fs.existsSync(cursorDir), false);
+        assert.equal(fs.existsSync(claudeDir), false);
+      }
+
+      // Restoring many missing JSON files in one folder must reuse one overlay and reader table per confirmation
+      // instead of rescanning all parent folders for every guard in the batch.
+      {
+        const { home, write, engine } = openFixture(t, "packdeck-compat-batch-overlay-reuse-");
+        const hooksDir = path.join(home, ".grok", "hooks");
+        const count = 20;
+        const files: string[] = [];
+        const ids: string[] = [];
+        write(".grok/hooks/keep.txt", "keep\n");
+        for (let i = 0; i < count; i += 1) {
+          const name = `h${String(i).padStart(2, "0")}.json`;
+          write(`.grok/hooks/${name}`, makeGroupJson(COMPAT_FILES[0], [`echo hook-${i}`]));
+          files.push(path.join(hooksDir, name));
+        }
+        for (let i = 0; i < count; i += 1) {
+          const id = engine.hooks({ harness: "grok" }).find((h) => h.sourceFile === files[i] && h.command === `echo hook-${i}`)!.id;
+          ids.push(id);
+        }
+        engine.switchNamedHooks(ids, false, "grok");
+        for (const f of files) fs.rmSync(f);
+
+        const origReaddir = fs.readdirSync;
+        let hooksDirReads = 0;
+        t.mock.method(fs, "readdirSync", (...args: Parameters<typeof fs.readdirSync>) => {
+          if (path.resolve(String(args[0])) === path.resolve(hooksDir)) hooksDirReads += 1;
+          return (origReaddir as (...a: unknown[]) => unknown)(...args);
+        });
+        try {
+          engine.switchNamedHooks(ids, true, "grok");
+        } finally {
+          t.mock.restoreAll();
+        }
+        for (const f of files) assert.equal(fs.existsSync(f), true, f);
+        // Without per-confirmation overlay reuse, 20 files do > 20 * 10 = 200+ extra dirCaseSensitivity reads on hooksDir.
+        assert.ok(hooksDirReads < 120, `expected bounded hooksDir readdirSync calls, got ${hooksDirReads}`);
       }
 
       {
@@ -2194,8 +2425,8 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         }
 
         const claudeDir = path.join(home, ".claude");
-        const claudeCaseSensitive = isDirCaseSensitive(claudeDir);
-        const homeCaseSensitive = isDirCaseSensitive(home);
+        const claudeCaseSensitive = caseSensitive(claudeDir);
+        const homeCaseSensitive = caseSensitive(home);
         fs.unlinkSync(linkedPath);
         fs.symlinkSync("../../.claude/Settings.json", linkedPath);
         if (claudeCaseSensitive) {
