@@ -5558,37 +5558,19 @@ export function toggleHooksMany(
           );
         }
         const restored = scanHooks(options.homes, home);
-        const { shared: atRest } = collectShared(restored);
         const keyOf = (id: string, harness: HarnessId) => `${id}\0${harness}`;
-        const atRestByKey = new Map(atRest.map((entry) => [keyOf(entry.id, entry.requestedHarness), entry]));
-        const merged = new Map<string, HookSharedReaders>(atRest.map((entry) => [keyOf(entry.id, entry.requestedHarness), { ...entry }]));
-        // Retain every live fallback observed at earlier writes in this attempt alongside the newly blocked item,
-        // recording the restored-disk starting readers on initialReaders so the next preflight validates both.
+        const atRest = new Map(collectShared(restored).shared.map((entry) => [keyOf(entry.id, entry.requestedHarness), entry]));
+        const nextByKey = new Map(atRest);
+        // Keep the actual readers observed at each write in readers and the restored-disk starting readers in
+        // initialReaders so both newly exposed and shadowed mid-batch fallbacks complete without relaxing either check.
         for (const seen of [...observed, res.needsConfirmation]) {
           const key = keyOf(seen.id, seen.requestedHarness);
-          const base = atRestByKey.get(key);
-          const starting: HarnessId[] = base ? base.readers : [seen.requestedHarness];
-          if (sameReaders(starting, seen.readers)) {
-            merged.set(key, base ?? seen);
-          } else {
-            const existing = merged.get(key);
-            merged.set(key, {
-              ...seen,
-              readers: [...new Set([...(existing?.readers ?? starting), ...seen.readers])],
-              initialReaders: starting,
-            });
-          }
+          const starting: HarnessId[] = atRest.get(key)?.readers ?? [seen.requestedHarness];
+          nextByKey.set(key, sameReaders(starting, seen.readers) ? (atRest.get(key) ?? seen) : { ...seen, initialReaders: starting });
         }
-        const nextShared: HookSharedReaders[] = [];
-        const emitted = new Set<string>();
-        for (const batchItem of items) {
-          if (batchItem.harness === undefined) continue;
-          const key = keyOf(batchItem.id, batchItem.harness);
-          const entry = merged.get(key);
-          if (!entry || emitted.has(key)) continue;
-          emitted.add(key);
-          nextShared.push(entry);
-        }
+        const nextShared = [...new Set(items.flatMap((batchItem) => (batchItem.harness !== undefined ? [keyOf(batchItem.id, batchItem.harness)] : [])))]
+          .map((key) => nextByKey.get(key))
+          .filter((entry): entry is HookSharedReaders => entry !== undefined);
         return { hooks: restored, changed: false, effects: [], notices: [], needsConfirmation: nextShared };
       }
       done.push(res);
