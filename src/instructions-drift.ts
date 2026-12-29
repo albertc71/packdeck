@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { directoryKey } from "./bindings.ts";
 import { closedBy } from "./closed-folders.ts";
 import { agentName } from "./harness-registry.ts";
 import { lineDiff, splitLines, type DiffRow } from "./line-diff.ts";
@@ -14,6 +15,7 @@ import type { HarnessId, Homes } from "./types.ts";
 
 export const MAX_INSTRUCTION_BYTES = 512 * 1024;
 const MAX_RULE_FILES = 200;
+const MAX_RULE_DEPTH = 4;
 
 export interface InstructionToolRef {
   id: HarnessId;
@@ -355,53 +357,159 @@ function collectRuleFiles(
     globalWarnings.push(`Skipped rules folder outside home directories: ${compactPath(rulesDir, opts.userHome)}`);
     return [];
   }
+
   const found: LoadedInstruction[] = [];
-  const walk = (dir: string, depth: number) => {
-    if (depth > 4 || found.length >= MAX_RULE_FILES) return;
+  const visited = new Map<string, string>();
+  let hitFileCap = false;
+  const noteFileCap = () => {
+    if (hitFileCap) return;
+    hitFileCap = true;
+    globalWarnings.push(`Stopped scanning ${compactPath(rulesDir, opts.userHome)} at ${MAX_RULE_FILES} rule files`);
+  };
+
+  interface AncestorDir {
+    key: string;
+    shown: string;
+  }
+
+  // Deferred so plain subfolders claim their canonical paths before symlinked folders pointing at them.
+  const pendingLinks: Array<{ full: string; real: string; depth: number; ancestors: AncestorDir[] }> = [];
+
+  const readRule = (full: string) => {
+    if (found.length >= MAX_RULE_FILES) {
+      noteFileCap();
+      return;
+    }
+    const rel = path.relative(rulesDir, full).replaceAll("\\", "/");
+    const stem = rel.replace(/\.(mdc|md)$/i, "").toLowerCase();
+    found.push(
+      readInstructionFile({
+        id: `rule:${opts.prefix}:${rel}`,
+        category: "modular-rule",
+        fileName: rel,
+        fullPath: full,
+        stem,
+        loadedBy: opts.loadedBy,
+        userHome: opts.userHome,
+        boundaries: opts.boundaries,
+      }),
+    );
+  };
+
+  // Reported together after each scan: a linked folder may hold a package tree with hundreds of folders past the limit.
+  let tooDeep: string[] = [];
+
+  const walk = (dir: string, real: string, depth: number, ancestors: AncestorDir[], linked = false) => {
+    const shown = compactPath(dir, opts.userHome);
+    const key = directoryKey(real);
+
+    const loopOrigin = ancestors.find((anc) => insideRoot(anc.key, [key]));
+    if (loopOrigin) {
+      globalWarnings.push(
+        loopOrigin.key === key
+          ? `Skipped rules folder symlink loop: ${shown} (leads back to ${loopOrigin.shown})`
+          : `Skipped rules folder symlink loop: ${shown} (contains ${loopOrigin.shown})`,
+      );
+      return;
+    }
+
+    const alreadyAt = visited.get(key);
+    if (alreadyAt) {
+      globalWarnings.push(`Skipped duplicate rules folder: ${shown} (already scanned at ${alreadyAt})`);
+      return;
+    }
+
+    if (depth > MAX_RULE_DEPTH) {
+      tooDeep.push(shown);
+      return;
+    }
+
+    // Plain folders are still opened past the limit, so a linked folder inside one is named.
+    if (linked && found.length >= MAX_RULE_FILES) {
+      noteFileCap();
+      globalWarnings.push(`Skipped rules folder past the ${MAX_RULE_FILES} rule file limit: ${shown}`);
+      return;
+    }
+
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch (error) {
-      globalWarnings.push(`Could not list rules folder: ${compactPath(dir, opts.userHome)} (${errorCode(error)})`);
+      globalWarnings.push(`Could not list rules folder: ${shown} (${errorCode(error)})`);
       return;
     }
     // A folder without search permission can still be listed, but nothing inside it can be opened.
     const closed = closedBy(dir);
     if (closed) {
-      globalWarnings.push(`Could not read rules folder: ${compactPath(dir, opts.userHome)} (${errorCode(closed)})`);
+      globalWarnings.push(`Could not read rules folder: ${shown} (${errorCode(closed)})`);
       return;
     }
+
+    // Record only after listing and search both succeed so a second link to a closed folder still reports EACCES.
+    visited.set(key, shown);
+    const nextAncestors: AncestorDir[] = [...ancestors, { key, shown }];
+
     for (const entry of entries) {
-      if (found.length >= MAX_RULE_FILES) {
-        globalWarnings.push(`Stopped scanning ${compactPath(rulesDir, opts.userHome)} at ${MAX_RULE_FILES} rule files`);
-        return;
-      }
       if (entry.name.startsWith(".")) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        walk(full, depth + 1);
+        walk(full, path.join(real, entry.name), depth + 1, nextAncestors);
         continue;
       }
-      if (!entry.isFile() && !entry.isSymbolicLink()) continue;
       const lower = entry.name.toLowerCase();
-      if (!opts.extensions.some((ext) => lower.endsWith(ext))) continue;
-      const rel = path.relative(rulesDir, full).replaceAll("\\", "/");
-      const stem = rel.replace(/\.(mdc|md)$/i, "").toLowerCase();
-      found.push(
-        readInstructionFile({
-          id: `rule:${opts.prefix}:${rel}`,
-          category: "modular-rule",
-          fileName: rel,
-          fullPath: full,
-          stem,
-          loadedBy: opts.loadedBy,
-          userHome: opts.userHome,
-          boundaries: opts.boundaries,
-        }),
+      const isRuleExt = opts.extensions.some((ext) => lower.endsWith(ext));
+      if (entry.isFile()) {
+        if (isRuleExt) readRule(full);
+        continue;
+      }
+      if (!entry.isSymbolicLink()) continue;
+
+      const linkShown = compactPath(full, opts.userHome);
+      let realTarget: string;
+      let targetStat: fs.Stats;
+      try {
+        realTarget = fs.realpathSync(full);
+        targetStat = fs.statSync(realTarget);
+      } catch (error) {
+        if (isRuleExt) {
+          readRule(full);
+        } else {
+          globalWarnings.push(
+            isGone(error)
+              ? `Broken symlink for rules folder: ${linkShown}`
+              : `Could not read rules folder: ${linkShown} (${errorCode(error)})`,
+          );
+        }
+        continue;
+      }
+
+      if (targetStat.isDirectory()) {
+        if (!isAllowedTarget(realTarget, opts.boundaries)) {
+          globalWarnings.push(`Skipped rules folder outside home directories: ${linkShown}`);
+          continue;
+        }
+        pendingLinks.push({ full, real: realTarget, depth: depth + 1, ancestors: nextAncestors });
+        continue;
+      }
+
+      if (isRuleExt) readRule(full);
+    }
+  };
+
+  const scan = (dir: string, real: string, depth: number, ancestors: AncestorDir[], linked: boolean) => {
+    tooDeep = [];
+    walk(dir, real, depth, ancestors, linked);
+    if (tooDeep.length === 1) globalWarnings.push(`Skipped rules folder deeper than ${MAX_RULE_DEPTH} levels: ${tooDeep[0]}`);
+    if (tooDeep.length > 1) {
+      globalWarnings.push(
+        `Skipped ${tooDeep.length} folders deeper than ${MAX_RULE_DEPTH} levels in rules folder: ${compactPath(dir, opts.userHome)} (first ${tooDeep[0]})`,
       );
     }
   };
-  walk(rulesDir, 0);
+
+  scan(rulesDir, realDir, 0, [], false);
+  // Scanning a linked folder can add more links, and for...of reaches those too.
+  for (const next of pendingLinks) scan(next.full, next.real, next.depth, next.ancestors, true);
   return found;
 }
 
