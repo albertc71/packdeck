@@ -376,13 +376,12 @@ export function apply(
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => {
         if (!agent) return editOwned(home, state, file, writeOptions, mutate, confirm);
         const own = held.get(agent)!;
-        const folder = resolvedPlace(path.dirname(file));
         try {
           const place = editOwned(home, state, file, writeOptions, mutate, confirm, agent, undefined, own);
-          // The next of the same agent's settings files misses this one too, in a folder that held nothing before.
+          // The next of the same agent's settings files misses this one too, in a folder that held nothing before. A link to
+          // such a folder may lead to another one by now, which is then the one that can lose this file.
           own.push(file);
-          // Not place's own folder: the settings file can itself be a link that leads out of the agent's folder.
-          places.set(agent, folder);
+          places.set(agent, path.dirname(place));
           return place;
         } catch (error) {
           // Files lost while one is being replaced fail that step by whatever it asks first, such as the file's access rules.
