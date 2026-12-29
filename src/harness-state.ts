@@ -434,18 +434,19 @@ export const CODEX_OMITS_DESCRIPTIONS = "names and locations only (Codex omits d
 const CODEX_PLUGIN_VERSION = "0.0.0-h000000000000";
 
 // Where Codex lists a profile's skill: in its own copy of the profile's plugin, not in the library. Every switch publishes
-// each profile, on or off; one not published yet is taken to share its copies with the other agents.
+// each profile, on or off; one not published yet is taken to share its copies with the other agents. A command's folder is
+// known from its record or its preview, so it is given.
 export function codexPluginSkillFile(
   homes: Pick<Homes, "codex">,
   home: string,
   profileName: string,
   skillName: string,
-  sharedFolder: "skills" | "command-skills" = "skills",
+  commandFolder?: string,
 ): string {
   const slug = pluginSlug(profileName);
   const skill = path.join(skillLinkName(skillName), "SKILL.md");
-  const scoped = fs.existsSync(path.join(home, "generated", "marketplace", "plugins", slug, "codex-skills", skill));
-  return path.join(homes.codex, "plugins", "cache", "packdeck", slug, CODEX_PLUGIN_VERSION, scoped ? "codex-skills" : sharedFolder, skill);
+  const scoped = () => fs.existsSync(path.join(home, "generated", "marketplace", "plugins", slug, "codex-skills", skill));
+  return path.join(homes.codex, "plugins", "cache", "packdeck", slug, CODEX_PLUGIN_VERSION, commandFolder ?? (scoped() ? "codex-skills" : "skills"), skill);
 }
 
 export interface CodexSkillDescriptionSetting {

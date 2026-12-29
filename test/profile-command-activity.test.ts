@@ -338,6 +338,7 @@ test("the command preview accounts for a namesake profile skill omitted for Code
   engine.on("Notes");
   assert.ok(current().includes("codex:Notes:draft-notes"));
   assert.equal(codex().totals.loaded, preview.projectedLoadedCount);
+  assert.equal(codex().totals.descriptionBytes, preview.projectedDescriptionBytes);
 });
 
 // A command edited while the rest of the inventory is being scanned must not be returned with the old digest.
