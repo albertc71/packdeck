@@ -392,7 +392,7 @@ export type HookTestInputState = {
   envOptIn: string[]
   cwdMode: "scratch" | "custom"
   customCwd: string
-  timeoutSec: number
+  timeoutSec?: number
   allowHttp: boolean
 }
 
@@ -407,7 +407,7 @@ export function hookTestInputKey(input: HookTestInputState): string {
     [...new Set(input.envOptIn.map((n) => n.trim()).filter((n) => n && !isAlwaysBlockedHookEnv(n)))].sort(),
     input.cwdMode,
     input.cwdMode === "custom" ? input.customCwd.trim() : "",
-    input.timeoutSec,
+    input.timeoutSec ?? null,
     input.allowHttp,
   ])
 }
@@ -442,7 +442,7 @@ export function buildHookTestRequest(gate: HookTestGateState, runId: string) {
     stdinJson: input.stdinJson ?? preview.stdinJson,
     envOptIn: [...new Set(input.envOptIn.map((n) => n.trim()).filter((n) => n && !isAlwaysBlockedHookEnv(n)))].sort(),
     ...(input.cwdMode === "custom" ? { cwd: input.customCwd.trim() } : {}),
-    timeoutSec: input.timeoutSec,
+    ...(input.timeoutSec !== undefined ? { timeoutSec: input.timeoutSec } : {}),
     allowHttp: input.allowHttp,
   }
 }

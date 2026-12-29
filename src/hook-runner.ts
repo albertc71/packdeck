@@ -11,6 +11,16 @@ import { agentName } from "./harness-registry.ts";
 import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
 import { documentedBlocking, documentedEvent } from "./hook-blocking.ts";
+import {
+  DEFAULT_HOOK_TIMEOUT_MS,
+  MAX_HOOK_TIMEOUT_MS,
+  MIN_HOOK_TIMEOUT_MS,
+  documentedHookTimeout,
+  formatHookTimeout,
+  timeoutPresetOptions,
+  type DocumentedHookTimeout,
+  type HookTimeoutSource,
+} from "./hook-timeouts.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
@@ -28,9 +38,16 @@ const DESKTOP = agentName("cursor");
 export const HOOK_DIALECTS = ["claude", "grok", "antigravity", "codex", "cursor", "copilot"] as const;
 export type HookDialect = (typeof HOOK_DIALECTS)[number];
 
-export const DEFAULT_HOOK_TIMEOUT_MS = 30_000;
-export const MIN_HOOK_TIMEOUT_MS = 100;
-export const MAX_HOOK_TIMEOUT_MS = 120_000;
+export {
+  DEFAULT_HOOK_TIMEOUT_MS,
+  MAX_HOOK_TIMEOUT_MS,
+  MIN_HOOK_TIMEOUT_MS,
+  documentedHookTimeout,
+  formatHookTimeout,
+  timeoutPresetOptions,
+  type DocumentedHookTimeout,
+  type HookTimeoutSource,
+};
 export const MAX_HOOK_OUTPUT_BYTES = 256 * 1024;
 const HARD_FLOOD_BYTES = 16 * 1024 * 1024;
 const MAX_STDIN_BYTES = 512 * 1024;
@@ -186,6 +203,12 @@ export interface HookTestPreview {
   cwd: string;
   cwdWarning: string | null;
   timeoutMs: number;
+  timeoutDefaultMs: number;
+  timeoutBaseMs: number;
+  timeoutBaseSource: HookTimeoutSource;
+  timeoutMaxMs: number;
+  timeoutMaxFromAgent: boolean;
+  timeoutSource: HookTimeoutSource;
   timeoutClamped: boolean;
   maxOutputBytes: number;
   httpRequest: HookHttpRequestPreview | null;
@@ -1364,42 +1387,93 @@ function readHttpHeadersFromSource(homes: Homes, home: string, hook: HookRecord)
   return extractStringHeaders(target);
 }
 
+export interface ResolvedHookTimeout {
+  timeoutMs: number;
+  defaultMs: number;
+  maxMs: number;
+  maxFromAgent: boolean;
+  source: HookTimeoutSource;
+  clamped: boolean;
+  warning?: string;
+}
+
 export function resolveTimeoutMs(
   hookTimeoutSec: number | undefined,
-  options: { timeoutSec?: number; timeoutMs?: number },
-): { timeoutMs: number; clamped: boolean; warning?: string } {
+  options: {
+    timeoutSec?: number;
+    timeoutMs?: number;
+    dialect?: HookDialect;
+    event?: string;
+    kind?: HookKind;
+    agentHook?: boolean;
+  } = {},
+): ResolvedHookTimeout {
+  const limit: DocumentedHookTimeout = options.dialect !== undefined
+    ? documentedHookTimeout(options.dialect, options.event ?? "", options.kind ?? "command", options.agentHook ?? false)
+    : {
+        defaultMs: DEFAULT_HOOK_TIMEOUT_MS,
+        defaultDocumented: false,
+        maxMs: MAX_HOOK_TIMEOUT_MS,
+        maxFromAgent: false,
+        event: options.event ?? "",
+      };
+
   let requested: number;
+  let source: HookTimeoutSource;
   if (options.timeoutMs !== undefined) {
     if (typeof options.timeoutMs !== "number" || !Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
       throw new PackdeckError("timeoutMs must be a positive finite number");
     }
     requested = Math.round(options.timeoutMs);
+    source = "override";
   } else if (options.timeoutSec !== undefined) {
     if (typeof options.timeoutSec !== "number" || !Number.isFinite(options.timeoutSec) || options.timeoutSec <= 0) {
       throw new PackdeckError("timeout must be a positive number of seconds");
     }
     requested = Math.round(options.timeoutSec * 1000);
+    source = "override";
   } else if (typeof hookTimeoutSec === "number" && Number.isFinite(hookTimeoutSec) && hookTimeoutSec > 0) {
     requested = Math.round(hookTimeoutSec * 1000);
+    source = "hook";
   } else {
-    requested = DEFAULT_HOOK_TIMEOUT_MS;
+    requested = limit.defaultMs;
+    source = limit.defaultDocumented ? "agent-default" : "fallback";
   }
 
   if (requested < MIN_HOOK_TIMEOUT_MS) {
     return {
       timeoutMs: MIN_HOOK_TIMEOUT_MS,
+      defaultMs: limit.defaultMs,
+      maxMs: limit.maxMs,
+      maxFromAgent: limit.maxFromAgent,
+      source,
       clamped: true,
       warning: `Timeout ${requested}ms is below minimum; raised to ${MIN_HOOK_TIMEOUT_MS}ms.`,
     };
   }
-  if (requested > MAX_HOOK_TIMEOUT_MS) {
+  if (requested > limit.maxMs) {
+    const agentLabel = limit.maxFromAgent && options.dialect ? agentName(options.dialect) : null;
+    const warning = agentLabel
+      ? `Timeout ${formatHookTimeout(requested)} exceeds ${agentLabel}'s ${formatHookTimeout(limit.maxMs)} maximum for ${limit.event}; clamped to ${formatHookTimeout(limit.maxMs)}.`
+      : `Timeout ${formatHookTimeout(requested)} exceeds Packdeck's ${formatHookTimeout(limit.maxMs)} test maximum; clamped to ${formatHookTimeout(limit.maxMs)}.`;
     return {
-      timeoutMs: MAX_HOOK_TIMEOUT_MS,
+      timeoutMs: limit.maxMs,
+      defaultMs: limit.defaultMs,
+      maxMs: limit.maxMs,
+      maxFromAgent: limit.maxFromAgent,
+      source,
       clamped: true,
-      warning: `Timeout ${Math.round(requested / 1000)}s exceeds the ${MAX_HOOK_TIMEOUT_MS / 1000}s maximum; clamped to ${MAX_HOOK_TIMEOUT_MS / 1000}s.`,
+      warning,
     };
   }
-  return { timeoutMs: requested, clamped: false };
+  return {
+    timeoutMs: requested,
+    defaultMs: limit.defaultMs,
+    maxMs: limit.maxMs,
+    maxFromAgent: limit.maxFromAgent,
+    source,
+    clamped: false,
+  };
 }
 
 function expandHomeDir(value: string, userHome: string): string {
@@ -1485,7 +1559,9 @@ function resolvePreviewInternal(
   }
 
   const hookTimeout = hook.timeout ?? (typeof part?.entry.timeout === "number" ? part.entry.timeout : undefined);
-  const timeoutResolved = resolveTimeoutMs(hookTimeout, options);
+  const timeoutContext = { dialect, event, kind: hook.kind, agentHook: Boolean(hook.kind === "command" && hook.prompt) };
+  const timeoutResolved = resolveTimeoutMs(hookTimeout, { ...options, ...timeoutContext });
+  const baseTimeoutResolved = resolveTimeoutMs(hookTimeout, timeoutContext);
   if (timeoutResolved.warning) warnings.push(timeoutResolved.warning);
 
   const allowHttp = options.allowHttp === true;
@@ -1779,6 +1855,12 @@ function resolvePreviewInternal(
     cwd: previewCwd,
     cwdWarning,
     timeoutMs: timeoutResolved.timeoutMs,
+    timeoutDefaultMs: timeoutResolved.defaultMs,
+    timeoutBaseMs: baseTimeoutResolved.timeoutMs,
+    timeoutBaseSource: baseTimeoutResolved.source,
+    timeoutMaxMs: timeoutResolved.maxMs,
+    timeoutMaxFromAgent: timeoutResolved.maxFromAgent,
+    timeoutSource: timeoutResolved.source,
     timeoutClamped: timeoutResolved.clamped,
     maxOutputBytes: MAX_HOOK_OUTPUT_BYTES,
     httpRequest,

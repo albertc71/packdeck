@@ -34,6 +34,11 @@ import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
 import {
+  formatHookTimeout,
+  MAX_HOOK_TIMEOUT_MS,
+  timeoutPresetOptions,
+} from "../../../src/hook-timeouts"
+import {
   CLAUDE_TOOL_EVENTS,
   evaluateClaudeHookTrigger,
   type ClaudeToolEvent,
@@ -365,7 +370,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                 </div>
                 <div>
                   <div className="text-[11px] text-muted-foreground">Fail policy &amp; timeout</div>
-                  <div>{hook.failClosed ? "Fail-closed" : "Fail-open"}{hook.timeout ? ` · ${hook.timeout}s` : ""}</div>
+                  <div>{hook.failClosed ? "Fail-closed" : "Fail-open"}{hook.timeout ? ` · ${formatHookTimeout(hook.timeout * 1000)}` : ""}</div>
                 </div>
                 {hook.command ? (
                   <div className="col-span-full">
@@ -728,7 +733,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const [envOptIn, setEnvOptIn] = React.useState<string[]>([])
   const [cwdMode, setCwdMode] = React.useState<"scratch" | "custom">("scratch")
   const [customCwd, setCustomCwd] = React.useState("")
-  const [timeoutSec, setTimeoutSec] = React.useState(30)
+  const [timeoutSec, setTimeoutSec] = React.useState<number | undefined>(undefined)
   const [allowHttp, setAllowHttp] = React.useState(false)
   const [showKeptEnv, setShowKeptEnv] = React.useState(false)
   const [previewNonce, setPreviewNonce] = React.useState(0)
@@ -788,7 +793,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         ...(customStdin !== null ? { stdinJson: customStdin } : {}),
         envOptIn: sanitizedOptIn,
         ...(cwdMode === "custom" && customCwd.trim() ? { cwd: customCwd.trim() } : {}),
-        timeoutSec,
+        ...(timeoutSec !== undefined ? { timeoutSec } : {}),
         allowHttp,
       }
       void request("packdeck.hook.preview", payload).then(
@@ -932,6 +937,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               setDialect(e.target.value as HookDialect)
               setEvent(undefined)
               setCustomStdin(null)
+              setTimeoutSec(undefined)
             }}
           >
             {(preview?.availableDialects ?? (Object.keys(DIALECT_LABELS) as HookDialect[])).map((d) => (
@@ -953,6 +959,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             onChange={(e) => {
               setEvent(e.target.value)
               setCustomStdin(null)
+              setTimeoutSec(undefined)
             }}
           >
             {presets.length > 0
@@ -971,12 +978,19 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             id="hook-timeout-select"
             size="sm"
             aria-label="Timeout seconds"
-            value={String(timeoutSec)}
+            value={timeoutSec === undefined ? "" : String(timeoutSec)}
             disabled={running}
-            onChange={(e) => setTimeoutSec(Number(e.target.value))}
+            onChange={(e) => setTimeoutSec(e.target.value === "" ? undefined : Number(e.target.value))}
           >
-            {[5, 15, 30, 60, 120].map((sec) => (
-              <NativeSelectOption key={sec} value={String(sec)}>{sec} seconds</NativeSelectOption>
+            <NativeSelectOption value="">
+              {preview
+                ? `${preview.timeoutBaseSource === "hook" ? "Hook" : "Default"} (${formatHookTimeout(preview.timeoutBaseMs)})`
+                : "Default"}
+            </NativeSelectOption>
+            {timeoutPresetOptions(preview?.timeoutMaxMs ?? MAX_HOOK_TIMEOUT_MS).map((sec) => (
+              <NativeSelectOption key={sec} value={String(sec)}>
+                {sec === 1 ? "1 second" : `${sec} seconds`}
+              </NativeSelectOption>
             ))}
           </NativeSelect>
         </div>
@@ -1225,6 +1239,15 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                 ))}
               </div>
             ) : null}
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span>Timeout:</span>
+              <span data-testid="hook-preview-timeout" className="text-foreground">
+                {formatHookTimeout(preview.timeoutMs)} (
+                {preview.timeoutMaxFromAgent ? `${DIALECT_LABELS[preview.dialect]} max ` : "max "}
+                {formatHookTimeout(preview.timeoutMaxMs)})
+              </span>
+            </div>
 
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
               <span>Preview hash:</span>

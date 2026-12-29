@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import type { HookExpectation, HookGuardrail, HookGuardrailInput, HookGuardrailResult, HookGuardrailReview } from "../../../src/hook-runner"
+import { formatHookTimeout } from "../../../src/hook-timeouts"
 import { request } from "./model"
 import { Cap } from "./parts"
 
@@ -144,7 +145,7 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
           <p><strong>Preview SHA-256:</strong> <code className="font-mono break-all">{current.previewHash}</code></p>
           {current.cases.map(({ fixture, preview }) => (
             <details key={fixture.id}>
-              <summary className="cursor-pointer">{fixture.name} · {preview.dialect} · {preview.event} · {preview.timeoutMs / 1000}s</summary>
+              <summary className="cursor-pointer">{fixture.name} · {preview.dialect} · {preview.event} · {formatHookTimeout(preview.timeoutMs)}</summary>
               <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap font-mono">{preview.stdinJson}</pre>
             </details>
           ))}

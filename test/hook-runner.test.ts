@@ -839,7 +839,7 @@ test("supports CLI end-to-end options, stashed/quarantined hooks, non-runnable e
       JSON.stringify({
         hooks: {
           PreToolUse: [
-            { matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" -e "console.log(JSON.stringify({ decision: 'allow' }))"`, timeout: 500 }] },
+            { matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" -e "console.log(JSON.stringify({ decision: 'allow' }))"`, timeout: 700 }] },
             { matcher: "Write", hooks: [{ type: "prompt", prompt: "Check write safety" }] },
           ],
         },
@@ -855,10 +855,19 @@ test("supports CLI end-to-end options, stashed/quarantined hooks, non-runnable e
     const promptHook = hooks.find((h) => h.kind === "prompt")!;
     const extHook = hooks.find((h) => h.kind === "extension")!;
 
-    // Timeout > 120s clamps to 120s with warning; default is 30s; invalid throws
-    assert.deepEqual(resolveTimeoutMs(undefined, {}), { timeoutMs: DEFAULT_HOOK_TIMEOUT_MS, clamped: false });
-    assert.equal(resolveTimeoutMs(500, {}).timeoutMs, MAX_HOOK_TIMEOUT_MS);
-    assert.equal(resolveTimeoutMs(500, {}).clamped, true);
+    // Timeout > 600s clamps to 600s with warning; 500s stays unclamped; default fallback is 30s; invalid throws
+    assert.deepEqual(resolveTimeoutMs(undefined, {}), {
+      timeoutMs: DEFAULT_HOOK_TIMEOUT_MS,
+      defaultMs: DEFAULT_HOOK_TIMEOUT_MS,
+      maxMs: MAX_HOOK_TIMEOUT_MS,
+      maxFromAgent: false,
+      source: "fallback",
+      clamped: false,
+    });
+    assert.equal(resolveTimeoutMs(500, {}).timeoutMs, 500_000);
+    assert.equal(resolveTimeoutMs(500, {}).clamped, false);
+    assert.equal(resolveTimeoutMs(700, {}).timeoutMs, MAX_HOOK_TIMEOUT_MS);
+    assert.equal(resolveTimeoutMs(700, {}).clamped, true);
     assert.throws(() => resolveTimeoutMs(undefined, { timeoutSec: 0 }), /positive/i);
     assert.throws(() => resolveTimeoutMs(undefined, { timeoutMs: -5 }), /positive/i);
 

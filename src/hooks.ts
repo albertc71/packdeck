@@ -500,7 +500,22 @@ function collectHandlerHookConditions(
   return out;
 }
 
-function extractHookDetails(record: Record<string, unknown>): {
+function extractHookTimeout(record: Record<string, unknown>, copilot = false): number | undefined {
+  // Copilot documents timeoutSec as primary and timeout as an alias used only when timeoutSec is absent.
+  if (copilot && Object.hasOwn(record, "timeoutSec") && record.timeoutSec !== undefined) {
+    return typeof record.timeoutSec === "number" && Number.isFinite(record.timeoutSec) && record.timeoutSec > 0
+      ? record.timeoutSec
+      : undefined;
+  }
+  return typeof record.timeout === "number" && Number.isFinite(record.timeout) && record.timeout > 0
+    ? record.timeout
+    : undefined;
+}
+
+function extractHookDetails(
+  record: Record<string, unknown>,
+  options: { copilot?: boolean } = {},
+): {
   kind: HookKind;
   command?: string;
   argv?: string[];
@@ -531,7 +546,7 @@ function extractHookDetails(record: Record<string, unknown>): {
   const fullCommand = command && explicitArgs && explicitArgs.length > 0
     ? [command, ...explicitArgs].join(" ")
     : command;
-  const timeout = typeof record.timeout === "number" && Number.isFinite(record.timeout) ? record.timeout : undefined;
+  const timeout = extractHookTimeout(record, options.copilot === true);
   const failClosed = typeof record.failClosed === "boolean"
     ? record.failClosed
     : typeof record.fail_closed === "boolean"
@@ -994,7 +1009,7 @@ function scanStandardJsonHookFile(
         : [{ rec: group, hookIndex: 0, flatEntry: true }];
 
       for (const { rec, hookIndex, flatEntry } of innerList) {
-        const details = extractHookDetails(rec);
+        const details = extractHookDetails(rec, { copilot: opts.rootId === "copilot" });
         if (!details) continue;
         if (!Array.isArray(opts.records)) {
           opts.records.inSettings.push({ ...details, sourceFile: filePath });
@@ -1952,6 +1967,9 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
           ...(entry.entryJson ? collectHandlerHookConditions(entry.entryJson, Boolean(entry.flatEntry), false) : []),
         ])]
       : [];
+    const stashedTimeout = entry.entryJson && entry.rootId === "copilot"
+      ? extractHookTimeout(entry.entryJson, true)
+      : entry.hookSnapshot.timeout;
     records.push({
       id: entry.id,
       name: entry.hookSnapshot.name,
@@ -1968,7 +1986,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(entry.hookSnapshot.explicitArgv ? { explicitArgv: true } : {}),
       ...(typeof entry.entryJson?.shell === "string" ? { shell: entry.entryJson.shell } : {}),
       ...(entry.hookSnapshot.url !== undefined ? { url: entry.hookSnapshot.url, host: parseHost(entry.hookSnapshot.url) } : {}),
-      ...(entry.hookSnapshot.timeout !== undefined ? { timeout: entry.hookSnapshot.timeout } : {}),
+      ...(stashedTimeout !== undefined ? { timeout: stashedTimeout } : {}),
       ...(entry.hookSnapshot.failClosed !== undefined ? { failClosed: entry.hookSnapshot.failClosed } : {}),
       ...(entry.hookSnapshot.env !== undefined ? { env: entry.hookSnapshot.env } : {}),
       ...(entry.groupIndex !== undefined ? { groupIndex: entry.groupIndex } : {}),
