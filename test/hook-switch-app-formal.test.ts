@@ -1,0 +1,522 @@
+// Intent: in the app, a hook's switch for one agent changes the hook for that agent only, or shows that it is switched
+// for every agent that reads it before changing anything.
+// Bounded check over the real engine and panel request handlers across 8 agent/symlink/case-folding layouts,
+// single-item and mixed-batch switches, off and on, unconfirmed/stale/exact confirmation, and live TOCTOU reader changes.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { homesFromEnv } from "../src/paths.ts";
+import { loadSwitchReceipts } from "../src/store.ts";
+import type { HarnessId, HookRecord } from "../src/types.ts";
+import { canLinkFiles } from "./link-swap.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+const command = (name: string) => ({ type: "command", command: `echo ${name}` });
+const json = (hooks: Record<string, unknown>) => `${JSON.stringify({ hooks }, null, 2)}\n`;
+const bash = (...names: string[]) => json({ PreToolUse: [{ matcher: "Bash", hooks: names.map(command) }] });
+const script = (name: string) => `#!/bin/sh\necho ${name}\n`;
+const plugin = "export default function () {}\n";
+const piPackage = (file: string) => `${JSON.stringify({ pi: { extensions: [file] } }, null, 2)}\n`;
+
+// A hook in every settings file and folder Packdeck can switch one in, one neighbor included.
+const FILES = {
+  ".claude/settings.json": bash("guard", "log"),
+  ".claude/settings.local.json": bash("local"),
+  ".codex/hooks.json": bash("codex"),
+  ".codex/hooks/check.sh": script("check"),
+  ".grok/hooks/lint.json": bash("lint"),
+  ".grok/hooks/tidy.sh": script("tidy"),
+  ".gemini/config/hooks.json": `${JSON.stringify({ style: { PreToolUse: [{ matcher: "*", hooks: [command("style")] }] } }, null, 2)}\n`,
+  ".gemini/config/hooks/fmt.sh": script("fmt"),
+  ".copilot/hooks.json": bash("copilot"),
+  ".copilot/hooks/scan.sh": script("scan"),
+  ".kimi/config.toml": '[[hooks]]\nevent = "PreToolUse"\ncommand = "echo kimi"\n',
+  ".config/opencode/opencode.json": bash("opencode"),
+  ".config/opencode/plugins/notify.ts": plugin,
+  ".pi/agent/extensions/status.ts": plugin,
+  ".pi/agent/settings.json": '{\n  "extensions": []\n}\n',
+  ".cursor/hooks.json": bash("desktop"),
+  ".cursor/hooks/audit.sh": script("audit"),
+};
+
+// Where each agent looks for its own hooks, and its own list of the ones it leaves out.
+const OPENS: Record<string, string[]> = {
+  claude: [".claude/settings.json", ".claude/settings.local.json"],
+  codex: [".codex/hooks.json", ".codex/hooks"],
+  grok: [".grok/requirements.toml", ".grok/hooks", ".grok/disabled-hooks"],
+  antigravity: [".gemini/config/hooks.json", ".gemini/config/hooks"],
+  copilot: [".copilot/hooks.json", ".copilot/hooks"],
+  kimi: [".kimi/config.toml", ".kimi/hooks"],
+  opencode: [".config/opencode/opencode.json", ".config/opencode/plugins"],
+  pi: [".pi/agent/extensions", ".pi/agent/settings.json"],
+  cursor: [".cursor/hooks.json", ".cursor/hooks"],
+};
+const SHARED_FOLDER = [".agents/hooks.json", ".agents/hooks"];
+const GROK_ALSO = [...OPENS.claude, ...OPENS.cursor];
+
+interface Layout {
+  files?: Record<string, string>;
+  links?: Record<string, string>;
+  grokReadsOnlyItsOwn?: true;
+  later?: "Grok Build" | "its settings";
+  ignoresCase?: true;
+  // Expected live readers for every hook shared with another agent (or read by another agent), or a link refusal pattern.
+  readers: Record<string, HarnessId[] | RegExp>;
+  // Hooks that ask for confirmation (shared readers), then refuse on confirm due to a symlinked ancestor directory.
+  confirmRefused?: Record<string, RegExp>;
+  cases: { prompted: number; direct: number; linkRefused: number };
+}
+
+const EVERY: HarnessId[] = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
+const GROK_TOO: Record<string, HarnessId[]> = {
+  "claude guard": ["claude", "grok"],
+  "claude log": ["claude", "grok"],
+  "claude local": ["claude", "grok"],
+  "cursor desktop": ["cursor", "grok"],
+  "cursor audit.sh": ["cursor", "grok"],
+};
+const CODEX_FOLDER: Record<string, HarnessId[]> = {
+  "codex codex": ["codex", "copilot"],
+  "codex check.sh": ["codex", "copilot"],
+};
+const FOLDER_LINKS = { ".copilot": ".codex", ".pi/agent/extensions": ".config/opencode/plugins" };
+
+const LAYOUTS: Record<string, Layout> = {
+  "Grok Build reads other agents' settings, and most agents read the shared folder": {
+    files: { ".agents/hooks.json": bash("shared"), ".agents/hooks/every.sh": script("every") },
+    readers: { "agents shared": EVERY, "agents every.sh": EVERY, ...GROK_TOO },
+    cases: { prompted: 52, direct: 24, linkRefused: 0 },
+  },
+  "Grok Build is set to read only its own": {
+    files: { ".grok/config.toml": "[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n" },
+    grokReadsOnlyItsOwn: true,
+    readers: {},
+    cases: { prompted: 0, direct: 34, linkRefused: 0 },
+  },
+  "an agent's folder is a link to another's": {
+    links: FOLDER_LINKS,
+    readers: {
+      ...GROK_TOO,
+      ...CODEX_FOLDER,
+      "copilot codex": ["codex", "copilot"],
+      "copilot check.sh": ["codex", "copilot"],
+      "opencode notify.ts": ["pi", "opencode"],
+    },
+    confirmRefused: {
+      "copilot check.sh": /is a link or not a plain directory/,
+    },
+    cases: { prompted: 28, direct: 13, linkRefused: 0 },
+  },
+  "one file is a link to another agent's": {
+    files: { ".config/opencode/plugins/bundle/index.ts": plugin },
+    links: {
+      ".copilot/hooks.json": ".codex/hooks.json",
+      ".copilot/hooks/borrowed.sh": ".codex/hooks/check.sh",
+      ".grok/hooks/extra.sh": ".gemini/config/hooks/fmt.sh",
+      ".codex/hooks/bundle.js": ".config/opencode/plugins/bundle/index.ts",
+    },
+    readers: {
+      ...GROK_TOO,
+      ...CODEX_FOLDER,
+      "copilot codex": / is a link, and Packdeck writes no agent settings through a link/,
+      "gemini fmt.sh": ["grok", "antigravity"],
+      "opencode bundle": ["codex", "opencode"],
+    },
+    cases: { prompted: 28, direct: 19, linkRefused: 1 },
+  },
+  "a link further in leads to another agent's hook": {
+    files: {
+      ".codex/hooks/gate.js": plugin,
+      ".config/opencode/plugins/kit/index.ts": plugin,
+      ".config/opencode/plugins/pack/index.ts": plugin,
+      ".config/opencode/plugins/pack/package.json": piPackage("./main.ts"),
+      "src/far/index.ts": plugin,
+      ".pi/agent/extensions/named/package.json": piPackage("./lib/index.ts"),
+      ".pi/agent/extensions/listed/main.ts": plugin,
+    },
+    links: {
+      ".grok/requirements.toml": ".kimi/config.toml",
+      ".pi/agent/extensions/bundle/index.ts": ".config/opencode/plugins/notify.ts",
+      ".pi/agent/extensions/named/lib": ".config/opencode/plugins/kit",
+      ".pi/agent/extensions/listed/package.json": ".config/opencode/plugins/pack/package.json",
+      ".config/opencode/plugins/far": "src/far",
+      ".pi/agent/extensions/far.ts": ".config/opencode/plugins/far/index.ts",
+      ".config/opencode/plugins/alias/index.js": ".codex/hooks/gate.js",
+    },
+    readers: {
+      ...GROK_TOO,
+      "grok kimi": / is a link, and Packdeck writes no agent settings through a link/,
+      "kimi kimi": ["grok", "kimi"],
+      "opencode notify.ts": ["pi", "opencode"],
+      "opencode kit": ["pi", "opencode"],
+      "opencode pack": ["pi", "opencode"],
+      "opencode far": ["pi", "opencode"],
+      "codex gate.js": ["codex", "opencode"],
+    },
+    cases: { prompted: 31, direct: 25, linkRefused: 1 },
+  },
+  "a link spells a switched-off hook's name in other letters": {
+    links: { ".copilot/hooks/borrowed.sh": ".codex/hooks/CHECK.sh" },
+    later: "Grok Build",
+    ignoresCase: true,
+    readers: { ...GROK_TOO, "codex check.sh": ["codex", "copilot"] },
+    cases: { prompted: 6, direct: 9, linkRefused: 0 },
+  },
+  "Grok Build and the links came once every hook was off": {
+    links: FOLDER_LINKS,
+    later: "Grok Build",
+    readers: {
+      ...GROK_TOO,
+      ...CODEX_FOLDER,
+      "copilot copilot": ["codex", "copilot"],
+      "copilot scan.sh": ["codex", "copilot"],
+      "opencode notify.ts": ["pi", "opencode"],
+    },
+    cases: { prompted: 10, direct: 4, linkRefused: 0 },
+  },
+  "Grok Build stopped reading other agents' settings once every hook was off": {
+    files: { ".grok/config.toml": "[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n" },
+    grokReadsOnlyItsOwn: true,
+    later: "its settings",
+    readers: {
+      "claude guard": ["claude"],
+      "claude log": ["claude"],
+      "claude local": ["claude"],
+      "cursor desktop": ["cursor"],
+      "cursor audit.sh": ["cursor"],
+    },
+    cases: { prompted: 0, direct: 15, linkRefused: 0 },
+  },
+};
+
+const nameOf = ({ id, command: line, sourceFile }: HookRecord) =>
+  `${id.split(":")[0]} ${/^echo (\w+)$/.exec(line ?? "")?.[1] ?? path.basename(sourceFile)}`;
+
+const sorted = (ids: readonly string[]) => [...new Set(ids)].sort();
+
+function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, later, ignoresCase }: Omit<Layout, "cases">) {
+  if (ignoresCase && process.platform === "linux") {
+    const real = Object.getOwnPropertyDescriptor(process, "platform")!;
+    t.after(() => { Object.defineProperty(process, "platform", real); });
+    Object.defineProperty(process, "platform", { ...real, value: "darwin" });
+  }
+  const home = scratchFolder(t, "packdeck-app-hook-shared-");
+  const packdeckHome = path.join(home, ".packdeck");
+  const at = (file: string) => path.join(home, file);
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+    fs.writeFileSync(at(file), text, "utf8");
+  };
+  const all = Object.entries({ ...FILES, ...files });
+  const isGrok = ([file]: [string, string]) => file.startsWith(".grok/");
+  const link = () => {
+    for (const [from, to] of Object.entries(links)) {
+      fs.rmSync(at(from), { recursive: true, force: true });
+      fs.mkdirSync(path.dirname(at(from)), { recursive: true });
+      fs.symlinkSync(at(to), at(from), path.extname(to) ? "file" : "junction");
+    }
+  };
+  for (const [file, text] of all.filter((entry) => !later || !isGrok(entry))) write(file, text);
+  if (later === "Grok Build") fs.rmSync(at(".grok"), { recursive: true, force: true });
+  if (!later) link();
+  const arrive = () => {
+    for (const [file, text] of all.filter(isGrok)) write(file, text);
+    link();
+  };
+
+  const env: NodeJS.ProcessEnv = {
+    HOME: home,
+    PACKDECK_HOME: packdeckHome,
+    PACKDECK_CLAUDE_HOME: at(".claude"),
+    PACKDECK_CODEX_HOME: at(".codex"),
+    PACKDECK_GEMINI_HOME: at(".gemini/config"),
+    PACKDECK_GROK_HOME: at(".grok"),
+    PACKDECK_GROK_SYSTEM_DIR: at("grok-system-absent"),
+    PACKDECK_PI_HOME: at(".pi/agent"),
+    PACKDECK_COPILOT_HOME: at(".copilot"),
+    PACKDECK_KIMI_HOME: at(".kimi"),
+    PACKDECK_KIMI_CODE_HOME: at(".kimi-code-absent"),
+    PACKDECK_OPENCODE_HOME: at(".config/opencode"),
+    PACKDECK_CURSOR_HOME: at(".cursor"),
+    PACKDECK_AGENTS_HOME: at(".agents"),
+    PACKDECK_CONFIG_AGENTS_SKILLS: at(".config/agents-absent/skills"),
+  };
+  const homes = homesFromEnv(env, home);
+  const service = openEngine({ home: packdeckHome, homes, allowRoots: [home], registerWithCli: false, crewEnv: env });
+  const app = createPanelRequests(service);
+
+  const look = (file: string): unknown => {
+    const info = fs.statSync(file, { throwIfNoEntry: false });
+    if (info?.isDirectory()) return Object.fromEntries(fs.readdirSync(file).sort().map((name) => [name, look(path.join(file, name))]));
+    return info ? fs.readFileSync(file, "utf8").trim() || null : null;
+  };
+  const seen = () => Object.fromEntries(Object.entries(OPENS).map(([agent, own]) => {
+    const places = [...own, ...(agent === "pi" ? [] : SHARED_FOLDER), ...(agent === "grok" && !grokReadsOnlyItsOwn ? GROK_ALSO : [])];
+    return [agent, places.map((file) => look(at(file)))];
+  }));
+  const listHooks = () => app["packdeck.hooks.list"]();
+  const receiptCount = () => loadSwitchReceipts(packdeckHome).receipts.length;
+
+  return { home, packdeckHome, at, app, listHooks, arrive, seen, receiptCount };
+}
+
+for (const [title, layout] of Object.entries(LAYOUTS)) {
+  const linksFiles = Object.keys(layout.links ?? {}).some((link) => path.extname(link));
+  test(`app single-agent hook switch changes only that agent or asks with every current reader: ${title}`, (t) => {
+    if (linksFiles && !canLinkFiles(t, scratchFolder(t, "packdeck-link-probe-"))) return;
+    const { app, listHooks, arrive, seen, receiptCount } = setup(t, layout);
+    let prompted = 0;
+    let direct = 0;
+    let linkRefused = 0;
+
+    if (layout.later) {
+      for (const hook of listHooks()) {
+        if (!fs.lstatSync(hook.sourceFile).isSymbolicLink()) {
+          app["packdeck.hooks.toggle"]({ id: hook.id, enabled: false });
+        }
+      }
+      arrive();
+    }
+
+    for (const enabled of layout.later ? [true] : [false, true]) {
+      const listed = listHooks().filter((hook) => (hook.states[0].status === "on") === !enabled);
+      const readersOf = (hook: HookRecord) => layout.readers[nameOf(hook)];
+      const aloneFor = (agent: HarnessId) => listed.find((hook) => !readersOf(hook) && hook.states[0].harness === agent)?.id;
+      const start = seen();
+
+      for (const hook of listed) {
+        const agents = hook.states.map(({ harness }) => harness);
+        const expectedReaders = readersOf(hook);
+        if (!expectedReaders) assert.equal(agents.length, 1, nameOf(hook));
+
+        for (const agent of agents.toReversed()) {
+          const context = `${nameOf(hook)} enabled=${enabled} harness=${agent}`;
+          const first = aloneFor(agent);
+          const beforeReceipts = receiptCount();
+
+          if (expectedReaders instanceof RegExp) {
+            assert.throws(
+              () => app["packdeck.hooks.toggle"]({ id: hook.id, enabled, harness: agent, singleAgent: true }),
+              expectedReaders,
+              context,
+            );
+            assert.deepEqual(seen(), start, context);
+            linkRefused += 1;
+            continue;
+          }
+
+          const needsAsk = Array.isArray(expectedReaders) && expectedReaders.some((reader) => reader !== agent);
+
+          if (needsAsk) {
+            const unconfirmed = app["packdeck.hooks.toggle"]({ id: hook.id, enabled, harness: agent, singleAgent: true });
+            assert.equal(unconfirmed.changed, false, context);
+            assert.deepEqual(unconfirmed.effects, [], context);
+            assert.ok(unconfirmed.needsConfirmation, context);
+            assert.equal(unconfirmed.needsConfirmation.id, hook.id, context);
+            assert.equal(unconfirmed.needsConfirmation.name, hook.name, context);
+            assert.equal(unconfirmed.needsConfirmation.sourceFile, hook.sourceFile, context);
+            assert.equal(unconfirmed.needsConfirmation.requestedHarness, agent, context);
+            assert.deepEqual(sorted(unconfirmed.needsConfirmation.readers), sorted(expectedReaders), context);
+            assert.deepEqual(seen(), start, `${context} unconfirmed disk unchanged`);
+            assert.equal(receiptCount(), beforeReceipts, `${context} unconfirmed receipt unchanged`);
+
+            const stale = app["packdeck.hooks.toggle"]({
+              id: hook.id,
+              enabled,
+              harness: agent,
+              singleAgent: true,
+              confirmedReaders: expectedReaders.slice(0, expectedReaders.length - 1),
+            });
+            assert.equal(stale.changed, false, `${context} stale`);
+            assert.ok(stale.needsConfirmation, `${context} stale re-asks`);
+            assert.deepEqual(sorted(stale.needsConfirmation.readers), sorted(expectedReaders), `${context} stale readers`);
+            assert.deepEqual(seen(), start, `${context} stale disk unchanged`);
+            assert.equal(receiptCount(), beforeReceipts, `${context} stale receipt unchanged`);
+
+            if (first && first !== hook.id) {
+              const batchUnconfirmed = app["packdeck.hooks.toggleMany"]({
+                items: [
+                  { id: first, enabled, harness: agent },
+                  { id: hook.id, enabled, harness: agent },
+                ],
+                singleAgent: true,
+              });
+              assert.equal(batchUnconfirmed.changed, false, `${context} batch unconfirmed`);
+              assert.deepEqual(batchUnconfirmed.effects, [], `${context} batch unconfirmed effects`);
+              assert.equal(batchUnconfirmed.needsConfirmation?.length, 1, `${context} batch unconfirmed count`);
+              assert.equal(batchUnconfirmed.needsConfirmation?.[0]?.id, hook.id, `${context} batch unconfirmed id`);
+              assert.deepEqual(sorted(batchUnconfirmed.needsConfirmation?.[0]?.readers ?? []), sorted(expectedReaders), `${context} batch readers`);
+              assert.deepEqual(seen(), start, `${context} batch unconfirmed left earlier single-agent hook untouched`);
+              assert.equal(receiptCount(), beforeReceipts, `${context} batch unconfirmed receipt unchanged`);
+            }
+
+            if (!layout.later) {
+              const refusedAfterConfirm = layout.confirmRefused?.[nameOf(hook)];
+              if (refusedAfterConfirm) {
+                assert.throws(
+                  () => app["packdeck.hooks.toggle"]({
+                    id: hook.id,
+                    enabled,
+                    harness: agent,
+                    singleAgent: true,
+                    confirmedReaders: unconfirmed.needsConfirmation!.readers,
+                  }),
+                  refusedAfterConfirm,
+                  `${context} confirmed link ancestor refusal`,
+                );
+                assert.deepEqual(seen(), start, `${context} confirmed refusal disk unchanged`);
+              } else {
+                const confirmed = app["packdeck.hooks.toggle"]({
+                  id: hook.id,
+                  enabled,
+                  harness: agent,
+                  singleAgent: true,
+                  confirmedReaders: unconfirmed.needsConfirmation.readers,
+                });
+                assert.equal(confirmed.changed, true, `${context} confirmed`);
+                assert.equal(confirmed.needsConfirmation, undefined, `${context} confirmed no re-prompt`);
+                const afterConfirm = seen();
+                for (const other of Object.keys(OPENS)) {
+                  if (!expectedReaders.includes(other)) {
+                    assert.deepEqual(afterConfirm[other], start[other], `${context} non-reader ${other} untouched`);
+                  }
+                }
+                const backPrompt = app["packdeck.hooks.toggle"]({ id: hook.id, enabled: !enabled, harness: agent, singleAgent: true });
+                assert.ok(backPrompt.needsConfirmation, `${context} back prompt`);
+                const backDone = app["packdeck.hooks.toggle"]({
+                  id: hook.id,
+                  enabled: !enabled,
+                  harness: agent,
+                  singleAgent: true,
+                  confirmedReaders: backPrompt.needsConfirmation.readers,
+                });
+                assert.equal(backDone.changed, true, `${context} back confirmed`);
+                assert.deepEqual(seen(), start, `${context} restored`);
+              }
+            }
+            prompted += 1;
+          } else {
+            const res = app["packdeck.hooks.toggle"]({ id: hook.id, enabled, harness: agent, singleAgent: true });
+            assert.equal(res.changed, true, context);
+            assert.equal(res.needsConfirmation, undefined, context);
+            const after = seen();
+            assert.notDeepEqual(after[agent], start[agent], `${context} target agent changed`);
+            for (const other of Object.keys(OPENS)) {
+              if (other !== agent) assert.deepEqual(after[other], start[other], `${context} other agent ${other} untouched`);
+            }
+            const back = app["packdeck.hooks.toggle"]({ id: hook.id, enabled: !enabled, harness: agent, singleAgent: true });
+            assert.equal(back.changed, true, `${context} restore`);
+            assert.equal(back.needsConfirmation, undefined, `${context} restore direct`);
+            assert.deepEqual(seen(), start, `${context} restored`);
+            direct += 1;
+          }
+        }
+      }
+
+      if (!enabled) {
+        while (true) {
+          const on = listHooks().find((hook) => hook.states[0].status === "on" && !fs.lstatSync(hook.sourceFile).isSymbolicLink());
+          if (!on) break;
+          const res = app["packdeck.hooks.toggle"]({ id: on.id, enabled: false, harness: on.states[0].harness });
+          assert.equal(res.needsConfirmation, undefined, `main switch ${nameOf(on)} asks no single-agent confirmation`);
+        }
+      }
+    }
+
+    assert.deepEqual({ prompted, direct, linkRefused }, layout.cases, title);
+  });
+}
+
+test("TOCTOU: a new symlink reader added before confirmation blocks the switch and returns the updated reader set", (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-toctou-probe-"))) return;
+  const { at, app, listHooks, seen, receiptCount } = setup(t, { readers: {} });
+  const guard = listHooks().find((h) => h.command === "echo guard")!;
+  assert.ok(guard);
+  const start = seen();
+  const startReceipts = receiptCount();
+
+  const first = app["packdeck.hooks.toggle"]({ id: guard.id, enabled: false, harness: "grok", singleAgent: true });
+  assert.deepEqual(sorted(first.needsConfirmation?.readers ?? []), ["claude", "grok"]);
+  assert.deepEqual(seen(), start);
+
+  fs.rmSync(at(".copilot/hooks.json"), { force: true });
+  fs.symlinkSync(at(".claude/settings.json"), at(".copilot/hooks.json"), "file");
+  const afterLink = seen();
+
+  const stale = app["packdeck.hooks.toggle"]({
+    id: guard.id,
+    enabled: false,
+    harness: "grok",
+    singleAgent: true,
+    confirmedReaders: first.needsConfirmation!.readers,
+  });
+  assert.equal(stale.changed, false);
+  assert.ok(stale.needsConfirmation);
+  assert.deepEqual(sorted(stale.needsConfirmation.readers), ["claude", "copilot", "grok"]);
+  assert.deepEqual(seen(), afterLink);
+  assert.equal(receiptCount(), startReceipts);
+
+  const confirmed = app["packdeck.hooks.toggle"]({
+    id: guard.id,
+    enabled: false,
+    harness: "grok",
+    singleAgent: true,
+    confirmedReaders: stale.needsConfirmation.readers,
+  });
+  assert.equal(confirmed.changed, true);
+  assert.equal(confirmed.needsConfirmation, undefined);
+  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"), false);
+});
+
+test("packdeck.hooks.toggleMany catches sequential toggle pairs and partial batch confirmations before mutating", (t) => {
+  const { app, listHooks, seen, receiptCount } = setup(t, { readers: {} });
+  const guard = listHooks().find((h) => h.command === "echo guard")!;
+  const log = listHooks().find((h) => h.command === "echo log")!;
+  const start = seen();
+  const startReceipts = receiptCount();
+
+  const pair = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: guard.id, enabled: false, harness: "grok", confirmedReaders: ["claude", "grok"] },
+      { id: guard.id, enabled: true, harness: "grok" },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(pair.changed, false);
+  assert.equal(pair.needsConfirmation?.length, 1);
+  assert.equal(pair.needsConfirmation?.[0]?.id, guard.id);
+  assert.deepEqual(seen(), start);
+  assert.equal(receiptCount(), startReceipts);
+
+  const partial = app["packdeck.hooks.toggleMany"]({
+    items: [
+      { id: guard.id, enabled: false, harness: "grok", confirmedReaders: ["claude", "grok"] },
+      { id: log.id, enabled: false, harness: "grok", confirmedReaders: ["claude"] },
+    ],
+    singleAgent: true,
+  });
+  assert.equal(partial.changed, false);
+  assert.deepEqual(partial.needsConfirmation?.map((item) => item.id).sort(), [guard.id, log.id].sort());
+  assert.deepEqual(seen(), start);
+  assert.equal(receiptCount(), startReceipts);
+});
+
+test("packdeck.hooks.toggle and toggleMany validate confirmedReaders and batch item shape", (t) => {
+  const { app, listHooks } = setup(t, { readers: {} });
+  const guard = listHooks().find((h) => h.command === "echo guard")!;
+  assert.throws(
+    () => app["packdeck.hooks.toggle"]({ id: guard.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: "claude" as unknown as HarnessId[] }),
+    /confirmedReaders must be an array/,
+  );
+  assert.throws(
+    () => app["packdeck.hooks.toggleMany"]({ items: [null as unknown as { id: string; enabled: boolean }], singleAgent: true }),
+    /items must be objects/,
+  );
+  assert.throws(
+    () => app["packdeck.hooks.toggleMany"]({ items: [{ id: guard.id, enabled: false, harness: "grok", confirmedReaders: [123 as unknown as HarnessId] }], singleAgent: true }),
+    /confirmedReaders must be an array/,
+  );
+});

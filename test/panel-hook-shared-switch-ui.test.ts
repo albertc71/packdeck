@@ -1,0 +1,368 @@
+// Intent: in the desktop app, every single-agent hook switch (Hooks tab Card Grid & Compact List pills,
+// Hook Inspector per-agent switches, Coverage Matrix hook cells, and Hooks single-agent Batch Toolbar) either changes
+// only that agent or shows the shared file and every reading agent in a confirmation dialog before writing anything.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { homesFromEnv } from "../src/paths.ts";
+import { loadSwitchReceipts } from "../src/store.ts";
+import { canLinkFiles } from "./link-swap.ts";
+import { panelWindow, waitForDom } from "./panel-setup.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+const command = (name: string) => ({ type: "command", command: `echo ${name}` });
+const bash = (...names: string[]) => `${JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: names.map(command) }] } }, null, 2)}\n`;
+
+async function setupHookPanel(t: import("node:test").TestContext, opts: { withSymlink?: boolean } = {}) {
+  const { dir, dom, mount } = panelWindow(t);
+  const at = (...parts: string[]) => path.join(dir, ...parts);
+  for (const folder of [
+    ".claude",
+    ".codex",
+    ".gemini/config",
+    ".grok",
+    ".pi/agent/extensions/bundle",
+    ".copilot",
+    ".kimi",
+    ".config/opencode/plugins",
+    ".cursor",
+    ".agents",
+    ".packdeck",
+  ]) {
+    fs.mkdirSync(at(folder), { recursive: true });
+  }
+
+  fs.writeFileSync(at(".claude/settings.json"), bash("guard", "log"), "utf8");
+  fs.writeFileSync(at(".codex/hooks.json"), bash("codex"), "utf8");
+  fs.writeFileSync(at(".codex/config.toml"), "", "utf8");
+  fs.writeFileSync(at(".gemini/config/config.json"), "{}", "utf8");
+  fs.writeFileSync(at(".gemini/config/skills.json"), JSON.stringify({ disabledSkills: [] }), "utf8");
+  fs.writeFileSync(
+    at(".gemini/config/hooks.json"),
+    `${JSON.stringify({ style: { PreToolUse: [{ matcher: "*", hooks: [command("style")] }] } }, null, 2)}\n`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    at(".grok/config.toml"),
+    '[skills]\ndisabled = []\n\n[[hooks.pre_tool_use]]\nname = "grok-check"\nmatcher = "Bash"\ncommand = "echo grok-ok"\n',
+    "utf8",
+  );
+  fs.writeFileSync(at(".agents/hooks.json"), bash("shared"), "utf8");
+  fs.writeFileSync(at(".pi/agent/settings.json"), '{\n  "extensions": []\n}\n', "utf8");
+  fs.writeFileSync(at(".config/opencode/plugins/notify.ts"), "export default function () {}\n", "utf8");
+  if (opts.withSymlink) {
+    fs.symlinkSync(at(".config/opencode/plugins/notify.ts"), at(".pi/agent/extensions/bundle/index.ts"), "file");
+  }
+
+  const packdeckHome = at(".packdeck");
+  const env: NodeJS.ProcessEnv = {
+    HOME: dir,
+    PACKDECK_HOME: packdeckHome,
+    PACKDECK_CLAUDE_HOME: at(".claude"),
+    PACKDECK_CODEX_HOME: at(".codex"),
+    PACKDECK_GEMINI_HOME: at(".gemini/config"),
+    PACKDECK_GROK_HOME: at(".grok"),
+    PACKDECK_GROK_SYSTEM_DIR: at("grok-system-absent"),
+    PACKDECK_PI_HOME: at(".pi/agent"),
+    PACKDECK_COPILOT_HOME: at(".copilot"),
+    PACKDECK_KIMI_HOME: at(".kimi"),
+    PACKDECK_KIMI_CODE_HOME: at(".kimi-code-absent"),
+    PACKDECK_OPENCODE_HOME: at(".config/opencode"),
+    PACKDECK_CURSOR_HOME: at(".cursor"),
+    PACKDECK_AGENTS_HOME: at(".agents"),
+    PACKDECK_CONFIG_AGENTS_SKILLS: at(".config/agents-absent/skills"),
+  };
+  const homes = homesFromEnv(env, dir);
+  const service = openEngine({ home: packdeckHome, homes, allowRoots: [dir], registerWithCli: false, crewEnv: env });
+  const requests = createPanelRequests(service);
+  mount(async (name, input) => await (requests[name] as (arg: unknown) => unknown)(input));
+
+  const doc = dom.window.document;
+  const idle = () => waitForDom(doc, "panel idle", () => doc.querySelector('#app[aria-busy="false"]'));
+  await idle();
+
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
+  await idle();
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  await waitForDom(doc, "hook cards rendered", () => doc.querySelector(".hook-card"));
+  await idle();
+
+  const findCard = (text: string) =>
+    [...doc.querySelectorAll<HTMLElement>(".hook-card")].find((node) => node.textContent?.includes(text))!;
+  const findRow = (text: string) =>
+    [...doc.querySelectorAll<HTMLTableRowElement>("tr[data-hook-id]")].find((node) => node.textContent?.includes(text))!;
+  const dialog = () => doc.querySelector<HTMLElement>('[data-testid="shared-hook-confirm-dialog"]');
+  const waitDialog = async () => {
+    await waitForDom(doc, "shared hook confirm dialog", () => {
+      const el = dialog();
+      const busy = doc.querySelector("#app")?.getAttribute("aria-busy");
+      return Boolean(el && busy === "false");
+    });
+    return dialog()!;
+  };
+  const waitNoDialog = () => waitForDom(doc, "shared hook dialog closed", () => !dialog() && doc.querySelector('#app[aria-busy="false"]'));
+  const clickButton = (root: ParentNode, exact: string) => {
+    const btn = [...root.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent?.trim() === exact);
+    assert.ok(btn, `button "${exact}" exists`);
+    btn.click();
+  };
+
+  return { dir, at, packdeckHome, doc, dom, requests, idle, findCard, findRow, dialog, waitDialog, waitNoDialog, clickButton };
+}
+
+test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main switch obey shared-reader confirmation", async (t) => {
+  const { at, packdeckHome, doc, idle, findCard, findRow, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
+  const claudeFile = at(".claude/settings.json");
+  const codexFile = at(".codex/hooks.json");
+  const grokFile = at(".grok/config.toml");
+  const geminiFile = at(".gemini/config/hooks.json");
+  const claudeOrig = fs.readFileSync(claudeFile, "utf8");
+  const codexOrig = fs.readFileSync(codexFile, "utf8");
+  const grokOrig = fs.readFileSync(grokFile, "utf8");
+  const geminiOrig = fs.readFileSync(geminiFile, "utf8");
+
+  const guardCard = findCard("echo guard");
+  const grokPill = guardCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!;
+  assert.ok(grokPill);
+  assert.match(grokPill.getAttribute("title") ?? "", /shared/i);
+  assert.doesNotMatch(grokPill.getAttribute("title") ?? "", /\(stash\)/);
+  grokPill.click();
+  const dlg = await waitDialog();
+  assert.match(dlg.textContent!, /Claude Code/);
+  assert.match(dlg.textContent!, /Grok Build terminal/);
+  assert.match(dlg.textContent!, /settings\.json/);
+  assert.equal(dlg.querySelectorAll("[data-shared-reader] svg").length, 2, "each reader shows its logo");
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig, "disk untouched while dialog open");
+  assert.equal(loadSwitchReceipts(packdeckHome).receipts.length, 0, "no receipt written before confirmation");
+
+  clickButton(dlg, "Cancel");
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+  assert.equal(loadSwitchReceipts(packdeckHome).receipts.length, 0);
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
+  await waitForDom(doc, "compact rows", () => doc.querySelector("tr[data-hook-id]"));
+  const guardRow = findRow("echo guard");
+  guardRow.querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  const listDlg = await waitDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+  listDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false, "Confirm stashed shared hook");
+
+  findRow("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  const backDlg = await waitDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false, "still stashed before Confirm on");
+  backDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig, "exact original bytes restored");
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:grid"]')!.click();
+  await waitForDom(doc, "hook cards", () => doc.querySelector(".hook-card"));
+
+  findCard("style").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:antigravity:"]')!.click();
+  await idle();
+  assert.equal(dialog(), null, "Antigravity native switch opens no dialog");
+  assert.match(fs.readFileSync(geminiFile, "utf8"), /"enabled":\s*false/);
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+  findCard("style").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:antigravity:"]')!.click();
+  await idle();
+  assert.equal(fs.readFileSync(geminiFile, "utf8").includes('"enabled": false'), false);
+  assert.equal(geminiOrig.length > 0, true);
+
+  findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  await idle();
+  assert.equal(dialog(), null, "Grok-only hook opens no dialog");
+  assert.equal(fs.readFileSync(grokFile, "utf8").includes("echo grok-ok"), false);
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+  findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  await idle();
+  assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig);
+
+  findCard("echo codex").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:codex:"]')!.click();
+  await idle();
+  assert.equal(dialog(), null, "Codex-only hook opens no dialog");
+  assert.equal(fs.readFileSync(codexFile, "utf8").includes("echo codex"), false);
+  findCard("echo codex").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:codex:"]')!.click();
+  await idle();
+  assert.equal(fs.readFileSync(codexFile, "utf8"), codexOrig);
+
+  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-switch:"]')!.click();
+  await idle();
+  assert.equal(dialog(), null, "main hook switch opens no single-agent dialog");
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
+  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-switch:"]')!.click();
+  await idle();
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+});
+
+test("Hook Inspector per-agent switch, Escape keeping Inspector open, 8-agent .agents hook, and Coverage Matrix cells", async (t) => {
+  const { at, doc, dom, idle, findCard, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
+  const claudeFile = at(".claude/settings.json");
+  const agentsFile = at(".agents/hooks.json");
+  const claudeOrig = fs.readFileSync(claudeFile, "utf8");
+  const agentsOrig = fs.readFileSync(agentsFile, "utf8");
+
+  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
+  await waitForDom(doc, "hook overview", () => doc.querySelector('[data-testid="hook-overview"]'));
+  assert.equal(doc.querySelectorAll('[data-testid="hook-shared-agents-note"]').length, 1, "one concise shared note under Per-agent status");
+
+  const inspGrokSwitch = () =>
+    [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button[role="switch"]')].find((node) =>
+      (node.getAttribute("aria-label") ?? "").includes("Grok Build terminal"),
+    )!;
+  assert.ok(inspGrokSwitch());
+  inspGrokSwitch().click();
+  const dlg = await waitDialog();
+  assert.match(dlg.textContent!, /Claude Code/);
+  assert.match(dlg.textContent!, /Grok Build terminal/);
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+
+  dlg.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await waitNoDialog();
+  assert.ok(doc.querySelector('[data-testid="hook-overview"]'), "Hook Inspector stays open after Escape");
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+
+  inspGrokSwitch().click();
+  (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
+  const headerSwitch = [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button[role="switch"]')].find((node) =>
+    (node.getAttribute("aria-label") ?? "").startsWith("Switch hook "),
+  )!;
+  assert.ok(headerSwitch);
+  headerSwitch.click();
+  await idle();
+  assert.equal(dialog(), null, "Inspector header main switch opens no dialog");
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
+  await waitForDom(doc, "inspector closed", () => !doc.querySelector(".inspector-drawer"));
+
+  findCard("echo shared").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:claude:"]')!.click();
+  const eightDlg = await waitDialog();
+  for (const name of ["Claude Code", "Codex", "Antigravity", "Grok Build terminal", "Grok Build desktop", "GitHub Copilot CLI", "Kimi Code CLI", "OpenCode"]) {
+    assert.ok(eightDlg.textContent!.includes(name), `8-agent dialog names ${name}`);
+  }
+  assert.equal(eightDlg.querySelectorAll("[data-shared-reader]").length, 8);
+  assert.equal(fs.readFileSync(agentsFile, "utf8"), agentsOrig);
+  clickButton(eightDlg, "Cancel");
+  await waitNoDialog();
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
+  await waitForDom(doc, "coverage matrix", () => doc.querySelector('[data-testid="coverage-matrix"]'));
+  const guardMatrixRow = () =>
+    [...doc.querySelectorAll<HTMLTableRowElement>('tr[data-matrix-row-kind="hook"]')].find((row) =>
+      row.textContent?.includes("echo guard"),
+    )!;
+  const grokCellBtn = () => guardMatrixRow().querySelector<HTMLButtonElement>('td[data-matrix-cell$="::grok"] button')!;
+  assert.match(grokCellBtn().getAttribute("aria-label") ?? "", /Shared file read by/);
+  grokCellBtn().click();
+  const matDlg = await waitDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+  clickButton(matDlg, "Cancel");
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+
+  grokCellBtn().click();
+  (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
+  assert.equal(guardMatrixRow().querySelector('td[data-matrix-cell$="::claude"]')?.getAttribute("data-matrix-state"), "stashed");
+  assert.equal(guardMatrixRow().querySelector('td[data-matrix-cell$="::grok"]')?.getAttribute("data-matrix-state"), "stashed");
+});
+
+test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival while dialog is open", async (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-ui-link-probe-"))) return;
+  const { at, doc, dom, idle, findCard, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t, { withSymlink: true });
+  const claudeFile = at(".claude/settings.json");
+  const grokFile = at(".grok/config.toml");
+  const opencodePlugin = at(".config/opencode/plugins/notify.ts");
+  const claudeOrig = fs.readFileSync(claudeFile, "utf8");
+  const grokOrig = fs.readFileSync(grokFile, "utf8");
+  const opencodeOrig = fs.readFileSync(opencodePlugin, "utf8");
+
+  findCard("notify.ts").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:opencode:"]')!.click();
+  const symDlg = await waitDialog();
+  assert.match(symDlg.textContent!, /Pi/);
+  assert.match(symDlg.textContent!, /OpenCode/);
+  assert.equal(fs.readFileSync(opencodePlugin, "utf8"), opencodeOrig);
+  clickButton(symDlg, "Cancel");
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(opencodePlugin, "utf8"), opencodeOrig);
+
+  doc.querySelector<HTMLButtonElement>("button[data-filters-trigger]")!.click();
+  await waitForDom(doc, "hook harness filter", () =>
+    doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]'),
+  );
+  const harnessSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter hooks by agent"]')!;
+  harnessSelect.value = "grok";
+  harnessSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await idle();
+  findCard("echo grok-ok").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  findCard("echo guard").querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  await waitForDom(doc, "batch toolbar", () => doc.querySelector<HTMLElement>(".batch-toolbar"));
+  const batchBar = doc.querySelector<HTMLElement>(".batch-toolbar")!;
+  assert.match(batchBar.textContent!, /Grok Build terminal only/);
+
+  clickButton(batchBar, "Disable");
+  const batchDlg = await waitDialog();
+  assert.match(batchDlg.textContent!, /Claude Code/);
+  assert.match(batchDlg.textContent!, /Grok Build terminal/);
+  assert.match(batchDlg.textContent!, /other 1 selected hook will switch off for Grok Build terminal only/);
+  assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig, "Grok-only hook not mutated before Confirm");
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig, "Claude shared hook not mutated before Confirm");
+
+  clickButton(batchDlg, "Cancel");
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig);
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+
+  clickButton(batchBar, "Disable");
+  (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(grokFile, "utf8").includes("echo grok-ok"), false);
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
+
+  clickButton(batchBar, "Enable");
+  (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig);
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+
+  findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  await idle();
+  assert.equal(fs.readFileSync(grokFile, "utf8").includes("echo grok-ok"), false);
+  clickButton(batchBar, "Disable");
+  const alreadyOffDlg = await waitDialog();
+  assert.doesNotMatch(alreadyOffDlg.textContent!, /will switch off for Grok Build terminal only/);
+  assert.match(alreadyOffDlg.textContent!, /Switch 1 hook off/);
+  clickButton(alreadyOffDlg, "Cancel");
+  await waitNoDialog();
+  findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  await idle();
+  assert.equal(fs.readFileSync(grokFile, "utf8"), grokOrig);
+
+  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  const toctouDlg = await waitDialog();
+  assert.equal(toctouDlg.querySelectorAll("[data-shared-reader]").length, 2);
+
+  fs.symlinkSync(claudeFile, at(".copilot/hooks.json"), "file");
+  toctouDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitForDom(doc, "updated TOCTOU dialog", () => {
+    const el = doc.querySelector<HTMLElement>('[data-testid="shared-hook-confirm-dialog"]');
+    const busy = doc.querySelector("#app")?.getAttribute("aria-busy");
+    return Boolean(el && busy === "false" && el.textContent?.includes("GitHub Copilot CLI"));
+  });
+  const updatedDlg = dialog()!;
+  assert.match(updatedDlg.textContent!, /changed while this dialog was open/i);
+  assert.equal(updatedDlg.querySelectorAll("[data-shared-reader]").length, 3);
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig, "disk still unchanged after stale Confirm");
+
+  updatedDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
+});

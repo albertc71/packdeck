@@ -150,10 +150,11 @@ function MatrixCellView({
     `${row.name} · ${harnessDisplay}: ${MATRIX_STATE_META[cell.state].label}`,
     cell.detail,
     cell.sharedFolder ? SHARED_FOLDER_WARNING : "",
+    cell.sharedNotice ?? "",
     cell.canToggle && row.toggle ? `Click to turn ${cell.nextEnabled ? "on" : "off"}` : cell.state === "needs-approval" || cell.state === "refused" ? "Click to inspect" : "",
   ].filter(Boolean).join("\n")
 
-  const ariaLabel = `${row.name} for ${harnessDisplay}: ${cell.label}${cell.sharedFolder ? `. ${SHARED_FOLDER_WARNING}` : ""}${cell.detail ? `. ${cell.detail}` : ""}`
+  const ariaLabel = `${row.name} for ${harnessDisplay}: ${cell.label}${cell.sharedFolder ? `. ${SHARED_FOLDER_WARNING}` : ""}${cell.sharedNotice ? `. ${cell.sharedNotice}` : ""}${cell.detail ? `. ${cell.detail}` : ""}`
   const isActionableToggle = Boolean(cell.canToggle && row.toggle && cell.nextEnabled !== undefined)
   const isApprovalInspect = cell.state === "needs-approval" || cell.state === "refused"
   const pillClass = `inline-flex h-6 max-w-full items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium whitespace-nowrap ${style}`
@@ -284,7 +285,7 @@ export function CoverageMatrixView({
     const target = row.toggle
     if (!target) return
     if (target.kind === "installed-skill") actions.toggleInstalled(target.packId, target.relativePath, nextEnabled, harnessId)
-    else if (target.kind === "hook") actions.toggleHook(target.id, nextEnabled, harnessId)
+    else if (target.kind === "hook") actions.toggleHook(target.id, nextEnabled, harnessId, { singleAgent: true })
     else if (target.kind === "agent") actions.toggleAgentEntity(target.id, nextEnabled, harnessId)
     else if (target.kind === "mcp") actions.toggleMcp(target.id, nextEnabled, harnessId)
     else actions.toggleCommand(target.id, nextEnabled)

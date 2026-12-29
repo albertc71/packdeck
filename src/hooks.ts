@@ -2391,22 +2391,58 @@ function hookReaders(homes: Homes, home: string): HookReaders[] {
 
 const hookAgentList = new Intl.ListFormat("en-GB");
 
-// Why this switch cannot be for one agent alone, or null when it can or changes nothing. The readers are looked up now:
-// a hook's saved record names only those of when it was switched off, and a link can lead another agent to the same file.
-// An agent's own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent alone.
-// Grok Build's could name a hook in another agent's file, but only by its position, so a later edit of that file would
-// switch a different hook.
-function sharedHookHarness(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): string | null {
-  const { mode } = hook.states.find((state) => state.harness === harness)!;
-  if (mode !== "stash" && mode !== "quarantine") return null;
-  if (enabled !== Boolean(hook.stashed || hook.quarantined)) return null;
+export interface HookSharedReaders {
+  id: string;
+  name: string;
+  sourceFile: string;
+  requestedHarness: HarnessId;
+  readers: HarnessId[];
+}
+
+export type HookSwitchMode =
+  | "named"
+  | { askShared: true; confirmedReaders?: readonly HarnessId[] };
+
+export interface HookBatchItem {
+  id: string;
+  enabled: boolean;
+  harness?: HarnessId;
+  approvalHash?: string;
+  confirmedReaders?: readonly HarnessId[];
+}
+
+function sameReaders(readers: readonly HarnessId[], confirmed?: readonly HarnessId[]): boolean {
+  if (!confirmed) return false;
+  const seen = new Set(confirmed);
+  return seen.size === readers.length && readers.every((agent) => seen.has(agent));
+}
+
+// Which agents currently read the same file or folder as this hook when switching it for harness would affect another
+// agent too, or null when the switch affects harness alone or changes nothing. Looked up live: a saved record only
+// names readers from when the hook was switched off, and a link can lead another agent to the same file. An agent's
+// own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent alone.
+function sharedHookReaders(
+  readBy: HookReaders[],
+  hook: HookRecord,
+  enabled: boolean,
+  harness: HarnessId,
+  currentlyOff = Boolean(hook.stashed || hook.quarantined),
+): HarnessId[] | null {
+  const state = hook.states.find((item) => item.harness === harness);
+  if (!state || (state.mode !== "stash" && state.mode !== "quarantine")) return null;
+  if (enabled !== currentlyOff) return null;
   const hookFolder = sameSpelling(linkPlaces(path.dirname(hook.sourceFile)).at(-1)!);
   const place = path.join(hookFolder, sameSpelling(path.basename(hook.sourceFile)));
-  const agents = new Set(readBy.filter(({ places, folder }) => {
+  const agents = [...new Set(readBy.filter(({ places, folder }) => {
     return (folder !== undefined && sameSpelling(folder) === hookFolder) || places.some((at) => insideRoot(sameSpelling(at), [place]));
-  }).flatMap(({ agents }) => agents));
-  if ([...agents].every((agent) => agent === harness)) return null;
-  return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.size === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
+  }).flatMap(({ agents }) => agents))];
+  return agents.every((agent) => agent === harness) ? null : agents;
+}
+
+function sharedHookHarness(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): string | null {
+  const agents = sharedHookReaders(readBy, hook, enabled, harness);
+  if (!agents) return null;
+  return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.length === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
 }
 
 function linksIn(folder: string): string[] {
@@ -2759,6 +2795,17 @@ export interface HookToggleResult {
   notices: string[];
   // What the agents' own programs answered when this switch published the saved profiles again.
   commands?: ApplyReport["commands"];
+  // Present when a single-agent switch in the app would affect another agent and needs explicit confirmation first.
+  needsConfirmation?: HookSharedReaders;
+}
+
+export interface HooksToggleManyResult {
+  hooks: HookRecord[];
+  changed: boolean;
+  effects: string[];
+  notices: string[];
+  commands?: ApplyReport["commands"];
+  needsConfirmation?: HookSharedReaders[];
 }
 
 export function toggleHook(...args: Parameters<typeof switchHook>): HookToggleResult {
@@ -2825,9 +2872,9 @@ function switchHook(
     denyPart: (partId: string) => { effects: string[] };
     approvalHash?: string;
   },
-  // For a command, which must not switch a hook for an agent it did not name. The app's main switch for a hook names its
-  // first agent and means all of them.
-  mode?: "named",
+  // "named" refuses a shared single-agent switch for the CLI; askShared returns needsConfirmation for the app until
+  // every current reader is confirmed. The app's main switch omits mode and switches for all reading agents directly.
+  mode?: HookSwitchMode,
 ): HookToggleResult {
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
@@ -2887,9 +2934,29 @@ function switchHook(
       targetState.detail ?? `hook ${hook.name} cannot be toggled for ${targetState.harness}`,
     );
   }
-  if (harness && mode === "named") {
-    const shared = sharedHookHarness(hookReaders(options.homes, home), hook, enabled, harness);
-    if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
+  if (harness && mode) {
+    const readBy = hookReaders(options.homes, home);
+    if (mode === "named") {
+      const shared = sharedHookHarness(readBy, hook, enabled, harness);
+      if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
+    } else {
+      const readers = sharedHookReaders(readBy, hook, enabled, harness);
+      if (readers && !sameReaders(readers, mode.confirmedReaders)) {
+        return {
+          hook,
+          changed: false,
+          effects: [],
+          notices: [],
+          needsConfirmation: {
+            id: hook.id,
+            name: hook.name,
+            sourceFile: hook.sourceFile,
+            requestedHarness: harness,
+            readers,
+          },
+        };
+      }
+    }
   }
 
   const allowRoots = options.allowRoots;
@@ -2942,12 +3009,13 @@ function switchHook(
 export function toggleHooksMany(
   home: string,
   options: ApplyOptions,
-  items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }>,
+  items: HookBatchItem[],
   libraryOps?: {
     allowPart: (partId: string, hash: string) => { effects: string[] };
     denyPart: (partId: string) => { effects: string[] };
   },
-): { hooks: HookRecord[]; changed: boolean; effects: string[]; notices: string[]; commands?: ApplyReport["commands"] } {
+  mode?: { askShared: true },
+): HooksToggleManyResult {
   // Refuse a single-agent switch on any pack hook before mutating earlier items, so a batch naming one changes nothing.
   if (items.some((item) => item.harness !== undefined)) {
     const hooks = scanHooks(options.homes, home);
@@ -2956,6 +3024,46 @@ export function toggleHooksMany(
       const hook = hooks.find((candidate) => candidate.id === item.id);
       if (hook?.sourceKind === "library") {
         throw new PackdeckError(`${libraryHookHarness(hook.id, item.harness)}; nothing was changed`);
+      }
+    }
+    // Check shared readers across the whole batch before mutating any earlier single-agent item.
+    if (mode?.askShared) {
+      const readBy = hookReaders(options.homes, home);
+      const allShared: HookSharedReaders[] = [];
+      const seen = new Set<string>();
+      const simOff = new Map<string, boolean>();
+      let needsAsk = false;
+      for (const item of items) {
+        const hook = hooks.find((candidate) => candidate.id === item.id);
+        if (!hook || hook.enforced || hook.sourceKind === "library") continue;
+        const targetState = item.harness
+          ? hook.states.find((state) => state.harness === item.harness)
+          : hook.states[0];
+        if (!targetState || !targetState.canToggle || targetState.mode === "read-only") continue;
+        const isOff = simOff.get(hook.id) ?? Boolean(hook.stashed || hook.quarantined);
+        if (item.harness !== undefined) {
+          const readers = sharedHookReaders(readBy, hook, item.enabled, item.harness, isOff);
+          if (readers) {
+            if (!sameReaders(readers, item.confirmedReaders)) needsAsk = true;
+            const key = `${hook.id}\0${item.harness}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              allShared.push({
+                id: hook.id,
+                name: hook.name,
+                sourceFile: hook.sourceFile,
+                requestedHarness: item.harness,
+                readers,
+              });
+            }
+          }
+        }
+        if ((targetState.mode === "stash" || targetState.mode === "quarantine") && item.enabled === isOff) {
+          simOff.set(hook.id, !item.enabled);
+        }
+      }
+      if (needsAsk) {
+        return { hooks, changed: false, effects: [], notices: [], needsConfirmation: allShared };
       }
     }
   }

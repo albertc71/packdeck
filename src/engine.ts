@@ -41,7 +41,7 @@ import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, re
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { LIBRARY_HOOK_HARNESSES, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
+import { LIBRARY_HOOK_HARNESSES, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { LIBRARY_AGENT_HARNESSES, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
@@ -3347,18 +3347,18 @@ export function openEngine(options: EngineOptions) {
     verifyHookGuardrails(id: string, previewHash: string, signal?: AbortSignal) {
       return verifyHookGuardrails(options.homes, options.home, id, previewHash, signal, options.crewEnv);
     },
-    toggleHook(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string, mode?: "named"): HookToggleResult {
+    toggleHook(id: string, enabled: boolean, harness?: HarnessId, approvalHash?: string, mode?: HookSwitchMode): HookToggleResult {
       return toggleHook(options.home, options, id, enabled, harness, {
         allowPart: (partId, hash) => engine.allowPart(partId, hash),
         denyPart: (partId) => engine.denyPart(partId),
         ...(approvalHash ? { approvalHash } : {}),
       }, mode);
     },
-    toggleHooksMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }>) {
+    toggleHooksMany(items: HookBatchItem[], mode?: { askShared: true }): HooksToggleManyResult {
       return toggleHooksMany(options.home, options, items, {
         allowPart: (partId, hash) => engine.allowPart(partId, hash),
         denyPart: (partId) => engine.denyPart(partId),
-      });
+      }, mode);
     },
     // Several hooks a command names: all are switched, or none.
     switchNamedHooks(ids: string[], enabled: boolean, harness?: HarnessId) {
@@ -4004,12 +4004,14 @@ export function openEngine(options: EngineOptions) {
     },
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
       const result = besideLost(() => engine.toggleHook(...args));
+      if (result.needsConfirmation) return { ...result, effects: [] };
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "hook", `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
       const result = besideLost(() => engine.toggleHooksMany(...args));
+      if (result.needsConfirmation) return { ...result, effects: [] };
       recordDirectReceipt(options.home, "hook", `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),

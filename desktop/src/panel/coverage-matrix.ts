@@ -12,7 +12,7 @@ import type {
   SnapshotDrift,
 } from "../../../src/types.ts"
 import type { CatalogSkill, HarnessSkillState } from "./model.ts"
-import { omissionLabel } from "./hub-shared.ts"
+import { nameList, omissionLabel, sharedHookAgents } from "./hub-shared.ts"
 
 export type MatrixItemKind = "skill" | "hook" | "agent" | "mcp" | "command"
 export type MatrixKindFilter = "all" | MatrixItemKind
@@ -41,6 +41,7 @@ export type MatrixCell = {
   canToggle: boolean
   nextEnabled?: boolean
   sharedFolder?: boolean
+  sharedNotice?: string
   duplicateKind?: DuplicateStatus["status"]
   inLibraryOnly?: boolean
   activeInProfile?: boolean
@@ -99,6 +100,7 @@ export type MatrixCellInput = {
   refused?: string | null
   quarantined?: boolean
   stashed?: boolean
+  sharedNotice?: string
 }
 
 // Higher rank wins deterministically if multiple raw entries compete for the same (item, harness) cell.
@@ -164,6 +166,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
   if (input.drifted && input.driftDetail) details.add(input.driftDetail)
 
   const sharedFolder = isSharedFolderState(input.rawStatus, input.mode, input.detail)
+  const sharedNotice = input.sharedNotice
   const dupKind = dupApplies ? input.duplicateStatus?.status : undefined
   const aliasNote = dupKind === "symlink-alias"
   const sortedDetail = [...details].sort().join(" · ")
@@ -216,6 +219,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
       sharedFolder,
+      ...(sharedNotice ? { sharedNotice } : {}),
     }
   }
   if (input.rawStatus === "on-elsewhere") {
@@ -226,6 +230,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
       sharedFolder,
+      ...(sharedNotice ? { sharedNotice } : {}),
     }
   }
   if (input.stashed || input.rawStatus === "stashed") {
@@ -235,6 +240,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       detail: sortedDetail || "Stashed by Packdeck",
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
+      ...(sharedNotice ? { sharedNotice } : {}),
     }
   }
   if (input.rawStatus === "off-external") {
@@ -244,6 +250,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       detail: sortedDetail || "Disabled outside Packdeck",
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
+      ...(sharedNotice ? { sharedNotice } : {}),
     }
   }
   if (input.rawStatus === "off-packdeck") {
@@ -253,6 +260,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       detail: sortedDetail || "Turned off by Packdeck",
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
+      ...(sharedNotice ? { sharedNotice } : {}),
     }
   }
   if (input.rawStatus === "read-only") {
@@ -273,6 +281,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       canToggle: input.canToggle,
       nextEnabled: false,
       sharedFolder,
+      ...(sharedNotice ? { sharedNotice } : {}),
       duplicateKind: dupKind,
     }
   }
@@ -285,6 +294,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       canToggle: input.canToggle,
       nextEnabled: false,
       sharedFolder,
+      ...(sharedNotice ? { sharedNotice } : {}),
       duplicateKind: dupKind,
     }
   }
@@ -312,6 +322,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     canToggle: input.canToggle,
     nextEnabled: false,
     sharedFolder,
+    ...(sharedNotice ? { sharedNotice } : {}),
     ...(aliasNote ? { aliasNote: true, duplicateKind: dupKind } : {}),
     ...(input.inLibrary ? { inLibraryOnly: !input.activeInProfile, activeInProfile: Boolean(input.activeInProfile) } : {}),
   }
@@ -323,11 +334,13 @@ export function resolveMatrixCell(inputs: readonly MatrixCellInput[], harnessNam
   const classified = inputs.map(classifyMatrixCell)
   let winner = classified[0]!
   const allDetails = new Set<string>()
+  const sharedNotices = new Set<string>()
   let sharedFolder = false
   let aliasNote = false
   let anyBlockedToggle = false
   for (const cell of classified) {
     if (cell.detail) allDetails.add(cell.detail)
+    if (cell.sharedNotice) sharedNotices.add(cell.sharedNotice)
     if (cell.sharedFolder) sharedFolder = true
     if (cell.aliasNote) aliasNote = true
     if (!cell.canToggle) anyBlockedToggle = true
@@ -343,6 +356,7 @@ export function resolveMatrixCell(inputs: readonly MatrixCellInput[], harnessNam
     }
   }
   const detail = [...allDetails].sort().join(" · ")
+  const sharedNotice = [...sharedNotices].sort().join(" · ")
   const canToggle = winner.canToggle && !anyBlockedToggle
   return {
     ...winner,
@@ -350,6 +364,7 @@ export function resolveMatrixCell(inputs: readonly MatrixCellInput[], harnessNam
     ...(canToggle && winner.nextEnabled !== undefined ? { nextEnabled: winner.nextEnabled } : { nextEnabled: undefined }),
     detail: detail || winner.detail,
     ...(sharedFolder ? { sharedFolder: true } : {}),
+    ...(sharedNotice ? { sharedNotice } : {}),
     ...(aliasNote ? { aliasNote: true } : {}),
   }
 }
@@ -510,6 +525,10 @@ function skillRow(
 function hookRow(hook: HookRecord, labels: Record<string, string>): MatrixRow {
   const perHarness = new Map<HarnessId, MatrixCellInput[]>()
   for (const s of hook.states) {
+    const shared = sharedHookAgents(hook, s.harness)
+    const sharedNotice = shared.length > 0
+      ? `Shared file read by ${nameList(shared.map((id) => labels[id] ?? id))}; switching asks before changing it for all of them`
+      : undefined
     pushInput(perHarness, s.harness, {
       harness: s.harness,
       rawStatus: s.status,
@@ -521,6 +540,7 @@ function hookRow(hook: HookRecord, labels: Record<string, string>): MatrixRow {
       refused: hook.refused,
       quarantined: hook.quarantined && s.status === "quarantined",
       stashed: hook.stashed && s.status === "stashed",
+      ...(sharedNotice ? { sharedNotice } : {}),
     })
   }
   const { cells, hasIssue } = buildCells(perHarness, labels)
