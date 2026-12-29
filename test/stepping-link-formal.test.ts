@@ -413,6 +413,29 @@ test("Restore keeps the record when the link before a parent step is on the miss
   }
 });
 
+// Stepping back through a file fails with ENOTDIR. It says nothing about the availability of the recorded folder.
+test("Restore does not skip an intact folder when the link before a parent step now leads to a file", { skip }, (t) => {
+  const { home, homes, engine, skill, write } = agentFolders(t);
+  const dots = path.join(home, "dots");
+  const folder = path.join(home, "other", "claude");
+  write("other/file.txt", "Notes\n");
+  fs.renameSync(homes.claude, folder);
+  link(homes.claude, "other/claude");
+  const settings = path.join(folder, "settings.json");
+  const original = fs.readFileSync(settings, "utf8");
+  skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+  engine.on("Daily");
+  assert.notEqual(fs.readFileSync(settings, "utf8"), original);
+  fs.unlinkSync(homes.claude);
+  link(dots, "other/file.txt");
+  link(homes.claude, "dots/../claude");
+  assert.deepEqual(foldersToLeaveOut(homes.packdeck, homes, true).map(({ path }) => path), []);
+  engine.restore();
+  assert.equal(fs.readFileSync(settings, "utf8"), original);
+});
+
 test("a hook that another agent reads through a link that steps back is not switched for one agent alone", { skip }, async (t) => {
   const { home, write, packdeck } = commandHome(t, "packdeck-stepping-hook-");
   write(".codex/hooks/check.sh", "#!/bin/sh\nnpm run lint\n");

@@ -92,7 +92,8 @@ function follow(target: string, lookingForGap = false): { place: string; there?:
       if (stepsBack(led)) {
         // A missing step before .. can still tell Restore which drive is out, but never which folder the link led to.
         const missing = lookingForGap && missingFrom(led);
-        if (!missing) return { place };
+        // ENOTDIR can leave .. just after a link to a file. Joining that suffix would invent a reachable folder.
+        if (!missing || stepsBack(missing)) return { place };
         place = missing;
       } else {
         place = path.join(led, rest);
