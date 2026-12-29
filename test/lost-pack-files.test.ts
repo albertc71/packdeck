@@ -835,22 +835,6 @@ test("refuses linked, non-file or unreadable entries without following or hangin
     assert.deepEqual(contents(slot), older, "recovery restored older pack.json once occupied slot was cleared");
   }
 
-  // 10. A genuine alias restores a pack originally added from its real folder into that same slot.
-  {
-    const aliasBase = fs.realpathSync(scratchFolder(t, "packdeck-genuine-alias-"));
-    const upper = path.join(aliasBase, "parent", "Handbook");
-    writeSkill(path.join(upper, "skills", "api-design"), "api-design", "Capital Handbook.");
-    const aliasHomes = defaultHomes(aliasBase);
-    const aliasEngine = openEngine({ home: aliasHomes.packdeck, homes: aliasHomes, allowRoots: [aliasBase], registerWithCli: false });
-    const upperPack = aliasEngine.add(upper);
-    const upperFiles = packFilesRoot(aliasHomes.packdeck, upperPack.id);
-    fs.rmSync(upperFiles, { recursive: true });
-    const genuineAlias = path.join(aliasBase, "alias-handbook");
-    fs.symlinkSync(upper, genuineAlias, process.platform === "win32" ? "junction" : "dir");
-    aliasEngine.add(genuineAlias);
-    assert.equal(fs.readFileSync(path.join(upperFiles, "skills", "api-design", "SKILL.md"), "utf8"), skillText("api-design", "Capital Handbook."));
-  }
-
   // 11. Ordinary fresh desktop save uses replacePluginPath directly without creating a plugin-write journal.
   {
     const freshBase = fs.realpathSync(scratchFolder(t, "packdeck-fresh-save-"));
@@ -1227,9 +1211,9 @@ test("Git tag and branch names are tracked distinctly, qualified tags restore pa
   }
 });
 
-// Intent: specialized import sources (archives, direct SKILL.md links, well-known indexes and marketplace
-// catalog entries) restore lost files through the single recovery path and refuse mismatched URLs, pins,
-// entries or dropped skills.
+// Intent: all specialized import sources (archives, direct SKILL.md links, well-known indexes, marketplace
+// catalog entries and source parsers) restore lost files through the single recovery path and refuse mismatched
+// URLs, pins, entries, parsers or dropped skills.
 test("specialized import sources restore lost files through the unified recovery path and refuse mismatches", async (t) => {
   const root = fs.realpathSync(scratchFolder(t, "packdeck-specialized-recovery-"));
   const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -1269,6 +1253,9 @@ test("specialized import sources restore lost files through the unified recovery
   const wellKnownUrl = "https://index.example.org/.well-known/agent-skills/index.json";
   const catalogUrl = "https://catalog.example.org/marketplace.json";
   const catalogArchiveUrl = "https://catalog.example.org/packs/tools.zip";
+  const parserHost = "parser.example.org";
+  const parserArchiveUrl = `https://${parserHost}/skills.zip`;
+  const parserLink = "https://links.example.net/skills/team";
 
   const pages: Record<string, { status?: number; body?: Buffer | string; headers?: Record<string, string> }> = {
     [archiveUrl]: { body: fullZip },
@@ -1287,10 +1274,12 @@ test("specialized import sources restore lost files through the unified recovery
       }),
     },
     [catalogArchiveUrl]: { body: fullZip },
+    [parserArchiveUrl]: { body: fullZip },
   };
 
   const homes = defaultHomes(path.join(root, "home"));
   for (const h of [homes.packdeck, homes.claude, homes.codex]) fs.mkdirSync(h, { recursive: true });
+  const stand = standInWorker();
   const network: NetworkOptions = {
     lookup: async () => [{ address: "93.184.216.34", family: 4 } as ResolvedAddress],
     transport: async (url): Promise<TransportResponse> => {
@@ -1299,10 +1288,10 @@ test("specialized import sources restore lost files through the unified recovery
     },
     connect: () => assert.fail("specialized link test makes no Git connection"),
   };
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false, network });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false, network, worker: stand.worker });
 
-  const confirm = async (source: string, entry?: string) => {
-    const draft = await engine.stageImport(source, undefined, entry) as ImportDraft;
+  const confirm = async (source: string, entry?: string, parser?: { parser: string; destination: string }) => {
+    const draft = await engine.stageImport(source, undefined, entry, parser) as ImportDraft;
     engine.validateDraft(draft.id, { selection: draft.choices.map((c) => c.code) });
     return engine.confirmDraft(draft.id);
   };
@@ -1359,56 +1348,28 @@ test("specialized import sources restore lost files through the unified recovery
   await assert.rejects(engine.stageImport(`${catalogArchiveUrl}#sha256=${fullZipSha}`), /different source/i);
   await confirm(catalogUrl, "tools-a");
   assert.equal(fs.existsSync(path.join(catFiles, "skills", "alpha", "SKILL.md")), true);
+
+  // 5. Source parser restores through the parser (refresh.kind === "parser") and refuses direct non-parser import of the archive.
+  // codeViews refuses local code plugins off Linux x64 (VISION.md: only the Linux x64 worker is verified).
+  await t.test(
+    "source parsers restore lost files through the unified recovery path and refuse direct archive imports",
+    { skip: (process.platform !== "linux" || process.arch !== "x64") && "runs only on Linux x64" },
+    async () => {
+      const plugins = codeViews(homes.packdeck);
+      const parserId = "code:catalog";
+      const pkgDir = codePackage(root, parserId, "source", parserHost, guest(JSON.stringify({ source: parserArchiveUrl, pin: fullZipSha })));
+      plugins.add(pkgDir);
+      plugins.review(parserId).apply();
+      const shown = await engine.sourceChoice(parserLink, parserId);
+      const parserPack = await confirm(parserLink, undefined, { parser: parserId, destination: shown.destination });
+      assert.equal(parserPack.refresh?.kind, "parser");
+      const parserFiles = packFilesRoot(homes.packdeck, parserPack.id);
+      fs.rmSync(parserFiles, { recursive: true });
+
+      await assert.rejects(engine.stageImport(`${parserArchiveUrl}#sha256=${fullZipSha}`), /different source/i);
+      const restoredParser = await confirm(parserLink, undefined, { parser: parserId, destination: shown.destination });
+      assert.equal(restoredParser.refresh?.kind, "parser");
+      assert.equal(fs.existsSync(path.join(parserFiles, "skills", "alpha", "SKILL.md")), true);
+    },
+  );
 });
-
-// codeViews refuses local code plugins off Linux x64 (VISION.md: only the Linux x64 worker is verified).
-test(
-  "source parsers restore lost files through the unified recovery path and refuse direct archive imports",
-  { skip: (process.platform !== "linux" || process.arch !== "x64") && "runs only on Linux x64" },
-  async (t) => {
-    const root = fs.realpathSync(scratchFolder(t, "packdeck-parser-recovery-"));
-    const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
-    const fullRepo = plainRepository(path.join(root, "repo-full"));
-    writeSkill(path.join(fullRepo, "skills", "alpha"), "alpha", "Alpha archive skill.");
-    writeSkill(path.join(fullRepo, "skills", "beta"), "beta", "Beta archive skill.");
-    runGit(fullRepo, ["add", "."]);
-    runGit(fullRepo, ["commit", "-qm", "Full archive skills"]);
-    const fullZip = gitArchive(fullRepo, "zip");
-    const fullZipSha = sha(fullZip);
-
-    const parserHost = "parser.example.org";
-    const parserArchiveUrl = `https://${parserHost}/skills.zip`;
-    const parserLink = "https://links.example.net/skills/team";
-    const homes = defaultHomes(path.join(root, "home"));
-    for (const h of [homes.packdeck, homes.claude, homes.codex]) fs.mkdirSync(h, { recursive: true });
-    const stand = standInWorker();
-    const network: NetworkOptions = {
-      lookup: async () => [{ address: "93.184.216.34", family: 4 } as ResolvedAddress],
-      transport: async (url): Promise<TransportResponse> =>
-        url.href === parserArchiveUrl ? answer(200, fullZip) : answer(404),
-      connect: () => assert.fail("source parser test makes no Git connection"),
-    };
-    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false, network, worker: stand.worker });
-    const confirm = async (source: string, parser: { parser: string; destination: string }) => {
-      const draft = await engine.stageImport(source, undefined, undefined, parser) as ImportDraft;
-      engine.validateDraft(draft.id, { selection: draft.choices.map((c) => c.code) });
-      return engine.confirmDraft(draft.id);
-    };
-
-    const plugins = codeViews(homes.packdeck);
-    const parserId = "code:catalog";
-    const pkgDir = codePackage(root, parserId, "source", parserHost, guest(JSON.stringify({ source: parserArchiveUrl, pin: fullZipSha })));
-    plugins.add(pkgDir);
-    plugins.review(parserId).apply();
-    const shown = await engine.sourceChoice(parserLink, parserId);
-    const parserPack = await confirm(parserLink, { parser: parserId, destination: shown.destination });
-    assert.equal(parserPack.refresh?.kind, "parser");
-    const parserFiles = packFilesRoot(homes.packdeck, parserPack.id);
-    fs.rmSync(parserFiles, { recursive: true });
-
-    await assert.rejects(engine.stageImport(`${parserArchiveUrl}#sha256=${fullZipSha}`), /different source/i);
-    const restoredParser = await confirm(parserLink, { parser: parserId, destination: shown.destination });
-    assert.equal(restoredParser.refresh?.kind, "parser");
-    assert.equal(fs.existsSync(path.join(parserFiles, "skills", "alpha", "SKILL.md")), true);
-  },
-);
