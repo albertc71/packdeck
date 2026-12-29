@@ -158,7 +158,7 @@ export function Reader() {
           ? `Inspect MCP server ${r.mcpId}`
           : `Inspect command ${r.commandId}`
     return (
-      <Dialog open onOpenChange={(open) => { if (!open && !state.terminalTarget ) actions.closeReader() }}>
+      <Dialog open onOpenChange={(open) => { if (!open && !state.terminalTarget && !state.confirmSharedHook) actions.closeReader() }}>
         <DialogContent
           showCloseButton={false}
           aria-label={label}
@@ -172,7 +172,7 @@ export function Reader() {
           <PanelMessage />
         </DialogContent>
         {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
-        
+        {state.confirmSharedHook ? <SharedHookSwitchDialog confirm={state.confirmSharedHook} /> : null}
       </Dialog>
     )
   }

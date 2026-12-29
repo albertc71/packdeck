@@ -4829,16 +4829,10 @@ function sameReaders(readers: readonly HarnessId[], confirmed?: readonly Harness
 // agent too, or null when the switch affects harness alone or changes nothing. Looked up live: a saved record only
 // names readers from when the hook was switched off, and a link can lead another agent to the same file. An agent's
 // own off list, such as Antigravity's enabled or Grok Build's disabled-hooks, holds for that agent alone.
-function sharedHookReaders(
-  readBy: HookReaders[],
-  hook: HookRecord,
-  enabled: boolean,
-  harness: HarnessId,
-  currentlyOff = Boolean(hook.stashed || hook.quarantined),
-): HarnessId[] | null {
+function sharedHookReaders(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): HarnessId[] | null {
   const state = hook.states.find((item) => item.harness === harness);
   if (!state || (state.mode !== "stash" && state.mode !== "quarantine")) return null;
-  if (enabled !== currentlyOff) return null;
+  if (enabled !== Boolean(hook.stashed || hook.quarantined)) return null;
   const hookFolder = sameSpelling(linkPlaces(path.dirname(hook.sourceFile)).at(-1)!);
   const place = path.join(hookFolder, sameSpelling(path.basename(hook.sourceFile)));
   const agents = [...new Set(readBy.filter(({ places, folder }) => {
@@ -5441,41 +5435,27 @@ export function toggleHooksMany(
     // Check shared readers across the whole batch before mutating any earlier single-agent item.
     if (mode?.askShared) {
       const readBy = hookReaders(options.homes, home);
-      const allShared: HookSharedReaders[] = [];
-      const seen = new Set<string>();
-      const simOff = new Map<string, boolean>();
+      const shared: HookSharedReaders[] = [];
       let needsAsk = false;
       for (const item of items) {
+        if (item.harness === undefined) continue;
         const hook = hooks.find((candidate) => candidate.id === item.id);
         if (!hook || hook.enforced || hook.sourceKind === "library") continue;
-        const targetState = item.harness
-          ? hook.states.find((state) => state.harness === item.harness)
-          : hook.states[0];
+        const targetState = hook.states.find((state) => state.harness === item.harness);
         if (!targetState || !targetState.canToggle || targetState.mode === "read-only") continue;
-        const isOff = simOff.get(hook.id) ?? Boolean(hook.stashed || hook.quarantined);
-        if (item.harness !== undefined) {
-          const readers = sharedHookReaders(readBy, hook, item.enabled, item.harness, isOff);
-          if (readers) {
-            if (!sameReaders(readers, item.confirmedReaders)) needsAsk = true;
-            const key = `${hook.id}\0${item.harness}`;
-            if (!seen.has(key)) {
-              seen.add(key);
-              allShared.push({
-                id: hook.id,
-                name: hook.name,
-                sourceFile: hook.sourceFile,
-                requestedHarness: item.harness,
-                readers,
-              });
-            }
-          }
-        }
-        if ((targetState.mode === "stash" || targetState.mode === "quarantine") && item.enabled === isOff) {
-          simOff.set(hook.id, !item.enabled);
-        }
+        const readers = sharedHookReaders(readBy, hook, item.enabled, item.harness);
+        if (!readers) continue;
+        if (!sameReaders(readers, item.confirmedReaders)) needsAsk = true;
+        shared.push({
+          id: hook.id,
+          name: hook.name,
+          sourceFile: hook.sourceFile,
+          requestedHarness: item.harness,
+          readers,
+        });
       }
       if (needsAsk) {
-        return { hooks, changed: false, effects: [], notices: [], needsConfirmation: allShared };
+        return { hooks, changed: false, effects: [], notices: [], needsConfirmation: shared };
       }
     }
   }

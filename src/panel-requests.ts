@@ -603,27 +603,16 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.removeFromProfile(name, pack, skill, kind ? { kind, memberId, memberName } : undefined),
     "packdeck.hooks.list": ({ harness, sourceKind, event }: { harness?: HarnessId; sourceKind?: "installed" | "library" | "policy"; event?: string } = {}) =>
       engine.hooks({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}), ...(event ? { event } : {}) }),
-    "packdeck.hooks.toggle": ({ id, enabled, harness, approvalHash, singleAgent, confirmedReaders }: { id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string; singleAgent?: boolean; confirmedReaders?: HarnessId[] }) => {
-      if (confirmedReaders !== undefined && (!Array.isArray(confirmedReaders) || confirmedReaders.some((item) => typeof item !== "string"))) {
-        throw new PackdeckError("packdeck.hooks.toggle confirmedReaders must be an array of agent ids");
-      }
-      const mode = singleAgent === true
-        ? { askShared: true as const, ...(confirmedReaders !== undefined ? { confirmedReaders } : {}) }
-        : undefined;
-      return engine.toggleHook(id, enabled, harness, approvalHash, mode);
-    },
-    "packdeck.hooks.toggleMany": ({ items, singleAgent }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string; confirmedReaders?: HarnessId[] }>; singleAgent?: boolean }) => {
-      if (!Array.isArray(items)) throw new PackdeckError("packdeck.hooks.toggleMany items must be an array");
-      for (const item of items) {
-        if (!item || typeof item !== "object") {
-          throw new PackdeckError("packdeck.hooks.toggleMany items must be objects");
-        }
-        if (item.confirmedReaders !== undefined && (!Array.isArray(item.confirmedReaders) || item.confirmedReaders.some((reader) => typeof reader !== "string"))) {
-          throw new PackdeckError("packdeck.hooks.toggleMany confirmedReaders must be an array of agent ids");
-        }
-      }
-      return engine.toggleHooksMany(items, singleAgent === true ? { askShared: true } : undefined);
-    },
+    "packdeck.hooks.toggle": ({ id, enabled, harness, approvalHash, singleAgent, confirmedReaders }: { id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string; singleAgent?: boolean; confirmedReaders?: HarnessId[] }) =>
+      engine.toggleHook(
+        id,
+        enabled,
+        harness,
+        approvalHash,
+        singleAgent === true ? { askShared: true, ...(confirmedReaders !== undefined ? { confirmedReaders } : {}) } : undefined,
+      ),
+    "packdeck.hooks.toggleMany": ({ items, singleAgent }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string; confirmedReaders?: HarnessId[] }>; singleAgent?: boolean }) =>
+      engine.toggleHooksMany(items, singleAgent === true ? { askShared: true } : undefined),
     // Opening an item only shows it, so like the snapshot that listed it, this goes on without a folder Packdeck cannot
     // open; the snapshot names that folder. The previews before a run or a save refuse.
     "packdeck.hooks.read": ({ id }: { id: string }) => {

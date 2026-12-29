@@ -21,11 +21,8 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
   let singleOtherCount = 0
   if (confirm.batch) {
     const sharedKeys = new Set(confirm.items.map((item) => `${item.id}\0${item.requestedHarness}`))
-    const seenTargets = new Set<string>()
     for (const target of confirm.batch.targets) {
-      const key = `${target.id}\0${target.harness ?? ""}`
-      if (sharedKeys.has(key) || seenTargets.has(key)) continue
-      seenTargets.add(key)
+      if (sharedKeys.has(`${target.id}\0${target.harness ?? ""}`)) continue
       const hook = hooks.find((candidate) => candidate.id === target.id)
       if (!hook) {
         singleOtherCount += 1

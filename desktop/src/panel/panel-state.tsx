@@ -1103,6 +1103,33 @@ function usePanelState() {
     if (kept) set({ confirmOff: { pack: item.packId, path: item.relativePath, name: item.name, harness, reason: kept.detail!, warning: kept.offAnyway! } })
     return Boolean(kept)
   }
+  const runSharedHookSwitch = (
+    send: () => Promise<unknown>,
+    activity: string,
+    opts: {
+      enabled: boolean
+      requestedHarness?: HarnessId
+      batchTargets?: Array<{ id: string; enabled: boolean; harness?: HarnessId; confirmedReaders?: HarnessId[] }>
+      confirming?: boolean
+    },
+  ) =>
+    void run(send, activity, undefined, undefined, ({ value, error }) => {
+      if (error) return opts.confirming ? { confirmSharedHook: null } : undefined
+      const raw = (value as { needsConfirmation?: HookSharedReaders | HookSharedReaders[] } | undefined)?.needsConfirmation
+      const items = Array.isArray(raw) ? raw : raw ? [raw] : []
+      if (items.length && (opts.requestedHarness || items[0]?.requestedHarness)) {
+        return {
+          confirmSharedHook: {
+            enabled: opts.enabled,
+            requestedHarness: opts.requestedHarness ?? items[0]!.requestedHarness,
+            items,
+            ...(opts.batchTargets ? { batch: { targets: opts.batchTargets } } : {}),
+            ...(opts.confirming ? { readersChanged: true } : {}),
+          },
+        }
+      }
+      return opts.confirming ? { confirmSharedHook: null } : undefined
+    })
   const actions = {
     go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => {
       const nextHubTab = hubTab ?? (view === "skills" && mode ? "skills" : undefined)
@@ -1181,42 +1208,17 @@ function usePanelState() {
       const what = hook?.name ?? id
       const forAgent = harness ? ` for ${labels[harness] ?? harness}` : ""
       const singleAgent = Boolean(opts?.singleAgent && harness)
-      void run(
+      runSharedHookSwitch(
         () => request("packdeck.hooks.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}), ...(singleAgent ? { singleAgent: true } : {}) }),
         `Switching hook ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
-        undefined,
-        undefined,
-        ({ value }) => {
-          const pending = (value as { needsConfirmation?: HookSharedReaders } | undefined)?.needsConfirmation
-          if (!pending) return
-          return {
-            confirmSharedHook: {
-              enabled: nextEnabled,
-              requestedHarness: pending.requestedHarness,
-              items: [pending],
-            },
-          }
-        },
+        { enabled: nextEnabled, requestedHarness: harness },
       )
     },
     toggleHooksBatch: (items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean, singleAgentHarness?: HarnessId) =>
-      void run(
+      runSharedHookSwitch(
         () => request("packdeck.hooks.toggleMany", { items, ...(singleAgentHarness ? { singleAgent: true } : {}) }),
         `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "hook")}`,
-        undefined,
-        undefined,
-        ({ value }) => {
-          const pending = (value as { needsConfirmation?: HookSharedReaders[] } | undefined)?.needsConfirmation
-          if (!pending?.length || !singleAgentHarness) return
-          return {
-            confirmSharedHook: {
-              enabled: nextEnabled,
-              requestedHarness: singleAgentHarness,
-              items: pending,
-              batch: { targets: items },
-            },
-          }
-        },
+        { enabled: nextEnabled, requestedHarness: singleAgentHarness, ...(singleAgentHarness ? { batchTargets: items } : {}) },
       ),
     cancelSharedHook: () => set({ confirmSharedHook: null }),
     confirmSharedHook: () => {
@@ -1227,32 +1229,16 @@ function usePanelState() {
           const matched = confirm.items.find((item) => item.id === targetItem.id && item.requestedHarness === targetItem.harness)
           return matched ? { ...targetItem, confirmedReaders: matched.readers } : targetItem
         })
-        void run(
+        runSharedHookSwitch(
           () => request("packdeck.hooks.toggleMany", { items: nextTargets, singleAgent: true }),
           `${confirm.enabled ? "Enabling" : "Disabling"} ${count(nextTargets.length, "hook")}`,
-          undefined,
-          undefined,
-          ({ value, error }) => {
-            if (error) return { confirmSharedHook: null }
-            const pending = (value as { needsConfirmation?: HookSharedReaders[] } | undefined)?.needsConfirmation
-            if (pending?.length) {
-              return {
-                confirmSharedHook: {
-                  ...confirm,
-                  items: pending,
-                  batch: { targets: nextTargets },
-                  readersChanged: true,
-                },
-              }
-            }
-            return { confirmSharedHook: null }
-          },
+          { enabled: confirm.enabled, requestedHarness: confirm.requestedHarness, batchTargets: nextTargets, confirming: true },
         )
         return
       }
       const item = confirm.items[0]
       if (!item) return
-      void run(
+      runSharedHookSwitch(
         () => request("packdeck.hooks.toggle", {
           id: item.id,
           enabled: confirm.enabled,
@@ -1261,23 +1247,7 @@ function usePanelState() {
           confirmedReaders: item.readers,
         }),
         `Switching hook ${item.name} ${confirm.enabled ? "on" : "off"}`,
-        undefined,
-        undefined,
-        ({ value, error }) => {
-          if (error) return { confirmSharedHook: null }
-          const pending = (value as { needsConfirmation?: HookSharedReaders } | undefined)?.needsConfirmation
-          if (pending) {
-            return {
-              confirmSharedHook: {
-                enabled: confirm.enabled,
-                requestedHarness: pending.requestedHarness,
-                items: [pending],
-                readersChanged: true,
-              },
-            }
-          }
-          return { confirmSharedHook: null }
-        },
+        { enabled: confirm.enabled, requestedHarness: confirm.requestedHarness, confirming: true },
       )
     },
     approveHookPart: (id: string, hash: string, name?: string) =>

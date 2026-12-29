@@ -170,8 +170,7 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
   findCard("style").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:antigravity:"]')!.click();
   await idle();
-  assert.equal(fs.readFileSync(geminiFile, "utf8").includes('"enabled": false'), false);
-  assert.equal(geminiOrig.length > 0, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(geminiFile, "utf8")), JSON.parse(geminiOrig));
 
   findCard("echo grok-ok").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
   await idle();
@@ -200,7 +199,7 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
 });
 
 test("Hook Inspector per-agent switch, Escape keeping Inspector open, 8-agent .agents hook, and Coverage Matrix cells", async (t) => {
-  const { at, doc, dom, idle, findCard, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
+  const { at, doc, idle, findCard, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
   const claudeFile = at(".claude/settings.json");
   const agentsFile = at(".agents/hooks.json");
   const claudeOrig = fs.readFileSync(claudeFile, "utf8");
@@ -221,7 +220,7 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 8-agent .a
   assert.match(dlg.textContent!, /Grok Build terminal/);
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 
-  dlg.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await waitNoDialog();
   assert.ok(doc.querySelector('[data-testid="hook-overview"]'), "Hook Inspector stays open after Escape");
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
@@ -365,4 +364,23 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
   updatedDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
   await waitNoDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
+
+  // When Grok Build stops reading Claude Code's settings while the hook is stashed, re-enabling from Grok explains
+  // that Grok Build terminal no longer reads the file and names the remaining reader (Claude Code) instead.
+  fs.rmSync(at(".copilot/hooks.json"), { force: true });
+  fs.writeFileSync(grokFile, `${grokOrig}\n[compat.claude]\nhooks = false\n`, "utf8");
+  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  const stoppedDlg = await waitDialog();
+  assert.match(stoppedDlg.textContent!, /Switch hook on for Claude Code\?/);
+  assert.match(stoppedDlg.textContent!, /Grok Build terminal no longer reads this file/);
+  assert.match(stoppedDlg.textContent!, /changes it for Claude Code instead/);
+  assert.equal(stoppedDlg.querySelectorAll("[data-shared-reader]").length, 1);
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
+  clickButton(stoppedDlg, "Cancel");
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
+  findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:grok:"]')!.click();
+  (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitNoDialog();
+  assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 });

@@ -188,7 +188,7 @@ const LAYOUTS: Record<string, Layout> = {
       "cursor desktop": ["cursor"],
       "cursor audit.sh": ["cursor"],
     },
-    cases: { prompted: 0, direct: 15, linkRefused: 0 },
+    cases: { prompted: 5, direct: 15, linkRefused: 0 },
   },
 };
 
@@ -219,6 +219,7 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
       fs.symlinkSync(at(to), at(from), path.extname(to) ? "file" : "junction");
     }
   };
+  fs.mkdirSync(at(".grok"), { recursive: true });
   for (const [file, text] of all.filter((entry) => !later || !isGrok(entry))) write(file, text);
   if (later === "Grok Build") fs.rmSync(at(".grok"), { recursive: true, force: true });
   if (!later) link();
@@ -471,25 +472,12 @@ test("TOCTOU: a new symlink reader added before confirmation blocks the switch a
   assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"), false);
 });
 
-test("packdeck.hooks.toggleMany catches sequential toggle pairs and partial batch confirmations before mutating", (t) => {
+test("packdeck.hooks.toggleMany returns all affected shared hooks on partial batch confirmation without mutating", (t) => {
   const { app, listHooks, seen, receiptCount } = setup(t, { readers: {} });
   const guard = listHooks().find((h) => h.command === "echo guard")!;
   const log = listHooks().find((h) => h.command === "echo log")!;
   const start = seen();
   const startReceipts = receiptCount();
-
-  const pair = app["packdeck.hooks.toggleMany"]({
-    items: [
-      { id: guard.id, enabled: false, harness: "grok", confirmedReaders: ["claude", "grok"] },
-      { id: guard.id, enabled: true, harness: "grok" },
-    ],
-    singleAgent: true,
-  });
-  assert.equal(pair.changed, false);
-  assert.equal(pair.needsConfirmation?.length, 1);
-  assert.equal(pair.needsConfirmation?.[0]?.id, guard.id);
-  assert.deepEqual(seen(), start);
-  assert.equal(receiptCount(), startReceipts);
 
   const partial = app["packdeck.hooks.toggleMany"]({
     items: [
@@ -502,21 +490,4 @@ test("packdeck.hooks.toggleMany catches sequential toggle pairs and partial batc
   assert.deepEqual(partial.needsConfirmation?.map((item) => item.id).sort(), [guard.id, log.id].sort());
   assert.deepEqual(seen(), start);
   assert.equal(receiptCount(), startReceipts);
-});
-
-test("packdeck.hooks.toggle and toggleMany validate confirmedReaders and batch item shape", (t) => {
-  const { app, listHooks } = setup(t, { readers: {} });
-  const guard = listHooks().find((h) => h.command === "echo guard")!;
-  assert.throws(
-    () => app["packdeck.hooks.toggle"]({ id: guard.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: "claude" as unknown as HarnessId[] }),
-    /confirmedReaders must be an array/,
-  );
-  assert.throws(
-    () => app["packdeck.hooks.toggleMany"]({ items: [null as unknown as { id: string; enabled: boolean }], singleAgent: true }),
-    /items must be objects/,
-  );
-  assert.throws(
-    () => app["packdeck.hooks.toggleMany"]({ items: [{ id: guard.id, enabled: false, harness: "grok", confirmedReaders: [123 as unknown as HarnessId] }], singleAgent: true }),
-    /confirmedReaders must be an array/,
-  );
 });
