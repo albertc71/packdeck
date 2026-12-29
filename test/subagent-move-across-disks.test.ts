@@ -215,7 +215,7 @@ function aroundRecord(t: TestContext, home: string, before: () => void, after: (
 
 // Windows keeps the current folder and its parents in place. The first look after leaving it is the first chance to swap it.
 function whenMovable(t: TestContext, run: () => void): void {
-  if (process.platform !== "win32") return run();
+  if (!windows) return run();
   const held = process.cwd(), { lstatSync } = fs;
   let waiting = true;
   t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
