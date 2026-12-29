@@ -4,7 +4,7 @@ import path from "node:path";
 import { scanAgents } from "./agents.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName } from "./dedupe.ts";
+import { AGENT_ROOTS, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
@@ -14,7 +14,7 @@ import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, ty
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
-import { antigravityHookGrouped, antigravityMatcher, commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
+import { antigravityHookGrouped, antigravityMatcher, commandSkill, isPackInterpreter, packParts, ROOT_WORD, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
@@ -843,20 +843,57 @@ function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; 
   return { name, summary };
 }
 
-// Command hooks without explicit argv expand home paths through dedupe's shell-word helper so ~/ and its full path
-// match as applying a profile does, without reading local script bytes (which would equate distinct programs sharing bytes).
+interface HookCommandIdentity {
+  home?: HomeReader | null;
+  argv?: readonly string[] | null;
+  scriptBytes?: Buffer | null;
+  scriptArgv?: readonly string[] | null;
+  scriptLauncher?: readonly string[] | null;
+}
+
+// Only pack scripts contribute file bytes. Reading installed programs would conflate distinct commands that
+// happen to have the same contents. Explicit argument lists already hold the words the agent passes.
 function hookIdentityKey(
   event: string,
   matcher: string | undefined,
   kind: string,
   target: string,
-  argv?: readonly string[] | null,
-  home?: HomeReader | null,
+  command: HookCommandIdentity = {},
 ): string {
-  const expanded = !argv && home && (kind || "command").trim().toLowerCase() === "command"
-    ? homeWrittenOut(target, home, { posixBlanks: process.platform !== "win32" })
+  const expanded = !command.argv && command.home && (kind || "command").trim().toLowerCase() === "command"
+    ? homeWrittenOut(target, command.home, { posixBlanks: process.platform !== "win32" })
     : target;
-  return `hook:${comparableHookIdentity(event || "hook", matcher ?? "", kind, expanded, null, null, "", null, argv).sha256}`;
+  const { sha256 } = comparableHookIdentity(
+    event || "hook",
+    matcher ?? "",
+    kind,
+    expanded,
+    null,
+    command.scriptBytes,
+    "",
+    command.scriptArgv,
+    command.argv,
+    command.scriptLauncher,
+  );
+  return `hook:${sha256}`;
+}
+
+function packHookCommand(hookPart: ExecPart): HookCommandIdentity {
+  const launch = hookPart.launch;
+  if (!launch || launch.length === 0) return {};
+  // Pack-root arguments resolve under parts/<alias> per pack/plugin root when emitted, so two packs naming the same
+  // relative data file pass distinct paths at runtime while two hooks in the same pack share one alias.
+  const qualify = (word: string) => word.replaceAll(ROOT_WORD, `${ROOT_WORD}/parts/${hookPart.alias}`);
+  const scriptAt = hookPart.entryPoints.length === 1 ? 0 : launch.length >= 2 && isPackInterpreter(launch[0]) ? 1 : -1;
+  const scriptBytes = scriptAt >= 0 && hookPart.named[0] ? hookPart.support.get(hookPart.named[0]) ?? null : null;
+  if (scriptBytes !== null) {
+    return {
+      scriptBytes,
+      scriptArgv: launch.slice(scriptAt + 1).map(qualify),
+      scriptLauncher: normalizeLauncher(scriptAt === 0 ? hookPart.runWith : [launch[0]]),
+    };
+  }
+  return { argv: launch.map(qualify) };
 }
 
 function walkFilesWithWarnings(
@@ -1231,7 +1268,7 @@ function addWorkspaceHooksFromObject(
           const homeReader = harness === "claude" && relDir === ".claude" ? hookHome.claude(h.shell) : hookHome.everywhere;
           pushToMap(entriesByHarness, harness, {
             id: `ws:${harness}:hook:${relDir}:${fileName}:${event}:${gIdx}:${hIdx}`,
-            identityKey: hookIdentityKey(event, matcher, kind, target, argv, command !== undefined ? homeReader : null),
+            identityKey: hookIdentityKey(event, matcher, kind, target, { argv, home: command !== undefined ? homeReader : null }),
             kind: "hook",
             name: display.name,
             scope: "workspace",
@@ -1569,7 +1606,7 @@ function execPartToHookEntry(
       matcher,
       kind,
       target,
-      kind === "command" ? hookPart.launch : undefined,
+      kind === "command" ? packHookCommand(hookPart) : undefined,
     ),
     kind: "hook",
     name: display.name,
@@ -1810,8 +1847,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
           hook.matcher,
           hook.kind,
           target,
-          hook.explicitArgv ? hook.argv : undefined,
-          isShellCommand ? homeReader : null,
+          { argv: hook.explicitArgv ? hook.argv : undefined, home: isShellCommand ? homeReader : null },
         ),
         kind: "hook",
         name: display.name,
