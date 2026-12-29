@@ -53,11 +53,16 @@ async function subagents(t: TestContext) {
   };
   // Every subagent file, so a switch that moved another one shows too.
   const present = () => Object.fromEntries(Object.keys(FILES).filter((file) => file.endsWith(".md")).map((file) => [path.basename(file, ".md"), fs.existsSync(at(file))]));
+  const batch = async (choice: "Enable" | "Disable") => {
+    const button = () => [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((item) => item.textContent === choice);
+    await waitForDom(doc, `${choice} in the batch toolbar`, button);
+    button()!.click();
+  };
   press('#nav [data-focus-key="nav:skills"]');
   button("All Skills").click();
   press('[data-focus-key="hub-tab:agents"]');
   await waitForDom(doc, "the subagents", () => doc.querySelector('[data-focus-key="agent-switch:claude:agent:agents/reviewer.md"]'));
-  return { ...world, at, press, idle, question, said, named, answer, present };
+  return { ...world, at, press, idle, question, said, named, answer, batch, present };
 }
 
 const REVIEWER = "claude:agent:agents/reviewer.md", PLANNER = "claude:agent:agents/planner.md", CODER = "codex:agent:agents/coder.md";
@@ -120,20 +125,45 @@ test("a switch that reaches one agent goes at once and leaves the others' files 
 });
 
 test("a selection filtered to one agent names each shared subagent and its agents once, before it switches any of them", async (t) => {
-  const { doc, press, said, named, answer, present } = await subagents(t);
+  const { doc, press, said, named, answer, batch, present } = await subagents(t);
   await chooseFilter(doc, "Filter subagents by coding agent", "claude");
   await waitForDom(doc, "only its subagents", () => !doc.querySelector(`[data-focus-key="agent-switch:${CODER}"]`));
   for (const id of [REVIEWER, PLANNER]) press(`[data-focus-key="agent-select:${id}"]`);
-  const disable = () => [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((item) => item.textContent === "Disable")!;
-  await waitForDom(doc, "the batch toolbar", disable);
   for (const choice of ["Cancel", "Switch off"] as const) {
-    disable().click();
+    await batch("Disable");
     const asked = await said("Switch 2 subagents off?");
     assert.deepEqual([...asked.querySelectorAll("section")].map((item) => [item.querySelector("h3")!.textContent, named(item)]).sort(), [["planner", [CLAUDE, GROK]], ["reviewer", [CLAUDE, GROK]]]);
     assert.deepEqual(present(), ALL_ON);
     await answer(choice);
   }
   assert.deepEqual(present(), { planner: false, reviewer: false, coder: true });
+});
+
+test("a selection with no agent filter is for every agent, so it goes at once", async (t) => {
+  const { doc, press, idle, question, batch, present } = await subagents(t);
+  for (const id of [REVIEWER, CODER]) press(`[data-focus-key="agent-select:${id}"]`);
+  for (const [choice, on] of [["Disable", false], ["Enable", true]] as const) {
+    await batch(choice);
+    await waitForDom(doc, choice, () => question() || (doc.querySelector("#app[aria-busy=false]") && present().reviewer === on && present().coder === on));
+    assert.ok(!question(), `${choice} asks nothing`);
+    await idle();
+    assert.deepEqual(present(), { planner: true, reviewer: on, coder: on });
+  }
+});
+
+test("the window's shortcuts wait until the question is answered", async (t) => {
+  const { doc, dom, press, said, question, answer } = await subagents(t);
+  const taken = (key: string) => {
+    const event = new dom.window.KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true, cancelable: true });
+    doc.body.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  press(`[data-focus-key="agent-harness:claude:${REVIEWER}"]`);
+  await said("Switch reviewer off for 2 agents?");
+  assert.deepEqual(["f", "j", "k"].filter(taken), []);
+  assert.ok(question());
+  await answer("Cancel");
+  assert.deepEqual(["f", "j", "k"].filter(taken), ["f", "j", "k"], "search, Ask Packdeck and the command palette");
 });
 
 test("an agent that starts reading the subagent while the question is open is named before anything is switched", async (t) => {
