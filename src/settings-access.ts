@@ -69,7 +69,7 @@ export function assertOwnedTemp(
   options: { expectZero?: boolean; checkMetadata?: boolean } = {},
 ): fs.BigIntStats {
   const now = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
-  const sameInode = !now || expected.ino === 0n || (now.dev === expected.dev && now.ino === expected.ino);
+  const sameInode = !now || expected.ino === 0n || (now.dev === expected.dev && now.ino === expected.ino && now.birthtimeNs === expected.birthtimeNs);
   const metaOk = !options.checkMetadata || (
     now !== undefined && now.size === expected.size &&
     (!POSIX || (now.uid === expected.uid && now.gid === expected.gid && (now.mode & 0o777n) === (expected.mode & 0o777n) && now.ctimeNs === expected.ctimeNs))
@@ -85,6 +85,7 @@ export function cleanupOwnedFile(
   parentRealBefore: string | undefined,
   identity: fs.BigIntStats | undefined,
   checkFolder?: () => void,
+  expectedOwner = process.getuid?.(),
 ): boolean {
   // Verify parent folder identity and owned inode before unlinking so a moved folder or external collision never removes an unowned path.
   checkFolder?.();
@@ -92,9 +93,9 @@ export function cleanupOwnedFile(
   const now = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
   if (!now) return false;
   if (!identity) throw new Error("temporary file ownership could not be verified");
-  if (identity.ino !== 0n && (now.dev !== identity.dev || now.ino !== identity.ino)) throw new Error("temporary file was replaced");
+  if (identity.ino !== 0n && (now.dev !== identity.dev || now.ino !== identity.ino || now.birthtimeNs !== identity.birthtimeNs)) throw new Error("temporary file was replaced");
   if (!now.isFile() || now.nlink !== 1n) throw new Error("temporary path is no longer an owned plain file");
-  if (POSIX && process.getuid && Number(now.uid) !== process.getuid()) throw new Error("temporary file is no longer owned by this user");
+  if (POSIX && expectedOwner !== undefined && Number(now.uid) !== expectedOwner) throw new Error("temporary file is no longer owned by this user");
   try {
     fs.unlinkSync(targetPath);
     return true;
@@ -455,31 +456,32 @@ export function createPrivateOwnedFile(
   contents: string | Buffer,
   writeVia: "path" | "fd",
   checkFolder?: () => void,
-  remember?: (owned: OwnedFileHandle) => () => void,
+  remember?: (owned: OwnedFileHandle) => void,
 ): OwnedFileHandle {
   const parent = path.dirname(targetPath);
   const parentStat = fs.statSync(parent, { bigint: true });
   const parentReal = fs.realpathSync.native(parent);
   const fd = fs.openSync(targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
-  let identity: fs.BigIntStats | undefined;
+  let owned: OwnedFileHandle | undefined;
   try {
-    identity = fs.fstatSync(fd, { bigint: true });
-    if (POSIX) fs.fchmodSync(fd, 0o600);
-  } catch (error) {
-    try { fs.closeSync(fd); } catch { /* report original error */ }
-    if (identity) { try { cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, checkFolder); } catch { /* report original error */ } }
-    throw error;
-  }
-  fs.closeSync(fd);
-  const owned: OwnedFileHandle = {
-    identity, parentStat, parentReal,
-    cleanup(overrideCheckFolder) {
-      // The folder may still be there when its contents are not. Only a removal settles the record.
-      if (cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder)) owned.forget?.();
-    },
-  };
-  try {
-    owned.forget = remember?.(owned);
+    try {
+      const identity = fs.fstatSync(fd, { bigint: true });
+      const handle: OwnedFileHandle = {
+        identity, parentStat, parentReal,
+        cleanup(overrideCheckFolder) {
+          // The folder may still be there when its contents are not. Only a removal settles the record.
+          if (cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder)) handle.forget?.();
+        },
+      };
+      owned = handle;
+      remember?.(handle);
+      if (POSIX) fs.fchmodSync(fd, 0o600);
+    } catch (error) {
+      try { fs.closeSync(fd); } catch { /* report original error */ }
+      throw error;
+    }
+    fs.closeSync(fd);
+    const { identity } = owned;
     settingsAclOps.ensurePrivateStaging(sourceFile, targetPath, identity);
     assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true });
     if (writeVia === "path") {
@@ -488,7 +490,7 @@ export function createPrivateOwnedFile(
       const writeFd = fs.openSync(targetPath, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0));
       try {
         const opened = fs.fstatSync(writeFd, { bigint: true });
-        if (!opened.isFile() || opened.nlink !== 1n || (identity.ino !== 0n && (opened.dev !== identity.dev || opened.ino !== identity.ino))) {
+        if (!opened.isFile() || opened.nlink !== 1n || (identity.ino !== 0n && (opened.dev !== identity.dev || opened.ino !== identity.ino || opened.birthtimeNs !== identity.birthtimeNs))) {
           throw new Error(`Packdeck's private recovery file for ${sourceFile} changed before writing bytes`);
         }
         const buf = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
@@ -499,7 +501,7 @@ export function createPrivateOwnedFile(
     assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`);
     return owned;
   } catch (error) {
-    try { owned.cleanup(); } catch (cleanupError) {
+    try { owned?.cleanup(); } catch (cleanupError) {
       if (error instanceof Error) {
         error.message += `; ${path.basename(targetPath)} was left beside ${path.basename(sourceFile)}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
       }

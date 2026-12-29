@@ -351,6 +351,56 @@ for (const [what, { at, change }] of Object.entries(RECORDS)) {
   });
 }
 
+for (const copyKind of ["replacement", "backup"]) for (const stop of ["intent", "inode"]) for (const didRename of [false, true]) {
+  test(`Apply is offered again after the ${copyKind} ${stop} save fails (rename done: ${didRename})`, async (t) => {
+    const root = plainFolder("packdeck-settings-stop-");
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const homes = defaultHomes(root);
+    fs.mkdirSync(homes.claude);
+    const file = path.join(homes.claude, "settings.json");
+    const original = '{"theme":"dark"}\n';
+    fs.writeFileSync(file, original);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    const kind = KINDS["changes a profile and switches it on"];
+    kind.prepare(engine, root);
+    const { id } = await engine.stagedSets.stage({ name: "set.json", text: JSON.stringify({ operations: kind.operations(root) }) });
+    const { ok, digest } = engine.stagedSets.check({ id });
+    assert.ok(ok);
+    const before = filesIn(root);
+    let interrupted = false;
+    let refuseRetirement = false;
+    const { renameSync } = fs;
+    const hook = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === path.join(homes.packdeck, ".plugin-write.json")) {
+        if (refuseRetirement) {
+          refuseRetirement = false;
+          throw Object.assign(new Error("the recovery record is still full"), { code: "ENOSPC" });
+        }
+        const { prepared = [] } = JSON.parse(fs.readFileSync(from, "utf8")) as { prepared?: { path: string; settings?: { inode?: string | null } }[] };
+        const copy = prepared.find((item) => path.dirname(item.path) === homes.claude && item.settings && (copyKind === "backup") === path.basename(item.path).startsWith(".plugin-backup-"));
+        if (!interrupted && copy && (copy.settings?.inode === undefined) === (stop === "intent")) {
+          assert.equal(fs.existsSync(copy.path), stop === "inode");
+          if (stop === "inode") assert.equal(fs.statSync(copy.path).size, 0);
+          if (didRename) renameSync(from, to);
+          interrupted = true;
+          refuseRetirement = stop === "inode";
+          throw Object.assign(new Error("the settings recovery record is full"), { code: "ENOSPC" });
+        }
+      }
+      renameSync(from, to);
+    });
+    try {
+      assert.throws(() => engine.stagedSets.decide({ id, decision: "apply", digest, person: true }), /the settings recovery record is full/);
+    } finally { hook.mock.restore(); }
+    assert.equal(interrupted, true);
+    assert.equal(engine.stagedSets.list()[0].decision, undefined);
+    assert.deepEqual(filesIn(root), before);
+    assert.deepEqual(fs.readdirSync(homes.claude), ["settings.json"]);
+    assert.equal(readHistory(homes.packdeck).sets.length, 0);
+    assert.ok(engine.stagedSets.check({ id }).ok);
+  });
+}
+
 // Source: the review of what a stopped set leaves on Windows, where a skill that was a link comes back as a junction.
 test("a stopped set takes away a link it prepared, also where the system removes such a link only as a folder", (t) => {
   const root = plainFolder("packdeck-link-");

@@ -1375,7 +1375,7 @@ test("bounded check: late chmod during final ACL probe, mid-journaling mutations
     assert.deepEqual(strayTemps([homes.claude]), []);
   }
 
-  // Failed durable backup write in replacePluginPath cleans up its unjournaled backup file cleanly.
+  // No settings change can be published if Packdeck cannot finish the private copy it would need to put those settings back.
   {
     const { homes, files, v } = makeHomes(t, true);
     const beforeDigest = writeDigest(files.claude);

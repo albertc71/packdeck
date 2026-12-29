@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
-import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, recoverPluginWrites, rememberPluginSettingsCopy, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
+import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, preparePluginSettingsCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
 import { recoverSettingsCopy, rememberSettingsCopy } from "./settings-staging.ts";
 import {
   applySettingsAccess,
@@ -365,12 +365,12 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     const targetAccess = priorAccess ?? options.restoreAccess;
     const home = writingHome.getStore();
     staged = createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder,
-      inPluginWrite ? (owned) => rememberPluginSettingsCopy(temporary, contents, owned, file)
-        : home === undefined ? undefined : (owned) => rememberSettingsCopy(home, temporary, contents, owned));
+      inPluginWrite ? preparePluginSettingsCopy(temporary, contents, file)
+        : home === undefined ? undefined : (owned) => { owned.forget = rememberSettingsCopy(home, temporary, contents, owned); });
     if (targetAccess) applySettingsAccess(file, temporary, targetAccess);
     else if (POSIX) fs.chmodSync(temporary, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
     else settingsAclOps.resetNewFileAcl(file, temporary);
-    const stagedStat = fs.lstatSync(temporary, { bigint: true });
+    const stagedStat = assertOwnedTemp(temporary, staged.identity, `Packdeck's pending write for ${file} changed before publication`);
     // Run slow external ACL probe first, then cheap in-process content and stat checks immediately before rename(2).
     const finalConfirm = () => {
       if (priorStat && priorAccess) {
