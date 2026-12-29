@@ -939,7 +939,7 @@ test("a declaration nested too deep to read is refused on its own, and listing a
   const edited = packs(true);
   const nests = "it nests lists or maps more than 64 deep or holds more than 1024 values in one, more than Packdeck reads";
   const refused = edited.parts.filter((part) => part.refused === nests);
-  assert.deepEqual(refused.map((part) => part.label).sort(), ["hook on Stop in commands/deploy.md", "MCP server deep", "MCP server deep in agents/release-manager.md"]);
+  assert.deepEqual(refused.map((part) => part.label).sort(), ["MCP server deep", "MCP server deep in agents/release-manager.md", "hook on Stop in commands/deploy.md"]);
   const kept = ({ id, hash, label, declaredIn, refused, command }: Part) => ({ id, hash, label, declaredIn, refused, command });
   assert.deepEqual(edited.parts.filter((part) => part.refused !== nests).map(kept), plain.parts.map(kept));
   assert.deepEqual(readPayload(folderSource(edited.source)).unreadable.sort((a, b) => a.file.localeCompare(b.file)), [
@@ -2485,7 +2485,7 @@ test("Undo gives Grok Build its plugin back without a tool server whose yes was 
   engine.plugins.undo(set.id);
   assert.ok(fs.existsSync(path.join(folder, "plugin.json")), "the folder came back with the pack");
   assert.equal(fs.existsSync(path.join(folder, ".mcp.json")), false, "without the tool server");
-  assert.equal(engine.parts().length > 0 && (engine.parts() as Part[]).some((part) => part.label === "tool server notes" && part.status === "needs-yes"), true, "the yes stayed taken back");
+  assert.equal(engine.parts().length > 0 && (engine.parts() as Part[]).some((part) => part.label === "MCP server notes" && part.status === "needs-yes"), true, "the yes stayed taken back");
   engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
   assert.equal(fs.existsSync(folder), false, "the restored folder was still Packdeck's to remove");
 });
