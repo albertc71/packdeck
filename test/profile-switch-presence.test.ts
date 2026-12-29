@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { getCallSites } from "node:util";
 import { openEngine } from "../src/engine.ts";
 import { agentName, HARNESSES, reloadLine } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
@@ -308,7 +309,9 @@ test("pausing Grok Build keeps its dotted compat diagnostic in dedupe", (t) => {
 });
 
 test("a Grok home disappearing during target collection or redirecting before write cannot bypass Undo capture", (t) => {
-  // Part 1: Grok home disappears while target collection runs and returns before capture and Apply.
+  // Part 1: Grok home disappears before target collection runs and returns before capture and Apply. It goes while
+  // profileOutcome reads the manifest, after the check has recorded the paths it will write: any earlier, and the check
+  // itself refuses because the folder is gone.
   {
     const { root, homes, engine } = claudeOnly(t);
     fs.mkdirSync(homes.grok, { recursive: true });
@@ -323,16 +326,12 @@ test("a Grok home disappearing during target collection or redirecting before wr
     const manifest = path.join(homes.packdeck, "disabled", "manifest.json");
     const origReadFile = fs.readFileSync;
     const origMkdir = fs.mkdirSync;
-    let manifestReads = 0;
     let bounced = false;
     let returned = false;
     t.mock.method(fs, "readFileSync", ((target: fs.PathOrFileDescriptor, opts?: unknown) => {
-      if (String(target) === manifest) {
-        manifestReads += 1;
-        if (manifestReads === 2 && !bounced && fs.existsSync(homes.grok)) {
-          bounced = true;
-          fs.renameSync(homes.grok, grokAside);
-        }
+      if (!bounced && String(target) === manifest && getCallSites(50).some(({ functionName }) => functionName === "profileOutcome")) {
+        bounced = true;
+        fs.renameSync(homes.grok, grokAside);
       }
       return origReadFile(target, opts as never);
     }) as typeof fs.readFileSync);
@@ -347,7 +346,7 @@ test("a Grok home disappearing during target collection or redirecting before wr
     engine.plugins.apply(set, checked.digest);
     t.mock.restoreAll();
 
-    assert.equal(bounced, true, "Grok home vanished during target collection");
+    assert.equal(bounced, true, "Grok home vanished before target collection");
     assert.equal(returned, true, "Grok home returned before Apply");
     const grokCopy = path.join(homes.grok, "plugins", "pd-daily");
     assert.equal(fs.existsSync(grokCopy), true, "Apply published Grok plugin");
