@@ -861,13 +861,14 @@ function resolveManifestSubpath(
   root: string,
   rel: string,
   realRoot: string,
+  convention: "portable" | "native" = "portable",
 ): { status: "inside"; full: string; realPath: string } | { status: "outside" } | { status: "gone" } | { status: "closed"; folder: string; error: NodeJS.ErrnoException } | { status: "invalid" } {
-  const normalized = path.posix.normalize(rel.replaceAll("\\", "/"));
-  if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../") || path.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized)) {
+  const normalized = convention === "native" ? path.normalize(rel) : path.posix.normalize(rel.replaceAll("\\", "/"));
+  if (path.isAbsolute(normalized) || ((convention === "portable" || process.platform === "win32") && /^[A-Za-z]:/.test(normalized))) {
     return { status: "invalid" };
   }
-  const full = path.resolve(root, ...normalized.split("/"));
-  if (!insideRoot(full, [root])) return { status: "invalid" };
+  const full = convention === "native" ? path.resolve(root, normalized) : path.resolve(root, ...normalized.split("/"));
+  if (full === path.resolve(root) || !insideRoot(full, [root])) return { status: "invalid" };
   const resolved = resolveWithinPlugin(full, root, realRoot);
   return resolved.status === "inside" ? { status: "inside", full, realPath: resolved.realPath } : resolved;
 }
@@ -910,13 +911,20 @@ function claudeMods(installPath: string, realRoot: string, name: string): Native
   return pluginMods(folder, name).map((mod) => ({ ...mod, installPath }));
 }
 
+// Codex and Claude reject parent components before normalization, even if the resulting path would stay inside.
+function isDotRelativeMcpPath(value: string): boolean {
+  const relative = value.startsWith("./") ? value.slice(2) : "";
+  const windows = process.platform === "win32";
+  return relative !== "" && !path.isAbsolute(relative) && !(windows && /^[A-Za-z]:/.test(relative))
+    && !relative.split(windows ? /[\\/]/ : "/").includes("..");
+}
 function inspectPluginDirectory(
   agent: NativePluginAgent,
   installPath: string,
   warnings: string[],
   // modsFor asks for the plugin's Claude Code mods, naming the plugin when its manifest does not.
   options: {
-    preloadedManifest?: Record<string, unknown> | null;
+    preloadedManifest?: ManifestReading;
     initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
     modsFor?: string;
   } = {},
@@ -926,16 +934,16 @@ function inspectPluginDirectory(
   if (!rootProbe.ok) {
     if (rootProbe.gone) {
       warnings.push("Plugin folder is missing on disk");
-      return { manifest: options.preloadedManifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [] };
+      return { manifest: options.preloadedManifest?.manifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [] };
     }
     const code = errorCode(rootProbe.error);
     warnings.push(unopenedWarningText(".", rootProbe.error, installPath));
-    return { ...unseen(errorReason(rootProbe.error)), manifest: options.preloadedManifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [{ folder: ".", path: installPath, code }] };
+    return { ...unseen(errorReason(rootProbe.error)), manifest: options.preloadedManifest?.manifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [{ folder: ".", path: installPath, code }] };
   }
   const realRoot = safeRealPath(installPath);
   if (!realRoot) {
     warnings.push("Skipped plugin folder outside allowed boundary");
-    return { ...unseen("it cannot be followed to a folder"), manifest: options.preloadedManifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [] };
+    return { ...unseen("it cannot be followed to a folder"), manifest: options.preloadedManifest?.manifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [] };
   }
 
   const tracker = createUnopenedTracker(installPath, realRoot);
@@ -951,7 +959,7 @@ function inspectPluginDirectory(
     for (const item of finalized) warnings.push(item.warning);
     return {
       ...unseen(rootClosed ? errorReason(rootClosed) : "read error"),
-      manifest: options.preloadedManifest ?? null,
+      manifest: options.preloadedManifest?.manifest ?? null,
       parts: EMPTY_PARTS(),
       unopenedFolders: finalized.map(({ folder, path: at, code }) => ({ folder, path: at, code })),
       realRoot,
@@ -959,12 +967,10 @@ function inspectPluginDirectory(
     };
   }
 
-  const reading: ManifestReading = options.preloadedManifest !== undefined
-    ? { manifest: options.preloadedManifest, status: "checked" }
-    : agent === "codex"
-      ? { manifest: inspectCodexManifest(installPath, realRoot, warnings, tracker.record) }
-      : inspectManifestAt(installPath, realRoot, warnings, tracker.record,
-        agent === "antigravity" ? ANTIGRAVITY_MANIFEST_ORDER : agent === "grok" ? GROK_MANIFEST_ORDER : MANIFEST_ORDER);
+  const reading: ManifestReading = options.preloadedManifest ?? (agent === "codex"
+    ? { manifest: inspectCodexManifest(installPath, realRoot, warnings, tracker.record) }
+    : inspectManifestAt(installPath, realRoot, warnings, tracker.record,
+      agent === "antigravity" ? ANTIGRAVITY_MANIFEST_ORDER : agent === "grok" ? GROK_MANIFEST_ORDER : MANIFEST_ORDER));
   const { manifest, status } = reading;
   const mods = options.modsFor === undefined ? [] : claudeMods(installPath, realRoot, options.modsFor);
   const declared = mods.filter((mod) => !mod.unknown).length;
@@ -1218,7 +1224,7 @@ function inspectPluginParts(
     if (isRecord(declaration)) {
       collectMcpNames(declaration, mcpNames);
     } else if (typeof declaration === "string") {
-      const resolved = resolveManifestSubpath(installPath, declaration, realRoot);
+      const resolved = resolveManifestSubpath(installPath, declaration, realRoot, "native");
       if (resolved.status === "closed") {
         tracker.record(resolved.folder, resolved.error);
       } else if (resolved.status === "inside") {
@@ -1256,10 +1262,7 @@ function inspectPluginParts(
   } else if (agent === "codex" && manifest) {
     // An invalid legacy declaration falls back to .mcp.json; a valid path overrides it even if the file is missing.
     const declared = manifest.mcpServers;
-    const relative = typeof declared === "string" && declared.startsWith("./") ? declared.slice(2) : "";
-    const validPath = relative !== "" && !path.win32.isAbsolute(relative) && !/^[A-Za-z]:/.test(relative)
-      && !relative.split(/[\\/]/).includes("..");
-    if (isRecord(declared) || validPath) readDeclaredMcp(declared);
+    if (isRecord(declared) || (typeof declared === "string" && isDotRelativeMcpPath(declared))) readDeclaredMcp(declared);
     else readDefaultMcp(".mcp.json");
   } else if (agent === "grok" && status === "checked" && (manifest ? validGrokManifest(manifest) : grokConvention)) {
     // Grok replaces the default for a path, but merges it with inline servers.
@@ -1272,7 +1275,8 @@ function inspectPluginParts(
       const declared = manifest?.mcpServers;
       for (const entry of Array.isArray(declared) ? declared : [declared]) {
         // Bundles and URLs aren't local JSON declarations and may require execution or a download to inspect.
-        if (typeof entry !== "string" || (entry.startsWith("./") && entry.endsWith(".json"))) readDeclaredMcp(entry);
+        if (typeof entry !== "string" || (entry.endsWith(".json") && isDotRelativeMcpPath(entry)
+          && (process.platform === "win32" || !entry.includes("\\")))) readDeclaredMcp(entry);
       }
     }
   }
@@ -1501,16 +1505,20 @@ function scanClaudePlugins(
     const folderReal = safeRealPath(folder);
     if (!folderReal) continue;
     const warnings: string[] = [];
-    let manifest: Record<string, unknown> | null = null;
+    const reading: ManifestReading = { manifest: null, status: "unknown", relativePath: ".claude-plugin/plugin.json" };
     const initialUnopened: Array<{ folder: string; error: NodeJS.ErrnoException }> = [];
     if (manifestProbe.ok) {
       const fileResolved = resolveWithinPlugin(manifestFile, folder, folderReal);
-      if (fileResolved.status === "inside") {
-        manifest = safeReadJson(manifestFile, folderReal, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
-      } else if (fileResolved.status === "closed") {
+      if (fileResolved.status === "closed") {
         initialUnopened.push({ folder: fileResolved.folder, error: fileResolved.error });
-      } else if (fileResolved.status === "outside") {
-        manifest = safeReadJson(manifestFile, skillsDir, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
+      } else if (fileResolved.status === "inside" || fileResolved.status === "outside") {
+        const label = `skills/${entry.name}/${reading.relativePath}`;
+        const boundary = fileResolved.status === "inside" ? folderReal : skillsDir;
+        const text = safeReadText(manifestFile, boundary, MAX_JSON_BYTES, warnings, label);
+        if (text !== null) {
+          reading.manifest = parseJsonRecord(text, warnings, label);
+          reading.status = reading.manifest ? "checked" : "rejected";
+        }
       }
     } else {
       const dirResolved = resolveWithinPlugin(manifestDir, folder, folderReal);
@@ -1522,6 +1530,7 @@ function scanClaudePlugins(
         continue;
       }
     }
+    const { manifest } = reading;
     const manifestName = typeof manifest?.name === "string" ? manifest.name.trim() : "";
     const pluginId = `${manifestName || entry.name}@skills-dir`;
     if (catalogEntries.has(pluginId)) continue;
@@ -1539,7 +1548,7 @@ function scanClaudePlugins(
       state = "unknown";
       stateDetail = "Unrecognized enabledPlugins value";
     }
-    const inspected = inspectPluginDirectory("claude", folder, warnings, { preloadedManifest: manifest, initialUnopened, modsFor: entry.name });
+    const inspected = inspectPluginDirectory("claude", folder, warnings, { preloadedManifest: reading, initialUnopened, modsFor: entry.name });
     if (isSkill && !inspected.mods) continue;
     remainingIds.delete(pluginId);
     results.push({

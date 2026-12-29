@@ -542,6 +542,64 @@ test("each agent lists MCP names and file warnings only from the sources it sele
   }
 });
 
+test("declared MCP file paths follow each agent's path rules on this platform", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const windows = process.platform === "win32";
+  const servers = (name: string) => ({ [name]: { command: "node" } });
+  const installed: Record<string, unknown> = {};
+  const expected: Record<string, string[]> = {};
+  const add = (agent: "claude" | "codex" | "grok", name: string, mcpServers: unknown, names: string[]) => {
+    const folder = agent === "grok" ? path.join(homes.grok, "plugins", name)
+      : path.join(homes[agent], "plugins", "cache", "tools", name, "1.0.0");
+    const id = agent === "grok" ? name : `${name}@tools`;
+    writeJson(path.join(folder, `.${agent}-plugin`, "plugin.json"), { name, mcpServers });
+    if (agent === "claude") installed[id] = [{ scope: "user", installPath: folder }];
+    for (const [file, server] of [[".mcp.json", "default"], ["ok.json", "valid"], ["x.json", "parent-decoy"], ["assets/x.json", "slash-form"]]) {
+      writeJson(path.join(folder, file), { mcpServers: servers(server) });
+    }
+    if (!windows) {
+      writeJson(path.join(folder, "assets\\x.json"), { mcpServers: servers("literal-backslash") });
+      writeJson(path.join(folder, "assets\\..\\x.json"), { mcpServers: servers("literal-parent") });
+    }
+    expected[`${agent}:${id}`] = names;
+  };
+  add("claude", "parent-single", "./assets/../x.json", ["default"]);
+  add("claude", "parent-array", ["./assets/../x.json", "./ok.json", servers("inline")], ["default", "inline", "valid"]);
+  add("claude", "slash-single", "./assets\\x.json", windows ? ["default", "slash-form"] : ["default"]);
+  add("claude", "slash-array", ["./assets\\x.json", "./ok.json"], windows ? ["default", "slash-form", "valid"] : ["default", "valid"]);
+  for (const agent of ["codex", "grok"] as const) {
+    add(agent, "native-slash", "./assets\\x.json", [windows ? "slash-form" : "literal-backslash"]);
+    add(agent, "native-parent", "./assets\\..\\x.json", [windows ? agent === "codex" ? "default" : "parent-decoy" : "literal-parent"]);
+  }
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), { version: 2, plugins: installed });
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.deepEqual(Object.fromEntries(report.plugins.map(({ id, parts }) => [id, parts.mcpServers])), expected);
+});
+
+test("a rejected Claude manifest contributes no MCP servers in either installed layout", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const installed: Record<string, unknown> = {};
+  const expected: Record<string, [string[], boolean]> = {};
+  for (const inSkills of [false, true]) {
+    for (const kind of ["invalid", "not-a-file", "valid"]) {
+      const id = `${kind}@${inSkills ? "skills-dir" : "tools"}`;
+      const folder = inSkills ? path.join(homes.claude, "skills", kind)
+        : path.join(homes.claude, "plugins", "cache", "tools", kind, "1.0.0");
+      const manifest = path.join(folder, ".claude-plugin", "plugin.json");
+      writeJson(path.join(folder, ".mcp.json"), { mcpServers: { default: { command: "node" } } });
+      if (kind === "invalid") writeText(manifest, "{ broken");
+      else if (kind === "not-a-file") fs.mkdirSync(manifest, { recursive: true });
+      else writeJson(manifest, { name: kind, mcpServers: { inline: { command: "node" } } });
+      if (!inSkills) installed[id] = [{ scope: "user", installPath: folder }];
+      expected[`claude:${id}`] = [kind === "invalid" ? [] : kind === "valid" ? ["default", "inline"] : ["default"], kind === "invalid"];
+    }
+  }
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), { version: 2, plugins: installed });
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.deepEqual(Object.fromEntries(report.plugins.map(({ id, parts, warnings }) => [id, [parts.mcpServers,
+    warnings.some((warning) => warning.startsWith("Invalid JSON in "))]])), expected);
+});
+
 test("Codex manifest lookup handles symlinks, non-dir manifest parents, empty manifest dirs, closed dirs, and direct cursor layout", (t) => {
   const root = makeTemp(t);
   const homes = defaultHomes(root);
