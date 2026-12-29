@@ -15,6 +15,7 @@ import {
   type NativeHook,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
+import { publicHookRecord } from "./hook-env.ts";
 import { closedBy, folderEntries, isLeftOut, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   antigravityPluginEnabled,
@@ -2763,8 +2764,11 @@ export interface HookToggleResult {
 export function toggleHook(...args: Parameters<typeof switchHook>): HookToggleResult {
   const [home, options] = args;
   const result = switchHook(...args);
-  if (!ownHookSwitched(result)) return result;
-  return { ...result, ...withProfiles(home, options, result.effects) };
+  return {
+    ...result,
+    hook: publicHookRecord(result.hook),
+    ...(ownHookSwitched(result) ? withProfiles(home, options, result.effects) : {}),
+  };
 }
 
 // A pack's hook is switched by its yes, which writes the profiles itself.
@@ -2981,7 +2985,7 @@ export function toggleHooksMany(
     throw error;
   }
   const settled = settle();
-  return { hooks: scanHooks(options.homes, home), changed: done.some((item) => item.changed), ...settled };
+  return { hooks: scanHooks(options.homes, home).map(publicHookRecord), changed: done.some((item) => item.changed), ...settled };
 }
 
 // Takes these hooks out of one settings file or puts them back, in an order that keeps the place each of the others is
@@ -3142,7 +3146,7 @@ export function switchNamedHooks(
   if (withdrawn.size) for (const line of refreshCopies(kept, approvals.filter(({ id }) => withdrawn.has(id))).effects) effects.add(line);
   const own = moved.length + native.length > 0;
   return {
-    hooks: scanHooks(options.homes, home),
+    hooks: scanHooks(options.homes, home).map(publicHookRecord),
     changed: own || withdrawn.size > 0,
     notices: [],
     ...(own ? withProfiles(home, options, [...effects]) : { effects: [...effects] }),

@@ -658,8 +658,10 @@ If [an old plugin copy in Antigravity](docs/plugin-parts.md#antigravity-copies) 
 
 - the resolved command and argv, with plugin root expansions
 - the stdin JSON payload, which you can edit, in the dialect of Claude Code, the Grok Build terminal, Antigravity, Codex, the Grok Build desktop app or Copilot
-- the scrubbed environment, without keys, tokens, secrets, passwords, auth or cloud and provider variables unless you opt one in with `--env-opt-in`
+- the scrubbed environment, without sensitive variables from your shell unless you opt one in with `--env-opt-in`
 - the disposable scratch directory, `~/.packdeck/tmp/hook-test-<uuid>`
+
+The hook list and test preview JSON mask sensitive values from the hook's own environment settings, such as tokens and passwords. The hook still gets its configured values when you confirm the run. The explicit source view and the hook's own output can still contain private information.
 
 To run the hook, pass `--run --preview-hash <sha256>` with the exact hash from the preview. Packdeck contains it in a process group, or a Job Object on Windows, and stops it at the hook's configured timeout (including Copilot's `timeoutSec`, which takes precedence over `timeout`) or at the time limit that agent documents for that event when the hook sets none. Passing `--timeout <sec>` replaces the hook's own timeout and is held to the same maximum.
 
