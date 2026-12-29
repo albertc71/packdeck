@@ -666,7 +666,7 @@ for (const route of ["direct", "change set"]) test(`${route} names an edited pri
   assert.deepEqual(fs.readdirSync(home).filter((name) => /^\.(?:settings-write|plugin-write|plugin-waiting)/.test(name)), []);
 });
 
-test("a settings copy changed by hand stops recovery only until it is moved aside", (t) => {
+for (const disposal of ["moved aside", "removed"] as const) test(`a settings copy changed by hand stops recovery only until it is ${disposal}`, (t) => {
   const { home, folder, file, open } = setup(t);
   const { unlinkSync } = fs;
   const { applyAcl } = settingsAclOps;
@@ -690,12 +690,14 @@ test("a settings copy changed by hand stops recovery only until it is moved asid
   assert.throws(() => withWriteLock(home, () => {}), (error: Error) => error.message.includes(copy!));
   assert.equal(fs.readFileSync(copy, "utf8"), edited);
   const aside = path.join(folder, "my-edited-copy");
-  fs.renameSync(copy, aside);
+  if (disposal === "moved aside") fs.renameSync(copy, aside);
+  else fs.rmSync(copy);
   withWriteLock(home, () => {});
   assert.equal(fs.existsSync(path.join(home, ".plugin-waiting.json")), false);
   assert.equal(fs.existsSync(path.join(home, ".plugin-write.json")), false);
   assert.equal(fs.readFileSync(file, "utf8"), original);
-  assert.equal(fs.readFileSync(aside, "utf8"), edited);
+  assert.deepEqual(fs.readdirSync(folder).filter(isStageCell), []);
+  if (disposal === "moved aside") assert.equal(fs.readFileSync(aside, "utf8"), edited);
 });
 
 test("an already unlinked backup does not make an open folder read as inaccessible", (t) => {

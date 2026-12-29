@@ -351,7 +351,7 @@ for (const [what, { at, change }] of Object.entries(RECORDS)) {
   });
 }
 
-for (const copyKind of ["replacement", "backup"]) for (const stop of ["preparation", "handoff"]) for (const didSave of [false, true]) {
+for (const copyKind of ["replacement", "backup"]) for (const stop of ["preparation", "handoff", "transfer"]) for (const didSave of [false, true]) {
   test(`Apply is offered again after the ${copyKind} ${stop} save fails (save took effect: ${didSave})`, async (t) => {
     const root = plainFolder("packdeck-settings-stop-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -368,7 +368,7 @@ for (const copyKind of ["replacement", "backup"]) for (const stop of ["preparati
     assert.ok(ok);
     const before = filesIn(root);
     let interrupted = false;
-    const { renameSync } = fs;
+    const { renameSync, unlinkSync } = fs;
     const forThisCopy = (copy: string) => path.dirname(copy) === homes.claude && (copyKind === "backup") === path.basename(copy).startsWith(".plugin-backup-");
     const full = () => Object.assign(new Error("the settings recovery record is full"), { code: "ENOSPC" });
     t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
@@ -395,6 +395,20 @@ for (const copyKind of ["replacement", "backup"]) for (const stop of ["preparati
         }
       }
       renameSync(from, to);
+    });
+    t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+      const place = String(target);
+      if (!interrupted && stop === "transfer" && path.dirname(place) === homes.packdeck && /^\.settings-write-plugin-.+\.json$/.test(path.basename(place))) {
+        const { stage } = JSON.parse(fs.readFileSync(place, "utf8"));
+        if (forThisCopy(stage.copy)) {
+          assert.equal(fs.existsSync(stage.copy), false);
+          assert.equal(fs.statSync(stage.anchor).size, 0);
+          if (didSave) unlinkSync(target);
+          interrupted = true;
+          throw full();
+        }
+      }
+      unlinkSync(target);
     });
     try {
       assert.throws(() => engine.stagedSets.decide({ id, decision: "apply", digest, person: true }), /the settings recovery record is full/);

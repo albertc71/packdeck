@@ -425,7 +425,7 @@ export function preparePluginSettingsCopy(stage: SettingsStage, created: fs.BigI
     settings: { inode: nodeId(created), owners: stage.owners, publishTo: stage.publishTo, stage },
   };
   return {
-    unrecorded: preparation.unrecorded,
+    unrecorded: () => preparation.unrecorded() && !pending.prepared?.includes(item),
     save() {
       if (!transferred) {
         preparation.save();

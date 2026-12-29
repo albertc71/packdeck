@@ -76,7 +76,7 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent, pluginOnly =
 // distinguishes a name someone removed from a name that can still come back with the original inode.
 export type SettingsStage = {
   copy: string; anchor: string; real: string; folder: string; cell: string; file: string;
-  expected: string; size: number; owners: number[]; publishTo: string; plugin?: true; privateOnly?: true; complete?: true; edited?: true; retiring?: true;
+  expected: string; size: number; owners: number[]; publishTo: string; plugin?: true; privateOnly?: true; complete?: true; edited?: true | "copy" | "anchor"; retiring?: true;
 };
 
 function stageRecordName({ edited: _edited, retiring: _retiring, complete: _complete, privateOnly: _privateOnly, ...stage }: SettingsStage): string {
@@ -240,11 +240,11 @@ export function cleanSettingsStage(stage: SettingsStage, save: () => void, creat
     stage.retiring = true;
     try { save(); } catch (error) { delete stage.retiring; throw error; }
   };
-  const checkOwnedBytes = (file: string, info: fs.BigIntStats) => {
+  const checkOwnedBytes = (file: string, info: fs.BigIntStats, kind: "copy" | "anchor") => {
     try { checkStageBytes(stage, file, info, creatorOnly); }
     catch (error) {
-      if (!creatorOnly && error instanceof SettingsStageChanged && !stage.edited) {
-        stage.edited = true;
+      if (!creatorOnly && error instanceof SettingsStageChanged && stage.edited !== kind) {
+        stage.edited = kind;
         save();
       }
       throw error;
@@ -255,7 +255,7 @@ export function cleanSettingsStage(stage: SettingsStage, save: () => void, creat
   if (at.copy && (stage.privateOnly || !at.owned)) throw stageChanged(stage, stage.copy);
   if (at.owned) {
     if (at.owned.nlink !== (at.anchor ? 2n : 1n)) throw stageChanged(stage, stage.copy);
-    checkOwnedBytes(stage.copy, at.owned);
+    checkOwnedBytes(stage.copy, at.owned, "copy");
     if (!at.anchor) retireStage();
     if (!sameEntry(at.owned, stageEntries(stage)?.owned ?? null)) throw stageChanged(stage, stage.copy);
     fs.unlinkSync(stage.copy);
@@ -264,9 +264,11 @@ export function cleanSettingsStage(stage: SettingsStage, save: () => void, creat
     if (!at) return false;
   }
   if (at.anchor) {
-    // After an edit, a surviving external link lets us retire the witness, never the last copy of that edit.
-    if (at.anchor.nlink === 1n || !stage.edited || creatorOnly) checkOwnedBytes(stage.anchor, at.anchor);
-    if (at.anchor.nlink !== 1n && (!stage.edited || creatorOnly)) return false;
+    // Once the exposed copy Packdeck named was edited and then removed or moved off-volume,
+    // retire the hidden witness inode too; an edited private-only anchor stays until moved aside itself.
+    const retireEditedWitness = !creatorOnly && (stage.edited === "copy" || (stage.edited === true && at.anchor.nlink !== 1n));
+    if (!retireEditedWitness) checkOwnedBytes(stage.anchor, at.anchor, "anchor");
+    if (at.anchor.nlink !== 1n && !retireEditedWitness) return false;
   } else if (!at.published && !stage.retiring && !stage.edited) return false;
   retireStage();
   if (at.anchor) {
