@@ -1514,5 +1514,50 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
       engine.switchNamedHooks([h1.id], true, "grok");
       assert.equal(fs.readFileSync(disabledPath, "utf8").trim(), "");
     }
+
+    if (process.platform !== "win32") {
+      for (const cursorOff of [true, false]) {
+        const { home, write, engine } = openFixture(t, `packdeck-compat-inactive-loop-${cursorOff}-`);
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const cursorPath = path.join(home, ".cursor", "hooks.json");
+        const grokSettingsPath = path.join(home, ".grok", "hooks", "settings.json");
+        write(".claude/settings.json", threeHooks);
+        write(".grok/hooks/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo g0", "echo g1", "echo g2", "echo g3"]));
+        if (cursorOff) write(".grok/config.toml", "[compat.cursor]\nhooks = false\n");
+        write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[1]\nglobal/settings:pre_tool_use[0].hooks[3]\n");
+        fs.symlinkSync(cursorPath, cursorPath);
+        try {
+          const guardId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo guard")!.id;
+          engine.toggleHook(guardId, false);
+          engine.toggleHook(guardId, true);
+          assert.equal(fs.readFileSync(claudePath, "utf8"), threeHooks);
+
+          const grok3 = engine.hooks({ harness: "grok" }).find((h) => h.sourceFile === grokSettingsPath && h.command === "echo g3")!;
+          assert.equal(grok3.states[0].canToggle, true);
+          engine.toggleHook(grok3.id, true, "grok");
+          assert.equal(fs.readFileSync(path.join(home, ".grok", "disabled-hooks"), "utf8"), "global/settings:pre_tool_use[0].hooks[1]\n");
+        } finally {
+          fs.unlinkSync(cursorPath);
+        }
+      }
+
+      {
+        const { home, write, engine } = openFixture(t, "packdeck-compat-inactive-claude-loop-");
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const cursorPath = path.join(home, ".cursor", "hooks.json");
+        write(".cursor/hooks.json", threeHooks);
+        write(".grok/config.toml", "[compat.claude]\nhooks = false\n");
+        write(".grok/disabled-hooks", "global/hooks:pre_tool_use[0].hooks[1]\n");
+        fs.symlinkSync(claudePath, claudePath);
+        try {
+          const guardId = engine.hooks().find((h) => h.sourceFile === cursorPath && h.command === "echo guard")!.id;
+          engine.toggleHook(guardId, false);
+          engine.toggleHook(guardId, true);
+          assert.equal(fs.readFileSync(cursorPath, "utf8"), threeHooks);
+        } finally {
+          fs.unlinkSync(claudePath);
+        }
+      }
+    }
   }
 });

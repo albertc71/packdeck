@@ -972,7 +972,6 @@ function canonicalGrokFileKey(file: string): string {
   try {
     return fs.realpathSync.native(file);
   } catch {
-    // Target or a trailing segment does not exist yet (e.g. deleted file during Restore or dangling link).
   }
   const resolved = path.resolve(file);
   const root = path.parse(resolved).root;
@@ -990,13 +989,11 @@ function canonicalGrokFileKey(file: string): string {
       current = fs.realpathSync.native(next);
       continue;
     } catch {
-      // Check if next itself is a dangling symlink before keeping it as a plain missing segment.
     }
     let linkTarget: string | null = null;
     try {
       linkTarget = fs.readlinkSync(next);
     } catch {
-      // Plain missing segment.
     }
     if (linkTarget !== null && links++ < 40) {
       if (path.isAbsolute(linkTarget)) {
@@ -1135,48 +1132,68 @@ function resolveGrokGuardTarget(
     { file: path.join(compatDirs.claude, "settings.local.json"), stem: "settings.local", group: "claude" as const },
     { file: path.join(compatDirs.cursor, "hooks.json"), stem: "hooks", group: "cursor" as const },
   ];
-  const resolvedCompat = compatCandidates.map((item) => ({
-    ...item,
-    ...canonicalExistingOrFallback(item.file),
-  }));
-  const compatPathError = resolvedCompat.find((item) => item.unreadable)?.unreadable;
-  const pickCompat = (flags: { claude: boolean; cursor: boolean }): Extract<GrokGuardTarget, { kind: "json" }> | null => {
-    for (const item of resolvedCompat) {
-      if (!flags[item.group]) continue;
-      if (item.key === targetPlace) return { kind: "json", stem: item.stem, prefix: `global/${item.stem}:` };
+  const resolvedCache = new Map<string, { key: string; unreadable?: string }>();
+  const resolveCompatItem = (file: string) => {
+    let cached = resolvedCache.get(file);
+    if (!cached) {
+      cached = canonicalExistingOrFallback(file);
+      resolvedCache.set(file, cached);
     }
-    return null;
+    return cached;
+  };
+  const pickCompat = (flags: { claude: boolean; cursor: boolean }): {
+    target: Extract<GrokGuardTarget, { kind: "json" }> | null;
+    error?: string;
+  } => {
+    let firstError: string | undefined;
+    for (const item of compatCandidates) {
+      if (!flags[item.group]) continue;
+      const resolved = resolveCompatItem(item.file);
+      if (resolved.unreadable && !firstError) firstError = resolved.unreadable;
+      if (resolved.key === targetPlace) {
+        return {
+          target: { kind: "json", stem: item.stem, prefix: `global/${item.stem}:` },
+          ...(firstError ? { error: firstError } : {}),
+        };
+      }
+    }
+    return { target: null, ...(firstError ? { error: firstError } : {}) };
   };
 
   if (!compatHooks.unreadable) {
-    const target = pickCompat(compatHooks);
+    const picked = pickCompat(compatHooks);
+    const readerError = hooksDirError ?? picked.error;
     return {
-      target,
-      ...(hooksDirError ?? compatPathError ? { hooksDirError: hooksDirError ?? compatPathError } : {}),
-      candidatePrefixes: target ? [target.prefix] : [],
+      target: picked.target,
+      ...(readerError ? { hooksDirError: readerError } : {}),
+      candidatePrefixes: picked.target ? [picked.target.prefix] : [],
     };
   }
 
   const possibleByPrefix = new Map<string, Extract<GrokGuardTarget, { kind: "json" }>>();
+  let compatPathError: string | undefined;
   for (const flags of [
     { claude: true, cursor: false },
     { claude: false, cursor: true },
     { claude: true, cursor: true },
   ]) {
-    const matched = pickCompat(flags);
-    if (matched) possibleByPrefix.set(matched.prefix, matched);
+    const picked = pickCompat(flags);
+    if (picked.error && !compatPathError) compatPathError = picked.error;
+    if (picked.target) possibleByPrefix.set(picked.target.prefix, picked.target);
   }
   if (possibleByPrefix.size === 0) {
+    const readerError = hooksDirError ?? compatPathError;
     return {
       target: null,
-      ...(hooksDirError ?? compatPathError ? { hooksDirError: hooksDirError ?? compatPathError } : {}),
+      ...(readerError ? { hooksDirError: readerError } : {}),
       candidatePrefixes: [],
     };
   }
   const possible = [...possibleByPrefix.values()];
+  const readerError = hooksDirError ?? compatPathError;
   return {
     target: possible[0],
-    ...(hooksDirError ?? compatPathError ? { hooksDirError: hooksDirError ?? compatPathError } : {}),
+    ...(readerError ? { hooksDirError: readerError } : {}),
     configError: compatHooks.unreadable,
     candidatePrefixes: possible.map((t) => t.prefix),
   };
