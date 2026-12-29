@@ -949,7 +949,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       }
       if (grokGuard) {
         try {
-          assertRemovingDirDoesNotChangeDisabledHooks(grokGuard.homes, grokGuard.disabledFile, dir, grokGuard.beforeStates, grokGuard.disabledNames);
+          assertRemovingDirDoesNotChangeDisabledHooks(grokGuard, dir);
         } catch (error) {
           problems.push(error instanceof Error ? error.message : String(error));
           continue;
@@ -2150,7 +2150,14 @@ function assertRestoreDoesNotRedirectOtherReaders(
   afterStates: GrokReaderStates,
   sourceFile: string,
   excludedPlaces: ReadonlySet<string>,
-  opts?: { preflight?: { states?: GrokReaderStates; disabledNames: ReadonlySet<string> }; action?: "restoring" | "removing" },
+  opts?: {
+    preflight?: {
+      states?: GrokReaderStates;
+      disabledNames: ReadonlySet<string>;
+      plannedPrefixesByReal?: ReadonlyMap<string, ReadonlySet<string>>;
+    };
+    action?: "restoring" | "removing";
+  },
 ): void {
   const action = opts?.action ?? "restoring";
   const preflight = opts?.preflight;
@@ -2215,6 +2222,7 @@ function assertRestoreDoesNotRedirectOtherReaders(
       const unmasked: Array<{ grokName: string; label: string }> = [];
       const newlyDisabled: Array<{ grokName: string; label: string }> = [];
       const preflightJsonPrefix = preflight?.states?.tables[k]?.json.find((r) => r.realPath === rp)?.prefix;
+      const plannedJsonPrefixes = preflight?.plannedPrefixesByReal?.get(rp);
       for (const pos of allPos) {
         const b = beforeByPos.get(pos);
         const a = afterByPos.get(pos);
@@ -2223,12 +2231,10 @@ function assertRestoreDoesNotRedirectOtherReaders(
         if (wasOff === nowOff) continue;
         if (wasOff && b) unmasked.push({ grokName: b.grokName, label: b.label });
         else if (nowOff && a) {
-          const reinstating = Boolean(
-            preflight &&
-            afterReader &&
-            preflight.disabledNames.has(a.grokName) &&
-            (!preflight.states || preflightJsonPrefix === afterReader.prefix),
-          );
+          const hadPrefixAtPreflight = preflightJsonPrefix !== undefined
+            ? preflightJsonPrefix === afterReader?.prefix
+            : Boolean(afterReader && plannedJsonPrefixes?.has(afterReader.prefix));
+          const reinstating = Boolean(preflight && afterReader && preflight.disabledNames.has(a.grokName) && hadPrefixAtPreflight);
           if (!reinstating) newlyDisabled.push({ grokName: a.grokName, label: a.label });
         }
       }
@@ -2300,10 +2306,10 @@ function assertRestoreDoesNotRedirectOtherReaders(
           if (slots === null) {
             throw new PackdeckError(`${rp} could not be parsed, so Packdeck cannot check whether ${action} ${sourceFile} would change a disabled hook in ${rp}; nothing was written`);
           }
-          const preflightHadTomlReader = Boolean(
-            !preflight?.states ||
-            preflight.states.tables[0]?.toml.some((r) => r.realPath === rp && r.prefix === reader.prefix),
-          );
+          const preflightTomlReaders = preflight?.states?.tables[0]?.toml.filter((r) => r.realPath === rp);
+          const preflightHadTomlReader = preflightTomlReaders && preflightTomlReaders.length > 0
+            ? preflightTomlReaders.some((r) => r.prefix === reader.prefix)
+            : Boolean(preflight?.plannedPrefixesByReal?.get(rp)?.has(reader.prefix));
           const hits = slots.filter((s) =>
             dis.names.has(s.grokName) &&
             !(added && preflight && preflightHadTomlReader && preflight.disabledNames.has(s.grokName)),
@@ -2325,18 +2331,22 @@ function assertRestoreDoesNotRedirectOtherReaders(
   }
 }
 
-function assertRemovingDirDoesNotChangeDisabledHooks(
-  homes: Homes,
-  disabledFile: string,
-  dir: string,
-  preflightStates: GrokReaderStates | undefined,
-  preflightDisabledNames: ReadonlySet<string>,
-): void {
-  const compatNow = readGrokCompatHooksState(homes);
-  const beforeStates = discoverGrokReaderStates(homes, compatNow);
-  const afterStates = discoverGrokReaderStates(homes, compatNow, undefined, buildRemovedDirOverlay(dir));
-  assertRestoreDoesNotRedirectOtherReaders(homes, compatNow, disabledFile, beforeStates, afterStates, dir, new Set(), {
-    preflight: { states: preflightStates, disabledNames: preflightDisabledNames },
+function assertRemovingDirDoesNotChangeDisabledHooks(grokGuard: GrokGuardSnapshot, dir: string): void {
+  const compatNow = readGrokCompatHooksState(grokGuard.homes);
+  const beforeStates = discoverGrokReaderStates(grokGuard.homes, compatNow);
+  const afterStates = discoverGrokReaderStates(grokGuard.homes, compatNow, undefined, buildRemovedDirOverlay(dir));
+  const plannedPrefixesByReal = new Map<string, Set<string>>();
+  for (const { guard } of grokGuard.batchChecks ?? [{ guard: grokGuard }]) {
+    if (!guard.target) continue;
+    const readers = guard.target.kind === "json" ? [guard.target.reader] : guard.target.readers;
+    for (const reader of readers) {
+      let set = plannedPrefixesByReal.get(reader.realPath);
+      if (!set) { set = new Set(); plannedPrefixesByReal.set(reader.realPath, set); }
+      set.add(reader.prefix);
+    }
+  }
+  assertRestoreDoesNotRedirectOtherReaders(grokGuard.homes, compatNow, grokGuard.disabledFile, beforeStates, afterStates, dir, new Set(), {
+    preflight: { states: grokGuard.beforeStates, disabledNames: grokGuard.disabledNames, plannedPrefixesByReal },
     action: "removing",
   });
 }
