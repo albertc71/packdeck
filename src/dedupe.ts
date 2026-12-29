@@ -2805,7 +2805,7 @@ export function buildProfileItems(
             `profile:${slug}:hook:${hook.id}`,
             claudeResult,
             claudeResult.matcher ?? "",
-            // Check the pack's spelling before comparing normalized events: Pretooluse cannot cover PreToolUse in Codex.
+            // Codex requires an exact event name even when the other agents can write the hook.
             hook.inText ? ["claude"] : COPY_HARNESSES.filter((harness) => harness !== "antigravity" && (harness !== "codex" || codexRuns(hook.event ?? ""))),
             !hook.inText,
           );

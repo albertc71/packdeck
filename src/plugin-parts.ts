@@ -1763,6 +1763,11 @@ export function withoutQuestion(command: string): string {
 
 export type Written = { entry: Record<string, unknown>; matcher?: string } | { reason: string };
 
+// Grok Build's aliases for PreToolUse begin with lowercase letters and cannot pass the pack event gate.
+export function packPreToolUseHasWrongCase(part: ExecPart): boolean {
+  return part.kind === "hook" && !part.inText && part.event?.toLowerCase() === "pretooluse" && part.event !== "PreToolUse";
+}
+
 // The entry Packdeck writes for one agent, built from the words it checked rather than copied from the pack, with only
 // the fields it checked and in that agent's own form, or why it is not written for that agent. The installed program
 // is written where it was found and the plugin root rewritten to the part's folder; each hook word is quoted so a POSIX
@@ -1774,10 +1779,7 @@ export type Written = { entry: Record<string, unknown>; matcher?: string } | { r
 export function targetEntry(part: ExecPart, target: Target, asks = false, platform: NodeJS.Platform = process.platform): Written {
   const place = `parts/${part.alias}`;
   if (part.inText && target !== "claude") return { reason: `${target === "codex" ? "Codex" : "Antigravity"} reads no hooks or tool servers from a command's, subagent's or skill's front matter` };
-  // Claude Code and Grok Build share this plugin format. Grok's PreToolUse aliases start lowercase, so none pass the pack event gate.
-  if (target === "claude" && part.kind === "hook" && !part.inText && part.event?.toLowerCase() === "pretooluse" && part.event !== "PreToolUse") {
-    return { reason: "event names are case-sensitive; use PreToolUse" };
-  }
+  if (target === "claude" && packPreToolUseHasWrongCase(part)) return { reason: "event names are case-sensitive; use PreToolUse" };
   const name = target === "codex" ? "Codex" : "Antigravity";
   if (part.launch === null) {
     const field = URL_FIELDS.find((item) => part.entry[item] !== undefined)!;

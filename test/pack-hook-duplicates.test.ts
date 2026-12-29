@@ -1729,9 +1729,7 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
     }
   }
 
-  // With matching hooks also in Claude Code and Codex settings, Claude Code still matches every event and Codex each one
-  // it has, while Antigravity is included only for its six supported events. Check with profile Work already on (plugins
-  // hold the hooks), then after switching Work off (hooks unloaded).
+  // A settings hook on the same misspelling must not restore the false match in an agent that ignores it.
   fs.rmSync(agyCopy, { recursive: true, force: true });
   writeAgyLayout("standard");
   const otherSettings = declared(events.map(({ event, matcher }) => ({ event, ...(matcher ? { matcher } : {}), command: `echo evt-${event}` })));
@@ -1749,6 +1747,11 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
       const codexHook = installed.find((item) => item.rootId === "codex" && item.command === `echo evt-${event}`)!;
       const isSupported = supported.has(event);
       const inCodex = codexSupported.has(event);
+      if (event === "Pretooluse") {
+        assert.deepEqual(packHook.duplicateStatus, { status: "unique" }, where);
+        checked++;
+        continue;
+      }
       const expectedHookIds = [claudeHook.id, ...(inCodex ? [codexHook.id] : []), ...(isSupported ? [agyHook.id] : [])].sort();
       assert.deepEqual([...(packHook.duplicateStatus.hookIds ?? [])].sort(), expectedHookIds, `hookIds: ${where}`);
       if (!profileEnabled) {
@@ -1773,8 +1776,7 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
 // Intent (docs/plugin-parts.md and README.md): only approved hooks on Codex events go in its plugin. The duplicate
 // mark must agree with that event list and name the matching settings hook, without dropping other agents' matches.
 test("bounded check: a pack's hook is written and marked as a duplicate in Codex exactly on the events Codex has (3 places for the settings hooks, profile on and off)", (t) => {
-  // BeforeTool and AfterTool are shown as PreToolUse and PostToolUse, and Pretooluse is compared as PreToolUse, so each
-  // reads like an event Codex has, though Packdeck writes none of them for Codex.
+  // Display aliases and changes of case can look like Codex events without being accepted as those events.
   const events = [...codexSupported, "Notification", "PostToolUseFailure", "PreInvocation", "PostInvocation", "CustomEvent", "BeforeTool", "AfterTool", "Pretooluse"];
   const { homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
   add("guard", events.map((event) => ({ event, command: `echo on-${event}` })));
@@ -1801,7 +1803,7 @@ test("bounded check: a pack's hook is written and marked as a duplicate in Codex
       for (const event of events) {
         const where = `${event}, ${place}, profile ${profileEnabled ? "on" : "off"}`;
         const has = files.includes(codex) && codexSupported.has(event);
-        const agents = (["claude", "codex", "grok"] as Agent[]).filter((agent) => (agent === "codex" ? has : others.includes(agent)));
+        const agents = (["claude", "codex", "grok"] as Agent[]).filter((agent) => (agent === "codex" ? has : others.includes(agent) && event !== "Pretooluse"));
         const { status, harnesses, hookIds, detail } = packs.find((hook) => hook.rawEvent === event)!.duplicateStatus;
         const same = own.filter((hook) => hook.command === `echo on-${event}`);
         const named = same.filter((hook) => has || hook.rootId !== "codex");
@@ -2445,7 +2447,11 @@ test("bounded check: an unusable PreToolUse spelling does not displace the appro
       panel["packdeck.profile.create"]({ name: "Work" });
       panel["packdeck.profile.add"]({ name: "Work", pack: "guard" });
       const { effects } = panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
-      const parts = new Map(list("library").map((hook) => [hook.id, [hook.rawEvent, hook.matcher]]));
+      const library = list("library");
+      const bashHooks = library.filter(({ matcher }) => matcher === "Bash");
+      assert.equal(bashHooks.length, 2);
+      for (const hook of bashHooks) assert.deepEqual(hook.duplicateStatus, { status: "unique" }, hook.rawEvent);
+      const parts = new Map(library.map((hook) => [hook.id, [hook.rawEvent, hook.matcher]]));
       const { omissions, activeDuplicates } = panel["packdeck.dedupe"]({});
       const files = {
         claude: path.join(plugin, "hooks", "hooks.json"),
@@ -2460,8 +2466,9 @@ test("bounded check: an unusable PreToolUse spelling does not displace the appro
         assert.equal(activeDuplicates.some((item) => item.harness === agent && item.kind === "hook"), false, agent);
         assert.equal(effects.filter((line) => line.includes(`for ${agent} (${agent} already receives identical hook`)).length, 1, agent);
       }
-      if (spelling === "Pretooluse") {
-        assert.ok(effects.some((line) => line.includes("Pretooluse") && line.includes("use PreToolUse")));
+      for (const name of ["Claude Code", "Grok Build terminal"]) {
+        const notice = `${name}: left out the hook on Pretooluse matching Bash from guard; event names are case-sensitive; use PreToolUse`;
+        assert.equal(effects.filter((effect) => effect === notice).length, spelling === "Pretooluse" ? 1 : 0, name);
       }
     });
   }
