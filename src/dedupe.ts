@@ -2178,9 +2178,10 @@ export function grokEventSpec(rawEvent: string): { canonical: string; bucket: st
 }
 
 // Grok Build 2.0.15 deserializes every object entry in a JSON event array as a hook group (even a flat entry
-// without a hooks array) and numbers groups per canonical event bucket in file key order.
-export function grokJsonGroupMap(hooksObj: Record<string, unknown>): Map<string, { canonical: string; bucket: string; mergedGi: number }> {
-  const out = new Map<string, { canonical: string; bucket: string; mergedGi: number }>();
+// without a hooks array) and numbers groups per canonical event bucket in file key order, keeping raw array
+// indices inside each group's hooks array.
+export function grokJsonHookNames(hooksObj: Record<string, unknown>, stem: string): Map<string, string> {
+  const out = new Map<string, string>();
   const mergedGroups = new Map<string, number>();
   for (const [rawEvent, groups] of Object.entries(hooksObj)) {
     if (!Array.isArray(groups)) continue;
@@ -2191,26 +2192,10 @@ export function grokJsonGroupMap(hooksObj: Record<string, unknown>): Map<string,
       if (!group || typeof group !== "object" || Array.isArray(group)) continue;
       const mergedGi = mergedGroups.get(spec.bucket) ?? 0;
       mergedGroups.set(spec.bucket, mergedGi + 1);
-      out.set(`${rawEvent}\0${gi}`, { canonical: spec.canonical, bucket: spec.bucket, mergedGi });
-    }
-  }
-  return out;
-}
-
-// Grok Build 2.0.15 numbers hook groups per canonical event bucket in file key order,
-// keeping raw array indices inside each group's hooks array.
-export function grokJsonHookNames(hooksObj: Record<string, unknown>, stem: string): Map<string, string> {
-  const out = new Map<string, string>();
-  const groupsMap = grokJsonGroupMap(hooksObj);
-  for (const [rawEvent, groups] of Object.entries(hooksObj)) {
-    if (!Array.isArray(groups)) continue;
-    for (let gi = 0; gi < groups.length; gi += 1) {
-      const meta = groupsMap.get(`${rawEvent}\0${gi}`);
-      if (!meta) continue;
-      const rec = groups[gi] as Record<string, unknown>;
+      const rec = group as Record<string, unknown>;
       if (!Array.isArray(rec.hooks)) continue;
       for (let hi = 0; hi < rec.hooks.length; hi += 1) {
-        out.set(`${rawEvent}\0${gi}\0${hi}`, `global/${stem}:${meta.canonical}[${meta.mergedGi}].hooks[${hi}]`);
+        out.set(`${rawEvent}\0${gi}\0${hi}`, `global/${stem}:${spec.canonical}[${mergedGi}].hooks[${hi}]`);
       }
     }
   }
