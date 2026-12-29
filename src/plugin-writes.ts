@@ -7,11 +7,14 @@ import {
   applySettingsAccess,
   assertPlainWritableSettingsTarget,
   ChangedOutside,
+  cleanupOwnedFile,
   createPrivateOwnedFile,
   verifySettingsAclExternalMany,
   verifySettingsFastStat,
+  type OwnedFileHandle,
   type SettingsAccess,
 } from "./settings-access.ts";
+import { readPlain } from "./paths.ts";
 import { isGone } from "./skills.ts";
 import type { FileJournal } from "./types.ts";
 
@@ -93,20 +96,19 @@ export function checkWriteRoute(file: string): void {
 
 type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring" | "unwritten"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; settingsAccess?: SettingsAccess; publishedNode?: string | null; backupNode?: string | null; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null; keep?: string[]; keepAt?: string; keepNode?: string | null }; disposing?: Partial<Record<"backup" | "discard", string>>; folderNode?: string | null; book?: FileJournal };
 
+const nodeId = (info: fs.BigIntStats) => info.ino === 0n ? null : `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 function node(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!info || info.isFile() || info.ino === 0n) return null;
-  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+  return info && !info.isFile() ? nodeId(info) : null;
 }
 function fileNode(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!info || !info.isFile() || info.ino === 0n) return null;
-  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+  return info?.isFile() ? nodeId(info) : null;
 }
 // A copy a set is making. parent is the folder it stands in, and holds every line it may come to hold, so that a half-made
 // copy can still be shown to be Packdeck's. made is the folder it was when it was about to move into use, and left says that
 // the code that made it already refused to remove what stood there.
-type Prepared = { path: string; parent: string | null; holds: string[]; made?: string | null; left?: true };
+type Prepared = { path: string; parent: string | null; holds: string[]; made?: string | null; left?: true; settings?: { inode: string | null; publishTo?: string } };
 type Pending = { version: 1; id?: string; phase: "writing" | "committed"; steps: Step[]; waited?: true; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string; node: string | null }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]>; prepared?: Prepared[] };
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
@@ -271,13 +273,14 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   if (old !== ABSENT && !parked) {
     if (settingsAccess) {
       // Lock private access on an empty recovery copy before writing bytes, then apply and verify the original access rules.
-      stagedBackup = createPrivateOwnedFile(file, backup, fs.readFileSync(file), "fd");
+      const before = fs.readFileSync(file);
+      stagedBackup = createPrivateOwnedFile(file, backup, before, "fd", undefined, (owned) => rememberPluginSettingsCopy(backup, before, owned));
       try {
         applySettingsAccess(file, backup, settingsAccess);
         if (writeDigest(backup) !== old) throw new Error(`${file} changed while Packdeck prepared its recovery copy`);
         backupNode = fileNode(backup);
       } catch (error) {
-        try { dropUnused({ file, old, backup, folderNode }, stagedBackup.cleanup); } catch { /* report original error */ }
+        try { stagedBackup.cleanup(); } catch { /* recovery still has the copy's own record */ }
         throw error;
       }
     } else {
@@ -305,8 +308,11 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     ...(settingsAccess ? { settingsAccess, publishedNode, backupNode } : {}),
     folderNode,
   };
+  // Once the step can restore from this copy, only the step may dispose of it.
+  const backupCopy = stagedBackup && preparedAt(backup);
   current.pending.steps.push(step);
-  if (prepared) prepared.made = nextNode;
+  if (backupCopy) current.pending.prepared = current.pending.prepared!.filter((copy) => copy !== backupCopy);
+  if (prepared && !prepared.settings) prepared.made = nextNode;
   save(current.home, current.pending);
   try {
     checkWriteRoute(file);
@@ -316,11 +322,12 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     }
   } catch (error) {
     current.pending.steps.pop();
+    if (backupCopy) current.pending.prepared!.push(backupCopy);
     current.pending.tracked = current.pending.trackedBefore;
     save(current.home, current.pending);
     if (old !== ABSENT && !parked) {
       if (stagedBackup) {
-        try { dropUnused(step, stagedBackup.cleanup); } catch { /* report original error */ }
+        try { stagedBackup.cleanup(); } catch { /* recovery still has the copy's own record */ }
       } else {
         dropUnused(step, () => removeTree(backup));
       }
@@ -369,6 +376,7 @@ export function keepWithWrite(file: string, book: FileJournal): void {
 }
 
 const PREPARED = /[\\/](?:\.packdeck-(?:directory|restore|undo)-[0-9a-f-]{36}|\.[^\\/]+\.packdeck-[0-9a-f]{12}|\.[^\\/]+\.[0-9a-f-]{36}\.tmp|generated[\\/]published[\\/][^\\/]+\.json\.[0-9a-f]{16}\.next)$/;
+const SETTINGS_BACKUP = /^\.plugin-backup-[0-9a-f-]{36}$/;
 
 const preparedAt = (copy: string) => current?.pending.prepared?.find((item) => item.path === path.resolve(copy));
 
@@ -380,6 +388,22 @@ export function preparePluginCopy(copy: string, holds: string[]): string {
     save(current.home, current.pending);
   }
   return copy;
+}
+
+// Private staging has an inode as soon as the empty file is created, before either the access checks or the bytes can fail.
+export function rememberPluginSettingsCopy(copy: string, contents: string | Buffer, owned: OwnedFileHandle, publishTo?: string): () => void {
+  const { home, pending } = current!;
+  const item: Prepared = {
+    path: path.resolve(copy), parent: nodeId(owned.parentStat), holds: [heldFile(contents)],
+    settings: { inode: nodeId(owned.identity), ...(publishTo === undefined ? {} : { publishTo: path.resolve(publishTo) }) },
+  };
+  (pending.prepared ??= []).push(item);
+  save(home, pending);
+  return () => {
+    if (!pending.prepared?.includes(item)) return;
+    pending.prepared = pending.prepared.filter((copy) => copy !== item);
+    try { save(home, pending); } catch { /* recovery can check the remaining record against the filesystem */ }
+  };
 }
 
 // For the code that made a copy and will not remove what now stands there: recovery then leaves it too.
@@ -402,6 +426,34 @@ function isPrepared(copy: Prepared): boolean {
   }
 }
 
+function preparedPublished(copy: Prepared, parent: string): boolean {
+  const { inode, publishTo } = copy.settings!;
+  return Boolean(inode && publishTo && samePath(path.dirname(publishTo), parent) && node(parent) === copy.parent && fileNode(publishTo) === inode);
+}
+
+function preparedAway(home: string, copy: Prepared): boolean {
+  if (copy.parent !== null && isAway(home, copy.path, copy.parent)) return true;
+  if (!copy.settings) return false;
+  try {
+    // A missing copy might still return unless its inode has reached the published name.
+    return !stat(copy.path) && !preparedPublished(copy, path.dirname(copy.path));
+  } catch {
+    return true;
+  }
+}
+
+function removePreparedSettings(copy: Prepared, parent: string): boolean {
+  checkWriteRoute(copy.path);
+  const directory = fs.lstatSync(parent, { bigint: true });
+  const found = fs.lstatSync(copy.path, { bigint: true, throwIfNoEntry: false });
+  if (!found) return preparedPublished(copy, parent);
+  const changed = () => new ChangedOutside(`Packdeck cannot show that ${copy.path} is the settings copy it prepared`);
+  if (copy.left || !copy.parent || nodeId(directory) !== copy.parent || !copy.settings?.inode || nodeId(found) !== copy.settings.inode || !found.isFile() || found.nlink !== 1n) throw changed();
+  const bytes = readPlain(copy.path, copy.path, found, (fd) => fs.readFileSync(fd));
+  if (bytes.length > 0 && !copy.holds.includes(heldFile(bytes))) throw changed();
+  return cleanupOwnedFile(parent, copy.path, directory, parent, found);
+}
+
 // Removes the copies a stopped set prepared, whole or half made. One it cannot show to be such a copy may be someone's own work:
 // it stays, and recovery stays pending, as for any other place that changed outside Packdeck, until a person moves it away.
 // Returns what kept a copy, so that the steps are still put back before recovery refuses. A copy that was dealt with leaves the
@@ -410,10 +462,14 @@ function removePrepared(home: string, pending: Pending): { error: unknown } | un
   let stuck: { error: unknown } | undefined;
   const kept: Prepared[] = [];
   for (const copy of pending.prepared ?? []) {
-    if (!path.isAbsolute(copy.path) || !PREPARED.test(copy.path)) throw new Error("Packdeck cannot locate a copy that a pending plugin write prepared");
+    if (!path.isAbsolute(copy.path) || !(PREPARED.test(copy.path) || copy.settings && SETTINGS_BACKUP.test(path.basename(copy.path)))) throw new Error("Packdeck cannot locate a copy that a pending plugin write prepared");
     try {
-      if (copy.parent !== null && isAway(home, copy.path, copy.parent)) {
+      if (preparedAway(home, copy)) {
         wait(home, pending, { copy });
+        continue;
+      }
+      if (copy.settings) {
+        if (!removePreparedSettings(copy, path.dirname(copy.path))) wait(home, pending, { copy });
         continue;
       }
       const found = stat(copy.path);
@@ -423,8 +479,11 @@ function removePrepared(home: string, pending: Pending): { error: unknown } | un
       else if (found.isSymbolicLink()) removeLink(copy.path);
       else fs.unlinkSync(copy.path);
     } catch (error) {
-      if (isShut(home, copy.path, error) || (pending.waited && couldNotCheck(error))) wait(home, pending, { copy });
-      else if (pending.waited && error instanceof ChangedOutside) note(home, `Packdeck kept ${copy.path}, which it could not show is the copy it made there.`);
+      if ((copy.settings && isGone(error)) || isShut(home, copy.path, error) || (pending.waited && couldNotCheck(error))) wait(home, pending, { copy });
+      else if (pending.waited && error instanceof ChangedOutside) {
+        note(home, `Packdeck kept ${copy.path}, which it could not show is the copy it made there.`);
+        if (copy.settings) wait(home, pending, { copy });
+      }
       else {
         stuck ??= { error };
         kept.push(copy);
@@ -438,17 +497,19 @@ function removePrepared(home: string, pending: Pending): { error: unknown } | un
   return stuck;
 }
 
-// Whether the folder that held file is gone, or is another one now, such as the empty folder a disk was mounted on, with neither
-// file nor its recovery copy in it. What Packdeck left there may come back with it. Never so for Packdeck's own folder.
-function isAway(home: string, file: string, folderNode: string | null | undefined, backup?: string): boolean {
+// A disk can disappear, leave a different folder at the mount point, or leave the same folder without its settings and private backup.
+// Never treat an empty path inside Packdeck's own library as a disconnected drive.
+function isAway(home: string, file: string, folderNode: string | null | undefined, backup?: string, mayHaveEmptied = false): boolean {
   if (inside(home, file)) return false;
   const folder = path.dirname(file);
   try {
-    return !stat(folder) || (!!folderNode && node(folder) !== folderNode && !stat(file) && !(backup && stat(backup)));
+    return !stat(folder) || ((mayHaveEmptied || !!folderNode && node(folder) !== folderNode) && !stat(file) && !(backup && stat(backup)));
   } catch {
     return true;
   }
 }
+
+const stepAway = (home: string, step: Step) => isAway(home, step.file, step.folderNode, step.backup, Boolean(step.backupNode));
 
 function opens(folder: string): boolean {
   try {
@@ -782,10 +843,16 @@ function withholdStep(step: Step, record: () => void): void {
   fs.renameSync(file, retired);
 }
 
-function dispose(step: Step, kind: "backup" | "discard", record: () => void): void {
+function dispose(home: string, step: Step, kind: "backup" | "discard", record: () => void): void {
   const place = kind === "backup" ? step.backup : `${step.backup}.discard`;
-  if (!stat(place)) return;
+  const found = stat(place);
+  const privateBackup = kind === "backup" ? step.backupNode : undefined;
+  if (!found) {
+    if (privateBackup && stepAway(home, step)) throw new Error(`the folder lost its settings and recovery copy for ${step.file}`);
+    return;
+  }
   checkWriteRoute(place);
+  if (privateBackup && (!found.isFile() || found.nlink !== 1 || fileNode(place) !== privateBackup)) throw new ChangedOutside(`Packdeck cannot verify the retired ${kind} for ${step.file}`);
   const identity = node(place);
   const checked = step.disposing?.[kind];
   const expected = kind === "backup" ? step.old : step.next;
@@ -798,7 +865,8 @@ function dispose(step: Step, kind: "backup" | "discard", record: () => void): vo
     (step.disposing ??= {})[kind] = identity;
     record();
   }
-  removeTree(place, true);
+  if (privateBackup) fs.unlinkSync(place);
+  else removeTree(place, true);
 }
 
 // What the engine that owns a home gives recovery: which paths are plugin outputs an agent may load, and how to rebuild the
@@ -1068,7 +1136,7 @@ function leaveChanged(home: string, pending: Pending, step: Step, record: () => 
   const keep = step.book && written?.isFile() ? bookKeepers.get(home) : undefined;
   if (keep) {
     keep(step.book!);
-    for (const item of steps) try { dispose(item, "backup", record); } catch { /* named below */ }
+    for (const item of steps) try { dispose(home, item, "backup", record); } catch { /* named below */ }
     note(home, `Packdeck kept ${step.file}, which changed before Packdeck could put back what a stopped change wrote there. A switch or Restore takes out only what Packdeck wrote in it.`);
   }
   const copies = steps.map((item) => item.backup).filter((copy) => stat(copy)).join(" and ");
@@ -1124,7 +1192,7 @@ function finishEachStep(home: string, pending: Pending, hold: boolean): boolean 
       waits = mustWait(home, pending, step);
       if (!waits && finishStep(home, pending, step, hold, record)) withdrew = true;
     } catch (error) {
-      waits = isShut(home, step.file, error) || (pending.waited === true && couldNotCheck(error));
+      waits = (Boolean(step.backupNode) && stepAway(home, step)) || isShut(home, step.file, error) || (pending.waited === true && couldNotCheck(error));
       // Only what Packdeck found changed is left; a disk that fails in Packdeck's own folder keeps the step for the next write.
       if (!waits && pending.waited && error instanceof ChangedOutside) {
         leaveChanged(home, pending, step, record);
@@ -1140,7 +1208,7 @@ function finishEachStep(home: string, pending: Pending, hold: boolean): boolean 
 }
 
 function mustWait(home: string, pending: Pending, step: Step): boolean {
-  if (isAway(home, step.file, step.folderNode, step.backup)) return true;
+  if (stepAway(home, step)) return true;
   if (pending.phase !== "writing" || inside(home, step.file)) return false;
   const set = readWaiting(home).find((item) => sameSet(item, pending));
   return set !== undefined && [...set.steps.map((item) => item.file), ...set.prepared!.map((copy) => copy.path)].some((file) => overlaps(file, step.file));
@@ -1149,7 +1217,7 @@ function mustWait(home: string, pending: Pending, step: Step): boolean {
 // Returns whether yeses withdrawn since kept something from going back as it was saved.
 function finishStep(home: string, pending: Pending, step: Step, hold: boolean, record: () => void): boolean {
   if (step.phase === "unwritten") {
-    dispose(step, "backup", record);
+    dispose(home, step, "backup", record);
     return false;
   }
   const kept = hold ? refreshers.get(home) : undefined;
@@ -1196,8 +1264,8 @@ function finishStep(home: string, pending: Pending, step: Step, hold: boolean, r
     record();
     withdrew = true;
   } else if (pending.phase === "writing") restore(step, record);
-  if (!(pending.phase === "committed" && step.retain)) dispose(step, "backup", record);
-  if (step.phase === "restoring" && !step.kept) dispose(step, "discard", record);
+  if (!(pending.phase === "committed" && step.retain)) dispose(home, step, "backup", record);
+  if (step.phase === "restoring" && !step.kept) dispose(home, step, "discard", record);
   retireStrip(step, pending, record);
   // A settings file goes back by moving its recovery copy there, so that copy is then what an earlier write of the file left.
   const earlier = pending.phase === "writing" && step.backupNode ? pending.steps.slice(0, -1).findLast((item) => samePath(item.file, step.file)) : undefined;
@@ -1267,11 +1335,10 @@ function finishWaiting(home: string): boolean {
   for (const { id, phase } of readWaiting(home).toReversed()) {
     const sets = readWaiting(home);
     const set = sets.find((item) => sameSet(item, { version: 1, id, phase, steps: [] }))!;
-    const away = (file: string, folderNode?: string | null, backup?: string) => isAway(home, file, folderNode, backup) || !opens(path.dirname(file));
-    const copies = set.prepared!.filter((copy) => !away(copy.path, copy.parent));
+    const copies = set.prepared!.filter((copy) => opens(path.dirname(copy.path)) && !preparedAway(home, copy));
     const still = set.prepared!.filter((copy) => !copies.includes(copy)).map((copy) => copy.path);
     const steps = set.steps.toReversed().filter((step) => {
-      if (!away(step.file, step.folderNode, step.backup) && !still.some((file) => overlaps(file, step.file))) return true;
+      if (opens(path.dirname(step.file)) && !stepAway(home, step) && !still.some((file) => overlaps(file, step.file))) return true;
       still.push(step.file);
       return false;
     }).reverse();

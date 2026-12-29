@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { withPluginWrites } from "../src/plugin-writes.ts";
 import { settingsAclOps } from "../src/settings-access.ts";
 import { atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
 import { stripAgentEnv } from "./agent-env.ts";
@@ -32,8 +33,8 @@ function setup(t: TestContext) {
   engine.addToProfile("Daily", "matt", "tdd");
   const move = () => fs.renameSync(folder, `${folder}.away`);
   const reopen = () => fs.renameSync(`${folder}.away`, folder);
-  const staged = (expected = pending, otherName?: string) => {
-    const names = fs.readdirSync(folder).filter((name) => name.endsWith(".tmp") && name !== otherName);
+  const staged = (expected = pending) => {
+    const names = fs.readdirSync(folder).filter((name) => name.endsWith(".tmp"));
     assert.equal(names.length, 1);
     const copy = path.join(folder, names[0]);
     assert.equal(fs.readFileSync(copy, "utf8"), expected);
@@ -121,50 +122,102 @@ test("a switch or Restore removes an unpublished settings copy even after a retr
   }
 });
 
-test("the next switch or Restore removes an unpublished settings copy when the same folder gets its files back", (t) => {
-  for (const step of ["access", "publish"] as const) for (const retryWhileEmpty of [false, true]) for (const action of ["switch", "Restore"]) {
-    const label = `${step}, retry while empty: ${retryWhileEmpty}, ${action}`;
-    const { home, folder, file, open, emptyFolder, staged } = setup(t);
-    const other = path.join(folder, `.settings.json.${randomUUID()}.tmp`);
-    fs.writeFileSync(other, pending);
-    let putBack: (() => void) | undefined;
-    const emptyAt = (staging: string) => {
-      if (!putBack && path.dirname(staging) === folder) {
-        assert.equal(fs.readFileSync(staging, "utf8"), pending, label);
+const interruptionPoints = {
+  direct: ["replacement empty", "replacement access", "publish"],
+  "change set": ["replacement empty", "replacement access", "backup empty", "backup access", "publish", "dispose"],
+};
+
+for (const [route, points] of Object.entries(interruptionPoints)) for (const step of points) {
+  test(`${route}: the next switch or Restore cleans up an emptied settings folder at ${step}`, (t) => {
+    for (const retryWhileEmpty of [false, true]) for (const action of ["switch", "Restore"]) {
+      const label = `${step}, retry while empty: ${retryWhileEmpty}, ${action}`;
+      const { home, folder, file, open, emptyFolder } = setup(t);
+      const other = path.join(folder, `.settings.json.${randomUUID()}.tmp`);
+      fs.writeFileSync(other, pending);
+      const engine = open();
+      const switchOn = (next: typeof engine) => route === "direct" ? next.on("Daily")
+        : next.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+      const isBackup = (place: string) => path.dirname(place) === folder && path.basename(place).startsWith(".plugin-backup-");
+      let putBack: (() => void) | undefined;
+      let copies: string[] = [];
+      const emptyAt = (staging: string) => {
+        if (putBack) return;
+        copies = fs.readdirSync(folder).map((entry) => path.join(folder, entry)).filter((place) => place !== other && (place.endsWith(".tmp") || isBackup(place)));
+        assert.ok(copies.includes(staging), label);
+        assert.equal(fs.readFileSync(staging).length === 0, step.endsWith("empty"), label);
         putBack = emptyFolder();
+      };
+      const { ensurePrivateStaging, applyAcl } = settingsAclOps;
+      const { renameSync, lstatSync } = fs;
+      const hooks = [
+        t.mock.method(settingsAclOps, "ensurePrivateStaging", (...args: Parameters<typeof ensurePrivateStaging>) => {
+          if (args[0] === file && step === (isBackup(args[1]) ? "backup empty" : "replacement empty")) emptyAt(args[1]);
+          ensurePrivateStaging(...args);
+        }),
+        t.mock.method(settingsAclOps, "applyAcl", (...args: Parameters<typeof applyAcl>) => {
+          if (args[0] === file && step === (isBackup(args[1]) ? "backup access" : "replacement access")) emptyAt(args[1]);
+          applyAcl(...args);
+        }),
+        t.mock.method(fs, "renameSync", (...args: Parameters<typeof renameSync>) => {
+          if (args[1] === file && step === "publish") emptyAt(String(args[0]));
+          renameSync(...args);
+        }),
+        t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstatSync>) => {
+          if (step === "dispose" && !putBack && isBackup(String(args[0]))) {
+            const journal = path.join(home, ".plugin-write.json");
+            if (fs.existsSync(journal) && JSON.parse(fs.readFileSync(journal, "utf8")).phase === "committed") emptyAt(String(args[0]));
+          }
+          return (lstatSync as (...params: unknown[]) => unknown)(...args);
+        }),
+      ];
+      try {
+        if (step === "dispose") switchOn(engine);
+        else assert.throws(() => switchOn(engine), label);
+      } finally {
+        for (const hook of hooks) hook.mock.restore();
       }
-    };
-    const { renameSync } = fs;
-    const { applyAcl } = settingsAclOps;
-    const hook = step === "access" ? t.mock.method(settingsAclOps, "applyAcl", (...args: Parameters<typeof applyAcl>) => {
-      emptyAt(args[1]);
-      applyAcl(...args);
-    }) : t.mock.method(fs, "renameSync", (...args: Parameters<typeof renameSync>) => {
-      if (args[1] === file) emptyAt(String(args[0]));
-      renameSync(...args);
-    });
-    try {
-      assert.throws(() => withWriteLock(home, () => atomicWriteSettings(file, pending)), label);
-    } finally {
-      hook.mock.restore();
+      assert.ok(putBack, label);
+      if (retryWhileEmpty) withWriteLock(home, () => {});
+      putBack();
+      for (const copy of copies) assert.equal(fs.existsSync(copy), true, label);
+      const fresh = open();
+      if (action === "switch") {
+        switchOn(fresh);
+        assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).enabledPlugins["pd-daily@packdeck"], true, label);
+      } else {
+        fresh.restore();
+        assert.equal(fs.readFileSync(file, "utf8"), original, label);
+      }
+      assert.deepEqual(fs.readdirSync(folder).filter((name) => name.endsWith(".tmp") || isBackup(path.join(folder, name))), [path.basename(other)], label);
+      assert.equal(fs.readFileSync(other, "utf8"), pending, label);
+      assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-") || name === ".plugin-waiting.json"), [], label);
     }
-    assert.ok(putBack, label);
-    if (retryWhileEmpty) withWriteLock(home, () => {});
-    putBack();
-    const copy = staged(pending, path.basename(other));
-    assert.equal(fs.readFileSync(file, "utf8"), original, label);
-    const engine = open();
-    if (action === "switch") {
-      engine.on("Daily");
-      assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).enabledPlugins["pd-daily@packdeck"], true, label);
-    } else {
-      engine.restore();
-      assert.equal(fs.readFileSync(file, "utf8"), original, label);
-    }
-    assert.equal(fs.existsSync(copy), false, label);
-    assert.equal(fs.readFileSync(other, "utf8"), pending, label);
-    assert.deepEqual(fs.readdirSync(home).filter((name) => name.startsWith(".settings-write-")), [], label);
-  }
+  });
+}
+
+test("a change set keeps an identical file at its staging name until the actual copy returns", (t) => {
+  const { root, home, file, open, emptyFolder, staged } = setup(t);
+  let putBack: (() => void) | undefined;
+  assert.throws(() => withWriteLock(home, () => withPluginWrites(home, () => atomicWriteSettings(file, pending, {
+    confirm: () => { putBack = emptyFolder(); },
+  }))));
+  assert.ok(putBack);
+  putBack();
+  const copy = staged();
+  const saved = path.join(root, "actual-copy");
+  fs.renameSync(copy, saved);
+  fs.writeFileSync(copy, pending);
+
+  const engine = open();
+  const notices = [...engine.restore(), ...engine.recoveryNotices()];
+  assert.ok(notices.some((line) => line.includes(path.basename(copy))), notices.join("\n"));
+  assert.equal(fs.readFileSync(copy, "utf8"), pending);
+  fs.renameSync(copy, path.join(root, "other-file"));
+  fs.renameSync(saved, copy);
+
+  engine.restore();
+  assert.equal(fs.existsSync(copy), false);
+  assert.equal(fs.readFileSync(path.join(root, "other-file"), "utf8"), pending);
 });
 
 test("recovery names and keeps an edited, replaced, linked or relocated settings copy", (t) => {

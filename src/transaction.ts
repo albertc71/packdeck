@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
-import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
+import { checkWriteRoute, heldFile, noteKept, preparePluginCopy, recoverPluginWrites, rememberPluginSettingsCopy, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
 import { recoverSettingsCopy, rememberSettingsCopy } from "./settings-staging.ts";
 import {
   applySettingsAccess,
@@ -353,10 +353,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
   let priorAccess: SettingsAccess | undefined;
   try {
     const inPluginWrite = pluginWriteActive();
-    if (inPluginWrite) {
-      checkWriteRoute(file);
-      preparePluginCopy(temporary, [heldFile(contents)]);
-    }
+    if (inPluginWrite) checkWriteRoute(file);
     priorStat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     assertPlainWritableSettingsTarget(file, priorStat);
     if (priorStat) {
@@ -366,9 +363,10 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       }
     }
     const targetAccess = priorAccess ?? options.restoreAccess;
-    const home = inPluginWrite ? undefined : writingHome.getStore();
+    const home = writingHome.getStore();
     staged = createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder,
-      home === undefined ? undefined : (owned) => rememberSettingsCopy(home, temporary, contents, owned));
+      inPluginWrite ? (owned) => rememberPluginSettingsCopy(temporary, contents, owned, file)
+        : home === undefined ? undefined : (owned) => rememberSettingsCopy(home, temporary, contents, owned));
     if (targetAccess) applySettingsAccess(file, temporary, targetAccess);
     else if (POSIX) fs.chmodSync(temporary, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
     else settingsAclOps.resetNewFileAcl(file, temporary);
