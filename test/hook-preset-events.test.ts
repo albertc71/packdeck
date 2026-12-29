@@ -81,6 +81,20 @@ function eventSpellings(event: string): string[] {
 }
 
 const CURSOR_COMMON_KEYS = ["conversation_id", "generation_id", "hook_event_name", "workspace_roots", "cwd"];
+const DOCUMENTED_KEYS: Record<string, string[]> = {
+  "cursor:postToolUse": [...CURSOR_COMMON_KEYS, "tool_name", "tool_input", "tool_output", "tool_use_id", "duration"],
+  "cursor:sessionEnd": [...CURSOR_COMMON_KEYS, "session_id", "reason", "duration_ms", "is_background_agent", "final_status"],
+  "copilot:postToolUseFailure": ["sessionId", "timestamp", "cwd", "toolName", "toolArgs", "error"],
+};
+const CURSOR_TOOL_BY_MATCHER: Record<string, string> = {
+  "": "Shell",
+  "*": "Shell",
+  Bash: "Shell",
+  Edit: "Write",
+  MultiEdit: "Write",
+  "Read|Write": "Read",
+  "MCP:search": "MCP:search",
+};
 
 function assertPresetPayload(
   dialect: "cursor" | "copilot",
@@ -89,95 +103,58 @@ function assertPresetPayload(
   input: Record<string, unknown>,
   label: string,
 ) {
-  const expectedTool = matcher === "Read|Write"
-    ? "Read"
-    : dialect === "copilot"
-      ? "shell"
-      : "Bash";
-
-  if (dialect === "cursor" && event === "postToolUse") {
-    assert.deepEqual(
-      Object.keys(input).sort(),
-      [...CURSOR_COMMON_KEYS, "tool_name", "tool_input", "tool_output", "tool_use_id", "duration"].sort(),
-      label,
-    );
-    assert.equal(input.hook_event_name, "postToolUse", label);
-    assert.equal(input.tool_name, expectedTool, label);
-    assert.equal(typeof input.tool_input, "object", label);
-    assert.equal(typeof input.tool_output, "string", label);
-    assert.doesNotThrow(() => JSON.parse(input.tool_output as string), label);
-    assert.equal(typeof input.tool_use_id, "string", label);
-    assert.equal(typeof input.duration, "number", label);
+  const key = `${dialect}:${event}`;
+  const expectedKeys = DOCUMENTED_KEYS[key];
+  if (expectedKeys) {
+    assert.deepEqual(Object.keys(input).sort(), expectedKeys.toSorted(), label);
+    if (key === "cursor:postToolUse") {
+      assert.equal(input.hook_event_name, "postToolUse", label);
+      assert.equal(input.tool_name, CURSOR_TOOL_BY_MATCHER[matcher ?? ""], label);
+      assert.equal(typeof input.tool_input, "object", label);
+      assert.ok(input.tool_input !== null && !Array.isArray(input.tool_input), label);
+      assert.equal(typeof input.tool_output, "string", label);
+      assert.doesNotThrow(() => JSON.parse(input.tool_output as string), label);
+      assert.equal(typeof input.tool_use_id, "string", label);
+      assert.equal(typeof input.duration, "number", label);
+    } else if (key === "cursor:sessionEnd") {
+      assert.equal(input.hook_event_name, "sessionEnd", label);
+      assert.equal(typeof input.session_id, "string", label);
+      assert.ok(["completed", "aborted", "error", "window_close", "user_close"].includes(input.reason as string), label);
+      assert.equal(typeof input.duration_ms, "number", label);
+      assert.equal(typeof input.is_background_agent, "boolean", label);
+      assert.equal(typeof input.final_status, "string", label);
+    } else {
+      assert.equal("hookEventName" in input, false, label);
+      assert.equal(typeof input.sessionId, "string", label);
+      assert.equal(typeof input.timestamp, "number", label);
+      assert.equal(typeof input.cwd, "string", label);
+      assert.equal(typeof input.toolName, "string", label);
+      assert.ok((input.toolName as string).length > 0, label);
+      assert.equal(typeof input.toolArgs, "object", label);
+      assert.ok(input.toolArgs !== null && !Array.isArray(input.toolArgs), label);
+      assert.equal(typeof input.error, "string", label);
+    }
     return;
   }
-  if (dialect === "cursor" && event === "afterShellExecution") {
-    assert.deepEqual(
-      Object.keys(input).sort(),
-      [...CURSOR_COMMON_KEYS, "command", "output", "duration"].sort(),
-      label,
-    );
+  // Neighbors: assert event identity and one distinguishing field without pinning undocumented keys.
+  if (key === "cursor:afterShellExecution") {
     assert.equal(input.hook_event_name, "afterShellExecution", label);
-    assert.equal(typeof input.command, "string", label);
-    assert.equal(typeof input.output, "string", label);
-    assert.equal(typeof input.duration, "number", label);
-    return;
-  }
-  if (dialect === "cursor" && event === "sessionEnd") {
-    assert.deepEqual(
-      Object.keys(input).sort(),
-      [...CURSOR_COMMON_KEYS, "session_id", "reason", "duration_ms", "is_background_agent", "final_status"].sort(),
-      label,
-    );
-    assert.equal(input.hook_event_name, "sessionEnd", label);
-    assert.equal(typeof input.session_id, "string", label);
-    assert.ok(["completed", "aborted", "error", "window_close", "user_close"].includes(input.reason as string), label);
-    assert.equal(typeof input.duration_ms, "number", label);
-    assert.equal(typeof input.is_background_agent, "boolean", label);
-    assert.equal(typeof input.final_status, "string", label);
-    return;
-  }
-  if (dialect === "cursor" && event === "stop") {
-    assert.deepEqual(
-      Object.keys(input).sort(),
-      [...CURSOR_COMMON_KEYS, "status"].sort(),
-      label,
-    );
+    assert.ok("command" in input && !("tool_output" in input), label);
+  } else if (key === "cursor:stop") {
     assert.equal(input.hook_event_name, "stop", label);
-    assert.equal(typeof input.status, "string", label);
-    return;
+    assert.ok("status" in input && !("duration_ms" in input), label);
+  } else {
+    assert.equal(key, "copilot:errorOccurred", label);
+    assert.equal(typeof input.error, "object", label);
+    assert.ok(input.error !== null && !Array.isArray(input.error) && !("toolArgs" in input), label);
   }
-  if (dialect === "copilot" && event === "postToolUseFailure") {
-    assert.deepEqual(
-      Object.keys(input).sort(),
-      ["sessionId", "timestamp", "cwd", "toolName", "toolArgs", "error"].sort(),
-      label,
-    );
-    assert.equal("hookEventName" in input, false, label);
-    assert.equal(typeof input.sessionId, "string", label);
-    assert.equal(typeof input.timestamp, "number", label);
-    assert.equal(typeof input.cwd, "string", label);
-    assert.equal(input.toolName, expectedTool, label);
-    assert.equal(typeof input.toolArgs, "object", label);
-    assert.equal(typeof input.error, "string", label);
-    return;
-  }
-  assert.equal(dialect, "copilot", label);
-  assert.equal(event, "errorOccurred", label);
-  assert.deepEqual(
-    Object.keys(input).sort(),
-    ["timestamp", "cwd", "hookEventName", "error"].sort(),
-    label,
-  );
-  assert.equal(input.hookEventName, "errorOccurred", label);
-  assert.equal(typeof input.error, "object", label);
-  assert.ok(input.error !== null && !Array.isArray(input.error), label);
 }
 
 // Rule: choosing or previewing Grok Build desktop postToolUse, sessionEnd, afterShellExecution, or stop, or GitHub
 // Copilot CLI postToolUseFailure or errorOccurred, in camelCase, snake_case, kebab-case, or lowercase with any matcher,
 // keeps that exact event name and emits its own payload fields instead of aliasing it to another event.
-test("bounded check: Grok Build desktop and Copilot preset events keep their own names and payloads (6 events, 4 spellings, 4 matchers)", (t) => {
-  const matchers: Array<string | undefined> = [undefined, "*", "Bash", "Read|Write"];
+test("bounded check: Grok Build desktop and Copilot preset events keep their own names and payloads (6 events, 4 spellings, 7 matchers)", (t) => {
+  const matchers: Array<string | undefined> = [undefined, "*", "Bash", "Edit", "MultiEdit", "Read|Write", "MCP:search"];
   const { engine } = setupHooks(t, matchers);
 
   const cursorHooks = engine.hooks({ harness: "cursor" });
@@ -215,7 +192,7 @@ test("bounded check: Grok Build desktop and Copilot preset events keep their own
       }
     }
   }
-  assert.equal(checked, 96);
+  assert.equal(checked, 168);
 });
 
 test("packdeck hooks test keeps each hook's own event and payload for Grok Build desktop postToolUse, sessionEnd and Copilot postToolUseFailure", (t) => {

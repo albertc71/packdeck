@@ -341,6 +341,12 @@ export function inferHookDialect(hook: HookRecord): HookDialect {
   return "claude";
 }
 
+const CURSOR_POST_TOOL_MAP = new Map<string, string>([
+  ["Bash", "Shell"],
+  ["Edit", "Write"],
+  ["MultiEdit", "Write"],
+]);
+
 const COPILOT_RUNTIME_TO_CLAUDE_TOOL = new Map<string, string>([
   ["bash", "Bash"],
   ["powershell", "Bash"],
@@ -419,16 +425,27 @@ function isPascalCaseEvent(event: string): boolean {
   return /^[A-Z][a-z]/.test(event);
 }
 
-function firstMatcherToken(matcher: string): string | undefined {
+function firstMatcherToken(matcher: string, allowMcpPrefix = false): string | undefined {
+  // Cursor matches MCP tools as MCP:<tool_name>.
+  const pattern = allowMcpPrefix ? /^(?:MCP:)?[A-Za-z0-9_.-]+$/ : /^[A-Za-z0-9_.-]+$/;
   return matcher
     .trim()
     .split("|")
     .map((part) => part.trim())
-    .find((part) => part && part !== "*" && /^[A-Za-z0-9_.-]+$/.test(part));
+    .find((part) => part && part !== "*" && pattern.test(part));
 }
 
-function inferToolFromMatcher(matcher: string, dialect: HookDialect, copilotPascal = false): { toolName: string; argsTool: string } {
-  const firstToken = firstMatcherToken(matcher);
+function inferToolFromMatcher(
+  matcher: string,
+  dialect: HookDialect,
+  copilotPascal = false,
+  cursorPostToolUse = false,
+): { toolName: string; argsTool: string } {
+  const firstToken = firstMatcherToken(matcher, cursorPostToolUse);
+  if (cursorPostToolUse) {
+    const toolName = firstToken ? (CURSOR_POST_TOOL_MAP.get(firstToken) ?? firstToken) : "Shell";
+    return { toolName, argsTool: toolName };
+  }
   if (dialect === "antigravity") {
     const toolName = firstToken ? (ANTIGRAVITY_TOOL_MAP.get(firstToken) ?? firstToken) : "run_command";
     return { toolName, argsTool: toolName };
@@ -558,7 +575,9 @@ export function buildHookStdinPreset(
 ): HookEventPreset {
   const canonicalEvent = canonicalEventForDialect(dialect, event);
   const copilotPascal = dialect === "copilot" && isPascalCaseEvent(canonicalEvent);
-  const { toolName, argsTool } = inferToolFromMatcher(matcher, dialect, copilotPascal);
+  // Scope Cursor's MCP:<tool_name> matching and tool renames to postToolUse so beforeMCPExecution keeps literal names.
+  const cursorPostToolUse = dialect === "cursor" && canonicalEvent === "postToolUse";
+  const { toolName, argsTool } = inferToolFromMatcher(matcher, dialect, copilotPascal, cursorPostToolUse);
   const toolInput = toolInputFor(argsTool, cwd, dialect);
 
   if (dialect === "antigravity") {
