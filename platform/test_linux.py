@@ -5,6 +5,7 @@ from io import StringIO
 from itertools import product
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -112,6 +113,65 @@ class RootRounds(unittest.TestCase):
             except (Exception, SystemExit) as raised:
                 ended = raised
         return given.read_text().splitlines() if given.exists() else None, err.getvalue(), ended
+
+    def test_sigterm_removes_only_the_rounds_work_directory(self):
+        driver = r'''
+import runpy
+import shutil
+import signal
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+launcher, cache, phase = sys.argv[1:]
+sys.path.insert(0, str(Path(launcher).parent))
+import linux
+
+mkdtemp, copytree, rmtree = tempfile.mkdtemp, shutil.copytree, shutil.rmtree
+
+def allocate(*args, **kwargs):
+    path = mkdtemp(*args, **kwargs)
+    print('allocated', flush=True)
+    if phase == 'allocation':
+        signal.raise_signal(signal.SIGTERM)
+    return path
+
+def stage(*args, **kwargs):
+    if phase == 'staging':
+        signal.raise_signal(signal.SIGTERM)
+    return copytree(*args, **kwargs)
+
+def remove(*args, **kwargs):
+    if phase in ('staging', 'cleanup'):
+        signal.raise_signal(signal.SIGTERM)
+    return rmtree(*args, **kwargs)
+
+script = 'kill -TERM "$PPID"; exit 1' if phase == 'sandbox' else 'echo "CHECK complete"'
+sys.argv = [launcher, cache, 'guards']
+with patch.object(tempfile, 'mkdtemp', allocate), patch.object(shutil, 'copytree', stage), \
+     patch.object(shutil, 'rmtree', remove), patch.object(shutil, 'which', return_value='/usr/bin/node'), \
+     patch.object(linux, 'command', return_value=['/bin/sh', '-c', script]):
+    runpy.run_path(launcher, run_name='__main__')
+'''
+        for phase in ('allocation', 'staging', 'sandbox', 'cleanup', 'normal'):
+            with self.subTest(phase=phase):
+                tmp = self.scratch / phase
+                sibling = tmp / 'packdeck-other'
+                sibling.mkdir(parents=True)
+                keep = sibling / 'keep'
+                keep.write_text('not part of this round')
+                result = subprocess.run([sys.executable, '-I', '-B', '-c', driver, check.__file__, str(self.cache), phase],
+                                        env={'HOME': str(self.scratch), 'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)},
+                                        capture_output=True, text=True, timeout=20)
+                self.assertIn('allocated', result.stdout)
+                self.assertEqual(list(tmp.iterdir()), [sibling], result)
+                self.assertEqual(keep.read_text(), 'not part of this round')
+                self.assertEqual(result.returncode, 0 if phase == 'normal' else -signal.SIGTERM, result)
+                if phase == 'normal':
+                    self.assertIn('CHECK complete', result.stdout)
+                elif phase != 'cleanup':
+                    self.assertNotIn('CHECK complete', result.stdout)
 
     def test_the_sandbox_gets_exactly_the_named_tests(self):
         for names in (['test/one.test.ts'], ['test/two words.test.ts', 'test/one.test.ts']):
