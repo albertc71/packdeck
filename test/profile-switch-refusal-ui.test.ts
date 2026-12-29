@@ -10,8 +10,9 @@ import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { fixtures, markProfileConfirmed, panelWindow, profileSwitch, waitForDom } from "./panel-setup.ts";
 
-// A direct switch once showed four ready beside the error about Codex closing. The first error must reflect the
+// A direct switch once still counted Codex as ready beside the error about it closing. The first error must reflect the
 // remaining agents, whether or not the panel hears about the file change. VISION.md: failures are named, never guessed.
+// The sidebar mentions agents only while one can't open, so its row is absent until the refusal.
 for (const action of ["on", "off", "use only", "all off", "undo"]) {
   const dailyOn = action !== "undo";
   const releaseOn = action === "off" || action === "all off" || action === "undo";
@@ -68,7 +69,7 @@ for (const action of ["on", "off", "use only", "all off", "undo"]) {
       const sidebar = () => doc.querySelector('[role="complementary"] button[aria-label*="agents ready"]')?.getAttribute("aria-label");
       const home = () => doc.querySelector("#content h1 + p")?.textContent;
       await waitForDom(doc, "Home with both switches", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="profile-switch:Release"]'));
-      assert.equal(sidebar(), "4 agents ready");
+      assert.equal(sidebar(), undefined);
       assert.match(home()!, /in all 4 agents/);
       try {
         if (action === "use only") tray!({ kind: "use", name: "Release", exclusive: true });
@@ -85,7 +86,7 @@ for (const action of ["on", "off", "use only", "all off", "undo"]) {
             profileSwitch(doc, "Daily").getAttribute("aria-checked") === "false" &&
             profileSwitch(doc, "Release").getAttribute("aria-checked") === "true"
           );
-          assert.equal(sidebar(), "4 agents ready");
+          assert.equal(sidebar(), undefined);
           assert.match(home()!, /in all 4 agents/);
           armed = true;
           undo()!.click();
