@@ -167,9 +167,11 @@ test("whichever agents' own folders cannot be opened, the app and packdeck blind
       assert.ok(app.unopenedFolders.every((folder) => folder.agentFolder && folder.code === "EACCES"), label);
       assert.deepEqual(app.installed.map((item) => item.key).sort(), Object.entries(skills).filter(([folder]) => !within(folder)).map(([, key]) => `installed:${key}`).sort(), `the app's skills, ${label}`);
       const sharedReaders = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
+      // Antigravity has no personal hooks file or folder in ~/.agents.
+      const sharedHookReaders = sharedReaders.filter((id) => id !== "antigravity");
       for (const [records, name, folder, readers] of [
         [app.hooks, "npm run lint", ".claude", ["claude", "grok"]], [app.hooks, "npm run format", ".cursor", ["cursor", "grok"]],
-        [app.hooks, "npm run check-command", ".agents", sharedReaders], [app.hooks, "notify.sh", ".agents", sharedReaders],
+        [app.hooks, "npm run check-command", ".agents", sharedHookReaders], [app.hooks, "notify.sh", ".agents", sharedHookReaders],
         [app.subagents, "reviewer", ".claude", ["claude", "grok"]], [app.subagents, "planner", ".cursor", ["cursor", "grok"]],
         [app.subagents, "researcher", ".agents", sharedReaders],
       ] as const) {
