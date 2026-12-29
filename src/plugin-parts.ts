@@ -613,6 +613,11 @@ function programName(token: string): string {
   return path.basename(posix(token)).toLowerCase().replace(/\.(?:cmd|exe|bat|ps1|com)$/, "");
 }
 
+// Whether a command's first word names an interpreter whose next word must be a file in the pack (judgeLaunch).
+export function isPackInterpreter(token: string): boolean {
+  return INTERPRETERS.has(programName(token));
+}
+
 const WINDOWS_PROGRAM = "a Windows program (PE)";
 // Windows starts a file as a program only by these extensions; any other, a batch file included, it hands to the
 // program its type names, whatever the file's first bytes.

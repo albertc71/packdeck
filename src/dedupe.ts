@@ -619,7 +619,7 @@ function normalizeProgramPath(token: string): string {
   }
 }
 
-function normalizeLauncher(launcher: readonly string[] | null | undefined): string[] {
+export function normalizeLauncher(launcher: readonly string[] | null | undefined): string[] {
   if (!launcher || launcher.length === 0) return [];
   return [normalizeProgramPath(launcher[0]), ...launcher.slice(1)];
 }
