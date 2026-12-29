@@ -413,6 +413,7 @@ test("Grok handler tables keep each HOME with its command in Source, the hook li
     (value: string) => `${command}\nenv.HOME = ${value}`,
     (value: string) => `${command}\nenv = { HOME = ${value}, DEBUG = true }`,
     (value: string) => `${command}\n[hooks.pre_tool_use.env]\nHOME = ${value}\nDEBUG = true`,
+    (value: string) => `${command}\n[projects.${value}]\ntrust_level = 'trusted'\n[hooks.pre_tool_use.env]\nHOME = ${value}`,
     (value: string) => `[[hooks.pre_tool_use.hooks]]\n${command}\nenv.HOME = ${value}`,
     (value: string) => `[[hooks.pre_tool_use.hooks]]\n${command}\n[hooks.pre_tool_use.hooks.env]\nHOME = ${value}`,
     (value: string) => `hooks = [{ ${command}, env.HOME = ${value}, env.DEBUG = true }]`,
@@ -423,7 +424,14 @@ test("Grok handler tables keep each HOME with its command in Source, the hook li
   for (const body of [`${command}\nshell = 1`, `[[hooks.pre_tool_use.hooks]]\n${command}\nshell = false`, `hooks = [{ ${command}, shell = [] }]`]) {
     handlers.push({ matcher: `Tool${handlers.length}`, matches: false, body });
   }
-  write(path.join(homes.grok, "config.toml"), handlers.map(({ matcher, body }) => `[[hooks.pre_tool_use]]\nmatcher = "${matcher}"\n${body}\n`).join("\n"));
+  const blocks = handlers.map(({ matcher, body }) => `[[hooks.pre_tool_use]]\nmatcher = "${matcher}"\n${body}\n`).join("\n");
+  const groups = [home, path.join(home, "other")].map((folder, i) => {
+    const matcher = `Array${i}`;
+    const body = `{ matcher = "${matcher}", hooks = [{ ${command}, env.HOME = ${JSON.stringify(folder)} }] }`;
+    handlers.push({ matcher, matches: folder === home, body });
+    return body;
+  });
+  write(path.join(homes.grok, "config.toml"), `hooks.PreToolUse = [${groups.join(", ")}]\n${blocks}`);
   add("guard", handlers.map(({ matcher }) => ({ matcher, command: `sh "${ROOT}/check.sh"` })), { "check.sh": script });
   allowAll();
   profileOn();
@@ -440,32 +448,37 @@ test("Grok handler tables keep each HOME with its command in Source, the hook li
 // Grok's disabled list and saved guardrails depend on the handler indices and matcher, not just its command.
 test("checking a Grok child environment preserves the next hook's saved identity", { skip: process.platform === "win32" && "POSIX home paths" }, (t) => {
   const { homes, panel, list } = open(t);
-  const saved = "config.toml:pre_tool_use[1].hooks[0]";
+  const saved = "user:pre_tool_use[0].hooks[1]";
   write(path.join(homes.grok, "disabled-hooks"), `${saved}\n`);
   write(path.join(homes.claude, "check.sh"), "#!/bin/sh\necho checked\n");
-  write(path.join(homes.grok, "config.toml"), `[[hooks.pre_tool_use]]
+  const config = (child: string) => write(path.join(homes.grok, "config.toml"), `[[hooks.pre_tool_use]]
 matcher = "Bash"
 [[hooks.pre_tool_use.hooks]]
 command = "sh ~/.claude/check.sh"
-[hooks.pre_tool_use.hooks.env]
-HOME = "/another"
+${child}
 [[hooks.pre_tool_use.hooks]]
 command = "echo second"
 `);
+  config("");
+  const before = list("installed").find((hook) => hook.command === "echo second")!;
+  config('[hooks.pre_tool_use.hooks.env]\nHOME = "/another"');
   const hooks = list("installed");
   const second = hooks.find((hook) => hook.command === "echo second")!;
-  assert.deepEqual([second.id, second.matcher, second.states[0].status], [`grok:${saved}`, "", "off-external"]);
-  const first = hooks.find((hook) => hook.matcher === "Bash")!;
+  assert.deepEqual([second.id, second.tagKey, second.grokHookName, second.matcher, second.states[0].status],
+    [before.id, before.tagKey, saved, "Bash", "off-external"]);
+  const first = hooks.find((hook) => hook.command === "sh ~/.claude/check.sh")!;
+  assert.equal(first.env?.HOME, "/another");
   assert.equal(panel["packdeck.hooks.read"]({ id: first.id }).scriptPath, undefined);
 });
 
-// Reading a dotted key or child table to check HOME must not expose new configuration to the hook list or Test Hook.
+// The runner already reads attached child tables. Reading detached ones and dotted keys to compare HOME
+// must not give their values to the hook list or Test Hook.
 test("TOML home comparison keeps private settings out of hook JSON, previews and test processes", { skip: process.platform === "win32" && "uses the system sh" }, async (t) => {
   const { homes, home, list } = open(t);
   const marker = "private-test-value", options = { baseEnv: fileOnlyEnv(home) };
   write(path.join(homes.grok, "check.sh"), 'if [ -n "$API_TOKEN" ]; then echo leaked; else echo private; fi\n');
   const command = `command = '/bin/sh ./check.sh'`;
-  const bodies = [`${command}\nenv.API_TOKEN = '${marker}'`, `${command}\n[hooks.pre_tool_use.env]\nAPI_TOKEN = '${marker}'`,
+  const bodies = [`${command}\nenv.API_TOKEN = '${marker}'`, `${command}\n[ui]\ntheme = 'dark'\n[hooks.pre_tool_use.env]\nAPI_TOKEN = '${marker}'`,
     `hooks = [{ ${command}, env.API_TOKEN = '${marker}' }]`, `url = 'https://example.invalid/check'\nheaders.Authorization = '${marker}'`];
   write(path.join(homes.grok, "config.toml"), bodies.map((body) => `[[hooks.pre_tool_use]]\n${body}\n`).join("\n"));
   const hooks = list("installed");

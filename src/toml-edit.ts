@@ -1517,20 +1517,22 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
     const segs = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
     const body = text.slice(block.headerEnd, block.end);
     const fields = readBlockFields(body);
-    // A child table belongs to the most recent element of its array, even across other tables.
-    if (!isArray && segs[0] === "hooks" && segs.at(-1) === "env") {
+    // A child table belongs to the most recent element of its array, even across other tables. Still let the
+    // layout reader below attach adjacent fields and preserve the next handler's matcher and switch name.
+    if (userHome && !isArray && segs[0] === "hooks" && segs.at(-1) === "env") {
       const parent = envParents.get(JSON.stringify(segs.slice(0, -1)));
-      if (userHome && parent && !keepsHome({ env: parseTomlTableEntries(body) }, userHome)) parent[unknownHome] = true;
-      // Let the event reset below keep the next handler's saved indices and matcher.
+      if (parent && !keepsHome({ env: parseTomlTableEntries(body) }, userHome)) parent[unknownHome] = true;
     }
-    const table = JSON.stringify(segs);
-    if (isArray && segs[0] === "hooks") {
+    const table = userHome && isArray && segs[0] === "hooks" ? JSON.stringify(segs) : undefined;
+    if (table) {
       envParents.delete(table);
       if (segs.length === 2) envParents.delete(JSON.stringify([...segs, "hooks"]));
     }
     const addHandler = (hook: ParsedTomlHook) => {
-      if (userHome && !keepsHome(parseTomlTableEntries(body), userHome)) hook[unknownHome] = true;
-      envParents.set(table, hook);
+      if (table) {
+        if (!keepsHome(parseTomlTableEntries(body), userHome)) hook[unknownHome] = true;
+        envParents.set(table, hook);
+      }
       results.push(hook);
     };
     const contentEnd = blockContentEnd(text, block.headerEnd, block.end);
