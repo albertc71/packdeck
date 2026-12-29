@@ -111,7 +111,7 @@ function fileNode(file: string): string | null {
 // A copy a set is making. parent is the folder it stands in, and holds every line it may come to hold, so that a half-made
 // copy can still be shown to be Packdeck's. made is the folder it was when it was about to move into use, and left says that
 // the code that made it already refused to remove what stood there.
-type Prepared = { path: string; parent: string | null; holds: string[]; made?: string | null; left?: true; settings?: { inode?: string | null; owners?: number[]; publishTo?: string } };
+type Prepared = { path: string; parent: string | null; holds: string[]; made?: string | null; left?: true; settings?: { inode?: string | null; owners?: number[]; publishTo?: string; complete?: true } };
 type Pending = { version: 1; id?: string; phase: "writing" | "committed"; steps: Step[]; waited?: true; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string; node: string | null }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]>; prepared?: Prepared[] };
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
@@ -475,7 +475,8 @@ function removePreparedSettings(copy: Prepared, parent: string): boolean {
   const changed = () => new ChangedOutside(`Packdeck cannot show that ${copy.path} is the settings copy it prepared`);
   if (copy.left || !copy.parent || nodeId(directory) !== copy.parent || !copy.settings?.inode || nodeId(found) !== copy.settings.inode || !found.isFile() || found.nlink !== 1n) throw changed();
   const bytes = readPlain(copy.path, copy.path, found, (fd) => fs.readFileSync(fd));
-  const owners = settingsOwnersForFingerprint(copy.settings.owners ?? settingsCopyOwners(), copy.holds[0] === heldFile(bytes), bytes.length);
+  const exact = copy.holds[0] === heldFile(bytes);
+  const owners = copy.settings.complete && !exact ? undefined : settingsOwnersForFingerprint(copy.settings.owners ?? settingsCopyOwners(), exact, bytes.length);
   if (!owners || (process.getuid && !owners.includes(Number(found.uid)))) {
     // Only an edit to the recorded inode can resolve cleanup once moved aside. A substitute tells us nothing about it.
     copy.left = true;
@@ -914,7 +915,7 @@ function dispose(home: string, pending: Pending, step: Step, kind: "backup" | "d
     // The step has finished. Only a cleanup is owed if its backup comes back later or a different file occupies its name.
     const copy: Prepared = {
       path: place, parent: step.backupParent ?? (sibling ? step.folderNode ?? null : node(parent)), holds: [`${step.old} `],
-      settings: { inode: privateBackup, owners: step.backupOwners ?? settingsCopyOwners(undefined, step.settingsAccess?.uid), publishTo: step.file },
+      settings: { inode: privateBackup, owners: step.backupOwners ?? settingsCopyOwners(undefined, step.settingsAccess?.uid), publishTo: step.file, complete: true },
     };
     try {
       if (!stat(place) && fileNode(step.file) === privateBackup) return;

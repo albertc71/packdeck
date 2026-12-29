@@ -348,6 +348,27 @@ test("an already unlinked backup does not make an open folder read as inaccessib
   assert.doesNotMatch(switchSet(open()).effects.join("\n"), /could not open.+remove its recovery copies/);
 });
 
+for (const returnsLate of [false, true]) test(`a completed backup truncated by its creator is kept (late return: ${returnsLate})`, (t) => {
+  const { home, folder, open, emptyFolder } = setup(t);
+  let putBack: ReturnType<typeof emptyFolder> | undefined;
+  let backup = "";
+  const hook = atCommittedBackup(t, home, folder, (place) => {
+    backup = place;
+    fs.truncateSync(backup, 0);
+    if (returnsLate) putBack = emptyFolder();
+  });
+  try { switchSet(open()); } finally { hook.mock.restore(); }
+  assert.ok(backup);
+  if (putBack) {
+    withWriteLock(home, () => {});
+    assert.equal(fs.existsSync(backup), false);
+    putBack();
+  }
+  withWriteLock(home, () => {});
+  assert.equal(fs.readFileSync(backup, "utf8"), "");
+  assert.ok(open().recoveryNotices().some((notice) => notice.includes(backup)));
+});
+
 for (const replaced of ["replacement", "backup"]) test(`a different inode at the private ${replaced} name is never adopted`, (t) => {
   const { root, file, open } = setup(t);
   const { applyAcl } = settingsAclOps;
