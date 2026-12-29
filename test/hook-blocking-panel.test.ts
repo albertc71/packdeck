@@ -170,7 +170,7 @@ console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_eve
   await close();
 
   const xUpd = await openByScript("codex-perm-updated.mjs");
-  assert.equal(xUpd.badge, "Invalid JSON");
+  assert.equal(xUpd.badge, "Invalid JSON · does not block");
   assert.match(xUpd.text, /Codex PermissionRequest does not support updatedInput/);
   await close();
 
@@ -279,4 +279,96 @@ test("Test Run says Claude Code and Codex background command hooks cannot block,
   assert.deepEqual([...results()].map((row) => row.textContent), [
     "PassAsync pre-tool · Expected deny, observed denyA background command hook cannot block PreToolUse in Codex.",
   ]);
+});
+
+test("Test Run and Overview show each agent's documented failure setting, ignored-setting warning and defaults", async (t) => {
+  const { dir, dom, mount } = panelWindow(t);
+  const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
+  const crash = path.join(dir, "crash.mjs");
+  const badJson = path.join(dir, "bad-json.mjs");
+  fs.writeFileSync(crash, 'process.stderr.write("Missing policy module");\nprocess.exit(1);\n');
+  fs.writeFileSync(badJson, 'process.stdout.write("{broken json\\n");\n');
+  const cmd = (script: string, extra: Record<string, unknown> = {}) => ({
+    type: "command",
+    command: `"${process.execPath}" "${script}"`,
+    ...extra,
+  });
+
+  fs.mkdirSync(homes.claude, { recursive: true });
+  fs.mkdirSync(homes.copilot!, { recursive: true });
+  fs.mkdirSync(homes.cursor!, { recursive: true });
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [
+        { matcher: "Bash", hooks: [cmd(crash, { onFailure: "block" })] },
+        { matcher: "Write", hooks: [cmd(crash, { failClosed: true })] },
+      ],
+      Stop: [{ hooks: [cmd(crash, { onFailure: "block" })] }],
+    },
+  }));
+  fs.writeFileSync(path.join(homes.copilot!, "hooks.json"), JSON.stringify({
+    version: 1,
+    hooks: { preToolUse: [cmd(crash)] },
+  }));
+  fs.writeFileSync(path.join(homes.cursor!, "hooks.json"), JSON.stringify({
+    version: 1,
+    hooks: { beforeShellExecution: [cmd(badJson)] },
+  }));
+
+  const engine = openEngine({ home: homes.packdeck, homes, crewEnv: { ...stripAgentEnv(), HOME: dir, USERPROFILE: dir }, allowRoots: [dir], registerWithCli: false });
+  const requests = createPanelRequests(engine);
+  mount(async (name, input) => requests[name](input));
+  const doc = dom.window.document;
+  const press = async (label: string, find: () => HTMLButtonElement | null | undefined) => {
+    await waitForDom(doc, label, () => find()?.disabled === false);
+    find()!.click();
+  };
+  const at = (selector: string) => () => doc.querySelector<HTMLButtonElement>(selector);
+
+  const inspectHook = async (id: string) => {
+    await press(`open ${id}`, at(`[data-focus-key="hook-test-open:${id}"]`));
+    await waitForDom(doc, `preview ${id}`, () => doc.querySelector('[data-testid="hook-preview-hash"]'));
+    const previewText = doc.querySelector('[data-testid="hook-test-run-tab"]')!.textContent ?? "";
+    await press(`run ${id}`, at('[data-focus-key="hook-test-run"]'));
+    await waitForDom(doc, `result ${id}`, () => doc.querySelector('[data-testid="hook-test-result"]'));
+    const badge = doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent;
+    const resultText = doc.querySelector('[data-testid="hook-test-result"]')!.textContent ?? "";
+    await press(`overview ${id}`, at('[data-focus-key="inspector-tab:overview"]'));
+    await waitForDom(doc, `overview body ${id}`, () => doc.querySelector('[data-testid="hook-overview"]'));
+    const overviewText = doc.querySelector('[data-testid="hook-overview"]')!.textContent ?? "";
+    await press(`close ${id}`, at('button[aria-label="Close inspector"]'));
+    return { badge, resultText, previewText, overviewText };
+  };
+
+  const allHooks = engine.hooks();
+  const claudeBlock = allHooks.find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.onFailure === "block")!;
+  const claudeIgnored = allHooks.find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.failClosed === true)!;
+  const claudeStop = allHooks.find((h) => h.rootId === "claude" && h.event === "Stop")!;
+  const copilotPre = allHooks.find((h) => h.rootId === "copilot" && h.rawEvent === "preToolUse")!;
+  const cursorShell = allHooks.find((h) => h.rootId === "cursor" && h.rawEvent === "beforeShellExecution")!;
+
+  await press("Skills", at('#nav [data-focus-key="nav:skills"]'));
+  await press("Hooks", at('[data-focus-key="hub-tab:hooks"]'));
+
+  const rClaudeBlock = await inspectHook(claudeBlock.id);
+  assert.equal(rClaudeBlock.badge, "Fail closed · blocks action");
+  assert.match(rClaudeBlock.overviewText, /Fail policy & timeoutFail-closed/);
+
+  const rClaudeIgnored = await inspectHook(claudeIgnored.id);
+  assert.equal(rClaudeIgnored.badge, "Fail open");
+  assert.match(rClaudeIgnored.previewText, /Claude Code ignores failClosed; set onFailure to "block"/);
+  assert.match(rClaudeIgnored.overviewText, /Fail policy & timeoutFail-open/);
+
+  const rClaudeStop = await inspectHook(claudeStop.id);
+  assert.equal(rClaudeStop.badge, "Fail closed · does not block");
+  assert.match(rClaudeStop.resultText, /Claude Code's documentation does not say that a failed hook blocks Stop\./);
+  assert.match(rClaudeStop.overviewText, /Fail policy & timeoutFail-closed \(does not block\)/);
+
+  const rCopilot = await inspectHook(copilotPre.id);
+  assert.equal(rCopilot.badge, "Fail closed · blocks action");
+  assert.match(rCopilot.overviewText, /Fail policy & timeoutFail-closed on errors/);
+
+  const rCursor = await inspectHook(cursorShell.id);
+  assert.equal(rCursor.badge, "Invalid JSON · blocks action");
+  assert.match(rCursor.overviewText, /Fail policy & timeoutFail-open, invalid output blocks/);
 });

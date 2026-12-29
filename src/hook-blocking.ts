@@ -1,6 +1,55 @@
-import { normalizeHookEvent } from "./dedupe.ts";
 import { agentName } from "./harness-registry.ts";
-import type { HookDialect, HookOutcome, HookVerdict } from "./hook-runner.ts";
+import type { HookOutcome, HookVerdict } from "./hook-runner.ts";
+import type { HookFailureAction, HookKind, HookRecord } from "./types.ts";
+
+export const HOOK_DIALECTS = ["claude", "grok", "antigravity", "codex", "cursor", "copilot"] as const;
+export type HookDialect = (typeof HOOK_DIALECTS)[number];
+
+export interface HookFailureConfig {
+  failClosed?: boolean;
+  onFailure?: HookFailureAction;
+  enforced?: boolean;
+}
+
+// Kept local instead of importing dedupe.ts so the desktop panel bundle can import hook-blocking.ts without Node built-ins.
+function normalizeEvent(event: string): string {
+  return event.trim().replace(/[_-]/g, "").toLowerCase();
+}
+
+export function isHookDialect(value: unknown): value is HookDialect {
+  return typeof value === "string" && (HOOK_DIALECTS as readonly string[]).includes(value);
+}
+
+export function inferHookDialect(hook: Pick<HookRecord, "rootId" | "harnesses">): HookDialect {
+  const root = hook.rootId.toLowerCase();
+  if (root === "claude") return "claude";
+  if (root === "grok" || root === "grok-system") return "grok";
+  if (root === "gemini" || root === "antigravity") return "antigravity";
+  if (root === "codex") return "codex";
+  if (root === "cursor") return "cursor";
+  if (root === "copilot") return "copilot";
+  for (const harness of hook.harnesses) {
+    if (isHookDialect(harness)) return harness;
+  }
+  return "claude";
+}
+
+// Whether the hook's own declaration asks this agent to block on failure. Fields an agent does not document are ignored.
+export function configuredFailClosed(dialect: HookDialect, config: HookFailureConfig): boolean {
+  switch (dialect) {
+    case "claude":
+    case "codex":
+      return config.onFailure === "block";
+    case "grok":
+      return config.failClosed !== undefined ? config.failClosed : config.onFailure === "block";
+    case "cursor":
+      return config.failClosed === true;
+    case "copilot":
+      return false;
+    case "antigravity":
+      return config.enforced === true;
+  }
+}
 
 // The answers an agent's documentation tells apart when it says what blocks, in the words shown to the person.
 type BlockingAnswer =
@@ -36,7 +85,7 @@ type BlockingAnswer =
   | "a denial sent with suppressOutput or updatedMCPToolOutput"
   | "this decision";
 
-// Packdeck reads these as an attempt to block only from a hook set to fail closed.
+// Failures an agent lets block when configured to fail closed, or by default on events listed in DEFAULT_FAILED.
 const FAILED: BlockingAnswer[] = ["a failed hook", "a failed HTTP hook", "unusable output", "a hook timeout"];
 // Codex has no HTTP hooks.
 const CODEX_FAILED = FAILED.filter((answer) => answer !== "a failed HTTP hook");
@@ -76,7 +125,8 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
     ["Stop SubagentStop SubagentEnd", "exit code 2", "decision: block", "additionalContext", ENDS_TURN],
     ["PostToolUse PostToolUseFailure PermissionDenied StopFailure StopCancelled Notification SubagentStart SessionStart SessionEnd PreCompact PostCompact"],
   ],
-  // https://antigravity.google/docs/hooks. Every exit code but 0 is a failure, so none is a decision.
+  // https://antigravity.google/docs/hooks. Every exit code but 0 is a failure, so none is a decision. User and workspace
+  // hooks fail open; only organization-required PreToolUse hooks fail closed.
   antigravity: [
     ["PreToolUse", "decision: deny", ...FAILED],
     ["PreInvocation PostInvocation", "terminationBehavior: terminate"],
@@ -116,14 +166,102 @@ const DOCUMENTED: Record<HookDialect, readonly Rule[]> = {
   ],
 };
 
+// Failures each agent documents as blocking by default, even when no fail-closed setting is set on the hook.
+const DEFAULT_FAILED: Record<HookDialect, readonly Rule[]> = {
+  // WorktreeCreate fails creation on any hook failure or missing path; WorktreeRemove fails removal on a non-zero exit
+  // if the directory still exists; PreModelSwitch blocks the switch when a hook times out.
+  claude: [
+    ["WorktreeCreate", ...FAILED],
+    ["WorktreeRemove", "a failed hook"],
+    ["PreModelSwitch", "a hook timeout"],
+  ],
+  grok: [],
+  antigravity: [],
+  codex: [],
+  // Permission hooks block on invalid JSON or a response that does not match the schema even when failClosed is false.
+  cursor: [
+    ["preToolUse beforeShellExecution beforeMCPExecution beforeReadFile beforeTabFileRead subagentStart", "unusable output"],
+  ],
+  // preToolUse command hooks fail closed on crashes and non-zero exits; timeouts, HTTP failures and bad JSON fail open.
+  copilot: [
+    ["preToolUse", "a failed hook"],
+  ],
+};
+
 const BLOCKING = Object.fromEntries(Object.entries(DOCUMENTED).map(([dialect, rules]) => [
   dialect,
-  new Map(rules.flatMap(([events, ...rule]) => events.split(" ").map((event) => [normalizeHookEvent(event), { event, rule }] as const))),
+  new Map(rules.flatMap(([events, ...rule]) => events.split(" ").map((event) => [normalizeEvent(event), { event, rule }] as const))),
 ])) as Record<HookDialect, Map<string, { event: string; rule: Documented[] }>>;
+
+const DEFAULT_FAIL_BLOCKING = Object.fromEntries(Object.entries(DEFAULT_FAILED).map(([dialect, rules]) => [
+  dialect,
+  new Map(rules.flatMap(([events, ...rule]) => events.split(" ").map((event) => [normalizeEvent(event), rule] as const))),
+])) as Record<HookDialect, Map<string, Documented[]>>;
 
 // The agent's own spelling of an event that a person may have typed another way, such as task_completed.
 export function documentedEvent(dialect: HookDialect, event: string): string {
-  return BLOCKING[dialect].get(normalizeHookEvent(event))?.event ?? event;
+  return BLOCKING[dialect].get(normalizeEvent(event))?.event ?? event;
+}
+
+// Baseline failure policy for non-failure verdicts and HTTP dry-runs.
+export function defaultFailPolicy(dialect: HookDialect, event: string, kind: HookKind, config: HookFailureConfig): "fail-open" | "fail-closed" {
+  if (configuredFailClosed(dialect, config)) return "fail-closed";
+  const defaults = DEFAULT_FAIL_BLOCKING[dialect].get(normalizeEvent(event));
+  if (!defaults?.length) return "fail-open";
+  const execFailure: BlockingAnswer = kind === "http" ? "a failed HTTP hook" : "a failed hook";
+  return defaults.includes(execFailure) ? "fail-closed" : "fail-open";
+}
+
+// Grok Build desktop documents no output as a hook failure when failClosed is true on events that gate an action.
+export function emptyStdoutFailsClosed(dialect: HookDialect, event: string, config: HookFailureConfig): boolean {
+  if (dialect !== "cursor" || !configuredFailClosed(dialect, config)) return false;
+  const rule = BLOCKING[dialect].get(normalizeEvent(event))?.rule;
+  return Boolean(rule?.includes("unusable output"));
+}
+
+export function ignoredFailureSettingWarning(dialect: HookDialect, config: HookFailureConfig): string | null {
+  const agent = agentName(dialect);
+  if ((dialect === "claude" || dialect === "codex") && config.failClosed === true && config.onFailure === undefined) {
+    return `${agent} ignores failClosed; set onFailure to "block" to block when this hook fails.`;
+  }
+  if (dialect === "cursor" && config.onFailure === "block" && config.failClosed === undefined) {
+    return `${agent} ignores onFailure; set failClosed to true to block when this hook fails.`;
+  }
+  if (dialect === "copilot" && (config.failClosed === true || config.onFailure === "block")) {
+    const field = config.failClosed === true && config.onFailure === "block"
+      ? "failClosed and onFailure"
+      : config.onFailure === "block" ? "onFailure" : "failClosed";
+    return `${agent} ignores ${field}; preToolUse command errors block by default and timeouts always fail open.`;
+  }
+  if (dialect === "antigravity" && !config.enforced && (config.failClosed === true || config.onFailure === "block")) {
+    const field = config.failClosed === true && config.onFailure === "block"
+      ? "failClosed and onFailure"
+      : config.onFailure === "block" ? "onFailure" : "failClosed";
+    return `${agent} ignores ${field} on user and workspace hooks; execution failures fail open.`;
+  }
+  return null;
+}
+
+export function hookFailPolicyLabel(
+  hook: Pick<HookRecord, "rootId" | "harnesses" | "event" | "rawEvent" | "kind" | "failClosed" | "onFailure" | "enforced">,
+): string {
+  const dialect = inferHookDialect(hook);
+  const norm = normalizeEvent(hook.rawEvent ?? hook.event);
+  const rule = BLOCKING[dialect].get(norm)?.rule;
+  const execFailure: BlockingAnswer = hook.kind === "http" ? "a failed HTTP hook" : "a failed hook";
+  if (configuredFailClosed(dialect, hook)) {
+    const isAfterwards = Boolean(rule?.includes(AFTER_TOOL) || rule?.includes(AFTER_COMPACTING));
+    const supportsFailure = Boolean(rule && !isAfterwards && rule.includes(execFailure));
+    return supportsFailure ? "Fail-closed" : "Fail-closed (does not block)";
+  }
+  const defaults = DEFAULT_FAIL_BLOCKING[dialect].get(norm);
+  if (!defaults?.length) return "Fail-open";
+  if (defaults.includes(execFailure)) {
+    return defaults.includes("a hook timeout") ? "Fail-closed" : "Fail-closed on errors";
+  }
+  if (defaults.includes("a hook timeout")) return "Fail-open, timeouts block";
+  if (defaults.includes("unusable output")) return "Fail-open, invalid output blocks";
+  return "Fail-open";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -220,10 +358,11 @@ function exitAnswers(outcome: HookOutcome, rule: Documented[]): BlockingAnswer[]
 }
 
 // Whether the agent takes this denial for a failed hook that blocks: always for an answer without a valid permission on a
-// Grok Build desktop permission event, and otherwise only from a hook set to fail closed.
-function failsOnDenial({ dialect, event, exitCode, failClosed }: HookOutcome, rule: Documented[], answers: BlockingAnswer[], json: Record<string, unknown>): boolean {
+// Grok Build desktop permission event, and otherwise only when the hook's documented setting asks to fail closed.
+function failsOnDenial(outcome: HookOutcome, rule: Documented[], answers: BlockingAnswer[], json: Record<string, unknown>): boolean {
+  const { dialect, event, exitCode } = outcome;
   if (dialect === "cursor") return exitCode === 0 && rule.includes("permission: deny") && !["allow", "deny", "ask"].includes(json.permission as string);
-  if (!failClosed) return false;
+  if (!configuredFailClosed(dialect, outcome)) return false;
   // Codex refuses every denial that an event does not take, but a subagent's start accepts continue: false and ignores it.
   if (dialect === "codex") return event !== "SubagentStart" || answers[0] !== "continue: false";
   return dialect === "claude" && (
@@ -232,22 +371,35 @@ function failsOnDenial({ dialect, event, exitCode, failClosed }: HookOutcome, ru
   );
 }
 
-function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parsedJson }: HookVerdict): BlockingAnswer[] {
-  const { dialect, exitCode, httpStatus } = outcome;
-  if (kind === "deny") {
-    const json = parsedJson ?? {};
-    const answers = exitCode === 2 ? exitAnswers(outcome, rule) : jsonAnswers(outcome, rule, json);
-    return failsOnDenial(outcome, rule, answers, json) ? [...answers, "unusable output"] : answers;
-  }
-  if (outcome.timedOut) return ["a hook timeout"];
-  if (exitCode === 0 && !outcome.outputLimitExceeded) {
+function failureAnswer(outcome: HookOutcome, rule: Documented[]): BlockingAnswer {
+  if (outcome.timedOut) return "a hook timeout";
+  if (outcome.exitCode === 0 && !outcome.outputLimitExceeded) {
     // Claude Code and Codex do not take a command's plain text for a failure, except that a Codex stop event wants JSON.
     const text = outcome.stdout.trim();
-    const plain = dialect === "codex" ? !rule.includes(ENDS_TURN) && !/^[{[]/.test(text)
-      : dialect === "claude" && httpStatus === undefined && !/^\{[^]*\}$/.test(text);
-    return [plain ? "plain text on stdout" : "unusable output"];
+    const plain = text !== "" && (outcome.dialect === "codex"
+      ? !rule.includes(ENDS_TURN) && !/^[{[]/.test(text)
+      : outcome.dialect === "claude" && outcome.httpStatus === undefined && !/^\{[^]*\}$/.test(text));
+    return plain ? "plain text on stdout" : "unusable output";
   }
-  return [httpStatus === undefined ? "a failed hook" : "a failed HTTP hook"];
+  return outcome.httpStatus === undefined ? "a failed hook" : "a failed HTTP hook";
+}
+
+export function failureFailsClosed(outcome: HookOutcome): boolean {
+  if (configuredFailClosed(outcome.dialect, outcome)) return true;
+  const norm = normalizeEvent(outcome.event);
+  const defaults = DEFAULT_FAIL_BLOCKING[outcome.dialect].get(norm);
+  if (!defaults?.length) return false;
+  const rule = BLOCKING[outcome.dialect].get(norm)?.rule ?? [];
+  return defaults.includes(failureAnswer(outcome, rule));
+}
+
+function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parsedJson }: HookVerdict): BlockingAnswer[] {
+  if (kind === "deny") {
+    const json = parsedJson ?? {};
+    const answers = outcome.exitCode === 2 ? exitAnswers(outcome, rule) : jsonAnswers(outcome, rule, json);
+    return failsOnDenial(outcome, rule, answers, json) ? [...answers, "unusable output"] : answers;
+  }
+  return [failureAnswer(outcome, rule)];
 }
 
 // Claude Code treats async and asyncRewake on command hooks as background runs that cannot block (and ignores both on
@@ -268,7 +420,7 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
   const { dialect, event } = outcome;
   const agent = agentName(dialect);
   const cannot = `A hook cannot block ${event} in ${agent}`;
-  const rule = BLOCKING[dialect].get(normalizeHookEvent(event))?.rule;
+  const rule = BLOCKING[dialect].get(normalizeEvent(event))?.rule;
   if (rule?.length === 0) return { blocks: false, note: `${cannot}.` };
   if (isBackgroundCommand(outcome)) {
     const note = `A background command hook cannot block ${event} in ${agent}`;

@@ -66,6 +66,7 @@ import type {
   HarnessEntityState,
   HarnessId,
   Homes,
+  HookFailureAction,
   HookKind,
   HookRecord,
   StashedHookEntry,
@@ -485,6 +486,10 @@ function collectHandlerHookConditions(
   return out;
 }
 
+function parseOnFailure(value: unknown): HookFailureAction | undefined {
+  return value === "block" || value === "continue" ? value : undefined;
+}
+
 function extractHookTimeout(record: Record<string, unknown>, copilot = false): number | undefined {
   // Copilot documents timeoutSec as primary and timeout as an alias used only when timeoutSec is absent.
   if (copilot && Object.hasOwn(record, "timeoutSec") && record.timeoutSec !== undefined) {
@@ -510,6 +515,7 @@ function extractHookDetails(
   url?: string;
   timeout?: number;
   failClosed?: boolean;
+  onFailure?: HookFailureAction;
   async?: boolean;
   asyncRewake?: boolean;
   env?: Record<string, string>;
@@ -539,6 +545,7 @@ function extractHookDetails(
     : typeof record.fail_closed === "boolean"
       ? record.fail_closed
       : undefined;
+  const onFailure = parseOnFailure(record.onFailure);
   const asyncHook = record.async === true ? true : undefined;
   const asyncRewake = record.asyncRewake === true ? true : undefined;
   const env = parseEnvRecord(record.env);
@@ -551,6 +558,7 @@ function extractHookDetails(
     ...(url !== undefined ? { url } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
     ...(failClosed !== undefined ? { failClosed } : {}),
+    ...(onFailure !== undefined ? { onFailure } : {}),
     ...(asyncHook ? { async: true } : {}),
     ...(asyncRewake ? { asyncRewake: true } : {}),
     ...(env ? { env } : {}),
@@ -797,6 +805,7 @@ function takeHookOut(hook: HookRecord, place: string, beforeText: string): { tex
         ...(hook.url !== undefined ? { url: hook.url } : {}),
         ...(hook.timeout !== undefined ? { timeout: hook.timeout } : {}),
         ...(hook.failClosed !== undefined ? { failClosed: hook.failClosed } : {}),
+        ...(hook.onFailure !== undefined ? { onFailure: hook.onFailure } : {}),
         ...(hook.async ? { async: true } : {}),
         ...(hook.asyncRewake ? { asyncRewake: true } : {}),
         ...(hook.env !== undefined ? { env: hook.env } : {}),
@@ -1255,6 +1264,7 @@ function scanStandardJsonHookFile(
           ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
           ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
           ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
+          ...(details.onFailure !== undefined ? { onFailure: details.onFailure } : {}),
           ...(details.async ? { async: true } : {}),
           ...(details.asyncRewake ? { asyncRewake: true } : {}),
           ...(details.env ? { env: details.env } : {}),
@@ -1433,6 +1443,7 @@ function scanAntigravityHooksJson(
         ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
         ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
         ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
+        ...(details.onFailure !== undefined ? { onFailure: details.onFailure } : {}),
         ...(details.env ? { env: details.env } : {}),
         groupName,
         groupIndex,
@@ -1601,6 +1612,7 @@ function scanTomlHookFile(
       ...(item.url !== undefined ? { url: item.url, host: parseHost(item.url) } : {}),
       ...(item.timeout !== undefined ? { timeout: item.timeout } : {}),
       ...(item.failClosed !== undefined ? { failClosed: item.failClosed } : {}),
+      ...(item.onFailure !== undefined ? { onFailure: item.onFailure } : {}),
       ...(item.async ? { async: true } : {}),
       ...(item.env ? { env: item.env } : {}),
       ...(grokHookName ? { grokHookName } : {}),
@@ -2094,6 +2106,13 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
           ...collectHandlerHookConditions(hook.entry, true, true),
         ];
 
+        const entryFailClosed = typeof hook.entry.failClosed === "boolean"
+          ? hook.entry.failClosed
+          : typeof hook.entry.fail_closed === "boolean"
+            ? hook.entry.fail_closed
+            : undefined;
+        const entryOnFailure = parseOnFailure(hook.entry.onFailure);
+
         const record: HookRecord = {
           id: hook.id,
           name: hook.label,
@@ -2110,6 +2129,8 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
           clashName: hookClashName(hook),
           ...(hook.launch || argv.length > 0 ? { argv } : {}),
           ...(url !== undefined ? { url, host: hook.host } : {}),
+          ...(entryFailClosed !== undefined ? { failClosed: entryFailClosed } : {}),
+          ...(entryOnFailure !== undefined ? { onFailure: entryOnFailure } : {}),
           sourceFile: path.join(parts.root, hook.config),
           relativePath: hook.config,
           pluginRoot: parts.root,
@@ -2190,6 +2211,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(entry.metadata?.url !== undefined ? { url: entry.metadata.url, host: parseHost(entry.metadata.url) } : {}),
       ...(entry.metadata?.timeout !== undefined ? { timeout: entry.metadata.timeout } : {}),
       ...(entry.metadata?.failClosed !== undefined ? { failClosed: entry.metadata.failClosed } : {}),
+      ...(entry.metadata?.onFailure !== undefined ? { onFailure: entry.metadata.onFailure } : {}),
       sourceFile: entry.originalPath,
       relativePath: entry.relativePath,
       harnesses,
@@ -2247,6 +2269,13 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(entry.hookSnapshot.url !== undefined ? { url: entry.hookSnapshot.url, host: parseHost(entry.hookSnapshot.url) } : {}),
       ...(stashedTimeout !== undefined ? { timeout: stashedTimeout } : {}),
       ...(entry.hookSnapshot.failClosed !== undefined ? { failClosed: entry.hookSnapshot.failClosed } : {}),
+      ...(() => {
+        const tomlText = stashedTomlHookText(entry);
+        const onFailure = entry.hookSnapshot.onFailure
+          ?? (entry.entryJson ? parseOnFailure(entry.entryJson.onFailure) : undefined)
+          ?? (tomlText ? parseTomlHooks(tomlText)[0]?.onFailure : undefined);
+        return onFailure !== undefined ? { onFailure } : {};
+      })(),
       ...(entry.hookSnapshot.async === true || entry.entryJson?.async === true ? { async: true } : {}),
       ...(entry.hookSnapshot.asyncRewake === true || entry.entryJson?.asyncRewake === true ? { asyncRewake: true } : {}),
       ...(entry.hookSnapshot.env !== undefined ? { env: entry.hookSnapshot.env } : {}),
@@ -2932,6 +2961,7 @@ function hookMove(hook: HookRecord): QuarantineEntityInput {
       url: hook.url,
       timeout: hook.timeout,
       failClosed: hook.failClosed,
+      ...(hook.onFailure !== undefined ? { onFailure: hook.onFailure } : {}),
     },
   };
 }

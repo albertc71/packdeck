@@ -33,6 +33,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 
+import { hookFailPolicyLabel } from "../../../src/hook-blocking"
 import {
   CLAUDE_TOOL_EVENTS,
   evaluateClaudeHookTrigger,
@@ -97,7 +98,7 @@ function verdictStyle({ kind, blocksAction }: HookTestResult["verdict"]): {
     case "dry-run": return { variant: "secondary", label: "Dry run" }
     case "fail-open": return { variant: "warning", label: "Fail open" }
     case "fail-closed": return blocksAction ? { variant: "destructive", label: "Fail closed · blocks action" } : { variant: "warning", label: "Fail closed · does not block" }
-    case "invalid-json": return { variant: "destructive", label: "Invalid JSON" }
+    case "invalid-json": return blocksAction ? { variant: "destructive", label: "Invalid JSON · blocks action" } : { variant: "warning", label: "Invalid JSON · does not block" }
     case "cancelled": return { variant: "secondary", label: "Cancelled" }
   }
 }
@@ -368,7 +369,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                 </div>
                 <div>
                   <div className="text-[11px] text-muted-foreground">Fail policy &amp; timeout</div>
-                  <div>{hook.failClosed ? "Fail-closed" : "Fail-open"}{hook.timeout ? ` · ${formatTimeoutLabel(hook.timeout * 1000)}` : ""}</div>
+                  <div>{hookFailPolicyLabel(hook)}{hook.timeout ? ` · ${formatTimeoutLabel(hook.timeout * 1000)}` : ""}</div>
                 </div>
                 {hook.command ? (
                   <div className="col-span-full">
