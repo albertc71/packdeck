@@ -914,6 +914,43 @@ test("Undo of a set that put a skill back into a folder closed since refuses, na
   assert.ok(!fs.existsSync(skill));
 });
 
+// History holds only a settings file's bytes, not its access rules, so Undo still refuses a settings file recorded as
+// absent after the set even when its agent folder is emptied or closed, including legacy History without settingsFile.
+test("Undo refuses a settings file recorded as absent after the set even while its agent folder is emptied or closed", { skip }, (t) => {
+  for (const mode of ["emptied", "closed"] as const) for (const legacy of [false, true]) {
+    const { home, engine } = profilesOff(t);
+    applySet(engine, dailyOn);
+    const setId = engine.plugins.history().sets[0].id;
+    const claude = path.join(fs.realpathSync(home), ".claude");
+    const settings = path.join(claude, "settings.json");
+    const historyPath = path.join(home, ".packdeck", "plugin-history.json");
+    const history = JSON.parse(fs.readFileSync(historyPath, "utf8")) as {
+      sets: Array<{ targets: Array<{ path: string; after?: string; settingsFile?: boolean }> }>;
+    };
+    const label = `${mode}, legacy=${legacy}`;
+    const target = history.sets[0].targets.find((item) => path.resolve(item.path) === path.resolve(settings));
+    assert.ok(target, label);
+    target.after = "-";
+    if (legacy) delete target.settingsFile;
+    const damaged = JSON.stringify(history, null, 2) + "\n";
+    fs.writeFileSync(historyPath, damaged);
+    const hidden = mode === "closed" ? [".claude"] : [];
+    const check = () => {
+      const before = filesOf(home, hidden);
+      assert.throws(() => engine.plugins.undo(setId), /cannot preserve access rules for missing settings file/, label);
+      assert.equal(fs.readFileSync(historyPath, "utf8"), damaged, label);
+      assert.deepEqual(filesOf(home, hidden), before, label);
+    };
+    if (mode === "emptied") {
+      for (const entry of fs.readdirSync(claude)) fs.rmSync(path.join(claude, entry), { recursive: true });
+      check();
+      assert.equal(fs.existsSync(settings), false, label);
+    } else {
+      closed([claude], check);
+    }
+  }
+});
+
 test("the check of a set that edits a profile and switches another names the closed folder before Apply", { skip }, (t) => {
   const { home, engine } = prepared(t);
   const at = path.join(home, ".claude");

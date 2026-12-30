@@ -1195,10 +1195,14 @@ const changed = (item: Saved) => item.undo !== false && item.before !== item.aft
 const reverted = (item: Saved) => changed(item) && !isLeftOut(item.path);
 
 // Undo may leave out an agent's settings file or its Grok Build plugin, because the next switch with the folder open
-// writes them from the profiles. Nothing later moves a skill folder back or undoes a switch in one skill's own setting.
-function leftOutTrouble(entry: HistoryEntry, item: Saved): string | null {
+// writes them from the profiles. Nothing later moves a skill folder back or undoes a switch in one skill's own setting,
+// and Undo never skips a missing settings file whose access rules History does not hold.
+function leftOutTrouble(home: string, entry: HistoryEntry, item: Saved): string | null {
+  if (changed(item) && isSettingsTarget(item, home) && item.after === "-") {
+    return `Packdeck cannot preserve access rules for missing settings file ${item.path}`;
+  }
   const folder = changed(item) && !item.grokCopy ? leftOutAt(item.path) : undefined;
-  if (!folder || (entry.touchesSettings && [item.before, item.after!].every((state) => state === "-" || state.startsWith("f:")))) return null;
+  if (!folder || (entry.touchesSettings && (item.before === "-" || item.before.startsWith("f:")) && Boolean(item.after?.startsWith("f:")))) return null;
   return `${couldNotOpen(folder)}, and this set changed ${item.path}`;
 }
 
@@ -1243,7 +1247,7 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
   let profiles: string | null | undefined;
   for (const [index, item] of entry.targets.entries()) {
     if (isLeftOut(item.path)) {
-      const trouble = leftOutTrouble(entry, item);
+      const trouble = leftOutTrouble(home, entry, item);
       if (trouble) return trouble;
       continue;
     }
