@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { agents } from "./agent-commands.ts";
+import { dropOut, filesOf } from "./agent-folders.ts";
 import { commandHome } from "./command-home.ts";
 
 function setup(t: TestContext) {
@@ -200,4 +201,46 @@ test("a Claude Code window that cannot open writes none of the profile's plugin"
 
   assert.throws(() => engine.prepareProfileTerminal("writing", "claude", project), /another marketplace named packdeck/);
   assert.equal(fs.existsSync(generated), false);
+});
+
+// VISION.md: "Failures are named, never guessed". README.md: an empty folder Packdeck wrote in is left as it is until its
+// files are back, as after a drive drops out.
+test("an emptied Codex folder gets no window and keeps its profile file on record for Restore", async (t) => {
+  const { home, open, codexFile, engine } = setup(t);
+  engine.on("writing");
+  engine.off("writing");
+  assert.equal((await open("codex")).status, 0);
+  const written = fs.readFileSync(codexFile, "utf8");
+  // A changed line keeps the file through Restore, so that its record is all Packdeck has left in Codex's folder.
+  fs.writeFileSync(codexFile, written.replace("enabled = false", "enabled = true"));
+  assert.match(engine.restore().join("\n"), /a line it wrote there was changed/);
+
+  const folder = path.join(home, ".codex");
+  const putBack = dropOut(folder);
+  const window = await open("codex");
+  assert.equal(window.status, 1);
+  assert.match(window.stderr, /Packdeck found .*\.codex empty, so it opened no window there/);
+  assert.match(engine.restore().join("\n"), /Packdeck found .*\.codex empty, so it restored nothing there/);
+  assert.deepEqual(fs.readdirSync(folder), []);
+  putBack();
+
+  fs.writeFileSync(codexFile, written);
+  engine.restore();
+  assert.equal(fs.existsSync(codexFile), false);
+});
+
+// Both agents load one generated plugin, which leaves out for each the skills it already has as its own.
+test("a Claude Code window beside an emptied Codex folder gives Codex no second copy of its own skill", async (t) => {
+  const { home, skill, engine, open, generated } = setup(t);
+  skill("more-pack/skills/notes");
+  engine.addToProfile("writing", engine.add(path.join(home, "more-pack"), []).id);
+  engine.on("writing");
+  const plugin = () => filesOf(generated);
+  const before = plugin();
+
+  const putBack = dropOut(path.join(home, ".codex"));
+  const { status, stderr } = await open("claude");
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(plugin(), before);
+  putBack();
 });

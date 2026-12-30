@@ -12,7 +12,7 @@ import { grokCustodyOf } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadState, saveState } from "../src/store.ts";
-import { agentFiles, agentFolders } from "./agent-folders.ts";
+import { agentFiles, agentFolders, dropOut } from "./agent-folders.ts";
 import { linearSpec, linearUrl } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -40,18 +40,6 @@ function prepared(t: TestContext, on = true) {
   return { ...world, original };
 }
 type World = ReturnType<typeof prepared>;
-
-// Leaves the empty folder a drive was mounted on, and returns how to put the files back, which fails if anything was
-// written there meanwhile.
-function dropOut(folder: string): () => void {
-  const away = `${folder}.away`;
-  fs.renameSync(folder, away);
-  fs.mkdirSync(folder);
-  return () => {
-    fs.rmdirSync(folder);
-    fs.renameSync(away, folder);
-  };
-}
 
 function clear(folder: string): void {
   for (const entry of fs.readdirSync(folder)) fs.rmSync(path.join(folder, entry), { recursive: true });

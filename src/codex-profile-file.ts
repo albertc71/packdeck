@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { settingsPlace } from "./apply.ts";
+import { isLeftOut } from "./closed-folders.ts";
 import { PackdeckError } from "./store.ts";
 import { codexPluginIds, readTomlTopLevel, tableBlocks, tomlPaths } from "./toml-edit.ts";
 import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -174,6 +175,8 @@ export function removeProfileFiles(home: string, roots: string[]): string[] {
   }
   if (Object.keys(files).length === 0) return notices;
   for (const [file, { texts }] of Object.entries(files)) {
+    // A file in a folder left out reads as gone, and its record is what removes it once the folder is back.
+    if (isLeftOut(file)) continue;
     try {
       if (settingsPlace(file, roots) !== file) throw new PackdeckError(`${file} is no longer where Packdeck wrote it`);
       const current = read(file);

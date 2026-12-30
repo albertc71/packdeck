@@ -1507,7 +1507,11 @@ export function openEngine(options: EngineOptions) {
     const profile = loadProfiles(options.home).find((item) => item.name === name);
     if (!profile) throw new PackdeckError(`no profile ${name}`);
     assertCanTurnOn(options.home, profile);
-    return profileWindow(options.home, options, { name, agent, cwd, write });
+    const { agents, subagents } = closedFolders(options.homes);
+    const own = agents.find((folder) => insideClosed([folder], options.homes[agent]));
+    if (own) throw new PackdeckError(`${couldNotOpen(own)}, so it opened no window there.${own.emptied ? " Once its files are back, open it again. If you emptied it yourself, put any file in it first." : ""}`);
+    // Beside another agent's folder it goes on as a switch does: the plugin both load keeps what was found there before.
+    return leavingOut([...agents, ...subagents], () => profileWindow(options.home, options, { name, agent, cwd, write }));
   };
   const resolveTerminalLaunchTarget = (
     target: TerminalTestTarget,
