@@ -12,7 +12,7 @@ import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
 import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
-import { chooseFilter, confirmProfileImpact, fixtures, markProfileConfirmed, panel, panelWindow, root, setup, tick, type Answer, waitForResults, openAgentSwitches, profileSwitch, openProfile, profileTitle, chooseMenu, reloadSteps, nameProfile } from './panel-setup.ts';
+import { chooseFilter, confirmProfileImpact, confirmRestore, restoreButton, fixtures, markProfileConfirmed, panel, panelWindow, root, setup, tick, type Answer, waitForResults, openAgentSwitches, profileSwitch, openProfile, profileTitle, chooseMenu, reloadSteps, nameProfile } from './panel-setup.ts';
 
 const GROK = agentName('grok');
 
@@ -213,7 +213,7 @@ test('restore shows the reload guidance', async t => {
   const steps = () => reloadSteps(doc);
   const done = async () => { await steps(); button('Done').click(); };
   const restore = async () => {
-    nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
+    nav('settings'); button('Restore settings').click(); await confirmRestore(doc);
   };
   const switchForClaude = async () => {
     const { find } = await openAgentSwitches(doc, doc.querySelector('.skill-card[data-skill-key="installed:claude:ub-mode"]')!);
@@ -256,26 +256,29 @@ test('restore shows the reload guidance', async t => {
   assert.deepEqual(await steps(), [], 'an empty restore adds no steps');
 });
 
+// Intent: the person reads what Restore does to quarantined folders, hooks, tool servers and their approvals before pressing it.
 test('restore explains what happens to quarantined folders, hooks, tool servers and their approvals', async t => {
-  const { doc, nav } = await setup(t);
+  const { doc, nav, button, until } = await setup(t);
   nav('settings');
-  const text = doc.body.textContent ?? '';
-  assert.ok(text.includes('return quarantined folders'), text);
+  button('Restore settings').click();
+  await until('the Restore window opens', () => restoreButton(doc));
+  const text = doc.querySelector('[role="dialog"]')!.textContent ?? '';
+  assert.ok(text.includes('returns quarantined folders'), text);
   assert.ok(text.includes('removes hooks and tool servers from generated plugins and clears their approvals'), text);
   assert.ok(text.includes('Your library stays intact'), text);
 });
 
 test('Restore confirmation distinguishes agent settings switches from saved copy choices', async t => {
-  const { doc, nav, button } = await setup(t);
+  const { doc, nav, button, until } = await setup(t);
   nav('settings');
   button('Restore settings').click();
-  const confirmation = button('Confirm restore').closest('[data-slot=card]');
-  assert.ok(confirmation);
+  await until('the Restore window opens', () => restoreButton(doc));
+  const confirmation = doc.querySelector('[role="dialog"]')!;
   const shown = confirmation.textContent ?? '';
   assert.match(shown, /releases skill switches that changed agent settings/);
   assert.match(shown, /keeps the local enablement choices for saved Create copies/);
   [...confirmation.querySelectorAll('button')].find((choice) => choice.textContent === 'Cancel')!.click();
-  assert.equal([...doc.querySelectorAll('button')].some((choice) => choice.textContent === 'Confirm restore'), false);
+  await until('the Restore window closes', () => !doc.querySelector('[role="dialog"]'));
   assert.ok(button('Restore settings'));
 });
 
@@ -2535,10 +2538,11 @@ test('Settings switched off keeps Restore reachable, and the header names the vi
   await nav('plugins');
   await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="core:journal"]'));
   button('Restore settings').click();
-  await until('the confirmation is offered', () => [...doc.querySelectorAll('button')].some(node => node.textContent === 'Confirm restore'));
-  assert.equal(doc.querySelector('#top h1')!.textContent, 'Settings');
+  await until('the Restore window lists what it will do', () => restoreButton(doc)?.disabled === false);
+  assert.equal(doc.querySelector('#top h1')!.textContent, 'Plugins', 'Restore opens over the screen it was asked from');
   button('Cancel').click();
-  await until('Plugins is back', () => doc.querySelector('[data-plugin="core:journal"]'));
+  await until('the Restore window closes', () => !doc.querySelector('[role="dialog"]'));
+  assert.ok(doc.querySelector('[data-plugin="core:journal"]'));
   assert.equal(doc.querySelector('#top h1')!.textContent, 'Plugins');
 });
 

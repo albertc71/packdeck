@@ -68,6 +68,11 @@ function forget(home: string, id: string) {
   } catch (cause) { failedWithdrawal(home, cause); }
 }
 
+// Whether withdrawViews has a yes to take back.
+export function viewsAllowed(home: string): boolean {
+  try { return fs.readdirSync(permits(path.resolve(home))).length > 0; } catch { return false; }
+}
+
 // Called with the library lock held, before recovery reads any saved settings.
 export function withdrawViews(home: string) {
   home = path.resolve(home);

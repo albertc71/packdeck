@@ -45,6 +45,7 @@ packdeck add <github-link-or-folder>        # adds a pack of skills and prints i
 packdeck profile create <profile>
 packdeck profile add <profile> --pack <id>
 packdeck on <profile>                       # switches the profile's skills on
+packdeck restore --dry-run                  # lists what restore would do, and changes nothing
 packdeck restore                            # restores agent settings; reports entries it could not verify
 ```
 
@@ -335,6 +336,10 @@ If Packdeck stops or an agent's folder loses its files during a switch, a hidden
 
 `packdeck restore` puts your agents' settings back. It starts by withdrawing every [local code plugin](docs/plugins.md#local-code-plugins) permission. If that fails, it still tries to repair your settings and reports the failure.
 
+Before anything changes, you can see what it would do. **Restore agent settings** in the desktop app, and `packdeck restore --dry-run`, list your profiles it turns off, the folders and files it puts back, the settings entries it removes or puts back, the hooks and tool servers it removes, the generated plugins of deleted or renamed profiles it takes away, and what it leaves as it is, with the reason. Agent copies that still hold a hook or tool server are named only after Restore runs. Listing changes nothing. The window's **Restore** button, and `packdeck restore --hash <sha256>` with the value `--dry-run` showed, restore only while that list still holds. Otherwise Restore puts nothing back and says the list has changed, naming anything it had already done: taking back your permission for local code views, or finishing an interrupted plugin write. `--json` gives the list and its hash as data.
+
+The list is made by running Restore's own steps without their writes, so it can name only what Packdeck can read at that moment. An edit that lands while Restore is already writing is not caught by the list; Restore still rereads each settings file just before it writes it.
+
 In your settings files, it:
 
 - puts Packdeck's entries back, and reports any Codex skill entries it could not verify and left in place for a later retry
@@ -556,7 +561,7 @@ packdeck plugins undo
 packdeck parts [<profile>]
 packdeck parts allow <part-id>
 packdeck parts deny <part-id>
-packdeck restore
+packdeck restore [--dry-run | --hash <sha256>]
 ```
 
 Only the Linux x64 desktop app can approve code for [local code plugins](docs/plugins.md#local-code-plugins): views, skill switches, AI routes and link source parsers written in WebAssembly. The command line can inspect, pause, resume or revoke them, and can use an approved route or parser.
@@ -610,7 +615,7 @@ When you give several names, or one name with `--harness all`, the command also 
 
 When `packdeck skill on|off` has no named agent (for one skill, several skills, or with `--harness all`) and only some agents can switch a skill, the command switches it for those, names each agent that was not switched and gives the reason. Switching one such skill on or off by itself in the desktop app shows the same notice.
 
-If you give any command a flag it does not know, an extra word it would not use, or a flag without its value, it stops, names it and changes nothing. So `packdeck skill off tidy --agent codex`, `packdeck on work drafts` and `packdeck restore --dry-run` are refused. Only `packdeck use` and `packdeck hooks test` take `--dry-run`. A flag that takes one value can be given once, and one that does nothing without another, such as `--preview-hash` without `--launch`, is refused too.
+If you give any command a flag it does not know, an extra word it would not use, or a flag without its value, it stops, names it and changes nothing. So `packdeck skill off tidy --agent codex`, `packdeck on work drafts` and `packdeck restore now` are refused. Only `packdeck use`, `packdeck restore` and `packdeck hooks test` take `--dry-run`. A flag that takes one value can be given once, and one that does nothing without another, such as `--preview-hash` without `--launch`, is refused too.
 
 You can put `--json` anywhere on the line except right after a flag that takes a value. There it counts as that flag's value: `--text`, `--prompt` and `--stdin` keep it as your text, and every other flag refuses it.
 

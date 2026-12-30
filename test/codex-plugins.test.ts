@@ -8,6 +8,7 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { CommandStillRunning, loadState } from "../src/store.ts";
 import type { CommandResult } from "../src/types.ts";
+import { codexStandIn } from "./codex-stand-in.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url));
@@ -32,13 +33,7 @@ function withEngine(t: TestContext, codex?: (args: string[]) => CommandResult, p
         commands.push(args);
         const result = codex?.(args);
         if (result) return result;
-        // Codex copies the plugin Packdeck offers into its cache whole, as Codex 0.173 does, before the install ends,
-        // and its removal deletes the plugin's cached folder.
-        const slug = args[2].split("@")[0];
-        const cached = path.join(homes.codex, "plugins", "cache", "packdeck", slug);
-        if (args[1] === "add") fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", slug), path.join(cached, "0.0.0"), { recursive: true });
-        if (args[1] === "remove") fs.rmSync(cached, { recursive: true, force: true });
-        return { code: 0, stdout: "", stderr: "" };
+        return codexStandIn(homes, args);
       },
     },
   });

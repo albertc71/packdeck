@@ -2236,19 +2236,24 @@ export function grokTomlHookNames(layout: TomlHookLayout, prefix: string): Map<n
   return out;
 }
 
-export function readGrokDisabledHooksState(grokHome: string, within?: string): { names: Set<string>; unreadable?: string } {
-  const file = path.join(grokHome, "disabled-hooks");
+export function readGrokDisabledHooksState(grokHome: string, within?: string, simulated?: string | null): { names: Set<string>; unreadable?: string } {
   const names = new Set<string>();
-  try {
-    const stat = lstatOrAbsent(file, within);
-    if (!stat) return { names };
-    if (!stat.isFile()) return { names, unreadable: "not a plain file" };
-    for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+  const addLines = (text: string) => {
+    for (const raw of text.split(/\r?\n/)) {
       const trimmed = raw.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
       names.add(trimmed);
     }
     return { names };
+  };
+  if (simulated === null) return { names };
+  if (simulated !== undefined) return addLines(simulated);
+  const file = path.join(grokHome, "disabled-hooks");
+  try {
+    const stat = lstatOrAbsent(file, within);
+    if (!stat) return { names };
+    if (!stat.isFile()) return { names, unreadable: "not a plain file" };
+    return addLines(fs.readFileSync(file, "utf8"));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     return { names, unreadable: code ?? (error instanceof Error ? error.message : String(error)) };

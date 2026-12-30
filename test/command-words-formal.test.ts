@@ -18,7 +18,7 @@ const MEMBER = "--pack= --skill= --hook= --agent= --mcp= --command=";
 // What README.md gives each command, and --preset, another name for --event: how many words it reads, then its flags, with
 // = after one that takes a value.
 const FORMS: Record<string, [number, string?]> = {
-  add: [1, "--skills="], update: [1], remove: [1], list: [0], scan: [0], status: [0], fingerprint: [0], routes: [0], harnesses: [0], restore: [0],
+  add: [1, "--skills="], update: [1], remove: [1], list: [0], scan: [0], status: [0], fingerprint: [0], routes: [0], harnesses: [0], restore: [0, "--dry-run --hash="],
   "native-plugins": [0], instructions: [0], on: [1], off: [1], "pack on": [1], "pack off": [1],
   "profile create": [1], "profile add": [1, MEMBER], "profile remove": [1, MEMBER], "profile export": [0, "--profile= --out="], "profile import": [1, "--preview --apply --mode= --digest= --use="],
   bind: [2], "bind list": [0], "bind add": [2], "bind resolve": [1], "bind remove": [1],
@@ -118,7 +118,7 @@ test("a line that names two things where the command reads one stops before it s
     ["remove team-pack --dry-run", "remove does not take --dry-run; its only flag is --json"],
     ["--dry-run remove team-pack", "packdeck does not take --dry-run before a command; commands: plugins, add,"],
     ["on work drafts", "on does not take drafts; it takes only <profile>"],
-    ["restore now", "restore does not take now; its only flag is --json"],
+    ["restore now", "restore does not take now; use --dry-run or --hash"],
     ["profile creat plans", "profile does not take creat; use profile create, profile add, profile remove, profile export or profile import"],
     ["profile remove work --pack team-pack --skil alpha", "profile remove does not take --skil; use --pack, --skill,"],
     ["profile add drafts --pack team-pack --pack other-pack", "--pack is given more than once"],

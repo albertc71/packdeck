@@ -127,7 +127,7 @@ export function PanelSidebar() {
                 aria-label={agentsLabel}
                 tooltip={agentsLabel}
                 className={`h-auto min-h-9 gap-1.5 rounded-[9px] px-2.5 text-[13px] group-data-[collapsible=icon]:h-auto! group-data-[collapsible=icon]:w-full! group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:py-2!${leftOut.length ? " flex-wrap" : ""}`}
-                onClick={() => set({ view: "settings", reader: null, confirmPack: "", confirmRestore: false, focusConnections: false, focusAgents: true })}
+                onClick={() => set({ view: "settings", reader: null, confirmPack: "", focusConnections: false, focusAgents: true })}
               >
                 {here.slice(0, 4).map((agent) => <HarnessIcon key={agent.id} harness={agent.id} className="size-[18px]!" />)}
                 {here.length ? <span className={`ml-0.5 ${words}`}>{here.length} ready{leftOut.length ? "," : ""}</span> : null}

@@ -74,6 +74,7 @@ import type {
   StashedHookEntry,
   StateFile,
 } from "./types.ts";
+import type { RestoreRun } from "./restore-plan.ts";
 
 function harnessReloadLine(harness: HarnessId): string | null {
   const spec = HARNESSES.find((item) => item.id === harness);
@@ -936,6 +937,7 @@ function assertGrokDisabledHooksUnshifted(
   beforeText: string | null,
   afterText: string | null,
   enabled: boolean,
+  run?: RestoreRun,
 ): void {
   if (!homes) return;
   const ext = path.extname(sourceFile).toLowerCase();
@@ -955,7 +957,10 @@ function assertGrokDisabledHooksUnshifted(
   }
   if (!target) return;
   const disabledFile = path.join(homes.grok, "disabled-hooks");
-  const disabledState = readGrokDisabledHooksState(homes.grok, homes.userHome);
+  const disabledHeld = run?.dry ? run.held(disabledFile) : undefined;
+  const disabledState = disabledHeld === undefined
+    ? readGrokDisabledHooksState(homes.grok, homes.userHome)
+    : readGrokDisabledHooksState(homes.grok, homes.userHome, run!.exists(disabledFile) ? disabledHeld : null);
   if (disabledState.unreadable) {
     throw new PackdeckError(`${disabledFile} could not be read (${disabledState.unreadable}), so Packdeck cannot check whether editing ${sourceFile} would shift a disabled hook`);
   }
@@ -1051,15 +1056,21 @@ export function unstashInlineHook(
   allowRoots: string[],
   beforeWrite?: (file: string) => void,
   homes?: Homes,
+  run?: RestoreRun,
 ): StashedHookEntry {
   const entry = loadStashedHooks(home).find((item) => item.id === id);
   if (!entry) throw new PackdeckError(`no stashed hook found for ${id}`);
 
   refuseLeftOut(entry.sourceFile);
   const place = settingsPlace(entry.sourceFile, allowRoots);
-  const currentText = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
+  const existed = run?.exists(place) ?? fs.existsSync(place);
+  const currentText = existed ? run?.held(place) ?? fs.readFileSync(place, "utf8") : null;
   const nextText = putHookBack(entry, currentText);
-  assertGrokDisabledHooksUnshifted(homes, entry.sourceFile, currentText, nextText, true);
+  assertGrokDisabledHooksUnshifted(homes, entry.sourceFile, currentText, nextText, true, run);
+  if (run?.dry) {
+    run.leftOut(place, nextText);
+    return entry;
+  }
   writeStashSwitch(home, { sourceFile: entry.sourceFile, place, text: [currentText, nextText], entries: [entry], enabled: true }, allowRoots, beforeWrite);
   return entry;
 }
@@ -1069,6 +1080,7 @@ export function restoreAllStashedHooks(
   homes: Homes,
   allowRoots: string[],
   beforeWrite?: (file: string) => void,
+  run?: RestoreRun,
 ): { restored: number; effects: string[]; notices: string[] } {
   const entries = loadStashedHooks(home);
   if (entries.length === 0) return { restored: 0, effects: [], notices: [] };
@@ -1078,8 +1090,11 @@ export function restoreAllStashedHooks(
   const touchedHarnesses = new Set<HarnessId>();
   // Restore LIFO so sequential stashes on the same file hit the exact byte-for-byte fast path.
   for (const entry of [...entries].reverse()) {
+    const name = `hook ${entry.hookSnapshot.name}`;
     try {
-      unstashInlineHook(home, entry.id, allowRoots, beforeWrite, homes);
+      unstashInlineHook(home, entry.id, allowRoots, beforeWrite, homes, run);
+      run?.note("returned", name, entry.sourceFile);
+      run?.dropRecord(entry.sourceFile);
       restored += 1;
       changedFiles.push(entry.sourceFile);
       for (const h of entry.harnesses?.length ? entry.harnesses : [entry.harness]) {
@@ -1088,6 +1103,7 @@ export function restoreAllStashedHooks(
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       notices.push(`Packdeck could not restore stashed hook ${entry.hookSnapshot.name} in ${entry.sourceFile}: ${msg}`);
+      run?.note("kept", name, entry.sourceFile, msg);
     }
   }
   const effects = [

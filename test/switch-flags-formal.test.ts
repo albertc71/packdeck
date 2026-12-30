@@ -1,7 +1,7 @@
 // Intent: a report that packdeck pack, hooks, agents, mcp, commands, on, off, profile add and restore passed over a flag
 // they did not know, exited 0 and did more than was asked: --agent codex switched an item for every agent, a mistyped
-// --skill added the whole pack, and restore --dry-run restored. Such a flag must stop the command, be named and change
-// nothing, and the flags README.md lists must still do what they say.
+// --skill added the whole pack, and restore --dry-run restored before restore took that flag. Such a flag must stop the
+// command, be named and change nothing, and the flags README.md lists must still do what they say.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -59,7 +59,7 @@ const FORMS: Record<string, string[]> = {
   "hooks off": ["--harness"], "agents off": ["--harness"], "mcp off": ["--harness"], "commands off": [], "pack off": [], off: [],
   "hooks read": [], "agents read": [], "mcp read": [], "commands read": [],
   "profile add": ["--pack", "--skill", "--hook", "--agent", "--mcp", "--command", "--kind", "--member"],
-  restore: [], pack: [],
+  restore: ["--dry-run", "--hash"], pack: [],
 };
 const UNKNOWN = ["--dry-run", "--help", "-harness", "--harness=codex"];
 
@@ -80,7 +80,8 @@ test("the switch commands refuse a flag they do not know wherever it stands, nam
   for (const [form, flags] of Object.entries(FORMS)) {
     const [command] = form.split(" ");
     const known = [items[command], "codex", ...flags];
-    const words = [...known, ...UNKNOWN];
+    const unknownWords = UNKNOWN.filter((word) => !flags.includes(word));
+    const words = [...known, ...unknownWords];
     // hooks <word> and pack <word> ask for an action of that name, so after either alone the first word is a flag.
     const alone = form in LISTS || form === "pack";
     let lines: string[][] = [[]];
@@ -88,7 +89,7 @@ test("the switch commands refuse a flag they do not know wherever it stands, nam
       lines = lines.flatMap((line) => words.slice(alone && length === 1 ? 2 : 0).map((word) => [...line, word]));
       expected += (words.length - (alone ? 2 : 0)) * words.length ** (length - 1) - (known.length - (alone ? 2 : 0)) * known.length ** (length - 1);
       for (const line of lines) {
-        const unknown = line.find((word) => UNKNOWN.includes(word));
+        const unknown = line.find((word) => unknownWords.includes(word));
         if (!unknown) continue;
         const result = await packdeck(...form.split(" "), ...line);
         const said = `packdeck ${form} ${line.join(" ")}`;
@@ -118,7 +119,8 @@ test("a switch command refuses an unknown flag, or one without its value, before
     ["off work --dry-run", "off does not take --dry-run; its only flag is --json"],
     ["off work --anyway", "off does not take --anyway; its only flag is --json"],
     ["profile add work --pack team-pack --skil alpha", "profile add does not take --skil; use --pack, --skill, --hook, --agent, --mcp, --command, --kind or --member"],
-    ["restore --dry-run", "restore does not take --dry-run; its only flag is --json"],
+    ["restore --dry-runs", "restore does not take --dry-runs; use --dry-run or --hash"],
+    ["restore --hash", "--hash needs a value"],
     ["hooks off some-hook --harness", "--harness needs a value"],
     ["agents off reviewer --harness ", "--harness needs a value"],
     ["profile add work --pack team-pack --skill", "--skill needs a value"],
