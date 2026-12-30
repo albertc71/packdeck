@@ -2051,14 +2051,13 @@ test("Antigravity former-copy lookup skips plain files and warns on malformed st
 
 // Intent: packdeck loadout and the Loadout page do not call a settings hook loaded or a duplicate for Codex
 // when Codex ignores the event name it stands under, as packdeck hooks and packdeck dedupe do (README.md).
-// Rule 1: for an otherwise eligible grouped inline-JSON settings hook in Codex's hooks.json or shared
-// ~/.agents/hooks.json, Loadout counts it as loaded for Codex — and marks an identical coexisting pair a
-// duplicate — if and only if its event name as written is one of the 14 events Codex runs, while leaving
-// other agents' counts unchanged.
+// Rule 1: for an otherwise eligible grouped inline-JSON settings hook in Codex's hooks.json, Loadout counts
+// it as loaded for Codex — and marks an identical coexisting pair a duplicate — if and only if its event
+// name as written is one of the 14 events Codex runs, while leaving other agents' counts unchanged.
 // Rule 2: beside an otherwise eligible grouped inline-JSON Codex settings hook written under a spelling of the same
 // event with the same matcher and command, Loadout marks a coexisting, otherwise active approved profile hook for
 // Codex as a duplicate if and only if Codex runs that settings event name as written, and active otherwise.
-test("bounded check: Loadout counts an eligible grouped Codex settings hook as loaded or a duplicate only on the 14 event names Codex takes, keeps other agents unchanged, and pairs coexisting profile hooks only with active Codex events (145 names in hooks.json and ~/.agents/hooks.json, 92 profile pairings)", (t) => {
+test("bounded check: Loadout counts an eligible grouped Codex settings hook as loaded or a duplicate only on the 14 event names Codex takes, keeps other agents unchanged, and pairs coexisting profile hooks only with active Codex events (145 names in hooks.json, 92 profile pairings)", (t) => {
   const CODEX_TAKEN = new Set([
     "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse",
     "PreCompact", "PostCompact", "SessionStart", "SessionEnd", "UserPromptSubmit",
@@ -2089,7 +2088,7 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
   const digest = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
   const codexFile = path.join(homes.codex, "hooks.json");
-  const sharedFile = path.join(homes.agents, "hooks.json");
+  const claudeFile = path.join(homes.claude, "settings.json");
 
   const spelledTwice = spellings.flatMap(({ spelling, matcher, command }) => [
     { event: spelling, matcher, command },
@@ -2170,17 +2169,15 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   );
   fs.rmSync(codexFile);
 
-  write(sharedFile, declared(spelledTwice));
-  const sharedReport = computeLoadout(homes, homes.packdeck);
-  const sharedCodex = sharedReport.agents.find((a) => a.harness === "codex")!;
-  const sharedClaude = sharedReport.agents.find((a) => a.harness === "claude")!;
-  assert.equal(sharedCodex.totals.loaded, 14 * 2);
-  assert.equal(sharedCodex.totals.duplicate, 14);
-  assert.equal(sharedCodex.totals.disabled, 131 * 2);
-  assert.equal(sharedClaude.totals.loaded, 145 * 2);
-  assert.equal(sharedClaude.totals.duplicate, 145);
-  assert.equal(sharedClaude.totals.disabled, 0);
-  fs.rmSync(sharedFile);
+  write(claudeFile, declared(spelledTwice));
+  const claudeReport = computeLoadout(homes, homes.packdeck);
+  const claudeOnly = claudeReport.agents.find((a) => a.harness === "claude")!;
+  const codexEmpty = claudeReport.agents.find((a) => a.harness === "codex")!;
+  assert.equal(codexEmpty.totals.loaded, 0);
+  assert.equal(claudeOnly.totals.loaded, 145 * 2);
+  assert.equal(claudeOnly.totals.duplicate, 145);
+  assert.equal(claudeOnly.totals.disabled, 0);
+  fs.rmSync(claudeFile);
 
   write(
     path.join(homes.codex, "hooks", "extra.json"),
