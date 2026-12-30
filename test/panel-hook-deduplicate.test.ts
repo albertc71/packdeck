@@ -372,20 +372,24 @@ test("Deduplicate follows whether the next plugin keeps an approved skill hook",
 });
 
 // The Inspector must recognize the same pack-file argument from the library and from settings naming its published path.
-for (const program of ["echo", 'node "${CLAUDE_PLUGIN_ROOT}/run.mjs"']) test(`Deduplicate follows a pack file passed to a program when Claude Code keeps or displaces its skill (${program})`, (t) => {
+for (const form of ["echo", "script", "renamed script", "script in a $& folder"]) test(`Deduplicate follows a pack file passed to a program when Claude Code keeps or displaces its skill (${form})`, (t) => {
   const root = scratchFolder(t, "pd-argument-");
-  const homes = defaultHomes(path.join(root, "First Last"));
+  const homes = defaultHomes(path.join(root, form === "script in a $& folder" ? "First $& Last" : "First Last"));
   fs.mkdirSync(homes.claude, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   const pack = path.join(root, "release");
-  const group = (matcher?: string) => ({ matcher, hooks: [{ type: "command", command: `${program} "\${CLAUDE_PLUGIN_ROOT}/check.mjs" "release check"` }] });
+  const group = (script: string, matcher?: string) => {
+    const program = form === "echo" ? "echo" : `node "\${CLAUDE_PLUGIN_ROOT}/${script}"`;
+    return { matcher, hooks: [{ type: "command", command: `${program} "\${CLAUDE_PLUGIN_ROOT}/check.mjs" "release check"` }] };
+  };
   writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "release", version: "1.0.0" });
   fs.writeFileSync(path.join(pack, "check.mjs"), "#!/usr/bin/env node\nprocess.exit(0);\n");
-  if (program !== "echo") fs.writeFileSync(path.join(pack, "run.mjs"), "console.log(process.argv[2]);\n");
-  writeJson(path.join(pack, "hooks/hooks.json"), { hooks: { PreToolUse: [group()] } });
+  if (form !== "echo") fs.writeFileSync(path.join(pack, "run.mjs"), "console.log(process.argv[2]);\n");
+  if (form === "renamed script") fs.copyFileSync(path.join(pack, "run.mjs"), path.join(pack, "twin.mjs"));
+  writeJson(path.join(pack, "hooks/hooks.json"), { hooks: { PreToolUse: [group("run.mjs")] } });
   const ship = path.join(pack, "skills/ship");
   fs.mkdirSync(ship, { recursive: true });
-  const hooks = { PreToolUse: [group("*")] };
+  const hooks = { PreToolUse: [group(form === "renamed script" ? "twin.mjs" : "run.mjs", "*")] };
   fs.writeFileSync(path.join(ship, "SKILL.md"), `---\nname: ship\ndescription: Ships a release.\nhooks: ${JSON.stringify(hooks)}\n---\nShip it.\n`);
   const { id } = engine.add(pack);
   for (const part of engine.hooks({ sourceKind: "library" })) engine.allowPart(part.id, part.approvalHash!);

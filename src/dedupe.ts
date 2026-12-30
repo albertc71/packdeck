@@ -1827,7 +1827,7 @@ function canStart(file: string): boolean {
 
 // Packdeck pins the program a plugin's script starts through, even one outside the list of known interpreters. Only where
 // the script's first line agrees with that program does a direct start of the script run the same.
-function firstLineGives(program: string, bytes: Buffer | undefined): boolean {
+export function firstLineGives(program: string, bytes: Buffer | undefined): boolean {
   const name = firstLineProgram(bytes);
   return name !== null && (name === path.basename(program) || (path.isAbsolute(name) && normalizeProgramPath(name) === normalizeProgramPath(program)));
 }

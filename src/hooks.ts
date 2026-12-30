@@ -29,10 +29,12 @@ import {
   comparableHookIdentity,
   comparableMatcher,
   enabledAntigravityGroup,
+  firstLineGives,
   grokJsonHookNames,
   grokPolicyFiles,
   grokTomlHookNames,
   hookClashName,
+  isInterpreterName,
   loadedPlugins,
   normalizeHookEvent,
   pluginHooks,
@@ -4636,16 +4638,14 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     if (!part?.launch || !row.command?.includes(ROOT_WORD)) return false;
     const expand = (word: string) => word.replaceAll(ROOT_WORD, () => copy.folder);
     const event = row.rawEvent ?? row.event, target = expand(row.command);
-    const words = comparableHookIdentity(event, row.matcher, row.kind, target).sha256;
-    if (copy.identity.sha256 === words) return true;
-    // A failed update can leave different script bytes at the same path. Matching words alone are not enough
-    // when the script itself receives a pack file: compare its approved bytes with the arguments as published.
-    if (copy.identity.asWritten !== words) return false;
     const at = part.entryPoints.length ? 0 : 1;
     const script = part.launch[at];
-    if (!script?.startsWith(`${ROOT_WORD}/`)) return false;
-    const bytes = part.support.get(script.slice(ROOT_WORD.length + 1));
-    if (!bytes) return false;
+    const bytes = script?.startsWith(`${ROOT_WORD}/`) ? part.support.get(script.slice(ROOT_WORD.length + 1)) : undefined;
+    const runsScript = at === 0 || isInterpreterName(part.launch[0]) ||
+      (process.platform !== "win32" && part.program && firstLineGives(part.program, bytes));
+    if (!bytes || !runsScript) return copy.identity.sha256 === comparableHookIdentity(event, row.matcher, row.kind, target).sha256;
+    // A script can change at the same path after a failed update or stay identical under a new name.
+    // Its bytes and published arguments decide, independently of the spelling of the command.
     const argv = qualifyPackHookWords(part.launch.slice(at + 1), part.alias).map(expand);
     return copy.identity.sha256 === comparableHookIdentity(event, row.matcher, row.kind, target, null, bytes, "", argv).sha256;
   };
