@@ -332,6 +332,7 @@ export interface AtomicWriteSettingsOptions {
   restoreAccess?: SettingsAccess;
   expectedAccess?: SettingsAccess;
   expected?: string;
+  owner?: string;
 }
 
 // Publishes an agent settings file atomically while verifying private staging access before bytes land and keeping
@@ -418,6 +419,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       stage: stage?.stage,
       confirmStaging,
       ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}),
+      ...(options.owner ? { owner: options.owner } : {}),
     });
     stage?.finish();
     options.onPublishedStat?.(stagedStat);
@@ -426,7 +428,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
 }
 
 // Undo can park a file for durable rollback; Restore needs the same access record for its in-memory rollback.
-export function atomicRemoveSettings(file: string, options: { confirm: () => void; expected?: string }): SettingsAccess {
+export function atomicRemoveSettings(file: string, options: { confirm: () => void; expected?: string; owner?: string }): SettingsAccess {
   const inPluginWrite = pluginWriteActive();
   if (inPluginWrite) checkWriteRoute(file);
   options.confirm();
@@ -447,6 +449,7 @@ export function atomicRemoveSettings(file: string, options: { confirm: () => voi
       ...(options.expected !== undefined ? { expected: options.expected } : {}),
       confirm: finalRemoveGuard,
       settingsAccess: access,
+      ...(options.owner ? { owner: options.owner } : {}),
     });
   } else {
     finalRemoveGuard();

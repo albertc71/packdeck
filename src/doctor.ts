@@ -7,6 +7,7 @@ import { AGENT_ROOTS } from "./dedupe.ts";
 import { HARNESSES, harnessReports } from "./harnesses.ts";
 import { readRawInstalledMcpEntries, type RawMcpEntry } from "./mcp.ts";
 import { installedCommandRoots, resolveHarnessHomes } from "./paths.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import type { HarnessId, Homes, McpDriftRecord, SkillDriftRecord, SkillRoot, SnapshotDrift } from "./types.ts";
 
 export type DoctorKind = "secret" | "broken-link" | "drift" | "overlap" | "yaml" | "tool-name" | "unreadable" | "limit";
@@ -492,7 +493,7 @@ function scanFolders(homes: Homes): Scan {
     }
     try {
       if (!fs.statSync(start).isDirectory()) return;
-      real = fs.realpathSync(start);
+      real = resolveLinks(start);
     } catch (error) {
       if (stat.isSymbolicLink()) broken(start, path.resolve(start), error);
       else if (!gone(error)) unreadable(start, path.resolve(start));
@@ -522,9 +523,9 @@ function scanFolders(homes: Homes): Scan {
         } else if (entry.isSymbolicLink()) {
           try {
             const target = fs.statSync(full);
-            if (target.isDirectory()) visit(full, fs.realpathSync(full));
+            if (target.isDirectory()) visit(full, resolveLinks(full));
             else if (root && target.isFile() && entry.name === "SKILL.md") readSkill(full, folderReal, root);
-            else if (readers && target.isFile() && isMarkdown(entry.name)) readText(full, fs.realpathSync(full), readers);
+            else if (readers && target.isFile() && isMarkdown(entry.name)) readText(full, resolveLinks(full), readers);
           } catch (error) {
             broken(full, key, error);
           }

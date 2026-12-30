@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES, type FrontMatter } from "./front-matter.ts";
 import { parkedNames } from "./plugin-writes.ts";
+import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { DISK, type FolderView } from "./returned-skills.ts";
 import type { HarnessId, QuarantineEntry, SkillRecord, UnopenedFolder } from "./types.ts";
 
@@ -269,38 +270,54 @@ export function isDeletedSkill(skill: SkillRecord, error: unknown): boolean {
 export function linksBefore(switchedOff: readonly QuarantineEntry[]): (file: string) => string {
   // Longest original path first so a link targeting a nested skill maps to that skill rather than its outer folder.
   const folders = switchedOff
-    .map((entry) => ({ before: path.resolve(entry.originalPath), now: path.resolve(entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath), linked: entry.isSymlink }))
+    .map((entry) => ({ before: path.resolve(entry.originalPath), now: entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : path.resolve(entry.quarantinePath), linked: entry.isSymlink }))
     .sort((a, b) => b.before.length - a.before.length);
   const inside = (place: string, folder: string) => place.startsWith(folder + path.sep);
-  const movedWith = (place: string) => folders.find((folder) => !folder.linked && inside(place, folder.now));
+  const movedWith = (place: string) => folders.find((folder) => !folder.linked && (place === folder.now || inside(place, folder.now)));
   return (file) => {
-    let target = file;
     // Links can lead in a circle, so no more are followed than Linux itself follows.
-    for (let links = 0; links < 40; links++) {
-      const within = movedWith(target);
-      const parts = within ? path.relative(within.now, target).split(path.sep) : [];
-      let link = parts.map((_, index) => path.join(within!.now, ...parts.slice(0, index + 1))).find(isLink);
-      const from = within && link ? within.before + link.slice(within.now.length) : undefined;
-      if (!link) {
-        if (lookAt(target, fs.statSync) !== "missing") break;
-        // The deepest part that is there: a link that leads nowhere, or else the folder that lacks the file.
-        let there = target;
-        while (lookAt(there, fs.lstatSync) === "missing" && there !== path.dirname(there)) there = path.dirname(there);
-        // A skill switched on again can stand inside a folder that is still away. A link there is followed from where it
-        // is, since only what is missing there went with the folder.
-        const into = folders.find((folder) => target === folder.before || inside(target, folder.before));
-        if (into && !(inside(there, into.before) && isLink(there))) {
-          target = into.now + target.slice(into.before.length);
-          continue;
+    let left = 40;
+    const follow = (place: string): string => {
+      let target = place;
+      // Only a path the system cannot step back on keeps its .. here, and it leads no further.
+      while (left > 0 && !stepsBack(target)) {
+        const within = movedWith(target);
+        const parts = within ? path.relative(within.now, target).split(path.sep) : [];
+        let link = parts.map((_, index) => path.join(within!.now, ...parts.slice(0, index + 1))).find(isLink);
+        const from = within && link ? within.before + link.slice(within.now.length) : undefined;
+        if (!link) {
+          if (lookAt(target, fs.statSync) !== "missing") break;
+          // The deepest part that is there: a link that leads nowhere, or else the folder that lacks the file.
+          let there = target;
+          while (lookAt(there, fs.lstatSync) === "missing" && there !== path.dirname(there)) there = path.dirname(there);
+          // A skill switched on again can stand inside a folder that is still away. A link there is followed from where it
+          // is, since only what is missing there went with the folder.
+          const into = folders.find((folder) => target === folder.before || inside(target, folder.before));
+          if (into && !(inside(there, into.before) && isLink(there))) {
+            left--;
+            target = spellOut(path.dirname(into.before), into.now + target.slice(into.before.length), behind);
+            continue;
+          }
+          if (!isLink(there)) break;
+          link = there;
         }
-        if (!isLink(there)) break;
-        link = there;
+        left--;
+        // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
+        const start = from ? path.dirname(from) : resolveLinks(path.dirname(link));
+        target = spellOut(start, [fs.readlinkSync(link), path.relative(link, target)].join(path.sep), behind);
       }
-      // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
-      const start = from ? path.dirname(from) : fs.realpathSync(path.dirname(link));
-      target = path.resolve(start, fs.readlinkSync(link), path.relative(link, target));
-    }
-    return target;
+      return target;
+    };
+    // The folder a .. stepped back from, by its old place: what is above a folder in quarantine was never above the skill.
+    const behind = (place: string): string | undefined => {
+      const led = follow(place);
+      const info = lookAt(led, fs.statSync);
+      if (typeof info === "string" || !info.isDirectory()) return undefined;
+      const within = movedWith(led);
+      if (within) return within.before + led.slice(within.now.length);
+      return isLink(led) ? resolveLinks(led) : led;
+    };
+    return follow(spellOut(path.sep, file, behind));
   };
 }
 
