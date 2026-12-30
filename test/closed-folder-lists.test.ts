@@ -280,13 +280,14 @@ async function checkListsAndReads(
   }
 }
 
-// Bounded check of one rule on the real CLI: whichever agent folders cannot be opened (singletons across all 15 built-in
-// folders, nested parent-child pairs, multi-agent pairs, all 15 at once, all 11 outer folders linked into a closed folder,
-// and an added manifest agent folder), packdeck hooks list, mcp list, agents list, commands list, parts, harnesses,
-// installed and scan exit 0, match the desktop snapshot's items and harnesses in both JSON and plain output (never showing
-// a closed agent as loading shared items), keep --json stdout valid JSON, never print "No ... found." while a folder is
-// left out, name only the outermost closed folders once on stderr, and change no agent files; hooks read, agents read and
-// hooks test --list-cases also keep working outside them and name omitted folders on stderr for both readable and hidden IDs.
+// Bounded check on the real CLI across 36 closed agent-folder layouts (all open, all 15 built-in folders, 3 nested
+// parent-child pairs, 4 multi-agent pairs, all 15 closed, all 11 outer folders symlinked into a closed directory, and
+// an added manifest agent): hooks, mcp, agents and commands list match the desktop snapshot's IDs and harnesses in
+// --json and print the expected visible IDs in plain text (never printing "No ... found." when folders are left out),
+// parts keeps listing a library hook and server, harnesses matches folderFound/folderClosed/emptied status and prints
+// "folder closed", installed matches key/harnesses and scan matches packId:name, all name only the outermost closed
+// folders once on stderr without changing agent files, and readable/hidden hooks read, agents read and hooks test
+// --list-cases lookups keep working or fail with those stderr notices.
 test("bounded check: whichever agents' own folders cannot be opened, CLI list and read commands list everything outside them matching the app and name only the outermost closed folders", { skip }, async (t) => {
   const { home, engine, snapshot, libraryHook, claudeScriptHook, cursorAgent, claudeAgent } = preparedWorld(t);
   const packdeck = cliIn(t, home);
@@ -356,11 +357,12 @@ test("bounded check: whichever agents' own folders cannot be opened, CLI list an
   await checkCase([".deepseek"], [".deepseek"], "manifest agent: .deepseek");
 });
 
-// Bounded check of emptied recorded agent folders: after Packdeck records something in each agent folder, emptying it
-// causes every CLI list and read command to match the desktop snapshot in JSON and plain output, mark the agent "folder
-// empty" in harnesses, name the emptied folder once on stderr (including on failed hidden-ID lookups), and leave it empty.
-// An unrecorded empty folder stays open, and an emptied folder that is also non-searchable (0o400 via denyEntry or 0o444)
-// is named once as closed.
+// Bounded check across 17 emptied recorded agent-folder layouts (all 15 built-in folders and 2 nested pairs): the same
+// checkListsAndReads assertions (JSON IDs and harnesses, plain visible IDs for the four lists, library hook/server in
+// parts, folderFound/folderClosed/emptied and "folder empty" in harnesses, installed keys/harnesses, scan packId:name,
+// and readable/hidden lookup cases) match the desktop snapshot, name only the outermost emptied folders once on stderr,
+// and leave them empty; unrecorded empty folders stay open, and emptied non-searchable folders (0o400 via denyEntry or
+// 0o444) are named once as closed.
 test("bounded check: emptied recorded agent folders are named once on stderr and omitted from harnesses, while unrecorded empty folders stay open", { skip }, async (t) => {
   const { home, engine, skill, snapshot, libraryHook, claudeScriptHook, cursorAgent, claudeAgent } = preparedWorld(t);
   const packdeck = cliIn(t, home);
