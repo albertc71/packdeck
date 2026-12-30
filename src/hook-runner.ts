@@ -36,6 +36,7 @@ import { isSensitiveEnvVar, publicHookRecord, REDACTED_HOOK_ENV_VALUE } from "./
 import { readSessionEndTimeoutOverride, resolveTimeoutMs } from "./hook-timeouts.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { classifyClaudeToolMatcher, HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
 import { expandV6 } from "./net-guard.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from "./paths.ts";
@@ -408,37 +409,43 @@ const COPILOT_NOTIFICATION_TYPES = new Set([
 const SESSION_START_SOURCES = new Set(["startup", "resume", "clear", "compact", "fork"]);
 const COMPACT_TRIGGERS = new Set(["manual", "auto"]);
 const CLAUDE_SESSION_END_REASONS = new Set(["clear", "resume", "logout", "prompt_input_exit", "other"]);
-// Codex currently documents only "other" for SessionEnd.reason.
+// Codex documents only "other" for SessionEnd.reason; Grok Build emits "shutdown" or "channel_closed".
 const CODEX_SESSION_END_REASONS = new Set(["other"]);
+const GROK_SESSION_END_REASONS = new Set(["shutdown", "channel_closed"]);
 
-const MATCHER_MAX_LEN = 512;
+const CODEX_TOOL_ALIASES = new Map<string, string>([
+  ["Edit", "apply_patch"],
+  ["Write", "apply_patch"],
+  ["Agent", "spawn_agent"],
+]);
+
+type MatcherCandidate = { value: string; endAnchored: boolean };
+
 const MATCHER_MAX_DEPTH = 8;
 const MATCHER_MAX_CANDIDATES = 64;
-const CLAUDE_EXACT_LIST_RE = /^[A-Za-z0-9_\- ,|]+$/;
 const ESCAPABLE_LITERAL_RE = /[.\\^$|()[\]{}*+?\-_,:\/]/;
 
 // Extracts concrete literal strings named by a matcher without compiling or executing it as a RegExp.
-// Recognizes exact literals, | alternations (and Claude Code's , exact lists when no regex characters
-// are present), optional ^/$ anchors, capturing/non-capturing groups, and backslash-escaped literal
-// punctuation; skips any branch with wildcards, character classes, quantifiers, lookarounds, or spaces.
+// Reuses classifyClaudeToolMatcher for Claude Code's exact/list path so long plain lists are not truncated.
 function matcherLiterals(matcher: string, options: { allowComma?: boolean } = {}): string[] {
   const trimmed = matcher.trim();
-  if (!trimmed || trimmed === "*" || trimmed.length > MATCHER_MAX_LEN) return [];
-  if (options.allowComma && CLAUDE_EXACT_LIST_RE.test(trimmed)) {
-    return trimmed
-      .split(/[|,]/)
-      .map((part) => part.trim())
-      .filter((part) => part && part !== "*")
-      .slice(0, MATCHER_MAX_CANDIDATES);
+  if (!trimmed || trimmed === "*" || trimmed.length > HOOK_MATCHER_MAX) return [];
+  if (options.allowComma) {
+    const classified = classifyClaudeToolMatcher(trimmed);
+    if (classified.kind === "wildcard") return [];
+    if (classified.kind === "literal" || classified.kind === "list") {
+      return classified.tokens.filter((part) => part && part !== "*");
+    }
   }
 
   let pos = 0;
 
-  const combine = (left: string[], right: string[]): string[] => {
-    const out: string[] = [];
+  const combine = (left: MatcherCandidate[], right: MatcherCandidate[]): MatcherCandidate[] => {
+    const out: MatcherCandidate[] = [];
     for (const a of left) {
+      if (a.endAnchored) continue;
       for (const b of right) {
-        out.push(a + b);
+        out.push({ value: a.value + b.value, endAnchored: b.endAnchored });
         if (out.length >= MATCHER_MAX_CANDIDATES) return out;
       }
     }
@@ -447,13 +454,13 @@ function matcherLiterals(matcher: string, options: { allowComma?: boolean } = {}
 
   // Advances to the next | or matching ) of the enclosing expression while respecting escapes,
   // character classes, and nested groups. Pass initialParens = 1 after already consuming an opening (.
-  const skipRest = (initialParens = 0): { literals: string[]; syntaxOk: boolean; anyEndAnchor: boolean } => {
+  const skipRest = (initialParens = 0): { literals: MatcherCandidate[]; syntaxOk: boolean } => {
     let parens = initialParens;
     let inClass = false;
     while (pos < trimmed.length) {
       const ch = trimmed[pos];
       if (ch === "\\") {
-        if (pos + 1 >= trimmed.length) return { literals: [], syntaxOk: false, anyEndAnchor: false };
+        if (pos + 1 >= trimmed.length) return { literals: [], syntaxOk: false };
         pos += 2;
         continue;
       }
@@ -473,26 +480,24 @@ function matcherLiterals(matcher: string, options: { allowComma?: boolean } = {}
         continue;
       }
       if (ch === ")") {
-        if (parens === 0) return { literals: [], syntaxOk: true, anyEndAnchor: false };
+        if (parens === 0) return { literals: [], syntaxOk: true };
         parens -= 1;
         pos += 1;
         continue;
       }
-      if (ch === "|" && parens === 0) return { literals: [], syntaxOk: true, anyEndAnchor: false };
+      if (ch === "|" && parens === 0) return { literals: [], syntaxOk: true };
       pos += 1;
     }
-    return { literals: [], syntaxOk: !inClass && parens === 0, anyEndAnchor: false };
+    return { literals: [], syntaxOk: !inClass && parens === 0 };
   };
 
   const parseBranch = (
     depth: number,
     canStart: boolean,
     canEnd: boolean,
-  ): { literals: string[]; syntaxOk: boolean; anyEndAnchor: boolean } => {
+  ): { literals: MatcherCandidate[]; syntaxOk: boolean } => {
     let supported = true;
-    let hasEndAnchor = false;
-    let anyEndAnchor = false;
-    let values: string[] = [""];
+    let values: MatcherCandidate[] = [{ value: "", endAnchored: false }];
 
     if (pos < trimmed.length && trimmed[pos] === "^") {
       if (!canStart) return skipRest();
@@ -503,17 +508,16 @@ function matcherLiterals(matcher: string, options: { allowComma?: boolean } = {}
     while (pos < trimmed.length) {
       const ch = trimmed[pos];
       if (ch === "|" || ch === ")") break;
-      if (hasEndAnchor) return skipRest();
-      if (ch === "$") {
-        if (!canEnd) return skipRest();
-        hasEndAnchor = true;
-        anyEndAnchor = true;
-        pos += 1;
-        continue;
-      }
       if (!supported) return skipRest();
 
-      let atomValues: string[];
+      let atomValues: MatcherCandidate[];
+      if (ch === "$") {
+        if (!canEnd) return skipRest();
+        values = values.map((item) => ({ value: item.value, endAnchored: true }));
+        pos += 1;
+        atomIndex += 1;
+        continue;
+      }
       if (ch === "(") {
         pos += 1;
         if (trimmed[pos] === "?") {
@@ -521,79 +525,89 @@ function matcherLiterals(matcher: string, options: { allowComma?: boolean } = {}
           pos += 2;
         }
         const inner = parseExpr(depth + 1, canStart && atomIndex === 0, canEnd);
-        if (!inner.syntaxOk || trimmed[pos] !== ")") return { literals: [], syntaxOk: false, anyEndAnchor: false };
+        if (!inner.syntaxOk || trimmed[pos] !== ")") return { literals: [], syntaxOk: false };
         pos += 1;
-        if (inner.anyEndAnchor) {
-          if (pos < trimmed.length && trimmed[pos] !== "|" && trimmed[pos] !== ")") return skipRest();
-          anyEndAnchor = true;
-        }
         atomValues = inner.literals;
         if (atomValues.length === 0) supported = false;
       } else if (ch === "\\") {
-        if (pos + 1 >= trimmed.length) return { literals: [], syntaxOk: false, anyEndAnchor: false };
+        if (pos + 1 >= trimmed.length) return { literals: [], syntaxOk: false };
         const esc = trimmed[pos + 1];
         pos += 2;
         if (!ESCAPABLE_LITERAL_RE.test(esc)) return skipRest();
-        atomValues = [esc];
-      } else if ("^[]{}*+?. ".includes(ch)) {
+        atomValues = [{ value: esc, endAnchored: false }];
+      } else if ("^[]{}*+? ".includes(ch)) {
         return skipRest();
       } else {
-        atomValues = [ch];
+        // Keep bare dots (e.g. server.tool) because "." matches literal "."; the quantifier check below still drops ".*".
+        atomValues = [{ value: ch, endAnchored: false }];
         pos += 1;
       }
 
       if (pos < trimmed.length && "*+?{".includes(trimmed[pos])) return skipRest();
-      if (supported) values = combine(values, atomValues);
+      if (supported) {
+        values = combine(values, atomValues);
+        if (values.length === 0) supported = false;
+      }
       atomIndex += 1;
     }
 
-    return { literals: supported ? values : [], syntaxOk: true, anyEndAnchor };
+    return { literals: supported ? values : [], syntaxOk: true };
   };
 
   const parseExpr = (
     depth: number,
     canStart: boolean,
     canEnd: boolean,
-  ): { literals: string[]; syntaxOk: boolean; anyEndAnchor: boolean } => {
-    if (depth > MATCHER_MAX_DEPTH) return { literals: [], syntaxOk: false, anyEndAnchor: false };
-    const collected: string[] = [];
-    let anyEndAnchor = false;
+  ): { literals: MatcherCandidate[]; syntaxOk: boolean } => {
+    if (depth > MATCHER_MAX_DEPTH) return { literals: [], syntaxOk: false };
+    const collected: MatcherCandidate[] = [];
+    const seen = new Set<string>();
     while (true) {
       const branch = parseBranch(depth, canStart, canEnd);
-      if (!branch.syntaxOk) return { literals: [], syntaxOk: false, anyEndAnchor: false };
-      if (branch.anyEndAnchor) anyEndAnchor = true;
-      for (const value of branch.literals) {
-        if (collected.length >= MATCHER_MAX_CANDIDATES) break;
-        if (!collected.includes(value)) collected.push(value);
+      if (!branch.syntaxOk) return { literals: [], syntaxOk: false };
+      for (const item of branch.literals) {
+        if (depth > 0 && collected.length >= MATCHER_MAX_CANDIDATES) break;
+        const key = `${item.endAnchored ? "1" : "0"}:${item.value}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          collected.push(item);
+        }
       }
       if (pos >= trimmed.length || trimmed[pos] === ")") {
-        return { literals: collected, syntaxOk: true, anyEndAnchor };
+        return { literals: collected, syntaxOk: true };
       }
       if (trimmed[pos] === "|") {
         pos += 1;
         continue;
       }
-      return { literals: [], syntaxOk: false, anyEndAnchor: false };
+      return { literals: [], syntaxOk: false };
     }
   };
 
   const parsed = parseExpr(0, true, true);
   if (!parsed.syntaxOk || pos !== trimmed.length) return [];
-  return parsed.literals;
+  const out: string[] = [];
+  const seenValues = new Set<string>();
+  for (const { value } of parsed.literals) {
+    if (!seenValues.has(value)) {
+      seenValues.add(value);
+      out.push(value);
+    }
+  }
+  return out;
 }
 
 function pickMatcherValue(
-  matcher: string,
+  candidates: readonly string[],
   allowed: ReadonlySet<string>,
   fallback: string,
-  options: { allowComma?: boolean } = {},
 ): string {
-  return matcherLiterals(matcher, options).find((candidate) => allowed.has(candidate)) ?? fallback;
+  return candidates.find((candidate) => allowed.has(candidate)) ?? fallback;
 }
 
 function firstMatcherToken(
-  matcher: string,
-  options: { allowComma?: boolean; allowMcpPrefix?: boolean; allowColon?: boolean } = {},
+  candidates: readonly string[],
+  options: { allowMcpPrefix?: boolean; allowColon?: boolean } = {},
 ): string | undefined {
   // Cursor matches MCP tools as MCP:<tool_name>; plugin-scoped subagent types contain a colon.
   const pattern = options.allowMcpPrefix
@@ -601,45 +615,61 @@ function firstMatcherToken(
     : options.allowColon
       ? /^[A-Za-z0-9_.:-]+$/
       : /^[A-Za-z0-9_.-]+$/;
-  return matcherLiterals(matcher, { allowComma: options.allowComma }).find((part) => pattern.test(part));
+  return candidates.find((part) => pattern.test(part));
 }
 
-function inferToolFromMatcher(
-  matcher: string,
+function resolveToolCandidate(
+  token: string,
   dialect: HookDialect,
-  copilotPascal = false,
-  cursorPostToolUse = false,
-): { toolName: string; argsTool: string } {
-  const firstToken = firstMatcherToken(matcher, {
-    allowComma: dialect === "claude",
-    allowMcpPrefix: cursorPostToolUse,
-  });
-  if (cursorPostToolUse) {
-    const toolName = firstToken ? (CURSOR_POST_TOOL_MAP.get(firstToken) ?? firstToken) : "Shell";
-    return { toolName, argsTool: toolName };
+  copilotPascal: boolean,
+  cursorToolEvent: boolean,
+): { toolName: string; argsTool: string; matchesCandidate: boolean } {
+  if (cursorToolEvent) {
+    const toolName = CURSOR_POST_TOOL_MAP.get(token) ?? token;
+    return { toolName, argsTool: toolName, matchesCandidate: toolName === token };
   }
   if (dialect === "antigravity") {
-    const toolName = firstToken ? (ANTIGRAVITY_TOOL_MAP.get(firstToken) ?? firstToken) : "run_command";
-    return { toolName, argsTool: toolName };
+    const toolName = ANTIGRAVITY_TOOL_MAP.get(token) ?? token;
+    return { toolName, argsTool: toolName, matchesCandidate: toolName === token };
   }
   if (dialect === "copilot") {
     // GitHub Copilot sends Claude tool names for PascalCase events and runtime tool names for camelCase events,
     // while forwarding the underlying runtime tool's own argument schema in both forms.
-    const runtimeTool = firstToken ? (COPILOT_CLAUDE_TO_RUNTIME_TOOL.get(firstToken) ?? firstToken) : "bash";
-    const toolName = copilotPascal
-      ? (firstToken ? (COPILOT_RUNTIME_TO_CLAUDE_TOOL.get(firstToken) ?? firstToken) : "Bash")
-      : runtimeTool;
-    return { toolName, argsTool: runtimeTool };
+    const runtimeTool = COPILOT_CLAUDE_TO_RUNTIME_TOOL.get(token) ?? token;
+    const toolName = copilotPascal ? (COPILOT_RUNTIME_TO_CLAUDE_TOOL.get(token) ?? token) : runtimeTool;
+    // Copilot's matcher table explicitly accepts Task as an alias for Agent on PascalCase events.
+    const matchesCandidate = toolName === token || (copilotPascal && token === "Task" && toolName === "Agent");
+    return { toolName, argsTool: runtimeTool, matchesCandidate };
   }
-  // Codex takes Edit and Write as matchers for file edits (calling apply_patch) and Agent as a matcher for spawn_agent.
-  if (dialect === "codex" && (firstToken === "Edit" || firstToken === "Write")) {
-    return { toolName: "apply_patch", argsTool: "apply_patch" };
+  // Codex takes Edit and Write as matchers for apply_patch and Agent as a matcher for spawn_agent.
+  if (dialect === "codex") {
+    const mapped = CODEX_TOOL_ALIASES.get(token);
+    if (mapped) return { toolName: mapped, argsTool: mapped, matchesCandidate: true };
   }
-  if (dialect === "codex" && firstToken === "Agent") {
-    return { toolName: "spawn_agent", argsTool: "spawn_agent" };
+  return { toolName: token, argsTool: token, matchesCandidate: true };
+}
+
+function inferToolFromMatcher(
+  candidates: readonly string[],
+  dialect: HookDialect,
+  copilotPascal = false,
+  cursorToolEvent = false,
+): { toolName: string; argsTool: string } {
+  const pattern = cursorToolEvent ? /^(?:MCP:)?[A-Za-z0-9_.-]+$/ : /^[A-Za-z0-9_.-]+$/;
+  const valid = candidates.filter((part) => pattern.test(part));
+  let first: { toolName: string; argsTool: string } | undefined;
+  for (const token of valid) {
+    const resolved = resolveToolCandidate(token, dialect, copilotPascal, cursorToolEvent);
+    if (resolved.matchesCandidate) return { toolName: resolved.toolName, argsTool: resolved.argsTool };
+    first ??= { toolName: resolved.toolName, argsTool: resolved.argsTool };
   }
-  const toolName = firstToken ?? "Bash";
-  return { toolName, argsTool: toolName };
+  if (first) return first;
+  if (cursorToolEvent) return { toolName: "Shell", argsTool: "Shell" };
+  if (dialect === "antigravity") return { toolName: "run_command", argsTool: "run_command" };
+  if (dialect === "copilot") {
+    return { toolName: copilotPascal ? "Bash" : "bash", argsTool: "bash" };
+  }
+  return { toolName: "Bash", argsTool: "Bash" };
 }
 
 function toolInputFor(toolName: string, cwd: string, dialect: HookDialect): Record<string, unknown> {
@@ -706,10 +736,19 @@ export function buildHookStdinPreset(
 ): HookEventPreset {
   const canonicalEvent = canonicalEventForDialect(dialect, event);
   const copilotPascal = dialect === "copilot" && isPascalCaseEvent(canonicalEvent);
-  // Scope Cursor's MCP:<tool_name> matching and tool renames to postToolUse so beforeMCPExecution keeps literal names.
-  const cursorPostToolUse = dialect === "cursor" && canonicalEvent === "postToolUse";
-  const { toolName, argsTool } = inferToolFromMatcher(matcher, dialect, copilotPascal, cursorPostToolUse);
-  const toolInput = toolInputFor(argsTool, cwd, dialect);
+  // Scope Cursor's MCP:<tool_name> matching and tool renames to tool events so beforeMCPExecution keeps literal names.
+  const cursorToolEvent = dialect === "cursor" && (
+    canonicalEvent === "preToolUse"
+    || canonicalEvent === "postToolUse"
+    || canonicalEvent === "postToolUseFailure"
+  );
+  const allowComma = dialect === "claude";
+  let cachedCandidates: string[] | undefined;
+  const getCandidates = (): string[] => (cachedCandidates ??= matcher ? matcherLiterals(matcher, { allowComma }) : []);
+  const resolveTool = () => {
+    const { toolName, argsTool } = inferToolFromMatcher(getCandidates(), dialect, copilotPascal, cursorToolEvent);
+    return { toolName, toolInput: toolInputFor(argsTool, cwd, dialect) };
+  };
 
   if (dialect === "antigravity") {
     const common = {
@@ -723,6 +762,7 @@ export function buildHookStdinPreset(
       cwd,
     };
     if (canonicalEvent === "PostToolUse") {
+      const { toolName, toolInput } = resolveTool();
       return {
         dialect,
         event: canonicalEvent,
@@ -774,6 +814,7 @@ export function buildHookStdinPreset(
         },
       };
     }
+    const { toolName, toolInput } = resolveTool();
     return {
       dialect,
       event: canonicalEvent,
@@ -791,7 +832,23 @@ export function buildHookStdinPreset(
       workspace_roots: [cwd],
       cwd,
     };
+    if (canonicalEvent === "preToolUse") {
+      const { toolName, toolInput } = resolveTool();
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${DESKTOP} preToolUse`,
+        description: `Before a ${DESKTOP} tool call executes`,
+        payload: {
+          ...common,
+          tool_name: toolName,
+          tool_input: toolInput,
+          tool_use_id: "toolu_packdeck_01",
+        },
+      };
+    }
     if (canonicalEvent === "postToolUse") {
+      const { toolName, toolInput } = resolveTool();
       return {
         dialect,
         event: canonicalEvent,
@@ -805,6 +862,53 @@ export function buildHookStdinPreset(
           tool_output: JSON.stringify({ exitCode: 0, stdout: "hello\n" }),
           tool_use_id: "toolu_packdeck_01",
           duration: 12,
+        },
+      };
+    }
+    if (canonicalEvent === "postToolUseFailure") {
+      const { toolName, toolInput } = resolveTool();
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${DESKTOP} postToolUseFailure`,
+        description: `After a ${DESKTOP} tool call fails`,
+        payload: {
+          ...common,
+          tool_name: toolName,
+          tool_input: toolInput,
+          tool_use_id: "toolu_packdeck_01",
+          error_message: "Command exited with status 1",
+          failure_type: "error",
+          duration: 12,
+          is_interrupt: false,
+        },
+      };
+    }
+    if (canonicalEvent === "subagentStart") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${DESKTOP} subagentStart`,
+        description: `Before ${DESKTOP} launches a subagent`,
+        payload: {
+          ...common,
+          subagent_id: "agent-test-01",
+          subagent_type: firstMatcherToken(getCandidates(), { allowColon: true }) ?? "generalPurpose",
+          task: "Explore the workspace.",
+        },
+      };
+    }
+    if (canonicalEvent === "subagentStop") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${DESKTOP} subagentStop`,
+        description: `When a ${DESKTOP} subagent finishes`,
+        payload: {
+          ...common,
+          subagent_type: firstMatcherToken(getCandidates(), { allowColon: true }) ?? "generalPurpose",
+          status: "completed",
+          task: "Explore the workspace.",
         },
       };
     }
@@ -840,6 +944,7 @@ export function buildHookStdinPreset(
       };
     }
     if (canonicalEvent === "beforeMCPExecution") {
+      const { toolName, toolInput } = resolveTool();
       return {
         dialect,
         event: canonicalEvent,
@@ -899,10 +1004,6 @@ export function buildHookStdinPreset(
     const transcriptPath = path.join(cwd, ".copilot-transcript.jsonl");
     const camelCommon = { sessionId, timestamp: timestampMs, cwd };
     const pascalCommon = { hook_event_name: canonicalEvent, session_id: sessionId, timestamp: timestampIso, cwd };
-    const trigger = pickMatcherValue(matcher, COMPACT_TRIGGERS, "manual");
-    const notificationType = pickMatcherValue(matcher, COPILOT_NOTIFICATION_TYPES, "agent_completed");
-    const agentNameVal = firstMatcherToken(matcher, { allowColon: true }) ?? "explore";
-    const agentDisplayVal = agentNameVal === "explore" ? "Explore" : agentNameVal;
     const preset = (description: string, fields: Record<string, unknown>): HookEventPreset => ({
       dialect,
       event: canonicalEvent,
@@ -913,33 +1014,41 @@ export function buildHookStdinPreset(
 
     switch (canonicalEvent) {
       case "preToolUse":
-      case "PreToolUse":
+      case "PreToolUse": {
+        const { toolName, toolInput } = resolveTool();
         return preset(
           "Before GitHub Copilot CLI executes a tool",
           copilotPascal ? { tool_name: toolName, tool_input: toolInput } : { toolName, toolArgs: toolInput },
         );
+      }
       case "permissionRequest":
-      case "PermissionRequest":
+      case "PermissionRequest": {
+        const { toolName, toolInput } = resolveTool();
         return preset(
           "When GitHub Copilot CLI requests tool permission",
           copilotPascal ? { tool_name: toolName, tool_input: toolInput } : { toolName, toolInput },
         );
+      }
       case "postToolUse":
-      case "PostToolUse":
+      case "PostToolUse": {
+        const { toolName, toolInput } = resolveTool();
         return preset(
           "After GitHub Copilot CLI finishes a tool call",
           copilotPascal
             ? { tool_name: toolName, tool_input: toolInput, tool_result: { result_type: "success", text_result_for_llm: "hello\n" } }
             : { toolName, toolArgs: toolInput, toolResult: { resultType: "success", textResultForLlm: "hello\n" } },
         );
+      }
       case "postToolUseFailure":
-      case "PostToolUseFailure":
+      case "PostToolUseFailure": {
+        const { toolName, toolInput } = resolveTool();
         return preset(
           "After a GitHub Copilot CLI tool call fails",
           copilotPascal
             ? { tool_name: toolName, tool_input: toolInput, error: "Command exited with status 1" }
             : { toolName, toolArgs: toolInput, error: "Command exited with status 1" },
         );
+      }
       case "userPromptSubmitted":
       case "UserPromptSubmit":
         return preset("When a user submits a prompt in Copilot CLI", { prompt: "Inspect the workspace." });
@@ -967,13 +1076,16 @@ export function buildHookStdinPreset(
             ? { transcript_path: transcriptPath, stop_reason: "end_turn", stop_hook_active: false }
             : { transcriptPath, stopReason: "end_turn", stop_hook_active: false },
         );
-      case "subagentStart":
+      case "subagentStart": {
+        const agentNameVal = firstMatcherToken(getCandidates(), { allowColon: true }) ?? "explore";
+        const agentDisplayVal = agentNameVal === "explore" ? "Explore" : agentNameVal;
         return preset("When Copilot CLI spawns a subagent", {
           transcriptPath,
           agentName: agentNameVal,
           agentDisplayName: agentDisplayVal,
           agentDescription: "Inspect the workspace.",
         });
+      }
       case "subagentStop":
       case "SubagentStop":
         return preset(
@@ -999,20 +1111,24 @@ export function buildHookStdinPreset(
               },
         );
       case "preCompact":
-      case "PreCompact":
+      case "PreCompact": {
+        const trigger = pickMatcherValue(getCandidates(), COMPACT_TRIGGERS, "manual");
         return preset(
           "Before Copilot CLI compacts context",
           copilotPascal
             ? { transcript_path: transcriptPath, trigger, custom_instructions: "" }
             : { transcriptPath, trigger, customInstructions: "" },
         );
-      case "notification":
+      }
+      case "notification": {
+        const notificationType = pickMatcherValue(getCandidates(), COPILOT_NOTIFICATION_TYPES, "agent_completed");
         return preset("When Copilot CLI emits a system notification", {
           hook_event_name: "Notification",
           message: "Task finished",
           title: "Agent completed",
           notification_type: notificationType,
         });
+      }
       case "errorOccurred":
       case "ErrorOccurred":
         return preset(
@@ -1021,11 +1137,13 @@ export function buildHookStdinPreset(
             ? { error: { name: "Error", message: "Sample tool error" }, error_context: "tool_execution", recoverable: true }
             : { error: { name: "Error", message: "Sample tool error" }, errorContext: "tool_execution", recoverable: true },
         );
-      default:
+      default: {
+        const { toolName, toolInput } = resolveTool();
         return preset(
           "Before GitHub Copilot CLI executes a tool",
           copilotPascal ? { tool_name: toolName, tool_input: toolInput } : { toolName, toolArgs: toolInput },
         );
+      }
     }
   }
 
@@ -1090,6 +1208,7 @@ export function buildHookStdinPreset(
   }
 
   if (canonicalEvent === "PostToolUse") {
+    const { toolName, toolInput } = resolveTool();
     return {
       dialect,
       event: canonicalEvent,
@@ -1098,6 +1217,7 @@ export function buildHookStdinPreset(
       payload: {
         ...common,
         tool_name: toolName,
+        ...(dialect === "grok" ? { toolName } : {}),
         tool_use_id: "toolu_packdeck_01",
         tool_input: toolInput,
         tool_response: dialect === "codex" ? codexToolResponse(toolName) : { stdout: "hello\n", stderr: "", exit_code: 0 },
@@ -1105,6 +1225,7 @@ export function buildHookStdinPreset(
     };
   }
   if (canonicalEvent === "PostToolUseFailure") {
+    const { toolName, toolInput } = resolveTool();
     return {
       dialect,
       event: canonicalEvent,
@@ -1113,6 +1234,7 @@ export function buildHookStdinPreset(
       payload: {
         ...common,
         tool_name: toolName,
+        ...(dialect === "grok" ? { toolName } : {}),
         tool_use_id: "toolu_packdeck_01",
         tool_input: toolInput,
         error: "Command exited with status 1",
@@ -1129,24 +1251,28 @@ export function buildHookStdinPreset(
       payload: { ...common, prompt: "Summarize the files in this workspace." },
     };
   }
-  const allowComma = dialect === "claude";
   if (canonicalEvent === "SessionStart") {
     return {
       dialect,
       event: canonicalEvent,
       label: `${labelPrefix} SessionStart`,
       description: `When a ${labelPrefix} session starts`,
-      payload: { ...common, source: pickMatcherValue(matcher, SESSION_START_SOURCES, "startup", { allowComma }) },
+      payload: { ...common, source: pickMatcherValue(getCandidates(), SESSION_START_SOURCES, "startup") },
     };
   }
   if (canonicalEvent === "SessionEnd") {
-    const reasons = dialect === "codex" ? CODEX_SESSION_END_REASONS : CLAUDE_SESSION_END_REASONS;
+    const reasons = dialect === "codex"
+      ? CODEX_SESSION_END_REASONS
+      : dialect === "grok"
+        ? GROK_SESSION_END_REASONS
+        : CLAUDE_SESSION_END_REASONS;
+    const fallbackReason = dialect === "grok" ? "shutdown" : "other";
     return {
       dialect,
       event: canonicalEvent,
       label: `${labelPrefix} SessionEnd`,
       description: `When a ${labelPrefix} session ends`,
-      payload: { ...common, reason: pickMatcherValue(matcher, reasons, "other", { allowComma }) },
+      payload: { ...common, reason: pickMatcherValue(getCandidates(), reasons, fallbackReason) },
     };
   }
   if (canonicalEvent === "Stop") {
@@ -1159,23 +1285,25 @@ export function buildHookStdinPreset(
     };
   }
   if (canonicalEvent === "SubagentStart") {
-    const agentType = firstMatcherToken(matcher, { allowComma, allowColon: true })
+    const agentType = firstMatcherToken(getCandidates(), { allowColon: true })
       ?? (dialect === "codex" ? "worker" : "general-purpose");
     return {
       dialect,
       event: canonicalEvent,
       label: `${labelPrefix} SubagentStart`,
       description: `When ${labelPrefix} launches a subagent`,
-      payload: { ...common, agent_id: "agent-test-01", agent_type: agentType },
+      payload: dialect === "grok"
+        ? { ...common, subagentId: "agent-test-01", subagentType: agentType }
+        : { ...common, agent_id: "agent-test-01", agent_type: agentType },
     };
   }
-  if (canonicalEvent === "SubagentStop") {
-    const agentType = firstMatcherToken(matcher, { allowComma, allowColon: true })
+  if (canonicalEvent === "SubagentStop" || (dialect === "grok" && canonicalEvent === "SubagentEnd")) {
+    const agentType = firstMatcherToken(getCandidates(), { allowColon: true })
       ?? (dialect === "codex" ? "worker" : "general-purpose");
     return {
       dialect,
       event: canonicalEvent,
-      label: `${labelPrefix} SubagentStop`,
+      label: `${labelPrefix} ${canonicalEvent}`,
       description: `When a ${labelPrefix} subagent finishes`,
       payload: dialect === "codex"
         ? {
@@ -1186,10 +1314,13 @@ export function buildHookStdinPreset(
             stop_hook_active: false,
             last_assistant_message: "The files are summarized.",
           }
-        : { ...common, agent_id: "agent-test-01", agent_type: agentType, stop_hook_active: false },
+        : dialect === "grok"
+          ? { ...common, phase: "observe", subagentId: "agent-test-01", subagentType: agentType, stopHookActive: false }
+          : { ...common, agent_id: "agent-test-01", agent_type: agentType, stop_hook_active: false },
     };
   }
   if (canonicalEvent === "PermissionRequest") {
+    const { toolName, toolInput } = resolveTool();
     return {
       dialect,
       event: canonicalEvent,
@@ -1198,22 +1329,26 @@ export function buildHookStdinPreset(
       payload: {
         ...common,
         tool_name: toolName,
+        ...(dialect === "grok" ? { toolName } : {}),
         // Codex gives its reason for asking with shell commands only.
         tool_input: dialect === "codex" && toolName === "Bash" ? { ...toolInput, description: "Print a greeting" } : toolInput,
       },
     };
   }
   if (canonicalEvent === "PreCompact" || canonicalEvent === "PostCompact") {
+    const compactValue = pickMatcherValue(getCandidates(), COMPACT_TRIGGERS, "manual");
     return {
       dialect,
       event: canonicalEvent,
       label: `${labelPrefix} ${canonicalEvent}`,
       description: `Around context compaction in ${labelPrefix}`,
-      payload: {
-        ...common,
-        trigger: pickMatcherValue(matcher, COMPACT_TRIGGERS, "manual", { allowComma }),
-        ...(dialect === "codex" ? {} : { custom_instructions: "" }),
-      },
+      payload: dialect === "grok"
+        ? { ...common, source: compactValue }
+        : {
+            ...common,
+            trigger: compactValue,
+            ...(dialect === "codex" ? {} : { custom_instructions: "" }),
+          },
     };
   }
   if (canonicalEvent === "Notification") {
@@ -1225,6 +1360,7 @@ export function buildHookStdinPreset(
       payload: { ...common, message: "Task finished", notification_type: "idle_prompt" },
     };
   }
+  const { toolName, toolInput } = resolveTool();
   return {
     dialect,
     event: canonicalEvent,
@@ -1233,6 +1369,7 @@ export function buildHookStdinPreset(
     payload: {
       ...common,
       tool_name: toolName,
+      ...(dialect === "grok" ? { toolName } : {}),
       tool_use_id: "toolu_packdeck_01",
       tool_input: toolInput,
     },
@@ -1751,7 +1888,7 @@ function resolvePreviewInternal(
   const event = canonicalEventForDialect(dialect, rawEventInput);
   const presetObj = buildHookStdinPreset(dialect, event, previewCwd, hook.matcher);
   const availablePresets = DIALECT_PRESET_EVENTS[dialect].map((ev) => {
-    const p = buildHookStdinPreset(dialect, ev, previewCwd, hook.matcher);
+    const p = buildHookStdinPreset(dialect, ev, previewCwd);
     return { event: p.event, label: p.label, description: p.description };
   });
 

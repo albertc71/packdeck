@@ -1,6 +1,6 @@
-// Intent: Test Run and packdeck hooks test fill in an example input the tested hook's own matcher selects:
-// start source, compaction trigger, end reason, subagent type, and tool names including regex-anchored forms
-// such as ^apply_patch$. Unsupported or unknown matchers keep editable defaults, and explicit stdin overrides win.
+// Intent: Test Run and packdeck hooks test fill in an example input the tested hook's own matcher selects
+// across each agent's actual match field, keeping editable defaults for unsupported or unknown patterns
+// and keeping explicit stdin overrides authoritative.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -15,7 +15,7 @@ import { scratchFolder } from "./scratch-folder.ts";
 function installHooks(
   t: TestContext,
   dialect: "claude" | "codex",
-  entries: Array<{ event: string; matcher?: string }>,
+  entries: ReadonlyArray<{ event: string; matcher?: string }>,
 ) {
   const root = scratchFolder(t, `packdeck-matcher-${dialect}-`);
   const homes = { ...defaultHomes(root), grokSystem: path.join(root, "etc-grok") };
@@ -23,22 +23,8 @@ function installHooks(
   fs.mkdirSync(dir, { recursive: true });
   fs.mkdirSync(homes.grokSystem, { recursive: true });
 
-  // Echoes stdin to its output file and exits nonzero when a required field does not match the expected value.
-  const script = path.join(root, "check-field.mjs");
-  fs.writeFileSync(
-    script,
-    [
-      'import fs from "node:fs";',
-      "const [outFile, field, expected] = process.argv.slice(2);",
-      'const raw = fs.readFileSync(0, "utf8");',
-      'fs.writeFileSync(outFile, raw, "utf8");',
-      "const input = JSON.parse(raw);",
-      'if (field && input[field] !== expected) {',
-      '  process.stderr.write(`expected ${field}=${expected}, got ${input[field]}\\n`);',
-      "  process.exit(2);",
-      "}",
-    ].join("\n") + "\n",
-  );
+  const script = path.join(root, "record-stdin.mjs");
+  fs.writeFileSync(script, 'import fs from "node:fs";\nfs.writeFileSync(process.argv[2], fs.readFileSync(0));\n');
 
   const settings: Record<string, unknown[]> = {};
   const outFiles: string[] = [];
@@ -62,138 +48,188 @@ function installHooks(
   });
   const hooks = engine.hooks({ harness: dialect });
   const ids = entries.map((_, index) => hooks.find((hook) => hook.command?.includes(`received-${index}.json`))!.id);
-  return { root, homes, engine, script, outFiles, ids };
+  return { root, homes, engine, outFiles, ids };
 }
 
-test("buildHookStdinPreset picks lifecycle and tool values named by plain, grouped, anchored, and mixed matchers", () => {
+function readMatchField(dialect: HookDialect, event: string, payload: Record<string, unknown>): unknown {
+  if (dialect === "antigravity") return (payload.toolCall as { name?: unknown } | undefined)?.name;
+  if (dialect === "cursor") {
+    return event === "subagentStart" || event === "subagentStop" ? payload.subagent_type : payload.tool_name;
+  }
+  if (dialect === "copilot") {
+    if (event === "preCompact" || event === "PreCompact") return payload.trigger;
+    if (event === "notification") return payload.notification_type;
+    if (event === "subagentStart") return payload.agentName;
+    return /^[A-Z]/.test(event) ? payload.tool_name : payload.toolName;
+  }
+  if (event === "SessionStart") return payload.source;
+  if (event === "SessionEnd") return payload.reason;
+  if (event === "PreCompact" || event === "PostCompact") return dialect === "grok" ? payload.source : payload.trigger;
+  if (event === "SubagentStart" || event === "SubagentStop" || event === "SubagentEnd") {
+    return dialect === "grok" ? payload.subagentType : payload.agent_type;
+  }
+  return payload.tool_name;
+}
+
+// Independent oracle of matcher aliases: maps an emitted tool name to every literal matcher token the agent accepts for it.
+function acceptedByMatcher(dialect: HookDialect, event: string, emitted: string, matcher: string): boolean {
+  const re = new RegExp(`^(?:${matcher})$`);
+  if (re.test(emitted)) return true;
+  if (dialect === "codex" && emitted === "apply_patch") return re.test("Edit") || re.test("Write");
+  if (dialect === "codex" && emitted === "spawn_agent") return re.test("Agent");
+  if (dialect === "copilot" && /^[A-Z]/.test(event) && emitted === "Agent") return re.test("Task");
+  return false;
+}
+
+// Rule: across documented lifecycle values, subagent types, tool names, event spellings, and literal/anchored/grouped
+// alternatives (including mixed with unknown or unsupported branches), buildHookStdinPreset emits the event's actual
+// match field with a value selected by the hook's matcher.
+test("bounded check: supported matchers with a valid named alternative emit a value selected by the matcher", (t) => {
   const cwd = "/tmp/packdeck-matcher-workspace";
-  const cases: Array<{
-    dialect: HookDialect;
-    event: string;
-    matcher: string;
-    field: string;
-    expected: unknown;
-    extra?: (payload: Record<string, unknown>) => void;
-  }> = [
-    // SessionStart source
-    { dialect: "claude", event: "SessionStart", matcher: "resume", field: "source", expected: "resume" },
-    { dialect: "codex", event: "SessionStart", matcher: "resume", field: "source", expected: "resume" },
-    { dialect: "codex", event: "SessionStart", matcher: "^clear$", field: "source", expected: "clear" },
-    { dialect: "claude", event: "SessionStart", matcher: "^(?:compact|fork)$", field: "source", expected: "compact" },
-    { dialect: "claude", event: "SessionStart", matcher: "unknown|fork", field: "source", expected: "fork" },
-    { dialect: "claude", event: "SessionStart", matcher: "resume, clear", field: "source", expected: "resume" },
-    { dialect: "codex", event: "SessionStart", matcher: "resume, clear", field: "source", expected: "startup" },
-    { dialect: "grok", event: "SessionStart", matcher: "foo.*|resume", field: "source", expected: "resume" },
-    { dialect: "claude", event: "SessionStart", matcher: "unknown_only", field: "source", expected: "startup" },
-    { dialect: "codex", event: "SessionStart", matcher: "*", field: "source", expected: "startup" },
-    { dialect: "copilot", event: "sessionStart", matcher: "resume", field: "source", expected: "new" },
+  const matcherForms = (value: string, other = "other_unused") => [
+    value,
+    `^${value}$`,
+    `^(?:${value})$`,
+    `unknown|${value}`,
+    `^(?:unknown|${value})$`,
+    `^(${value}|${other}$)`,
+    `^(?:${value}|${other}$)$`,
+    `foo.*|${value}`,
+  ];
+  const spell = (dialect: HookDialect, event: string): string[] => {
+    // Copilot chooses camelCase vs PascalCase from the configured casing, so lowercase spellings belong to camelCase rows.
+    if (dialect === "copilot" && /^[A-Z]/.test(event)) return [event];
+    const words = event.split(/(?=[A-Z])/).map((w) => w.toLowerCase());
+    return [event, words.join("_"), words.join("-")];
+  };
 
-    // PreCompact / PostCompact trigger
-    { dialect: "claude", event: "PreCompact", matcher: "auto", field: "trigger", expected: "auto" },
-    { dialect: "codex", event: "PreCompact", matcher: "auto", field: "trigger", expected: "auto" },
-    { dialect: "codex", event: "PostCompact", matcher: "^auto$", field: "trigger", expected: "auto" },
-    { dialect: "claude", event: "PostCompact", matcher: "manual|auto", field: "trigger", expected: "manual" },
-    { dialect: "claude", event: "PostCompact", matcher: "auto|manual", field: "trigger", expected: "auto" },
-    { dialect: "codex", event: "PreCompact", matcher: "(?:bogus|auto)", field: "trigger", expected: "auto" },
-    { dialect: "codex", event: "PreCompact", matcher: "bogus", field: "trigger", expected: "manual" },
-    { dialect: "copilot", event: "preCompact", matcher: "^auto$", field: "trigger", expected: "auto" },
-    { dialect: "copilot", event: "PreCompact", matcher: "foo|auto", field: "trigger", expected: "auto" },
-
-    // SessionEnd reason
-    { dialect: "claude", event: "SessionEnd", matcher: "logout", field: "reason", expected: "logout" },
-    { dialect: "claude", event: "SessionEnd", matcher: "^(clear|resume)$", field: "reason", expected: "clear" },
-    { dialect: "claude", event: "SessionEnd", matcher: "prompt_input_exit", field: "reason", expected: "prompt_input_exit" },
-    { dialect: "claude", event: "SessionEnd", matcher: "bypass_permissions_disabled", field: "reason", expected: "other" },
-    { dialect: "grok", event: "SessionEnd", matcher: "clear", field: "reason", expected: "clear" },
-    { dialect: "codex", event: "SessionEnd", matcher: "clear", field: "reason", expected: "other" },
-    { dialect: "codex", event: "SessionEnd", matcher: "other", field: "reason", expected: "other" },
-
-    // SubagentStart / SubagentStop agent_type / agentName
-    { dialect: "claude", event: "SubagentStart", matcher: "Explore", field: "agent_type", expected: "Explore" },
-    { dialect: "claude", event: "SubagentStart", matcher: "^my-plugin:reviewer$", field: "agent_type", expected: "my-plugin:reviewer" },
-    { dialect: "claude", event: "SubagentStop", matcher: "^Plan$", field: "agent_type", expected: "Plan" },
-    { dialect: "grok", event: "SubagentStart", matcher: "researcher|worker", field: "agent_type", expected: "researcher" },
-    { dialect: "grok", event: "SubagentStop", matcher: "^researcher$", field: "agent_type", expected: "researcher" },
-    { dialect: "codex", event: "SubagentStart", matcher: "^explorer$", field: "agent_type", expected: "explorer" },
-    { dialect: "codex", event: "SubagentStop", matcher: "reviewer|worker", field: "agent_type", expected: "reviewer" },
-    { dialect: "codex", event: "SubagentStart", matcher: "", field: "agent_type", expected: "worker" },
-    { dialect: "claude", event: "SubagentStart", matcher: ".*", field: "agent_type", expected: "general-purpose" },
-    { dialect: "copilot", event: "subagentStart", matcher: "^security-review$", field: "agentName", expected: "security-review" },
-    { dialect: "copilot", event: "notification", matcher: "foo|permission_prompt", field: "notification_type", expected: "permission_prompt" },
-
-    // Tool matchers across dialects
-    {
-      dialect: "codex",
-      event: "PreToolUse",
-      matcher: "^apply_patch$",
-      field: "tool_name",
-      expected: "apply_patch",
-      extra: (p) => assert.deepEqual(Object.keys(p.tool_input as Record<string, unknown>), ["command"]),
-    },
-    {
-      dialect: "codex",
-      event: "PreToolUse",
-      matcher: "^Edit$",
-      field: "tool_name",
-      expected: "apply_patch",
-      extra: (p) => assert.deepEqual(Object.keys(p.tool_input as Record<string, unknown>), ["command"]),
-    },
-    {
-      dialect: "codex",
-      event: "PostToolUse",
-      matcher: "^(?:Write|Bash)$",
-      field: "tool_name",
-      expected: "apply_patch",
-      extra: (p) => assert.equal(typeof p.tool_response, "string"),
-    },
-    {
-      dialect: "codex",
-      event: "PermissionRequest",
-      matcher: "^apply_patch$|^Bash$",
-      field: "tool_name",
-      expected: "apply_patch",
-      extra: (p) => assert.deepEqual(Object.keys(p.tool_input as Record<string, unknown>), ["command"]),
-    },
-    { dialect: "codex", event: "PreToolUse", matcher: "^Agent$", field: "tool_name", expected: "spawn_agent" },
-    { dialect: "codex", event: "PostToolUse", matcher: "Agent", field: "tool_name", expected: "spawn_agent" },
-    {
-      dialect: "codex",
-      event: "PreToolUse",
-      matcher: "^mcp__filesystem__read_file$",
-      field: "tool_name",
-      expected: "mcp__filesystem__read_file",
-    },
-    { dialect: "codex", event: "PreToolUse", matcher: "mcp__filesystem__.*", field: "tool_name", expected: "Bash" },
-    { dialect: "claude", event: "PreToolUse", matcher: "^Edit$", field: "tool_name", expected: "Edit" },
-    { dialect: "claude", event: "PreToolUse", matcher: "Edit, Write", field: "tool_name", expected: "Edit" },
-    { dialect: "codex", event: "PreToolUse", matcher: "Edit, Write", field: "tool_name", expected: "Bash" },
-    { dialect: "claude", event: "PreToolUse", matcher: "server\\.tool", field: "tool_name", expected: "server.tool" },
-    { dialect: "claude", event: "PreToolUse", matcher: "server.tool", field: "tool_name", expected: "Bash" },
-    { dialect: "codex", event: "PreToolUse", matcher: "^apply_(?:patch|edit)$", field: "tool_name", expected: "apply_patch" },
-    { dialect: "codex", event: "PreToolUse", matcher: "(^apply_patch$)|(^Bash$)", field: "tool_name", expected: "apply_patch" },
-    { dialect: "cursor", event: "postToolUse", matcher: "^MCP:search$", field: "tool_name", expected: "MCP:search" },
-    { dialect: "antigravity", event: "PreToolUse", matcher: "^Edit$", field: "toolCall", expected: undefined, extra: (p) => {
-      assert.equal((p.toolCall as { name: string }).name, "edit_file");
-    } },
-    { dialect: "copilot", event: "preToolUse", matcher: "^Edit$", field: "toolName", expected: "edit" },
-    { dialect: "copilot", event: "PreToolUse", matcher: "^apply_patch$", field: "tool_name", expected: "Edit" },
-    // Prototype-property literals remain plain data strings.
-    { dialect: "claude", event: "PreToolUse", matcher: "^constructor$", field: "tool_name", expected: "constructor" },
-    { dialect: "claude", event: "SubagentStart", matcher: "^toString$", field: "agent_type", expected: "toString" },
+  type MatrixRow = { dialect: HookDialect; events: string[]; values: string[]; other?: string; grokAlsoToolName?: boolean };
+  const rows: MatrixRow[] = [
+    { dialect: "claude", events: ["SessionStart"], values: ["startup", "resume", "clear", "compact", "fork"] },
+    { dialect: "codex", events: ["SessionStart"], values: ["startup", "resume", "clear", "compact", "fork"] },
+    { dialect: "grok", events: ["SessionStart"], values: ["startup", "resume", "clear", "compact", "fork"] },
+    { dialect: "claude", events: ["PreCompact", "PostCompact"], values: ["manual", "auto"] },
+    { dialect: "codex", events: ["PreCompact", "PostCompact"], values: ["manual", "auto"] },
+    { dialect: "grok", events: ["PreCompact", "PostCompact"], values: ["manual", "auto"] },
+    { dialect: "copilot", events: ["preCompact", "PreCompact"], values: ["manual", "auto"] },
+    { dialect: "claude", events: ["SessionEnd"], values: ["clear", "resume", "logout", "prompt_input_exit", "other"] },
+    { dialect: "codex", events: ["SessionEnd"], values: ["other"] },
+    { dialect: "grok", events: ["SessionEnd"], values: ["shutdown", "channel_closed"] },
+    { dialect: "claude", events: ["SubagentStart", "SubagentStop"], values: ["Explore", "Plan", "my-plugin:reviewer"] },
+    { dialect: "codex", events: ["SubagentStart", "SubagentStop"], values: ["explorer", "worker", "my-plugin:reviewer"] },
+    { dialect: "grok", events: ["SubagentStart", "SubagentStop", "SubagentEnd"], values: ["researcher", "worker"] },
+    { dialect: "cursor", events: ["subagentStart", "subagentStop"], values: ["explore", "generalPurpose"] },
+    { dialect: "copilot", events: ["subagentStart"], values: ["explore", "security-review"] },
+    { dialect: "copilot", events: ["notification"], values: ["permission_prompt", "agent_idle", "shell_completed"] },
+    { dialect: "claude", events: ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"], values: ["Bash", "Edit", "mcp__fs__read"] },
+    { dialect: "codex", events: ["PreToolUse", "PostToolUse", "PermissionRequest"], values: ["Bash", "apply_patch", "Edit", "Write", "Agent", "mcp__fs__read"] },
+    { dialect: "grok", events: ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied"], values: ["Bash", "Edit", "mcp__fs__read"], grokAlsoToolName: true },
+    { dialect: "cursor", events: ["preToolUse", "postToolUse", "postToolUseFailure"], values: ["Shell", "Read", "MCP:search"] },
+    { dialect: "antigravity", events: ["PreToolUse", "PostToolUse"], values: ["run_command", "read_file", "edit_file"] },
+    { dialect: "copilot", events: ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"], values: ["Bash", "Read", "Task"] },
+    { dialect: "copilot", events: ["preToolUse", "postToolUse", "postToolUseFailure", "permissionRequest"], values: ["bash", "view", "apply_patch"] },
   ];
 
-  for (const c of cases) {
-    const preset = buildHookStdinPreset(c.dialect, c.event, cwd, c.matcher);
-    const label = `${c.dialect} ${c.event} matcher=${JSON.stringify(c.matcher)}`;
-    if (c.expected !== undefined) {
-      assert.equal(preset.payload[c.field], c.expected, label);
+  let checked = 0;
+  for (const row of rows) {
+    for (const rawEvent of row.events) {
+      for (const spelling of spell(row.dialect, rawEvent)) {
+        for (const value of row.values) {
+          for (const matcher of matcherForms(value, row.other)) {
+            const preset = buildHookStdinPreset(row.dialect, spelling, cwd, matcher);
+            const label = `${row.dialect} ${spelling} matcher=${JSON.stringify(matcher)}`;
+            assert.equal(preset.event, rawEvent, label);
+            const emitted = readMatchField(row.dialect, preset.event, preset.payload);
+            assert.equal(typeof emitted, "string", `${label}: emitted match field missing`);
+            assert.equal(acceptedByMatcher(row.dialect, preset.event, emitted as string, matcher), true, `${label}: emitted=${JSON.stringify(emitted)}`);
+            if (row.grokAlsoToolName) {
+              assert.equal(preset.payload.toolName, emitted, `${label}: Grok camelCase toolName`);
+            }
+            checked += 1;
+          }
+        }
+      }
     }
-    c.extra?.(preset.payload);
   }
+
+  // Translated-tool alternatives select the candidate already in the event's native vocabulary.
+  const nativePreference: Array<[HookDialect, string, string, string]> = [
+    ["copilot", "PreToolUse", "^(apply_patch|Read)$", "Read"],
+    ["copilot", "PermissionRequest", "^(apply_patch|Read)$", "Read"],
+    ["copilot", "preToolUse", "^(Edit|view)$", "view"],
+    ["copilot", "permissionRequest", "^(Edit|view)$", "view"],
+    ["cursor", "preToolUse", "^(Edit|Read)$", "Read"],
+    ["cursor", "postToolUse", "^(Edit|Read)$", "Read"],
+    ["cursor", "postToolUseFailure", "^(Edit|Read)$", "Read"],
+    ["antigravity", "PreToolUse", "^(Edit|read_file)$", "read_file"],
+    ["antigravity", "PostToolUse", "^(Edit|read_file)$", "read_file"],
+    ["codex", "PreToolUse", "^(Edit|Write)$", "apply_patch"],
+    ["codex", "PreToolUse", "^(Agent|Bash)$", "spawn_agent"],
+  ];
+  for (const [dialect, event, matcher, expected] of nativePreference) {
+    const preset = buildHookStdinPreset(dialect, event, cwd, matcher);
+    const emitted = readMatchField(dialect, preset.event, preset.payload);
+    assert.equal(emitted, expected, `${dialect} ${event} ${matcher}`);
+    assert.equal(acceptedByMatcher(dialect, preset.event, emitted as string, matcher), true, `${dialect} ${event} ${matcher}`);
+    checked += 1;
+  }
+
+  t.diagnostic(`${checked} cases`);
 });
 
-test("unsupported, invalid, or pathological regex matchers safely fall back to editable defaults", () => {
+test("dialect-specific edge cases, exact lists, anchors, dotted names, and unsupported pattern fallbacks", () => {
   const cwd = "/tmp/packdeck-matcher-workspace";
+
+  // Claude comma lists work on Claude only; Codex treats "," as regex syntax.
+  assert.equal(buildHookStdinPreset("claude", "SessionStart", cwd, "resume, clear").payload.source, "resume");
+  assert.equal(buildHookStdinPreset("claude", "PreToolUse", cwd, "Edit, Write").payload.tool_name, "Edit");
+  assert.equal(buildHookStdinPreset("codex", "SessionStart", cwd, "resume, clear").payload.source, "startup");
+  assert.equal(buildHookStdinPreset("codex", "PreToolUse", cwd, "Edit, Write").payload.tool_name, "Bash");
+
+  // Long plain lists are not truncated before finding a valid value (both Claude exact list and Codex regex alternation).
+  const longList = `${Array.from({ length: 64 }, (_, i) => `x${i}`).join("|")}|resume`;
+  assert.equal(buildHookStdinPreset("claude", "SessionStart", cwd, longList).payload.source, "resume");
+  assert.equal(buildHookStdinPreset("codex", "SessionStart", cwd, longList).payload.source, "resume");
+
+  // End anchors stay local to their own branch.
+  assert.equal(buildHookStdinPreset("claude", "SessionStart", cwd, "^(resume|clear$)$").payload.source, "resume");
+  assert.equal(buildHookStdinPreset("codex", "PreToolUse", cwd, "^(apply_patch|Edit$)$").payload.tool_name, "apply_patch");
+  assert.equal(buildHookStdinPreset("codex", "PreToolUse", cwd, "^(a|b$)c$").payload.tool_name, "ac");
+  assert.equal(buildHookStdinPreset("codex", "PreToolUse", cwd, "^(a$)b$").payload.tool_name, "Bash");
+
+  // Bare dotted names remain supported while quantified .* falls back to the default.
+  assert.equal(buildHookStdinPreset("claude", "PreToolUse", cwd, "server.tool").payload.tool_name, "server.tool");
+  assert.equal(buildHookStdinPreset("claude", "PreToolUse", cwd, "server\\.tool").payload.tool_name, "server.tool");
+  assert.equal(buildHookStdinPreset("codex", "PreToolUse", cwd, "mcp__filesystem__.*").payload.tool_name, "Bash");
+
+  // Documented closed enums keep their defaults when only unknown/removed values appear.
+  assert.equal(buildHookStdinPreset("claude", "SessionStart", cwd, "unknown_only").payload.source, "startup");
+  assert.equal(buildHookStdinPreset("claude", "SessionEnd", cwd, "bypass_permissions_disabled").payload.reason, "other");
+  assert.equal(buildHookStdinPreset("codex", "SessionEnd", cwd, "clear").payload.reason, "other");
+  assert.equal(buildHookStdinPreset("grok", "SessionEnd", cwd, "clear").payload.reason, "shutdown");
+  assert.equal(buildHookStdinPreset("copilot", "sessionStart", cwd, "resume").payload.source, "new");
+
+  // Grok native payload fields match what Grok's own matcher tests.
+  const grokCompact = buildHookStdinPreset("grok", "PreCompact", cwd, "^auto$").payload;
+  assert.equal(grokCompact.source, "auto");
+  assert.equal("trigger" in grokCompact, false);
+  const grokSubagentEnd = buildHookStdinPreset("grok", "SubagentEnd", cwd, "^worker$").payload;
+  assert.equal(grokSubagentEnd.subagentType, "worker");
+  assert.equal("tool_name" in grokSubagentEnd, false);
+
+  // Codex patch and permission shapes follow the resolved tool.
+  const codexPatch = buildHookStdinPreset("codex", "PermissionRequest", cwd, "^apply_patch$|^Bash$").payload;
+  assert.equal(codexPatch.tool_name, "apply_patch");
+  assert.deepEqual(Object.keys(codexPatch.tool_input as Record<string, unknown>), ["command"]);
+  const codexPost = buildHookStdinPreset("codex", "PostToolUse", cwd, "^(?:Write|Bash)$").payload;
+  assert.equal(codexPost.tool_name, "apply_patch");
+  assert.equal(typeof codexPost.tool_response, "string");
+
+  // Prototype-property literals remain plain data strings.
+  assert.equal(buildHookStdinPreset("claude", "PreToolUse", cwd, "^constructor$").payload.tool_name, "constructor");
+  assert.equal(buildHookStdinPreset("claude", "SubagentStart", cwd, "^toString$").payload.agent_type, "toString");
+
+  // Unsupported, invalid, or pathological regexes fall back cleanly.
   const unsupported = [
     "",
     "   ",
@@ -212,8 +248,6 @@ test("unsupported, invalid, or pathological regex matchers safely fall back to e
     "resume)clear",
     "a^b",
     "a$b",
-    "^(a$)b$",
-    "^(a|b$)c$",
     "x(^a$)",
     "(?i)resume",
     "\\d+",
@@ -222,48 +256,32 @@ test("unsupported, invalid, or pathological regex matchers safely fall back to e
     "((((((((((resume))))))))))",
     "a".repeat(600),
     "^()$",
-    "resume",
   ];
   for (const matcher of unsupported) {
-    const expectedSource = matcher === "resume" ? "resume" : "startup";
-    const expectedTool = matcher === "resume" ? "resume" : "Bash";
-    assert.equal(
-      buildHookStdinPreset("claude", "SessionStart", cwd, matcher).payload.source,
-      expectedSource,
-      `SessionStart matcher=${JSON.stringify(matcher)}`,
-    );
-    assert.equal(
-      buildHookStdinPreset("codex", "PreToolUse", cwd, matcher).payload.tool_name,
-      expectedTool,
-      `PreToolUse matcher=${JSON.stringify(matcher)}`,
-    );
+    assert.equal(buildHookStdinPreset("claude", "SessionStart", cwd, matcher).payload.source, "startup", `SessionStart ${JSON.stringify(matcher)}`);
+    assert.equal(buildHookStdinPreset("codex", "PreToolUse", cwd, matcher).payload.tool_name, "Bash", `PreToolUse ${JSON.stringify(matcher)}`);
   }
+
   // Bounded expansion handles repeated alternations cleanly without backtracking or blowing up memory.
   const repeated = "(a|b)".repeat(10);
   assert.equal(buildHookStdinPreset("claude", "SessionStart", cwd, repeated).payload.source, "startup");
   assert.equal(buildHookStdinPreset("codex", "PreToolUse", cwd, repeated).payload.tool_name, "aaaaaaaaaa");
-  // An unsupported branch before a literal branch still yields the literal alternative,
-  // while a lookahead containing a valid word must not expose that word.
-  assert.equal(
-    buildHookStdinPreset("codex", "PreCompact", cwd, "foo(?i)bar|auto").payload.trigger,
-    "auto",
-  );
-  assert.equal(
-    buildHookStdinPreset("codex", "SessionStart", cwd, "^(?:(?!resume)startup|clear)$").payload.source,
-    "clear",
-  );
+
+  // Unsupported branches with nested parens do not hide valid sibling branches or expose lookahead text.
+  assert.equal(buildHookStdinPreset("codex", "PreCompact", cwd, "foo(?i)bar|auto").payload.trigger, "auto");
+  assert.equal(buildHookStdinPreset("codex", "SessionStart", cwd, "^(?:(?!resume)startup|clear)$").payload.source, "clear");
 });
 
 test("packdeck hooks test previews and runs matcher-selected inputs and preserves explicit stdin overrides", (t) => {
-  const entries = [
-    { event: "SessionStart", matcher: "resume" },
-    { event: "PreCompact", matcher: "auto" },
-    { event: "SessionEnd", matcher: "logout" },
-    { event: "SubagentStart", matcher: "^my-plugin:reviewer$" },
-    { event: "PreToolUse", matcher: "^apply_patch$" },
-    { event: "PreToolUse", matcher: "mcp__filesystem__.*" },
+  const cases: ReadonlyArray<{ event: string; matcher: string; field: string; expected: string }> = [
+    { event: "SessionStart", matcher: "resume", field: "source", expected: "resume" },
+    { event: "PreCompact", matcher: "auto", field: "trigger", expected: "auto" },
+    { event: "SessionEnd", matcher: "logout", field: "reason", expected: "logout" },
+    { event: "SubagentStart", matcher: "^my-plugin:reviewer$", field: "agent_type", expected: "my-plugin:reviewer" },
+    { event: "PreToolUse", matcher: "^apply_patch$", field: "tool_name", expected: "apply_patch" },
+    { event: "PreToolUse", matcher: "mcp__filesystem__.*", field: "tool_name", expected: "Bash" },
   ];
-  const { root, homes, outFiles } = installHooks(t, "claude", entries);
+  const { root, homes, outFiles } = installHooks(t, "claude", cases);
   const env = { ...fileOnlyEnv(root), PACKDECK_GROK_SYSTEM_DIR: homes.grokSystem };
   const cli = (...args: string[]) => {
     const res = spawnSync(process.execPath, [path.resolve("src/bin.js"), "hooks", ...args], {
@@ -278,21 +296,11 @@ test("packdeck hooks test previews and runs matcher-selected inputs and preserve
   };
 
   const listed: Array<{ id: string; rawEvent?: string; matcher: string }> = JSON.parse(cli("list", "--harness", "claude", "--json"));
-  const expectations: Array<{ event: string; matcher: string; field: string; expected: string }> = [
-    { event: "SessionStart", matcher: "resume", field: "source", expected: "resume" },
-    { event: "PreCompact", matcher: "auto", field: "trigger", expected: "auto" },
-    { event: "SessionEnd", matcher: "logout", field: "reason", expected: "logout" },
-    { event: "SubagentStart", matcher: "^my-plugin:reviewer$", field: "agent_type", expected: "my-plugin:reviewer" },
-    { event: "PreToolUse", matcher: "^apply_patch$", field: "tool_name", expected: "apply_patch" },
-    { event: "PreToolUse", matcher: "mcp__filesystem__.*", field: "tool_name", expected: "Bash" },
-  ];
-
-  for (const [index, exp] of expectations.entries()) {
+  for (const [index, exp] of cases.entries()) {
     const hook = listed.find((item) => item.rawEvent === exp.event && item.matcher === exp.matcher)!;
     assert.ok(hook, `missing hook ${exp.event} ${exp.matcher}`);
     const preview = JSON.parse(cli("test", hook.id, "--json"));
-    const previewPayload = JSON.parse(preview.stdinJson) as Record<string, unknown>;
-    assert.equal(previewPayload[exp.field], exp.expected, `preview ${exp.event} ${exp.matcher}`);
+    assert.equal(JSON.parse(preview.stdinJson)[exp.field], exp.expected, `preview ${exp.event} ${exp.matcher}`);
 
     const result = JSON.parse(cli("test", hook.id, "--run", "--preview-hash", preview.previewHash, "--json"));
     assert.equal(result.exitCode, 0, `run ${exp.event} ${exp.matcher}`);
@@ -300,7 +308,6 @@ test("packdeck hooks test previews and runs matcher-selected inputs and preserve
     assert.equal(received[exp.field], exp.expected, `received ${exp.event} ${exp.matcher}`);
   }
 
-  // Explicit --stdin override stays authoritative over the matcher-selected preset.
   const resumeHook = listed.find((item) => item.rawEvent === "SessionStart" && item.matcher === "resume")!;
   const override = JSON.stringify({ hook_event_name: "SessionStart", source: "fork" });
   const overridePreview = JSON.parse(cli("test", resumeHook.id, "--stdin", override, "--json"));
@@ -310,30 +317,22 @@ test("packdeck hooks test previews and runs matcher-selected inputs and preserve
 });
 
 test("Codex engine preview and run deliver matcher-selected fields with Codex's documented schema", async (t) => {
-  const { engine, ids, outFiles } = installHooks(t, "codex", [
-    { event: "SessionStart", matcher: "unknown|resume" },
-    { event: "PreCompact", matcher: "^auto$" },
-    { event: "SessionEnd", matcher: "clear" },
-    { event: "SubagentStart", matcher: "^explorer$" },
-    { event: "PreToolUse", matcher: "^apply_patch$" },
-    { event: "PreToolUse", matcher: "^Edit$" },
-    { event: "PreToolUse", matcher: "^Agent$" },
-  ]);
-  const expected: Array<[string, string]> = [
-    ["source", "resume"],
-    ["trigger", "auto"],
-    ["reason", "other"],
-    ["agent_type", "explorer"],
-    ["tool_name", "apply_patch"],
-    ["tool_name", "apply_patch"],
-    ["tool_name", "spawn_agent"],
+  const cases: ReadonlyArray<{ event: string; matcher: string; field: string; expected: string }> = [
+    { event: "SessionStart", matcher: "unknown|resume", field: "source", expected: "resume" },
+    { event: "PreCompact", matcher: "^auto$", field: "trigger", expected: "auto" },
+    { event: "SessionEnd", matcher: "clear", field: "reason", expected: "other" },
+    { event: "SubagentStart", matcher: "^explorer$", field: "agent_type", expected: "explorer" },
+    { event: "PreToolUse", matcher: "^apply_patch$", field: "tool_name", expected: "apply_patch" },
+    { event: "PreToolUse", matcher: "^Edit$", field: "tool_name", expected: "apply_patch" },
+    { event: "PreToolUse", matcher: "^Agent$", field: "tool_name", expected: "spawn_agent" },
   ];
-  await Promise.all(expected.map(async ([field, value], index) => {
+  const { engine, ids, outFiles } = installHooks(t, "codex", cases);
+  await Promise.all(cases.map(async (exp, index) => {
     const preview = engine.previewHookTest(ids[index]);
-    assert.equal(JSON.parse(preview.stdinJson)[field], value, `preview index ${index}`);
+    assert.equal(JSON.parse(preview.stdinJson)[exp.field], exp.expected, `preview ${exp.event} ${exp.matcher}`);
     const res = await engine.runHookTest(ids[index], { confirmed: true, previewHash: preview.previewHash });
-    assert.equal(res.exitCode, 0, `run index ${index}`);
+    assert.equal(res.exitCode, 0, `run ${exp.event} ${exp.matcher}`);
     const received = JSON.parse(fs.readFileSync(outFiles[index], "utf8")) as Record<string, unknown>;
-    assert.equal(received[field], value, `received index ${index}`);
+    assert.equal(received[exp.field], exp.expected, `received ${exp.event} ${exp.matcher}`);
   }));
 });
