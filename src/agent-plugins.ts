@@ -1,6 +1,5 @@
-import type { ClosedFolder } from "./closed-folders.ts";
 import { HARNESSES, type HarnessSpec } from "./harnesses.ts";
-import { manifestParents, manifestRootId, manifestUnopenedRoots, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
+import { manifestParents, manifestRootId, manifestUnopenedRoot, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { checkedLogo, fetchLogo, logoHash, readLogo } from "./agent-logo.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import type { ChangeSet, Plugin } from "./plugins.ts";
@@ -38,7 +37,7 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
   const roots = new Map(base.skillRoots.map((root) => [root.id, root]));
   const unavailable = new Map<string, string[]>();
   const unresolvedParents: string[] = [];
-  const unopenedAgentRoots = new Map<string, ClosedFolder>();
+  const unavailableManifests = new Map<string, Manifest>();
   const specs = HARNESSES.filter((spec) => spec.id !== "custom" && !records.get(spec.id)?.removed);
   for (const [id, plugin] of records) {
     if (!plugin.manifest) continue;
@@ -54,10 +53,24 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
       // Keep names for collision checks and removal, never paths for scanning or Restore.
       unavailable.set(plugin.id, plugin.manifest.skills.map((_, index) => manifestRootId(id, index)));
       unresolvedParents.push(...manifestParents(plugin.manifest, base));
-      for (const [rootId, closed] of manifestUnopenedRoots(plugin.manifest, base)) unopenedAgentRoots.set(rootId, closed);
+      if (plugin.enabled) unavailableManifests.set(id, plugin.manifest);
       plugin.detail = error instanceof Error ? error.message : String(error);
     }
   }
+  const unopenedAgentRoot = unavailableManifests.size
+    ? (rootId: string) => {
+        for (const [id, manifest] of unavailableManifests) {
+          const prefix = `agent-${id}-`;
+          if (!rootId.startsWith(prefix)) continue;
+          const rest = rootId.slice(prefix.length);
+          if (!/^\d+$/.test(rest)) continue;
+          const index = Number(rest);
+          if (index >= manifest.skills.length) continue;
+          return manifestUnopenedRoot(manifest, index, base);
+        }
+        return undefined;
+      }
+    : undefined;
   const all = [...roots.values()];
   const active = (id: string) => !inactive.has(id);
   const skillRoots = all.flatMap((root) => {
@@ -66,7 +79,7 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
     return harnesses.length ? [{ ...root, harnesses, configHarnesses: root.configHarnesses?.filter(active) }] : [];
   });
   const agentNames = new Map(specs.map((spec) => [spec.id, spec.short]));
-  const homes = { ...base, skillRoots, inactiveAgents: [...inactive], agentNames, unresolvedParents, ...(unopenedAgentRoots.size ? { unopenedAgentRoots } : {}) };
+  const homes = { ...base, skillRoots, inactiveAgents: [...inactive], agentNames, unresolvedParents, ...(unopenedAgentRoot ? { unopenedAgentRoot } : {}) };
   const reserved = new Set([...roots.keys(), ...[...unavailable.values()].flat()]);
   return { homes, all, unavailable, reserved, resolved: cache, specs: images ? specs.map((spec) => agentSpec(base.packdeck, spec, records.get(spec.id))) : specs };
 }

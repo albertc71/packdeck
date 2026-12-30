@@ -234,19 +234,6 @@ export function unopenedParent(target: string): ClosedFolder | undefined {
   }
 }
 
-// The outermost closed folder that stops Packdeck from looking inside folder, or folder itself when its listing
-// cannot be read (such as mode 300 or Windows denied Read Data). A missing folder or plain file is gone, not unopened.
-export function unopenedFolder(folder: string): ClosedFolder | undefined {
-  const closed = outermostClosed(folder);
-  if (closed) return closed;
-  try {
-    fs.opendirSync(folder).closeSync();
-    return undefined;
-  } catch (error) {
-    return isGone(error) ? undefined : { path: folder, error: error as NodeJS.ErrnoException };
-  }
-}
-
 // Checks manifestHome -> folder with lstat only so a link on an added Agent's route is never opened or followed.
 function plainFolderRoute(folder: string, manifestHome: string): "plain" | "rejected" | ClosedFolder {
   let lastPlain: string | undefined;
@@ -268,17 +255,17 @@ function plainFolderRoute(folder: string, manifestHome: string): "plain" | "reje
   return "rejected";
 }
 
-// Like unopenedFolder, and when folder opens, finds the first subfolder (or linked folder when followLinks is true)
-// inside it that Packdeck cannot look inside. When manifestHome is given, checks the plain-folder route first without
-// following links.
+// The outermost closed folder keeping Packdeck from looking inside folder, or the first folder inside it (including
+// folder itself when its listing cannot be read, or a linked folder when followLinks is true) that cannot be opened.
+// When manifestHome is given, checks the plain-folder route first without following links.
 export function unopenedInSkillsFolder(folder: string, followLinks = true, manifestHome?: string): ClosedFolder | undefined {
   if (manifestHome !== undefined) {
     const route = plainFolderRoute(folder, manifestHome);
     if (route === "rejected") return undefined;
     if (route !== "plain") return route;
   }
-  const top = unopenedFolder(folder);
-  if (top) return top;
+  const closed = outermostClosed(folder);
+  if (closed) return closed;
   let found: ClosedFolder | undefined;
   walkSkillFolders(
     folder,

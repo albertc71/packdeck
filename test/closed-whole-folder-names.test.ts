@@ -358,8 +358,21 @@ test("custom roots, added Agent roots, symlink boundaries, staged recovery, plai
         new RegExp(`Packdeck could not open ${escapeRegExp(agentHome)} \\(EACCES\\), so Daily keeps that name until the folder opens`),
       );
 
+      const extra = path.join(root, "extra");
+      writeSkill(path.join(extra, "skills", "triage"), "triage");
       reopened.add(clash2);
-      assert.throws(() => reopened.addToProfile("Daily", "clash2"), /unknown pack installed:agent-deepseek-0/);
+      reopened.add(extra);
+      const clashPattern = new RegExp(`Packdeck could not open ${escapeRegExp(agentHome)} \\(EACCES\\), so Daily keeps that name until the folder opens`);
+      assert.throws(() => reopened.addToProfile("Daily", "clash2"), clashPattern);
+      assert.throws(() => reopened.addManyToProfile("Daily", [{ packId: "clash2" }]), clashPattern);
+      const pluginSet = { operations: [{ op: "add-member" as const, profile: "profile:Daily", pack: "pack:clash2" }] };
+      const checked = reopened.plugins.check(pluginSet);
+      assert.equal(checked.ok, false);
+      assert.match(checked.refusals[0].text, clashPattern);
+      assert.throws(() => reopened.plugins.apply(pluginSet), clashPattern);
+      // Non-colliding additions still enforce the missing-pack guard.
+      assert.throws(() => reopened.addToProfile("Daily", "extra"), /unknown pack /);
+
       const preview = reopened.previewProfileImport(bundle, { mode: "merge" });
       assert.equal(preview.canApply, false);
       assert.match(preview.profiles[0].blockDetail!, new RegExp(`Packdeck could not open ${escapeRegExp(agentHome)} \\(EACCES\\)`));
@@ -388,7 +401,8 @@ test("custom roots, added Agent roots, symlink boundaries, staged recovery, plai
     assert.throws(() => afterOpen.addToProfile("Daily", "clash2"), /Daily already holds a skill named deploy-checks/);
   }
 
-  // Replacing an added Agent's root or parent with a symlink must never open or list the link target.
+  // Replacing an added Agent's root or parent with a symlink must never open or list the link target,
+  // and unavailable manifests must not walk unheld or paused Agents during unrelated lookups.
   {
     const { root, homes, engine } = setup(t);
     const agentHome = path.join(root, ".deepseek");
@@ -407,33 +421,142 @@ test("custom roots, added Agent roots, symlink boundaries, staged recovery, plai
     engine.addToProfile("Daily", agentPackId);
 
     const outside = scratchFolder(t, "packdeck-outside-link-target-");
-    const outsideClosed = path.join(outside, "secret");
+    const outsideSkills = path.join(outside, "skills");
+    const outsideClosed = path.join(outsideSkills, "secret");
     fs.mkdirSync(outsideClosed, { recursive: true });
     const clash = path.join(root, "clash");
     writeSkill(path.join(clash, "skills", "deploy-checks"), "deploy-checks");
     engine.add(clash);
 
+    const probed: string[] = [];
+    const origReaddir = fs.readdirSync;
+    const origOpendir = fs.opendirSync;
+    const recordProbe = (target: fs.PathLike) => {
+      const text = String(target);
+      if (text.startsWith(agentHome) || text.startsWith(outside)) probed.push(text);
+    };
     const reopenOutside = denyRead(outsideClosed);
     try {
-      fs.rmSync(agentSkills, { recursive: true });
-      fs.symlinkSync(outside, agentSkills, "dir");
+      t.mock.method(fs, "readdirSync", ((target: fs.PathLike, ...rest: unknown[]) => {
+        recordProbe(target);
+        return (origReaddir as (...args: unknown[]) => unknown)(target, ...rest);
+      }) as typeof fs.readdirSync);
+      t.mock.method(fs, "opendirSync", ((target: fs.PathLike, ...rest: unknown[]) => {
+        recordProbe(target);
+        return (origOpendir as (...args: unknown[]) => unknown)(target, ...rest);
+      }) as typeof fs.opendirSync);
 
-      const st = engine.status();
-      assert.deepEqual(st.unopenedWholeFolders, []);
+      fs.rmSync(agentSkills, { recursive: true });
+      fs.symlinkSync(outsideSkills, agentSkills, "dir");
+
+      assert.deepEqual(engine.status().unopenedWholeFolders, []);
       assert.throws(() => engine.addToProfile("Daily", "clash"), (error: Error) => {
         assert.ok(!error.message.includes(outside), `must not probe link target: ${error.message}`);
         assert.ok(!error.message.includes("Packdeck could not open"), error.message);
         return true;
       });
+      assert.deepEqual(probed, []);
 
-      // Also check after losing the library and replacing the Agent's parent folder with a symlink.
-      fs.rmSync(path.join(homes.packdeck, "library"), { recursive: true });
+      // Replace the Agent's parent folder with a symlink to outside (which contains skills/secret closed).
       fs.rmSync(agentHome, { recursive: true });
       fs.symlinkSync(outside, agentHome, "dir");
+      assert.deepEqual(engine.status().unopenedWholeFolders, []);
+      assert.throws(() => engine.addToProfile("Daily", "clash"), (error: Error) => {
+        assert.ok(!error.message.includes(outside), `must not probe link target: ${error.message}`);
+        assert.ok(!error.message.includes("Packdeck could not open"), error.message);
+        return true;
+      });
+      assert.deepEqual(probed, []);
+
+      // Same parent symlink after losing the library and reopening the engine (unresolved-manifest fallback path).
+      fs.rmSync(path.join(homes.packdeck, "library"), { recursive: true });
       const reopened = openEngine({ home: homes.packdeck, homes: defaultHomes(root), allowRoots: [root], registerWithCli: false });
       assert.deepEqual(reopened.status().unopenedWholeFolders, []);
+      assert.deepEqual(probed, []);
     } finally {
+      t.mock.restoreAll();
       reopenOutside();
+    }
+  }
+
+  // An unheld or switched-off added Agent whose manifest cannot resolve must not have its skill tree walked.
+  {
+    const { root, homes, engine } = setup(t);
+    const orbitHome = path.join(root, ".orbit");
+    const orbitSkills = path.join(orbitHome, "skills");
+    const orbitHooks = path.join(orbitHome, "hooks");
+    writeSkill(path.join(orbitSkills, "orbit-check"), "orbit-check");
+    fs.mkdirSync(orbitHooks, { recursive: true });
+    engine.plugins.apply({
+      operations: [{
+        op: "add",
+        id: "agent:orbit",
+        manifest: {
+          id: "orbit",
+          name: "Orbit Harness",
+          reload: "open a fresh session",
+          skills: [{ path: "~/.orbit/skills", switch: "quarantine" }],
+          hooks: [{ path: "~/.orbit/hooks", switch: "quarantine" }],
+        },
+      }],
+    });
+    const orbitPackId = "installed:agent-orbit-0";
+    engine.scan();
+
+    // Break manifest resolution by removing hooks while skills remains open.
+    fs.rmSync(orbitHooks, { recursive: true });
+    const probed: string[] = [];
+    const origReaddir = fs.readdirSync;
+    const origOpendir = fs.opendirSync;
+    const recordProbe = (target: fs.PathLike) => {
+      const text = String(target);
+      if (text.startsWith(orbitHome)) probed.push(text);
+    };
+    try {
+      t.mock.method(fs, "readdirSync", ((target: fs.PathLike, ...rest: unknown[]) => {
+        recordProbe(target);
+        return (origReaddir as (...args: unknown[]) => unknown)(target, ...rest);
+      }) as typeof fs.readdirSync);
+      t.mock.method(fs, "opendirSync", ((target: fs.PathLike, ...rest: unknown[]) => {
+        recordProbe(target);
+        return (origOpendir as (...args: unknown[]) => unknown)(target, ...rest);
+      }) as typeof fs.opendirSync);
+
+      engine.status();
+      engine.plugins.list();
+      assert.deepEqual(probed, []);
+
+      // Switch the Agent Off (paused) and verify even a saved profile hold with missing library and missing hooks
+      // never probes the paused Agent's skill tree (docs/plugins.md: Off pauses scans for that reader).
+      t.mock.restoreAll();
+      fs.mkdirSync(orbitHooks, { recursive: true });
+      engine.scan();
+      engine.plugins.apply({ operations: [{ op: "switch", id: "agent:orbit", enabled: false }] });
+      fs.writeFileSync(
+        path.join(homes.packdeck, "profiles.json"),
+        JSON.stringify([{ name: "Daily", on: false, members: [{ packId: orbitPackId }] }], null, 2) + "\n",
+      );
+      fs.writeFileSync(
+        path.join(homes.packdeck, "held-names.json"),
+        JSON.stringify([{ profile: "Daily", packId: orbitPackId, names: ["orbit-check"] }], null, 2) + "\n",
+      );
+      fs.rmSync(orbitHooks, { recursive: true });
+      fs.rmSync(path.join(homes.packdeck, "library"), { recursive: true });
+
+      t.mock.method(fs, "readdirSync", ((target: fs.PathLike, ...rest: unknown[]) => {
+        recordProbe(target);
+        return (origReaddir as (...args: unknown[]) => unknown)(target, ...rest);
+      }) as typeof fs.readdirSync);
+      t.mock.method(fs, "opendirSync", ((target: fs.PathLike, ...rest: unknown[]) => {
+        recordProbe(target);
+        return (origOpendir as (...args: unknown[]) => unknown)(target, ...rest);
+      }) as typeof fs.opendirSync);
+
+      const reopened = openEngine({ home: homes.packdeck, homes: defaultHomes(root), allowRoots: [root], registerWithCli: false });
+      assert.deepEqual(reopened.status().unopenedWholeFolders, []);
+      assert.deepEqual(probed, []);
+    } finally {
+      t.mock.restoreAll();
     }
   }
 
@@ -543,8 +666,21 @@ test("custom roots, added Agent roots, symlink boundaries, staged recovery, plai
     engine.addToProfile("Daily", "installed:claude");
     engine.addToProfile("Daily", "handbook");
 
-    // Alphabetically earlier closed subfolder beside closed code-review and open sql-tuning before scan:
-    // code-review names its own closed folder while open sql-tuning keeps a plain present-skill clash.
+    // Alphabetically earlier closed subfolder beside closed/unsearchable code-review and open sql-tuning:
+    // both before scan and after scanning with mode-400 code-review plus an open sql-tuning whose SKILL.md alone is
+    // unreadable, code-review must name its own folder (not alpha) while sql-tuning keeps a plain present-skill clash.
+    engine.createProfile("IncomingReview");
+    engine.addToProfile("IncomingReview", "review-pack");
+    const reviewBundle = JSON.parse(engine.exportProfiles({ profiles: ["IncomingReview"] }).json);
+    reviewBundle.profiles[0].name = "Daily";
+    engine.deleteProfile("IncomingReview");
+
+    engine.createProfile("IncomingSql");
+    engine.addToProfile("IncomingSql", "sql-pack");
+    const sqlBundle = JSON.parse(engine.exportProfiles({ profiles: ["IncomingSql"] }).json);
+    sqlBundle.profiles[0].name = "Daily";
+    engine.deleteProfile("IncomingSql");
+
     const alpha = path.join(claudeSkills, "alpha");
     fs.mkdirSync(alpha, { recursive: true });
     const reopenAlpha = denyRead(alpha);
@@ -561,8 +697,51 @@ test("custom roots, added Agent roots, symlink boundaries, staged recovery, plai
       });
     } finally {
       reopenReview();
+    }
+    const codeReviewDir = path.join(claudeSkills, "code-review");
+    const sqlSkillFile = path.join(claudeSkills, "sql-tuning", "SKILL.md");
+    const reopenReview400 = denyEntry(codeReviewDir);
+    fs.chmodSync(sqlSkillFile, 0o000);
+    try {
+      engine.scan();
+      const reviewOwnPattern = new RegExp(`Packdeck could not open ${escapeRegExp(codeReviewDir)} \\(EACCES\\)`);
+      for (const run of [
+        () => engine.addToProfile("Daily", "review-pack"),
+        () => engine.addManyToProfile("Daily", [{ packId: "review-pack" }]),
+        () => engine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:review-pack" }] }),
+      ]) {
+        assert.throws(run, (error: Error) => {
+          assert.match(error.message, reviewOwnPattern);
+          assert.ok(!error.message.includes(alpha), `must blame code-review, not alpha: ${error.message}`);
+          return true;
+        });
+      }
+      const reviewPreview = engine.previewProfileImport(reviewBundle, { mode: "merge" });
+      assert.equal(reviewPreview.canApply, false);
+      assert.match(reviewPreview.profiles[0].blockDetail!, reviewOwnPattern);
+      assert.ok(!reviewPreview.profiles[0].blockDetail!.includes(alpha), reviewPreview.profiles[0].blockDetail);
+
+      for (const run of [
+        () => engine.addToProfile("Daily", "sql-pack"),
+        () => engine.addManyToProfile("Daily", [{ packId: "sql-pack" }]),
+        () => engine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:sql-pack" }] }),
+      ]) {
+        assert.throws(run, (error: Error) => {
+          assert.match(error.message, /Daily already holds a skill named sql-tuning/);
+          assert.ok(!error.message.includes("Packdeck could not open"), error.message);
+          return true;
+        });
+      }
+      const sqlPreview = engine.previewProfileImport(sqlBundle, { mode: "merge" });
+      assert.equal(sqlPreview.canApply, false);
+      assert.match(sqlPreview.profiles[0].blockDetail!, /Daily already holds a skill named sql-tuning/);
+      assert.ok(!sqlPreview.profiles[0].blockDetail!.includes("Packdeck could not open"), sqlPreview.profiles[0].blockDetail);
+    } finally {
+      fs.chmodSync(sqlSkillFile, 0o644);
+      reopenReview400();
       reopenAlpha();
       fs.rmSync(alpha, { recursive: true });
+      engine.scan();
     }
 
     // Staged recovery path 1: lost handbook/files while pack.json remains (restoreBinding branch).

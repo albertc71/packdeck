@@ -2235,12 +2235,11 @@ function computeImportPreview(
 export function previewPortableProfileImport(
   home: string,
   input: string | unknown,
-  options: { mode?: ImportMode; homes?: WholeFolderRoots; skillRoots?: Homes["skillRoots"] } = {},
+  options: { mode?: ImportMode; homes?: WholeFolderRoots } = {},
 ): ProfileImportPreview {
   const mode: ImportMode = options.mode === "replace" ? "replace" : "merge";
   const bundle = parsePortableProfileBundle(input);
-  const folderRoots = options.homes ?? (options.skillRoots ? { skillRoots: options.skillRoots } : undefined);
-  return computeImportPreview(home, bundle, mode, undefined, folderRoots);
+  return computeImportPreview(home, bundle, mode, undefined, options.homes);
 }
 
 // Imports only profile memberships (always off for newly created profiles) and normalized tags.
@@ -2248,13 +2247,12 @@ export function previewPortableProfileImport(
 export function applyPortableProfileImport(
   home: string,
   input: string | unknown,
-  options: { mode?: ImportMode; digest?: string; picks?: Record<string, string>; homes?: WholeFolderRoots; skillRoots?: Homes["skillRoots"] } = {},
+  options: { mode?: ImportMode; digest?: string; picks?: Record<string, string>; homes?: WholeFolderRoots } = {},
 ): ImportProfilesResult {
   const mode: ImportMode = options.mode === "replace" ? "replace" : "merge";
   const bundle = parsePortableProfileBundle(input);
   const reading: ImportReading = { kept: new Map(), keys: new Map() };
-  const folderRoots = options.homes ?? (options.skillRoots ? { skillRoots: options.skillRoots } : undefined);
-  const preview = computeImportPreview(home, bundle, mode, reading, folderRoots);
+  const preview = computeImportPreview(home, bundle, mode, reading, options.homes);
 
   if (options.digest !== undefined && options.digest !== preview.digest) {
     throw new PackdeckError("profile import bundle changed since the preview was shown; preview it again");

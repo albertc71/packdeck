@@ -379,7 +379,7 @@ function followHeldNames(home: string, packId: string, found: SkillRecord[]): vo
   if (JSON.stringify(next) !== JSON.stringify(saved)) saveHeldNames(home, next);
 }
 
-export type WholeFolderRoots = Pick<Homes, "skillRoots" | "unopenedAgentRoots">;
+export type WholeFolderRoots = Pick<Homes, "skillRoots" | "unopenedAgentRoot">;
 export type WholeFolderCache = Map<string, ClosedFolder | undefined>;
 
 export interface HeldNameEntry {
@@ -393,17 +393,16 @@ function wholeFolderPlace(
   packId: string,
   packs: PackRecord[],
   roots?: WholeFolderRoots,
-): { folder?: string; followLinks: boolean; manifestHome?: string; prechecked?: ClosedFolder } {
+): { folder?: string; followLinks: boolean; manifestHome?: string; rootId?: string } {
   const pack = packs.find((item) => item.id === packId);
   const rootId = packId.startsWith("installed:") ? packId.slice("installed:".length) : undefined;
   const root = rootId === undefined ? undefined : roots?.skillRoots.find((item) => item.id === rootId);
   const folder = pack?.source ?? root?.path;
   const manifestHome = pack?.manifestHome ?? root?.manifestHome;
   if (folder !== undefined) {
-    return { folder, followLinks: !(manifestHome || root?.manifest), manifestHome };
+    return { folder, followLinks: !(manifestHome || root?.manifest), manifestHome, rootId };
   }
-  const prechecked = rootId === undefined ? undefined : roots?.unopenedAgentRoots?.get(rootId);
-  return { followLinks: false, prechecked };
+  return { followLinks: false, rootId };
 }
 
 function checkWholeFolder(
@@ -413,11 +412,17 @@ function checkWholeFolder(
   cache?: WholeFolderCache,
 ): ClosedFolder | undefined {
   const place = wholeFolderPlace(packId, packs, roots);
-  if (place.prechecked) return place.prechecked;
-  if (!place.folder) return undefined;
-  const key = `${place.followLinks ? "1" : "0"}\0${place.manifestHome ?? ""}\0${place.folder}`;
+  if (place.folder !== undefined) {
+    const key = `${place.followLinks ? "1" : "0"}\0${place.manifestHome ?? ""}\0${place.folder}`;
+    if (cache?.has(key)) return cache.get(key);
+    const found = unopenedInSkillsFolder(place.folder, place.followLinks, place.manifestHome);
+    cache?.set(key, found);
+    return found;
+  }
+  if (!place.rootId || !roots?.unopenedAgentRoot) return undefined;
+  const key = `agent\0${place.rootId}`;
   if (cache?.has(key)) return cache.get(key);
-  const found = unopenedInSkillsFolder(place.folder, place.followLinks, place.manifestHome);
+  const found = roots.unopenedAgentRoot(place.rootId);
   cache?.set(key, found);
   return found;
 }
@@ -455,8 +460,7 @@ function unopenedForPresentSkill(
   manifestHome?: string,
 ): ClosedFolder | undefined {
   if (
-    skill.unreadable !== undefined
-    || insideSource(skill.directory, wholeUnopened.path)
+    insideSource(skill.directory, wholeUnopened.path)
     || insideSource(wholeUnopened.path, skill.directory)
     || (pack && insideSource(pack.source, wholeUnopened.path))
   ) {
@@ -1902,10 +1906,10 @@ function heldSkills(
   skipMissing = false,
   all = profile,
   roots?: WholeFolderRoots,
+  cache: WholeFolderCache = new Map(),
 ): { present: NamedSkill[]; gone: NamedSkill[] } {
   const usable = presentSkills(profile, packs);
   const here = skipMissing ? availableMembers(usable.profile, usable.packs, true) : usable.profile;
-  const cache: WholeFolderCache = new Map();
   const unopenedWhole = wholeFolderUnopenedMap(all, usable.packs, roots, cache);
   const gone: NamedSkill[] = profile.members.flatMap((member) =>
     isSkillMember(member) && member.skillName !== undefined && member.packId.startsWith("installed:") && !here.members.includes(member) ? [{ packId: member.packId, name: member.skillName }] : []);
@@ -1921,11 +1925,35 @@ function heldSkills(
 
 // What is added has to be there.
 export function assertCanAdd(profile: Profile, added: ProfileMember[], packs: PackRecord[], held: HeldNames[], roots?: WholeFolderRoots): void {
-  const { present, gone } = heldSkills(profile, packs, held, false, profile, roots);
+  const cache: WholeFolderCache = new Map();
+  const incoming = profileSkills({ ...profile, members: added }, packs);
+  // When an existing member lost its library record, surface any known unopened-folder name collision before
+  // profileSkills throws "unknown pack", while keeping that guard for non-colliding additions.
+  if (profile.members.some((member) => isSkillMember(member) && !packs.some((pack) => pack.id === member.packId))) {
+    const usable = presentSkills(profile, packs);
+    const unopenedWhole = wholeFolderUnopenedMap(profile, usable.packs, roots, cache);
+    const closedHeld: NamedSkill[] = [
+      ...tagWholeFolderSkills(profileSkills(availableMembers(usable.profile, usable.packs, true), usable.packs), usable.packs, unopenedWhole, roots)
+        .filter((skill) => skill.unopened !== undefined),
+      ...missingHeldNames(profile, usable.packs, held, roots, cache)
+        .filter((skill) => skill.unopened !== undefined)
+        .map((skill) => ({ packId: skill.packId, name: skill.name, unopened: skill.unopened })),
+    ];
+    const byKey = new Map<string, NamedSkill>();
+    for (const skill of closedHeld) {
+      const key = skillNameKey(skill.name);
+      if (!byKey.has(key)) byKey.set(key, skill);
+    }
+    for (const skill of incoming) {
+      const earlier = byKey.get(skillNameKey(skill.name));
+      if (earlier) assertUniqueNames([earlier, skill], profile.name);
+    }
+  }
+  const { present, gone } = heldSkills(profile, packs, held, false, profile, roots, cache);
   const whole = new Set(added.filter(isWholePackMember).map((member) => member.packId));
   assertUniqueNames([
     ...present, ...gone,
-    ...profileSkills({ ...profile, members: added }, packs), ...gone.filter((skill) => whole.has(skill.packId)),
+    ...incoming, ...gone.filter((skill) => whole.has(skill.packId)),
   ], profile.name);
 }
 
@@ -2088,8 +2116,8 @@ export function skillPlace(skill: NamedSkill, other: NamedSkill): string {
   return skill.directory && (skill.packId.startsWith("installed:") || skill.packId === other.packId) ? `${skill.packId} (${skill.directory})` : skill.packId;
 }
 
-// folder is set on a gone name kept for a whole folder, and unopened when that folder cannot be opened.
-// The profile lists no such skill, so the refusal says where the name comes from and either how to free it or why it stays taken.
+// folder is set on a gone name kept for a whole folder; unopened is set when a whole folder holding or keeping the
+// name cannot be opened, so the refusal names that folder instead of calling the skill gone or omitting the cause.
 export function assertUniqueNames(skills: NamedSkill[], profileName: string): void {
   const seen = new Map<string, NamedSkill>();
   for (const skill of skills) {
