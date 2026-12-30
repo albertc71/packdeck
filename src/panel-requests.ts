@@ -482,7 +482,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       const skillsLoaded = Object.fromEntries(harnesses.filter(({ harness }) => !unknown.has(harness)).map(({ harness, activeItems, emittedProfileItems, publishedSkills = [] }) =>
         [harness, [...new Set([
           ...activeItems.flatMap((item) => item.kind === "skill" ? [item.name] : []),
-          ...[...emittedProfileItems.flatMap((item) => item.kind === "skill" ? [item.name] : []), ...publishedSkills].filter((name) => !heldOff(harness, name)),
+          ...emittedProfileItems.flatMap((item) => item.kind === "skill" ? [item.name] : []).filter((name) => !heldOff(harness, name)),
+          // Antigravity published skills are already filtered by actual folder name in dedupe.ts.
+          ...(harness === "antigravity" ? publishedSkills : publishedSkills.filter((name) => !heldOff(harness, name))),
           ...keptByPlugin.flatMap((item) => item.harness === harness ? [item.name] : []),
         ])].sort()]));
       const allClashes = status.profiles.every((profile) => profile.on)

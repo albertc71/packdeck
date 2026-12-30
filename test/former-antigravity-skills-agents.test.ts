@@ -101,7 +101,7 @@ function writeCopy(
     }));
   }
   write(path.join(copyDir, "plugin.json"), JSON.stringify({
-    name: "pd-work",
+    name: path.basename(copyDir),
     skills: skillRoots,
     ...(opts.manifestAgents === false ? {} : { agents: [agentRel] }),
   }));
@@ -189,7 +189,6 @@ test("deleted profile copy without hooks.json or parts record counts via generat
   write(personalAgentFile, markdown("subagent", AGENT));
   writeCopy(copyDir, { hooksFile: false, partsRecord: false });
 
-  // Separate unmanaged plugin with the same skill and subagent and a plain file named like a plugin slug.
   const lookalike = path.join(homes.gemini, "plugins", "pd-lookalike");
   write(path.join(lookalike, "skills", SKILL, "SKILL.md"), markdown("skill", SKILL));
   write(path.join(lookalike, "agents", AGENT, "agent.md"), markdown("subagent", AGENT));
@@ -406,9 +405,11 @@ test("former copy scan enforces the plugin boundary and skips bad manifest route
   const { root, homes, engine, snapshot, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
   engine.createProfile("Work");
   engine.deleteProfile("Work");
-  const outsideSkill = write(path.join(root, "outside-skill", "SKILL.md"), markdown("skill", "outside-skill", "outside body"));
-  const outsideAgent = write(path.join(root, "outside-agent.md"), markdown("subagent", "outside-agent", "outside body"));
-  const outsideSecret = write(path.join(root, "outside-secret.txt"), "do not hash");
+  const outsideDir = path.join(root, "outside-root");
+  const outsideSkill = write(path.join(outsideDir, "outside-skill", "SKILL.md"), markdown("skill", "outside-skill", "outside body"));
+  const outsideAgent = write(path.join(outsideDir, "outside-agent.md"), markdown("subagent", "outside-agent", "outside body"));
+  const outsideSecret = write(path.join(outsideDir, "outside-secret.txt"), "do not hash");
+  const backslashLink = path.join(copyDir, "agents\\escape.md");
 
   write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
   write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
@@ -421,29 +422,86 @@ test("former copy scan enforces the plugin boundary and skips bad manifest route
   fs.symlinkSync(path.dirname(outsideSkill), path.join(copyDir, "skills", "outside-skill"));
   write(path.join(copyDir, "agents", AGENT, "agent.md"), markdown("subagent", AGENT));
   fs.symlinkSync(outsideAgent, path.join(copyDir, "agents", "outside-agent.md"));
+  if (process.platform !== "win32") {
+    // Keep a benign file at the normalized path so only opening checked.full avoids the literal backslash symlink.
+    write(path.join(copyDir, "agents", "escape.md"), markdown("subagent", "in-copy-escape", "in copy"));
+    fs.symlinkSync(outsideAgent, backslashLink);
+  }
   write(path.join(copyDir, "not-a-dir"), "plain file");
   write(path.join(copyDir, "plugin.json"), JSON.stringify({
     name: "pd-work",
     skills: ["./skills/"],
-    agents: [path.join(root, "outside-agent.md"), "../outside-agent.md", "./agents/outside-agent.md", "./not-a-dir/agent.md", `./agents/${AGENT}/agent.md`],
+    agents: [
+      path.join(outsideDir, "outside-agent.md"),
+      "../outside-root/outside-agent.md",
+      "agents\\escape.md",
+      "./agents/outside-agent.md",
+      "./not-a-dir/agent.md",
+      `./agents/${AGENT}/agent.md`,
+    ],
   }));
   write(path.join(copyDir, PARTS_RECORD), '{"parts":[]}\n');
 
-  const manifestSnap = snapshot();
+  const outsideReads: string[] = [];
+  const origOpen = fs.openSync;
+  const origRead = fs.readFileSync;
+  const origReaddir = fs.readdirSync;
+  const origRealpath = fs.realpathSync;
+  const track = (target: fs.PathLike | number) => {
+    if (typeof target !== "string" && !(target instanceof URL)) return;
+    const text = String(target);
+    let resolved = text;
+    try {
+      resolved = origRealpath(text);
+    } catch {
+      // Keep the raw path if it cannot be resolved.
+    }
+    if (resolved.includes("outside-root")) outsideReads.push(`${text} -> ${resolved}`);
+  };
+  let manifestSnap: ReturnType<typeof snapshot>;
+  let dirSnap: ReturnType<typeof snapshot>;
+  let closedChildDedupe: ReturnType<typeof engine.dedupe> | undefined;
+  try {
+    fs.openSync = ((p: fs.PathLike, ...rest: unknown[]) => { track(p); return origOpen(p, ...(rest as [fs.OpenMode])); }) as typeof fs.openSync;
+    fs.readFileSync = ((p: fs.PathOrFileDescriptor, ...rest: unknown[]) => { track(p); return origRead(p, ...(rest as [BufferEncoding])); }) as typeof fs.readFileSync;
+    fs.readdirSync = ((p: fs.PathLike, ...rest: unknown[]) => { track(p); return origReaddir(p, ...(rest as [{ encoding: BufferEncoding }])); }) as typeof fs.readdirSync;
+
+    manifestSnap = snapshot();
+    write(path.join(copyDir, "plugin.json"), JSON.stringify({ name: "pd-work", skills: ["./skills/"] }));
+    dirSnap = snapshot();
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const closedChild = path.join(copyDir, "agents", "closed-child");
+      fs.mkdirSync(closedChild, { recursive: true });
+      fs.chmodSync(closedChild, 0o000);
+      try {
+        closedChildDedupe = engine.dedupe({});
+      } finally {
+        fs.chmodSync(closedChild, 0o755);
+      }
+    }
+  } finally {
+    fs.openSync = origOpen;
+    fs.readFileSync = origRead;
+    fs.readdirSync = origReaddir;
+  }
+
+  assert.deepEqual(outsideReads, [], "must not list, open, or read outside files");
   assert.deepEqual(
     manifestSnap.dedupe.activeDuplicates.map((item) => `${item.kind}:${item.name}`).sort(),
     [`agent:${AGENT}`, `skill:${SKILL}`],
   );
   assert.equal(manifestSnap.skillsLoaded.antigravity?.includes(SKILL), true);
   assert.ok(manifestSnap.dedupe.warnings.length > 0);
-
-  // Also check directory scanning when manifest.agents is omitted.
-  write(path.join(copyDir, "plugin.json"), JSON.stringify({ name: "pd-work", skills: ["./skills/"] }));
-  const dirSnap = snapshot();
   assert.deepEqual(
     dirSnap.dedupe.activeDuplicates.map((item) => `${item.kind}:${item.name}`).sort(),
     [`agent:${AGENT}`, `skill:${SKILL}`],
   );
+  if (closedChildDedupe) {
+    assert.deepEqual(
+      closedChildDedupe.activeDuplicates.map((item) => `${item.kind}:${item.name}`).sort(),
+      [`agent:${AGENT}`, `skill:${SKILL}`],
+    );
+  }
 });
 
 test("former copy skills and subagents follow Antigravity manifest validity, disabled flag, load order, and alternate manifest names", (t) => {
@@ -507,4 +565,98 @@ test("skills.json excludes a former copy skill by its plugin folder name even wh
 
   fs.rmSync(personalDir, { recursive: true, force: true });
   assert.equal(snapshot().skillsLoaded.antigravity?.includes("release") ?? false, false);
+
+  // A different plugin folder (mine) carrying name "release" stays loaded when only folder "release" is excluded.
+  const otherCopy = path.join(homes.gemini, "plugins", "pd-other");
+  writeCopy(otherCopy, { skillsDir: "skills", skillName: "mine", hooksFile: false });
+  write(path.join(otherCopy, "skills", "mine", "SKILL.md"), markdown("skill", "release"));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true, "pd-other": true } }));
+  assert.equal(snapshot().skillsLoaded.antigravity?.includes("release"), true);
+});
+
+test("tied former-copy symlink outside plugins/ is not scanned even when config.json enables it", (t) => {
+  const { root, homes, engine, snapshot, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
+  engine.createProfile("Work");
+  engine.deleteProfile("Work");
+  const outsideCopy = path.join(root, "outside-pd-work");
+  writeCopy(outsideCopy, { hooksFile: false });
+  fs.mkdirSync(path.dirname(copyDir), { recursive: true });
+  fs.symlinkSync(outsideCopy, copyDir, "junction");
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
+  write(personalAgentFile, markdown("subagent", AGENT));
+
+  const snap = snapshot();
+  assert.deepEqual(snap.dedupe.activeDuplicates, []);
+  assert.equal(snap.subagents.find((item) => item.name === AGENT)?.duplicateStatus.status, "unique");
+});
+
+test("unreadable skills.json warns outside whileShowing without aborting unrelated CLI reports", (t) => {
+  const { homes, engine, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
+  engine.createProfile("Work");
+  engine.deleteProfile("Work");
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  writeCopy(copyDir, { hooksFile: false });
+  write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
+  write(personalAgentFile, markdown("subagent", AGENT));
+  write(path.join(homes.gemini, "skills.json"), "{not json");
+
+  const report = engine.dedupe({});
+  assert.deepEqual(report.activeDuplicates.map((item) => item.kind), ["agent"]);
+  assert.ok(report.warnings.some((warning) => warning.path?.endsWith("skills.json")));
+});
+
+test("command record paths stay local to each former copy and reject escaping or symlinked records", (t) => {
+  const { root, homes, engine, snapshot, copyDir } = fixture(t);
+  engine.createProfile("Work");
+  engine.deleteProfile("Work");
+  writeCopy(copyDir, { skillsDir: "antigravity-skills", skillName: "alpha", hooksFile: false });
+  write(path.join(copyDir, COMMANDS_RECORD), JSON.stringify({
+    commands: [
+      { skillFile: "../pd-work/antigravity-skills/alpha/SKILL.md" },
+      { skillFile: "../pd-other/antigravity-skills/beta/SKILL.md" },
+    ],
+  }));
+  const otherCopy = path.join(homes.gemini, "plugins", "pd-other");
+  writeCopy(otherCopy, { skillsDir: "antigravity-skills", skillName: "beta", hooksFile: false });
+  const outsideRecord = write(path.join(root, "outside-commands.json"), JSON.stringify({
+    commands: [{ skillFile: "antigravity-skills/beta/SKILL.md" }],
+  }));
+  fs.symlinkSync(outsideRecord, path.join(otherCopy, COMMANDS_RECORD));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true, "pd-other": true } }));
+
+  const loaded = snapshot().skillsLoaded.antigravity ?? [];
+  assert.equal(loaded.includes("alpha"), true);
+  assert.equal(loaded.includes("beta"), true);
+});
+
+test("root plugin.json keeps driving hooks.json 1.1.0 when .gemini-plugin/plugin.json lacks $schema", (t) => {
+  const { homes, engine, copyDir } = fixture(t);
+  engine.createProfile("Work");
+  engine.deleteProfile("Work");
+  const script = `echo checked`;
+  write(path.join(copyDir, "skills", SKILL, "SKILL.md"), markdown("skill", SKILL));
+  write(path.join(copyDir, "plugin.json"), JSON.stringify({
+    name: "pd-work",
+    $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  }));
+  write(path.join(copyDir, ".gemini-plugin", "plugin.json"), JSON.stringify({
+    name: "pd-work",
+    skills: ["./skills/"],
+  }));
+  write(path.join(copyDir, "hooks.json"), JSON.stringify({
+    $schema: "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
+    hooks: {
+      Stop: [{ hooks: [{ type: "command", command: script }] }],
+    },
+  }));
+  write(path.join(copyDir, PARTS_RECORD), '{"parts":[]}\n');
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "hooks.json"), JSON.stringify({
+    mine: { enabled: true, Stop: [{ hooks: [{ type: "command", command: script }] }] },
+  }));
+  write(path.join(homes.gemini, "skills", SKILL, "SKILL.md"), markdown("skill", SKILL));
+
+  const dedupe = engine.dedupe({});
+  assert.deepEqual(dedupe.activeDuplicates.map((item) => item.kind).sort(), ["hook", "skill"]);
 });

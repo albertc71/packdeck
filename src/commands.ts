@@ -11,7 +11,7 @@ import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, codexPluginSkillFile, codexPluginSkillName } from "./harness-state.ts";
 import type { LoadoutWarning } from "./loadout.ts";
 import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
-import { COMMANDS_RECORD, gateFrontMatter, packParts, type Inventory } from "./plugin-parts.ts";
+import { COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, gateFrontMatter, isSafeRelativeCommandPath, MAX_COMMANDS_RECORD_BYTES, packParts, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import type { DiscoverOptions } from "./skills.ts";
@@ -241,10 +241,7 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], del
   }
 }
 
-const MAX_COMMANDS_RECORD_BYTES = 8 * 1024 * 1024;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-// Every place a published command's skill can have, which says by its folder which agents load it.
-const COMMAND_SKILL_FILE_RE = /^(?:command|codex|antigravity)-skills\/[^/\\]+\/SKILL\.md$/;
 
 interface EmittedCommandRecord {
   id: string;
@@ -257,11 +254,6 @@ interface EmittedCommandRecord {
 interface EmittedCommandsIndex {
   byProfile: Map<string, EmittedCommandRecord[]>;
   unavailable: Set<string>;
-}
-
-function isSafeRelativeCommandPath(rel: unknown): rel is string {
-  if (typeof rel !== "string" || !rel || rel.includes("\0") || path.isAbsolute(rel)) return false;
-  return !rel.split(/[\\/]/).some((seg) => seg === "" || seg === "." || seg === "..");
 }
 
 function hasCommandOutputDir(pluginDir: string): boolean {

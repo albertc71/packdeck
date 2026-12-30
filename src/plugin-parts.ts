@@ -2379,6 +2379,14 @@ export const PARTS_RECORD = ".packdeck-parts.json";
 
 // Lists each command written into a generated plugin, with the file of the skill that offers it to Codex and Antigravity.
 export const COMMANDS_RECORD = ".packdeck-commands.json";
+export const MAX_COMMANDS_RECORD_BYTES = 8 * 1024 * 1024;
+// Every place a published command's skill can have, which says by its folder which agents load it.
+export const COMMAND_SKILL_FILE_RE = /^(?:command|codex|antigravity)-skills\/[^/\\]+\/SKILL\.md$/;
+
+export function isSafeRelativeCommandPath(rel: unknown): rel is string {
+  if (typeof rel !== "string" || !rel || rel.includes("\0") || path.isAbsolute(rel)) return false;
+  return !rel.split(/[\\/]/).some((seg) => seg === "" || seg === "." || seg === "..");
+}
 
 export function commandSkillName(file: string): string | null {
   const name = file.replace(/\.md$/, "").split("/").join("-").toLowerCase();
