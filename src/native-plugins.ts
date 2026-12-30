@@ -158,7 +158,7 @@ function safeLstat(target: string): fs.BigIntStats | null {
 
 type LstatProbe =
   | { ok: true; stat: fs.BigIntStats }
-  | { ok: false; gone: true }
+  | { ok: false; gone: true; code: string }
   | { ok: false; gone: false; error: NodeJS.ErrnoException };
 
 function probeLstat(target: string): LstatProbe {
@@ -166,7 +166,7 @@ function probeLstat(target: string): LstatProbe {
     return { ok: true, stat: fs.lstatSync(target, { bigint: true }) };
   } catch (error) {
     const err = error as NodeJS.ErrnoException;
-    if (isGone(err) || err.code === "ELOOP") return { ok: false, gone: true };
+    if (isGone(err) || err.code === "ELOOP") return { ok: false, gone: true, code: errorCode(err) };
     return { ok: false, gone: false, error: err };
   }
 }
@@ -188,7 +188,7 @@ type UnopenedRecorder = (folder: string, error: NodeJS.ErrnoException) => void;
 type PluginPathResolution =
   | { status: "inside"; realPath: string }
   | { status: "outside" }
-  | { status: "gone" }
+  | { status: "gone"; code?: string }
   | { status: "closed"; folder: string; error: NodeJS.ErrnoException };
 
 const MAX_SYMLINK_HOPS = 40;
@@ -224,7 +224,7 @@ function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathRe
     return insideRoot(real, realList) ? { status: "inside", realPath: real } : { status: "outside" };
   } catch (error) {
     refusal = error as NodeJS.ErrnoException;
-    if (refusal.code === "ELOOP") return { status: "gone" };
+    if (refusal.code === "ELOOP") return { status: "gone", code: "ELOOP" };
   }
 
   let queue = initial.rel ? initial.rel.split(path.sep).filter(Boolean) : [];
@@ -235,21 +235,21 @@ function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathRe
     const next = path.join(cur, seg);
     const probe = probeLstat(next);
     if (!probe.ok) {
-      return probe.gone ? { status: "gone" } : { status: "closed", folder: cur, error: probe.error };
+      return probe.gone ? { status: "gone", code: probe.code } : { status: "closed", folder: cur, error: probe.error };
     }
     if (probe.stat.isSymbolicLink()) {
       hops += 1;
-      if (hops > MAX_SYMLINK_HOPS) return { status: "gone" };
+      if (hops > MAX_SYMLINK_HOPS) return { status: "gone", code: "ELOOP" };
       let linkRaw: string;
       try {
         linkRaw = fs.readlinkSync(next);
       } catch (error) {
         const err = error as NodeJS.ErrnoException;
-        return isGone(err) || err.code === "ELOOP" ? { status: "gone" } : { status: "closed", folder: cur, error: err };
+        return isGone(err) || err.code === "ELOOP" ? { status: "gone", code: errorCode(err) } : { status: "closed", folder: cur, error: err };
       }
       const led = spellOut(cur, linkRaw);
       // Nothing tells where a link leads once the system cannot step back on its way, only why the system does not open it.
-      if (stepsBack(led)) return isGone(refusal) ? { status: "gone" } : { status: "closed", folder: next, error: refusal };
+      if (stepsBack(led)) return isGone(refusal) ? { status: "gone", code: errorCode(refusal) } : { status: "closed", folder: next, error: refusal };
       const matched = matchRoot(led);
       if (!matched) return { status: "outside" };
       queue = [...(matched.rel ? matched.rel.split(path.sep).filter(Boolean) : []), ...queue];
@@ -1022,6 +1022,8 @@ function inspectPluginDirectory(
   };
 }
 
+const MONITORED_CONFIGS = new Set([".mcp.json", "mcp_config.json", "codex-mcp.json", "hooks/hooks.json", "hooks.json", ".lsp.json"]);
+
 function inspectPluginParts(
   installPath: string,
   realRoot: string,
@@ -1033,6 +1035,19 @@ function inspectPluginParts(
   grokConvention: string | null | undefined,
 ): NativePluginParts {
   const parts = EMPTY_PARTS();
+  // A hook or language-server declaration can select a server filename and vice versa. Collect paths at selection
+  // time, then diagnose each entry once, even if another component already tried to read it.
+  const watched = new Set<string>();
+  const watch = (entry: string) => {
+    const rel = path.normalize(entry).split(path.sep).join("/");
+    if (MONITORED_CONFIGS.has(rel)) watched.add(rel);
+  };
+  const probes = new Map<string, LstatProbe>();
+  const probeConfig = (file: string) => {
+    const probe = probeLstat(file);
+    probes.set(file, probe);
+    return probe;
+  };
   const readPluginJson = (file: string, rel: string, seen?: Set<string>, parse?: (text: string) => string): Record<string, unknown> | null => {
     const resolved = resolveWithinPlugin(file, installPath, realRoot);
     if (resolved.status === "closed") {
@@ -1200,7 +1215,7 @@ function inspectPluginParts(
     } else if (hooksDirResolved.status === "inside") {
       hooksDirInside = true;
       const hooksJsonFile = path.join(hooksDir, "hooks.json");
-      const hooksJsonProbe = probeLstat(hooksJsonFile);
+      const hooksJsonProbe = probeConfig(hooksJsonFile);
       if (!hooksJsonProbe.ok) {
         if (!hooksJsonProbe.gone) tracker.record(hooksDir, hooksJsonProbe.error);
       } else {
@@ -1210,7 +1225,7 @@ function inspectPluginParts(
     }
   }
   const rootHooksJson = path.join(installPath, "hooks.json");
-  if (probeLstat(rootHooksJson).ok) {
+  if (probeConfig(rootHooksJson).ok) {
     const parsed = readPluginJson(rootHooksJson, "hooks.json", seenHookFiles);
     if (parsed) hookCount += countHooksFile(parsed);
   }
@@ -1249,12 +1264,14 @@ function inspectPluginParts(
   const seenMcpFiles = new Set<string>();
   const readDefaultMcp = (rel: string, parse?: (text: string) => string) => {
     const file = path.join(installPath, rel);
-    if (probeLstat(file).ok) collectMcpNames(readPluginJson(file, rel, seenMcpFiles, parse), mcpNames);
+    watch(rel);
+    if (probeConfig(file).ok) collectMcpNames(readPluginJson(file, rel, seenMcpFiles, parse), mcpNames);
   };
   const readDeclaredMcp = (declaration: unknown) => {
     if (isRecord(declaration)) {
       collectMcpNames(declaration, mcpNames);
     } else if (typeof declaration === "string") {
+      watch(declaration);
       const resolved = resolveManifestSubpath(installPath, declaration, realRoot, "native");
       if (resolved.status === "closed") {
         tracker.record(resolved.folder, resolved.error);
@@ -1269,6 +1286,7 @@ function inspectPluginParts(
 
   const acceptedAntigravity = agent === "antigravity" && manifest !== null && status === "checked" && !antigravityManifestFault(manifest);
   const portableSchema = manifest && (agent === "codex" || acceptedAntigravity) ? agentPluginMcpSchema(manifest) : null;
+  if (acceptedAntigravity) watch("hooks.json");
   if (portableSchema) {
     // agy validates the declared format even when its session feature flag would select the legacy one. Packdeck cannot
     // see that flag, so follow the validator rather than combining files that do not load together.
@@ -1291,16 +1309,33 @@ function inspectPluginParts(
   } else if (acceptedAntigravity) {
     readDefaultMcp("mcp_config.json", antigravityJson);
   } else if (agent === "codex" && manifest) {
+    const hooks = manifest.hooks;
+    const paths = Array.isArray(hooks) ? hooks : [hooks];
+    const declaredHooks = paths.every((item) => typeof item === "string") ? paths.filter(isDotRelativeMcpPath) : [];
+    if (declaredHooks.length) declaredHooks.forEach(watch);
+    else if (!paths.length || !paths.every(isRecord)) watch("hooks/hooks.json");
     // An invalid legacy declaration falls back to .mcp.json; a valid path overrides it even if the file is missing.
     const declared = manifest.mcpServers;
     if (isRecord(declared) || (typeof declared === "string" && isDotRelativeMcpPath(declared))) readDeclaredMcp(declared);
     else readDefaultMcp(".mcp.json");
   } else if (agent === "grok" && status === "checked" && (manifest ? validGrokManifest(manifest) : grokConvention)) {
+    for (const [entry, fallback] of [[manifest?.hooks, "hooks/hooks.json"], [manifest?.lspServers, ".lsp.json"]] as const) {
+      if (entry == null) watch(fallback);
+      else if (typeof entry === "string") watch(entry);
+    }
     // Grok replaces the default for a path, but merges it with inline servers.
     if (typeof manifest?.mcpServers !== "string") readDefaultMcp(".mcp.json");
     readDeclaredMcp(manifest?.mcpServers);
   } else if (agent === "claude") {
-    if (status !== "rejected" || relativePath !== ".claude-plugin/plugin.json") readDefaultMcp(".mcp.json");
+    if (status !== "rejected" || relativePath !== ".claude-plugin/plugin.json") {
+      readDefaultMcp(".mcp.json");
+      watch("hooks/hooks.json");
+      watch(".lsp.json");
+    }
+    const hooks = manifest?.hooks;
+    for (const entry of Array.isArray(hooks) ? hooks : [hooks]) {
+      if (typeof entry === "string" && isDotRelativeMcpPath(entry)) watch(entry);
+    }
     // A root plugin.json can supply display metadata, but Claude only loads declarations from its own manifest.
     if (relativePath !== "plugin.json") {
       const declared = manifest?.mcpServers;
@@ -1335,11 +1370,30 @@ function inspectPluginParts(
     if (count > 0) other.push({ kind, count });
   }
   const lspFile = path.join(installPath, ".lsp.json");
-  if (probeLstat(lspFile).ok) {
+  if (probeConfig(lspFile).ok) {
     const parsed = readPluginJson(lspFile, ".lsp.json");
     const lspNames = new Set<string>();
     if (parsed) collectMcpNames(parsed, lspNames);
     if (lspNames.size > 0) other.push({ kind: "lsp-servers", count: lspNames.size });
+  }
+  for (const rel of watched) {
+    if (rel === "hooks/hooks.json" && !hooksDirInside) continue;
+    const file = path.join(installPath, rel);
+    const scanned = probes.get(file);
+    const entry = scanned ?? probeLstat(file);
+    if (!entry.ok || entry.stat.isFile()) continue;
+    if (!entry.stat.isSymbolicLink()) {
+      warnings.push(`Could not read ${rel} (not a regular file)`);
+      continue;
+    }
+    const target = resolveWithinPlugin(file, installPath, realRoot);
+    if (target.status === "gone") {
+      warnings.push(`Could not read ${rel} (${settingsReadReason({ code: target.code ?? "ENOENT" } as NodeJS.ErrnoException)})`);
+    } else if (target.status === "inside" && !safeLstat(target.realPath)?.isFile()) {
+      warnings.push(`Could not read ${rel} (target is not a regular file)`);
+    } else if (target.status === "outside" && !scanned) {
+      warnings.push(`Skipped symlink outside boundary: ${rel}`);
+    }
   }
   if (declaredMods > 0) other.push({ kind: "mod", count: declaredMods });
   parts.other = other.sort((a, b) => a.kind.localeCompare(b.kind));

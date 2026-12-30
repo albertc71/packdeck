@@ -1833,3 +1833,208 @@ test("closing a plugin's commands folder names it in warnings and unopenedFolder
     assert.ok(plugin.warnings.some((w) => w.includes("commands/") && /permission denied/.test(w)));
   });
 });
+
+// Rule: for each of the six config files, Third-party plugins names it in a warning whenever the plugin's agent looks
+// for that file and finds a folder or a link without a regular file at its end, and stays quiet otherwise.
+// Expected watched sets follow Claude Code's manifest reference, Codex 0.180.0's loader and manifest parser,
+// Grok Build's manifest and discovery code, and Antigravity 1.6.5's offline plugin validate output.
+test("bounded check: unusable plugin config files warn only when the plugin's agent looks for them", (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const linksReady = canLinkFiles(t, root);
+  const configFiles = [".mcp.json", "mcp_config.json", "codex-mcp.json", "hooks/hooks.json", "hooks.json", ".lsp.json"] as const;
+  type ConfigFile = (typeof configFiles)[number];
+  const fileStates = linksReady
+    ? (["absent", "valid-file", "link-to-file", "folder", "link-to-folder", "broken-link", "self-loop"] as const)
+    : (["absent", "valid-file", "folder"] as const);
+  type FileState = (typeof fileStates)[number];
+
+  const schema10 = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
+  const schema11 = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json";
+  const expectedReason: Partial<Record<FileState, string>> = {
+    folder: "not a regular file",
+    "link-to-folder": "target is not a regular file",
+    "broken-link": "target not found, ENOENT",
+    "self-loop": "too many symbolic links, ELOOP",
+  };
+  const validPayload = (file: ConfigFile) => {
+    if (file === "hooks/hooks.json" || file === "hooks.json") {
+      return { hooks: { PreToolUse: [{ hooks: [{ type: "command", command: `echo ${SECRET}` }] }] } };
+    }
+    return { mcpServers: { "docs-search": { command: "node", env: { TOKEN: SECRET } } } };
+  };
+
+  type LayoutSpec = {
+    name: string;
+    setup: (plugin: string, id: string) => void;
+    watched: readonly ConfigFile[];
+  };
+  const layoutsByAgent: Record<"claude" | "codex" | "grok" | "antigravity", LayoutSpec[]> = {
+    claude: [
+      { name: "no-manifest", setup: () => {}, watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"] },
+      { name: "plain", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n }), watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"] },
+      { name: "explicit-codex-mcp", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, mcpServers: "./codex-mcp.json" }), watched: [".mcp.json", "codex-mcp.json", "hooks/hooks.json", ".lsp.json"] },
+      { name: "explicit-mcp-config-mixed", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, mcpServers: ["./mcp_config.json", { inline: { command: "node" } }] }), watched: [".mcp.json", "mcp_config.json", "hooks/hooks.json", ".lsp.json"] },
+      { name: "explicit-root-hooks", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, hooks: "./hooks.json" }), watched: [".mcp.json", "hooks/hooks.json", "hooks.json", ".lsp.json"] },
+      { name: "explicit-hooks-mixed", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, hooks: ["./hooks.json", { hooks: {} }] }), watched: [".mcp.json", "hooks/hooks.json", "hooks.json", ".lsp.json"] },
+      { name: "no-dotslash-mcp", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, mcpServers: "codex-mcp.json" }), watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"] },
+    ],
+    codex: [
+      { name: "no-manifest", setup: () => {}, watched: [] },
+      { name: "legacy-plain", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n }), watched: [".mcp.json", "hooks/hooks.json"] },
+      { name: "legacy-codex-mcp", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./codex-mcp.json" }), watched: ["codex-mcp.json", "hooks/hooks.json"] },
+      { name: "legacy-mcp-config", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./mcp_config.json" }), watched: ["mcp_config.json", "hooks/hooks.json"] },
+      { name: "legacy-inline-mcp", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: { inline: { command: "node" } } }), watched: ["hooks/hooks.json"] },
+      { name: "legacy-root-hooks", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: "./hooks.json" }), watched: [".mcp.json", "hooks.json"] },
+      { name: "legacy-hooks-array", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: ["./hooks.json"] }), watched: [".mcp.json", "hooks.json"] },
+      { name: "legacy-inline-hooks", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: { PreToolUse: [] } }), watched: [".mcp.json"] },
+      { name: "legacy-no-dotslash", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "codex-mcp.json", hooks: "hooks.json" }), watched: [".mcp.json", "hooks/hooks.json"] },
+      { name: "legacy-dotdot-and-bad-array", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./sub/../codex-mcp.json", hooks: ["bad-no-dotslash", "./../escape"] }), watched: [".mcp.json", "hooks/hooks.json"] },
+      { name: "legacy-other-hooks-array", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: ["./other-hooks.json"] }), watched: [".mcp.json"] },
+      { name: "agent-plugins-1-0", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n }), watched: [] },
+    ],
+    grok: [
+      { name: "no-manifest-empty", setup: () => {}, watched: [] },
+      { name: "no-manifest-with-skill", setup: (p) => writeText(path.join(p, "skills", "s", "SKILL.md"), "---\nname: s\n---\n"), watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"] },
+      { name: "rejected-manifest", setup: (p) => writeJson(path.join(p, "plugin.json"), { name: "-bad" }), watched: [] },
+      { name: "plain", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n }), watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"] },
+      { name: "inline-all", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n, mcpServers: { inline: { command: "node" } }, hooks: {}, lspServers: {} }), watched: [".mcp.json"] },
+      { name: "explicit-paths", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n, mcpServers: "codex-mcp.json", hooks: "hooks.json", lspServers: "other.json" }), watched: ["codex-mcp.json", "hooks.json"] },
+      { name: "explicit-other-mcp-hooks", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n, mcpServers: "./other.json", hooks: "./other-hooks.json", lspServers: "./.lsp.json" }), watched: [".lsp.json"] },
+    ],
+    antigravity: [
+      { name: "no-manifest", setup: () => {}, watched: [] },
+      { name: "rejected-manifest", setup: (p) => writeJson(path.join(p, "plugin.json"), { version: 5 }), watched: [] },
+      { name: "native", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n }), watched: ["mcp_config.json", "hooks.json"] },
+      { name: "agent-plugins-1-0", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n }), watched: ["hooks.json"] },
+      { name: "agent-plugins-1-1", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema11, name: n }), watched: ["hooks.json"] },
+    ],
+  };
+
+  const installedClaude: Record<string, unknown> = {};
+  const cases: Array<{ id: string; warnings: string[]; label: string }> = [];
+  for (const [agent, layouts] of Object.entries(layoutsByAgent) as Array<[keyof typeof layoutsByAgent, LayoutSpec[]]>) {
+    layouts.forEach((layout, layoutIdx) => {
+      configFiles.forEach((file, fileIdx) => {
+        fileStates.forEach((state, stateIdx) => {
+          const slug = `${agent}-${layoutIdx}-${fileIdx}-${stateIdx}`;
+          const market = `mkt-${layoutIdx}`;
+          const pluginId = agent === "claude" || agent === "codex" ? `${slug}@${market}` : slug;
+          const pluginDir = agent === "claude"
+            ? path.join(homes.claude, "plugins", "cache", market, slug, "1.0.0")
+            : agent === "codex"
+              ? path.join(homes.codex, "plugins", "cache", market, slug, "1.0.0")
+              : agent === "grok"
+                ? path.join(homes.grok, "plugins", slug)
+                : path.join(homes.gemini, "plugins", slug);
+          fs.mkdirSync(pluginDir, { recursive: true });
+          layout.setup(pluginDir, slug);
+          const target = path.join(pluginDir, ...file.split("/"));
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          if (state === "valid-file") {
+            writeJson(target, validPayload(file));
+          } else if (state === "link-to-file") {
+            const shared = path.join(pluginDir, "shared-valid.json");
+            writeJson(shared, validPayload(file));
+            fs.symlinkSync(path.relative(path.dirname(target), shared), target);
+          } else if (state === "folder") {
+            fs.mkdirSync(target, { recursive: true });
+          } else if (state === "link-to-folder") {
+            const dirTarget = path.join(pluginDir, "secret-target-dir");
+            fs.mkdirSync(dirTarget, { recursive: true });
+            fs.symlinkSync(path.relative(path.dirname(target), dirTarget), target);
+          } else if (state === "broken-link") {
+            fs.symlinkSync("missing-secret-target.json", target);
+          } else if (state === "self-loop") {
+            fs.symlinkSync(path.basename(target), target);
+          }
+          if (agent === "claude") installedClaude[pluginId] = [{ scope: "user", installPath: pluginDir, version: "1.0.0" }];
+          const reason = expectedReason[state];
+          const shouldWarn = Boolean(reason) && layout.watched.includes(file);
+          cases.push({
+            id: `${agent}:${pluginId}`,
+            warnings: shouldWarn ? [`Could not read ${file} (${reason})`] : [],
+            label: `${agent}:${layout.name}:${file}:${state}`,
+          });
+        });
+      });
+    });
+  }
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), { version: 2, plugins: installedClaude });
+
+  const report = scanNativePlugins(homes, homes.packdeck);
+  const raw = JSON.stringify(report);
+  assert.equal(raw.includes(SECRET), false, "config secrets must never appear");
+  assert.equal(raw.includes("secret-target-dir"), false, "link target folder name must never appear");
+  assert.equal(raw.includes("missing-secret-target"), false, "broken link target name must never appear");
+
+  const plugins = new Map(report.plugins.map((plugin) => [plugin.id, plugin]));
+  assert.equal(plugins.size, cases.length);
+  let totalWarnings = 0;
+  for (const item of cases) {
+    const plugin = plugins.get(item.id)!;
+    assert.deepEqual(plugin.warnings, item.warnings, item.label);
+    totalWarnings += item.warnings.length;
+  }
+  assert.equal(report.summary.warnings, totalWarnings);
+});
+
+test("multiple unusable configs warn independently, preserve readable parts, and report ENOTDIR and escaping symlinks", (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const linksReady = canLinkFiles(t, root);
+  const outside = path.join(root, "outside-secret.json");
+  writeJson(outside, { mcpServers: { leaked: { command: "node", env: { TOKEN: SECRET } } } });
+
+  const claudeDir = path.join(homes.claude, "plugins", "cache", "tools", "all-bad", "1.0.0");
+  writeJson(path.join(claudeDir, ".claude-plugin", "plugin.json"), {
+    name: "all-bad",
+    mcpServers: "./codex-mcp.json",
+    hooks: "./hooks.json",
+  });
+  writeText(path.join(claudeDir, "skills", "summarize", "SKILL.md"), "---\nname: summarize\n---\n");
+  fs.mkdirSync(path.join(claudeDir, ".mcp.json"), { recursive: true });
+  fs.mkdirSync(path.join(claudeDir, "codex-mcp.json"), { recursive: true });
+  fs.mkdirSync(path.join(claudeDir, "hooks", "hooks.json"), { recursive: true });
+  fs.mkdirSync(path.join(claudeDir, "hooks.json"), { recursive: true });
+  fs.mkdirSync(path.join(claudeDir, ".lsp.json"), { recursive: true });
+  if (linksReady) {
+    writeText(path.join(claudeDir, "not-a-dir"), "plain\n");
+    fs.symlinkSync("not-a-dir/child.json", path.join(claudeDir, "mcp_config.json"));
+    const escapeDir = path.join(homes.grok, "plugins", "escape-check");
+    writeJson(path.join(escapeDir, "plugin.json"), { name: "escape-check" });
+    fs.symlinkSync(outside, path.join(escapeDir, ".mcp.json"));
+  }
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), {
+    version: 2,
+    plugins: {
+      "all-bad@tools": [{ scope: "user", installPath: claudeDir, version: "1.0.0" }],
+    },
+  });
+  if (linksReady) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(claudeDir, ".claude-plugin", "plugin.json"), "utf8"));
+    manifest.mcpServers = ["./codex-mcp.json", "./mcp_config.json"];
+    writeJson(path.join(claudeDir, ".claude-plugin", "plugin.json"), manifest);
+  }
+
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.equal(JSON.stringify(report).includes(SECRET), false);
+  const allBad = report.plugins.find((p) => p.id === "claude:all-bad@tools")!;
+  assert.deepEqual(allBad.parts.skills, ["summarize"]);
+  assert.deepEqual(
+    allBad.warnings.sort(),
+    [
+      "Could not read .lsp.json (not a regular file)",
+      "Could not read .mcp.json (not a regular file)",
+      "Could not read codex-mcp.json (not a regular file)",
+      "Could not read hooks.json (not a regular file)",
+      "Could not read hooks/hooks.json (not a regular file)",
+      ...(linksReady ? ["Could not read mcp_config.json (part of the target path is not a folder, ENOTDIR)"] : []),
+    ].sort(),
+  );
+  if (linksReady) {
+    const escape = report.plugins.find((p) => p.id === "grok:escape-check")!;
+    assert.deepEqual(escape.warnings, ["Skipped symlink outside boundary: .mcp.json"]);
+    assert.equal(JSON.stringify(report).includes("outside-secret"), false);
+  }
+});
