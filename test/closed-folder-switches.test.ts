@@ -123,7 +123,7 @@ const hookYes = (engine: World["engine"], yes: boolean) => createPanelRequests(e
 // Each switch and edit the app and the command line offer. One of something installed needs the folders it names, and a
 // selection can be asked for without the skills in some folders. "moves" is each skill it moves, by the folder that holds
 // it, and "open" is what happens before any folder closes.
-const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, string>; again?: true; left?: string; open?: (engine: World["engine"]) => unknown; run: (engine: World["engine"], writing: string, without?: string[]) => string[] }> = [
+const switches: Array<{ name: string; needs?: string[]; needsDisabledHooks?: true; moves?: Record<string, string>; again?: true; left?: string; open?: (engine: World["engine"]) => unknown; run: (engine: World["engine"], writing: string, without?: string[]) => string[] }> = [
   { name: "Undo of a set applied before the folder closed", left: LEFT.edit, open: (engine) => applySet(engine, mixed), run: (engine) => engine.plugins.undo().effects },
   { name: "a profile on", run: (engine) => engine.on("Release").effects },
   { name: "a profile off", run: (engine) => engine.off("Daily").effects },
@@ -135,7 +135,7 @@ const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, s
   { name: "Undo of that set", left: LEFT.edit, run: (engine) => engine.plugins.undo().effects },
   { name: "the yes to a pack's hook taken back", left: LEFT.edit, run: (engine) => hookYes(engine, false) },
   { name: "the yes to a pack's hook given again", left: LEFT.edit, run: (engine) => hookYes(engine, true) },
-  { name: "an installed hook on", left: LEFT.edit, needs: [".cursor"], run: (engine) => engine.toggleHook(hookId(engine, "npm run format"), true).effects },
+  { name: "an installed hook on", left: LEFT.edit, needs: [".cursor"], needsDisabledHooks: true, run: (engine) => engine.toggleHook(hookId(engine, "npm run format"), true).effects },
   { name: "an installed hook off", left: LEFT.edit, needs: [".cursor"], run: (engine) => engine.toggleHook(hookId(engine, "npm run format"), false).effects },
   { name: "a tool server on", left: LEFT.edit, needs: [".codex"], run: (engine) => engine.toggleMcpServer(DOCS, true).effects },
   { name: "a tool server off", left: LEFT.edit, needs: [".codex"], run: (engine) => engine.toggleMcpServer(DOCS, false).effects },
@@ -162,8 +162,8 @@ const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, s
 // change to a profile, change set, Undo, All off, the duplicate fix and Restore changes every file outside them exactly as
 // with every folder open, except for a stashed Cursor hook while Grok Build's disabled hooks cannot be read. Each step
 // names the folders and any such refusal, and changes nothing in the folders left out. Once they open, a later switch
-// leaves every file as if they had never been closed, and Restore puts each
-// back as it was before Packdeck. Two switches have to be asked for again. A library skill switched on stays recorded as
+// leaves every file as if they had never been closed, and Restore puts each back as it was before Packdeck.
+// Two switches have to be asked for again. A library skill switched on stays recorded as
 // off for the agents whose own folders were closed, since their settings still hold that, and selected skills kept in a
 // closed folder stay as they were. The profile's copy of reviewer starts with Claude Code's own copy switched off.
 // Separate tests cover omissions based on recorded copies and the fallback when only one subagent's directory is closed.
@@ -180,6 +180,9 @@ function dropOut(folder: string): () => void {
     fs.rmdirSync(drive);
   };
 }
+
+const disabledHooksRefusal = (home: string, file: string) =>
+  `${home}/.grok/disabled-hooks could not be read (EACCES), so Packdeck cannot check whether editing ${file} would shift a disabled hook`;
 
 function goesOnBeside(t: TestContext, cases: Closed[]): void {
   // The same steps with every folder open, for each choice of switches and selected skills a case leaves out.
@@ -207,9 +210,16 @@ function goesOnBeside(t: TestContext, cases: Closed[]): void {
     const lines = (what: string, ofSubagents = what) => shut.map((folder) => emptied
       ? `Packdeck found ~/${folder} empty, ${what.replace("Once you can open that folder", "Once its files are back")} If you emptied it yourself, put any file in it first.`
       : `Packdeck could not open ~/${folder} (EACCES), ${folders.includes(folder) ? what : ofSubagents}`);
+    const grokBlocksCursorHook = !emptied && inside(".grok", shut) && !inside(".cursor", shut);
     const before = kept();
     closed(at, () => {
-      for (const [index, { name, moves, left = LEFT.switch, run: step }] of run.entries()) {
+      for (const [index, { name, needsDisabledHooks, moves, left = LEFT.switch, run: step }] of run.entries()) {
+        if (needsDisabledHooks && grokBlocksCursorHook) {
+          const untouched = filesOf(home, hidden);
+          assert.throws(() => step(engine, writing), { message: disabledHooksRefusal(home, `${home}/.cursor/hooks.json`) }, label);
+          assert.deepEqual(filesOf(home, hidden), untouched, `${name} refused, ${label}`);
+          continue;
+        }
         const more = step(engine, writing).map((line) => line.replaceAll(home, "~")).filter((line) => !expected[index].said.includes(line));
         const moved = Object.entries(moves ?? {}).filter(([folder]) => !inside(folder, shut)).map(([, skill]) => skill);
         const [from, them, it] = moved.length > 1 ? ["their folders", "them", "the skill"] : ["its folder", "it", "it"];
@@ -227,8 +237,7 @@ function goesOnBeside(t: TestContext, cases: Closed[]): void {
     engine.on("Release");
     assert.deepEqual(filesOf(home), later.files, `a later switch, opened again: ${label}`);
 
-    const cursorHookRefusal = "Packdeck could not restore stashed hook afterFileEdit:*:npm run format in ~/.cursor/hooks.json: ~/.grok/disabled-hooks could not be read (EACCES), so Packdeck cannot check whether editing ~/.cursor/hooks.json would shift a disabled hook";
-    const grokBlocksCursorHook = !emptied && inside(".grok", shut) && !inside(".cursor", shut);
+    const cursorHookRefusal = `Packdeck could not restore stashed hook afterFileEdit:*:npm run format in ~/.cursor/hooks.json: ${disabledHooksRefusal("~", "~/.cursor/hooks.json")}`;
     const on = kept();
     closed(at, () => {
       const more = engine.restore().map((line) => line.replaceAll(home, "~")).filter((line) => !restored.said.includes(line));
@@ -968,8 +977,9 @@ test("a hook, tool server, subagent or slash command kept in a closed folder is 
   write(".copilot/agents/triager.md", "---\nname: triager\ndescription: Sorts new issues\n---\n\nLabel each issue.\n");
   write(".claude/commands/deploy.md", "Deploy the branch that is checked out.\n");
   write(".cursor/commands/ship.md", "Run the release checks.\n");
+  write(".codex/hooks.json", JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run audit" }] }] } }));
   snapshot();
-  const [lint, format] = ["npm run lint", "npm run format"].map((command) => hookId(engine, command));
+  const [lint, format, audit] = ["npm run lint", "npm run format", "npm run audit"].map((command) => hookId(engine, command));
   const refused = (folder: string, what: string) => ({ message: `Packdeck could not open ${path.join(home, folder)} (EACCES), so it cannot switch ${what}` });
   const named = (folder: string) => `Packdeck could not open ${path.join(home, folder)} (EACCES), ${LEFT.switch}`;
   const before = filesOf(home);
@@ -1003,7 +1013,14 @@ test("a hook, tool server, subagent or slash command kept in a closed folder is 
     assert.ok(engine.toggleAgentsMany([{ id: REVIEWER, enabled: false }, { id: PLANNER, enabled: true }, { id: PLANNER, enabled: false }]).effects.includes(named(".claude/agents")));
   });
   closed([path.join(home, ".grok")], () => {
-    assert.ok(engine.toggleHooksMany([{ id: lint, enabled: true, harness: "grok" }, { id: format, enabled: true }, { id: format, enabled: false }]).effects.includes(named(".grok")));
+    // Grok can also read Cursor's hooks. Only the independent Codex hook can be switched safely here.
+    assert.throws(() => engine.toggleHooksMany([{ id: lint, enabled: true, harness: "grok" }, { id: format, enabled: true }]),
+      { message: disabledHooksRefusal(home, `${home}/.cursor/hooks.json`) });
+    for (const enabled of [false, true]) {
+      const result = engine.toggleHooksMany([{ id: lint, enabled: true, harness: "grok" }, { id: audit, enabled }]);
+      assert.ok(result.effects.includes(named(".grok")));
+      assert.equal(fs.readFileSync(path.join(home, ".codex/hooks.json"), "utf8").includes("npm run audit"), enabled);
+    }
     assert.ok(engine.toggleAgentsMany([{ id: REVIEWER, enabled: false, harness: "grok" }, { id: PLANNER, enabled: true }, { id: PLANNER, enabled: false }]).effects.includes(named(".grok")));
   });
   closed([path.join(home, ".codex")], () => {
@@ -1083,10 +1100,10 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
     const hookFor = (command: string) => hooks.find((hook) => hook.command === command)!;
     const groups = { claude: [hookFor("npm run lint")], cursor: [hookFor("npm run format"), hookFor(path.join(home, ".cursor/hooks/audit.sh"))] };
     const why = deny === denyRead ? `Packdeck could not open ${at} (EACCES)` : `Packdeck found ${at} empty`;
-    closed([at], () => {
-      for (const [harness, items] of Object.entries(groups)) {
-        const ids = items.map((item) => item.id);
-        for (const action of ["off", "on"]) {
+    for (const [harness, items] of Object.entries(groups)) {
+      const ids = items.map((item) => item.id);
+      for (const action of ["off", "on"]) {
+        closed([at], () => {
           const before = filesOf(home, [".grok"]);
           const named = (what: string) => packdeck(home, "hooks", what, ...ids, "--harness", harness);
           const refusal = named(action);
@@ -1100,12 +1117,27 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
           assert.equal(noop.status, 0, noop.stderr);
           assert.deepEqual(filesOf(home, [".grok"]), before);
           const all = packdeck(home, "hooks", action, ...ids);
-          assert.equal(all.status, 0, all.stderr);
-          assert.notDeepEqual(filesOf(home, [".grok"]), before);
+          if (deny === denyRead) {
+            assert.equal(all.status, 1, all.stderr);
+            assert.ok(all.stderr.includes(disabledHooksRefusal(home, items[0].sourceFile)), all.stderr);
+            assert.deepEqual(filesOf(home, [".grok"]), before);
+          } else {
+            assert.equal(all.status, 0, all.stderr);
+            assert.notDeepEqual(filesOf(home, [".grok"]), before);
+          }
+        }, deny);
+        // Set up the opposite direction only once Grok's disabled positions can be checked.
+        if (deny === denyRead) {
+          const retried = packdeck(home, "hooks", action, ...ids);
+          assert.equal(retried.status, 0, retried.stderr);
         }
       }
+    }
+    closed([at], () => {
       const toggle = createPanelRequests(engine)["packdeck.hooks.toggle"];
-      for (const enabled of [false, true]) assert.ok(toggle({ id: hookId(engine, "npm run lint"), harness: "claude", enabled }).changed);
+      const switchLint = (enabled: boolean) => toggle({ id: hookId(engine, "npm run lint"), harness: "claude", enabled });
+      if (deny === denyRead) assert.throws(() => switchLint(false), { message: disabledHooksRefusal(home, groups.claude[0].sourceFile) });
+      else for (const enabled of [false, true]) assert.ok(switchLint(enabled).changed);
     }, deny);
   }
 });

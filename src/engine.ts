@@ -1078,18 +1078,25 @@ export function openEngine(options: EngineOptions) {
   // The folders are named in the change's own report. A change without one wrote no agent's files.
   const changingProfile = <T extends { report: ApplyReport | null },>(run: () => T, outcome = nextSwitch): T =>
     leavingClosed(run, (result, lines) => (result.report ? { ...result, report: named(result.report, lines) } : result), outcome);
+  // Only a pure profile switch may skip an unreadable Gemini CLI marker. A set that edits the library still
+  // needs to check the file, even while it leaves out an unrelated agent's closed folder.
+  const foldersForSet = (set: ChangeSet) => {
+    const closed = closedFolders();
+    const onlySwitches = set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
+    return onlySwitches ? closed : { ...closed, geminiCliFiles: [] };
+  };
   const shownChecks = createShownChecks();
   const checkSet = (set: ChangeSet): Checked => {
     refreshAgents();
     const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary(), shownChecks);
     return leavingClosed(check, (checked, lines) => ({ ...checked, note: [checked.note, ...lines].filter(Boolean).join("\n") }),
       (once) => `this changes nothing there and keeps its record of what it wrote there. ${once}, switch again.`,
-      undefined, undefined,
+      undefined, foldersForSet(set),
       "this changes nothing for Gemini CLI.");
   };
   const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
     const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest, shownChecks);
-    try { return watch(() => switching(apply)); }
+    try { return watch(() => leavingClosed(apply, named, undefined, undefined, foldersForSet(set))); }
     finally { refreshAgents(); }
   };
   const undoSet = (id?: string) => {
