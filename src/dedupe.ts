@@ -1742,6 +1742,13 @@ function readSkillHooksFile(file: string): Buffer | null {
   }
 }
 
+function skillHookDeclarations(bytes: Buffer, file: string, pluginDir: string, slug: string, anyLauncher = false): DedupeItem[] {
+  const items: DedupeItem[] = [];
+  const hooks = gateFrontMatter(bytes)?.values.get("hooks");
+  extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginDir, true, anyLauncher);
+  return items;
+}
+
 // Claude Code alone reads the hooks a published skill's front matter declares.
 export function pluginSkillHooks(
   pluginDir: string, slug: string, anyLauncher = false, manifest?: Record<string, unknown> | null,
@@ -1760,10 +1767,10 @@ export function pluginSkillHooks(
       }
       continue;
     }
-    const declared = gateFrontMatter(bytes)?.values.get("hooks");
-    const before = items.length;
-    extractHooksFromObject({ hooks: declared }, `published:${slug}`, file, items, skill.directory, undefined, pluginDir, true, anyLauncher);
-    for (let i = before; i < items.length; i++) items[i].declaredBySkill = skill.name;
+    for (const hook of skillHookDeclarations(bytes, file, pluginDir, slug, anyLauncher)) {
+      hook.declaredBySkill = skill.name;
+      items.push(hook);
+    }
   }
   return items;
 }
@@ -3665,7 +3672,9 @@ function publishedHooks(
 
 // Compare the actual output slot, not the source: the publisher renders subagent tools, filters skill text and
 // turns commands into skills. A file kept for another agent alone does not keep this duplicate.
-function keepsPublishedFile({ files, helpers, readHelper }: RenderedCopy, copy: LoadedPlugin, item: DedupeItem): boolean {
+function keepsPublishedFile(
+  { files, helpers, readHelper }: RenderedCopy, copy: LoadedPlugin, item: DedupeItem, published: DedupeItem[], writtenAgain: boolean,
+): boolean {
   const relative = path.relative(copy.folder, item.path).split(path.sep).join("/");
   const manifestFile = copy.harness === "codex" ? ".codex-plugin/plugin.json" : copy.harness === "claude" ? ".claude-plugin/plugin.json" : "plugin.json";
   const manifest = JSON.parse(files.get(manifestFile)!.toString("utf8"));
@@ -3675,16 +3684,29 @@ function keepsPublishedFile({ files, helpers, readHelper }: RenderedCopy, copy: 
     return !!bytes && fileDigest(bytes) === item.identity.sha256;
   }
   if (!publishedSkillRoots(manifest).some((root) => relative.startsWith(path.posix.join(root, "/")))) return false;
-  const text = files.get(`${relative}/SKILL.md`);
-  if (!text) return false;
-  const parts: { rel: string; from?: string }[] = [{ rel: "SKILL.md" }];
-  for (const [file, helper] of helpers) {
-    if (helper.folder !== relative) continue;
-    const rel = file.slice(relative.length + 1);
-    if (!rel.split("/").some((part) => SKIP_DIRS.has(part))) parts.push({ rel, from: helper.from });
+  // Discovery descends into a selected skill. A nested SKILL.md and its siblings are helpers of the parent,
+  // not entries in the standalone skill or hook plan.
+  if (item.declaredBySkill !== undefined) {
+    if (files.has(relative)) return writtenAgain;
+    const child = helpers.get(relative);
+    if (!child || !files.has(`${child.folder}/SKILL.md`)) return false;
+    const hooks = skillHookDeclarations(readHelper(child.from, MAX_DIR_BYTES), item.path, copy.folder, copy.slug);
+    const matches = (hook: DedupeItem) => hook.path === item.path && hook.identity.sha256 === item.identity.sha256;
+    return hooks.filter(matches).length >= published.filter(matches).length;
   }
+  const prefix = `${relative}/`;
+  const parts: { rel: string; source: Buffer | string }[] = [];
+  for (const [file, bytes] of files) {
+    if (file.startsWith(prefix)) parts.push({ rel: file.slice(prefix.length), source: bytes });
+  }
+  for (const [file, helper] of helpers) {
+    if (!file.startsWith(prefix) || !files.has(`${helper.folder}/SKILL.md`)) continue;
+    const rel = file.slice(prefix.length);
+    if (!rel.split("/").some((part) => SKIP_DIRS.has(part))) parts.push({ rel, source: helper.from });
+  }
+  if (!parts.some(({ rel }) => rel === "SKILL.md")) return false;
   parts.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
-  return skillDigest(parts, ({ from }, remaining) => from ? readHelper(from, remaining) : text) === item.identity.sha256;
+  return skillDigest(parts, ({ source }, remaining) => typeof source === "string" ? readHelper(source, remaining) : source) === item.identity.sha256;
 }
 
 function scanPublishedPluginForHarness(
@@ -4159,14 +4181,13 @@ export function runDedupeCheck(
           const change = changeFor({ kind: "copy", harness: copyHarness, slug: copy.slug, profile: copy.profile, installedInCodex: copy.installedInCodex });
           if (change === "disable") return true;
           if (!change || change === "settings") return false;
-          if (item.kind !== "hook") {
+          if (item.kind !== "hook" || item.declaredBySkill !== undefined) {
             try {
-              return collectingSettingsErrors(undefined, () => !keepsPublishedFile(change.preview(), copy, item));
+              return collectingSettingsErrors(undefined, () => !keepsPublishedFile(change.preview(), copy, item, publishedItems, writtenAgain));
             } catch {
               return false;
             }
           }
-          if (item.declaredBySkill !== undefined) return !writtenAgain;
           if (rootMatch && standby) return true;
           if (rootMatch && writtenAgain) return false;
           const next = selection.emittedProfileItems.filter(({ slug }) => slug === copy.slug);

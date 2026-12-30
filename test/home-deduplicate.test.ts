@@ -534,9 +534,15 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
         write(path.join(box.homes.claude, "settings.json"), declared);
       },
     },
-    ...[false, true].map((ignored) => ({
-      name: ignored ? "ignored-antigravity-switch" : "owned-off-antigravity",
-      expected: !ignored,
+    ...[
+      { name: "owned-off-antigravity", on: false, owned: true, expected: true },
+      { name: "ignored-antigravity-switch", on: false, owned: true, ignored: true, expected: false },
+      { name: "foreign-off-antigravity", on: false, owned: false, expected: false },
+      { name: "active-antigravity", on: true, owned: true, expected: false },
+      { name: "active-antigravity-takeover", on: true, owned: true, native: true, expected: true },
+      { name: "foreign-antigravity-takeover", on: true, owned: false, native: true, expected: false },
+    ].map(({ name, on, owned, ignored, native, expected }) => ({
+      name, expected,
       setupCase(box: ReturnType<typeof makeSandbox>) {
         const pack = box.engine.add(hookPack(box.root, "guard", "echo hi"));
         box.allowAllHooks();
@@ -545,31 +551,22 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
         box.engine.on("Work");
         const copy = path.join(box.homes.gemini, "plugins", "pd-work");
         fs.cpSync(path.join(box.homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
-        box.engine.off("Work");
-        const { key, custody } = grokCustodyOf(box.homes.packdeck, copy);
-        assert.ok(custody);
-        const current = loadState(box.homes.packdeck);
-        saveState(box.homes.packdeck, { ...current, antigravityCopies: { ...current.antigravityCopies, [key]: custody } });
-        const plugins = ignored ? { "pd-work": { enabled: false }, "team-lint": false } : { "pd-work": { enabled: true } };
+        if (!on) box.engine.off("Work");
+        if (owned) {
+          const { key, custody } = grokCustodyOf(box.homes.packdeck, copy);
+          assert.ok(custody);
+          const current = loadState(box.homes.packdeck);
+          saveState(box.homes.packdeck, { ...current, antigravityCopies: { ...current.antigravityCopies, [key]: custody } });
+        }
+        const plugins = {
+          "pd-work": { enabled: !ignored },
+          ...(ignored && { "team-lint": false }),
+          ...(native && { guard: { enabled: true } }),
+        };
         write(path.join(box.homes.gemini, "config.json"), JSON.stringify({ plugins }));
         write(path.join(box.homes.gemini, "hooks.json"), declared);
       },
     })),
-    {
-      name: "foreign-off-antigravity",
-      expected: false,
-      setupCase(box) {
-        const pack = box.engine.add(hookPack(box.root, "guard", "echo hi"));
-        box.allowAllHooks();
-        box.engine.createProfile("Work");
-        box.engine.addToProfile("Work", pack.id);
-        box.engine.on("Work");
-        fs.cpSync(path.join(box.homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), path.join(box.homes.gemini, "plugins", "pd-work"), { recursive: true });
-        box.engine.off("Work");
-        write(path.join(box.homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
-        write(path.join(box.homes.gemini, "hooks.json"), declared);
-      },
-    },
     {
       name: "edited-grok-copy-only",
       expected: false,
@@ -727,6 +724,14 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
       assert.ok(before.activeDuplicates.some((row) => row.harness === "antigravity"));
       assert.equal(readJson(path.join(box.homes.gemini, "config.json")).plugins["team-lint"], false);
     }
+    if (item.name.endsWith("antigravity-takeover")) {
+      const row = before.activeDuplicates.find((row) => row.harness === "antigravity");
+      assert.ok(row);
+      if (item.expected) assert.match(row.detail, /click Deduplicate to switch off pd-work in Antigravity/);
+      const { plugins } = readJson(path.join(box.homes.gemini, "config.json"));
+      assert.equal(plugins["pd-work"].enabled, !item.expected);
+      assert.equal(plugins.guard.enabled, true);
+    }
   }
 
   for (const { kind, input, published, personalFile, text } of [
@@ -763,6 +768,38 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     assert.ok(listed(check(box, `rendered-${kind}-stale`, true)));
     assert.equal(listed(box.homeDedupe()), false);
     assert.equal(fs.readFileSync(personal, "utf8"), rendered);
+  }
+
+  for (const kind of ["skill", "hook"]) {
+    const box = makeSandbox(t);
+    const { root, homes, engine } = box;
+    const source = path.join(root, "manual");
+    const nested = "skills/guide/chapter";
+    write(path.join(source, ".claude-plugin/plugin.json"), JSON.stringify({ name: "manual" }));
+    writeSkill(path.join(source, "skills"), "guide");
+    const chapter = `---\nname: chapter\ndescription: Read a chapter.\n${kind === "hook" ? `hooks: ${JSON.stringify(hooks)}\n` : ""}---\nRead it.\n`;
+    write(path.join(source, nested, "SKILL.md"), chapter);
+    write(path.join(source, nested, "notes.txt"), "Notes.\n");
+    const pack = engine.add(source);
+    box.allowAllHooks();
+    engine.createProfile("Work");
+    engine.addToProfile("Work", pack.id, "guide");
+    engine.on("Work");
+    const child = path.join(homes.packdeck, "generated/marketplace/plugins/pd-work", nested);
+    const library = path.join(homes.packdeck, "library", pack.id, "files", nested);
+    if (kind === "skill") fs.cpSync(child, path.join(homes.codex, "skills/chapter"), { recursive: true });
+    else {
+      write(path.join(homes.claude, "settings.json"), declared);
+      // Editing only the body republishes a different file but leaves the listed declaration intact.
+      fs.appendFileSync(path.join(library, "SKILL.md"), "Extra notes.\n");
+    }
+    const listed = (report: HomeReport) => report.activeDuplicates.some((row) => row.kind === kind &&
+      row.harness === (kind === "skill" ? "codex" : "claude") && row.items.some(({ path: file }) => file === child || file === path.join(child, "SKILL.md")));
+    assert.ok(listed(check(box, `nested-${kind}-retained`, false)));
+    if (kind === "skill") write(path.join(library, "notes.txt"), "Revised.\n");
+    else writeSkill(path.dirname(library), "chapter");
+    assert.ok(listed(check(box, `nested-${kind}-stale`, true)));
+    assert.equal(listed(box.homeDedupe()), false);
   }
 
   const malformed = makeSandbox(t);

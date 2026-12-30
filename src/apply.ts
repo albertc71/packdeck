@@ -5982,8 +5982,8 @@ export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyCh
       if (target.kind === "grok-fallback") return grokReady(target.slug) ? "settings" : undefined;
       const { harness, slug, profile, installedInCodex } = target;
       if (harness === "antigravity") {
-        // One refused entry makes Antigravity ignore the whole list, even an explicit disable of this copy.
-        if (profile?.on !== false || homes.inactiveAgents?.includes("antigravity")) return;
+        // A native plugin can replace even an active profile's copy. A refused entry invalidates every switch.
+        if (!profile || homes.inactiveAgents?.includes("antigravity")) return;
         if (mayChange(slug) && !antigravityPluginEnabled(antigravityPlugins, slug)) return "disable";
         return;
       }
