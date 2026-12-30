@@ -5,9 +5,11 @@ import type { Homes } from "./types.ts";
 
 // How one shell reads its home folder in a command. written gives one word with the home folder it names written out, or
 // null to take the word as written. It gets the words with their quotes still on, because they decide it, and gives them
-// back quoted. posix says that the shell reads a backslash as sh does, so each one left in a word is text.
+// back quoted. posix says that the shell reads a backslash as sh does, so each one left in a word is text. bash says that it
+// is bash in its own mode, which expands more than sh does.
 export interface HomeReader {
   posix: boolean;
+  bash?: boolean;
   written: (words: readonly string[], at: number) => string | null;
 }
 
@@ -126,6 +128,6 @@ export function readHookHome(homes: Homes, isFile = isPlainFile): HookHome {
   const powershell = inPowerShell(home), { posix, written } = inPosixShell(home.replaceAll("\\", "/"));
   // Git Bash turns /c/Users/lee into a path Windows programs open, and Packdeck does not count on it for a path that also
   // holds a backslash.
-  const gitBash = startsInGitBash(env, isFile) ? { posix, written: (words: readonly string[], at: number) => (words[at].includes("\\") ? null : written(words, at)) } : null;
+  const gitBash = startsInGitBash(env, isFile) ? { posix, bash: true, written: (words: readonly string[], at: number) => (words[at].includes("\\") ? null : written(words, at)) } : null;
   return { everywhere: null, claude: (shell) => (shell === "powershell" ? powershell : shell === undefined || shell === "bash" ? gitBash : null) };
 }

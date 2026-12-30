@@ -865,6 +865,7 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     { pack: "echo ~/notes", own: { command: "echo '~/notes'" }, same: false },
     { pack: "echo '~/notes'", own: { command: "echo ~/notes" }, same: false },
     { pack: "echo '~/notes'", own: { command: 'echo "~/notes"' }, same: true },
+    { pack: "echo 'out=a:~/notes'", own: { command: "echo out=a:~/notes" }, same: false },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s'" }, same: true },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s not'" }, same: false },
     // A shell refuses these settings hooks, whose double quote is never closed.
@@ -876,8 +877,17 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     { pack: String.raw`echo "\\.ts"`, own: { command: String.raw`echo '\.ts'` }, same: true },
     // Two installed programs with the same bytes, as the programs of a multi-call package are.
     { pack: `"${installed(bin, "echo")}" hi`, own: { command: `"${installed(bin, "true")}" hi` }, same: false },
+    // sh gives the script the pattern itself from the first line, and the names that match it from the second. \*.ts and
+    // ~"lee"/a are text to sh, and so are braces and a [ that hold nothing to choose from. Some versions of bash, that of
+    // macOS among them, read a ~ after a : in name=a:~/b when they run as sh.
+    ...(process.platform === "win32" ? [] : ([
+      ["'*.ts'", "*.ts", false], ["'*.ts'", '"*.ts"', true], ["'*.ts'", String.raw`\*.ts`, true], ["'a?.ts'", "a?.ts", false],
+      ["'[ab].ts'", "[ab].ts", false], ["'a[1'", "a[1", true], ["'~lee/a'", "~lee/a", false], ["'~lee/a'", '~"lee"/a', true], ["'out=~/b'", "out=~/b", true], ["'out=a:~/b'", "out=a:~/b", false],
+      ["'{a,b}.ts'", "{a,b}.ts", false], ["'{}'", "{}", true], ["'&&' true", "&& true", false], ["'&&' true", "'&&' true", true],
+    ] as const).map(([words, others, same]) => ({ pack: `"${ROOT}/check.sh" ${words}`, own: { command: `~/check.sh ${others}` }, same }))),
   ];
-  add("guard", pairs.map(({ pack }, index) => ({ matcher: `Tool${index}`, command: pack })));
+  write(path.join(home, "check.sh"), "#!/bin/sh\n");
+  add("guard", pairs.map(({ pack }, index) => ({ matcher: `Tool${index}`, command: pack })), { "check.sh": "#!/bin/sh\n" });
   allowAll();
   profileOn();
   write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: pairs.map(({ own }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", ...own }] })) } }));
@@ -929,8 +939,8 @@ test("a pack hook with a backslash a shell keeps is listed, marked and cleared b
 
 // The same intent. Rule: a settings line with double quotes is the same hook as a plugin's line only when sh gives both
 // programs the same words, and always when sh keeps every backslash as written and the quotes hold no dollar sign, backtick,
-// double quote or line break. Packdeck leaves a line with one of those unread, even where sh keeps it. sh itself is asked,
-// not the reader under test.
+// double quote or line break. Packdeck reads one of those after a backslash, as sh does, and otherwise leaves the line
+// unread, even where sh keeps it. sh itself is asked, not the reader under test.
 test("bounded check: a double-quoted argument is compared as the words sh gives, and is read whenever sh keeps each backslash and it holds no dollar sign, backtick, double quote or line break (every argument of up to 3 of 7 characters)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, () => {
   const characters = ["\\", ".", " ", "$", "`", '"', "\n"];
   const args = [""];
