@@ -13,8 +13,16 @@ contextBridge.exposeInMainWorld("packdeckNotes", (): string[] => said.splice(0))
 contextBridge.exposeInMainWorld("packdeckRequest", async (name: string, input?: unknown): Promise<unknown> => {
   const answer: Answer = await ipcRenderer.invoke("packdeck:request", name, input);
   said.push(...(answer.notes ?? []));
-  if (!answer.ok) throw Object.assign(new Error(answer.message), answer.detail === undefined ? {} : { detail: answer.detail });
+  if (!answer.ok) throw new Error(answer.message);
   return answer.value;
+});
+
+// Plain outcome across Electron's context bridge, which strips custom Error fields (such as Restore's leftover detail).
+contextBridge.exposeInMainWorld("packdeckRequestOutcome", async (name: string, input?: unknown): Promise<{ ok: true; value: unknown } | { ok: false; message: string; detail?: unknown }> => {
+  const answer: Answer = await ipcRenderer.invoke("packdeck:request", name, input);
+  said.push(...(answer.notes ?? []));
+  if (!answer.ok) return answer.detail === undefined ? { ok: false, message: answer.message } : { ok: false, message: answer.message, detail: answer.detail };
+  return { ok: true, value: answer.value };
 });
 
 // The notes arrive with the answer of this one call, ok or refused, so no other request can take or lose them.
@@ -32,7 +40,7 @@ contextBridge.exposeInMainWorld("packdeckPickDirectory", (defaultPath?: string):
 
 const invokeAnswer = async (channel: string, input?: unknown): Promise<unknown> => {
   const answer: Answer = await ipcRenderer.invoke(channel, input);
-  if (!answer.ok) throw Object.assign(new Error(answer.message), answer.detail === undefined ? {} : { detail: answer.detail });
+  if (!answer.ok) throw new Error(answer.message);
   return answer.value;
 };
 

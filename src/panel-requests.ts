@@ -18,6 +18,7 @@ import { createSharedReads } from "./dedupe.ts";
 import { isExactExcludeMatch } from "./harness-state.ts";
 import { skillLinkName } from "./paths.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
+import type { RestoreLeftoverDetail } from "./restore-leftovers.ts";
 import type { AntigravityHookFileRejection, HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
@@ -830,7 +831,14 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       withSkillDetails(engine.read(pack, skill, file, relativePath, studioKey), file),
     "packdeck.restore.plan": () => engine.restorePlan(),
     // expect is the list the window showed: Restore puts nothing back once it would do anything else.
-    "packdeck.restore": ({ expect }: { expect?: string } = {}) => ({ restored: true, effects: engine.restore(true, expect === undefined ? {} : { expect }) }),
+    "packdeck.restore": ({ expect }: { expect?: string } = {}) => {
+      let leftovers: RestoreLeftoverDetail | undefined;
+      const effects = engine.restore(true, {
+        ...(expect === undefined ? {} : { expect }),
+        leftovers: (detail) => { leftovers = detail; },
+      });
+      return { restored: true, effects, ...(leftovers ? { leftovers } : {}) };
+    },
     // Drafts: build with AI, review a link or folder, mix profiles, and save. A reply is the pasted text, parsed
     // strictly by the engine. Each draft staged here gets a thread that keeps its requests and replies.
     "packdeck.draft.build": ({ text, agents, kind }: { text: string; agents: string[]; kind: string }) => {

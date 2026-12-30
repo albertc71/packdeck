@@ -179,6 +179,7 @@ export const HARNESS_LABELS: Record<string, string> = Object.fromEntries(HARNESS
 declare global {
   interface Window {
     packdeckRequest: (name: string, input?: unknown) => Promise<any>
+    packdeckRequestOutcome?: (name: string, input?: unknown) => Promise<{ ok: true; value: any } | { ok: false; message: string; detail?: unknown }>
     packdeckNotes?: () => string[]
     packdeckRequestWithNotes?: (name: string, input?: unknown) => Promise<{ ok: boolean; value?: any; message?: string; notes: string[] }>
     packdeckPickDirectory?: (defaultPath?: string) => Promise<string | null>
@@ -209,6 +210,13 @@ import type { TrayCommand } from "../tray"
 export type { CliShimStatus, TrayCommand }
 export type TrayKeep = { on: boolean; available: boolean }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
+// Reads a plain outcome across Electron's context bridge and builds any Error in the panel so custom detail survives.
+export async function requestWithDetail(name: string, input?: unknown): Promise<any> {
+  if (!window.packdeckRequestOutcome) return window.packdeckRequest(name, input)
+  const answer = await window.packdeckRequestOutcome(name, input)
+  if (!answer.ok) throw Object.assign(new Error(answer.message), answer.detail === undefined ? {} : { detail: answer.detail })
+  return answer.value
+}
 // For a caller outside run(): the notes come back with this request's own answer, to show with it, never left for a
 // later action. A refused request's error carries them as notes.
 export async function requestWithNotes(name: string, input?: unknown): Promise<{ value: any; notes: string[] }> {

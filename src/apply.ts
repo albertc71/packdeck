@@ -29,7 +29,7 @@ import { assignmentValue, CodexSkillConfigError, editTomlStringArray, findTables
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
 import { outermostClosed } from "./closed-folders.ts";
-import { withRestoreDetail, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreRun } from "./restore-plan.ts";
+import { withRestoreDetail, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved, type RestoreRun } from "./restore-plan.ts";
 import { resolveLinks } from "./resolve-links.ts";
 
 const GROK_NAME = agentName("grok");
@@ -549,7 +549,7 @@ export function apply(
 // not finish - a generated plugin it stopped in, or the whole generated plugins folder when it stopped before it had
 // looked at every plugin there - so nothing in it is said to be left as it was, and each is named whether or not the
 // audit finds anything in it.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], restoring = false, unverified: string[] = [], unfinished: string[] = [], onLeftover?: (entry: RestoreLeftoverEntry, line: string) => void): string[] {
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], restoring = false, unverified: string[] = [], unfinished: string[] = [], onLeftover?: (entry: RestoreLeftoverEntry, line: string) => void, onAuditFailed?: () => void): string[] {
   const unfinishedLines = unfinished.map((folder) => {
     const line = `Packdeck did not finish rewriting or checking ${folder}; parts of it may have been changed and it may still hold hooks or tool servers`;
     onLeftover?.({ kind: "unfinished", folder }, line);
@@ -560,6 +560,8 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
     if (!restoring) return items.map(activeLine);
     return [...restoreLines(items, unverified, unfinished, onLeftover), ...unfinishedLines];
   } catch (error) {
+    // The audit failed, so no previously recorded cache or copy folder may be marked safe to remove.
+    onAuditFailed?.();
     // The generated plugins Restore left are named without the audit, which is what failed.
     return [
       `the agents' copies could not be checked: ${errorMessage(error)}`,
@@ -613,10 +615,16 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, unverified:
   // Likewise a copy with a row in, or perhaps in, a generated plugin Restore left or did not finish gets no removal
   // advice on any row: each row is placed on its own, so one look that failed can place a copy's rows apart.
   const held = new Set(items.filter((item) => !settled(item)).map(groupOf));
+  const observedOf = (id: string): RestoreLeftoverObserved =>
+    id.startsWith("a missing plugin manifest") || id.startsWith("a plugin manifest ")
+      ? "manifest"
+      : id === "a file no part with a current yes brings"
+        ? "files"
+        : "parts";
   const lines = items.map((item) => {
     const folder = groupOf(item);
-    const emit = (kind: RestoreLeftoverEntry["kind"], line: string) => {
-      onLeftover?.({ kind, folder }, line);
+    const emit = (kind: RestoreLeftoverEntry["kind"], line: string, observed?: RestoreLeftoverObserved) => {
+      onLeftover?.({ kind, folder, ...(observed ? { observed } : {}) }, line);
       return line;
     };
     if (item.unopened) return emit("unverified", unopenedLine(item));
@@ -627,9 +635,9 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, unverified:
     if (partly === "maybe" && left !== "in") return emit("unfinished", `${item.id} is still in ${item.where}; Packdeck could not tell whether that is in a generated plugin it did not finish rewriting, so it gives no advice for it`);
     if (left === "in") return emit("unverified", `${item.id} is still in ${item.where}; Packdeck left that generated plugin as it is, since it could not verify it as the plugin Packdeck published there`);
     if (left === "maybe") return emit("unverified", `${item.id} is still in ${item.where}; Packdeck could not tell whether that is a generated plugin it left as it is, so it gives no advice for it`);
-    if (item.antigravity) return emit("antigravity-copy", activeLine(item));
+    if (item.antigravity) return emit("antigravity-copy", activeLine(item), observedOf(item.id));
     if (unreadable.has(folder) || held.has(folder)) return emit("unverified", `${item.id} is still in ${item.where}`);
-    return emit("removable-copy", bareLine(item));
+    return emit("removable-copy", bareLine(item), observedOf(item.id));
   });
   return lines;
 }
@@ -792,19 +800,27 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
       return [path.join(plugins, slug), ...(place === undefined ? [] : [place])].every(plain) ? null : "link";
     };
     const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
+    const orphanUnverified: string[] = [];
     const skipped: string[] = [];
     try {
       // First, since it reads no pack: a pack that cannot be read stops the rewrite of the plugins still in use.
-      unrouted.push(...removeOrphanPlugins(homePlace, profiles, allows, run));
+      unrouted.push(...removeOrphanPlugins(homePlace, profiles, allows, run, orphanUnverified));
       writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, unfinished, notices: unrouted, profiles, rehearse: listing }, options.homes);
       rewritten = true;
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one. Each
       // plugin named says why Packdeck stopped and, for one it had begun to change, what it had changed and what not.
-      if (skipped.length > 0) unrouted.push(`Packdeck did not finish rewriting its generated plugins ${skipped.join(", ")}; every yes was taken back, but they may still hold hooks or tool servers`);
+      if (skipped.length > 0) {
+        const line = `Packdeck did not finish rewriting its generated plugins ${skipped.join(", ")}; every yes was taken back, but they may still hold hooks or tool servers`;
+        unrouted.push(line);
+        run?.coverNotice(line);
+      }
       for (const folder of unverified) {
         run?.note("kept", `Packdeck's own plugin ${path.basename(folder)}`, folder, "Packdeck cannot verify it as what it published, so it may still hold hooks or tool servers");
         run?.leftover({ kind: "unverified", folder });
+      }
+      for (const folder of orphanUnverified) {
+        if (!unverified.includes(folder)) unverified.push(folder);
       }
     }
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
@@ -821,7 +837,8 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
   } catch (error) {
     if (listing) throw error;
     const collect = run ? (entry: RestoreLeftoverEntry, line: string) => run.leftover(entry, line) : undefined;
-    const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins], collect);
+    const onAuditFailed = run ? () => run.markAuditFailed() : undefined;
+    const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins], collect, onAuditFailed);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     const prior = error instanceof Error && "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
     let headline = prior?.headline ?? (error instanceof Error ? error.message : undefined);
@@ -1162,11 +1179,12 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
       if (grokJournal) {
         for (const entry of journal.entries) {
           const slug = /^tarr:plugins\.(?:enabled|disabled)\/(.+)$/.exec(entry.pointer)?.[1];
-          const refusal = slug === undefined ? null : foreignGrokFolder(options, state, slug);
-          if (slug !== undefined && refusal) {
+          const refused = slug === undefined ? null : foreignGrokFolder(options, state, slug);
+          if (slug !== undefined && refused) {
             foreign.add(slug);
-            run?.note("kept", `Grok Build plugin ${slug}`, journal.path, refusal);
-            notices.push(refusal);
+            run?.note("kept", `Grok Build plugin ${slug}`, journal.path, refused.notice);
+            if (refused.folder) run?.leftover({ kind: "grok-plugin", folder: refused.folder }, refused.notice);
+            notices.push(refused.notice);
           }
         }
       }
@@ -1321,7 +1339,8 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   saveState(home, state);
   // A copy named above also appears among the still active ones; each line is said once.
   const collect = run ? (entry: RestoreLeftoverEntry, line: string) => run.leftover(entry, line) : undefined;
-  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished, collect)])];
+  const onAuditFailed = run ? () => run.markAuditFailed() : undefined;
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished, collect, onAuditFailed)])];
 }
 
 const LAST_ENDINGS = /(?:\r?\n)*$/;
@@ -1567,17 +1586,17 @@ function packdeckFolder(text: string, keyPath: string[]): string | null {
 
 // A line saying why a plugin's setting in Grok must stay, or null when the folder at its name is gone or is the one
 // Packdeck published.
-function foreignGrokFolder(options: ApplyOptions, state: StateFile, slug: string): string | null {
+function foreignGrokFolder(options: ApplyOptions, state: StateFile, slug: string): { notice: string; folder?: string } | null {
   const checked = grokPluginsFolder(options);
   // A route that cannot be read says nothing about the folder, so the setting stays as it is.
-  if ("refusal" in checked) return `Packdeck left ${slug} as ${GROK_NAME} has it in config.toml: ${checked.refusal}`;
+  if ("refusal" in checked) return { notice: `Packdeck left ${slug} as ${GROK_NAME} has it in config.toml: ${checked.refusal}` };
   const dest = path.join(checked.folder, slug);
   if (!pathExists(dest)) return null;
   const recorded = state.grokPlugins?.[copyKey(dest)];
   if (sameCustody(antigravityCopy(dest), recorded ?? null)) return null;
   const unopened = unopenedGrokCopy(dest, recorded);
-  if (unopened) return leftUnopened(unopened, slug, "run Restore");
-  return `Packdeck left ${slug} as ${GROK_NAME} has it in config.toml: the folder at ${dest} is not one Packdeck published`;
+  if (unopened) return { notice: leftUnopened(unopened, slug, "run Restore"), folder: dest };
+  return { notice: `Packdeck left ${slug} as ${GROK_NAME} has it in config.toml: the folder at ${dest} is not one Packdeck published`, folder: dest };
 }
 
 // Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
@@ -3984,7 +4003,7 @@ export function applyAfterHookSwitch(home: string, options: ApplyOptions): Pick<
 // by Restore, never by a switch. Returns a line for each plugin removed or left. A failure is named and does not stop the
 // caller, except inside a change set, which has to roll back a removal it began. A file added to a plugin while it is
 // checked is seen by one more look just before the plugin moves; like Restore's, that look is not a lock.
-export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProfiles(home), allows?: (slug: string, place: string) => RouteCause | null, run?: RestoreRun): string[] {
+export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProfiles(home), allows?: (slug: string, place: string) => RouteCause | null, run?: RestoreRun, unverified?: string[]): string[] {
   const base = placeKey(home);
   const plugins = path.join(base, "generated", "marketplace", "plugins");
   const plain = plainUnder(base);
@@ -4006,7 +4025,12 @@ export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProf
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     const why = error instanceof RouteChanged ? ROUTE_CAUSES[error.cause] : errorMessage(error);
     run?.note("kept", "plugins of deleted or renamed profiles", plugins, why);
-    return [`Packdeck did not look for plugins of deleted profiles in ${plugins}: ${why}`];
+    const line = `Packdeck did not look for plugins of deleted profiles in ${plugins}: ${why}`;
+    if (!run?.dry) {
+      unverified?.push(plugins);
+      run?.leftover({ kind: "unverified", folder: plugins }, line);
+    }
+    return [line];
   }
   const used = new Set(profiles.map((profile) => pluginSlug(profile.name)));
   const orphans = names.filter((name) => isPluginSlug(name) && !used.has(name));
@@ -4015,8 +4039,14 @@ export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProf
   const removing = (slug: string) => run?.note("removed", named(slug), path.join(plugins, slug));
   const keeping = (slug: string, why: string) => run?.note("kept", named(slug), path.join(plugins, slug), `${why}, so it may still hold hooks or tool servers`);
   const leftLine = (slug: string, cause: RouteCause) => {
+    const folder = path.join(plugins, slug);
     keeping(slug, ROUTE_CAUSES[cause]);
-    return `Packdeck left ${path.join(plugins, slug)} as it is: no profile uses it any more, but ${ROUTE_CAUSES[cause]}, so it may still hold hooks or tool servers`;
+    const line = `Packdeck left ${folder} as it is: no profile uses it any more, but ${ROUTE_CAUSES[cause]}, so it may still hold hooks or tool servers`;
+    if (!run?.dry) {
+      unverified?.push(folder);
+      run?.leftover({ kind: "unverified", folder }, line);
+    }
+    return line;
   };
   if (run?.dry) {
     return orphans.flatMap((slug) => {
@@ -4055,14 +4085,19 @@ export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProf
       } catch (error) {
         if (error instanceof RouteChanged) return left(error.cause);
         keeping(slug, `Packdeck could not remove it (${errorMessage(error)})`);
-        return `Packdeck could not remove ${folder}, which no profile uses any more (${errorMessage(error)}), so it may still hold hooks or tool servers`;
+        const line = `Packdeck could not remove ${folder}, which no profile uses any more (${errorMessage(error)}), so it may still hold hooks or tool servers`;
+        unverified?.push(folder);
+        run?.leftover({ kind: "unverified", folder }, line);
+        return line;
       }
       try {
         replacePluginPath(publishedRecord(base, slug));
         removeTree(aside, true);
       } catch (error) {
         removing(slug);
-        return `Packdeck took ${folder}, which no profile uses any more, out of its marketplace but could not delete all of it (${errorMessage(error)}); what is left is in ${aside}, where no agent looks for plugins`;
+        const line = `Packdeck took ${folder}, which no profile uses any more, out of its marketplace but could not delete all of it (${errorMessage(error)}); what is left is in ${aside}, where no agent looks for plugins`;
+        run?.leftover({ kind: "unverified", folder: aside }, line);
+        return line;
       }
     }
     removing(slug);

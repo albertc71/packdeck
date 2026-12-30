@@ -54,7 +54,7 @@ export function ReloadSteps({ steps }: { steps: Reload[] }) {
   )
 }
 
-export function Sheet({ title, description, onClose, busy, wide, children, testId }: { title: string; description?: React.ReactNode; onClose: () => void; busy?: boolean; wide?: boolean; children: React.ReactNode; testId?: string }) {
+export function Sheet({ title, description, onClose, busy, wide, footer, children, testId }: { title: string; description?: React.ReactNode; onClose: () => void; busy?: boolean; wide?: boolean; footer?: React.ReactNode; children: React.ReactNode; testId?: string }) {
   // The control that opened a sheet can be gone when it closes: a menu item, or the search box. The keyboard then goes
   // on from the screen's heading instead of from the top of the window.
   const opener = React.useRef(document.activeElement)
@@ -70,11 +70,26 @@ export function Sheet({ title, description, onClose, busy, wide, children, testI
   }, [])
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
-      <DialogContent showCloseButton={false} data-testid={testId} className={`block max-h-[88vh] overflow-y-auto rounded-2xl p-[22px] ${wide ? "sm:max-w-[520px]" : "sm:max-w-[440px]"}`}>
-        <DialogTitle className="text-lg leading-snug font-[620] [overflow-wrap:anywhere]">{title}</DialogTitle>
-        {description ? <DialogDescription className="mt-1.5">{description}</DialogDescription> : null}
-        {children}
-      </DialogContent>
+      {footer ? (
+        <DialogContent showCloseButton={false} data-testid={testId} className={`flex max-h-[88vh] flex-col overflow-hidden rounded-2xl p-[22px] ${wide ? "sm:max-w-[520px]" : "sm:max-w-[440px]"}`}>
+          <div className="shrink-0">
+            <DialogTitle className="text-lg leading-snug font-[620] [overflow-wrap:anywhere]">{title}</DialogTitle>
+            {description ? <DialogDescription className="mt-1.5">{description}</DialogDescription> : null}
+          </div>
+          <div data-testid="sheet-body" className="min-h-0 flex-1 overflow-y-auto pr-1">
+            {children}
+          </div>
+          <div className="mt-4 flex shrink-0 flex-wrap justify-end gap-2">
+            {footer}
+          </div>
+        </DialogContent>
+      ) : (
+        <DialogContent showCloseButton={false} data-testid={testId} className={`block max-h-[88vh] overflow-y-auto rounded-2xl p-[22px] ${wide ? "sm:max-w-[520px]" : "sm:max-w-[440px]"}`}>
+          <DialogTitle className="text-lg leading-snug font-[620] [overflow-wrap:anywhere]">{title}</DialogTitle>
+          {description ? <DialogDescription className="mt-1.5">{description}</DialogDescription> : null}
+          {children}
+        </DialogContent>
+      )}
     </Dialog>
   )
 }
@@ -113,9 +128,10 @@ export function SheetRow({ title, detail, children }: { title: React.ReactNode; 
 }
 
 // Keeps Notices from repeating a refusal that a dialog or screen is already displaying itself.
-export function useRefusalShown(text: string) {
+export function useRefusalShown(text: string | undefined) {
   const { set } = usePanel()
   React.useLayoutEffect(() => {
+    if (!text) return
     set((now) => ({ refusalsShown: [...now.refusalsShown, text] }))
     return () => set((now) => ({ refusalsShown: now.refusalsShown.filter((_, index) => index !== now.refusalsShown.indexOf(text)) }))
   }, [text, set])

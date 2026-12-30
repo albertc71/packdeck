@@ -646,7 +646,7 @@ test("sends updates are forwarded to onSends and cleared when the active engine 
   assert.deepEqual(seen, [[active], []]);
 });
 
-// Intent (PACK-1473): structured leftover detail attached to a failed engine answer crosses request dispatch intact.
+// Intent: structured leftover detail attached to a failed engine answer crosses request dispatch intact.
 test("failed engine answers preserve optional detail while plain failures omit it", async () => {
   const { engines, requests, resolveEnv } = setup();
   resolveEnv({ PATH: "/bin" });

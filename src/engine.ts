@@ -162,7 +162,7 @@ import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LI
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
 import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
 import { applyPortableProfileImport, exportPortableProfiles, previewPortableProfileImport, type ExportProfilesResult, type ImportMode, type ImportProfilesResult, type ProfileImportPreview } from "./profile-sync.ts";
-import { RestoreChanged, RestoreRun, withRestoreDetail, type RestoreLeftoverDetail, type RestorePlan } from "./restore-plan.ts";
+import { appendRestoreOther, RestoreChanged, RestoreRun, withRestoreDetail, type RestoreLeftoverDetail, type RestorePlan } from "./restore-plan.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -3760,7 +3760,7 @@ export function openEngine(options: EngineOptions) {
       return notes;
     },
     // With run.dry this changes nothing and only tells run what it would do.
-    restore(includeReloads = false, run?: RestoreRun): string[] {
+    restore(includeReloads = false, run?: RestoreRun, reloadsOut?: string[]): string[] {
       const dry = run?.dry === true;
       const reloads: string[] = [];
       const switchedAgents = new Set<string>();
@@ -3863,7 +3863,13 @@ export function openEngine(options: EngineOptions) {
           for (const item of entityResult.failed) {
             const line = `Packdeck could not restore quarantined ${item.entry.entityKind} ${item.entry.name} (${item.error})`;
             notices.push(line);
-            run?.leftover({ kind: "blocked-entity", folder: item.entry.originalPath, name: `${item.entry.entityKind} ${item.entry.name}`, reason: item.error }, line);
+            run?.leftover({
+              kind: "blocked-entity",
+              folder: item.entry.originalPath,
+              name: `${item.entry.entityKind} ${item.entry.name}`,
+              reason: item.error,
+              ...(item.entry.isDirectory ? {} : { isFile: true }),
+            }, line);
           }
         }
         if (includeReloads && (result.restored.length || switchedAgents.size)) {
@@ -3890,6 +3896,7 @@ export function openEngine(options: EngineOptions) {
         const error = new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failedLines.join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
         throw withRestoreDetail(error, run?.leftovers([...failedLines, ...notices], undefined, new Set([GROK_EFFECT])));
       }
+      if (reloadsOut) reloadsOut.push(...reloads);
       return includeReloads ? [...new Set([...reloads, ...notices])] : notices;
     },
   };
@@ -4049,13 +4056,14 @@ export function openEngine(options: EngineOptions) {
     setAskPanel: (...args: Parameters<typeof engine.setAskPanel>) => locked(() => engine.setAskPanel(...args)),
     restorePlan: (): RestorePlan => listRestore(viewsAllowed(options.home)),
     // expect is the sha256 of a list the person was shown: when Restore would now do anything else, it puts nothing back and names what it had already done.
-    // done is told what this Restore did, in the list's words.
-    restore: (includeReloads = false, held: { expect?: string; done?: (plan: RestorePlan) => void } = {}) => {
+    // done is told what this Restore did, in the list's words; leftovers receives any leftover folders or files on normal completion.
+    restore: (includeReloads = false, held: { expect?: string; done?: (plan: RestorePlan) => void; leftovers?: (detail: RestoreLeftoverDetail) => void } = {}) => {
       let trouble: string | null = null;
       let stopping = "";
       let withdrawal = "";
       let notices: string[];
       const run = new RestoreRun(false);
+      const reloadsOut: string[] = [];
       let views = false;
       const asListed = (done: () => string[] = () => []) => {
         if (held.expect !== undefined && listRestore(views).sha256 !== held.expect) throw new RestoreChanged(done());
@@ -4079,7 +4087,7 @@ export function openEngine(options: EngineOptions) {
           ]);
           const result = leavingClosed((closed) => {
             noteBefore(run, views, closed);
-            return engine.restore(includeReloads, run);
+            return engine.restore(includeReloads, run, reloadsOut);
           }, (notices, lines) => [...notices, ...lines],
             (once) => `it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${once}, run Restore again.`,
             (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`,
@@ -4099,7 +4107,7 @@ export function openEngine(options: EngineOptions) {
         if (withdrawal) {
           const wrapped = new PackdeckError(`${withdrawal} ${(error as Error).message}`, { cause: error });
           const prior = error instanceof Error && "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
-          if (prior) withRestoreDetail(wrapped, { ...prior, headline: `${withdrawal} ${prior.headline}` });
+          if (prior) withRestoreDetail(wrapped, { ...prior, headline: `${withdrawal} ${prior.headline}`, customHeadline: true });
           throw wrapped;
         }
         throw error;
@@ -4112,7 +4120,14 @@ export function openEngine(options: EngineOptions) {
         throw extra.length > 0 ? withRestoreDetail(error, run.leftovers(extra, withdrawal, new Set([GROK_EFFECT]))) : error;
       }
       if (stopping) notices.push(stopping);
-      return trouble === null ? notices : [...notices, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`];
+      const finalNotices = trouble === null ? notices : [...notices, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`];
+      if (held.leftovers) {
+        const reloadSet = new Set(reloadsOut);
+        const leftoverLines = finalNotices.filter((line) => !reloadSet.has(line));
+        const detail = run.leftovers(leftoverLines, undefined, new Set([GROK_EFFECT]));
+        if (detail && detail.folders.length > 0) held.leftovers(detail);
+      }
+      return finalNotices;
     },
     stageMix: (...args: Parameters<typeof engine.stageMix>) => draftStep("stage the mix", () => engine.stageMix(...args)),
     stageFolder: (...args: Parameters<typeof engine.stageFolder>) => draftStep("stage the folder", () => engine.stageFolder(...args)),
@@ -4209,10 +4224,7 @@ function restored<T>(run: () => T, said: string[]): T {
     if (said.length > 0 && error instanceof Error) {
       error.message += `; ${said.join("; ")}`;
       const prior = "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
-      if (prior) {
-        const extra = said.filter((line) => !prior.details.includes(line));
-        if (extra.length > 0) withRestoreDetail(error, { ...prior, other: [...prior.other, ...extra], details: [...prior.details, ...extra] });
-      }
+      if (prior) withRestoreDetail(error, appendRestoreOther(prior, said));
     }
     throw error;
   }
@@ -4238,7 +4250,12 @@ function lockedFor(home: string, warnOnRelease: () => void) {
       }, onRecoveryTrouble, beforeRecovery);
     } catch (error) {
       const said = takeRecoveryNotes(home);
-      if (said.length > 0 && error instanceof Error) error.message = `${error.message}. ${said.map((note) => (kept(note) ? note : `After finishing an interrupted plugin write: ${note}`)).join(". ")}`;
+      if (said.length > 0 && error instanceof Error) {
+        const extra = said.map((note) => (kept(note) ? note : `After finishing an interrupted plugin write: ${note}`));
+        error.message = `${error.message}. ${extra.join(". ")}`;
+        const prior = "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
+        if (prior) withRestoreDetail(error, appendRestoreOther(prior, extra));
+      }
       throw error;
     }
     const lines = peekRecoveryNotes(home).map(recoveryLine);

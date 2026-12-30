@@ -4,19 +4,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { RESTORE_GROUPS, type RestoreChange, type RestoreGroup, type RestorePlan } from "./restore-groups.ts";
-import { summarizeRestoreLeftovers, type RestoreLeftoverDetail, type RestoreLeftoverEntry } from "./restore-leftovers.ts";
+import { appendRestoreOther, briefly, summarizeRestoreLeftovers, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved } from "./restore-leftovers.ts";
 
 export { RESTORE_GROUPS, type RestoreChange, type RestoreGroup, type RestorePlan };
-export type { RestoreLeftoverDetail, RestoreLeftoverEntry };
-
-// The list shows an item's name and file beside its reason, so the reason repeats neither.
-function briefly(reason: string, file: string | undefined): string {
-  const said = reason.replace(/^(?:Cannot restore|Packdeck could not restore|Packdeck did not change|Packdeck left)\b[^,;]*?: /, "");
-  if (file === undefined) return said;
-  if (said === `${file} already exists`) return "something else is already there";
-  // A path inside the file's folder names something else, so it stays whole.
-  return said.replace(`: ${file}`, "").split(file).reduce((text, after) => text + (after.startsWith(path.sep) ? file : "it") + after);
-}
+export { appendRestoreOther, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved };
 
 export class RestoreRun {
   readonly changes: RestoreChange[] = [];
@@ -31,6 +22,7 @@ export class RestoreRun {
   // Leftovers observed during a real Restore, kept apart from dry-run listing state so sha256 never depends on them.
   private readonly leftoverEntries: RestoreLeftoverEntry[] = [];
   private readonly coveredNotices = new Set<string>();
+  private auditFailed = false;
 
   constructor(dry: boolean) {
     this.dry = dry;
@@ -40,6 +32,16 @@ export class RestoreRun {
     if (this.dry) return;
     this.leftoverEntries.push(entry);
     if (notice !== undefined) this.coveredNotices.add(notice);
+  }
+
+  coverNotice(notice: string): void {
+    if (this.dry) return;
+    this.coveredNotices.add(notice);
+  }
+
+  markAuditFailed(): void {
+    if (this.dry) return;
+    this.auditFailed = true;
   }
 
   rewriteNotice(before: string, after: string): void {
@@ -52,11 +54,18 @@ export class RestoreRun {
     if (this.dry) return undefined;
     const other = details.filter((line) => !this.coveredNotices.has(line) && !ignoreOther?.has(line));
     if (this.leftoverEntries.length === 0 && other.length === 0) return undefined;
-    return summarizeRestoreLeftovers({ entries: this.leftoverEntries, other, details, baseHeadline });
+    return summarizeRestoreLeftovers({
+      entries: this.leftoverEntries,
+      other,
+      details,
+      baseHeadline,
+      auditFailed: this.auditFailed,
+      sep: path.sep === "\\" ? "\\" : "/",
+    });
   }
 
   note(group: RestoreGroup, name: string, file?: string, reason?: string): void {
-    const change: RestoreChange = { group, name, ...(file === undefined ? {} : { file }), ...(reason === undefined ? {} : { reason: briefly(reason, file) }) };
+    const change: RestoreChange = { group, name, ...(file === undefined ? {} : { file }), ...(reason === undefined ? {} : { reason: briefly(reason, file, path.sep === "\\" ? "\\" : "/") }) };
     const key = JSON.stringify(change);
     if (this.seen.has(key)) return;
     this.seen.add(key);

@@ -3,14 +3,17 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
+import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { isRestoreLeftoverDetail, summarizeRestoreLeftovers, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverKind } from "../src/restore-leftovers.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { addExtraClaudePlugin, ensureClaudeSettings, restoreAgentRunner, writeRestoreToolkitPack, writeSkillFolder } from "./restore-leftovers-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-// Intent (PACK-1473): when Restore finishes with leftovers, the Restore window shows one short summary with each
-// leftover folder named once, keeping the title and buttons readable, and the full detail stays available, without
-// ever advising removal of an unverified, unfinished, kept, Antigravity, Grok, or blocked folder (VISION.md).
+// Intent: when Restore finishes with leftovers, the Restore window shows one short summary with each
+// leftover folder or file named once, keeping the title and buttons readable, and the full detail stays available,
+// without ever advising removal of an unverified, unfinished, kept, Antigravity, Grok, or blocked item (VISION.md).
 
 const ALL_KINDS: readonly RestoreLeftoverKind[] = [
   "blocked-skill",
@@ -25,284 +28,310 @@ const ALL_KINDS: readonly RestoreLeftoverKind[] = [
   "kept",
 ];
 
-const REMOVABLE_KINDS: ReadonlySet<RestoreLeftoverKind> = new Set(["claude-cache", "removable-copy"]);
-
-function normKey(folder: string): string {
-  const trimmed = folder === "/" || folder === "\\"
-    ? folder
-    : /^[A-Za-z]:[\\/]+$/.test(folder)
-      ? folder.slice(0, 3)
-      : folder.replace(/[\\/]+$/, "");
-  return trimmed.replace(/\\/g, "/");
-}
-
-function isStrictChild(child: string, parent: string): boolean {
-  if (child.length <= parent.length) return false;
-  if (parent === "/" || /^[A-Za-z]:\/$/.test(parent)) return child.startsWith(parent);
-  return child.startsWith(`${parent}/`);
-}
-
-// Independent oracle derived directly from the two rules, never sharing code with summarizeRestoreLeftovers.
-function assertRulesHold(entries: readonly RestoreLeftoverEntry[], details: readonly string[], label: string): RestoreLeftoverDetail {
-  const result = summarizeRestoreLeftovers({ entries, details });
-  assert.equal(isRestoreLeftoverDetail(result), true, `${label}: valid shape`);
-
-  // Rule 1a: every emitted folder appears at most once.
-  const emittedKeys = result.folders.map((item) => normKey(item.folder));
-  assert.equal(new Set(emittedKeys).size, emittedKeys.length, `${label}: duplicate folder in ${emittedKeys}`);
-
-  // Rule 1b: every input folder is either emitted directly or is a strict child of a clean removable claude-cache folder that is emitted.
-  const emittedSet = new Set(emittedKeys);
-  const entryKeys = entries.map((entry) => ({ key: normKey(entry.folder), kind: entry.kind }));
-  const unsafeAtOrInside = (key: string) =>
-    entryKeys.some((entry) => (entry.key === key || isStrictChild(entry.key, key)) && !REMOVABLE_KINDS.has(entry.kind));
-  const cleanClaudeParents = new Set(
-    entryKeys.filter((entry) => entry.kind === "claude-cache" && !unsafeAtOrInside(entry.key)).map((entry) => entry.key),
-  );
-  for (const { key } of entryKeys) {
-    const coveredByParent = [...cleanClaudeParents].some((parent) => isStrictChild(key, parent) && emittedSet.has(parent));
-    assert.ok(emittedSet.has(key) || coveredByParent, `${label}: folder ${key} missing from summary`);
-  }
-
-  // Rule 1c: every distinct detail line stays available in details.
-  for (const line of details) {
-    assert.ok(result.details.includes(line), `${label}: detail line missing: ${line}`);
-  }
-
-  // Rule 2: removal/deletion advice is given if and only if no unsafe kind sits at or inside that folder.
-  for (const item of result.folders) {
-    const key = normKey(item.folder);
-    const unsafe = unsafeAtOrInside(key);
-    assert.equal(item.removable, !unsafe, `${label}: removable flag mismatch for ${item.folder}`);
-    if (unsafe) {
-      assert.doesNotMatch(item.summary, /\b(?:remove|delete|reinstall)\b/i, `${label}: unsafe removal wording for ${item.folder}: ${item.summary}`);
-    } else {
-      assert.match(item.summary, /\b(?:remove|delete)\b/i, `${label}: removable folder missing action for ${item.folder}: ${item.summary}`);
-    }
-  }
-  return result;
-}
+// Explicit per-kind safety table derived directly from VISION.md, independent of production code.
+const SAFE_KIND: Readonly<Record<RestoreLeftoverKind, boolean>> = {
+  "claude-cache": true,
+  "removable-copy": true,
+  "blocked-skill": false,
+  "waiting-skill": false,
+  "blocked-entity": false,
+  "antigravity-copy": false,
+  "grok-plugin": false,
+  "unverified": false,
+  "unfinished": false,
+  "kept": false,
+};
 
 // Formal verification (bounded check):
-// Rule 1: For any combination of Restore leftovers, the summary names each leftover folder once (grouping removable
-// plugin copies inside a leftover Claude Code cache folder under that folder) and keeps every full notice in details.
-// Rule 2: For any combination of Restore leftovers, the summary advises removing or deleting a folder only when every
-// leftover recorded for it and inside it is a removable plugin copy or Claude Code's empty-install cache folder, never
-// when any unverified, unfinished, kept, Antigravity, Grok, or blocked item shares that folder or sits inside it.
-test("bounded check: every subset of leftover kinds on one folder and every nested cache combination upholds both rules", () => {
+// Rule 1: For any combination of Restore leftovers, the summary names each distinct leftover folder or file once
+// (naming each distinct copy under a clean Claude Code cache folder rather than hiding it behind the parent) and keeps
+// every full notice in details.
+// Rule 2: For any combination of Restore leftovers, the summary advises removing or deleting a folder only when the
+// audit succeeded and every leftover recorded for it and inside it is a removable plugin copy or Claude Code's
+// empty-install cache folder, never when any unverified, unfinished, kept, Antigravity, Grok, or blocked item shares
+// that folder or sits inside it; an unfinished folder is never described as left as it was.
+test("bounded check: every subset of leftover kinds on one folder and every nested cache state upholds both rules", () => {
   // Part A: all 2^10 - 1 = 1,023 non-empty subsets of all 10 leftover kinds on one folder, in both orders (2,046 cases).
   const oneFolder = "/demo/.claude/plugins/cache/packdeck/pd-daily/0.0.0";
-  const makeEntry = (kind: RestoreLeftoverKind, folder: string): RestoreLeftoverEntry => ({
+  const makeEntry = (kind: RestoreLeftoverKind): RestoreLeftoverEntry => ({
     kind,
-    folder,
-    ...(kind === "blocked-skill" || kind === "waiting-skill" ? { name: "mine", reason: `Cannot restore mine: ${folder} already exists` } : {}),
-    ...(kind === "blocked-entity" ? { name: "agent reviewer", reason: `Cannot restore reviewer: ${folder} already exists` } : {}),
+    folder: oneFolder,
+    ...(kind === "blocked-skill" || kind === "waiting-skill" ? { name: "mine", reason: `Cannot restore mine: ${oneFolder} already exists` } : {}),
+    ...(kind === "blocked-entity" ? { name: "agent reviewer", reason: `Cannot restore reviewer: ${oneFolder} already exists` } : {}),
+    ...(kind === "removable-copy" ? { observed: "parts" as const } : {}),
   });
   let singleCases = 0;
   for (let mask = 1; mask < (1 << ALL_KINDS.length); mask++) {
     const picked = ALL_KINDS.filter((_, bit) => (mask & (1 << bit)) !== 0);
-    const forward = picked.map((kind) => makeEntry(kind, oneFolder));
+    const expectedRemovable = picked.every((kind) => SAFE_KIND[kind]);
+    const hasUnfinished = picked.includes("unfinished");
+    const forward = picked.map(makeEntry);
     const details = picked.map((kind) => `detail:${kind}:${oneFolder}`);
-    const first = assertRulesHold(forward, details, `single-fwd-${mask}`);
-    const second = assertRulesHold([...forward].reverse(), details, `single-rev-${mask}`);
-    assert.equal(first.folders.length, 1);
+
+    const first = summarizeRestoreLeftovers({ entries: forward, details, sep: "/" });
+    const second = summarizeRestoreLeftovers({ entries: [...forward].reverse(), details, sep: "/" });
+    for (const [tag, result] of [["fwd", first], ["rev", second]] as const) {
+      assert.equal(isRestoreLeftoverDetail(result), true, `single-${tag}-${mask}: valid shape`);
+      assert.equal(result.folders.length, 1, `single-${tag}-${mask}: named once`);
+      assert.equal(result.folders[0].folder, oneFolder, `single-${tag}-${mask}: exact folder path`);
+      assert.equal(result.folders[0].removable, expectedRemovable, `single-${tag}-${mask}: removable`);
+      if (expectedRemovable) {
+        assert.match(result.folders[0].summary, /\b(?:remove|delete)\b/i, `single-${tag}-${mask}: removal advice`);
+      } else {
+        assert.doesNotMatch(result.folders[0].summary, /\b(?:remove|delete|reinstall)\b/i, `single-${tag}-${mask}: no unsafe removal wording`);
+      }
+      if (hasUnfinished) {
+        assert.doesNotMatch(result.folders[0].summary, /left (?:it |this folder |as it )?(?:as it is|is)/i, `single-${tag}-${mask}: unfinished never says left as it is`);
+      }
+      for (const line of details) assert.ok(result.details.includes(line), `single-${tag}-${mask}: detail preserved`);
+    }
     assert.equal(first.folders[0].removable, second.folders[0].removable, `order invariance on mask ${mask}`);
     assert.equal(first.folders[0].summary, second.folders[0].summary, `summary order invariance on mask ${mask}`);
     singleCases += 2;
   }
   assert.equal(singleCases, 2046);
 
-  // Part B: parent/child/sibling nesting across Claude Code cache, two child copies, and an external blocked skill (236 cases).
+  // Part B: explicit finite-state table across Claude Code cache, two distinct child copies, an external blocked skill,
+  // and audit failure, in both parent-first and child-first order: (3 * 5 * 4 * 2 - 1) * 2 * 2 = 476 cases.
+  // Expected folder names, parent links, and removal advice are worked out directly from the finite state tags without
+  // re-implementing production path normalization, strict-child checks, or parent-folding logic.
   const cache = "/demo/.claude/plugins/cache/packdeck";
-  const childA = `${cache}/pd-daily/0.0.0`;
-  const childB = `${cache}/pd-work/0.0.0`;
+  const childA = "/demo/.claude/plugins/cache/packdeck/pd-daily/0.0.0";
+  const childB = "/demo/.claude/plugins/cache/packdeck/pd-work/0.0.0";
   const skill = "/demo/.cursor/skills/mine";
-  const parentStates: RestoreLeftoverEntry[][] = [
-    [],
-    [{ kind: "claude-cache", folder: cache }],
-    [{ kind: "claude-cache", folder: cache }, { kind: "unverified", folder: cache }],
+
+  const parentStates = [
+    { tag: "none" as const, entries: [] as RestoreLeftoverEntry[], unsafe: false },
+    { tag: "clean" as const, entries: [{ kind: "claude-cache" as const, folder: cache }], unsafe: false },
+    { tag: "unverified" as const, entries: [{ kind: "claude-cache" as const, folder: cache }, { kind: "unverified" as const, folder: cache }], unsafe: true },
   ];
-  const childAStates: RestoreLeftoverEntry[][] = [
-    [],
-    [{ kind: "removable-copy", folder: childA }, { kind: "removable-copy", folder: childA }, { kind: "removable-copy", folder: childA }],
-    [{ kind: "unverified", folder: childA }],
-    [{ kind: "removable-copy", folder: childA }, { kind: "unverified", folder: childA }],
-    [{ kind: "kept", folder: childA }],
+  const childAStates = [
+    { tag: "none" as const, entries: [] as RestoreLeftoverEntry[], unsafe: false },
+    {
+      tag: "removable" as const,
+      entries: [
+        { kind: "removable-copy" as const, folder: childA, observed: "parts" as const },
+        { kind: "removable-copy" as const, folder: childA, observed: "parts" as const },
+      ],
+      unsafe: false,
+    },
+    { tag: "unverified" as const, entries: [{ kind: "unverified" as const, folder: childA }], unsafe: true },
+    {
+      tag: "mixed" as const,
+      entries: [
+        { kind: "removable-copy" as const, folder: childA, observed: "parts" as const },
+        { kind: "unverified" as const, folder: childA },
+      ],
+      unsafe: true,
+    },
+    { tag: "kept" as const, entries: [{ kind: "kept" as const, folder: childA }], unsafe: true },
   ];
-  const childBStates: RestoreLeftoverEntry[][] = [
-    [],
-    [{ kind: "removable-copy", folder: childB }],
-    [{ kind: "unfinished", folder: childB }],
-    [{ kind: "antigravity-copy", folder: childB }],
+  const childBStates = [
+    { tag: "none" as const, entries: [] as RestoreLeftoverEntry[], unsafe: false },
+    { tag: "removable" as const, entries: [{ kind: "removable-copy" as const, folder: childB, observed: "parts" as const }], unsafe: false },
+    { tag: "unfinished" as const, entries: [{ kind: "unfinished" as const, folder: childB }], unsafe: true },
+    { tag: "antigravity" as const, entries: [{ kind: "antigravity-copy" as const, folder: childB }], unsafe: true },
   ];
-  const skillStates: RestoreLeftoverEntry[][] = [
-    [],
-    [{ kind: "blocked-skill", folder: skill, name: "mine", reason: `Cannot restore mine: ${skill} already exists` }],
+  const skillStates = [
+    { tag: "none" as const, entries: [] as RestoreLeftoverEntry[] },
+    { tag: "blocked" as const, entries: [{ kind: "blocked-skill" as const, folder: skill, name: "mine", reason: `Cannot restore mine: ${skill} already exists` }] },
   ];
 
   let nestedCases = 0;
-  for (const p of parentStates) {
-    for (const a of childAStates) {
-      for (const b of childBStates) {
-        for (const s of skillStates) {
-          const base = [...p, ...a, ...b, ...s];
-          if (base.length === 0) continue;
-          const details = base.map((entry, idx) => `notice-${idx}:${entry.kind}:${entry.folder}`);
-          const parentFirst = assertRulesHold(base, details, `nested-pf-${nestedCases}`);
-          const childFirst = assertRulesHold([...a, ...b, ...s, ...p], details, `nested-cf-${nestedCases}`);
-          // Folding and safety flags must agree regardless of arrival order.
-          assert.deepEqual(
-            new Map(parentFirst.folders.map((f) => [f.folder, { removable: f.removable, summary: f.summary }])),
-            new Map(childFirst.folders.map((f) => [f.folder, { removable: f.removable, summary: f.summary }])),
-          );
-          nestedCases += 2;
+  for (const auditFailed of [false, true]) {
+    for (const p of parentStates) {
+      for (const a of childAStates) {
+        for (const b of childBStates) {
+          for (const s of skillStates) {
+            const base = [...p.entries, ...a.entries, ...b.entries, ...s.entries];
+            if (base.length === 0) continue;
+
+            const cacheUnsafe = auditFailed || p.unsafe || a.unsafe || b.unsafe;
+            const hasAnyChild = a.tag !== "none" || b.tag !== "none";
+            const cleanParentWithChildren = p.tag === "clean" && !cacheUnsafe && hasAnyChild;
+            const expected = new Map<string, { removable: boolean; parent?: string; relative?: string }>();
+            if (p.tag !== "none" && !cleanParentWithChildren) {
+              expected.set(cache, { removable: p.tag === "clean" && !cacheUnsafe });
+            }
+            if (a.tag !== "none") {
+              const rem = a.tag === "removable" && !auditFailed;
+              expected.set(childA, {
+                removable: rem,
+                ...(cleanParentWithChildren && rem ? { parent: cache, relative: "pd-daily/0.0.0" } : {}),
+              });
+            }
+            if (b.tag !== "none") {
+              const rem = b.tag === "removable" && !auditFailed;
+              expected.set(childB, {
+                removable: rem,
+                ...(cleanParentWithChildren && rem ? { parent: cache, relative: "pd-work/0.0.0" } : {}),
+              });
+            }
+            if (s.tag !== "none") {
+              expected.set(skill, { removable: false });
+            }
+
+            const details = base.map((entry, idx) => `notice-${idx}:${entry.kind}:${entry.folder}`);
+            const parentFirst = summarizeRestoreLeftovers({ entries: base, details, auditFailed, sep: "/" });
+            const childFirst = summarizeRestoreLeftovers({ entries: [...a.entries, ...b.entries, ...s.entries, ...p.entries], details, auditFailed, sep: "/" });
+            for (const [orderTag, result] of [["pf", parentFirst], ["cf", childFirst]] as const) {
+              const label = `nested-${orderTag}-${auditFailed ? "fail" : "ok"}-${p.tag}-${a.tag}-${b.tag}-${s.tag}`;
+              assert.equal(isRestoreLeftoverDetail(result), true, `${label}: valid shape`);
+              const actualNames = result.folders.map((row) => row.folder);
+              assert.equal(new Set(actualNames).size, actualNames.length, `${label}: no duplicate folder`);
+              assert.equal(result.folders.length, expected.size, `${label}: exact folder count (${JSON.stringify(actualNames)})`);
+              for (const row of result.folders) {
+                const want = expected.get(row.folder);
+                assert.ok(want, `${label}: unexpected folder ${row.folder}`);
+                assert.equal(row.removable, want.removable, `${label}: removable mismatch for ${row.folder}`);
+                assert.equal(row.parent, want.parent, `${label}: parent mismatch for ${row.folder}`);
+                assert.equal(row.relative, want.relative, `${label}: relative mismatch for ${row.folder}`);
+                if (want.removable) {
+                  assert.match(row.summary, /\b(?:remove|delete)\b/i, `${label}: missing action on ${row.folder}`);
+                } else {
+                  assert.doesNotMatch(row.summary, /\b(?:remove|delete|reinstall)\b/i, `${label}: unsafe advice on ${row.folder}: ${row.summary}`);
+                }
+              }
+              for (const line of details) assert.ok(result.details.includes(line), `${label}: detail preserved`);
+            }
+            assert.deepEqual(
+              new Map(parentFirst.folders.map((f) => [f.folder, { removable: f.removable, parent: f.parent, relative: f.relative, summary: f.summary }])),
+              new Map(childFirst.folders.map((f) => [f.folder, { removable: f.removable, parent: f.parent, relative: f.relative, summary: f.summary }])),
+            );
+            nestedCases += 2;
+          }
         }
       }
     }
   }
-  assert.equal(nestedCases, 238);
+  assert.equal(nestedCases, 476);
 });
 
-test("Windows backslash and trailing-separator paths collapse cleanly under a Claude Code cache parent", () => {
-  const cache = "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck\\";
-  const child = "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck\\pd-daily\\0.0.0";
-  const result = assertRulesHold(
-    [
-      { kind: "claude-cache", folder: cache },
-      { kind: "removable-copy", folder: child },
-      { kind: "removable-copy", folder: child },
+test("POSIX preserves literal backslashes while Windows groups distinct copies under a backslash cache path", () => {
+  // POSIX: trailing or embedded backslashes are literal folder-name characters, never separators.
+  const posix = summarizeRestoreLeftovers({
+    entries: [
+      { kind: "removable-copy", folder: "/demo/cache/v1\\", observed: "parts" },
+      { kind: "unverified", folder: "/demo/cache/v1" },
+      { kind: "claude-cache", folder: "/demo/cache/a" },
+      { kind: "removable-copy", folder: "/demo/cache/a\\b", observed: "parts" },
     ],
-    ["cache notice", "part 1", "part 2"],
-    "windows-paths",
-  );
-  assert.equal(result.folders.length, 1);
-  assert.equal(result.folders[0].folder, "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck");
-  assert.equal(result.folders[0].removable, true);
-  assert.match(result.folders[0].summary, /still holding hooks or tool servers/);
+    details: ["n1", "n2", "n3", "n4"],
+    sep: "/",
+  });
+  const byPosix = new Map(posix.folders.map((item) => [item.folder, item]));
+  assert.equal(posix.folders.length, 4, `literal POSIX paths stay distinct: ${JSON.stringify(posix.folders)}`);
+  assert.equal(byPosix.get("/demo/cache/v1\\")?.removable, true);
+  assert.equal(byPosix.get("/demo/cache/v1")?.removable, false);
+  assert.equal(byPosix.get("/demo/cache/a")?.removable, true);
+  assert.equal(byPosix.get("/demo/cache/a\\b")?.parent, undefined, "a\\b is not a child of a on POSIX");
+
+  // Windows: backslash separators group distinct copies under the common cache folder without dropping either copy.
+  const cache = "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck\\";
+  const daily = "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck\\pd-daily\\0.0.0";
+  const work = "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck\\pd-work\\0.0.0";
+  const win = summarizeRestoreLeftovers({
+    entries: [
+      { kind: "claude-cache", folder: cache },
+      { kind: "removable-copy", folder: daily, observed: "parts" },
+      { kind: "removable-copy", folder: daily, observed: "parts" },
+      { kind: "removable-copy", folder: work, observed: "manifest" },
+    ],
+    details: ["cache notice", "daily part", "work manifest"],
+    sep: "\\",
+  });
+  assert.equal(win.headline, "Restored settings, with 2 leftover folders.");
+  assert.equal(win.folders.length, 2, JSON.stringify(win.folders));
+  const byWin = new Map(win.folders.map((item) => [item.folder, item]));
+  assert.equal(byWin.get(daily)?.parent, "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck");
+  assert.equal(byWin.get(daily)?.relative, "pd-daily\\0.0.0");
+  assert.match(byWin.get(daily)?.summary ?? "", /hooks or tool servers/);
+  assert.equal(byWin.get(work)?.parent, "C:\\Users\\demo\\.claude\\plugins\\cache\\packdeck");
+  assert.equal(byWin.get(work)?.relative, "pd-work\\0.0.0");
+  assert.doesNotMatch(byWin.get(work)?.summary ?? "", /hooks or tool servers/, "manifest-only copy does not claim hooks or tool servers");
+  assert.match(byWin.get(work)?.summary ?? "", /unexpected plugin manifest/);
 });
 
-// Stand-in for Claude Code's plugin commands that leaves cache/packdeck copies behind on uninstall,
-// matching Claude Code 2.1.358 when no other plugin remains installed (or when another plugin stays installed).
-function claudeRunner(claudeHome: string, keepExtraPlugin = false) {
-  const pluginsDir = path.join(claudeHome, "plugins");
-  const installedFile = path.join(pluginsDir, "installed_plugins.json");
-  const marketsFile = path.join(pluginsDir, "known_marketplaces.json");
-  return {
-    run(command: string, args: string[]) {
-      if (command !== "claude") return { code: 0, stdout: "", stderr: "" };
-      if (args[0] === "plugin" && args[1] === "marketplace" && args[2] === "add") {
-        const mkt = args[3];
-        fs.mkdirSync(pluginsDir, { recursive: true });
-        let data: Record<string, unknown> = {};
-        try { data = JSON.parse(fs.readFileSync(marketsFile, "utf8")); } catch { /* fresh */ }
-        data.packdeck = { source: { source: "directory", path: mkt }, installLocation: mkt };
-        fs.writeFileSync(marketsFile, JSON.stringify(data, null, 2) + "\n");
-        return { code: 0, stdout: "", stderr: "" };
-      }
-      if (args[0] === "plugin" && args[1] === "install") {
-        const slug = args[2];
-        const mkt = args[args.indexOf("--marketplace") + 1];
-        const id = slug.includes("@") ? slug : `${slug}@packdeck`;
-        const bare = id.split("@")[0];
-        const src = path.join(mkt, "plugins", bare);
-        const dest = path.join(pluginsDir, "cache", "packdeck", bare, "0.0.0");
-        fs.rmSync(dest, { recursive: true, force: true });
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.cpSync(src, dest, { recursive: true });
-        let data: { version: number; plugins: Record<string, unknown[]> } = { version: 2, plugins: {} };
-        try { data = JSON.parse(fs.readFileSync(installedFile, "utf8")); } catch { /* fresh */ }
-        data.plugins[id] = [{ scope: "user", installPath: dest, version: "0.0.0" }];
-        if (keepExtraPlugin) data.plugins["other@official"] = [{ scope: "user", installPath: path.join(pluginsDir, "cache", "other"), version: "1.0.0" }];
-        fs.writeFileSync(installedFile, JSON.stringify(data, null, 2) + "\n");
-        return { code: 0, stdout: "", stderr: "" };
-      }
-      if (args[0] === "plugin" && args[1] === "uninstall") {
-        const id = args[2];
-        if (fs.existsSync(installedFile)) {
-          const data = JSON.parse(fs.readFileSync(installedFile, "utf8")) as { version: number; plugins?: Record<string, unknown[]> };
-          if (data.plugins) delete data.plugins[id];
-          fs.writeFileSync(installedFile, JSON.stringify(data, null, 2) + "\n");
-        }
-        return { code: 0, stdout: "", stderr: "" };
-      }
-      return { code: 0, stdout: "", stderr: "" };
-    },
-  };
-}
-
-function scratchWithPartsAndBlockedSkill(t: TestContext, { keepExtraPlugin = false, unverifiedInsideCache = false } = {}) {
+function openLeftoverScratch(
+  t: TestContext,
+  options: {
+    secondProfile?: boolean;
+    blockedSkill?: boolean;
+    keepExtraPlugin?: boolean;
+    unverifiedInsideCache?: boolean;
+    refused?: { agent?: string };
+    wrapRunner?: (base: ReturnType<typeof restoreAgentRunner>, homes: ReturnType<typeof homesFromEnv>) => ReturnType<typeof restoreAgentRunner>;
+  } = {},
+) {
   const root = fs.realpathSync.native(scratchFolder(t, "packdeck-restore-leftovers-"));
   const homes = homesFromEnv(fileOnlyEnv(root), root);
   fs.mkdirSync(homes.claude, { recursive: true });
   fs.mkdirSync(homes.codex, { recursive: true });
-  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
-    hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo own" }] }] },
-  }, null, 2) + "\n");
+  ensureClaudeSettings(homes.claude);
 
   const packDir = path.join(root, "toolkit");
-  const files: Record<string, string> = {
-    ".claude-plugin/plugin.json": JSON.stringify({ name: "toolkit", version: "1.0.0" }),
-    "skills/review-pr/SKILL.md": "---\nname: review-pr\ndescription: Reviews pull requests.\n---\n\nCheck the diff.\n",
-    "hooks/hooks.json": JSON.stringify({
-      hooks: {
-        PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/guard.js"' }] }],
-        PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/format.js"' }] }],
-      },
-    }, null, 2),
-    "hooks/guard.js": "process.exit(0);\n",
-    "hooks/format.js": "process.exit(0);\n",
-    ".mcp.json": JSON.stringify({
-      mcpServers: {
-        notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/servers/notes.js"] },
-        docs: { url: "https://docs.example.invalid/mcp" },
-      },
-    }, null, 2),
-    "servers/notes.js": "process.stdin.resume();\n",
-  };
-  for (const [rel, text] of Object.entries(files)) {
-    const full = path.join(packDir, rel);
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, text);
+  writeRestoreToolkitPack(packDir);
+  const packWorkDir = path.join(root, "toolkit-work");
+  if (options.secondProfile) {
+    writeRestoreToolkitPack(packWorkDir, { name: "toolkit-work", skill: "check-docs", guardScript: "lint.js", formatScript: "check.js", serverName: "docs-srv" });
   }
 
-  const mineDir = path.join(homes.cursor!, "skills", "mine");
-  fs.mkdirSync(mineDir, { recursive: true });
-  fs.writeFileSync(path.join(mineDir, "SKILL.md"), "---\nname: mine\ndescription: My skill.\n---\n\nMine.\n");
+  let mineDir: string | undefined;
+  if (options.blockedSkill !== false) {
+    mineDir = writeSkillFolder(path.join(homes.cursor!, "skills"), "mine", "My skill.");
+  }
 
+  const refused = options.refused ?? {};
+  const baseRunner = restoreAgentRunner(homes, refused, []);
+  const runner = options.wrapRunner ? options.wrapRunner(baseRunner, homes) : baseRunner;
   const engine = openEngine({
     home: homes.packdeck,
     homes,
     allowRoots: [root],
     registerWithCli: true,
-    runner: claudeRunner(homes.claude, keepExtraPlugin),
+    runner,
   });
   engine.add(packDir);
   engine.createProfile("Daily");
   engine.addToProfile("Daily", "toolkit");
+  if (options.secondProfile) {
+    engine.add(packWorkDir);
+    engine.createProfile("Work");
+    engine.addToProfile("Work", "toolkit-work");
+  }
   for (const part of engine.parts("Daily")) {
     if ("hash" in part && part.hash) engine.allowPart(part.id, part.hash);
   }
+  if (options.secondProfile) {
+    for (const part of engine.parts("Work")) {
+      if ("hash" in part && part.hash) engine.allowPart(part.id, part.hash);
+    }
+  }
   engine.on("Daily");
+  if (options.secondProfile) engine.on("Work");
+  if (options.keepExtraPlugin) addExtraClaudePlugin(homes.claude);
 
-  const mine = engine.installed().find((item) => item.name === "mine");
-  assert.ok(mine, "installed skill mine discovered");
-  engine.toggleInstalledSkill({ packId: mine.packId, relativePath: mine.relativePath, enabled: false });
-  fs.mkdirSync(mineDir, { recursive: true });
-  fs.writeFileSync(path.join(mineDir, "SKILL.md"), "---\nname: mine\ndescription: Replacement.\n---\n\nKeep me.\n");
+  if (mineDir) {
+    const mine = engine.installed().find((item) => item.name === "mine");
+    assert.ok(mine, "installed skill mine discovered");
+    engine.toggleInstalledSkill({ packId: mine.packId, relativePath: mine.relativePath, enabled: false });
+    writeSkillFolder(path.join(homes.cursor!, "skills"), "mine", "Replacement.");
+  }
 
   const cacheDir = path.join(homes.claude, "plugins", "cache", "packdeck");
-  const copyDir = path.join(cacheDir, "pd-daily", "0.0.0");
-  assert.ok(fs.existsSync(copyDir), "Claude Code cache copy created by stand-in");
+  const dailyCopy = path.join(cacheDir, "pd-daily", "0.0.0");
+  const workCopy = path.join(cacheDir, "pd-work", "0.0.0");
+  assert.ok(fs.existsSync(dailyCopy), "Claude Code cache copy created by stand-in");
   let linkedCopy: string | undefined;
-  if (unverifiedInsideCache) {
+  if (options.unverifiedInsideCache) {
     linkedCopy = path.join(cacheDir, "linked-copy");
     fs.symlinkSync(packDir, linkedCopy, process.platform === "win32" ? "junction" : "dir");
   }
-  return { root, homes, engine, mineDir, cacheDir, copyDir, linkedCopy };
+  return { root, homes, engine, refused, mineDir, cacheDir, dailyCopy, workCopy, linkedCopy };
 }
 
-test("engine.restore attaches a deduplicated leftover summary while keeping full error.message and all verbatim notices", (t) => {
-  const { engine, mineDir, cacheDir } = scratchWithPartsAndBlockedSkill(t);
+test("engine.restore names each distinct cache copy once alongside blocked skills and preserves full error.message", (t) => {
+  const { engine, mineDir, cacheDir, dailyCopy, workCopy } = openLeftoverScratch(t, { secondProfile: true });
   let thrown: (Error & { detail?: unknown }) | undefined;
   try {
     engine.restore(true);
@@ -310,29 +339,50 @@ test("engine.restore attaches a deduplicated leftover summary while keeping full
     thrown = error as Error & { detail?: unknown };
   }
   assert.ok(thrown, "Restore throws when a quarantined folder stayed in disabled");
-  // Existing message contract stays intact for CLI and existing callers.
   assert.match(thrown.message, /Restored settings, but 1 quarantined folder\(s\) stayed in disabled: mine \(/);
   assert.match(thrown.message, /Packdeck has no verified plugin to replace that copy with/);
 
   assert.ok(isRestoreLeftoverDetail(thrown.detail), "structured detail attached");
   const detail = thrown.detail;
-  assert.equal(detail.headline, "Restored settings, with 2 leftover folders.");
+  assert.equal(detail.headline, "Restored settings, with 3 leftover folders.");
   assert.deepEqual(detail.other, []);
-  assert.equal(detail.folders.length, 2, `each leftover folder named once: ${JSON.stringify(detail.folders)}`);
+  assert.equal(detail.folders.length, 3, `each distinct leftover folder named once: ${JSON.stringify(detail.folders)}`);
   const byFolder = new Map(detail.folders.map((item) => [item.folder, item]));
-  assert.equal(byFolder.get(mineDir)?.removable, false);
-  assert.match(byFolder.get(mineDir)?.summary ?? "", /Skill mine stayed switched off \(something else is already there\)\./);
-  assert.equal(byFolder.get(cacheDir)?.removable, true);
-  assert.match(byFolder.get(cacheDir)?.summary ?? "", /Claude Code kept Packdeck's old plugin copies here.*you can delete this folder/);
-  assert.ok(detail.details.length >= 20, `expected >= 20 full notices, got ${detail.details.length}`);
-  assert.ok(detail.details.some((line) => line.includes(mineDir) && line.includes("already exists")));
+  assert.equal(byFolder.get(mineDir!)?.removable, false);
+  assert.match(byFolder.get(mineDir!)?.summary ?? "", /Skill mine stayed switched off \(something else is already there\)\./);
+  for (const [copy, rel] of [[dailyCopy, path.join("pd-daily", "0.0.0")], [workCopy, path.join("pd-work", "0.0.0")]]) {
+    const row = byFolder.get(copy);
+    assert.ok(row, `missing distinct copy ${copy}`);
+    assert.equal(row.removable, true);
+    assert.equal(row.parent, cacheDir);
+    assert.equal(row.relative, rel);
+    assert.match(row.summary, /hooks or tool servers/);
+  }
+  assert.ok(detail.details.length >= 30, `expected >= 30 full notices across both profiles, got ${detail.details.length}`);
+  assert.ok(detail.details.some((line) => line.includes(mineDir!) && line.includes("already exists")));
   assert.ok(detail.details.some((line) => line.includes("Claude Code clears old plugin copies") && line.includes(cacheDir)));
   assert.ok(detail.details.some((line) => line.includes("hooks.json") && line.includes("Packdeck has no verified plugin")));
   assert.ok(detail.details.some((line) => line.includes(".mcp.json") && line.includes("Packdeck has no verified plugin")));
 });
 
-test("when Claude Code keeps another plugin installed, Restore names the leftover copy folder once without a parent cache notice", (t) => {
-  const { engine, mineDir, cacheDir, copyDir } = scratchWithPartsAndBlockedSkill(t, { keepExtraPlugin: true });
+test("normal-return Restore with leftovers delivers structured leftovers through packdeck.restore while keeping reload steps", (t) => {
+  const { engine, cacheDir, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
+  const requests = createPanelRequests(engine);
+  const answer = requests["packdeck.restore"]({});
+  assert.equal(answer.restored, true);
+  assert.ok(answer.effects.some((line) => line.includes("run /reload-plugins")), `reload step preserved in effects: ${JSON.stringify(answer.effects)}`);
+  assert.ok(isRestoreLeftoverDetail(answer.leftovers), "normal-return leftovers attached");
+  assert.equal(answer.leftovers.headline, "Restored settings, with 1 leftover folder.");
+  assert.equal(answer.leftovers.folders.length, 1);
+  assert.equal(answer.leftovers.folders[0].folder, dailyCopy);
+  assert.equal(answer.leftovers.folders[0].parent, cacheDir);
+  assert.equal(answer.leftovers.folders[0].removable, true);
+  assert.ok(!answer.leftovers.details.some((line) => line.includes("run /reload-plugins")), "reload hint stays out of leftover notices");
+  assert.ok(answer.leftovers.details.length >= 19);
+});
+
+test("when Claude Code keeps another plugin installed, Restore names the leftover copy folder once without a cache parent", (t) => {
+  const { engine, mineDir, cacheDir, dailyCopy } = openLeftoverScratch(t, { keepExtraPlugin: true });
   let thrown: (Error & { detail?: unknown }) | undefined;
   try {
     engine.restore(true);
@@ -344,14 +394,14 @@ test("when Claude Code keeps another plugin installed, Restore names the leftove
   assert.equal(detail.folders.length, 2, JSON.stringify(detail.folders));
   const byFolder = new Map(detail.folders.map((item) => [item.folder, item]));
   assert.equal(byFolder.has(cacheDir), false, "no parent cache notice when another Claude plugin stays installed");
-  assert.equal(byFolder.get(copyDir)?.removable, true);
-  assert.match(byFolder.get(copyDir)?.summary ?? "", /remove this folder to take them out/);
-  assert.equal(byFolder.get(mineDir)?.removable, false);
-  assert.ok(detail.details.length >= 19);
+  assert.equal(byFolder.get(dailyCopy)?.removable, true);
+  assert.equal(byFolder.get(dailyCopy)?.parent, undefined);
+  assert.match(byFolder.get(dailyCopy)?.summary ?? "", /remove this folder to take them out/);
+  assert.equal(byFolder.get(mineDir!)?.removable, false);
 });
 
 test("an unverified link inside Claude Code's cache blocks deletion advice on the cache folder and names the link without removal advice", (t) => {
-  const { engine, mineDir, cacheDir, copyDir, linkedCopy } = scratchWithPartsAndBlockedSkill(t, { unverifiedInsideCache: true });
+  const { engine, mineDir, cacheDir, dailyCopy, linkedCopy } = openLeftoverScratch(t, { unverifiedInsideCache: true });
   let thrown: (Error & { detail?: unknown }) | undefined;
   try {
     engine.restore(true);
@@ -362,38 +412,137 @@ test("an unverified link inside Claude Code's cache blocks deletion advice on th
   const detail = thrown.detail;
   const byFolder = new Map(detail.folders.map((item) => [item.folder, item]));
   assert.equal(detail.folders.length, 4, JSON.stringify(detail.folders));
-  for (const unsafeFolder of [mineDir, cacheDir, linkedCopy!]) {
+  for (const unsafeFolder of [mineDir!, cacheDir, linkedCopy!]) {
     const entry = byFolder.get(unsafeFolder);
     assert.ok(entry, `missing folder ${unsafeFolder}`);
     assert.equal(entry.removable, false, `${unsafeFolder} must not be removable`);
     assert.doesNotMatch(entry.summary, /\b(?:remove|delete|reinstall)\b/i, `${unsafeFolder}: ${entry.summary}`);
   }
-  assert.equal(byFolder.get(copyDir)?.removable, true, "plain sibling copy keeps its removal advice");
+  assert.equal(byFolder.get(dailyCopy)?.removable, true, "plain sibling copy keeps its removal advice");
+});
+
+test("a renamed profile's orphan plugin with a handwritten file is kept as unverified with no removal advice and no duplicate notice", (t) => {
+  const { engine, homes } = openLeftoverScratch(t, { blockedSkill: false });
+  const orphanDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  assert.ok(fs.existsSync(orphanDir), "generated plugin exists before rename");
+  engine.off("Daily");
+  engine.renameProfile("Daily", "Renamed");
+  // Add a handwritten file inside the old generated plugin so removeOrphanPlugins must keep it.
+  fs.writeFileSync(path.join(orphanDir, "my-notes.txt"), "handwritten file\n");
+
+  let detail: RestoreLeftoverDetail | undefined;
+  engine.restore(true, { leftovers: (value) => { detail = value; } });
+  assert.ok(detail, "structured leftovers returned");
+  const orphanRow = detail.folders.find((item) => item.folder === orphanDir);
+  assert.ok(orphanRow, `orphan plugin listed: ${JSON.stringify(detail.folders)}`);
+  assert.equal(orphanRow.removable, false, "orphan plugin with handwritten file must never be marked removable");
+  assert.doesNotMatch(orphanRow.summary, /\b(?:remove|delete|reinstall)\b/i, orphanRow.summary);
+  assert.ok(!detail.other.some((line) => line.includes(orphanDir)), `orphan refusal stays associated with its folder, not duplicated in other: ${JSON.stringify(detail.other)}`);
+  assert.ok(detail.details.some((line) => line.includes(orphanDir) && line.includes("no profile uses it any more")));
+  assert.ok(!detail.details.some((line) => line.includes(orphanDir) && /so remove it to take it out/i.test(line)), "audit notices for the orphan plugin must not advise removing it");
+});
+
+test("when the post-restore audit of agent copies fails, Restore never marks Claude Code's cache folder deletable", (t) => {
+  const stateRef = { failNextStateRead: false };
+  const { engine, homes, cacheDir } = openLeftoverScratch(t, {
+    blockedSkill: false,
+    wrapRunner: (base) => ({
+      run(command: string, args: string[]) {
+        const res = base.run(command, args);
+        if (command === "claude" && args[0] === "plugin" && args[1] === "uninstall") {
+          stateRef.failNextStateRead = true;
+        }
+        return res;
+      },
+    }),
+  });
+  const stateFile = path.join(homes.packdeck, "state.json");
+  const origReadFileSync = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", ((file: fs.PathOrFileDescriptor, options?: unknown) => {
+    if (stateRef.failNextStateRead && String(file) === stateFile) {
+      stateRef.failNextStateRead = false;
+      throw new Error("simulated audit failure");
+    }
+    return origReadFileSync(file, options as never);
+  }) as typeof fs.readFileSync);
+
+  let detail: RestoreLeftoverDetail | undefined;
+  engine.restore(true, { leftovers: (value) => { detail = value; } });
+  t.mock.restoreAll();
+  assert.ok(detail, "structured leftovers returned");
+  const cacheRow = detail.folders.find((item) => item.folder === cacheDir);
+  assert.ok(cacheRow, JSON.stringify(detail.folders));
+  assert.equal(cacheRow.removable, false, "cache folder must not be marked deletable when the audit failed");
+  assert.doesNotMatch(cacheRow.summary, /\b(?:remove|delete|reinstall)\b/i, cacheRow.summary);
+  assert.ok(detail.other.some((line) => line.includes("the agents' copies could not be checked: simulated audit failure")));
+});
+
+test("a modified Grok Build plugin associates its settings refusal and folder notice into one folder row", (t) => {
+  const root = fs.realpathSync.native(scratchFolder(t, "packdeck-restore-grok-"));
+  const homes = homesFromEnv(fileOnlyEnv(root), root);
+  fs.mkdirSync(homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), "[plugins]\nenabled = []\n");
+  const packDir = path.join(root, "toolkit");
+  writeRestoreToolkitPack(packDir);
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.add(packDir);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "toolkit");
+  for (const part of engine.parts("Daily")) {
+    if ("hash" in part && part.hash) engine.allowPart(part.id, part.hash);
+  }
+  engine.on("Daily");
+
+  const grokPlugin = path.join(homes.grok, "plugins", "pd-daily");
+  assert.ok(fs.existsSync(grokPlugin), "Grok Build plugin written");
+  // Modify the plugin by hand so Restore refuses both the config.toml entry and folder removal.
+  fs.writeFileSync(path.join(grokPlugin, "handwritten.txt"), "keep me\n");
+
+  let detail: RestoreLeftoverDetail | undefined;
+  engine.restore(true, { leftovers: (value) => { detail = value; } });
+  assert.ok(detail, "structured leftovers returned for modified Grok plugin");
+  const grokRow = detail.folders.find((item) => item.folder === grokPlugin);
+  assert.ok(grokRow, JSON.stringify(detail.folders));
+  assert.equal(grokRow.removable, false);
+  assert.doesNotMatch(grokRow.summary, /\b(?:remove|delete|reinstall)\b/i);
+  assert.deepEqual(detail.other, [], `settings refusal must be associated with ${grokPlugin}, not duplicated in other: ${JSON.stringify(detail.other)}`);
+  assert.ok(detail.details.some((line) => line.includes("config.toml") && line.includes(grokPlugin)));
+  assert.ok(detail.details.some((line) => line.includes("Packdeck left") && line.includes(grokPlugin)));
+});
+
+test("a blocked quarantined command Markdown file is counted as a leftover file, not a folder", (t) => {
+  const root = fs.realpathSync.native(scratchFolder(t, "packdeck-restore-file-"));
+  const homes = homesFromEnv(fileOnlyEnv(root), root);
+  const cmdFile = path.join(homes.claude, "commands", "ship.md");
+  fs.mkdirSync(path.dirname(cmdFile), { recursive: true });
+  fs.writeFileSync(cmdFile, "---\ndescription: Ship it.\n---\n\nShip.\n");
+  ensureClaudeSettings(homes.claude);
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const cmd = engine.commands().find((item) => item.name === "ship");
+  assert.ok(cmd, "command discovered");
+  engine.toggleCommand(cmd.id, false);
+  // Put a replacement file at the original command path so Restore cannot put it back.
+  fs.writeFileSync(cmdFile, "---\ndescription: Replacement.\n---\n\nKeep me.\n");
+
+  let detail: RestoreLeftoverDetail | undefined;
+  engine.restore(true, { leftovers: (value) => { detail = value; } });
+  assert.ok(detail, "structured leftovers returned for blocked command file");
+  assert.equal(detail.headline, "Restored settings, with 1 leftover file.");
+  assert.equal(detail.folders.length, 1);
+  assert.equal(detail.folders[0].folder, cmdFile);
+  assert.equal(detail.folders[0].isFile, true);
+  assert.equal(detail.folders[0].removable, false);
+  assert.match(detail.folders[0].summary, /^Command ship stayed switched off \(something else is already there\)\.$/);
 });
 
 test("non-folder notices stay in other and details alongside deduplicated leftover folders", (t) => {
-  const { root, homes, engine, mineDir, copyDir } = scratchWithPartsAndBlockedSkill(t);
-  // Make Claude's uninstall command fail so Claude Code still lists pd-daily@packdeck (a non-folder notice),
-  // while leaving the cache copy behind for stillActive to audit.
-  const failingEngine = openEngine({
-    home: homes.packdeck,
-    homes,
-    allowRoots: [root],
-    registerWithCli: true,
-    runner: {
-      run(command: string, args: string[]) {
-        if (command === "claude" && args[0] === "plugin" && args[1] === "uninstall") {
-          return { code: 1, stdout: "", stderr: "simulated uninstall failure" };
-        }
-        return { code: 0, stdout: "", stderr: "" };
-      },
-    },
-  });
-  // Keep engine variable used so TS stays clean.
-  assert.ok(engine);
+  const { engine, refused, mineDir, dailyCopy } = openLeftoverScratch(t);
+  refused.agent = "claude";
   let thrown: (Error & { detail?: unknown }) | undefined;
   try {
-    failingEngine.restore(true);
+    engine.restore(true);
   } catch (error) {
     thrown = error as Error & { detail?: unknown };
   }
@@ -402,36 +551,76 @@ test("non-folder notices stay in other and details alongside deduplicated leftov
   assert.match(detail.headline, /^Restored settings, with 2 leftover folders and \d+ other notices?\.$/);
   assert.equal(detail.folders.length, 2, JSON.stringify(detail.folders));
   const byFolder = new Map(detail.folders.map((item) => [item.folder, item]));
-  assert.equal(byFolder.get(mineDir)?.removable, false);
-  assert.equal(byFolder.get(copyDir)?.removable, true);
+  assert.equal(byFolder.get(mineDir!)?.removable, false);
+  assert.equal(byFolder.get(dailyCopy)?.removable, true);
   assert.ok(detail.other.some((line) => line.includes("Claude Code still lists pd-daily@packdeck")), JSON.stringify(detail.other));
   assert.ok(detail.details.some((line) => line.includes("Claude Code still lists pd-daily@packdeck")));
-  assert.ok(detail.details.length >= 21);
+});
+
+test("late recovery notices drained by lockedFor are included in error.detail other and details", (t) => {
+  const { engine, homes } = openLeftoverScratch(t);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  const ledger = path.join(homes.packdeck, "approvals.json");
+  const firstPart = engine.parts("Daily").find((part) => "hash" in part && part.hash);
+  assert.ok(firstPart, "approved part present");
+  const blocked = { ledger: true, rebuild: true };
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (blocked.ledger && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) {
+      throw new Error("simulated ledger rollback failure");
+    }
+    if (!blocked.ledger && blocked.rebuild && String(to).startsWith(plugin)) {
+      throw new Error("simulated rebuild failure");
+    }
+    return rename(from, to);
+  });
+  assert.throws(() => withPluginWrites(homes.packdeck, () => {
+    const next = path.join(homes.packdeck, "next-plugin");
+    fs.cpSync(plugin, next, { recursive: true });
+    replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
+    const empty = path.join(homes.packdeck, "next-ledger.json");
+    fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }, null, 2) + "\n");
+    replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+    throw new Error("simulated mid-write crash");
+  }));
+  engine.denyPart(firstPart.id);
+  blocked.ledger = false;
+  assert.throws(() => engine.createProfile("Other"), /simulated rebuild failure/);
+  assert.equal(fs.existsSync(plugin), false, "plugin withheld while rebuild is owed");
+  // Place a foreign folder at the withheld plugin path so recovery leaves it alone and records a note.
+  fs.mkdirSync(plugin, { recursive: true });
+  fs.writeFileSync(path.join(plugin, "foreign.txt"), "keep me\n");
+  blocked.rebuild = false;
+  t.mock.restoreAll();
+
+  let thrown: (Error & { detail?: unknown }) | undefined;
+  try {
+    engine.restore(true);
+  } catch (error) {
+    thrown = error as Error & { detail?: unknown };
+  }
+  assert.ok(thrown && isRestoreLeftoverDetail(thrown.detail), "Restore throws with structured detail");
+  assert.match(thrown.message, /After finishing an interrupted plugin write:/);
+  assert.ok(thrown.detail.other.some((line) => line.includes("After finishing an interrupted plugin write:")), JSON.stringify(thrown.detail.other));
+  assert.ok(thrown.detail.details.some((line) => line.includes("After finishing an interrupted plugin write:")), JSON.stringify(thrown.detail.details));
 });
 
 test("mid-restore failure with leftover notices preserves the failure headline and deduplicated folders", (t) => {
-  const { root, homes, cacheDir } = scratchWithPartsAndBlockedSkill(t);
-  const profilesFile = path.join(homes.packdeck, "profiles.json");
-  const baseRunner = claudeRunner(homes.claude);
-  // Modify profiles.json while Restore is uninstalling Claude's plugin, before saveProfiles checks profilesVersion.
-  const failingEngine = openEngine({
-    home: homes.packdeck,
-    homes,
-    allowRoots: [root],
-    registerWithCli: true,
-    runner: {
+  const { engine, cacheDir, dailyCopy } = openLeftoverScratch(t, {
+    wrapRunner: (base, homes) => ({
       run(command: string, args: string[]) {
-        const res = baseRunner.run(command, args);
+        const res = base.run(command, args);
         if (command === "claude" && args[0] === "plugin" && args[1] === "uninstall") {
+          const profilesFile = path.join(homes.packdeck, "profiles.json");
           fs.writeFileSync(profilesFile, fs.readFileSync(profilesFile, "utf8") + "\n");
         }
         return res;
       },
-    },
+    }),
   });
   let thrown: (Error & { detail?: unknown }) | undefined;
   try {
-    failingEngine.restore(true);
+    engine.restore(true);
   } catch (error) {
     thrown = error as Error & { detail?: unknown };
   }
@@ -441,7 +630,8 @@ test("mid-restore failure with leftover notices preserves the failure headline a
   const detail = thrown.detail;
   assert.match(detail.headline, /its profiles changed while Restore ran$/);
   assert.equal(detail.folders.length, 1, JSON.stringify(detail.folders));
-  assert.equal(detail.folders[0].folder, cacheDir);
+  assert.equal(detail.folders[0].folder, dailyCopy);
+  assert.equal(detail.folders[0].parent, cacheDir);
   assert.equal(detail.folders[0].removable, true);
   assert.ok(detail.details.length >= 20);
 });
