@@ -112,14 +112,19 @@ export function SheetRow({ title, detail, children }: { title: React.ReactNode; 
   )
 }
 
-// Shows a refusal in full where the action was taken, and tells the notices above the screens not to say it again.
-export function Refusal({ children }: { children: string }) {
+// Keeps Notices from repeating a refusal that a dialog or screen is already displaying itself.
+export function useRefusalShown(text: string) {
   const { set } = usePanel()
   React.useLayoutEffect(() => {
-    set((now) => ({ refusalsShown: [...now.refusalsShown, children] }))
-    return () => set((now) => ({ refusalsShown: now.refusalsShown.filter((_, index) => index !== now.refusalsShown.indexOf(children)) }))
-  }, [children, set])
-  return <Alert variant="destructive" className="mt-3.5"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{children}</AlertDescription></Alert>
+    set((now) => ({ refusalsShown: [...now.refusalsShown, text] }))
+    return () => set((now) => ({ refusalsShown: now.refusalsShown.filter((_, index) => index !== now.refusalsShown.indexOf(text)) }))
+  }, [text, set])
+}
+
+// Shows a refusal in full where the action was taken, and tells the notices above the screens not to say it again.
+export function Refusal({ children, className = "" }: { children: string; className?: string }) {
+  useRefusalShown(children)
+  return <Alert variant="destructive" className="mt-3.5"><AlertDescription className={`whitespace-pre-wrap [overflow-wrap:anywhere] ${className}`}>{children}</AlertDescription></Alert>
 }
 
 export function useContents() {

@@ -820,6 +820,147 @@ test("Restore says settings are back only when nothing was left undone", async (
   assert.equal(doc.querySelector('[data-testid="undo-message"]')?.textContent, "Agent settings are back to before Packdeck");
 });
 
+// Intent (PACK-1473): when Restore finishes with leftovers, the Restore window shows one short summary with each
+// leftover folder named once, keeping the title and buttons readable, and the full detail stays available.
+async function setupRestoreLeftovers(t: TestContext, { unverifiedInsideCache = false } = {}) {
+  const panel = await setup(t, undefined, (root) => {
+    const cursorSkills = path.join(root, "cursor", "skills");
+    fs.mkdirSync(path.join(cursorSkills, "mine"), { recursive: true });
+    fs.writeFileSync(path.join(cursorSkills, "mine", "SKILL.md"), "---\nname: mine\ndescription: Personal skill.\n---\n\nMine.\n");
+    const claudeHome = path.join(root, "claude");
+    const pluginsDir = path.join(claudeHome, "plugins");
+    const installedFile = path.join(pluginsDir, "installed_plugins.json");
+    const marketsFile = path.join(pluginsDir, "known_marketplaces.json");
+    return {
+      registerWithCli: true,
+      homes: {
+        packdeck: path.join(root, "packdeck"),
+        claude: claudeHome,
+        codex: path.join(root, "codex"),
+        gemini: path.join(root, "gemini"),
+        grok: path.join(root, "grok"),
+        cursor: path.join(root, "cursor"),
+        skillRoots: [{ id: "cursor", path: cursorSkills, harnesses: ["cursor"], configHarnesses: [] }],
+      },
+      runner: {
+        run(command: string, args: string[]) {
+          if (command !== "claude") return { code: 0, stdout: "", stderr: "" };
+          if (args[0] === "plugin" && args[1] === "marketplace" && args[2] === "add") {
+            fs.mkdirSync(pluginsDir, { recursive: true });
+            fs.writeFileSync(marketsFile, JSON.stringify({ packdeck: { source: { source: "directory", path: args[3] }, installLocation: args[3] } }, null, 2) + "\n");
+          } else if (args[0] === "plugin" && args[1] === "install") {
+            const bare = args[2].split("@")[0];
+            const mkt = args[args.indexOf("--marketplace") + 1];
+            const dest = path.join(pluginsDir, "cache", "packdeck", bare, "0.0.0");
+            fs.rmSync(dest, { recursive: true, force: true });
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.cpSync(path.join(mkt, "plugins", bare), dest, { recursive: true });
+            fs.writeFileSync(installedFile, JSON.stringify({ version: 2, plugins: { [`${bare}@packdeck`]: [{ scope: "user", installPath: dest, version: "0.0.0" }] } }, null, 2) + "\n");
+          } else if (args[0] === "plugin" && args[1] === "uninstall" && fs.existsSync(installedFile)) {
+            const data = JSON.parse(fs.readFileSync(installedFile, "utf8")) as { version: number; plugins?: Record<string, unknown[]> };
+            if (data.plugins) delete data.plugins[args[2]];
+            fs.writeFileSync(installedFile, JSON.stringify(data, null, 2) + "\n");
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    };
+  });
+  const { dir, doc, requests, refresh } = panel;
+  const pack = path.join(dir, "toolkit");
+  writeSkill(path.join(pack, "skills"), "review-pr");
+  fs.mkdirSync(path.join(pack, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(pack, "hooks"));
+  fs.mkdirSync(path.join(pack, "servers"));
+  fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "toolkit", version: "1.0.0" }));
+  fs.writeFileSync(path.join(pack, "hooks", "guard.js"), "process.exit(0);\n");
+  fs.writeFileSync(path.join(pack, "hooks", "format.js"), "process.exit(0);\n");
+  fs.writeFileSync(path.join(pack, "hooks", "hooks.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/guard.js"' }] }],
+      PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/format.js"' }] }],
+    },
+  }));
+  fs.writeFileSync(path.join(pack, "servers", "notes.js"), "process.stdin.resume();\n");
+  fs.writeFileSync(path.join(pack, ".mcp.json"), JSON.stringify({
+    mcpServers: {
+      notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/servers/notes.js"] },
+      docs: { url: "https://docs.example.invalid/mcp" },
+    },
+  }));
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "toolkit" });
+  for (const part of requests["packdeck.parts"]({})) if ("hash" in part && part.hash) requests["packdeck.part.allow"]({ id: part.id, hash: part.hash });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const mine = requests["packdeck.snapshot"]().installed.find((item: { name: string }) => item.name === "mine");
+  assert.ok(mine);
+  requests["packdeck.installed.toggle"]({ pack: mine.packId, path: mine.relativePath, enabled: false });
+  const mineDir = path.join(dir, "cursor", "skills", "mine");
+  fs.mkdirSync(mineDir, { recursive: true });
+  fs.writeFileSync(path.join(mineDir, "SKILL.md"), "---\nname: mine\ndescription: Replacement.\n---\n\nKeep me.\n");
+  const cacheDir = path.join(dir, "claude", "plugins", "cache", "packdeck");
+  const linkedCopy = unverifiedInsideCache ? path.join(cacheDir, "linked-copy") : undefined;
+  if (linkedCopy) fs.symlinkSync(pack, linkedCopy, process.platform === "win32" ? "junction" : "dir");
+  refresh();
+  await waitForDom(doc, "Daily is on", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="profile-switch:Daily"][aria-checked="true"]'));
+  return { ...panel, mineDir, cacheDir, linkedCopy };
+}
+
+test("the Restore window summarizes leftovers once per folder and keeps full details expandable", async (t) => {
+  const { doc, button, mineDir, cacheDir } = await setupRestoreLeftovers(t);
+
+  button("Restore agent settings").click();
+  await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('[data-testid="restore-leftovers"]'));
+
+  const dialog = doc.querySelector('[role="dialog"]')!;
+  assert.equal(dialog.querySelector("h2")?.textContent, "Restore agent settings?");
+  assert.ok([...dialog.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Cancel"));
+  assert.ok(restoreButton(doc));
+  assert.equal(doc.querySelector("#messages .error"), null, "Notices behind the dialog does not repeat the refusal");
+
+  const folderPaths = [...dialog.querySelectorAll('[data-testid="restore-leftover-folders"] .font-mono')].map((el) => el.textContent?.trim());
+  assert.equal(folderPaths.length, 2, `expected 2 leftover folders, got ${JSON.stringify(folderPaths)}`);
+  assert.equal(new Set(folderPaths).size, 2);
+  assert.ok(folderPaths.includes(mineDir));
+  assert.ok(folderPaths.includes(cacheDir));
+  const summaryRowsText = [...dialog.querySelectorAll('[data-testid="restore-leftover-folders"] li')].map((el) => el.textContent ?? "").join("\n");
+  assert.doesNotMatch(summaryRowsText, /Packdeck has no verified plugin to replace that copy with/);
+
+  const details = dialog.querySelector<HTMLDetailsElement>('[data-testid="restore-leftovers-details"]')!;
+  assert.ok(details);
+  assert.equal(details.open, false, "Full details starts collapsed");
+  assert.match(details.querySelector("summary")!.textContent!, /^Full details \(\d+ notices\)$/);
+  const detailLines = [...details.querySelectorAll("li")].map((li) => li.textContent ?? "");
+  assert.ok(detailLines.length >= 20, `expected >= 20 full notices, got ${detailLines.length}`);
+  assert.ok(detailLines.some((line) => line.includes(mineDir) && line.includes("already exists")));
+  assert.ok(detailLines.some((line) => line.includes("Claude Code clears old plugin copies")));
+  assert.ok(detailLines.some((line) => line.includes("hooks.json") && line.includes("Packdeck has no verified plugin")));
+  assert.ok(detailLines.some((line) => line.includes(".mcp.json") && line.includes("Packdeck has no verified plugin")));
+});
+
+test("the Restore window never advises removing an unverified folder inside Claude Code's cache", async (t) => {
+  const { doc, button, mineDir, cacheDir, linkedCopy } = await setupRestoreLeftovers(t, { unverifiedInsideCache: true });
+
+  button("Restore agent settings").click();
+  await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('[data-testid="restore-leftovers"]'));
+
+  const rows = [...doc.querySelectorAll('[data-testid="restore-leftover-folders"] li')].map((li) => ({
+    summary: li.querySelector("span")?.textContent ?? "",
+    folder: li.querySelector(".font-mono")?.textContent?.trim() ?? "",
+  }));
+  assert.equal(new Set(rows.map((r) => r.folder)).size, rows.length, "each folder named once");
+  for (const unsafe of [mineDir, cacheDir, linkedCopy!]) {
+    const row = rows.find((r) => r.folder === unsafe);
+    assert.ok(row, `row exists for ${unsafe}`);
+    assert.doesNotMatch(row.summary, /\b(?:remove|delete|reinstall)\b/i, `${unsafe}: ${row.summary}`);
+  }
+});
+
 // A pack with one item of each kind. Two such packs share every name, and their files differ.
 function addKit({ dir, requests }: Pick<Awaited<ReturnType<typeof setup>>, "dir" | "requests">, name: string) {
   const pack = path.join(dir, name);

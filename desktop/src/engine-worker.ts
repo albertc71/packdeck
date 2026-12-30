@@ -136,7 +136,8 @@ if (port) {
       try {
         notes = await handle.notes(name);
       } catch { /* the error below is what the panel needs */ }
-      port.postMessage({ id, ok: false, message: error instanceof Error ? error.message : String(error), ...(notes.length > 0 ? { notes } : {}) });
+      const detail = error instanceof Error && "detail" in error ? (error as { detail?: unknown }).detail : undefined;
+      port.postMessage({ id, ok: false, message: error instanceof Error ? error.message : String(error), ...(notes.length > 0 ? { notes } : {}), ...(detail !== undefined ? { detail } : {}) });
     }
   });
 }

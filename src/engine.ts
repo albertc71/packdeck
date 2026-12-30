@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -162,7 +162,7 @@ import { FILES_REPLY_LIMITS, parseReplyText, PASTED_DRAFT_BYTES, REVIEW_REPLY_LI
 import { guardedNetwork, type NetworkOptions } from "./net-guard.ts";
 import { addMessage, closeThread, createThread, deleteThread, ensureThread, listDrafts, readThread } from "./threads.ts";
 import { applyPortableProfileImport, exportPortableProfiles, previewPortableProfileImport, type ExportProfilesResult, type ImportMode, type ImportProfilesResult, type ProfileImportPreview } from "./profile-sync.ts";
-import { RestoreChanged, RestoreRun, type RestorePlan } from "./restore-plan.ts";
+import { RestoreChanged, RestoreRun, withRestoreDetail, type RestoreLeftoverDetail, type RestorePlan } from "./restore-plan.ts";
 
 export interface EngineOptions extends ApplyOptions {
   home: string;
@@ -3804,13 +3804,19 @@ export function openEngine(options: EngineOptions) {
         const result = restoreAllQuarantined(options.home, current.allowRoots, run);
         const waiting = result.failed.filter(({ entry }) => isLeftOut(entry.originalPath));
         failed = result.failed.filter((item) => !waiting.includes(item));
-        notices.push(...waiting.map(({ entry, error }) => `Packdeck did not put back ${entry.name}, which stays switched off: ${error}`));
+        for (const { entry, error } of waiting) {
+          const line = `Packdeck did not put back ${entry.name}, which stays switched off: ${error}`;
+          notices.push(line);
+          run?.leftover({ kind: "waiting-skill", folder: entry.originalPath, name: entry.name, reason: error }, line);
+        }
         // The profiles were cleaned before the folders went back, so a folder, or a file in one, was named where it no longer is.
         // A place that goes on another way is a neighbour that may not have gone back, such as "changelog (EN)", so an error
         // code counts only with the words the notice has after it.
         const placeEnds = (rest: string) => rest.startsWith(path.sep) || /^ \(E[A-Z0-9]+\)\. The next /.test(rest);
         for (const [at, line] of notices.entries()) {
-          notices[at] = result.restored.reduce((text, entry) => text.split(entry.quarantinePath).reduce((said, rest) => said + (placeEnds(rest) ? entry.originalPath : entry.quarantinePath) + rest), line);
+          const next = result.restored.reduce((text, entry) => text.split(entry.quarantinePath).reduce((said, rest) => said + (placeEnds(rest) ? entry.originalPath : entry.quarantinePath) + rest), line);
+          notices[at] = next;
+          run?.rewriteNotice(line, next);
         }
         if (result.restored.length > 0 && !dry) {
           try {
@@ -3855,7 +3861,9 @@ export function openEngine(options: EngineOptions) {
         }
         if (entityResult.failed.length > 0) {
           for (const item of entityResult.failed) {
-            notices.push(`Packdeck could not restore quarantined ${item.entry.entityKind} ${item.entry.name} (${item.error})`);
+            const line = `Packdeck could not restore quarantined ${item.entry.entityKind} ${item.entry.name} (${item.error})`;
+            notices.push(line);
+            run?.leftover({ kind: "blocked-entity", folder: item.entry.originalPath, name: `${item.entry.entityKind} ${item.entry.name}`, reason: item.error }, line);
           }
         }
         if (includeReloads && (result.restored.length || switchedAgents.size)) {
@@ -3864,11 +3872,23 @@ export function openEngine(options: EngineOptions) {
           }
         }
       } catch (error) {
-        if (notices.length > 0 && error instanceof Error) error.message += `; ${notices.join("; ")}`;
+        if (notices.length > 0 && error instanceof Error) {
+          const prior = "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
+          const headline = prior?.headline ?? error.message;
+          error.message += `; ${notices.join("; ")}`;
+          const combined = prior ? [...prior.details, ...notices] : [...notices];
+          withRestoreDetail(error, run?.leftovers(combined, headline, new Set([GROK_EFFECT])));
+        }
         throw error;
       }
       if (failed.length > 0 && !dry) {
-        throw new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failed.map((f) => `${f.entry.name} (${f.error})`).join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
+        const failedLines = failed.map((f) => {
+          const line = `${f.entry.name} (${f.error})`;
+          run?.leftover({ kind: "blocked-skill", folder: f.entry.originalPath, name: f.entry.name, reason: f.error }, line);
+          return line;
+        });
+        const error = new PackdeckError(`Restored settings, but ${failed.length} quarantined folder(s) stayed in disabled: ${failedLines.join("; ")}${notices.length > 0 ? `; ${notices.join("; ")}` : ""}`);
+        throw withRestoreDetail(error, run?.leftovers([...failedLines, ...notices], undefined, new Set([GROK_EFFECT])));
       }
       return includeReloads ? [...new Set([...reloads, ...notices])] : notices;
     },
@@ -4076,12 +4096,21 @@ export function openEngine(options: EngineOptions) {
           catch (error) { withdrawal = (error as Error).message; }
         });
       } catch (error) {
-        if (withdrawal) throw new PackdeckError(`${withdrawal} ${(error as Error).message}`, { cause: error });
+        if (withdrawal) {
+          const wrapped = new PackdeckError(`${withdrawal} ${(error as Error).message}`, { cause: error });
+          const prior = error instanceof Error && "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
+          if (prior) withRestoreDetail(wrapped, { ...prior, headline: `${withdrawal} ${prior.headline}` });
+          throw wrapped;
+        }
         throw error;
       } finally {
         held.done?.(run.plan());
       }
-      if (withdrawal) throw new PackdeckError([withdrawal, ...notices, trouble].filter(Boolean).join(" "));
+      if (withdrawal) {
+        const extra = [...notices, ...(trouble ? [trouble] : [])];
+        const error = new PackdeckError([withdrawal, ...extra].filter(Boolean).join(" "));
+        throw extra.length > 0 ? withRestoreDetail(error, run.leftovers(extra, withdrawal, new Set([GROK_EFFECT]))) : error;
+      }
       if (stopping) notices.push(stopping);
       return trouble === null ? notices : [...notices, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`];
     },
@@ -4177,7 +4206,14 @@ function recordDirectReceipt(home: string, kind: SwitchReceiptKind, action: stri
 function restored<T>(run: () => T, said: string[]): T {
   try { return run(); }
   catch (error) {
-    if (said.length > 0 && error instanceof Error) error.message += `; ${said.join("; ")}`;
+    if (said.length > 0 && error instanceof Error) {
+      error.message += `; ${said.join("; ")}`;
+      const prior = "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
+      if (prior) {
+        const extra = said.filter((line) => !prior.details.includes(line));
+        if (extra.length > 0) withRestoreDetail(error, { ...prior, other: [...prior.other, ...extra], details: [...prior.details, ...extra] });
+      }
+    }
     throw error;
   }
 }

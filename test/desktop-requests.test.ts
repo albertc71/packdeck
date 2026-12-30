@@ -645,3 +645,31 @@ test("sends updates are forwarded to onSends and cleared when the active engine 
   engines[0].emit("exit", 1);
   assert.deepEqual(seen, [[active], []]);
 });
+
+// Intent (PACK-1473): structured leftover detail attached to a failed engine answer crosses request dispatch intact.
+test("failed engine answers preserve optional detail while plain failures omit it", async () => {
+  const { engines, requests, resolveEnv } = setup();
+  resolveEnv({ PATH: "/bin" });
+  const detail = {
+    headline: "Restored settings, with 1 leftover folder.",
+    folders: [{ folder: "/demo/.cursor/skills/mine", summary: "Skill mine stayed switched off (something else is already there).", removable: false }],
+    other: [],
+    details: ["mine (Cannot restore mine: /demo/.cursor/skills/mine already exists)"],
+  };
+  const first = requests.request("packdeck.restore", {});
+  await tick();
+  engines[0].answer(engines[0].sent[0].id, { ok: false, message: "Restored settings, but 1 quarantined folder(s) stayed in disabled: mine", detail });
+  assert.deepEqual(await first, {
+    ok: false,
+    id: engines[0].sent[0].id,
+    message: "Restored settings, but 1 quarantined folder(s) stayed in disabled: mine",
+    detail,
+  });
+
+  const second = requests.request("packdeck.restore", {});
+  await tick();
+  engines[0].answer(engines[0].sent[1].id, { ok: false, message: "What Restore would do has changed since that list, so it changed nothing." });
+  const plain = await second;
+  assert.equal(plain.ok, false);
+  assert.equal("detail" in plain, false);
+});

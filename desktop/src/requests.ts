@@ -7,7 +7,7 @@ export function shellLimit(env: NodeJS.ProcessEnv): number {
   return /^[1-9][0-9]*$/.test(text) && ms <= 60_000 ? ms : 5000;
 }
 
-export type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[] };
+export type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[]; detail?: unknown };
 
 // How many paths one report names at most; a report that full may have left some out.
 export const MAX_PENDING_PATHS = 64;

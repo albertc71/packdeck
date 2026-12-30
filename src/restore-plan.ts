@@ -4,8 +4,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { RESTORE_GROUPS, type RestoreChange, type RestoreGroup, type RestorePlan } from "./restore-groups.ts";
+import { summarizeRestoreLeftovers, type RestoreLeftoverDetail, type RestoreLeftoverEntry } from "./restore-leftovers.ts";
 
 export { RESTORE_GROUPS, type RestoreChange, type RestoreGroup, type RestorePlan };
+export type { RestoreLeftoverDetail, RestoreLeftoverEntry };
 
 // The list shows an item's name and file beside its reason, so the reason repeats neither.
 function briefly(reason: string, file: string | undefined): string {
@@ -26,9 +28,31 @@ export class RestoreRun {
 
   // Settings files whose record a listing emptied while another record still named them.
   private readonly waiting = new Set<string>();
+  // Leftovers observed during a real Restore, kept apart from dry-run listing state so sha256 never depends on them.
+  private readonly leftoverEntries: RestoreLeftoverEntry[] = [];
+  private readonly coveredNotices = new Set<string>();
 
   constructor(dry: boolean) {
     this.dry = dry;
+  }
+
+  leftover(entry: RestoreLeftoverEntry, notice?: string): void {
+    if (this.dry) return;
+    this.leftoverEntries.push(entry);
+    if (notice !== undefined) this.coveredNotices.add(notice);
+  }
+
+  rewriteNotice(before: string, after: string): void {
+    if (this.dry || before === after || !this.coveredNotices.has(before)) return;
+    this.coveredNotices.delete(before);
+    this.coveredNotices.add(after);
+  }
+
+  leftovers(details: readonly string[], baseHeadline?: string, ignoreOther?: ReadonlySet<string>): RestoreLeftoverDetail | undefined {
+    if (this.dry) return undefined;
+    const other = details.filter((line) => !this.coveredNotices.has(line) && !ignoreOther?.has(line));
+    if (this.leftoverEntries.length === 0 && other.length === 0) return undefined;
+    return summarizeRestoreLeftovers({ entries: this.leftoverEntries, other, details, baseHeadline });
   }
 
   note(group: RestoreGroup, name: string, file?: string, reason?: string): void {
@@ -98,6 +122,11 @@ export class RestoreChanged extends Error {
       : `What Restore would do has changed since that list, so it put nothing back. Before it found that, it ${done.join(" and ")}.`);
     this.name = "RestoreChanged";
   }
+}
+
+export function withRestoreDetail<T extends Error>(error: T, detail: RestoreLeftoverDetail | undefined): T {
+  if (detail !== undefined) (error as T & { detail?: RestoreLeftoverDetail }).detail = detail;
+  return error;
 }
 
 export function restorePlanLines(plan: RestorePlan): string[] {

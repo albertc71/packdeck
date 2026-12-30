@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import { TRAY_COMMAND_CHANNEL, TRAY_KEEP_GET_CHANNEL, TRAY_KEEP_SET_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
 
-type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[] };
+type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[]; detail?: unknown };
 
 // What the engine said beside answers, until the panel takes it after the action that asked.
 // What the engine said beside the answers of foreground requests, until the panel takes it after the action that asked. A
@@ -13,7 +13,7 @@ contextBridge.exposeInMainWorld("packdeckNotes", (): string[] => said.splice(0))
 contextBridge.exposeInMainWorld("packdeckRequest", async (name: string, input?: unknown): Promise<unknown> => {
   const answer: Answer = await ipcRenderer.invoke("packdeck:request", name, input);
   said.push(...(answer.notes ?? []));
-  if (!answer.ok) throw new Error(answer.message);
+  if (!answer.ok) throw Object.assign(new Error(answer.message), answer.detail === undefined ? {} : { detail: answer.detail });
   return answer.value;
 });
 
@@ -32,7 +32,7 @@ contextBridge.exposeInMainWorld("packdeckPickDirectory", (defaultPath?: string):
 
 const invokeAnswer = async (channel: string, input?: unknown): Promise<unknown> => {
   const answer: Answer = await ipcRenderer.invoke(channel, input);
-  if (!answer.ok) throw new Error(answer.message);
+  if (!answer.ok) throw Object.assign(new Error(answer.message), answer.detail === undefined ? {} : { detail: answer.detail });
   return answer.value;
 };
 
