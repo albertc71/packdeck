@@ -182,19 +182,40 @@ test("Restore keeps a settings file that a person's switched-off hook or tool se
   assert.deepEqual(shelf.restore(), []);
   assert.equal(shelf.text(settings), oneLine);
 
+  // Both a settings file Packdeck created and one that started empty or whitespace-only stay a valid JSON object so a
+  // switched-off tool server goes back even when mcpServers was dropped.
+  const docsServer = { mcpServers: { docs: { command: "docs-server" } } };
+  for (const initial of [null, "", "  \n"] as const) {
+    shelf.set(settings, initial);
+    shelf.engine.on("Daily");
+    shelf.set(settings, JSON.stringify({ ...JSON.parse(shelf.text(settings)!), ...docsServer }));
+    shelf.engine.toggleMcpServer("claude-settings:mcp:docs", false);
+    const { mcpServers, ...rest } = JSON.parse(shelf.text(settings)!);
+    assert.deepEqual(mcpServers, {});
+    shelf.set(settings, JSON.stringify(rest));
+    assert.deepEqual(shelf.restore(), []);
+    assert.deepEqual(JSON.parse(shelf.text(settings)!), docsServer);
+  }
+
+  // If the switched-off tool server still cannot go back (for example, an older stash without definitionHash),
+  // Restore names it and keeps the Packdeck-created file until it returns.
   shelf.set(settings, null);
   shelf.engine.on("Daily");
-  const docsServer = { mcpServers: { docs: { command: "docs-server" } } };
   shelf.set(settings, JSON.stringify({ ...JSON.parse(shelf.text(settings)!), ...docsServer }));
   shelf.engine.toggleMcpServer("claude-settings:mcp:docs", false);
-  const { mcpServers, ...rest } = JSON.parse(shelf.text(settings)!);
-  assert.deepEqual(mcpServers, {});
-  shelf.set(settings, JSON.stringify(rest));
+  const { mcpServers: dropped, ...withoutServers } = JSON.parse(shelf.text(settings)!);
+  assert.deepEqual(dropped, {});
+  shelf.set(settings, JSON.stringify(withoutServers));
+  const stashPath = path.join(homes.packdeck, "disabled-mcp.json");
+  const validStash = fs.readFileSync(stashPath, "utf8");
+  const withoutHash = JSON.parse(validStash) as { version: number; entries: Array<{ serverSnapshot: { definitionHash?: string } }> };
+  delete withoutHash.entries[0].serverSnapshot.definitionHash;
+  fs.writeFileSync(stashPath, JSON.stringify(withoutHash, null, 2) + "\n");
   const [named, ...others] = shelf.restore();
   assert.ok(named.includes("docs") && named.includes(settings), named);
   assert.deepEqual(others, []);
   assert.deepEqual(JSON.parse(shelf.text(settings)!), {});
-  shelf.set(settings, JSON.stringify({ mcpServers }));
+  fs.writeFileSync(stashPath, validStash);
   assert.deepEqual(shelf.restore(), []);
   assert.deepEqual(JSON.parse(shelf.text(settings)!), docsServer);
 });

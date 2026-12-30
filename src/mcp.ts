@@ -1471,13 +1471,37 @@ function assertValidJsonc(text: string): void {
   }
 }
 
+function endOfLineCommentsJsonc(text: string, from: number, limit: number): number {
+  let i = from;
+  let end = from;
+  while (i < limit) {
+    while (i < limit && (text[i] === " " || text[i] === "\t")) i++;
+    if (i >= limit || text[i] === "\n" || text[i] === "\r") break;
+    if (text[i] === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < limit && text[i] !== "\n" && text[i] !== "\r") i++;
+      end = i;
+      break;
+    }
+    if (text[i] === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close < 0 || close + 2 > limit) throw new PackdeckError("unterminated JSONC block comment");
+      i = close + 2;
+      end = i;
+      continue;
+    }
+    break;
+  }
+  return end;
+}
+
 function setPropertyInObjectJsonc(text: string, objectPath: string[], key: string, value: unknown | undefined): string {
   const object = findObjectSpanJsonc(text, objectPath);
   if (!object) throw new PackdeckError(`missing ${objectPath.join(".")}`);
   const existing = findPropertyInObjectJsonc(text, object, key);
   if (value === undefined) {
     if (!existing) return text;
-    return removeSpanForProperty(text, existing).afterText;
+    return removeSpanForProperty(text, object, existing).afterText;
   }
   const rendered = JSON.stringify(value);
   if (existing) {
@@ -1504,10 +1528,12 @@ function setPropertyInObjectJsonc(text: string, objectPath: string[], key: strin
     const last = props[props.length - 1];
     const afterLast = skipSpaceAndComments(text, last.valueEnd);
     const hasTrailingComma = text[afterLast] === ",";
-    // If no trailing comma exists, attach the comma right after the last value so intervening comments stay intact.
-    const insertAt = hasTrailingComma ? afterLast + 1 : last.valueEnd;
-    const prefix = hasTrailingComma ? "" : ",";
-    next = text.slice(0, insertAt) + prefix + line + text.slice(insertAt);
+    // Attach a missing comma directly after the last value, then insert the new line after any comment ending that line.
+    const commaAt = hasTrailingComma ? afterLast + 1 : last.valueEnd;
+    const insertAt = endOfLineCommentsJsonc(text, commaAt, object.close);
+    next = hasTrailingComma
+      ? text.slice(0, insertAt) + line + text.slice(insertAt)
+      : text.slice(0, commaAt) + "," + text.slice(commaAt, insertAt) + line + text.slice(insertAt);
   }
   assertValidJsonc(next);
   return next;
@@ -1515,8 +1541,24 @@ function setPropertyInObjectJsonc(text: string, objectPath: string[], key: strin
 
 function removeSpanForProperty(
   text: string,
+  object: { open: number; close: number },
   prop: { keyStart: number; valueStart: number; valueEnd: number },
 ): { afterText: string; delta: { start: number; removed: string; replaced: string; valueOffset: number; valueLength: number } } {
+  // Cut the line ending before the property only when nothing but spaces follows the removed span on its line;
+  // otherwise trailing text (a closing brace, another property, or a note) would join a preceding // comment line.
+  const lineCutBefore = (from: number, floor: number, afterRemoved: number): number => {
+    let tail = afterRemoved;
+    while (tail < text.length && (text[tail] === " " || text[tail] === "\t")) tail++;
+    if (tail < text.length && text[tail] !== "\n" && text[tail] !== "\r") return from;
+    let lineStart = from;
+    while (lineStart > floor && (text[lineStart - 1] === " " || text[lineStart - 1] === "\t")) lineStart--;
+    if (lineStart > floor && text[lineStart - 1] === "\n") {
+      let cut = lineStart - 1;
+      if (cut > floor && text[cut - 1] === "\r") cut--;
+      return cut;
+    }
+    return from;
+  };
   let start = prop.keyStart;
   let end = prop.valueEnd;
   const after = skipSpaceAndComments(text, end);
@@ -1530,51 +1572,33 @@ function removeSpanForProperty(
       return { afterText, delta: { start, removed, replaced: keptComment, valueOffset: prop.valueStart - start, valueLength: prop.valueEnd - prop.valueStart } };
     }
     end = after + 1;
-    let lineStart = start;
-    while (lineStart > 0 && (text[lineStart - 1] === " " || text[lineStart - 1] === "\t")) lineStart--;
-    if (lineStart > 0 && text[lineStart - 1] === "\n") {
-      start = lineStart - 1;
-      if (start > 0 && text[start - 1] === "\r") start--;
-    }
+    start = lineCutBefore(start, 0, end);
   } else {
-    // Scan backwards past whitespace AND comments to find a preceding comma without deleting comments!
-    let cursor = start;
-    while (cursor > 0) {
-      let back = cursor - 1;
-      while (back >= 0 && /\s/.test(text[back])) back--;
-      if (back >= 1 && text[back] === "/" && text[back - 1] === "*") {
-        const open = text.lastIndexOf("/*", back - 2);
-        if (open >= 0) {
-          cursor = open;
-          continue;
-        }
+    const props = listPropertiesInObjectJsonc(text, object);
+    const index = props.findIndex((item) => item.keyStart === prop.keyStart);
+    const prev = index > 0 ? props[index - 1] : null;
+    const commaAt = prev ? skipSpaceAndComments(text, prev.valueEnd) : -1;
+    if (commaAt >= 0 && text[commaAt] === ",") {
+      const keptBetween = text.slice(commaAt + 1, prop.keyStart);
+      if (keptBetween.includes("//") || keptBetween.includes("/*")) {
+        const kept = text.slice(commaAt + 1, lineCutBefore(prop.keyStart, commaAt + 1, prop.valueEnd));
+        const removed = text.slice(commaAt, prop.valueEnd);
+        const afterText = text.slice(0, commaAt) + kept + text.slice(prop.valueEnd);
+        assertValidJsonc(afterText);
+        return {
+          afterText,
+          delta: {
+            start: commaAt,
+            removed,
+            replaced: kept,
+            valueOffset: prop.valueStart - commaAt,
+            valueLength: prop.valueEnd - prop.valueStart,
+          },
+        };
       }
-      if (back >= 0 && text[back] === ",") {
-        const keptBetween = text.slice(back + 1, prop.keyStart);
-        if (keptBetween.includes("//") || keptBetween.includes("/*")) {
-          const removed = text.slice(back, prop.valueEnd);
-          const afterText = text.slice(0, back) + keptBetween + text.slice(prop.valueEnd);
-          assertValidJsonc(afterText);
-          return { afterText, delta: { start: back, removed, replaced: keptBetween, valueOffset: prop.valueStart - back, valueLength: prop.valueEnd - prop.valueStart } };
-        }
-        start = back;
-        break;
-      }
-      // Check if a preceding line ends with a line comment after a comma.
-      const nlPos = text.lastIndexOf("\n", back);
-      const lineStart = nlPos < 0 ? 0 : nlPos + 1;
-      const line = text.slice(lineStart, back + 1);
-      if (line.trimStart().startsWith("//")) {
-        cursor = lineStart;
-        continue;
-      }
-      let ls = prop.keyStart;
-      while (ls > 0 && (text[ls - 1] === " " || text[ls - 1] === "\t")) ls--;
-      if (ls > 0 && text[ls - 1] === "\n") {
-        start = ls - 1;
-        if (start > 0 && text[start - 1] === "\r") start--;
-      }
-      break;
+      start = commaAt;
+    } else {
+      start = lineCutBefore(prop.keyStart, 0, prop.valueEnd);
     }
   }
   const removed = text.slice(start, end);
@@ -1584,15 +1608,25 @@ function removeSpanForProperty(
 }
 
 function assertJsoncEditable(text: string, containerPath: string[], serverKey?: string): void {
+  const parsed = parseJsonOrJsonc(text);
+  if (!parsed || !isRecord(parsed.value)) {
+    throw new PackdeckError("top-level JSON/JSONC value is not an editable object");
+  }
   const rootSpan = findObjectSpanJsonc(text, []);
   if (!rootSpan) throw new PackdeckError("top-level JSON/JSONC value is not an editable object");
   if (hasDuplicateKeysInObjectJsonc(text, rootSpan)) {
     throw new PackdeckError("top-level config contains duplicate keys; refusing to edit");
   }
-  const containerSpan = findObjectSpanJsonc(text, containerPath);
-  if (!containerSpan) throw new PackdeckError(`missing ${containerPath.join(".")} object`);
-  if (hasDuplicateKeysInObjectJsonc(text, containerSpan)) {
-    throw new PackdeckError(`${containerPath.join(".")} contains duplicate keys; refusing to edit`);
+  if (containerPath.length > 0) {
+    const containerSpan = findObjectSpanJsonc(text, containerPath);
+    if (!containerSpan) {
+      const parentSpan = findObjectSpanJsonc(text, containerPath.slice(0, -1));
+      const existing = parentSpan ? findPropertyInObjectJsonc(text, parentSpan, containerPath[containerPath.length - 1]) : null;
+      throw new PackdeckError(existing ? `${containerPath.join(".")} is not an object` : `missing ${containerPath.join(".")} object`);
+    }
+    if (hasDuplicateKeysInObjectJsonc(text, containerSpan)) {
+      throw new PackdeckError(`${containerPath.join(".")} contains duplicate keys; refusing to edit`);
+    }
   }
   if (serverKey !== undefined) {
     const entrySpan = findObjectSpanJsonc(text, [...containerPath, serverKey]);
@@ -1651,7 +1685,7 @@ export function removeMcpJson(text: string, container: string, name: string, add
     const next = text.slice(0, position) + text.slice(position + added.length);
     if (parseJsonOrJsonc(next) && dangling(next) === dangling(text)) return next;
   }
-  return removeSpanForProperty(text, whole ? outer : part).afterText;
+  return removeSpanForProperty(text, whole ? findObjectSpanJsonc(text, [])! : owner, whole ? outer : part).afterText;
 }
 
 function removeJsonPropertyWithDelta(
@@ -1665,7 +1699,7 @@ function removeJsonPropertyWithDelta(
   if (!prop) throw new PackdeckError(`MCP server "${key}" was not found in ${containerPath.join(".")}`);
   const parsedProp = parseJsonOrJsonc(text.slice(prop.valueStart, prop.valueEnd));
   if (!parsedProp) throw new PackdeckError(`MCP server "${key}" could not be parsed cleanly`);
-  const { afterText, delta } = removeSpanForProperty(text, prop);
+  const { afterText, delta } = removeSpanForProperty(text, object, prop);
   return { afterText, delta, entryValue: parsedProp.value };
 }
 
@@ -1904,10 +1938,21 @@ function switchMcpServer(home: string, options: ApplyOptions, servers: McpServer
       return { enabled: server.enabled !== false, record, rawEntry: server.rawValues, fullHash, nonFlagHash: sha256Text(def.nonFlagCanonical) };
     }
     const containerKey = target.storage === "json-opencode" ? "mcp" : "mcpServers";
+    assertJsoncEditable(raw, []);
+    const rootSpan = findObjectSpanJsonc(raw, [])!;
+    if (
+      enabled &&
+      existingStash?.action === "stash" &&
+      target.storage === "json-mcp-servers" &&
+      !findPropertyInObjectJsonc(raw, rootSpan, containerKey)
+    ) {
+      return null;
+    }
     assertJsoncEditable(raw, [containerKey], target.name);
     const parsed = parseJsonOrJsonc(raw);
     if (!parsed || !isRecord(parsed.value) || !isRecord(parsed.value[containerKey])) return null;
-    const rawEntry = (parsed.value[containerKey] as Record<string, unknown>)[target.name];
+    const container = parsed.value[containerKey] as Record<string, unknown>;
+    const rawEntry = Object.hasOwn(container, target.name) ? container[target.name] : undefined;
     if (!isRecord(rawEntry)) return null;
     const isDisabledFlag = target.storage === "json-opencode" ? rawEntry.enabled === false : rawEntry.disabled === true || rawEntry.enabled === false;
     const record = makeRedactedRecordFromEntry(rawEntry, {
@@ -2290,14 +2335,17 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, plac
       return { kind: "write", nextText: exact };
     }
   }
-  assertJsoncEditable(currentText, stash.containerPath);
-  const object = findObjectSpanJsonc(currentText, stash.containerPath);
-  if (!object) {
-    throw new PackdeckError(`cannot restore ${stash.serverKey}: ${stash.containerPath.join(".")} no longer exists in ${stash.sourceFile}`);
-  }
-  const existing = findPropertyInObjectJsonc(currentText, object, stash.serverKey);
-  if (existing) {
-    throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`);
+  assertJsoncEditable(currentText, []);
+  const root = findObjectSpanJsonc(currentText, [])!;
+  const missingTopContainer =
+    stash.containerPath.length === 1 && !findPropertyInObjectJsonc(currentText, root, stash.containerPath[0]);
+  if (!missingTopContainer) {
+    assertJsoncEditable(currentText, stash.containerPath);
+    const object = findObjectSpanJsonc(currentText, stash.containerPath)!;
+    const existing = findPropertyInObjectJsonc(currentText, object, stash.serverKey);
+    if (existing) {
+      throw new PackdeckError(`cannot restore ${stash.serverKey}: an entry with that name was added by hand in ${stash.sourceFile}`);
+    }
   }
   const entryValue = extractEntryValueFromStash(stash, true);
   if (!stash.serverSnapshot.definitionHash) {
@@ -2305,6 +2353,12 @@ function restoreMcpEntryInJson(currentText: string, stash: StashedMcpEntry, plac
   }
   if (definitionHashFromRaw(entryValue, false) !== stash.serverSnapshot.definitionHash) {
     throw new PackdeckError(`MCP server "${stash.serverKey}" backup does not match its recorded definition; leaving file and stash untouched`);
+  }
+  if (missingTopContainer) {
+    return {
+      kind: "write",
+      nextText: setPropertyInObjectJsonc(currentText, [], stash.containerPath[0], { [stash.serverKey]: entryValue }),
+    };
   }
   return { kind: "write", nextText: setPropertyInObjectJsonc(currentText, stash.containerPath, stash.serverKey, entryValue) };
 }
