@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { agents, edit, writeJson } from "./agent-commands.ts";
+import { agents, edit, readJson, writeJson } from "./agent-commands.ts";
+import { closed, passesThrough } from "./agent-folders.ts";
+import { readsEverything } from "./deny-read.ts";
 import { installStandIns } from "./agent-env.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -107,6 +109,74 @@ test("bounded check: the Hook Inspector offers Deduplicate only for a matching l
   button("Refresh").click();
   await inspect(grok.id, "warning", "Grok Build keeps the edited plugin folder");
   await inspect(packBash.id, "warning", "the only remaining duplicate is in the edited Grok Build folder");
+});
+
+function matchingProfiles(t: TestContext, present: ("claude" | "grok" | "gemini" | "codex")[]) {
+  const root = scratchFolder(t, "pd-repeat-");
+  const homes = defaultHomes(root);
+  for (const agent of present) fs.mkdirSync(homes[agent], { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const hooks = { Stop: [{ hooks: [{ type: "command", command: "echo audit" }] }] };
+  for (const [profile, packs] of [["Work", ["first", "second"]], ["Home", ["third"]]] as const) {
+    engine.createProfile(profile);
+    for (const name of packs) {
+      const pack = path.join(root, name);
+      writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name, version: "1.0.0" });
+      writeJson(path.join(pack, "hooks/hooks.json"), { hooks });
+      const { id } = engine.add(pack);
+      const part = engine.hooks({ sourceKind: "library" }).find((row) => row.packId === id)!;
+      engine.allowPart(part.id, part.approvalHash!);
+      engine.addToProfile(profile, id);
+    }
+    engine.on(profile);
+  }
+  const generated = path.join(homes.packdeck, "generated/marketplace/plugins");
+  return { homes, engine, generated, hooks, snapshot: createPanelRequests(engine)["packdeck.snapshot"] };
+}
+
+// The Inspector promises fewer starts, not a different winner among equivalent parts in a profile.
+test("Deduplicate counts ordinary starts once each across both Work orders beside Home", (t) => {
+  const { homes, engine, generated, snapshot } = matchingProfiles(t, ["claude"]);
+  const file = path.join(generated, "pd-work/hooks/hooks.json");
+  const [start] = readJson(file).hooks.Stop;
+  const profiles = path.join(homes.packdeck, "profiles.json");
+  const rows = () => snapshot().hooks.filter((row) => row.duplicateStatus.status === "active-duplicate")
+    .map((row) => [row.packId, Boolean(row.canDeduplicate)]).sort();
+  for (const swap of [false, true]) {
+    if (swap) edit(profiles, (list) => { list.find((profile: { name: string }) => profile.name === "Work").members.reverse(); });
+    for (const count of [1, 2]) {
+      edit(file, (copy) => { copy.hooks.Stop = Array(count).fill(start); });
+      assert.deepEqual(rows(), [["first", count === 2], ["third", count === 2]], `Work starts: ${count}, swap: ${swap}`);
+    }
+  }
+  engine.dedupe({ fix: true });
+  assert.equal(readJson(file).hooks.Stop.length, 1);
+  assert.deepEqual(rows(), [["second", false], ["third", false]]);
+});
+
+// The README distinguishes a closed plugin that stops the entire fix from one it can replace or skip.
+test("Deduplicate keeps a Claude Code warning but offers no rebuild beside a blocking plugin folder", { skip: readsEverything || passesThrough }, (t) => {
+  const { homes, engine, generated, hooks, snapshot } = matchingProfiles(t, ["claude", "grok", "gemini", "codex"]);
+  edit(path.join(homes.claude, "settings.json"), (settings) => { settings.hooks = hooks; });
+  const grok = path.join(homes.grok, "plugins");
+  const current = path.join(homes.gemini, "plugins/pd-work");
+  const former = path.join(homes.gemini, "plugins/pd-former");
+  const cache = path.join(homes.codex, "plugins/cache/packdeck/pd-work");
+  for (const folder of [current, former, path.join(generated, "pd-former"), path.join(cache, "0.0.0")]) {
+    fs.cpSync(path.join(generated, "pd-work"), folder, { recursive: true });
+  }
+  const stops = [grok, path.join(grok, "pd-work"), path.join(grok, "pd-work/hooks"), current];
+  const continues = [former, cache, path.join(cache, "0.0.0"), path.join(generated, "pd-home/hooks")];
+  for (const folder of [...stops, ...continues]) closed([folder], () => {
+    const { hooks, unopenedFolders } = snapshot();
+    const own = hooks.find((row) => row.rootId === "claude")!;
+    assert.ok(unopenedFolders.some((item) => item.path === folder), folder);
+    assert.equal(own.duplicateStatus.status, "active-duplicate", folder);
+    assert.equal(Boolean(own.canDeduplicate), continues.includes(folder), folder);
+    if (stops.includes(folder)) assert.throws(() => engine.dedupe({ fix: true }), /and changed nothing/, folder);
+  });
+  closed([former, cache], () => engine.dedupe({ fix: true }));
+  assert.equal(snapshot().hooks.find((row) => row.rootId === "claude")!.duplicateStatus.status, "unique");
 });
 
 // The README's Codex retry and VISION.md's ownership rule: only a reinstall can clear a hook in Codex's cache.

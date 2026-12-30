@@ -4138,7 +4138,7 @@ interface HookDedupePlan {
 }
 
 interface LoadedPackHooks {
-  loaded: Map<string, { harness: HarnessId; slug: string; canReplace: (plan: HookDedupePlan) => boolean; standsBy?: string }[]>;
+  loaded: Map<string, { harness: HarnessId; slug: string; standsBy?: string }[]>;
   // A missing hook is only known to be left out once the profile's hook file has been inspected.
   inspected: Map<HarnessId, Set<string>>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
@@ -4308,7 +4308,7 @@ function loadedPackHooks(
       const program = askedProgram(hook.part);
       const plain = holds();
       if (plain || (program && holds(true))) {
-        loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, canReplace, ...(plain ? {} : { standsBy: program! }) }]);
+        loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, ...(plain ? {} : { standsBy: program! }) }]);
         if (plain && form !== "antigravity") {
           const entry = declared.get(hook.part.id);
           const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
@@ -4325,14 +4325,14 @@ function loadedPackHooks(
       if (!expected) continue;
       if (form === "antigravity") {
         if (enabledAntigravityGroup(configJson[id]) && pluginHooks({ [id]: configJson[id] }, null, hooksFile, folder, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
-          loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug, canReplace }]);
+          loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug }]);
         }
         continue;
       }
       const at = remaining.findIndex(({ identity }) => sameContent(identity, expected));
       if (at >= 0) {
         remaining.splice(at, 1);
-        loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug, canReplace }]);
+        loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug }]);
       }
     }
   }
@@ -4472,7 +4472,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     const entry = declaredEntries.get(id)!;
     const expected = libraryHookIdentity(entry.record, entry.part, "antigravity");
     if (expected && pluginHooks({ [id]: groups[id] }, null, hooksFile, where, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
-      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug, canReplace: () => false }]);
+      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug }]);
     }
   }
   return { parts: declared, ...copies };
@@ -4606,24 +4606,6 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
 }
 
 function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan?: HookDedupePlan): void {
-  // The report's top-level standbys describe copies already standing by, not what the next switch will write.
-  // A profile may already omit a hook that another profile still loads.
-  const removable = new Set<string>();
-  if (plan) for (const { harness, omissions, standbys } of plan.harnesses) {
-    for (const { kind, slug, partId } of [...omissions, ...standbys]) {
-      if (kind !== "hook" || !partId) continue;
-      if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug && !copy.standsBy && copy.canReplace(plan))) {
-        removable.add(`${harness}:${partId}`);
-      }
-    }
-  }
-  // A rebuild also drops still-active copies whose approval no longer covers the pack. These have no planned omission.
-  if (plan) for (const hook of records) {
-    if (hook.approvalStatus !== "still-active") continue;
-    for (const copy of loaded.get(hook.id) ?? []) {
-      if (!copy.standsBy && copy.canReplace(plan)) removable.add(`${copy.harness}:${hook.id}`);
-    }
-  }
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -4744,12 +4726,15 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     // hookIds combines matches across agents. Only a copy that contributes to this agent's warning can clear a load.
     if (plan && twice.harnesses.some((harness) => {
       const peers = [hook, ...same.get(readingOf(harness))!];
-      if (peers.some(({ id }) => removable.has(`${harness}:${id}`))) return true;
-      // A rebuild can clear an old plugin start even when two other rows will still match.
       const selection = plan.harnesses.find((entry) => entry.harness === harness);
       if (!selection || harness === "antigravity") return false;
       const copies = matchingCopies(harness);
-      // Match loaded and future skill-hook occurrences once each by profile, skill folder and effective hook.
+      // Changing which part supplies a start need not remove it. Count each matching start once in its own
+      // profile, excluding future standbys even when the installed copy still runs unconditionally.
+      const futureHooks = selection.emittedProfileItems.filter((item) =>
+        item.kind === "hook" && peers.some(({ id }) => id === item.partId) &&
+        !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId),
+      );
       const futureSkillHooks = peers.flatMap((row) => {
         if (row.approvalStatus !== "allowed" || !parts.get(row.id)?.inText) return [];
         const skillKey = path.dirname(path.resolve(row.sourceFile));
@@ -4774,10 +4759,10 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
           }
           return copy.canReplace(plan);
         }
-        return !selection.emittedProfileItems.some((item) =>
-          item.kind === "hook" && item.slug === copy.slug && peers.some(({ id }) => id === item.partId) &&
-          !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId),
-        ) && copy.canReplace(plan);
+        const at = futureHooks.findIndex((item) => item.slug === copy.slug);
+        if (at < 0) return copy.canReplace(plan);
+        futureHooks.splice(at, 1);
+        return false;
       });
     })) hook.canDeduplicate = true;
     const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);

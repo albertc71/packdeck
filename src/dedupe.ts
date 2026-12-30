@@ -3010,12 +3010,14 @@ function resolveGrokPluginsDir(grokHome: string): string {
   }
 }
 
+export type UnopenedGrokFolder = (folder: string, error: NodeJS.ErrnoException, blocksFix?: boolean) => void;
+
 export function evaluateGrokFallbacks(
   homes: Homes,
   profiles: readonly Profile[],
   recordedSlugs: readonly string[],
   warnings?: DedupeWarning[],
-  unopened?: DiscoverOptions["unopened"],
+  unopened?: UnopenedGrokFolder,
 ): GrokFallbackStatus[] {
   const homeScope = homes.userHome ?? "";
   if (!isOpenFolder(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
@@ -3057,13 +3059,13 @@ export function evaluateGrokFallbacks(
   // Whether something lies under a plugin's name. While only showing, or for a caller that hears of it through unopened, a
   // folder that keeps Packdeck from telling is named and the answer is undefined; anywhere else the work stops, because a
   // write has to know whose plugin it would touch.
-  const lookUp = (slug: string): boolean | undefined => {
+  const lookUp = (slug: string, blocksFix: boolean): boolean | undefined => {
     try {
       return fs.lstatSync(path.join(grokPluginsDir, slug), { throwIfNoEntry: false }) !== undefined;
     } catch (error) {
       const folder = { path: path.join(homes.grok, "plugins"), error: error as NodeJS.ErrnoException };
       if (!isShowing() && !unopened) throw cannotCheckPlugins("grok", folder);
-      unopened?.(folder.path, folder.error);
+      unopened?.(folder.path, folder.error, blocksFix);
       return undefined;
     }
   };
@@ -3075,7 +3077,8 @@ export function evaluateGrokFallbacks(
     // A recorded plugin is Packdeck's own, so it is looked for only to name a folder that hides it: while showing, and for
     // a caller that hears of such a folder and whose answer the plugin of a profile that is on is part of.
     const recorded = recordedSet.has(slug);
-    const found = recorded && !isShowing() && !(unopened && desired === "enabled") ? true : lookUp(slug);
+    const checkOnFix = !recorded || desired === "enabled";
+    const found = recorded && !isShowing() && !(unopened && checkOnFix) ? true : lookUp(slug, checkOnFix);
     const foreign = !recorded && found === true;
     // An unmanaged folder remains a confirmed finding, independent of the fallback lists.
     if (settingsUnknown && !foreign) continue;
@@ -3313,7 +3316,7 @@ export function verifyGrokInspect(
 
 // Hears of a folder that keeps Packdeck from a profile's plugin. above is true when that folder is no one plugin's, such as
 // ~/.codex/plugins, so that other plugins lie in it too.
-export type UnopenedPlugin = (folder: string, error: NodeJS.ErrnoException, above?: boolean) => void;
+export type UnopenedPlugin = (folder: string, error: NodeJS.ErrnoException, above?: boolean, blocksFix?: boolean) => void;
 
 // Names the closed folder that hides copy, a profile's plugin that an agent may load from its own folders. Nothing stops
 // there: Packdeck writes no such copy, so the check warns and every switch goes on. Whoever shows an agent's closed home
@@ -3486,7 +3489,7 @@ export function loadedPlugins(
   homes: Homes,
   profiles: readonly Profile[],
   warnings?: DedupeWarning[],
-  unopened?: DiscoverOptions["unopened"],
+  unopened?: UnopenedGrokFolder,
   unopenedPlugin?: UnopenedPlugin,
   formerParts: "hooks" | "all" = "all",
 ): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
@@ -3735,6 +3738,8 @@ function closedAt(at: string, boundary?: { root: string; realRoot: string }): Cl
   }
 }
 
+const checkedBeforeFix = (harness: CopyHarness) => harness === "grok" || harness === "antigravity";
+
 // For the duplicate fix, before it writes anything: the check after it stops at a closed folder in a plugin an agent loads,
 // and by then the agents' files would have changed. The fix changes no setting of a copy it cannot read, so that check
 // meets the same copies. It writes Packdeck's own generated folders again, which opens a closed one, and the check passes
@@ -3744,7 +3749,7 @@ export function assertPluginsOpen(home: string, registered: Homes): void {
   const homes = whileShowing(() => withPresentAgents(registered));
   const outcome = " and changed nothing";
   for (const { harness, folder, profile, slug } of loadedPlugins(home, homes, loadProfiles(home), undefined, stopAt("grok", outcome)).plugins) {
-    if (!profile || (harness !== "grok" && harness !== "antigravity")) continue;
+    if (!profile || !checkedBeforeFix(harness)) continue;
     try {
       scanPublishedPluginForHarness(folder, profile, slug, harness, []);
     } catch (error) {
@@ -3761,7 +3766,7 @@ export function runDedupeCheck(
   // one above it, that could not be looked inside. A check that does not only show stops there instead, except at the copy
   // installed in Codex, one kept for a former profile, a folder above Codex's or Antigravity's copy, or a folder of skills
   // or subagents in any copy. It warns about those and goes on.
-  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin },
+  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: UnopenedGrokFolder; unopenedPlugin?: UnopenedPlugin },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
   // scan below names it, and still stops at an agent's own closed folder unless the caller is showing.
@@ -3899,7 +3904,7 @@ export function runDedupeCheck(
         } catch (error) {
           const { code } = error as NodeJS.ErrnoException;
           const closed = closedAround(error);
-          if (closed && isShowing()) options?.unopenedPlugin?.(closed.path, closed.error);
+          if (closed && isShowing()) options?.unopenedPlugin?.(closed.path, closed.error, false, !!profile && checkedBeforeFix(copyHarness));
           if (installedInCodex && code !== undefined) {
             pushWarningOnce(warnings, { code: "unreadable-path", harness: copyHarness, path: folder, message: `${folder} could not be read (${code})` });
             return [];
