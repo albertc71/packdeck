@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, configReadersOfRoot, loadsSkillAt, readersOfRoot } from "./harness-registry.ts";
 import { shellVariables } from "./hook-home.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
 interface SkillRootSpec {
@@ -87,8 +88,8 @@ export function pathsOverlap(a: string, b: string): boolean {
   const right = norm(b);
   if (insideSource(left, right) || insideSource(right, left)) return true;
   try {
-    const realLeft = norm(fs.realpathSync(a));
-    const realRight = norm(fs.realpathSync(b));
+    const realLeft = norm(resolveLinks(a));
+    const realRight = norm(resolveLinks(b));
     return insideSource(realLeft, realRight) || insideSource(realRight, realLeft);
   } catch {
     return false;
@@ -700,7 +701,10 @@ export function linkSteps(file: string): Array<{ place: string; asFolder: boolea
     }
     if (link !== null && links++ < 40) {
       steps.push({ place, asFolder });
-      goTo(path.resolve(folder, link));
+      // Folder is a real place, so each .. in the link's text steps back from where the names before it led, as the system
+      // does. path.resolve drops a name and the .. after it unread, as Windows itself does before it opens a path.
+      if (process.platform === "win32") goTo(path.resolve(folder, link));
+      else goTo(path.isAbsolute(link) ? link : `${folder}/${link}`);
     } else {
       try {
         folder = fs.realpathSync.native(place);

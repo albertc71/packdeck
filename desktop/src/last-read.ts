@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { claudeServersDigest, type RebuildReads } from "../../src/rebuild-reads.ts";
+import { resolveLinks } from "../../src/resolve-links.ts";
 
 // A file larger than this is never held, so a change to it always refreshes.
 const LARGEST_FILE = 8 * 1024 * 1024;
@@ -21,7 +22,7 @@ function printOf(file: string, claudeJson: string): { held: string; times: strin
     const before = timesOf(file);
     if (!before || before.size > LARGEST_FILE && file !== claudeJson) return null;
     const content = file === claudeJson ? claudeServersDigest(file) : createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-    const real = fs.realpathSync(file);
+    const real = resolveLinks(file);
     if (content === null || timesOf(file)?.times !== before.times) return null;
     return { held: `${before.mode}:${real}:${content}`, times: before.times, changedAt: before.changedAt };
   } catch {

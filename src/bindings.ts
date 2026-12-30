@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveLinks } from "./resolve-links.ts";
 import { PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { Profile } from "./types.ts";
@@ -56,7 +57,7 @@ function realpathNearest(target: string, platform: NodeJS.Platform): string {
   const api = pathApi(platform);
   if (platform !== process.platform) return target;
   try {
-    return fs.realpathSync(target);
+    return resolveLinks(target);
   } catch {
     const suffix: string[] = [];
     let current = target;
@@ -66,7 +67,7 @@ function realpathNearest(target: string, platform: NodeJS.Platform): string {
       suffix.unshift(api.basename(current));
       current = parent;
       try {
-        const real = fs.realpathSync(current);
+        const real = resolveLinks(current);
         return api.join(real, ...suffix);
       } catch {
         // Keep walking up until an existing ancestor can be resolved.
@@ -107,7 +108,7 @@ export function canonicalizeDirectory(
         throw new PackdeckError(`cannot access directory ${resolved}${code ? ` (${code})` : ""}`);
       }
       if (!stat.isDirectory()) throw new PackdeckError(`not a directory: ${resolved}`);
-      const real = fs.realpathSync(resolved);
+      const real = resolveLinks(resolved);
       return stripTrailingSeparators(real, api.sep, api.parse(real).root);
     }
     return resolved;

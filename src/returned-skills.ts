@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { insideSource, sameFolderSpelledPlainly } from "./paths.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import type { QuarantineEntry } from "./types.ts";
 
 type Item = Pick<fs.Dirent, "name" | "isDirectory" | "isFile" | "isSymbolicLink">;
@@ -16,19 +17,12 @@ export interface FolderView {
 }
 
 export const DISK: FolderView = {
-  real: (place) => fs.realpathSync(place),
+  real: resolveLinks,
   list: (place) => fs.readdirSync(place, { withFileTypes: true }),
   stat: (place) => fs.statSync(place),
   isLink: (place) => fs.lstatSync(place).isSymbolicLink(),
   textAt: (place) => place,
 };
-
-// Windows drops a name and the .. after it before it opens a path. Before Node 26.15 realpathSync does so on every system,
-// so there it finds a folder inside /dev/null, which is none, where a newer one fails.
-const SYSTEM_BY_SPELLING = process.platform === "win32";
-const NODE_BY_SPELLING = SYSTEM_BY_SPELLING || (() => {
-  try { fs.realpathSync("/dev/null/in/.."); return true; } catch { return false; }
-})();
 
 const failed = (code: string, words: string, place: string) => Object.assign(new Error(`${code}: ${words}, '${place}'`), { code });
 
@@ -43,7 +37,7 @@ export function returnPlace(entry: QuarantineEntry, root: string): string {
 
 // The disk as it will be once the skills in back are in place again, read without moving any. A folder can be in parts
 // until then: a skill switched on again stands where the folder it lies in is still missing.
-export function withSkillsBack(back: readonly QuarantineEntry[], root: string): FolderView & { opened(place: string): string } {
+export function withSkillsBack(back: readonly QuarantineEntry[], root: string): FolderView {
   // A link leads by the spelling it was made with, so each place counts under both.
   const returning = back.flatMap((entry) => [...new Set([returnPlace(entry, root), path.resolve(entry.originalPath)])]
     .map((place) => ({ place, link: entry.isSymlink ? entry.symlinkTarget! : undefined, from: path.resolve(entry.quarantinePath) })));
@@ -66,47 +60,42 @@ export function withSkillsBack(back: readonly QuarantineEntry[], root: string): 
     throw failed("ENOENT", "no such file or directory", place);
   };
   // Kept for the one scan this view serves: every look inside a folder asks for its parents again.
-  const stepped = new Map<string, string>();
-  const spelled = new Map<string, string>();
-  // Where a place leads. A link's target can step back (..) through another link: from the folder that one leads to, or
-  // bySpelling, where the two names cancel out unread.
-  const lead = (place: string, bySpelling: boolean, links = 0): string => {
-    const known = bySpelling ? spelled : stepped;
+  const known = new Map<string, string>();
+  // Where a place leads, as resolveLinks will find it. A link's target can step back (..) through another link: from the
+  // folder that one leads to, except on Windows, which drops both names unread before it opens a path.
+  const lead = (place: string, links = 0): string => {
     const before = known.get(place);
     if (before !== undefined) return before;
     let leads = place;
     if (path.dirname(place) !== place) {
-      const holds = lead(path.dirname(place), bySpelling, links);
+      const holds = lead(path.dirname(place), links);
       leads = path.join(holds, path.basename(place));
       const { link } = at(leads);
       // Links can lead in a circle, so no more are followed than Linux itself follows.
       if (link !== undefined && links === 40) throw failed("ELOOP", "too many symbolic links encountered", place);
-      if (link !== undefined && bySpelling) {
-        // realpathSync first makes sure that the link can be opened.
-        if (!SYSTEM_BY_SPELLING) lead(leads, false);
-        leads = lead(path.resolve(holds, link), bySpelling, links + 1);
+      if (link !== undefined && process.platform === "win32") {
+        leads = lead(path.resolve(holds, link), links + 1);
       } else if (link !== undefined) {
         leads = path.isAbsolute(link) ? path.parse(link).root : holds;
         // A separator at the end leaves an empty last step, which like any other needs a folder to start from.
         for (const step of link.split(path.sep)) {
           if (!stat(leads).isDirectory()) throw failed("ENOTDIR", "not a directory", place);
-          leads = step === ".." ? path.dirname(leads) : lead(path.join(leads, step), bySpelling, links + 1);
+          leads = step === ".." ? path.dirname(leads) : lead(path.join(leads, step), links + 1);
         }
       }
     }
     known.set(place, leads);
     return leads;
   };
-  const opened = (place: string): string => lead(path.resolve(place), SYSTEM_BY_SPELLING);
-  const stat = (real: string): Pick<fs.Stats, "isDirectory" | "isFile"> => {
-    const { now } = at(real);
+  const real = (place: string): string => lead(path.resolve(place));
+  const stat = (led: string): Pick<fs.Stats, "isDirectory" | "isFile"> => {
+    const { now } = at(led);
     return now === undefined ? { isDirectory: () => true, isFile: () => false } : fs.statSync(now);
   };
   return {
-    opened,
-    real: (place) => lead(path.resolve(place), NODE_BY_SPELLING),
+    real,
     list(place) {
-      const folder = opened(place);
+      const folder = real(place);
       const lists = parts(folder).flatMap((part): Item[][] => {
         try { return [fs.readdirSync(part, { withFileTypes: true })]; } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -122,8 +111,8 @@ export function withSkillsBack(back: readonly QuarantineEntry[], root: string): 
       for (const item of [...lists.flat(), ...made]) if (!listed.has(item.name)) listed.set(item.name, item);
       return [...listed.values()];
     },
-    stat: (place) => stat(opened(place)),
-    isLink: (place) => at(path.join(opened(path.dirname(path.resolve(place))), path.basename(place))).link !== undefined,
-    textAt: (place) => at(opened(place)).now ?? place,
+    stat: (place) => stat(real(place)),
+    isLink: (place) => at(path.join(real(path.dirname(path.resolve(place))), path.basename(place))).link !== undefined,
+    textAt: (place) => at(real(place)).now ?? place,
   };
 }

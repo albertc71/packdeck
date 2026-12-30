@@ -95,7 +95,7 @@ export function checkWriteRoute(file: string): void {
   }
 }
 
-type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring" | "unwritten"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; settingsAccess?: SettingsAccess; publishedNode?: string | null; backupNode?: string | null; backupParent?: string | null; backupOwners?: number[]; backupStage?: SettingsStage; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null; keep?: string[]; keepAt?: string; keepNode?: string | null }; disposing?: Partial<Record<"backup" | "discard", string>>; folderNode?: string | null; book?: FileJournal };
+type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring" | "unwritten"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; settingsAccess?: SettingsAccess; publishedNode?: string | null; backupNode?: string | null; backupParent?: string | null; backupOwners?: number[]; backupStage?: SettingsStage; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null; keep?: string[]; keepAt?: string; keepNode?: string | null }; disposing?: Partial<Record<"backup" | "discard", string>>; folderNode?: string | null; owner?: string; book?: FileJournal };
 
 const nodeId = (info: fs.BigIntStats) => info.ino === 0n ? null : `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 function node(file: string): string | null {
@@ -223,7 +223,7 @@ function backupOf(home: string, file: string): string {
 // between its two renames doesn't lose the original tree, including the identities in its ownership records.
 export const writeNode = node;
 
-export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: () => void; confirmStaging?: () => void; afterPark?: () => void; settingsAccess?: SettingsAccess; stage?: SettingsStage } = {}): void {
+export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: () => void; confirmStaging?: () => void; afterPark?: () => void; settingsAccess?: SettingsAccess; stage?: SettingsStage; owner?: string } = {}): void {
   refuseWaiting(file);
   if (options.stage && source !== undefined) assertSettingsStagePaths(options.stage, source, file);
   if (!current) {
@@ -321,6 +321,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     ...(options.returnSource ? { returnTo: source } : {}),
     ...(settingsAccess ? { settingsAccess, publishedNode, backupNode } : {}),
     ...(backupCopy ? { backupParent: backupCopy.parent, backupOwners: backupCopy.settings?.owners, backupStage: backupCopy.settings?.stage } : {}),
+    ...(options.owner ? { owner: options.owner } : {}),
     folderNode,
   };
   // Once the step can restore from this copy, only the step may dispose of it.
@@ -677,15 +678,38 @@ export function refuseWaiting(file: string): void {
   }
 }
 
-// The files a stopped set still has to put back in a folder that is gone or another one now.
-export function filesInLostFolders(home: string): string[] {
+export interface LostFolderStep {
+  file: string;
+  owner?: string;
+  book?: FileJournal;
+}
+
+// The steps a stopped set still has to put back in a folder that is gone or another one now.
+export function lostFolderSteps(home: string): LostFolderStep[] {
   try {
     home = fs.realpathSync.native(home);
-    return filesLeftWritten(home, (set, step) => stepAway(home, step, set.phase));
+    const byFile = new Map<string, LostFolderStep>();
+    for (const step of stepsLeftWritten(home, (set, item) => stepAway(home, item, set.phase))) {
+      const owner = typeof step.owner === "string" ? step.owner : undefined;
+      const book = step.book && typeof step.book === "object" && !Array.isArray(step.book) ? step.book : undefined;
+      const existing = byFile.get(step.file);
+      if (!existing) {
+        byFile.set(step.file, { file: step.file, ...(owner ? { owner } : {}), ...(book ? { book } : {}) });
+      } else {
+        if (!existing.owner && owner) existing.owner = owner;
+        if (!existing.book && book) existing.book = book;
+      }
+    }
+    return [...byFile.values()];
   } catch {
     // The next write reports a record that cannot be read.
     return [];
   }
+}
+
+// The files a stopped set still has to put back in a folder that is gone or another one now.
+export function filesInLostFolders(home: string): string[] {
+  return lostFolderSteps(home).map((step) => step.file);
 }
 
 // The folders where Packdeck still has to remove the recovery copies of a set that finished.
@@ -1475,8 +1499,11 @@ export function recoverPluginWrites(home: string): boolean {
   return rebuilt || more;
 }
 
+const stepsLeftWritten = (home: string, which: (set: Pending, step: Step) => boolean = () => true): Step[] =>
+  readWaiting(home).filter((set) => set.phase === "writing").flatMap((set) => set.steps.filter((step) => step && typeof step === "object" && step.phase !== "unwritten" && typeof step.file === "string" && which(set, step)));
+
 const filesLeftWritten = (home: string, which: (set: Pending, step: Step) => boolean = () => true): string[] =>
-  [...new Set(readWaiting(home).filter((set) => set.phase === "writing").flatMap((set) => set.steps.filter((step) => step.phase !== "unwritten" && which(set, step)).map((step) => step.file)))];
+  [...new Set(stepsLeftWritten(home, which).map((step) => step.file))];
 
 // Goes on with each set that waits for a folder, as far as its folders open again. Each goes through the pending record, so a stop
 // on the way is recovered like any other. A folder that still does not open changes nothing.

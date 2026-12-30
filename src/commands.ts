@@ -13,6 +13,7 @@ import type { LoadoutWarning } from "./loadout.ts";
 import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
 import { COMMANDS_RECORD, gateFrontMatter, packParts, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import { resolveLinks } from "./resolve-links.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import type {
@@ -40,7 +41,7 @@ function harnessReloadLine(harness: HarnessId): string | null {
 
 function safeRealPath(target: string): string | null {
   try {
-    return fs.realpathSync(target);
+    return resolveLinks(target);
   } catch {
     return null;
   }

@@ -16,6 +16,7 @@ import { antigravityRefusedEntries } from "./harness-state.ts";
 import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
 import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
+import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone } from "./skills.ts";
 import { loadPacks, loadProfiles, loadState } from "./store.ts";
 import { assignmentValue, tomlTableHeaders } from "./toml-edit.ts";
@@ -141,7 +142,7 @@ function normalizeKeyPath(target: string): string {
 
 function safeRealPath(target: string): string | null {
   try {
-    return fs.realpathSync(target);
+    return resolveLinks(target);
   } catch {
     return null;
   }
@@ -217,11 +218,13 @@ function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathRe
   const initial = matchRoot(resolvedTarget);
   if (!initial) return { status: "outside" };
 
+  let refusal: NodeJS.ErrnoException;
   try {
-    const real = fs.realpathSync(target);
+    const real = resolveLinks(target);
     return insideRoot(real, realList) ? { status: "inside", realPath: real } : { status: "outside" };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ELOOP") return { status: "gone" };
+    refusal = error as NodeJS.ErrnoException;
+    if (refusal.code === "ELOOP") return { status: "gone" };
   }
 
   let queue = initial.rel ? initial.rel.split(path.sep).filter(Boolean) : [];
@@ -244,7 +247,10 @@ function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathRe
         const err = error as NodeJS.ErrnoException;
         return isGone(err) || err.code === "ELOOP" ? { status: "gone" } : { status: "closed", folder: cur, error: err };
       }
-      const matched = matchRoot(path.resolve(cur, linkRaw));
+      const led = spellOut(cur, linkRaw);
+      // Nothing tells where a link leads once the system cannot step back on its way, only why the system does not open it.
+      if (stepsBack(led)) return isGone(refusal) ? { status: "gone" } : { status: "closed", folder: next, error: refusal };
+      const matched = matchRoot(led);
       if (!matched) return { status: "outside" };
       queue = [...(matched.rel ? matched.rel.split(path.sep).filter(Boolean) : []), ...queue];
       cur = matched.root.real;
@@ -355,7 +361,7 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
       const plugin = path.join(folder, entry.name);
       let target: string | undefined;
       try {
-        target = fs.realpathSync(plugin);
+        target = resolveLinks(plugin);
       } catch (error) {
         // A broken link cannot supply a plugin, unlike a directory we are not allowed to inspect.
         if (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP") continue;

@@ -471,7 +471,7 @@ test("a swap reads a link whose target steps back through another link or a file
     const link = path.join(skills, "a-link");
     fs.symlinkSync(target, link, "dir");
     let leadsTo: string | undefined;
-    try { leadsTo = fs.statSync(link).isDirectory() ? fs.realpathSync(link) : undefined; } catch { /* It leads nowhere. */ }
+    try { leadsTo = fs.statSync(link).isDirectory() ? fs.realpathSync.native(link) : undefined; } catch { /* It leads nowhere. */ }
     fs.unlinkSync(link);
     switchOff("deploy-checks", "kimi");
     fs.symlinkSync(target, link, "dir");
