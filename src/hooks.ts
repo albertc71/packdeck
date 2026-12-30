@@ -41,6 +41,7 @@ import {
   readGrokDisabledHooksState,
   homeWrittenOut,
   localScriptPlace,
+  qualifyPackHookWords,
   quotedShellWords,
   resolveLocalScriptBytesFromTokens,
   sameContent,
@@ -4631,9 +4632,22 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   // A file passed to a program is an argument, not a script identified by its bytes. The library row's
   // emitted command already quotes each word and includes the pack alias. Expand it in this copy only.
   const matchesEmitted = (row: HookRecord, copy: { folder: string; identity: CanonicalIdentity }) => {
-    if (!parts.has(row.id) || !row.command?.includes(ROOT_WORD)) return false;
-    const target = row.command.replaceAll(ROOT_WORD, () => copy.folder);
-    return sameContent(copy.identity, comparableHookIdentity(row.rawEvent ?? row.event, row.matcher, row.kind, target));
+    const part = parts.get(row.id);
+    if (!part?.launch || !row.command?.includes(ROOT_WORD)) return false;
+    const expand = (word: string) => word.replaceAll(ROOT_WORD, () => copy.folder);
+    const event = row.rawEvent ?? row.event, target = expand(row.command);
+    const words = comparableHookIdentity(event, row.matcher, row.kind, target).sha256;
+    if (copy.identity.sha256 === words) return true;
+    // A failed update can leave different script bytes at the same path. Matching words alone are not enough
+    // when the script itself receives a pack file: compare its approved bytes with the arguments as published.
+    if (copy.identity.asWritten !== words) return false;
+    const at = part.entryPoints.length ? 0 : 1;
+    const script = part.launch[at];
+    if (!script?.startsWith(`${ROOT_WORD}/`)) return false;
+    const bytes = part.support.get(script.slice(ROOT_WORD.length + 1));
+    if (!bytes) return false;
+    const argv = qualifyPackHookWords(part.launch.slice(at + 1), part.alias).map(expand);
+    return copy.identity.sha256 === comparableHookIdentity(event, row.matcher, row.kind, target, null, bytes, "", argv).sha256;
   };
   // Three agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
   // loads those hooks too. Codex and Antigravity lack some events, and there a pack's hook on one matches nothing, though

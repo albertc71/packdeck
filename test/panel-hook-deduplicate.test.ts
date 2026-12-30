@@ -13,7 +13,7 @@ import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stan
 import { scratchFolder } from "./scratch-folder.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 
-installStandIns("echo");
+installStandIns("echo", "node");
 
 // The Inspector's Deduplicate must remove at least one of this hook's duplicate loads. As the README explains,
 // regeneration can leave a hook out of a plugin, but never removes settings entries or merges separate profiles.
@@ -244,6 +244,52 @@ test("Deduplicate on an installed Codex hook needs agent commands and the copy P
   assert.equal(engine.hooks()[0].duplicateStatus.status, "unique");
 });
 
+// The README's Codex retry must stay available after a new approval even when the command text did not change.
+test("Deduplicate retries an owned Codex copy after a different script was approved at the same path", (t) => {
+  const root = scratchFolder(t, "pd-reapprove-");
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.codex, { recursive: true });
+  const refused: { agent?: string } = {};
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: agents(homes, refused, []) });
+  const pack = path.join(root, "guard");
+  const declared = (file: string) => ({ hooks: { Stop: [{ hooks: [{ type: "command", command: `node "${file}" --strict` }] }] } });
+  const original = "#!/usr/bin/env node\nconsole.log('checked')\n";
+  const replacement = "#!/usr/bin/env node\nconsole.log('reviewed')\n";
+  writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "guard", version: "1.0.0" });
+  writeJson(path.join(pack, "hooks/hooks.json"), declared("${CLAUDE_PLUGIN_ROOT}/check.mjs"));
+  fs.writeFileSync(path.join(pack, "check.mjs"), original);
+  const { id } = engine.add(pack);
+  const part = () => engine.hooks({ sourceKind: "library" })[0];
+  const first = part();
+  engine.allowPart(first.id, first.approvalHash!);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", id);
+  engine.on("Work");
+  const mine = path.join(root, "check.mjs");
+  fs.writeFileSync(mine, original);
+  writeJson(path.join(homes.codex, "hooks.json"), declared(mine));
+  const cache = path.join(homes.codex, "plugins/cache/packdeck/pd-work");
+  const installed = () => {
+    const parts = path.join(cache, fs.readdirSync(cache)[0], "parts");
+    return fs.readFileSync(path.join(parts, fs.readdirSync(parts)[0], "check.mjs"), "utf8");
+  };
+  fs.writeFileSync(path.join(first.pluginRoot!, "check.mjs"), replacement);
+  refused.agent = "codex";
+  const next = part();
+  engine.allowPart(next.id, next.approvalHash!);
+  delete refused.agent;
+  const panel = createPanelRequests(engine);
+  const own = () => panel["packdeck.snapshot"]().hooks.find((row) => row.rootId === "codex")!;
+  assert.equal(installed(), original);
+  const before = own();
+  assert.equal(before.duplicateStatus.status, "active-duplicate");
+  assert.equal(before.canDeduplicate, true, "retry replaces different bytes at the same plugin path");
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.equal(installed(), replacement);
+  assert.equal(fs.readFileSync(mine, "utf8"), original);
+  assert.equal(own().duplicateStatus.status, "unique");
+});
+
 // The Inspector can remove the stale install even when two settings entries or two other profiles will still match.
 test("Deduplicate retries the old Codex copy beside both settings and profile duplicates, leaving those pairs intact", (t) => {
   const root = scratchFolder(t, "packdeck-hook-pairs-");
@@ -326,20 +372,20 @@ test("Deduplicate follows whether the next plugin keeps an approved skill hook",
 });
 
 // The Inspector must recognize the same pack-file argument from the library and from settings naming its published path.
-test("Deduplicate follows a pack file passed to a program when Claude Code keeps or displaces its skill", (t) => {
+for (const program of ["echo", 'node "${CLAUDE_PLUGIN_ROOT}/run.mjs"']) test(`Deduplicate follows a pack file passed to a program when Claude Code keeps or displaces its skill (${program})`, (t) => {
   const root = scratchFolder(t, "pd-argument-");
-  const homes = defaultHomes(path.join(root, "First $& Last"));
+  const homes = defaultHomes(path.join(root, "First Last"));
   fs.mkdirSync(homes.claude, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   const pack = path.join(root, "release");
-  const group = (file: string, matcher?: string) => ({ matcher, hooks: [{ type: "command", command: `echo "${file}" "release check"` }] });
-  const file = "${CLAUDE_PLUGIN_ROOT}/check.mjs";
+  const group = (matcher?: string) => ({ matcher, hooks: [{ type: "command", command: `${program} "\${CLAUDE_PLUGIN_ROOT}/check.mjs" "release check"` }] });
   writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "release", version: "1.0.0" });
   fs.writeFileSync(path.join(pack, "check.mjs"), "#!/usr/bin/env node\nprocess.exit(0);\n");
-  writeJson(path.join(pack, "hooks/hooks.json"), { hooks: { PreToolUse: [group(file)] } });
+  if (program !== "echo") fs.writeFileSync(path.join(pack, "run.mjs"), "console.log(process.argv[2]);\n");
+  writeJson(path.join(pack, "hooks/hooks.json"), { hooks: { PreToolUse: [group()] } });
   const ship = path.join(pack, "skills/ship");
   fs.mkdirSync(ship, { recursive: true });
-  const hooks = { PreToolUse: [group(file, "*")] };
+  const hooks = { PreToolUse: [group("*")] };
   fs.writeFileSync(path.join(ship, "SKILL.md"), `---\nname: ship\ndescription: Ships a release.\nhooks: ${JSON.stringify(hooks)}\n---\nShip it.\n`);
   const { id } = engine.add(pack);
   for (const part of engine.hooks({ sourceKind: "library" })) engine.allowPart(part.id, part.approvalHash!);
@@ -355,10 +401,11 @@ test("Deduplicate follows a pack file passed to a program when Claude Code keeps
   fs.cpSync(ship, personal, { recursive: true });
   assert.deepEqual(rows(), [[ordinary, true], [skill, true]], "both pack rows can lose the skill start");
   fs.rmSync(personal, { recursive: true });
-  const parts = path.join(homes.packdeck, "generated/marketplace/plugins/pd-work/parts");
-  const [alias] = fs.readdirSync(parts);
-  const installed = path.join(parts, alias, "check.mjs");
-  edit(path.join(homes.claude, "settings.json"), (value) => { value.hooks = { PreToolUse: [group(installed)] }; });
+  // The agent expands only the root. Even on Windows the rest of the argument keeps the writer's forward slashes.
+  const plugin = path.join(homes.packdeck, "generated/marketplace/plugins/pd-work");
+  const emitted = readJson(path.join(plugin, "hooks/hooks.json")).hooks.PreToolUse[0].hooks[0].command;
+  const command = emitted.replaceAll("${CLAUDE_PLUGIN_ROOT}", () => plugin);
+  edit(path.join(homes.claude, "settings.json"), (value) => { value.hooks = { PreToolUse: [{ hooks: [{ type: "command", command }] }] }; });
   assert.deepEqual(rows(), [[ordinary, false], ["settings.json", false], [skill, false]], "all three starts are retained");
   fs.cpSync(ship, personal, { recursive: true });
   assert.deepEqual(rows(), [[ordinary, true], ["settings.json", true], [skill, true]], "only the plugin skill will lose a start");
