@@ -687,10 +687,11 @@ function antigravityLoadKey(folder: string): string {
 
 type ManifestStatus = "checked" | "rejected" | "unknown";
 
-// How an agent that loads the Agent Plugins format reads its mcp.json, checked with codex-cli 0.180.0 (mcp list) and
-// agy 1.6.4 (plugin validate): Codex ("exact") refuses a link, a missing $schema and any field besides mcpServers;
-// Antigravity ("lenient") accepts all three. Claude Code and Grok Build do not load the format.
-type AgentPluginMcpReading = "exact" | "lenient";
+type ManifestReading = {
+  manifest: Record<string, unknown> | null;
+  status?: ManifestStatus;
+  relativePath?: string;
+};
 
 function inspectCodexManifest(
   root: string,
@@ -773,7 +774,7 @@ function inspectManifestAt(
   warnings: string[],
   recordUnopened: UnopenedRecorder,
   order: readonly string[],
-): { manifest: Record<string, unknown> | null; status: ManifestStatus } {
+): ManifestReading {
   const antigravity = order === ANTIGRAVITY_MANIFEST_ORDER;
   // A later manifest can still supply display metadata, but an earlier one we skipped, or one Antigravity stops at, settles
   // whether the agent loads the plugin.
@@ -844,14 +845,14 @@ function inspectManifestAt(
       continue;
     }
     const bytes = safeReadBytes(candidate.file, realRoot, MAX_JSON_BYTES, warnings, candidate.rel);
-    if (!bytes) return { manifest: null, status: settled ?? "unknown" };
+    if (!bytes) return { manifest: null, status: settled ?? "unknown", relativePath: candidate.rel };
     const text = bytes.toString("utf8");
     let manifest = parseJsonRecord(antigravity ? antigravityJson(text) : text, warnings, candidate.rel);
     if (manifest && order === GROK_MANIFEST_ORDER && (!isUtf8(bytes) || !validGrokFields(text))) {
       warnings.push(`Invalid text or duplicate field in ${candidate.rel}`);
       manifest = null;
     }
-    return { manifest, status: settled ?? (manifest ? "checked" : "rejected") };
+    return { manifest, status: settled ?? (manifest ? "checked" : "rejected"), relativePath: candidate.rel };
   }
   return { manifest: null, status: settled ?? "checked" };
 }
@@ -860,13 +861,19 @@ function resolveManifestSubpath(
   root: string,
   rel: string,
   realRoot: string,
+  convention: "portable" | "native" = "portable",
 ): { status: "inside"; full: string; realPath: string } | { status: "outside" } | { status: "gone" } | { status: "closed"; folder: string; error: NodeJS.ErrnoException } | { status: "invalid" } {
-  const normalized = path.posix.normalize(rel.replaceAll("\\", "/"));
-  if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../") || path.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized)) {
+  const native = convention === "native";
+  const normalized = native ? path.normalize(rel) : path.posix.normalize(rel.replaceAll("\\", "/"));
+  if (path.isAbsolute(normalized) || ((!native || process.platform === "win32") && /^[A-Za-z]:/.test(normalized))) {
     return { status: "invalid" };
   }
-  const full = path.resolve(root, ...normalized.split("/"));
-  if (!insideRoot(full, [root])) return { status: "invalid" };
+  // Portable directory declarations can refer to the plugin root as "./", but never via a leading parent component.
+  if (!native && (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../"))) {
+    return { status: "invalid" };
+  }
+  const full = native ? path.resolve(root, normalized) : path.resolve(root, ...normalized.split("/"));
+  if ((native && full === path.resolve(root)) || !insideRoot(full, [root])) return { status: "invalid" };
   const resolved = resolveWithinPlugin(full, root, realRoot);
   return resolved.status === "inside" ? { status: "inside", full, realPath: resolved.realPath } : resolved;
 }
@@ -909,34 +916,39 @@ function claudeMods(installPath: string, realRoot: string, name: string): Native
   return pluginMods(folder, name).map((mod) => ({ ...mod, installPath }));
 }
 
+// Codex and Claude reject parent components before normalization, even if the resulting path would stay inside.
+function isDotRelativeMcpPath(value: string): boolean {
+  const relative = value.startsWith("./") ? value.slice(2) : "";
+  const windows = process.platform === "win32";
+  return relative !== "" && !path.isAbsolute(relative) && !(windows && /^[A-Za-z]:/.test(relative))
+    && !relative.split(windows ? /[\\/]/ : "/").includes("..");
+}
 function inspectPluginDirectory(
+  agent: NativePluginAgent,
   installPath: string,
   warnings: string[],
   // modsFor asks for the plugin's Claude Code mods, naming the plugin when its manifest does not.
   options: {
-    preloadedManifest?: Record<string, unknown> | null;
+    preloadedManifest?: ManifestReading;
     initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
-    manifestOrder?: readonly string[];
-    readManifest?: typeof inspectCodexManifest;
     modsFor?: string;
-    agentPluginMcp?: AgentPluginMcpReading;
   } = {},
-): { mods?: NativeMod[]; manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus } {
+): { mods?: NativeMod[]; manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus; grokConvention?: string | null } {
   const unseen = (problem: string) => (options.modsFor === undefined ? {} : { mods: [unseenCopy(options.modsFor, installPath, problem)] });
   const rootProbe = probeLstat(installPath);
   if (!rootProbe.ok) {
     if (rootProbe.gone) {
       warnings.push("Plugin folder is missing on disk");
-      return { manifest: options.preloadedManifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [] };
+      return { manifest: options.preloadedManifest?.manifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [] };
     }
     const code = errorCode(rootProbe.error);
     warnings.push(unopenedWarningText(".", rootProbe.error, installPath));
-    return { ...unseen(errorReason(rootProbe.error)), manifest: options.preloadedManifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [{ folder: ".", path: installPath, code }] };
+    return { ...unseen(errorReason(rootProbe.error)), manifest: options.preloadedManifest?.manifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [{ folder: ".", path: installPath, code }] };
   }
   const realRoot = safeRealPath(installPath);
   if (!realRoot) {
     warnings.push("Skipped plugin folder outside allowed boundary");
-    return { ...unseen("it cannot be followed to a folder"), manifest: options.preloadedManifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [] };
+    return { ...unseen("it cannot be followed to a folder"), manifest: options.preloadedManifest?.manifest ?? null, parts: EMPTY_PARTS(), unopenedFolders: [] };
   }
 
   const tracker = createUnopenedTracker(installPath, realRoot);
@@ -952,7 +964,7 @@ function inspectPluginDirectory(
     for (const item of finalized) warnings.push(item.warning);
     return {
       ...unseen(rootClosed ? errorReason(rootClosed) : "read error"),
-      manifest: options.preloadedManifest ?? null,
+      manifest: options.preloadedManifest?.manifest ?? null,
       parts: EMPTY_PARTS(),
       unopenedFolders: finalized.map(({ folder, path: at, code }) => ({ folder, path: at, code })),
       realRoot,
@@ -960,14 +972,16 @@ function inspectPluginDirectory(
     };
   }
 
-  const { manifest, status } = options.preloadedManifest !== undefined
-    ? { manifest: options.preloadedManifest, status: "checked" as const }
-    : options.readManifest
-      ? { manifest: options.readManifest(installPath, realRoot, warnings, tracker.record), status: undefined }
-      : inspectManifestAt(installPath, realRoot, warnings, tracker.record, options.manifestOrder ?? MANIFEST_ORDER);
+  const reading: ManifestReading = options.preloadedManifest ?? (agent === "codex"
+    ? { manifest: inspectCodexManifest(installPath, realRoot, warnings, tracker.record) }
+    : inspectManifestAt(installPath, realRoot, warnings, tracker.record,
+      agent === "antigravity" ? ANTIGRAVITY_MANIFEST_ORDER : agent === "grok" ? GROK_MANIFEST_ORDER : MANIFEST_ORDER));
+  const { manifest, status } = reading;
   const mods = options.modsFor === undefined ? [] : claudeMods(installPath, realRoot, options.modsFor);
   const declared = mods.filter((mod) => !mod.unknown).length;
-  const parts = inspectPluginParts(installPath, realRoot, manifest, warnings, tracker, declared, options.agentPluginMcp);
+  const grokConvention = agent === "grok" && !manifest && status === "checked"
+    ? grokConventionName(realRoot, path.basename(installPath)) : null;
+  const parts = inspectPluginParts(installPath, realRoot, agent, reading, warnings, tracker, declared, grokConvention);
 
   const finalized = tracker.finalize();
   for (const item of finalized) warnings.push(item.warning);
@@ -977,6 +991,7 @@ function inspectPluginDirectory(
     parts,
     realRoot,
     ...(status && { manifestStatus: status }),
+    grokConvention,
     unopenedFolders: finalized.map(({ folder, path: at, code }) => ({ folder, path: at, code })),
   };
 }
@@ -984,11 +999,12 @@ function inspectPluginDirectory(
 function inspectPluginParts(
   installPath: string,
   realRoot: string,
-  manifest: Record<string, unknown> | null,
+  agent: NativePluginAgent,
+  { manifest, status, relativePath }: ManifestReading,
   warnings: string[],
   tracker: ReturnType<typeof createUnopenedTracker>,
   declaredMods: number,
-  agentPluginMcp?: AgentPluginMcpReading,
+  grokConvention: string | null | undefined,
 ): NativePluginParts {
   const parts = EMPTY_PARTS();
   const readPluginJson = (file: string, rel: string, seen?: Set<string>): Record<string, unknown> | null => {
@@ -1205,44 +1221,67 @@ function inspectPluginParts(
   // Extract MCP server names ONLY — never env values, headers, args, commands, or URLs.
   const mcpNames = new Set<string>();
   const seenMcpFiles = new Set<string>();
-  for (const rel of [".mcp.json", "mcp_config.json", "codex-mcp.json"]) {
+  const readDefaultMcp = (rel: string) => {
     const file = path.join(installPath, rel);
-    if (!probeLstat(file).ok) continue;
-    const parsed = readPluginJson(file, rel, seenMcpFiles);
-    if (parsed) collectMcpNames(parsed, mcpNames);
-  }
-  const portableSchema = agentPluginMcp && manifest ? agentPluginMcpSchema(manifest) : null;
-  const portableFile = path.join(installPath, AGENT_PLUGIN_MCP_FILE);
-  const portableProbe = probeLstat(portableFile);
-  if (portableSchema && portableProbe.ok) {
-    const exact = agentPluginMcp === "exact";
-    // readPluginJson says nothing about a link with no file at its end, and an empty list would hide why.
-    const target = exact ? { status: "inside" as const, realPath: portableFile } : resolveWithinPlugin(portableFile, installPath, realRoot);
-    if (target.status === "gone" || (target.status === "inside" && !safeLstat(target.realPath)?.isFile())) {
-      warnings.push(`Skipped ${AGENT_PLUGIN_MCP_FILE}: it is not a regular file`);
-    } else {
-      const parsed = readPluginJson(portableFile, AGENT_PLUGIN_MCP_FILE, seenMcpFiles);
-      const fits = parsed && isRecord(parsed.mcpServers)
-        && (parsed.$schema === portableSchema || (!exact && parsed.$schema === undefined))
-        && (!exact || Object.keys(parsed).every((key) => key === "$schema" || key === "mcpServers"));
-      if (fits) collectMcpNames(parsed, mcpNames);
-      else if (parsed) warnings.push(`Skipped ${AGENT_PLUGIN_MCP_FILE}: it does not fit ${portableSchema}`);
-    }
-  }
-  if (manifest?.mcpServers) {
-    if (isRecord(manifest.mcpServers)) {
-      collectMcpNames(manifest.mcpServers, mcpNames);
-    } else if (typeof manifest.mcpServers === "string") {
-      const resolved = resolveManifestSubpath(installPath, manifest.mcpServers, realRoot);
+    if (probeLstat(file).ok) collectMcpNames(readPluginJson(file, rel, seenMcpFiles), mcpNames);
+  };
+  const readDeclaredMcp = (declaration: unknown) => {
+    if (isRecord(declaration)) {
+      collectMcpNames(declaration, mcpNames);
+    } else if (typeof declaration === "string") {
+      const resolved = resolveManifestSubpath(installPath, declaration, realRoot, "native");
       if (resolved.status === "closed") {
         tracker.record(resolved.folder, resolved.error);
       } else if (resolved.status === "inside") {
         const key = normalizeKeyPath(resolved.realPath);
-        if (!seenMcpFiles.has(key)) {
-          seenMcpFiles.add(key);
-          const parsed = safeReadJson(resolved.realPath, realRoot, warnings, manifest.mcpServers);
-          if (parsed) collectMcpNames(parsed, mcpNames);
-        }
+        if (seenMcpFiles.has(key)) return;
+        seenMcpFiles.add(key);
+        collectMcpNames(safeReadJson(resolved.realPath, realRoot, warnings, declaration), mcpNames);
+      }
+    }
+  };
+
+  const acceptedAntigravity = agent === "antigravity" && manifest !== null && status === "checked" && !antigravityManifestFault(manifest);
+  const portableSchema = manifest && (agent === "codex" || acceptedAntigravity) ? agentPluginMcpSchema(manifest) : null;
+  if (portableSchema) {
+    // agy validates the declared format even when its session feature flag would select the legacy one. Packdeck cannot
+    // see that flag, so follow the validator rather than combining files that do not load together.
+    const file = path.join(installPath, AGENT_PLUGIN_MCP_FILE);
+    if (probeLstat(file).ok) {
+      const exact = agent === "codex";
+      // Codex checks the link itself, whereas agy checks what it points to. A broken link needs a warning either way.
+      const target = exact ? { status: "inside" as const, realPath: file } : resolveWithinPlugin(file, installPath, realRoot);
+      if (target.status === "gone" || (target.status === "inside" && !safeLstat(target.realPath)?.isFile())) {
+        warnings.push(`Skipped ${AGENT_PLUGIN_MCP_FILE}: it is not a regular file`);
+      } else {
+        const parsed = readPluginJson(file, AGENT_PLUGIN_MCP_FILE);
+        const fits = parsed && isRecord(parsed.mcpServers)
+          && (parsed.$schema === portableSchema || (!exact && parsed.$schema === undefined))
+          && (!exact || Object.keys(parsed).every((key) => key === "$schema" || key === "mcpServers"));
+        if (fits) collectMcpNames(parsed, mcpNames);
+        else if (parsed) warnings.push(`Skipped ${AGENT_PLUGIN_MCP_FILE}: it does not fit ${portableSchema}`);
+      }
+    }
+  } else if (acceptedAntigravity) {
+    readDefaultMcp("mcp_config.json");
+  } else if (agent === "codex" && manifest) {
+    // An invalid legacy declaration falls back to .mcp.json; a valid path overrides it even if the file is missing.
+    const declared = manifest.mcpServers;
+    if (isRecord(declared) || (typeof declared === "string" && isDotRelativeMcpPath(declared))) readDeclaredMcp(declared);
+    else readDefaultMcp(".mcp.json");
+  } else if (agent === "grok" && status === "checked" && (manifest ? validGrokManifest(manifest) : grokConvention)) {
+    // Grok replaces the default for a path, but merges it with inline servers.
+    if (typeof manifest?.mcpServers !== "string") readDefaultMcp(".mcp.json");
+    readDeclaredMcp(manifest?.mcpServers);
+  } else if (agent === "claude") {
+    if (status !== "rejected" || relativePath !== ".claude-plugin/plugin.json") readDefaultMcp(".mcp.json");
+    // A root plugin.json can supply display metadata, but Claude only loads declarations from its own manifest.
+    if (relativePath !== "plugin.json") {
+      const declared = manifest?.mcpServers;
+      for (const entry of Array.isArray(declared) ? declared : [declared]) {
+        // Bundles and URLs aren't local JSON declarations and may require execution or a download to inspect.
+        if (typeof entry !== "string" || (entry.endsWith(".json") && isDotRelativeMcpPath(entry)
+          && (process.platform === "win32" || !entry.includes("\\")))) readDeclaredMcp(entry);
       }
     }
   }
@@ -1471,16 +1510,20 @@ function scanClaudePlugins(
     const folderReal = safeRealPath(folder);
     if (!folderReal) continue;
     const warnings: string[] = [];
-    let manifest: Record<string, unknown> | null = null;
+    const reading: ManifestReading = { manifest: null, status: "unknown", relativePath: ".claude-plugin/plugin.json" };
     const initialUnopened: Array<{ folder: string; error: NodeJS.ErrnoException }> = [];
     if (manifestProbe.ok) {
       const fileResolved = resolveWithinPlugin(manifestFile, folder, folderReal);
-      if (fileResolved.status === "inside") {
-        manifest = safeReadJson(manifestFile, folderReal, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
-      } else if (fileResolved.status === "closed") {
+      if (fileResolved.status === "closed") {
         initialUnopened.push({ folder: fileResolved.folder, error: fileResolved.error });
-      } else if (fileResolved.status === "outside") {
-        manifest = safeReadJson(manifestFile, skillsDir, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
+      } else if (fileResolved.status === "inside" || fileResolved.status === "outside") {
+        const label = `skills/${entry.name}/${reading.relativePath}`;
+        const boundary = fileResolved.status === "inside" ? folderReal : skillsDir;
+        const text = safeReadText(manifestFile, boundary, MAX_JSON_BYTES, warnings, label);
+        if (text !== null) {
+          reading.manifest = parseJsonRecord(text, warnings, label);
+          reading.status = reading.manifest ? "checked" : "rejected";
+        }
       }
     } else {
       const dirResolved = resolveWithinPlugin(manifestDir, folder, folderReal);
@@ -1492,6 +1535,7 @@ function scanClaudePlugins(
         continue;
       }
     }
+    const { manifest } = reading;
     const manifestName = typeof manifest?.name === "string" ? manifest.name.trim() : "";
     const pluginId = `${manifestName || entry.name}@skills-dir`;
     if (catalogEntries.has(pluginId)) continue;
@@ -1509,7 +1553,7 @@ function scanClaudePlugins(
       state = "unknown";
       stateDetail = "Unrecognized enabledPlugins value";
     }
-    const inspected = inspectPluginDirectory(folder, warnings, { preloadedManifest: manifest, initialUnopened, modsFor: entry.name });
+    const inspected = inspectPluginDirectory("claude", folder, warnings, { preloadedManifest: reading, initialUnopened, modsFor: entry.name });
     if (isSkill && !inspected.mods) continue;
     remainingIds.delete(pluginId);
     results.push({
@@ -1559,7 +1603,7 @@ function scanClaudePlugins(
         warnings.push(unopenedWarningText(".", resolvedInstall.error, installPath));
         mods.push(unseenCopy(name, installPath, errorReason(resolvedInstall.error)));
       } else {
-        const inspected = inspectPluginDirectory(installPath, warnings, { modsFor: name });
+        const inspected = inspectPluginDirectory("claude", installPath, warnings, { modsFor: name });
         manifest = inspected.manifest;
         parts = inspected.parts;
         unopenedFolders = inspected.unopenedFolders;
@@ -1733,9 +1777,7 @@ function scanCodexPlugins(
     const installationUnknown = !cached && (folders.blocked.has(pluginsDir) || folders.blocked.has(cacheDir)
       || (marketplace && folders.blocked.has(path.join(cacheDir, marketplace))));
     if (cached) {
-      const inspected = inspectPluginDirectory(cached.installPath, warnings, {
-        readManifest: inspectCodexManifest,
-        agentPluginMcp: "exact",
+      const inspected = inspectPluginDirectory("codex", cached.installPath, warnings, {
         ...(cached.versionsError ? { initialUnopened: [{ folder: cached.installPath, error: cached.versionsError }] } : {}),
       });
       manifest = inspected.manifest;
@@ -1932,13 +1974,13 @@ function scanGrokPlugins(
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Could not check the plugin folder";
     if (folder) {
-      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: GROK_MANIFEST_ORDER });
+      const inspected = inspectPluginDirectory("grok", folder, warnings);
       ({ manifest, parts, unopenedFolders } = inspected);
       // collect_plugin reserves the canonical path before validating the manifest or resolving name conflicts.
       const root = inspected.realRoot;
       const duplicate = root && roots.has(root);
       if (root) roots.add(root);
-      const convention = root && !manifest && inspected.manifestStatus === "checked" ? grokConventionName(root, pluginId) : null;
+      const convention = inspected.grokConvention;
       const uncertain = !root || inspected.manifestStatus === "unknown" || convention === undefined;
       if (pluginId.startsWith(".") && !manifest && !convention && !uncertain && !warnings.length) continue;
       name = safeString(manifest?.name, 100) ?? convention ?? pluginId;
@@ -2044,7 +2086,7 @@ function scanAntigravityPlugins(
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
     let manifestStatus: ManifestStatus | undefined;
     if (folder) {
-      const inspected = inspectPluginDirectory(folder, warnings, { manifestOrder: ANTIGRAVITY_MANIFEST_ORDER, agentPluginMcp: "lenient" });
+      const inspected = inspectPluginDirectory("antigravity", folder, warnings);
       manifest = inspected.manifest;
       manifestStatus = inspected.manifestStatus;
       parts = inspected.parts;
