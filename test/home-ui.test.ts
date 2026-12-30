@@ -886,7 +886,7 @@ test("the Restore window summarizes leftovers once per folder and keeps full det
   button("Restore agent settings").click();
   await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
   restoreButton(doc)!.click();
-  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('[data-testid="restore-leftovers"]'));
+  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-testid="restore-leftovers"]'));
 
   const dialog = doc.querySelector('[role="dialog"]')!;
   const body = dialog.querySelector('[data-testid="sheet-body"]')!;
@@ -936,7 +936,7 @@ test("the Restore window stays open with the short summary when Restore complete
   button("Restore agent settings").click();
   await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
   restoreButton(doc)!.click();
-  await waitForDom(doc, "leftover summary appears on normal return", () => doc.querySelector('[data-testid="restore-leftovers"]'));
+  await waitForDom(doc, "leftover summary appears on normal return", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-testid="restore-leftovers"]'));
 
   const dialog = doc.querySelector('[role="dialog"]')!;
   assert.equal(dialog.querySelector("h2")?.textContent, "Restore agent settings?");
@@ -963,7 +963,7 @@ test("the Restore window never advises removing an unverified folder inside Clau
   button("Restore agent settings").click();
   await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
   restoreButton(doc)!.click();
-  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('[data-testid="restore-leftovers"]'));
+  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-testid="restore-leftovers"]'));
 
   const rows = [...doc.querySelectorAll('[data-testid="restore-leftover-folders"] [data-leftover-path]')].map((li) => ({
     summary: li.querySelector("span")?.textContent ?? "",
