@@ -3337,23 +3337,67 @@ interface LoadedPlugin {
   installedInCodex: boolean;
 }
 
+function probeAntigravityEntry(
+  target: string,
+  kind: "dir" | "file",
+  reportAt: string,
+  warnings?: DedupeWarning[],
+): boolean {
+  try {
+    const stat = fs.statSync(target);
+    return kind === "dir" ? stat.isDirectory() : stat.isFile();
+  } catch (error) {
+    if (!isGone(error)) {
+      pushWarningOnce(warnings, {
+        code: "unreadable-path",
+        harness: "antigravity",
+        path: reportAt,
+        message: `${reportAt} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})`,
+      });
+    }
+    return false;
+  }
+}
+
 // The copies Antigravity holds under a name no profile has now. Another plugin's name can start with pd- too, so one of
 // three things must tie the copy to Packdeck. Its own list of parts is often the only one left: removing a pack takes the
 // generated plugin away, and a copy the person installed has no record.
-function formerAntigravityCopies(home: string, homes: Homes, current: ReadonlySet<string>, recorded: readonly string[], warnings?: DedupeWarning[]): { slug: string; folder: string }[] {
-  const root = path.join(homes.gemini, "plugins");
+export function formerAntigravityCopies(
+  home: string,
+  gemini: string,
+  current: ReadonlySet<string>,
+  recorded: readonly string[],
+  warnings?: DedupeWarning[],
+): { slug: string; folder: string }[] {
+  const root = path.join(gemini, "plugins");
   const generated = path.join(home, "generated", "marketplace", "plugins");
   try {
     // The record names each copy by where its folder really is, so a home reached through a link is resolved first.
     const place = fs.realpathSync.native(root);
+    const slugs = fs.readdirSync(root).filter((slug) => isPluginSlug(slug) && !current.has(slug)).sort();
+    // A folder without search permission can still be listed while nothing inside it can be opened.
+    const closed = closedBy(root);
+    if (closed) {
+      if (!closedBy(gemini)) {
+        pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: root, message: `${root} could not be listed (${closed.code ?? "error"})` });
+      }
+      return [];
+    }
     const known = new Set(recorded.map(normalizePath));
-    return fs.readdirSync(root).filter((slug) => isPluginSlug(slug) && !current.has(slug)).sort()
-      .map((slug) => ({ slug, folder: path.join(root, slug) }))
-      .filter(({ slug, folder }) => fs.existsSync(path.join(folder, "hooks.json")) &&
-        (known.has(normalizePath(path.join(place, slug))) || fs.existsSync(path.join(generated, slug)) || fs.existsSync(path.join(folder, PARTS_RECORD))));
+    const found: { slug: string; folder: string }[] = [];
+    for (const slug of slugs) {
+      const folder = path.join(root, slug);
+      if (!probeAntigravityEntry(folder, "dir", folder, warnings)) continue;
+      if (!probeAntigravityEntry(path.join(folder, "hooks.json"), "file", folder, warnings)) continue;
+      const tied = known.has(normalizePath(path.join(place, slug)))
+        || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings)
+        || probeAntigravityEntry(path.join(folder, PARTS_RECORD), "file", folder, warnings);
+      if (tied) found.push({ slug, folder });
+    }
+    return found;
   } catch (error) {
     // Whoever shows a closed Antigravity home names that folder itself.
-    if (!isGone(error) && !closedBy(homes.gemini)) {
+    if (!isGone(error) && !closedBy(gemini)) {
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: root, message: `${root} could not be listed (${(error as NodeJS.ErrnoException).code ?? "error"})` });
     }
     return [];
@@ -3400,7 +3444,7 @@ export function loadedPlugins(
     }));
   if (!homes.inactiveAgents?.includes("antigravity")) {
     const current = new Set(profiles.map(({ name }) => pluginSlug(name)));
-    for (const { slug, folder } of formerAntigravityCopies(home, homes, current, Object.keys(state.antigravityCopies ?? {}), warnings)) {
+    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, Object.keys(state.antigravityCopies ?? {}), warnings)) {
       if (places.antigravity.loads(slug, false)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
     }
   }

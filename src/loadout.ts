@@ -5,7 +5,7 @@ import { scanAgents } from "./agents.ts";
 import { antigravitySwitchPreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords } from "./dedupe.ts";
+import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
@@ -14,11 +14,11 @@ import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
 import { antigravityGroupHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
-import { packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
+import { insideSource, packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, commandSkill, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
-import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
+import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, loadState, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
-import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
+import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, StateFile } from "./types.ts";
 
 export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
 export type LoadoutScope = "workspace" | "installed" | "profile" | "policy";
@@ -903,13 +903,35 @@ function antigravityJson(file: string, warnings: LoadoutWarning[]): Record<strin
   return null;
 }
 
-// The installed copy can outlive a switch or contain different hooks. Read it once outside profile projections,
-// even for a profile that is off, and never substitute the generated file or its list of part ids.
+// The installed copy can outlive a switch, rename or deletion, or hold different hooks. Read it once outside profile
+// projections, even for an off, renamed or deleted profile, and never substitute the generated file or its part ids.
 function antigravityCopies(home: string, gemini: string, packs: PackRecord[], profiles: Profile[], reloadStatus: string, warnings: LoadoutWarning[], homeReader: HomeReader | null) {
+  let state: StateFile | null = null;
+  try {
+    state = loadState(home);
+  } catch (error) {
+    warnings.push({
+      path: path.join(home, "state.json"),
+      scope: "library",
+      message: `Could not read state.json: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
+  const current = new Set(profiles.map((profile) => pluginSlug(profile.name)));
+  const copyWarnings: DedupeWarning[] = [];
+  const former = formerAntigravityCopies(home, gemini, current, Object.keys(state?.antigravityCopies ?? {}), copyWarnings);
+  for (const warning of copyWarnings) {
+    const scope: LoadoutWarning["scope"] = warning.path && insideSource(warning.path, home) ? "library" : "user";
+    // Loadout prints warning.path before warning.message, so drop the repeated path prefix from dedupe warnings.
+    const raw = warning.path && warning.message.startsWith(`${warning.path} `)
+      ? warning.message.slice(warning.path.length + 1)
+      : warning.message;
+    const message = raw ? raw[0].toUpperCase() + raw.slice(1) : raw;
+    warnings.push({ ...(warning.path ? { path: warning.path } : {}), scope, message });
+  }
   const hooks: { slug: string; enabled: boolean; entry: RawLoadoutEntry }[] = [];
   const configFile = path.join(gemini, "config.json");
   let plugins: Record<string, unknown> | undefined;
-  for (const slug of new Set(profiles.map((profile) => pluginSlug(profile.name)))) {
+  for (const slug of [...current, ...former.map(({ slug }) => slug)]) {
     const relative = `plugins/${slug}/hooks.json`;
     const file = path.join(gemini, relative);
     const groups = antigravityJson(file, warnings);
@@ -950,9 +972,9 @@ function antigravityCopies(home: string, gemini: string, packs: PackRecord[], pr
     }
   }
   if (!plugins || !hooks.length) return () => [];
-  const preview = antigravitySwitchPreview(home, gemini, packs, plugins, new Set(hooks.map((hook) => hook.slug)));
+  const preview = state ? antigravitySwitchPreview(home, gemini, packs, plugins, new Set(hooks.map((hook) => hook.slug))) : null;
   return (flipped?: Profile[]): RawLoadoutEntry[] => {
-    const desired = flipped && preview(flipped);
+    const desired = flipped && preview?.(flipped);
     return hooks.map(({ slug, enabled, entry }) => (desired?.get(slug) ?? enabled) ? entry : {
       ...entry, eligible: false, ineligibleResolution: "disabled", statusDetail: "Plugin disabled in config.json",
     });
