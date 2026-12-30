@@ -916,12 +916,14 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         if (unread.length === 0) console.log("No slash commands found.");
       } else {
         for (const item of list) {
-          const tags = [
-            item.quarantined ? "quarantined" : "on",
-            ...(item.duplicateStatus.status !== "unique" ? [item.duplicateStatus.status] : []),
-            ...(item.skillCollision ? [`collides:${item.skillCollision.skillName}`] : []),
-          ].join(",");
-          console.log(`${item.id}  ${item.slashName}  [${tags}]  ${item.harnesses.join(",")}`);
+          const duplicate = item.duplicateStatus;
+          const tags = [item.sourceKind === "library" ? "pack" : item.quarantined ? "quarantined" : "on"];
+          if (item.activeHarnesses?.length) tags.push(`profile:${item.activeHarnesses.join("+")}`);
+          if (item.states.some((s) => s.detail?.includes("Publication status unverified"))) tags.push("unverified");
+          if (duplicate.status === "active-duplicate") tags.push(`active-duplicate:${duplicate.harnesses?.join("+")}`);
+          else if (duplicate.status !== "unique") tags.push(duplicate.status === "shadowed" ? "same-name" : duplicate.status);
+          if (item.skillCollision) tags.push(`collides:${item.skillCollision.skillName}`);
+          console.log(`${item.id}  ${item.slashName}  [${tags.join(",")}]  ${item.harnesses.join(",")}`);
         }
       }
       printUnreadPackFiles(unread, "command");

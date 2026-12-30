@@ -9,7 +9,7 @@ import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts"
 import { buildApplyDedupePlan, cannotCheckPlugins, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
@@ -1560,13 +1560,14 @@ export function profileSettingsFiles(homes: Homes): SettingsDestination[] {
 }
 
 // Edits settings in memory only: texts keeps each file's text under its place, and read gives it to whoever asks next.
-function draftSettings(options: ApplyOptions, texts = new Map<string, string>()): { read: SettingsReader; edit: EditAgentSettings } {
-  const read: SettingsReader = (file) => texts.get(bookKey(file)) ?? readIf(file);
+function draftSettings(options: ApplyOptions, texts = new Map<string, string>(), readSettings: SettingsReader = readIf): { read: SettingsReader; edit: EditAgentSettings } {
+  const read: SettingsReader = (file) => texts.get(bookKey(file)) ?? readSettings(file);
   return {
     read,
     edit: (file, mutate) => {
       const place = settingsPlace(file, options.allowRoots);
-      texts.set(bookKey(place), settingsEdit(file, () => mutate(read(place), place)));
+      // readSettings can know a file by its home's own spelling, which a linked home does not share with its place.
+      texts.set(bookKey(place), settingsEdit(file, () => mutate(read(file), place)));
       return place;
     },
   };
@@ -1574,8 +1575,8 @@ function draftSettings(options: ApplyOptions, texts = new Map<string, string>())
 
 // The agents' settings with these skill switches in them, made by the code that writes them, with nothing written. It is
 // given no profile or published plugin, whose settings do not change which skills an agent loads from its own folders.
-function settingsAfterSwitches(home: string, options: ApplyOptions, state: StateFile, packs: PackRecord[], switches: SkillSwitch[], grokMode: GrokDedupeMode, texts = new Map<string, string>()): SettingsReader {
-  const { read, edit } = draftSettings(options, texts);
+function settingsAfterSwitches(home: string, options: ApplyOptions, state: StateFile, packs: PackRecord[], switches: SkillSwitch[], grokMode: GrokDedupeMode, texts = new Map<string, string>(), readSettings?: SettingsReader): SettingsReader {
+  const { read, edit } = draftSettings(options, texts, readSettings);
   const draft: EditAgentSettings = (file, mutate) => {
     try { return edit(file, mutate); }
     // The write that follows meets the same text with the same edit, so it refuses the file and puts the plugins back.
@@ -1964,6 +1965,10 @@ function unreadReason(failed: Map<string, unknown>, off = ""): string {
 }
 function unreadSkillFilesWhat(skill: SkillRecord, count: number): string {
   return `${count === 1 ? "a file" : `${count} files`} of the skill ${skill.name}`;
+}
+
+export function publishedCommandName(subRel: string): string {
+  return `${subRel.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
 }
 
 // One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
@@ -2582,7 +2587,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       }
       const subRel = member.relativePath.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
       const cmdName = subRel.replace(/\.md$/i, "");
-      const partName = `${subRel.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
+      const partName = publishedCommandName(subRel);
       const bytes = textFor(null, null, rawBytes, `the command ${cmdName}`, member.packId, false, off);
       if (!bytes) continue;
       if (taken.command.has(partName.toLowerCase())) {
@@ -3362,6 +3367,53 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     fs.closeSync(held.handle);
   }
   return notices;
+}
+
+// A command and its Codex translation can survive independently. Match just the requested files to the
+// publication, rather than losing both agents when the other one's file has changed.
+export function publishedPluginReader(home: string, slug: string) {
+  const folder = path.join(home, "generated", "marketplace", "plugins", slug);
+  const check = plainUnder(home);
+  const record = loadPublished(home, slug, check);
+  const stat = routeLeaf(folder, home);
+  if (!record || !stat || !sameInstance(record.instance, stat)) throw new PackdeckError(`Cannot verify the published plugin ${slug}`);
+  return (file: string): Buffer | undefined => {
+    const versions = record.files.get(file);
+    if (!versions) return undefined;
+    const [wrote] = versions;
+    if (versions.length !== 1 || !isWrote(wrote) || wrote.len > SOURCE_LIMITS.bytes) throw new PackdeckError(`Cannot verify ${file} in ${slug}`);
+    return readChecked(path.join(folder, file), wrote, check);
+  };
+}
+
+export type ProfileFilePreview = { files: Map<string, Buffer>; enabled: (agent: "claude" | "codex" | "grok") => boolean };
+
+// Use the publisher's name claims, command selection and skill exclusions for a switch preview, without publishing it.
+export function profileFilePreview(home: string, homes: Homes, profiles: Profile[], packs: PackRecord[], approvals: Approval[], inventory: Inventory, switches: SkillSwitch[], readSettings?: SettingsReader) {
+  const settings = loadSettings(home);
+  const mode = settings.grokDedupeMode ?? "smart-omission";
+  const options = { homes: withoutBlockedHomes(homes), allowRoots: entityAllowRoots(homes) };
+  const state = loadState(home);
+  const next = settingsAfterSwitches(home, options, state, packs, switches, mode, undefined, readSettings);
+  const { bySlug, claudePdSlugs } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, mode, next);
+  const takeovers = discoverTakeovers(options.homes, packs, readSettings);
+  // Grok decides each on slug independently. Audit existing folders once, not once per candidate switch.
+  const grok = !options.homes.inactiveAgents?.includes("grok") && isFolder(homes.grok)
+    ? draftGrokEnabled(options, state, profiles.map((p) => ({ ...p, on: true })), claudePdSlugs)
+    : new Map<string, boolean>();
+  return (profile: Profile): ProfileFilePreview => {
+    const files = new Map<string, Buffer>();
+    const slug = pluginSlug(profile.name);
+    const on = { ...profile, on: true };
+    const switched = profiles.map((p) => p.name === profile.name ? on : p);
+    writeProfilePlugin(home, on, packs, approvals, inventory, files, undefined, undefined, home, undefined, switches, undefined, bySlug.get(slug), undefined, homes, options.allowRoots);
+    const enabled: ProfileFilePreview["enabled"] = (agent) => {
+      if (options.homes.inactiveAgents?.includes(agent)) return false;
+      if (agent === "grok") return grok.get(slug) === true;
+      return desiredPlugins(agent, switched, takeovers, settings.singleSkillSwitch === "on").get(`${slug}@packdeck`) === true;
+    };
+    return { files, enabled };
+  };
 }
 
 // A file's bytes, read only as the very file the record lists and only when they are what it says. The bytes returned are
@@ -5081,7 +5133,7 @@ function dropGrokAside(state: StateFile, folder: string, aside: string, custody:
   recordGrok(state, aside, null);
   return ours ? null : `Packdeck left ${aside}: it is no longer the earlier copy it set aside`;
 }
-const sameCustody = (a: Custody | null, b: Custody | null): boolean => a !== null && b !== null && a.identity === b.identity && a.hash === b.hash;
+export const sameCustody = (a: Custody | null, b: Custody | null): boolean => a !== null && b !== null && a.identity === b.identity && a.hash === b.hash;
 
 function pathExists(target: string): boolean {
   try {

@@ -621,6 +621,83 @@ test("a rejected Claude manifest contributes no MCP servers in either installed 
     warnings.some((warning) => warning.startsWith("Invalid JSON in "))]])), expected);
 });
 
+// agy 1.6.6 accepts the same comments and trailing commas in both server files, while limiting a leading BOM to mcp_config.json.
+test("only the two Antigravity server files accept loose JSON, with a BOM limited to mcp_config.json", (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const schema = "https://agent-plugins.org/schemas/1.0.0/";
+  const name = 'docs /* kept */ // ,} "quoted"';
+  const server = `${JSON.stringify(name)}:{"command":"node","args":[${JSON.stringify(SECRET)},]}`;
+  const entry = server.replace(",]", "]");
+  const fields = `"$schema":"${schema}mcp.schema.json","mcpServers":{${entry}}`;
+  const json = `{${fields}}`;
+  const variants = [
+    ["strict", json, "strict"],
+    ["comments", `/* before */ { // servers\r\n${fields} /* after */ }`, "loose"],
+    ["nested-block-comment", `/* a /* b */ {${fields}}`, "loose"],
+    ["trailing-comma", `{${fields},}`, "loose"],
+    ["nested-commas", `{"$schema":"${schema}mcp.schema.json","mcpServers":{${server}, /* after comma */ },}`, "loose"],
+    ["bom", `\uFEFF${json}`, "bom"],
+    ["bom-comment", `\uFEFF/* before */ ${json}`, "bom"],
+    ["misplaced-bom", ` \uFEFF${json}`, "reject"],
+    ["comment-bom", `/* before */\uFEFF${json}`, "reject"],
+    ["double-bom", `\uFEFF\uFEFF${json}`, "reject"],
+    ["extra-comma", `{${fields},,}`, "reject"],
+    ["no-value", '{"mcpServers":{,}}', "reject"],
+    ["unclosed-block", `${json} /* not closed`, "reject"],
+    ["slash-star-slash", `${json} /*/`, "reject"],
+    ["unclosed-line", `${json} // no newline`, "reject"],
+    ["lone-cr", `// note\r${json}`, "reject"],
+    ["closed-line", `${json} // ends\n`, "loose"],
+    ["split-token", `{${fields},"note":tr/* comment */ue}`, "reject"],
+  ] as const;
+  const locations = [
+    ["antigravity", "mcp_config.json", false, ["strict", "loose", "bom"]],
+    ["antigravity", "mcp.json", true, ["strict", "loose"]],
+    ["codex", "mcp.json", true, ["strict"]],
+    ["claude", ".mcp.json", false, ["strict"]],
+    ["grok", ".mcp.json", false, ["strict"]],
+  ] as const;
+  const installed: Record<string, unknown> = {};
+  const cases = locations.flatMap(([agent, file, portable, modes], index) => variants.map(([variant, text, mode]) => {
+    const plugin = `${index}-${variant}`;
+    const folder = agent === "antigravity"
+      ? path.join(homes.gemini, "plugins", plugin)
+      : agent === "grok"
+        ? path.join(homes.grok, "plugins", plugin)
+        : path.join(homes[agent], "plugins", "cache", "tools", plugin, "1.0.0");
+    // Use legacy manifests for native server files and portable ones for mcp.json so each agent selects the file under test.
+    const manifestPath = agent === "claude" ? path.join(folder, ".claude-plugin", "plugin.json") : path.join(folder, "plugin.json");
+    writeJson(manifestPath, {
+      ...(portable ? { $schema: `${schema}plugin.schema.json` } : {}),
+      name: plugin,
+      version: "1.0.0",
+    });
+    writeText(path.join(folder, file), text);
+    const pluginId = agent === "codex" || agent === "claude" ? `${plugin}@tools` : plugin;
+    if (agent === "claude") installed[pluginId] = [{ scope: "user", installPath: folder, version: "1.0.0" }];
+    return { id: `${agent}:${pluginId}`, file, accepted: modes.some((allowed) => mode === allowed) };
+  }));
+  const nullPlugin = path.join(homes.gemini, "plugins", "null-config");
+  writeJson(path.join(nullPlugin, "plugin.json"), { name: "null-config", version: "1.0.0" });
+  writeText(path.join(nullPlugin, "mcp_config.json"), "/* empty */ null");
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), { version: 2, plugins: installed });
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.equal(JSON.stringify(report).includes(SECRET), false);
+  const byId = new Map(report.plugins.map((plugin) => [plugin.id, plugin]));
+  assert.equal(byId.size, cases.length + 1);
+  for (const { id, file, accepted } of cases) {
+    const plugin = byId.get(id);
+    assert.ok(plugin, id);
+    assert.deepEqual(plugin.parts.mcpServers, accepted ? [name] : [], id);
+    assert.deepEqual(plugin.warnings, accepted ? [] : [`Invalid JSON in ${file}`], id);
+  }
+  const emptyConfig = byId.get("antigravity:null-config");
+  assert.ok(emptyConfig);
+  assert.deepEqual(emptyConfig.parts.mcpServers, []);
+  assert.deepEqual(emptyConfig.warnings, []);
+});
+
 test("Codex manifest lookup handles symlinks, non-dir manifest parents, empty manifest dirs, closed dirs, and direct cursor layout", (t) => {
   const root = makeTemp(t);
   const homes = defaultHomes(root);

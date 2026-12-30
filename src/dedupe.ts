@@ -3164,11 +3164,15 @@ export function verifyGrokInspect(
 // Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text. unopenedPlugin hears of the plugin's folder there
 // when Packdeck cannot look inside it, but not of a closed folder above it, which is no one plugin's: only a warning tells of
 // that one. Whoever asked then goes by Packdeck's own folder.
+export function codexVersion(entries: fs.Dirent[]): string | undefined {
+  const versions = entries.filter((entry) => entry.isDirectory() && /^[\w.+-]+$/.test(entry.name)).map((entry) => entry.name).sort();
+  return versions.includes("local") ? "local" : versions.at(-1);
+}
+
 export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[], unopenedPlugin?: DiscoverOptions["unopened"]): string | undefined {
   const cache = path.join(codexHome, "plugins", "cache", "packdeck", slug);
   try {
-    const versions = fs.readdirSync(cache, { withFileTypes: true }).filter((entry) => entry.isDirectory() && /^[\w.+-]+$/.test(entry.name)).map((entry) => entry.name).sort();
-    const version = versions.includes("local") ? "local" : versions.at(-1);
+    const version = codexVersion(fs.readdirSync(cache, { withFileTypes: true }));
     if (version === undefined) return undefined;
     const copy = path.join(cache, version);
     // A folder that can be listed but not entered still gives its names, and nothing in it can be read.

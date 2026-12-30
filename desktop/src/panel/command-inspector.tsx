@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button"
 import { DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 
+import { agentName } from "../../../src/harness-registry"
 import { canAddCommandToProfile, commandCanDirectToggle, commandIsOn, commandStatusLabel, commandTagKey } from "./hub-shared"
 import { tagBadgeClass } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
@@ -148,6 +149,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
                   {cmd.quarantined
                     ? `Standalone file is quarantined, but generated profile copy remains active in: ${cmd.activeInProfiles.join(", ")}.`
                     : `Active in profile(s): ${cmd.activeInProfiles.join(", ")}.`}
+                  {cmd.activeHarnesses?.length ? ` Verified for ${cmd.activeHarnesses.map((h) => h === "codex" ? "Codex as a skill" : agentName(h)).join(", ")}.` : null}
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -179,7 +181,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
                 ))}
               </div>
               {cmd.loadedBy?.length ? (
-                <div className="text-[11px] text-muted-foreground">Loaded by: {cmd.loadedBy.join(", ")}</div>
+                <div className="text-[11px] text-muted-foreground">Native targets: {cmd.loadedBy.join(", ")}</div>
               ) : null}
             </section>
 
