@@ -124,9 +124,13 @@ jobs:
           MODE: ${{ matrix.mode }}
           ROOT_SHARD: ${{ matrix.shard }}
           BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+          ENCRYPTED_REPORT_FILE: ${{ runner.temp }}/encrypted-report/encrypted-test-report.pem
         working-directory: ${{ runner.temp }}
         run: |
           set -eu
+          report_dir=$(dirname "$ENCRYPTED_REPORT_FILE")
+          rm -rf "$report_dir"
+          mkdir -p "$report_dir"
           controller=$(mktemp -d)
           cd "$GITHUB_WORKSPACE/proposed"
           # Never import a proposed controller. For the introducing change only, pin the reviewed bootstrap tree.
@@ -146,3 +150,27 @@ jobs:
             printf '\nREASONS.update(["source-only", "windows-or-mac"])\n' >> "$controller/output.py"
           fi
           python3 -I -B "$controller/hosted.py"
+      - name: Name encrypted test report
+        if: failure()
+        id: encrypted-report
+        shell: bash
+        env:
+          NODE: ${{ matrix.node }}
+          MODE: ${{ matrix.mode }}
+          ROOT_SHARD: ${{ matrix.shard }}
+        run: |
+          set -eu
+          name="encrypted-test-report-${MODE}-node-${NODE}"
+          if [ -n "$ROOT_SHARD" ]; then
+            name="${name}-shard-${ROOT_SHARD//\//-}"
+          fi
+          printf 'name=%s\n' "$name" >> "$GITHUB_OUTPUT"
+      - name: Upload encrypted test report
+        if: failure() && steps.encrypted-report.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.encrypted-report.outputs.name }}
+          path: ${{ runner.temp }}/encrypted-report/encrypted-test-report.pem
+          # Base revisions before ENCRYPTED_REPORT_FILE support and non-suite failures produce no file.
+          if-no-files-found: ignore
+          retention-days: 7

@@ -36,16 +36,16 @@ class PrivateReport(unittest.TestCase):
     def run_command(self, *args, data=None):
         return subprocess.run(args, cwd=self.directory, input=data, capture_output=True, check=True).stdout
 
-    def summary(self, records, status=1, stage='failed root'):
+    def summary(self, records, status=1, stage='failed root', report_path=None):
         failures = BytesIO(records or b'')
         out, log, err = StringIO(), StringIO(), StringIO()
         result = subprocess.CompletedProcess(['check'], status, f'CHECK {stage}\n', 'private diagnostic')
         with redirect_stdout(log), redirect_stderr(err):
             if status:
                 with self.assertRaises(subprocess.CalledProcessError):
-                    publish(result, out, failures, 'a' * 40)
+                    publish(result, out, failures, 'a' * 40, report_path=report_path)
             else:
-                publish(result, out, failures, 'a' * 40)
+                publish(result, out, failures, 'a' * 40, report_path=report_path)
         self.assertEqual(log.getvalue(), f'CHECK {stage}\n')
         self.assertEqual(err.getvalue(), '')
         return out.getvalue()
@@ -63,29 +63,106 @@ class PrivateReport(unittest.TestCase):
         names = ['private-' + ''.join(chars) for n in range(4) for chars in product(alphabet, repeat=n)]
         records = b''.join(json.dumps(dict(name=name, file='/trial/repo/test/example.test.ts', line=3,
                                           error='not retained', owner='not the owner')).encode() + b'\n' for name in names)
-        summary = self.summary(records)
+        report_file = self.directory / 'reports' / 'encrypted-test-report.pem'
+        summary = self.summary(records, report_path=report_file)
         before, pem, after = summary.split('```')
         self.assertEqual(before, '    CHECK failed root\n\nTest failure assigned to the repository owner.\n\n'
                                  '<details><summary>Encrypted test report</summary>\n\n')
         self.assertRegex(pem, r'\A\n-----BEGIN CMS-----\n[A-Za-z0-9+/=\n]+-----END CMS-----\n\Z')
         self.assertEqual(after, '\n\n</details>\n')
+        self.assertTrue(report_file.is_file())
+        self.assertEqual(report_file.stat().st_mode & 0o777, 0o600)
+        file_pem = report_file.read_text(encoding='ascii')
+        self.assertEqual(file_pem, pem.lstrip('\n'))
+        self.assertNotIn('private-', file_pem)
         opened = self.run_command('openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem', data=pem.encode())
-        self.assertEqual(json.loads(opened), dict(owner='maintainer', tested='a' * 40, run='87', attempt='2', incomplete=False,
-                                                  tests=[dict(name=name, file='example.test.ts', line=3) for name in names]))
+        opened_file = self.run_command('openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem', data=file_pem.encode())
+        expected = dict(owner='maintainer', tested='a' * 40, run='87', attempt='2', incomplete=False,
+                        tests=[dict(name=name, file='example.test.ts', line=3) for name in names])
+        self.assertEqual(json.loads(opened), expected)
+        self.assertEqual(json.loads(opened_file), expected)
         for field in ['GITHUB_REPOSITORY_OWNER_ID', 'GITHUB_REPOSITORY_ID']:
+            report_file.write_text('stale-report', encoding='ascii')
             with patch.dict(os.environ, {field: '99'}):
-                self.assertEqual(self.summary(records), '    CHECK failed root\n\nTest failure assigned to the repository owner.\n'
-                                                       'Encrypted report unavailable.\n')
+                self.assertEqual(self.summary(records, report_path=report_file),
+                                 '    CHECK failed root\n\nTest failure assigned to the repository owner.\n'
+                                 'Encrypted report unavailable.\n')
+            self.assertFalse(report_file.exists())
 
     def test_no_guess_or_plaintext_fallback(self):
-        self.assertEqual(self.summary(None, 0, 'root'), '    CHECK root\n')
-        self.assertEqual(self.summary(None, 1, 'failed build'), '    CHECK failed build\n')
+        report_file = self.directory / 'encrypted-test-report.pem'
+        report_file.write_text('stale-report', encoding='ascii')
+        self.assertEqual(self.summary(None, 0, 'root', report_path=report_file), '    CHECK root\n')
+        self.assertFalse(report_file.exists())
+        report_file.write_text('stale-report', encoding='ascii')
+        self.assertEqual(self.summary(None, 1, 'failed build', report_path=report_file), '    CHECK failed build\n')
+        self.assertFalse(report_file.exists())
         for records in [b'', b'not ok 3 - lookalike\n', b'{"name":[]}', b'\xff']:
-            self.assertEqual(self.summary(records), '    CHECK failed root\n\nTest failure assigned to the repository owner.\n'
-                                                    'No failed test identity available.\n')
+            report_file.write_text('stale-report', encoding='ascii')
+            self.assertEqual(self.summary(records, report_path=report_file),
+                             '    CHECK failed root\n\nTest failure assigned to the repository owner.\n'
+                             'No failed test identity available.\n')
+            self.assertFalse(report_file.exists())
         for suite in ('guards', 'worker', 'portable-release', 'root', 'icons', 'ui', 'e2e'):
-            self.assertEqual(self.summary(b'{"name":"sensitive"}', stage='failed ' + suite),
-                             f'    CHECK failed {suite}\n\nTest failure assigned to the repository owner.\nEncrypted report unavailable.\n')
+            report_file.write_text('stale-report', encoding='ascii')
+            summary = self.summary(b'{"name":"sensitive"}', stage='failed ' + suite, report_path=report_file)
+            self.assertEqual(summary, f'    CHECK failed {suite}\n\nTest failure assigned to the repository owner.\nEncrypted report unavailable.\n')
+            self.assertNotIn('sensitive', summary)
+            self.assertFalse(report_file.exists())
+
+    def test_report_file_safety_and_write_errors(self):
+        (self.directory / 'platform').mkdir()
+        cert = 'platform/root-17-42.pem'
+        self.run_command('openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-noenc', '-subj', '/CN=test',
+                         '-keyout', 'private.pem', '-out', cert)
+        self.run_command('git', 'add', cert)
+        self.env['BASE_REVISION'] = self.run_command('git', 'write-tree').decode().strip()
+
+        report_file = self.directory / 'report.pem'
+        report_file.write_text('stale-report', encoding='ascii')
+        with patch.object(hosted, 'seal', return_value='sensitive-plain'):
+            summary = self.summary(b'{"name":"sensitive-plain"}', report_path=report_file)
+        self.assertEqual(summary, '    CHECK failed root\n\nTest failure assigned to the repository owner.\n'
+                                  'Encrypted report unavailable.\n')
+        self.assertNotIn('sensitive-plain', summary)
+        self.assertFalse(report_file.exists())
+
+        # Symlink target must never be overwritten on write or unlinked on clear.
+        victim = self.directory / 'victim.txt'
+        victim.write_text('untouched', encoding='ascii')
+        link = self.directory / 'link.pem'
+        link.symlink_to(victim)
+        summary = self.summary(b'{"name":"sensitive-symlink"}', report_path=link)
+        _, pem, _ = summary.split('```')
+        self.assertEqual(victim.read_text(encoding='ascii'), 'untouched')
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(encoding='ascii'), pem.lstrip('\n'))
+
+        link.unlink()
+        link.symlink_to(victim)
+        hosted.write_report_file(link, pem.lstrip('\n'))
+        self.assertEqual(victim.read_text(encoding='ascii'), 'untouched')
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(link.read_text(encoding='ascii'), pem.lstrip('\n'))
+
+        link.unlink()
+        link.symlink_to(victim)
+        self.summary(None, 0, 'root', report_path=link)
+        self.assertFalse(link.exists())
+        self.assertEqual(victim.read_text(encoding='ascii'), 'untouched')
+
+        # An unwritable target path (directory) keeps the summary block intact and leaks no path or exception text.
+        blocked = self.directory / 'as-dir'
+        blocked.mkdir()
+        summary = self.summary(b'{"name":"sensitive-dir"}', report_path=blocked)
+        before, pem, after = summary.split('```')
+        self.assertIn('<details><summary>Encrypted test report</summary>', before)
+        self.assertRegex(pem, r'\A\n-----BEGIN CMS-----\n[A-Za-z0-9+/=\n]+-----END CMS-----\n\Z')
+        self.assertEqual(after, '\n\n</details>\nEncrypted report file unavailable.\n')
+        self.assertNotIn('as-dir', summary)
+        self.assertNotIn('sensitive-dir', summary)
+        self.assertEqual(list(blocked.iterdir()), [])
 
     def test_a_stage_that_ran_out_of_time_is_named_publicly(self):
         # One-worker root in a Windows guest once ended as an unnamed "failed root" after a fixed command limit cut it off.
@@ -187,6 +264,8 @@ class PrivateReport(unittest.TestCase):
 
         real_run = subprocess.run
 
+        report_file = self.directory / 'hosted-report' / 'encrypted-test-report.pem'
+
         def run_hosted(mode, root_shard, rc=0, stdout='CHECK root-shard 2/4\nCHECK root\nCHECK complete\n', records=b''):
             calls = []
             def fake_run(cmd, *args, pass_fds=(), **kwargs):
@@ -197,7 +276,8 @@ class PrivateReport(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, rc, stdout, '')
                 return real_run(cmd, *args, pass_fds=pass_fds, **kwargs)
             out, log = StringIO(), StringIO()
-            env = {'MODE': mode, 'HEAD_REVISION': commit, 'GITHUB_SHA': commit, 'ImageVersion': '20261214.36.1'}
+            env = {'MODE': mode, 'HEAD_REVISION': commit, 'GITHUB_SHA': commit, 'ImageVersion': '20261214.36.1',
+                   'ENCRYPTED_REPORT_FILE': str(report_file)}
             if root_shard is not None:
                 env['ROOT_SHARD'] = root_shard
             with patch.dict(os.environ, env), \
@@ -212,36 +292,50 @@ class PrivateReport(unittest.TestCase):
                     hosted.main(out)
             return calls, fake_prepare, out.getvalue(), log.getvalue()
 
+        report_file.parent.mkdir(parents=True, exist_ok=True)
+        report_file.write_text('stale-report', encoding='ascii')
         with patch.object(hosted.subprocess, 'check_output', side_effect=[commit + '\n', b'{}', b'{}', b'']):
             calls, fake_prepare, summary, log = run_hosted('full', '2/4')
         self.assertEqual(fake_prepare.call_count, 1)
         self.assertEqual(calls[0][-2:], ['--root-shard', '2/4'])
         self.assertIn('| root shard 2/4\n', summary)
         self.assertIn('CHECK root-shard 2/4\n', log)
+        self.assertFalse(report_file.exists())
 
         with patch.object(hosted.subprocess, 'check_output', side_effect=[commit + '\n', b'{}', b'{}', b'']):
             calls, _, summary, _ = run_hosted('full', '', stdout='CHECK root\nCHECK complete\n')
         self.assertNotIn('--root-shard', calls[0])
         self.assertNotIn('root shard', summary)
+        self.assertFalse(report_file.exists())
 
-        # Failed sharded root run seals both assertion failures and unexpected skips with no plaintext leak.
+        # Failed sharded and unsharded root runs seal both assertion failures and unexpected skips with no plaintext leak.
         secret_records = (json.dumps({'name': 'secret-assert', 'file': '/trial/repo/test/a.test.ts', 'line': 7}) + '\n'
                           + json.dumps({'name': 'secret-skip', 'unexpectedSkip': True}) + '\n').encode()
-        with patch.object(hosted.subprocess, 'check_output', side_effect=[commit + '\n', b'{}', b'{}', b'']):
-            _, _, summary, log = run_hosted('full', '3/4', rc=1,
-                                            stdout='CHECK root-shard 3/4\nCHECK failed root\n',
-                                            records=secret_records)
-        self.assertNotIn('secret-assert', summary + log)
-        self.assertNotIn('secret-skip', summary + log)
-        self.assertIn('CHECK root-shard 3/4\n', log)
-        _, pem, _ = summary.split('```')
-        # Decrypt with real openssl outside the mock patch.
-        opened = subprocess.run(['openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem'],
-                                cwd=self.directory, input=pem.encode(), capture_output=True, check=True).stdout
-        self.assertEqual(json.loads(opened)['tests'], [
-            {'name': 'secret-assert', 'file': 'a.test.ts', 'line': 7},
-            {'name': 'secret-skip', 'unexpectedSkip': True},
-        ])
+        for shard_value, stdout_text in (
+            ('3/4', 'CHECK root-shard 3/4\nCHECK failed root\n'),
+            ('', 'CHECK failed root\n'),
+        ):
+            with self.subTest(shard=shard_value):
+                with patch.object(hosted.subprocess, 'check_output', side_effect=[commit + '\n', b'{}', b'{}', b'']):
+                    _, _, summary, log = run_hosted('full', shard_value, rc=1, stdout=stdout_text, records=secret_records)
+                self.assertNotIn('secret-assert', summary + log)
+                self.assertNotIn('secret-skip', summary + log)
+                if shard_value:
+                    self.assertIn(f'CHECK root-shard {shard_value}\n', log)
+                _, pem, _ = summary.split('```')
+                self.assertTrue(report_file.is_file())
+                self.assertEqual(report_file.stat().st_mode & 0o777, 0o600)
+                file_pem = report_file.read_text(encoding='ascii')
+                self.assertEqual(file_pem, pem.lstrip('\n'))
+                self.assertNotIn('secret-assert', file_pem)
+                self.assertNotIn('secret-skip', file_pem)
+                # Decrypt with real openssl outside the mock patch.
+                opened = subprocess.run(['openssl', 'cms', '-decrypt', '-binary', '-inform', 'PEM', '-inkey', 'private.pem'],
+                                        cwd=self.directory, input=file_pem.encode(), capture_output=True, check=True).stdout
+                self.assertEqual(json.loads(opened)['tests'], [
+                    {'name': 'secret-assert', 'file': 'a.test.ts', 'line': 7},
+                    {'name': 'secret-skip', 'unexpectedSkip': True},
+                ])
 
         for mode, bad_shard, expected in (
             ('cli', '1/4', 'only for full rounds'),
@@ -251,12 +345,15 @@ class PrivateReport(unittest.TestCase):
             ('full', ' ', 'whole numbers from 1 to 999'),
             ('full', '01/4', 'whole numbers from 1 to 999'),
         ):
+            report_file.write_text('stale-report', encoding='ascii')
             with self.subTest(mode=mode, shard=bad_shard), \
                  patch.dict(os.environ, {'MODE': mode, 'ROOT_SHARD': bad_shard, 'HEAD_REVISION': commit,
-                                         'GITHUB_SHA': commit, 'ImageVersion': '20261214.36.1'}), \
+                                         'GITHUB_SHA': commit, 'ImageVersion': '20261214.36.1',
+                                         'ENCRYPTED_REPORT_FILE': str(report_file)}), \
                  patch.object(hosted, 'prepare', side_effect=AssertionError('should not prepare')):
                 with self.assertRaisesRegex(ValueError, expected):
                     hosted.main(StringIO())
+            self.assertFalse(report_file.exists())
 
 
 class MacBlocked(unittest.TestCase):
@@ -333,6 +430,83 @@ class MacBlocked(unittest.TestCase):
                         expected_rows += [dict(node='24', mode='unpacked'), dict(node='22.18.0', mode='cli'), dict(node='26', mode='cli')]
                     self.assertEqual(rows, expected_rows)
                     self.assertFalse(any('macos' in str(r) or 'xcode' in str(r) for r in rows))
+
+    def test_workflow_uploads_encrypted_report_artifact_on_failure(self):
+        workflow = (Path(__file__).resolve().parent.parent / '.github/workflows/platform.yml').read_text(encoding='utf8')
+        select_job, rest = workflow.split('\n  python-tests:\n', 1)
+        python_job, platform_job = rest.split('\n  platform:\n', 1)
+        self.assertNotIn('upload-artifact', select_job)
+        self.assertNotIn('upload-artifact', python_job)
+
+        report_path = '${{ runner.temp }}/encrypted-report/encrypted-test-report.pem'
+        self.assertIn(f'ENCRYPTED_REPORT_FILE: {report_path}', platform_job)
+        self.assertIn('rm -rf "$report_dir"', platform_job)
+
+        name_step = platform_job.split('      - name: Name encrypted test report\n', 1)[1].split('      - name: Upload encrypted test report\n', 1)[0]
+        upload_step = platform_job.split('      - name: Upload encrypted test report\n', 1)[1]
+        self.assertIn('if: failure()\n', name_step)
+        self.assertIn('id: encrypted-report\n', name_step)
+        self.assertIn("if: failure() && steps.encrypted-report.outcome == 'success'\n", upload_step)
+        self.assertIn('uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n', upload_step)
+        self.assertIn('name: ${{ steps.encrypted-report.outputs.name }}\n', upload_step)
+        self.assertIn(f'path: {report_path}\n', upload_step)
+        self.assertIn('if-no-files-found: ignore\n', upload_step)
+        self.assertIn('retention-days: 7\n', upload_step)
+
+        select_script = textwrap.dedent(workflow.split("python3 -I - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
+        name_script = textwrap.dedent(name_step.split('run: |\n', 1)[1])
+        for supports_shard in (False, True):
+            for diff_rc in (0, 1):
+                with self.subTest(supports_shard=supports_shard, diff_rc=diff_rc), tempfile.TemporaryDirectory() as tmp:
+                    summary, output = Path(tmp) / 'summary.md', Path(tmp) / 'output.txt'
+                    fake_bin = Path(tmp) / 'bin'
+                    fake_bin.mkdir()
+                    fake_git = fake_bin / 'git'
+                    show_body = ('print("--root-shard"); sys.exit(0)' if supports_shard else 'sys.exit(0)')
+                    fake_git.write_text(
+                        f'#!{sys.executable}\n'
+                        'import sys\n'
+                        f'if sys.argv[1] == "diff": sys.exit({diff_rc})\n'
+                        'if sys.argv[1] == "show" and sys.argv[2].endswith(":platform/check.py"):\n'
+                        f'    {show_body}\n'
+                        'sys.exit(2)\n',
+                        encoding='utf8',
+                    )
+                    fake_git.chmod(0o755)
+                    env = {
+                        'PATH': f'{fake_bin}:{os.environ.get("PATH", "/usr/bin:/bin")}',
+                        'GITHUB_EVENT_NAME': 'pull_request',
+                        'GITHUB_STEP_SUMMARY': str(summary),
+                        'GITHUB_OUTPUT': str(output),
+                        'BASE': 'a' * 40,
+                        'GITHUB_SHA': 'b' * 40,
+                    }
+                    subprocess.run([sys.executable, '-I', '-c', select_script], env=env, check=True, capture_output=True, text=True)
+                    matrix_line = next(l for l in output.read_text(encoding='utf8').splitlines() if l.startswith('matrix='))
+                    rows = json.loads(matrix_line.split('=', 1)[1])['include']
+                    names = []
+                    for row in rows:
+                        step_output = Path(tmp) / 'name-output.txt'
+                        step_output.write_text('', encoding='utf8')
+                        step_env = {
+                            'PATH': '/usr/bin:/bin',
+                            'NODE': row['node'],
+                            'MODE': row['mode'],
+                            'ROOT_SHARD': row.get('shard', ''),
+                            'GITHUB_OUTPUT': str(step_output),
+                        }
+                        subprocess.run(['/bin/bash', '-c', name_script], env=step_env, check=True, capture_output=True, text=True)
+                        name_line = step_output.read_text(encoding='utf8').strip()
+                        self.assertTrue(name_line.startswith('name='))
+                        artifact_name = name_line.split('=', 1)[1]
+                        expected = f"encrypted-test-report-{row['mode']}-node-{row['node']}"
+                        if row.get('shard'):
+                            expected += f"-shard-{row['shard'].replace('/', '-')}"
+                        self.assertEqual(artifact_name, expected)
+                        self.assertIsNone(re.search(r'["*:<>|?\r\n/\\]', artifact_name))
+                        self.assertLessEqual(len(artifact_name), 255)
+                        names.append(artifact_name)
+                    self.assertEqual(len(names), len(set(names)))
 
 
 if __name__ == '__main__':
