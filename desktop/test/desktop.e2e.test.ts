@@ -1396,7 +1396,46 @@ journey("an agent's own folder the app cannot open is named while every other ag
     assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "true");
     assert.match(fs.readFileSync(codexSettings, "utf8"), /pd-review@packdeck/, "Codex loads the profile");
 
+    await page.locator('[data-focus-key="home-new"]').click();
+    await page.locator('[data-focus-key="save-current-profile"]').click();
+    const captureDialog = page.getByTestId("save-current-profile-dialog");
+    await captureDialog.waitFor();
+    await captureDialog.getByTestId("capture-included").getByText("grill-with-docs").waitFor();
+    assert.ok((await captureDialog.getByTestId("capture-omitted").innerText()).includes(closed), "capture preview names the closed folder");
+    await captureDialog.getByRole("button", { name: "Save profile", exact: true }).click();
+    await captureDialog.waitFor({ state: "detached" });
+    await idle(page);
+    assert.equal(await page.locator("#messages .error").count(), 0);
+    assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not open ${closed} (EACCES)`));
+    await click(page, "Dismiss notice");
+
     await tab(page, "Settings");
+    await openAdvancedSettings(page);
+    const singleSwitch = page.getByRole("switch", { name: "Single-skill plugin takeover" });
+    await singleSwitch.click();
+    await idle(page);
+    assert.equal(await singleSwitch.getAttribute("aria-checked"), "true");
+    assert.equal(await page.locator("#messages .error").count(), 0);
+    assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not open ${closed} (EACCES)`));
+    await click(page, "Dismiss notice");
+    await singleSwitch.click();
+    await idle(page);
+    assert.equal(await singleSwitch.getAttribute("aria-checked"), "false");
+    assert.equal(await page.locator("#messages .error").count(), 0);
+    await click(page, "Dismiss notice");
+    const grokMode = page.getByLabel("Grok Build terminal deduplication mode");
+    await grokMode.selectOption("disable-compat");
+    await idle(page);
+    assert.equal(await grokMode.inputValue(), "disable-compat");
+    assert.equal(await page.locator("#messages .error").count(), 0);
+    assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not open ${closed} (EACCES)`));
+    await click(page, "Dismiss notice");
+    await grokMode.selectOption("smart-omission");
+    await idle(page);
+    assert.equal(await grokMode.inputValue(), "smart-omission");
+    assert.equal(await page.locator("#messages .error").count(), 0);
+    await click(page, "Dismiss notice");
+
     await click(page, "Restore settings");
     await click(page, "Restore");
     await goesOn("restored", "Restore");

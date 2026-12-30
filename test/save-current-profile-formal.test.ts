@@ -5,6 +5,10 @@ import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes, packDir } from "../src/paths.ts";
+import { agentFolders, closed, emptied, filesOf, inside, passesThrough } from "./agent-folders.ts";
+import { readsEverything } from "./deny-read.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 
 function snapshotTree(dir: string): Array<[string, string]> {
   if (!fs.existsSync(dir)) return [];
@@ -156,4 +160,176 @@ test("save-current-profile refuses empty capture and invalid or colliding names"
   const saved = api["packdeck.profile.capture.save"]({ name: "After Scan", digest: refreshed.digest });
   assert.equal(saved.profile.on, false);
   assert.equal(saved.profile.members.length, 2);
+});
+
+const skipClosed = readsEverything || passesThrough;
+const ALL_AGENT_FOLDERS = [
+  ".claude", ".agents", ".codex", ".grok", ".gemini", ".gemini/config",
+  ".cursor", ".pi", ".pi/agent", ".copilot", ".kimi", ".kimi-code",
+  ".config", ".config/agents", ".config/opencode",
+];
+
+// Intent: whichever agent folder or subfolder cannot be opened, or is found empty after Packdeck wrote in it,
+// previewing and saving what is on now stays read-only on preview, includes every supported active item outside the
+// unavailable folder, names the unavailable folder in preview and save effects, preserves saved inventories for unavailable
+// folders, and invalidates digests when availability changes.
+test("bounded check: save-current-profile works beside closed agent folders, linked folders, closed subfolders and emptied folders", { skip: skipClosed }, (t) => {
+  const buildWorld = (linked?: string) => {
+    const world = agentFolders(t);
+    const { home, homes, engine, write, skill } = world;
+    skill(".claude/skills/secret/inner", "Hidden when secret closes");
+    write(".claude/agents/reviewer-dir/agent.md", "---\nname: reviewer-dir\ndescription: Nested subagent\n---\n\nCheck.\n");
+    write(".cursor/hooks/check.sh", "#!/bin/sh\necho ok\n");
+    write(".cursor/commands/ship.md", "---\ndescription: Ship\n---\n\nShip.\n");
+    skill("team/skills/sprint-notes", "Team sprint notes");
+    if (linked) {
+      fs.mkdirSync(path.dirname(path.join(home, "dotfiles", linked)), { recursive: true });
+      fs.renameSync(path.join(home, linked), path.join(home, "dotfiles", linked));
+      fs.symlinkSync(path.join(home, "dotfiles", linked), path.join(home, linked));
+    }
+    const { id } = engine.add(path.join(home, "team"));
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", id);
+    engine.on("Daily");
+    engine.scan();
+    return { ...world, homes };
+  };
+
+  // Baseline with every folder open: map each included item to its root folder so closed expectations are derived cleanly.
+  const openControl = (() => {
+    const { home, engine } = buildWorld();
+    const preview = engine.previewCurrentStateProfile();
+    return { home, preview };
+  })();
+
+  const packFolder: Record<string, string> = {
+    "installed:claude": ".claude",
+    "installed:agents": ".agents",
+    "installed:codex": ".codex",
+    "installed:grok": ".grok",
+    "installed:gemini": ".gemini/config",
+    "installed:cursor": ".cursor",
+    "installed:pi": ".pi/agent",
+    "installed:copilot": ".copilot",
+    "installed:kimi": ".kimi",
+    "installed:kimi-code": ".kimi-code",
+    "installed:config-agents": ".config/agents",
+    "installed:opencode": ".config/opencode",
+  };
+
+  const cases: Array<{ label: string; shut: string; hidden?: string; linked?: string; emptied?: true; excludedSubpath?: string }> = [
+    ...ALL_AGENT_FOLDERS.map((folder) => ({ label: `closed agent ${folder}`, shut: folder })),
+    { label: "linked agent .codex into closed dotfiles", shut: ".codex", hidden: "dotfiles", linked: ".codex" },
+    { label: "closed skill subfolder .claude/skills/secret", shut: ".claude/skills/secret", excludedSubpath: "secret/inner" },
+    { label: "closed subagent subfolder .claude/agents/reviewer-dir", shut: ".claude/agents/reviewer-dir", excludedSubpath: "agents/reviewer-dir/agent.md" },
+    { label: "closed hook subfolder .cursor/hooks", shut: ".cursor/hooks" },
+    { label: "closed command subfolder .cursor/commands", shut: ".cursor/commands", excludedSubpath: "ship.md" },
+    ...[".claude", ".codex", ".grok", ".gemini/config"].map((folder) => ({ label: `emptied agent ${folder}`, shut: folder, emptied: true as const })),
+  ];
+  assert.equal(cases.length, 24);
+
+  for (const c of cases) {
+    const { home, homes, engine } = buildWorld(c.linked);
+    const hidePath = path.join(home, c.hidden ?? c.shut);
+    const namedPath = path.join(home, c.shut);
+    const openPreviewBefore = engine.previewCurrentStateProfile();
+    const codexPackFile = path.join(packDir(homes.packdeck, "installed:codex"), "pack.json");
+    const claudePackFile = path.join(packDir(homes.packdeck, "installed:claude"), "pack.json");
+    const savedPacksBefore = new Map(
+      [codexPackFile, claudePackFile].filter((f) => fs.existsSync(f)).map((f) => [f, fs.readFileSync(f, "utf8")]),
+    );
+
+    const wrap = c.emptied ? emptied : closed;
+    let closedPreview!: ReturnType<typeof engine.previewCurrentStateProfile>;
+    wrap([hidePath], () => {
+      const beforePackdeck = snapshotTree(homes.packdeck);
+      const beforeFiles = filesOf(home, [c.hidden ?? c.shut]);
+      closedPreview = engine.previewCurrentStateProfile();
+
+      assert.deepEqual(snapshotTree(homes.packdeck), beforePackdeck, `${c.label}: preview mutated packdeck`);
+      assert.deepEqual(filesOf(home, [c.hidden ?? c.shut]), beforeFiles, `${c.label}: preview mutated agent files`);
+
+      const expectedReason = c.emptied ? "emptied-folder" : "unopened-folder";
+      const folderOmissions = closedPreview.omitted.filter((item) => item.reason === "unopened-folder" || item.reason === "emptied-folder");
+      assert.deepEqual(
+        folderOmissions.map((item) => [item.reason, item.kind, item.name]),
+        [[expectedReason, "folder", namedPath]],
+        `${c.label}: omitted folders`,
+      );
+      assert.ok(
+        c.emptied ? folderOmissions[0].detail.includes(`Packdeck found ${namedPath} empty`) : folderOmissions[0].detail.includes(`Packdeck could not open ${namedPath} (EACCES)`),
+        `${c.label}: detail ${folderOmissions[0].detail}`,
+      );
+
+      const expectedMembers = openControl.preview.members.filter((member) => {
+        const folder = packFolder[member.packId];
+        if (!folder) return true;
+        if (inside(folder, [c.shut])) return false;
+        if (c.excludedSubpath) {
+          if (member.relativePath === c.excludedSubpath) return false;
+          if (member.memberId?.endsWith(`:${c.excludedSubpath}`)) return false;
+        }
+        return true;
+      });
+      assert.deepEqual(closedPreview.members, expectedMembers, `${c.label}: included members`);
+
+      assert.throws(() => engine.saveCurrentStateProfile("Stale Open", openPreviewBefore.digest), /changed since this preview/, `${c.label}: open digest refused`);
+
+      const saved = engine.saveCurrentStateProfile("Saved Beside Closed", closedPreview.digest);
+      assert.equal(saved.profile.on, false, c.label);
+      assert.deepEqual(saved.profile.members, closedPreview.members, c.label);
+      assert.deepEqual(saved.effects, [folderOmissions[0].detail], `${c.label}: save effects`);
+      assert.deepEqual(filesOf(home, [c.hidden ?? c.shut]), beforeFiles, `${c.label}: save mutated agent files`);
+    });
+
+    for (const [file, content] of savedPacksBefore) {
+      if ((file === codexPackFile && inside(".codex", [c.shut])) || (file === claudePackFile && inside(".claude", [c.shut]))) {
+        assert.equal(fs.readFileSync(file, "utf8"), content, `${c.label}: preserved ${path.basename(path.dirname(file))}`);
+      }
+    }
+
+    assert.throws(() => engine.saveCurrentStateProfile("Stale Closed", closedPreview.digest), /changed since this preview/, `${c.label}: closed digest refused after reopen`);
+  }
+});
+
+// Intent: when no supported active items remain outside a closed or emptied folder, saving refuses with a sentence
+// naming that folder; broken settings outside a closed folder still refuse naming the file.
+test("save-current-profile refuses naming the unavailable folder when nothing else is active, and still refuses broken settings outside closed folders", { skip: skipClosed }, (t) => {
+  for (const mode of ["closed", "emptied"] as const) {
+    const home = scratchFolder(t, `packdeck-capture-only-${mode}-`);
+    const homes = defaultHomes(home);
+    fs.mkdirSync(path.join(homes.claude, "skills"), { recursive: true });
+    writeSkill(path.join(homes.claude, "skills/only-skill"), "only-skill");
+    fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+    if (mode === "emptied") {
+      engine.scan();
+      engine.createProfile("Seed");
+      engine.addToProfile("Seed", "installed:claude", "only-skill");
+      engine.on("Seed");
+      engine.off("Seed");
+    }
+    const wrap = mode === "emptied" ? emptied : closed;
+    wrap([homes.claude], () => {
+      const preview = engine.previewCurrentStateProfile();
+      assert.equal(preview.members.length, 0);
+      assert.equal(preview.omitted.some((item) => item.name === homes.claude), true);
+      assert.throws(
+        () => engine.saveCurrentStateProfile("Empty Capture", preview.digest),
+        (err: Error) => err.message.includes("No supported active items") && err.message.includes(homes.claude) && (mode === "emptied" ? err.message.includes("empty") : err.message.includes("EACCES")),
+      );
+    });
+  }
+
+  // A corrupt settings.json in an open agent folder must not be swallowed while another folder is closed.
+  const home = scratchFolder(t, "packdeck-capture-corrupt-");
+  const homes = defaultHomes(home);
+  fs.mkdirSync(path.join(homes.claude, "skills"), { recursive: true });
+  fs.mkdirSync(path.join(homes.codex, "skills"), { recursive: true });
+  writeSkill(path.join(homes.claude, "skills/code-review"), "code-review");
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), "{ broken json\n");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  closed([homes.codex], () => {
+    assert.throws(() => engine.previewCurrentStateProfile(), /settings\.json/);
+  });
 });

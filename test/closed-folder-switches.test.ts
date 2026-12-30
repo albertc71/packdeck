@@ -18,7 +18,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { homesFromEnv, withCustomSkillRoots } from "../src/paths.ts";
+import { defaultHomes, homesFromEnv, withCustomSkillRoots } from "../src/paths.ts";
 import { loadProfiles, loadState, loadSwitches } from "../src/store.ts";
 import { agents, readJson, source, writeJson } from "./agent-commands.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
@@ -90,6 +90,8 @@ const LEFT = {
   switch: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.",
   // Of what asking again would not repeat.
   edit: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, your next profile switch brings it up to date.",
+  singleSkill: "so it saved the setting, changed nothing there and kept its record of what it wrote there. Once you can open that folder, your next profile switch brings it up to date.",
+  grokSetting: "so it saved the setting but changed nothing there. Once you can open that folder, run packdeck dedupe --fix.",
   Restore: "so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.",
   fix: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again.",
   // Of a folder of subagents, which holds no hook or tool server of its own.
@@ -151,6 +153,10 @@ const switches: Array<{ name: string; needs?: string[]; needsDisabledHooks?: tru
   { name: "an installed skill off by moving it", needs: [".cursor"], moves: { ".cursor": "refactor" }, run: (engine) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "refactor", harness: "cursor", enabled: false }).effects },
   { name: "selected skills on", again: true, run: (engine, _, without) => selection(engine, true, without) },
   { name: "selected skills off", again: true, moves: selected, run: (engine, _, without) => selection(engine, false, without) },
+  { name: "single-skill-switch on", left: LEFT.singleSkill, run: (engine) => engine.setSingleSkillSwitch(true).effects },
+  { name: "single-skill-switch off", left: LEFT.singleSkill, run: (engine) => engine.setSingleSkillSwitch(false).effects },
+  { name: "grok-dedupe disable-compat", left: LEFT.grokSetting, run: (engine) => engine.setGrokDedupeMode("disable-compat").effects },
+  { name: "grok-dedupe smart-omission", left: LEFT.grokSetting, run: (engine) => engine.setGrokDedupeMode("smart-omission").effects },
   { name: "All off", run: (engine) => engine.allProfilesOff().effects },
   { name: "the duplicate fix", left: LEFT.fix, run: (engine) => {
     const { applied, warnings } = engine.dedupe({ fix: true });
@@ -1302,6 +1308,163 @@ test("Restore says nothing more of a closed folder Packdeck never wrote in than 
   for (const folder of folders) {
     closed([path.join(home, folder)], () => {
       assert.deepEqual(engine.restore().map((line) => line.replaceAll(home, "~")), [`Packdeck could not open ~/${folder} (EACCES), ${LEFT.Restore}`]);
+    });
+  }
+});
+
+// Intent: single-skill-switch and grok-dedupe must work for open agents beside a closed or emptied agent or subagent
+// folder, name the folder, keep takeover records for left-out agents, release taken-over installed plugins on the next
+// profile switch once the folder returns, and roll back the setting on an unrelated write failure.
+test("bounded check: single-skill-switch and grok-dedupe keep and release installed-plugin takeovers beside closed and emptied folders, from engine and CLI", { skip }, (t) => {
+  const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
+  const setupTakeover = (extra?: { beforeWrite?: (file: string) => void }) => {
+    const home = scratchFolder(t, "packdeck-single-closed-");
+    const homes = defaultHomes(home);
+    for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok, path.join(home, ".agents/skills"), path.join(homes.claude, "agents/reviewer")]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.copyFileSync(path.join(fixtures, "settings/claude-settings.json"), path.join(homes.claude, "settings.json"));
+    fs.copyFileSync(path.join(fixtures, "settings/codex-config.toml"), path.join(homes.codex, "config.toml"));
+    const gem = JSON.parse(fs.readFileSync(path.join(fixtures, "settings/gemini-config.json"), "utf8")) as { plugins: Record<string, unknown> };
+    gem.plugins.pstack = { enabled: true, note: "kept" };
+    fs.writeFileSync(path.join(homes.gemini, "config.json"), `${JSON.stringify(gem, null, 2)}\n`);
+    fs.copyFileSync(path.join(fixtures, "settings/gemini-skills.json"), path.join(homes.gemini, "skills.json"));
+    fs.copyFileSync(path.join(fixtures, "settings/grok-config.toml"), path.join(homes.grok, "config.toml"));
+    fs.writeFileSync(path.join(homes.claude, "agents/reviewer/agent.md"), "---\nname: reviewer\ndescription: Reviews\n---\n\nCheck.\n");
+    fs.mkdirSync(path.join(home, ".agents/skills/house-style"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".agents/skills/house-style/SKILL.md"), "---\nname: house-style\ndescription: Style\n---\n\nStyle.\n");
+    const pstackSrc = path.join(home, "pstack");
+    fs.cpSync(path.join(fixtures, "pstack"), pstackSrc, { recursive: true });
+    const originalGemini = JSON.parse(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8"));
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false, ...extra });
+    const { id } = engine.add(pstackSrc);
+    engine.createProfile("Daily mix");
+    engine.addToProfile("Daily mix", id, "blast-radius");
+    engine.on("Daily mix");
+    return { home, homes, engine, originalGemini };
+  };
+
+  const control = (() => {
+    const single = setupTakeover();
+    single.engine.setSingleSkillSwitch(true);
+    const singleOn = filesOf(single.home);
+    single.engine.setSingleSkillSwitch(false);
+    const singleOff = filesOf(single.home);
+    single.engine.restore();
+    const singleRestored = agentFiles(single.home);
+
+    const grok = setupTakeover();
+    grok.engine.setGrokDedupeMode("disable-compat");
+    const grokCompat = filesOf(grok.home);
+    grok.engine.setGrokDedupeMode("smart-omission");
+    const grokSmart = filesOf(grok.home);
+    return { singleOn, singleOff, singleRestored, grokCompat, grokSmart };
+  })();
+
+  const layoutCases: Array<{ folder: string; deny: typeof denyRead }> = [
+    ...[".claude", ".codex", ".gemini/config", ".grok", ".agents", ".claude/agents/reviewer"].map((folder) => ({ folder, deny: denyRead })),
+    ...[".claude", ".codex", ".gemini/config", ".grok"].map((folder) => ({ folder, deny: dropOut })),
+  ];
+  assert.equal(layoutCases.length, 10);
+
+  for (const { folder, deny } of layoutCases) {
+    const isEmptied = deny === dropOut;
+    const { home, homes, engine, originalGemini } = setupTakeover();
+    const at = path.join(home, folder);
+    const expectedLine = isEmptied
+      ? `Packdeck found ${at} empty, ${LEFT.singleSkill.replace("Once you can open that folder", "Once its files are back")} If you emptied it yourself, put any file in it first.`
+      : `Packdeck could not open ${at} (EACCES), ${LEFT.singleSkill}`;
+
+    const beforeOn = new Map([...filesOf(home)].filter(([file]) => inside(file, [folder])));
+    closed([at], () => {
+      const rep = engine.setSingleSkillSwitch(true);
+      assert.ok(rep.effects.includes(expectedLine), `${folder} (${isEmptied ? "emptied" : "closed"}): ${rep.effects.join("\n")}`);
+      assert.equal(engine.status().singleSkillSwitch, "on");
+      assert.deepEqual(filesOf(home, [folder]), new Map([...control.singleOn].filter(([file]) => !inside(file, [folder]))), `ON outside ${folder}`);
+    }, deny);
+    assert.deepEqual(new Map([...filesOf(home)].filter(([file]) => inside(file, [folder]))), beforeOn, `ON inside ${folder}`);
+    engine.on("Daily mix");
+    assert.deepEqual(filesOf(home), control.singleOn, `ON catch-up ${folder}`);
+
+    const takeoversBeforeOff = loadState(homes.packdeck).takeovers;
+    assert.equal(takeoversBeforeOff.length, 3);
+    const beforeOff = new Map([...filesOf(home)].filter(([file]) => inside(file, [folder])));
+    closed([at], () => {
+      const rep = engine.setSingleSkillSwitch(false);
+      assert.ok(rep.effects.includes(expectedLine), `OFF ${folder}: ${rep.effects.join("\n")}`);
+      assert.equal(engine.status().singleSkillSwitch, "off");
+      assert.deepEqual(filesOf(home, [folder]), new Map([...control.singleOff].filter(([file]) => !inside(file, [folder]))), `OFF outside ${folder}`);
+      assert.deepEqual(loadState(homes.packdeck).takeovers.map((item) => item.agent).sort(), ["antigravity", "claude", "codex"], `kept takeovers ${folder}`);
+    }, deny);
+    assert.deepEqual(new Map([...filesOf(home)].filter(([file]) => inside(file, [folder]))), beforeOff, `OFF inside ${folder}`);
+    engine.on("Daily mix");
+    assert.deepEqual(filesOf(home), control.singleOff, `OFF catch-up ${folder}`);
+    engine.restore();
+    assert.deepEqual(agentFiles(home), control.singleRestored, `Restore ${folder}`);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8")), originalGemini);
+  }
+
+  for (const { folder, deny } of [{ folder: ".grok", deny: denyRead }, { folder: ".claude", deny: denyRead }, { folder: ".grok", deny: dropOut }]) {
+    const isEmptied = deny === dropOut;
+    const { home, homes, engine } = setupTakeover();
+    const at = path.join(home, folder);
+    const expectedLine = isEmptied
+      ? `Packdeck found ${at} empty, ${LEFT.grokSetting.replace("Once you can open that folder", "Once its files are back")} If you emptied it yourself, put any file in it first.`
+      : `Packdeck could not open ${at} (EACCES), ${LEFT.grokSetting}`;
+    closed([at], () => {
+      const rep = engine.setGrokDedupeMode("disable-compat");
+      assert.ok(rep.effects.includes(expectedLine), rep.effects.join("\n"));
+      assert.deepEqual(filesOf(home, [folder]), new Map([...control.grokCompat].filter(([file]) => !inside(file, [folder]))));
+      assert.deepEqual(loadState(homes.packdeck).takeovers.map((item) => item.agent).sort(), ["antigravity", "claude", "codex"]);
+    }, deny);
+    engine.dedupe({ fix: true });
+    assert.deepEqual(filesOf(home), control.grokCompat);
+    closed([at], () => {
+      const rep = engine.setGrokDedupeMode("smart-omission");
+      assert.ok(rep.effects.includes(expectedLine), rep.effects.join("\n"));
+      assert.deepEqual(filesOf(home, [folder]), new Map([...control.grokSmart].filter(([file]) => !inside(file, [folder]))));
+    }, deny);
+    engine.dedupe({ fix: true });
+    assert.deepEqual(filesOf(home), control.grokSmart);
+  }
+
+  {
+    const { home, homes } = setupTakeover();
+    fs.mkdirSync(path.join(home, "bin"), { recursive: true });
+    for (const target of [homes.claude, path.join(homes.claude, "agents/reviewer")]) {
+      closed([target], () => {
+        const onJson = packdeck(home, "setting", "single-skill-switch", "on", "--json");
+        assert.equal(onJson.status, 0, onJson.stderr);
+        assert.deepEqual(JSON.parse(onJson.stdout), { singleSkillSwitch: "on" });
+        assert.ok(onJson.stderr.includes(`Packdeck could not open ${target} (EACCES), ${LEFT.singleSkill}`), onJson.stderr);
+
+        const offPlain = packdeck(home, "setting", "single-skill-switch", "off");
+        assert.equal(offPlain.status, 0, offPlain.stderr);
+        assert.ok(offPlain.stderr.includes(`Packdeck could not open ${target} (EACCES), ${LEFT.singleSkill}`), offPlain.stderr);
+
+        const grokJson = packdeck(home, "setting", "grok-dedupe", "disable-compat", "--json");
+        assert.equal(grokJson.status, 0, grokJson.stderr);
+        assert.deepEqual(JSON.parse(grokJson.stdout), { grokDedupeMode: "disable-compat" });
+        assert.ok(grokJson.stderr.includes(`Packdeck could not open ${target} (EACCES), ${LEFT.grokSetting}`), grokJson.stderr);
+
+        const grokBack = packdeck(home, "setting", "grok-dedupe", "smart-omission");
+        assert.equal(grokBack.status, 0, grokBack.stderr);
+        assert.ok(grokBack.stderr.includes(`Packdeck could not open ${target} (EACCES), ${LEFT.grokSetting}`), grokBack.stderr);
+      });
+    }
+  }
+
+  {
+    let failCodex = false;
+    const { homes, engine } = setupTakeover({
+      beforeWrite: (file) => {
+        if (failCodex && inside(file, [homes.codex])) throw new Error("disk full");
+      },
+    });
+    failCodex = true;
+    closed([homes.claude], () => {
+      assert.throws(() => engine.setSingleSkillSwitch(true), /disk full/);
+      assert.equal(engine.status().singleSkillSwitch, "off");
     });
   }
 });
