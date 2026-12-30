@@ -10,7 +10,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).parent))
 from prepare import prepare
-from output import checked
+from output import checked, parse_root_shard
 
 # The stages whose failed tests the check names privately.
 SUITES = ('guards', 'worker', 'portable-release', 'root', 'icons', 'ui', 'e2e')
@@ -104,12 +104,18 @@ def publish(result, out, failures, tree):
 
 def main(out):
     mode = os.environ['MODE']
+    shard = os.environ.get('ROOT_SHARD') or None
+    if shard is not None:
+        if mode != 'full':
+            raise ValueError('Root sharding is only for full rounds')
+        parse_root_shard(shard)
     head = os.environ['HEAD_REVISION']
     tree = os.environ['GITHUB_SHA']
     image = os.environ['ImageVersion']
     if not all(re.fullmatch('[a-f0-9]{40}', x) for x in (head, tree)) or not re.fullmatch('[0-9.]+', image):
         raise ValueError('Missing revision or image')
-    print(f'{target()} image {image} | head {head} | tested {tree}', file=out)
+    shard_label = f' | root shard {shard}' if shard else ''
+    print(f'{target()} image {image} | head {head} | tested {tree}{shard_label}', file=out)
     print('Hands-on and download trust: not tested.', file=out)
     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != tree:
         raise ValueError('Checkout mismatch')
@@ -128,8 +134,11 @@ def main(out):
         prepare(inputs, cache, broad, mode == 'cli', source_worker=mode == 'full')
         with tempfile.TemporaryFile() as failures:
             fd = failures.fileno()
-            result = subprocess.run([sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode,
-                                     '--root-failures-fd', str(fd)], pass_fds=(fd,), capture_output=True, text=True)
+            cmd = [sys.executable, '-I', '-B', Path(__file__).with_name('check.py'), cache, mode,
+                   '--root-failures-fd', str(fd)]
+            if shard is not None:
+                cmd.extend(['--root-shard', shard])
+            result = subprocess.run(cmd, pass_fds=(fd,), capture_output=True, text=True)
             publish(result, out, failures, tree)
 
 

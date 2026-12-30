@@ -131,6 +131,8 @@ async function isolate() {
 }
 
 async function main() {
+  const rootShard = process.env.PACKDECK_ROOT_SHARD;
+  delete process.env.PACKDECK_ROOT_SHARD;
   await isolate();
   const checkDecoys = decoys(home);
   const node = process.execPath;
@@ -181,7 +183,9 @@ async function main() {
   if (mode === 'broad' || mode === 'full') {
     // The CLI route and link parser tests need the real worker too.
     if (linux) run('build-runner', npm('run', 'build:runner'));
-    suite('root', ['npm', 'test']);
+    if (rootShard) console.log(`CHECK root-shard ${rootShard}`);
+    suite('root', ['npm', 'test', ...(rootShard ? ['--', `--test-shard=${rootShard}`] : [])]);
+    if (rootShard && !rootShard.startsWith('1/')) return finish();
     suite('icons', display(npm('run', 'test:icons')));
     suite('ui', display(npm('run', 'test:ui')));
     suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'));
