@@ -7,6 +7,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { parse } from "smol-toml";
+import { openEngine } from "../src/engine.ts";
+import { defaultHomes } from "../src/paths.ts";
 import { agentFiles, agentFolders, inside } from "./agent-folders.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -43,7 +46,9 @@ function prepared(t: TestContext, laidOut: (home: string) => void = () => {}, mo
 const restored = (at: string, found: "missing" | "empty") => `Packdeck found ${at} ${found}, so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${found === "missing"
   ? "Once that folder is back, run Restore again. If you removed it yourself, make it again with any file in it first."
   : "Once its files are back, run Restore again. If you emptied it yourself, put any file in it first."}`;
-const switched = (at: string) => `Packdeck found ${at} empty, so it changed nothing there and kept its record of what it wrote there. Once its files are back, switch again. If you emptied it yourself, put any file in it first.`;
+const switched = (at: string, found: "missing" | "empty" = "empty", preview = false) => `Packdeck found ${at} ${found}, so ${preview ? "this changes nothing there and keeps" : "it changed nothing there and kept"} its record of what it wrote there. ${found === "missing"
+  ? "Once that folder is back, switch again. If you removed it yourself, make it again with any file in it first."
+  : "Once its files are back, switch again. If you emptied it yourself, put any file in it first."}`;
 const named = (lines: string[]) => lines.filter((line) => /^Packdeck found .* (missing|empty), so /.test(line)).sort();
 
 // Takes the folder away and returns how to put it back, which fails if anything was made in its place.
@@ -198,4 +203,200 @@ test("Restore names an agent's folder that was removed for good until it is made
     fs.rmSync(at, { recursive: true });
     assert.deepEqual(named(engine.restore()), [], `${folder}, once nothing is on record`);
   }
+});
+
+// Between profile switches, sibling switches, Undo and Restore, a linked Grok Build folder onto a missing drive is never
+// changed and stays on record. The bound includes direct engine switches, the checked profile change set used by the app,
+// sibling switches (allPacksOff, toggleHook, dedupe --fix), Undo, all three link layouts, a linked parent holding Grok
+// Build's folder, and the negative settings-guard checks.
+const linkedGrokSwitches: { name: string; run: (engine: Engine, grok: string) => string[]; on: string[] }[] = [
+  { name: "switch on", run: (engine) => engine.on("Release").effects, on: ["Daily", "Release"] },
+  { name: "switch off", run: (engine) => engine.off("Daily").effects, on: [] },
+  { name: "All off", run: (engine) => engine.allProfilesOff().effects, on: [] },
+  { name: "use only", run: (engine) => engine.useProfile("Release").report.effects, on: ["Release"] },
+  { name: "apply a checked switch", run: (engine, grok) => {
+    const set = { operations: [{ op: "switch" as const, id: "profile:Release", enabled: true }] };
+    const check = engine.plugins.check(set);
+    assert.equal(check.ok, true, JSON.stringify(check.refusals));
+    assert.ok((check.note ?? "").includes(switched(grok, "missing", true)), check.note);
+    return engine.plugins.apply(set, check.digest).effects;
+  }, on: ["Daily", "Release"] },
+];
+for (const [way, { link }] of Object.entries(ways)) for (const { name, run, on } of linkedGrokSwitches) {
+  test(`Grok Build: ${name} while its folder leads by ${way} onto a missing drive`, (t) => {
+    if (way === "two links in a row" && !canLinkFiles(t, scratchFolder(t, "packdeck-links-"))) return t.skip("this account cannot make relative links");
+    const { home, engine, original } = prepared(t, (at) => {
+      fs.mkdirSync(path.join(at, "media/disk"), { recursive: true });
+      fs.writeFileSync(path.join(at, "media/readme.txt"), "Where drives go\n");
+      link(at, ".grok");
+    }, false);
+    const grok = inHome(home, ".grok");
+    const drive = inHome(home, "media/disk");
+    const target = fs.readlinkSync(grok);
+    const applied = agentFiles(drive);
+    assert.match(fs.readFileSync(path.join(grok, "config.toml"), "utf8"), /pd-daily/);
+    const putBack = takeAway(t, drive);
+
+    assert.deepEqual(named(run(engine, grok)), [switched(grok, "missing")]);
+    assert.deepEqual(engine.status().profiles.filter((profile) => profile.on).map((profile) => profile.name), on);
+    const claude = JSON.parse(fs.readFileSync(inHome(home, ".claude/settings.json"), "utf8"));
+    const codex = parse(fs.readFileSync(inHome(home, ".codex/config.toml"), "utf8"));
+    for (const profile of ["Daily", "Release"]) {
+      const key = `pd-${profile.toLowerCase()}@packdeck`;
+      assert.equal(claude.enabledPlugins?.[key] === true, on.includes(profile), `Claude Code: ${profile}`);
+      assert.equal((codex.plugins?.[key] as { enabled?: boolean } | undefined)?.enabled === true, on.includes(profile), `Codex: ${profile}`);
+    }
+    assert.deepEqual(named(engine.restore()), [restored(grok, "missing")]);
+    assert.equal(fs.readlinkSync(grok), target);
+    putBack();
+    assert.deepEqual(agentFiles(drive), applied, "the absent folder still holds exactly what it did before the switch");
+    assert.deepEqual(named(engine.restore()), []);
+    assert.deepEqual(agentFiles(home), original);
+  });
+}
+
+test("Grok Build: profile switches and All off work when its parent folder links onto a missing drive", (t) => {
+  const { home, write, skill } = agentFolders(t);
+  const dotfiles = inHome(home, "dotfiles");
+  const grok = path.join(dotfiles, "grok");
+  fs.rmSync(inHome(home, ".grok"), { recursive: true });
+  write("dotfiles/grok/skills/release-notes/SKILL.md", "---\nname: release-notes\ndescription: Drafts release notes\n---\n\nKeep them brief.\n");
+  const base = defaultHomes(home);
+  const homes = {
+    ...base,
+    grok,
+    skillRoots: base.skillRoots.map((root) => root.id === "grok" ? { ...root, path: path.join(grok, "skills") } : root),
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+  skill("bugs/skills/triage", "Sorts new bugs by area");
+  const drive = inHome(home, "media/disk");
+  fs.mkdirSync(drive, { recursive: true });
+  fs.writeFileSync(inHome(home, "media/readme.txt"), "Where drives go\n");
+  fs.renameSync(dotfiles, path.join(drive, "dotfiles"));
+  junction(path.join(drive, "dotfiles"), dotfiles);
+  const original = agentFiles(home);
+  for (const [profile, folder] of [["Daily", "team"], ["Release", "bugs"]]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, engine.add(path.join(home, folder)).id);
+  }
+  engine.on("Daily");
+  const applied = agentFiles(drive);
+  const putBack = takeAway(t, drive);
+
+  assert.deepEqual(named(engine.on("Release").effects), [switched(dotfiles, "missing")]);
+  assert.deepEqual(named(engine.off("Daily").effects), [switched(dotfiles, "missing")]);
+  assert.deepEqual(named(engine.allProfilesOff().effects), [switched(dotfiles, "missing")]);
+  assert.deepEqual(engine.status().profiles.filter((profile) => profile.on), []);
+  assert.deepEqual(named(engine.restore()), [restored(dotfiles, "missing")]);
+  putBack();
+  assert.deepEqual(agentFiles(drive), applied);
+  assert.deepEqual(named(engine.restore()), []);
+  assert.deepEqual(agentFiles(home), original);
+});
+
+test("Grok Build: settings protection stays active when another agent file is hard-linked or dangling while linked .grok is missing", (t) => {
+  const { home, engine } = prepared(t, (at) => {
+    fs.mkdirSync(path.join(at, "media/disk"), { recursive: true });
+    fs.writeFileSync(path.join(at, "media/readme.txt"), "Where drives go\n");
+    ways["one link"].link(at, ".grok");
+  }, false);
+  const grok = inHome(home, ".grok");
+  const codexFile = inHome(home, ".codex/config.toml");
+  const backup = path.join(scratchFolder(t, "packdeck-codex-"), "config.toml");
+  const putBack = takeAway(t, inHome(home, "media/disk"));
+  fs.linkSync(codexFile, path.join(home, ".codex/shared.toml"));
+  const beforeHard = agentFiles(home);
+  assert.throws(() => engine.on("Release"), (error: Error) => error.message.includes("Grok settings are protected") && error.message.includes(codexFile) && error.message.includes(`found ${grok} missing`));
+  assert.deepEqual(agentFiles(home), beforeHard);
+  fs.unlinkSync(path.join(home, ".codex/shared.toml"));
+
+  if (canLinkFiles(t, scratchFolder(t, "packdeck-links-"))) {
+    fs.renameSync(codexFile, backup);
+    fs.symlinkSync(path.join(home, "nowhere/config.toml"), codexFile, process.platform === "win32" ? "file" : undefined);
+    const beforeLink = agentFiles(home);
+    assert.throws(() => engine.on("Release"), /Grok settings are protected; an agent settings link cannot be resolved/);
+    assert.deepEqual(agentFiles(home), beforeLink);
+    fs.unlinkSync(codexFile);
+    fs.renameSync(backup, codexFile);
+  }
+  putBack();
+});
+
+test("Grok Build: an unrecorded dangling .grok link still refuses profile switches", (t) => {
+  const { home, engine, skill } = agentFolders(t);
+  skill("bugs/skills/triage", "Sorts new bugs by area");
+  engine.createProfile("Release");
+  engine.addToProfile("Release", engine.add(path.join(home, "bugs")).id);
+  fs.mkdirSync(path.join(home, "media/disk"), { recursive: true });
+  fs.writeFileSync(path.join(home, "media/readme.txt"), "Where drives go\n");
+  ways["one link"].link(home, ".grok");
+  takeAway(t, inHome(home, "media/disk"));
+  const before = agentFiles(home);
+  assert.throws(() => engine.on("Release"), /Grok settings are protected; an agent settings link cannot be resolved/);
+  assert.deepEqual(agentFiles(home), before);
+});
+
+test("profile switches stay silent for a plain missing .grok and linked missing non-Grok folders", (t) => {
+  {
+    const { home, engine } = prepared(t, undefined, false);
+    takeAway(t, inHome(home, ".grok"));
+    assert.deepEqual(named(engine.on("Release").effects), []);
+    assert.deepEqual(named(engine.off("Daily").effects), []);
+    assert.deepEqual(named(engine.allProfilesOff().effects), []);
+  }
+  for (const folder of [".claude", ".codex", ".gemini"]) {
+    const { home, engine } = prepared(t, (at) => {
+      fs.mkdirSync(path.join(at, "media/disk"), { recursive: true });
+      fs.writeFileSync(path.join(at, "media/readme.txt"), "Where drives go\n");
+      ways["one link"].link(at, folder);
+    }, false);
+    takeAway(t, inHome(home, "media/disk"));
+    assert.deepEqual(named(engine.on("Release").effects), [], folder);
+  }
+});
+
+test("Grok Build: sibling switches and Undo work while its folder links onto a missing drive", (t) => {
+  const { home, engine, original, snapshot } = prepared(t, (at) => {
+    fs.mkdirSync(path.join(at, "media/disk"), { recursive: true });
+    fs.writeFileSync(inHome(at, "media/readme.txt"), "Where drives go\n");
+    ways["one link"].link(at, ".grok");
+  }, false);
+  const grok = inHome(home, ".grok");
+  const drive = inHome(home, "media/disk");
+  const lintHook = snapshot().hooks.find((hook) => hook.command === "npm run lint")!.id;
+  const applied = agentFiles(drive);
+  const putBack = takeAway(t, drive);
+
+  assert.deepEqual(named(engine.allPacksOff().effects), [switched(grok, "missing")]);
+  assert.deepEqual(named(engine.toggleHook(lintHook, false).effects), [
+    `Packdeck found ${grok} missing, so it changed nothing there and kept its record of what it wrote there. Once that folder is back, switch again or, for a pack's hook or tool server, switch its profile off and on. If you removed it yourself, make it again with any file in it first.`,
+  ]);
+  const claudeAfterHook = JSON.parse(fs.readFileSync(inHome(home, ".claude/settings.json"), "utf8"));
+  assert.equal(claudeAfterHook.hooks?.PostToolUse, undefined, "Claude Code hook was switched off");
+
+  assert.deepEqual(named(engine.dedupe({ fix: true }).applied?.effects ?? []), [
+    `Packdeck found ${grok} missing, so it changed nothing there and kept its record of what it wrote there. Once that folder is back, run packdeck dedupe --fix again. If you removed it yourself, make it again with any file in it first.`,
+  ]);
+
+  const set = { operations: [{ op: "switch" as const, id: "profile:Release", enabled: true }] };
+  const check = engine.plugins.check(set);
+  assert.equal(check.ok, true, JSON.stringify(check.refusals));
+  const done = engine.plugins.apply(set, check.digest);
+  assert.deepEqual(named(done.effects), [switched(grok, "missing")]);
+  const undone = engine.plugins.undo(done.id);
+  assert.deepEqual(undone.effects.filter((line) => line.includes(grok) || line.includes("Grok")), []);
+  assert.deepEqual(engine.status().profiles.filter((profile) => profile.on).map((profile) => profile.name), ["Daily"]);
+
+  assert.deepEqual(named(engine.restore()), [restored(grok, "missing")]);
+  putBack();
+  assert.deepEqual(agentFiles(drive), applied, "the absent folder stayed untouched");
+  assert.deepEqual(named(engine.restore()), []);
+  // Restoring a stashed inline hook pretty-prints the originally minified JSON written by agentFolders.
+  const afterRestore = agentFiles(home);
+  assert.deepEqual(JSON.parse(afterRestore.get(".claude/settings.json")!), JSON.parse(original.get(".claude/settings.json")!));
+  afterRestore.delete(".claude/settings.json");
+  const expectedRestore = new Map(original);
+  expectedRestore.delete(".claude/settings.json");
+  assert.deepEqual(afterRestore, expectedRestore);
 });

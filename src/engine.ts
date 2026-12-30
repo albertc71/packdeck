@@ -1018,8 +1018,8 @@ export function openEngine(options: EngineOptions) {
     }
   };
   // Skill and profile switches, All off, the duplicate fix, the Grok setting and Restore go on for everything else while
-  // an agent's own folder or one of its subagents' is closed or emptied, or missing for Restore, and say so for each folder
-  // they left out. The result a receipt keeps is this one, so it names the folders too.
+  // an agent's own folder or one of its subagents' is closed or emptied, or missing for Restore or for a recorded linked
+  // Grok folder, and say so for each folder they left out. The result a receipt keeps is this one, so it names the folders too.
   type Outcome = (once: string) => string;
   const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome: Outcome = (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again.`, subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
     const closed = [...agents, ...subagents];
@@ -1034,11 +1034,11 @@ export function openEngine(options: EngineOptions) {
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
   // A hook, subagent, command or tool server switch, and a yes given or taken back, leave out only a folder that is gone,
-  // replaced or emptied: a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the
-  // line says what refreshes a pack's part instead.
+  // replaced, emptied or a missing linked Grok folder: a closed one stops the work with an error that names it. A yes
+  // cannot be taken back twice, so the line says what refreshes a pack's part instead.
   const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named,
     (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again or, for a pack's hook or tool server, switch its profile off and on.`,
-    undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record || folder.emptied), subagents: [] });
+    undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record || folder.emptied || folder.missing), subagents: [] });
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
