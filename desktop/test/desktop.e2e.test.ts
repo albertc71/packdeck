@@ -1110,7 +1110,7 @@ journey("Hooks names a rejected Antigravity file and shows its hooks on only aft
   const warning = await alert.innerText();
   assert.ok(warning.includes(own), warning);
   assert.match(warning, /Stop\[0\].*command/i);
-  const rows = page.locator(".hook-card");
+  const rows = page.locator("[data-hook-id]");
   const inRejectedFile = rows.filter({ hasText: /echo (finish-check|guard)/ });
   for (const command of ["echo finish-check", "echo guard"]) {
     await inRejectedFile.filter({ hasText: command }).getByText("Not loaded", { exact: true }).first().waitFor();
@@ -1119,12 +1119,11 @@ journey("Hooks names a rejected Antigravity file and shows its hooks on only aft
   const codex = rows.filter({ hasText: "echo codex-control" }).getByRole("switch", { checked: true });
   await codex.waitFor();
 
-  await click(page, "Compact List");
-  const compact = page.locator("tr[data-hook-id]").filter({ hasText: /echo (finish-check|guard)/ });
-  assert.equal(await compact.getByText("Not loaded", { exact: true }).count(), 2);
-  assert.equal(await compact.getByRole("switch").count(), 0);
+  await view(page, "Tiles");
+  assert.equal(await inRejectedFile.getByText("Not loaded", { exact: true }).count(), 2);
+  assert.equal(await inRejectedFile.getByRole("switch").count(), 0);
 
-  await click(page, "Coverage Matrix");
+  await view(page, "Who has what");
   const matrixRows = page.locator('[data-matrix-row-kind="hook"]');
   const agyCells = matrixRows.filter({ hasText: /finish \(Stop:\*\)|guard \(PreToolUse:run_command\)/ }).locator('[data-matrix-cell$="::antigravity"]');
   const codexCell = matrixRows.filter({ hasText: "echo codex-control" }).locator('[data-matrix-cell$="::codex"]');
@@ -1134,32 +1133,31 @@ journey("Hooks names a rejected Antigravity file and shows its hooks on only aft
   assert.equal(await agyCells.locator('[aria-label*="Not loaded"]').count(), 2);
   assert.equal(await agyCells.getByRole("button").count(), 0);
   assert.equal(await codexCell.getAttribute("data-matrix-state"), "on");
-  await page.locator('[data-matrix-kind="all"]').click();
-  assert.deepEqual(await matrixStates(), ["not-loaded", "not-loaded"]);
-  await page.getByRole("combobox", { name: "Filter matrix status" }).selectOption("on");
+  await page.getByLabel("Filter by state").selectOption("on");
   assert.equal(await agyCells.count(), 0);
   assert.equal(await codexCell.getAttribute("data-matrix-state"), "on");
 
   write(nativeStop);
-  await click(page, "Refresh");
+  await view(page, "Refresh");
   await alert.waitFor({ state: "hidden" });
+  await page.getByLabel("Filter by state").selectOption("all");
   await agyCells.nth(1).waitFor();
   assert.deepEqual(await matrixStates(), ["on", "on"]);
   assert.equal(await codexCell.getAttribute("data-matrix-state"), "on");
-  await click(page, "Compact List");
-  assert.equal(await compact.getByRole("switch", { checked: true }).count(), 2);
-  await click(page, "Card Grid");
+  await view(page, "Tiles");
+  assert.equal(await inRejectedFile.getByRole("switch", { checked: true }).count(), 2);
+  await view(page, "List");
   assert.equal(await inRejectedFile.getByRole("switch", { checked: true }).count(), 2);
   await codex.waitFor();
 
   fs.writeFileSync(own, "{");
   fs.unlinkSync(path.join(env.PACKDECK_CODEX_HOME!, "hooks.json"));
-  await page.getByRole("tab", { name: /^Skills/ }).click();
-  await click(page, "Refresh");
-  await page.getByRole("tab", { name: /^Hooks\b/ }).click();
+  await hubTab(page, "skills").click();
+  await view(page, "Refresh");
+  await hubTab(page, "hooks").click();
   await alert.getByText(/invalid JSON/).waitFor();
   assert.equal(await rows.count(), 0);
-  assert.equal(await page.getByText(/No hooks discovered|Add a pack or click Refresh/).count(), 0);
+  assert.equal(await page.getByText(/No hooks yet|No hooks discovered|Add a pack or click Refresh/).count(), 0);
   await page.getByRole("button", { name: "Re-scan", exact: true }).waitFor();
 });
 
@@ -1751,9 +1749,8 @@ journey("shared hook files do not show as running or make a personal hook look d
   assert.equal(await cards.count(), 1);
   const own = await cards.first().innerText();
   assert.match(own, /echo same-check/);
-  assert.match(own, /Claude/);
-  assert.match(own, /Grok Build terminal/);
-  assert.doesNotMatch(own, /Duplicate load/);
+  await cards.first().getByRole("img", { name: /Claude.*Grok Build terminal/ }).waitFor();
+  assert.doesNotMatch(own, /Duplicate load|Loads twice/);
 
   await hubTab(page, "agents").click();
   await page.locator("[data-agent-id]").getByText("researcher", { exact: true }).first().waitFor();
@@ -1889,11 +1886,11 @@ journey("Grok Build's plugins folder closed while Claude Code lists a profile's 
 
     reopen();
     await hubTab(page, "skills").click();
-    await click(page, "Refresh");
+    await view(page, "Refresh");
     await closedNotice(page, "Plugins").waitFor({ state: "detached" });
     await everySkill("Refresh with the folder open");
     reopen = denyRead(plugins);
-    await click(page, "Refresh");
+    await view(page, "Refresh");
     await closedNotice(page, "Plugins").waitFor();
     await everySkill("Refresh with the folder closed again");
     await namesClosed(page, "Plugins", plugins, "Refresh with the folder closed again");
@@ -1961,7 +1958,7 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
     await namesClosed(page, "Profile plugin", plugin, "opening the Library");
     await shot(page, "closed-profile-plugin-folder-skills");
     reopen();
-    await click(page, "Refresh");
+    await view(page, "Refresh");
     await closedNotice(page, "Profile plugin").waitFor({ state: "detached" });
 
     await tab(page, "Home");
@@ -1983,14 +1980,14 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
     await idle(page);
     await shot(page, "closed-profile-plugin-folder-deduplicate");
     await tab(page, "Installed");
-    await click(page, "Refresh");
+    await view(page, "Refresh");
     await closedNotice(page, "Profile plugin").waitFor();
     await everySkill("Refresh with the folder closed again");
     await namesClosed(page, "Profile plugin", plugin, "Refresh with the folder closed again");
     reopen();
     assert.deepEqual(agentFiles(), before, "Deduplicate changed no agent's file");
 
-    await click(page, "Refresh");
+    await view(page, "Refresh");
     await closedNotice(page, "Profile plugin").waitFor({ state: "detached" });
     await tab(page, "Home");
     if (!await fix.isVisible()) await click(page, "Show duplicates");

@@ -6,7 +6,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
-import { panelWindow, waitForDom } from "./panel-setup.ts";
+import { openItem, openPart, panelWindow, waitForDom } from "./panel-setup.ts";
 
 function hookPanel(t: TestContext, event: "SessionEnd" | "PreToolUse", launchBudget?: string) {
   const { dir, dom, mount } = panelWindow(t);
@@ -38,7 +38,9 @@ function hookPanel(t: TestContext, event: "SessionEnd" | "PreToolUse", launchBud
   const inspect = async () => {
     await press("Skills", at('#nav [data-focus-key="nav:skills"]'));
     await press("Hooks", at('[data-focus-key="hub-tab:hooks"]'));
-    await press("Test Run", at('.hook-card [data-focus-key^="hook-test-open:"]'));
+    await waitForDom(doc, "hook row", () => doc.querySelector("[data-hook-id]"));
+    await openItem(doc, doc.querySelector("[data-hook-id]"));
+    await openPart(doc, "try");
   };
   return { doc, dom, engine, budget, press, at, timeout, inspect };
 }

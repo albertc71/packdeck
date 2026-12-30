@@ -234,13 +234,11 @@ test("Test Run says Claude Code and Codex background command hooks cannot block,
     await waitForDom(doc, label, () => find()?.disabled === false);
     find()!.click();
   };
-  const openScript = (name: string) => () => {
-    const card = [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes(name));
-    return card?.querySelector<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]');
-  };
-  const close = () => doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]');
   const runScript = async (name: string) => {
-    await press(`the ${name} hook`, openScript(name));
+    const findRow = () => [...doc.querySelectorAll("[data-hook-id]")].find((el) => el.textContent?.includes(name));
+    await waitForDom(doc, `the ${name} hook`, findRow);
+    await openItem(doc, findRow()!);
+    await openPart(doc, "try");
     await press("Run", () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]'));
     await waitForDom(doc, `the ${name} result`, () => doc.querySelector('[data-testid="hook-test-result"]'));
     const result = doc.querySelector('[data-testid="hook-test-result"]')!;
@@ -256,15 +254,15 @@ test("Test Run says Claude Code and Codex background command hooks cannot block,
   await press("Hooks", () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]'));
 
   assert.deepEqual(await runScript("claude-async.mjs"), { badge: "Deny · does not block", note: "A background command hook cannot block PreToolUse in Claude Code.", withhold: false });
-  await press("Close inspector", close);
+  await closePanel(doc);
   assert.deepEqual(await runScript("claude-rewake.mjs"), { badge: "Deny · does not block", note: "A background command hook cannot block PreToolUse in Claude Code; exit code 2 still wakes Claude.", withhold: false });
-  await press("Close inspector", close);
+  await closePanel(doc);
   assert.deepEqual(await runScript("claude-sync.mjs"), { badge: "Deny · blocks action", note: undefined, withhold: false });
-  await press("Close inspector", close);
+  await closePanel(doc);
   assert.deepEqual(await runScript("codex-post-async.mjs"), { badge: "Deny · does not block", note: "A background command hook cannot block PostToolUse in Codex.", withhold: false });
-  await press("Close inspector", close);
+  await closePanel(doc);
   assert.deepEqual(await runScript("codex-sync.mjs"), { badge: "Deny · blocks action", note: undefined, withhold: false });
-  await press("Close inspector", close);
+  await closePanel(doc);
 
   assert.deepEqual(await runScript("codex-async.mjs"), { badge: "Deny · does not block", note: "A background command hook cannot block PreToolUse in Codex.", withhold: false });
   const guardrails = () => doc.querySelector('section[aria-label="Saved guardrails"]');
@@ -350,17 +348,19 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   const at = (selector: string) => () => doc.querySelector<HTMLButtonElement>(selector);
 
   const inspectHook = async (id: string) => {
-    await press(`open ${id}`, at(`[data-focus-key="hook-test-open:${id}"]`));
+    await waitForDom(doc, `hook ${id}`, () => doc.querySelector(`[data-hook-id="${id}"]`));
+    await openItem(doc, doc.querySelector(`[data-hook-id="${id}"]`));
+    await openPart(doc, "try");
     await waitForDom(doc, `preview ${id}`, () => doc.querySelector('[data-testid="hook-preview-hash"]'));
     const previewText = doc.querySelector('[data-testid="hook-test-run-tab"]')!.textContent ?? "";
     await press(`run ${id}`, at('[data-focus-key="hook-test-run"]'));
     await waitForDom(doc, `result ${id}`, () => doc.querySelector('[data-testid="hook-test-result"]'));
     const badge = doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent;
     const resultText = doc.querySelector('[data-testid="hook-test-result"]')!.textContent ?? "";
-    await press(`overview ${id}`, at('[data-focus-key="inspector-tab:overview"]'));
-    await waitForDom(doc, `overview body ${id}`, () => doc.querySelector('[data-testid="hook-overview"]'));
-    const overviewText = doc.querySelector('[data-testid="hook-overview"]')!.textContent ?? "";
-    await press(`close ${id}`, at('button[aria-label="Close inspector"]'));
+    await openPart(doc, "when");
+    await waitForDom(doc, `details ${id}`, () => doc.querySelector('[data-part="when"] dl'));
+    const overviewText = doc.querySelector('[data-part="when"] dl')!.textContent ?? "";
+    await closePanel(doc);
     return { badge, resultText, previewText, overviewText };
   };
 
@@ -382,23 +382,23 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
 
   const rClaudeBlock = await inspectHook(claudeBlock.id);
   assert.equal(rClaudeBlock.badge, "Fail closed · blocks action");
-  assert.match(rClaudeBlock.overviewText, /Fail policy & timeoutFail-closed/);
+  assert.match(rClaudeBlock.overviewText, /If it failsFail-closed/);
 
   const rClaudeAsync = await inspectHook(claudeAsync.id);
   assert.equal(rClaudeAsync.badge, "Fail open");
   assert.match(rClaudeAsync.previewText, /Claude Code ignores onFailure: "block" on background/);
   assert.match(rClaudeAsync.resultText, /A background command hook cannot block PreToolUse in Claude Code\./);
-  assert.match(rClaudeAsync.overviewText, /Fail policy & timeoutFail-open \(background\)/);
+  assert.match(rClaudeAsync.overviewText, /If it failsFail-open \(background\)/);
 
   const rClaudeIgnored = await inspectHook(claudeIgnored.id);
   assert.equal(rClaudeIgnored.badge, "Fail open");
   assert.match(rClaudeIgnored.previewText, /Claude Code ignores failClosed; set onFailure to "block"/);
-  assert.match(rClaudeIgnored.overviewText, /Fail policy & timeoutFail-open/);
+  assert.match(rClaudeIgnored.overviewText, /If it failsFail-open/);
 
   const rClaudeStop = await inspectHook(claudeStop.id);
   assert.equal(rClaudeStop.badge, "Fail closed · does not block");
   assert.match(rClaudeStop.resultText, /Claude Code's documentation does not say that a failed hook blocks Stop\./);
-  assert.match(rClaudeStop.overviewText, /Fail policy & timeoutFail-closed \(does not block\)/);
+  assert.match(rClaudeStop.overviewText, /If it failsFail-closed \(does not block\)/);
 
   const rClaudeStopFb = await inspectHook(claudeStopFbHook.id);
   assert.equal(rClaudeStopFb.badge, "Inject · blocks action");
@@ -406,13 +406,13 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
 
   const rCodexBlock = await inspectHook(codexBlock.id);
   assert.equal(rCodexBlock.badge, "Fail closed · blocks action");
-  assert.match(rCodexBlock.overviewText, /Fail policy & timeoutFail-closed/);
+  assert.match(rCodexBlock.overviewText, /If it failsFail-closed/);
 
   const rCodexAsync = await inspectHook(codexAsync.id);
   assert.equal(rCodexAsync.badge, "Fail open");
   assert.match(rCodexAsync.previewText, /Codex skips async command hooks configured with onFailure: "block"/);
   assert.match(rCodexAsync.resultText, /Codex skips async command hooks configured with onFailure: "block"\./);
-  assert.match(rCodexAsync.overviewText, /Fail policy & timeoutFail-open \(async, skipped\)/);
+  assert.match(rCodexAsync.overviewText, /If it failsFail-open \(async, skipped\)/);
 
   const rGrokStop = await inspectHook(grokStop.id);
   assert.equal(rGrokStop.badge, "Inject · blocks action");
@@ -420,17 +420,18 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
 
   const rCopilot = await inspectHook(copilotPre.id);
   assert.equal(rCopilot.badge, "Fail closed · blocks action");
-  assert.match(rCopilot.overviewText, /Fail policy & timeoutFail-closed on errors/);
+  assert.match(rCopilot.overviewText, /If it failsFail-closed on errors/);
 
-  await press(`open ${copilotStand.id}`, at(`[data-focus-key="hook-test-open:${copilotStand.id}"]`));
-  await press(`overview ${copilotStand.id}`, at('[data-focus-key="inspector-tab:overview"]'));
-  await waitForDom(doc, `overview body ${copilotStand.id}`, () => doc.querySelector('[data-testid="hook-overview"]'));
-  assert.match(doc.querySelector('[data-testid="hook-overview"]')!.textContent ?? "", /Fail policy & timeoutFail-closed on errors/);
-  await press(`close ${copilotStand.id}`, at('button[aria-label="Close inspector"]'));
+  await waitForDom(doc, `hook ${copilotStand.id}`, () => doc.querySelector(`[data-hook-id="${copilotStand.id}"]`));
+  await openItem(doc, doc.querySelector(`[data-hook-id="${copilotStand.id}"]`));
+  await openPart(doc, "when");
+  await waitForDom(doc, `details ${copilotStand.id}`, () => doc.querySelector('[data-part="when"] dl'));
+  assert.match(doc.querySelector('[data-part="when"] dl')!.textContent ?? "", /If it failsFail-closed on errors/);
+  await closePanel(doc);
 
   const rCursor = await inspectHook(cursorShell.id);
   assert.equal(rCursor.badge, "Invalid JSON · blocks action");
-  assert.match(rCursor.overviewText, /Fail policy & timeoutFail-open, invalid output blocks/);
+  assert.match(rCursor.overviewText, /If it failsFail-open, invalid output blocks/);
 });
 
 test("Test Run refuses Codex JSON answers with bad fields, names the field once on denials, non-denials, running async commands, and Interrupt, honors onFailure: block, and shows refusal notes under saved guardrails", async (t) => {

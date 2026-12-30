@@ -833,7 +833,7 @@ test("Instructions tab lists rules in linked subfolders, names excluded linked s
   });
 
   try {
-    const { doc, nav, button } = await setup(
+    const { doc, nav, refresh } = await setup(
       t,
       (_name, result) => result,
       (dir) => {
@@ -901,7 +901,7 @@ test("Instructions tab lists rules in linked subfolders, names excluded linked s
     assert.match(bannerText, /Skipped rules folder outside home directories: ~\/claude\/rules\/outside/);
 
     reopenAll();
-    button("Refresh").click();
+    await refresh();
 
     await waitForDom(doc, "Unlocked rule appears after Refresh", () =>
       Boolean(doc.querySelector('[data-instruction-file="rule:claude:locked/private.md"]')),
