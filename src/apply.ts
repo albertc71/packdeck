@@ -5545,11 +5545,15 @@ export function placesOf(audited: { id: string; where: string; claude?: true; re
 
 // A row for each thing the copies hold that no listed part accounts for, still active only where a copy other than one in
 // Claude Code's cache holds it. Copy-level rows from comparing against nothing are dropped so approved parts are not
-// blamed; the gap row with no copy stays.
-export function unlistedParts(audited: { id: string; where: string; copy?: string; uncompared?: string; claude?: true }[]) {
+// blamed; gap rows with no copy stay without status or activeIn.
+export function unlistedParts(audited: { id: string; where: string; copy?: string; uncompared?: string; unlisted?: true; claude?: true }[]) {
   const checked = audited.filter((item) => item.copy === undefined || item.uncompared === undefined);
   return [...new Set(checked.map((item) => item.id))].map((id) => {
-    const { activeIn, oldCopies } = placesOf(checked, id);
+    const rows = checked.filter((item) => item.id === id);
+    if (rows.every((item) => item.uncompared !== undefined || item.unlisted === true)) {
+      return { id, kind: "unknown" as const };
+    }
+    const { activeIn, oldCopies } = placesOf(rows, id);
     return { id, kind: "unknown" as const, ...(activeIn.length > 0 ? { status: "still-active" as const, activeIn } : {}), ...(oldCopies.length > 0 ? { oldCopies } : {}) };
   });
 }
@@ -7276,17 +7280,22 @@ function ownGrokNames(entries: FileJournal["entries"]): Set<string> {
 
 // The names Grok Build's settings switch off, read now. packdeck is true for an entry that switching a library skill on
 // takes out again (grokSettings): Packdeck's own entry in disabled, while no ignore entry also keeps the name off.
-export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name: string; packdeck: boolean }> {
+export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name: string; packdeck: boolean; ownershipUnknown?: true }> {
   if (options.homes.inactiveAgents?.includes("grok")) return [];
   const file = grokConfigFile(options);
   const { disabled, ignored } = readGrokDisabled(file);
-  const book = Object.values(readState(home).state.files).find((journal) => sameFile(journal.path, file));
+  const { state, error: stateError } = readState(home);
+  const book = Object.values(state.files).find((journal) => sameFile(journal.path, file));
   const own = ownGrokNames(withoutGrokLeftovers(book?.entries ?? []));
   const off = new Map<string, boolean>();
   for (const value of disabled) off.set(value, own.has(value));
   // An ignore entry keeps its name off whatever disabled lists, so switching the skill on cannot turn it back on.
   for (const name of ignored) off.set(name, false);
-  return [...off].map(([name, packdeck]) => ({ name, packdeck }));
+  return [...off].map(([name, packdeck]) => ({
+    name,
+    packdeck: stateError ? false : packdeck,
+    ...(stateError && !ignored.has(name) ? { ownershipUnknown: true as const } : {}),
+  }));
 }
 
 function hasJournaledGrokCompat(state: StateFile, file: string): boolean {

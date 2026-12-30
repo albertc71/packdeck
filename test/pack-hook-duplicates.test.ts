@@ -1008,6 +1008,7 @@ for (const change of ["renamed", "deleted"]) {
     if (change === "renamed") panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
     else panel["packdeck.profile.delete"]({ name: "Work" });
     let checked = 0;
+    const savedProfiles = fs.readFileSync(path.join(home, "profiles.json"), "utf8");
     for (const pack of ["approved", "removed"]) {
       if (pack === "removed") {
         if (change === "renamed") panel["packdeck.profile.remove"]({ name: "Daily", pack: part.packId! });
@@ -1015,18 +1016,23 @@ for (const change of ["renamed", "deleted"]) {
         assert.equal(fs.existsSync(plugin), false, "nothing outside the copy names the old profile any more");
       }
       const both = pack === "approved" ? ["installed antigravity", "library antigravity"] : ["installed antigravity"];
-      for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
-        write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": { enabled: false } } }));
-        write(hooksFile, JSON.stringify({ [part.id]: { ...installed[part.id], enabled: hookOn } }));
-        write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled: personalOn, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: `node "${own}"` }] }] } }));
-        const marks = panel["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate")
-          .map(({ sourceKind, duplicateStatus }) => `${sourceKind} ${duplicateStatus.harnesses}`).sort();
-        const twice = pluginOn && hookOn && personalOn;
-        assert.deepEqual([marks, reported()], twice ? [both, ["antigravity"]] : [[], []], JSON.stringify({ pack, pluginOn, hookOn, personalOn }));
-        checked++;
+      for (const damagedProfiles of pack === "removed" ? [false, true] : [false]) {
+        write(path.join(home, "profiles.json"), damagedProfiles ? "{}\n" : savedProfiles);
+        for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
+          write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": { enabled: false } } }));
+          write(hooksFile, JSON.stringify({ [part.id]: { ...installed[part.id], enabled: hookOn } }));
+          write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled: personalOn, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: `node "${own}"` }] }] } }));
+          const marks = panel["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate")
+            .map(({ sourceKind, duplicateStatus }) => `${sourceKind} ${duplicateStatus.harnesses}`).sort();
+          const twice = pluginOn && hookOn && personalOn;
+          const expectedMarks = damagedProfiles ? ["installed antigravity"] : both;
+          assert.deepEqual([marks, reported()], twice ? [expectedMarks, ["antigravity"]] : [[], []], JSON.stringify({ pack, damagedProfiles, pluginOn, hookOn, personalOn }));
+          checked++;
+        }
       }
+      write(path.join(home, "profiles.json"), savedProfiles);
     }
-    assert.equal(checked, 16);
+    assert.equal(checked, 24);
   });
 }
 

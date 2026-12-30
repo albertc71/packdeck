@@ -1430,7 +1430,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (hasMods) console.error(MOD_WARNING);
       return;
     }
-    console.log(`Read-only third-party agent plugins (${report.summary.thirdParty} third-party, ${report.summary.packdeckGenerated} Packdeck-generated)`);
+    console.log(`Read-only third-party agent plugins (${report.summary.thirdParty} third-party, ${report.summary.packdeckGenerated} Packdeck-generated${report.summary.unknownOrigin ? `, ${report.summary.unknownOrigin} origin unknown` : ""})`);
     if (report.incomplete) console.log("The plugin list may be incomplete.");
     if (report.plugins.length === 0 && !report.incomplete) {
       console.log("No installed native agent plugins found.");
@@ -1444,7 +1444,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           p.parts.mcpServers.length ? `${p.parts.mcpServers.length} MCP (${p.parts.mcpServers.join(", ")})` : "",
         ].filter(Boolean).join(", ");
         const overlap = p.overlaps.length ? ` · overlaps: ${[...new Set(p.overlaps.map((o) => o.profile))].join(", ")}` : "";
-        const origin = p.origin === "packdeck-generated" ? " [Packdeck]" : "";
+        const origin = p.origin === "packdeck-generated" ? " [Packdeck]" : p.origin === "unknown" ? " [origin unknown]" : "";
         console.log(`${p.agentLabel} · ${p.pluginId}${origin} · ${p.state}${parts ? ` · ${parts}` : ""}${overlap}`);
         const copies = new Set(p.mods?.map((mod) => mod.installPath));
         for (const mod of p.mods ?? []) console.log(visible(`  ${modWords(mod)}${copies.size > 1 || mod.installPath !== p.installPath ? `, in ${mod.installPath}` : ""}`));

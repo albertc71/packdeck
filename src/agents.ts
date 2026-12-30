@@ -265,6 +265,7 @@ function scanAgentDir(
     grokConfigFile: string;
     grokToggles: Record<string, boolean>;
     state: StateFile;
+    stateError?: string;
     allowNestedAgentMd?: boolean;
     acceptToml?: boolean;
     records: AgentRecord[];
@@ -314,6 +315,15 @@ function scanAgentDir(
           return { harness, status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." };
         }
         const disabled = opts.grokToggles[meta.name] === false;
+        if (disabled && opts.stateError) {
+          return {
+            harness,
+            status: "read-only",
+            canToggle: false,
+            mode: "config",
+            detail: `Disabled in ~/.grok/config.toml; Packdeck cannot tell whether it switched this subagent off: ${opts.stateError}`,
+          };
+        }
         const byPackdeck = disabled && journalHasPointer(
           opts.state,
           opts.grokConfigFile,
@@ -666,7 +676,7 @@ export function markAgentPluginDuplicates(records: AgentRecord[], overlaps: read
 // unopened hears of each folder of subagents, or folder inside one, that Packdeck cannot look inside.
 export function scanAgents(homes: Homes, home: string, { unopened }: Pick<DiscoverOptions, "unopened"> = {}): AgentRecord[] {
   const records: AgentRecord[] = [];
-  const { state } = readState(home);
+  const { state, error: stateError } = readState(home);
   const { dirs, grokConfigFile, homeScope } = installedAgentDirs(homes);
   const grokToggles = readGrokSubagentTogglesFromFile(grokConfigFile, undefined, homeScope);
   const codexConfig = path.join(homes.codex, "config.toml");
@@ -681,6 +691,7 @@ export function scanAgents(homes: Homes, home: string, { unopened }: Pick<Discov
       grokConfigFile,
       grokToggles,
       state,
+      stateError,
       allowNestedAgentMd: spec.allowNestedAgentMd,
       acceptToml: spec.acceptToml,
       records,

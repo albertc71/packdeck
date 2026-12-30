@@ -25,7 +25,10 @@ import test, { type TestContext } from "node:test";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { codexCommandSkills } from "../src/commands.ts";
 import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes } from "../src/paths.ts";
 import type { LoadoutWarning } from "../src/loadout.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import type { Profile, StateFile } from "../src/types.ts";
 import { mcpStateBadgeText } from "../desktop/src/panel/hub-shared.ts";
@@ -579,8 +582,8 @@ test("switching an own hook off on a damaged profiles.json or state.json keeps t
   }
 });
 
-// Intent: origin/main added loadState inside antigravitySwitchPreview (called by loadout) and loadProfiles inside
-// codexCommandSkills (called by blind-spots). Both read-only paths must name the damaged file and leave it intact.
+// Intent: Loadout previews Antigravity copies only when a copy holds hooks, and blind-spots scans Codex profile command
+// skills only when Codex is detected. Both read-only paths must name the damaged file and leave it intact.
 test("loadout keeps working and names a damaged state.json when an Antigravity copy holds hooks", (t) => {
   const { engine, homes, at } = hookedLibrary(t);
   const hooksFile = path.join(homes.gemini, "plugins", "pd-daily", "hooks.json");
@@ -609,4 +612,54 @@ test("blind-spots keeps working and names a damaged profiles.json once when Code
   assert.deepEqual([...codexCommandSkills(homes, homes.packdeck, directWarnings)], []);
   assert.deepEqual(directWarnings, [{ path: file, scope: "library", message: error }]);
   assert.equal(fs.readFileSync(file, "utf8"), text);
+});
+
+// Intent: docs/plugin-parts.md reserves still-active and activeIn for copies holding a part, never audit gap rows.
+test("an empty library with damaged state.json keeps the audit gap warning without reporting still-active or activeIn", (t) => {
+  const root = scratchFolder(t, "packdeck-empty-gap-");
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.packdeck, { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const requests = createPanelRequests(engine);
+  const file = path.join(homes.packdeck, "state.json");
+  fs.writeFileSync(file, "{}\n");
+  const parts = engine.parts();
+  const summaries = requests["packdeck.snapshot"]().partSummaries;
+  for (const [label, rows] of [["engine.parts", parts], ["partSummaries", summaries]] as const) {
+    assert.ok(rows.some((row) => row.kind === "unknown" && row.id.includes("state.json")), label);
+    assert.deepEqual(rows.filter((row) => row.kind === "unknown" && (row.status === "still-active" || (row.activeIn?.length ?? 0) > 0)), [], label);
+  }
+});
+
+// Intent: VISION.md: when state.json cannot be read, Packdeck does not attribute disabled items or unverified plugin copies to outside ownership.
+test("damaging takeovers in a populated state.json keeps ownership unknown instead of external or third-party", (t) => {
+  const { engine, homes, at } = hookedLibrary(t);
+  const agyHooks = path.join(homes.gemini, "hooks.json");
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  fs.writeFileSync(agyHooks, JSON.stringify({ guard: { enabled: false, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "echo guard" }] }] } }));
+  const piExt = path.join(homes.userHome ?? path.dirname(homes.packdeck), ".pi", "agent", "extensions", "sample.ts");
+  fs.mkdirSync(path.dirname(piExt), { recursive: true });
+  fs.writeFileSync(piExt, "export default function () {}\n");
+  fs.writeFileSync(path.join(path.dirname(path.dirname(piExt)), "settings.json"), JSON.stringify({ extensions: ["-extensions/sample.ts"] }));
+  const grokAgent = path.join(homes.grok, "agents", "helper.md");
+  fs.mkdirSync(path.dirname(grokAgent), { recursive: true });
+  fs.writeFileSync(grokAgent, "---\nname: helper\ndescription: Helps\n---\n\nHelp.\n");
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), '[skills]\ndisabled = ["test-first"]\n[subagents.toggle]\nhelper = false\n');
+  const grokPluginDir = path.join(homes.grok, "plugins", "pd-daily");
+  fs.mkdirSync(path.join(grokPluginDir, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(grokPluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pd-daily" }));
+  const file = at("state.json");
+  const good = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...good, takeovers: "not-a-list" }));
+  const agyHook = engine.hooks().find((h) => h.rootId === "gemini" && h.groupName === "guard")!;
+  assert.equal(agyHook.states[0].status, "read-only");
+  const piHook = engine.hooks().find((h) => h.rootId === "pi" && h.name === "sample.ts")!;
+  assert.equal(piHook.states[0].status, "read-only");
+  const helperAgent = engine.agents().find((a) => a.name === "helper")!;
+  assert.equal(helperAgent.states.find((s) => s.harness === "grok")?.status, "read-only");
+  const grokOff = engine.grokSkillsOff().find((item) => item.name === "test-first")!;
+  assert.equal(grokOff.ownershipUnknown, true);
+  const grokPlugin = engine.nativePlugins().plugins.find((p) => p.agent === "grok" && p.pluginId === "pd-daily")!;
+  assert.equal(grokPlugin.origin, "unknown");
+  assert.ok(!grokPlugin.warnings.some((w) => w.includes("not recorded in Packdeck's state journal")));
 });

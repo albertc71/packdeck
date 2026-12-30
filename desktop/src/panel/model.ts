@@ -149,7 +149,7 @@ export type Snapshot = {
   loadoutView?: "on" | "off"
   customSkillRoots?: CustomSkillRoot[]
   // The names Grok Build's settings switch off; packdeck is true for an entry switching a library skill on takes out.
-  grokSkillsOff?: Array<{ name: string; packdeck: boolean }>
+  grokSkillsOff?: Array<{ name: string; packdeck: boolean; ownershipUnknown?: boolean }>
   // Ids of the plugins switched off in the plugin list, so the panel hides a view or an agent that is off.
   pluginsOff?: string[]
 }
@@ -513,8 +513,9 @@ export function buildCatalogSkills(
         const settings = h === "grok" && !holders.length ? grokSettings : undefined
         return {
           harness: h,
-          status: pack.libraryOnly ? "read-only" : on ? "on" : settings ?? "off-packdeck",
+          status: pack.libraryOnly ? "read-only" : on ? "on" : settings === "off-unknown" ? "read-only" : settings ?? "off-packdeck",
           ...(!on && holders.length ? { detail: `Off by the switch of ${holders.join(", ")}: switching ${skill.name} on here leaves it off for ${HARNESS_LABELS[h]}` }
+            : settings === "off-unknown" ? { detail: `Off in ${HARNESS_LABELS[h]}'s settings; Packdeck could not read state.json to tell whether it wrote that entry` }
             : settings === "off-external" ? { detail: `Off in ${HARNESS_LABELS[h]}'s own settings, which Packdeck leaves as they are: switching ${skill.name} on here leaves it off` }
             : settings === "off-packdeck" ? { detail: `Off by an entry Packdeck wrote in ${HARNESS_LABELS[h]}'s settings, which switching ${skill.name} on here takes out` }
             : kept.includes(h) ? { detail: `Kept on: ${keptWhy(skill.name, HARNESS_LABELS[h], enabled.keptPlugin(pack.id, skill.name, h))}` }

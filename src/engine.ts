@@ -2766,8 +2766,14 @@ export function openEngine(options: EngineOptions) {
         [...libraryPackIds].map((id) => ({ name, packId: id, enabled })));
       if (enabled && !absentAgents(options.homes).has("grok")) {
         const off = grokSkillsOff(options.home, options);
-        if (off.some((entry) => !entry.packdeck && (entry.name === name || entry.name === skillLinkName(name)))) {
-          report.effects.push(...notSwitched(name, [{ harness: "grok", status: "off-external", detail: "Disabled in ~/.grok/config.toml", canToggle: false }]));
+        const match = off.find((entry) => !entry.packdeck && (entry.name === name || entry.name === skillLinkName(name)));
+        if (match) {
+          report.effects.push(...notSwitched(name, [{
+            harness: "grok",
+            status: match.ownershipUnknown ? "read-only" : "off-external",
+            detail: match.ownershipUnknown ? "Disabled in ~/.grok/config.toml; Packdeck could not read state.json to tell whether it wrote that entry" : "Disabled in ~/.grok/config.toml",
+            canToggle: false,
+          }]));
         }
       }
       if (!installedReport) return { ...report, effects: [...new Set(report.effects)] };

@@ -20,9 +20,9 @@ import { ANTIGRAVITY_MANIFEST_ORDER, antigravityLoadKey, antigravityManifestFaul
 import { insideSource, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, askedProgram, folderSource, gateFrontMatter, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PayloadSource, type PluginParts, type Target } from "./plugin-parts.ts";
 import { resolveLinks } from "./resolve-links.ts";
-import { isSkillMember, isWholePackMember, loadPacks, loadQuarantine, loadSettings, loadState, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
+import { isSkillMember, isWholePackMember, loadPacks, loadQuarantine, loadSettings, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
-import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, StateFile } from "./types.ts";
+import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
 
 export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
 export type LoadoutScope = "workspace" | "installed" | "profile" | "policy";
@@ -1114,16 +1114,7 @@ function antigravityCopies(
   hookHome: HookHome,
   excludedSkills: readonly string[],
 ) {
-  let state: StateFile | null = null;
-  try {
-    state = loadState(home);
-  } catch (error) {
-    warnings.push({
-      path: path.join(home, "state.json"),
-      scope: "library",
-      message: `Could not read state.json: ${error instanceof Error ? error.message : String(error)}`,
-    });
-  }
+  const { state, error: stateError } = readState(home);
   const pushWarningOnce = (warning: LoadoutWarning) => {
     if (warning.path && warnings.some((existing) => existing.path === warning.path)) return;
     warnings.push(warning);
@@ -1169,7 +1160,7 @@ function antigravityCopies(
 
   const current = new Set(profiles.map((profile) => pluginSlug(profile.name)));
   const copyWarnings: DedupeWarning[] = [];
-  const former = formerAntigravityCopies(home, gemini, current, Object.keys(state?.antigravityCopies ?? {}), copyWarnings, undefined, "plain");
+  const former = formerAntigravityCopies(home, gemini, current, Object.keys(state.antigravityCopies ?? {}), copyWarnings, undefined, "plain");
   for (const warning of copyWarnings) {
     // scanHooks already names a tied, enabled closed former copy under its plugins-folder warning.
     if (warning.path && warnings.some((existing) => existing.path === warning.path)) continue;
@@ -1542,7 +1533,7 @@ function antigravityCopies(
 
   if (!plugins || !items.length) return () => [];
   const previewSlugs = new Set([...contenders.map((contender) => contender.slug), ...Object.keys(plugins)]);
-  const preview = state && previewSlugs.size ? antigravitySwitchPreview(home, gemini, packs, plugins, previewSlugs) : null;
+  const preview = !stateError && previewSlugs.size ? antigravitySwitchPreview(home, gemini, packs, plugins, previewSlugs) : null;
   return (flipped?: Profile[]): RawLoadoutEntry[] => {
     const desired = flipped && preview?.(flipped);
     const effectivePlugins: Record<string, unknown> = desired ? { ...plugins } : plugins;
