@@ -8,7 +8,7 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { closedBy, couldNotOpen, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { antigravityRefusedEntries, buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
@@ -3159,17 +3159,29 @@ export function verifyGrokInspect(
   }
 }
 
+// Hears of a folder that keeps Packdeck from a profile's plugin. above is true when that folder is no one plugin's, such as
+// ~/.codex/plugins, so that other plugins lie in it too.
+export type UnopenedPlugin = (folder: string, error: NodeJS.ErrnoException, above?: boolean) => void;
+
+// Names the closed folder that hides copy, a profile's plugin that an agent may load from its own folders. Nothing stops
+// there: Packdeck writes no such copy, so the check warns and every switch goes on. Whoever shows an agent's closed home
+// names that folder itself.
+function tellOfHiddenCopy(harness: "codex" | "antigravity", agentHome: string, copy: string, hidden: ClosedFolder, warnings?: DedupeWarning[], unopenedPlugin?: UnopenedPlugin): void {
+  if (closedBy(agentHome)) return;
+  pushWarningOnce(warnings, { code: "unreadable-path", harness, path: hidden.path, message: `${hidden.path} could not be read (${hidden.error.code ?? "error"})` });
+  unopenedPlugin?.(hidden.path, hidden.error, hidden.path !== copy);
+}
+
 // The copy of a profile's plugin that Codex runs, or undefined when it holds none. Codex 0.179 and 0.180 pick it this
 // way: only a plain folder with a version's name counts, one named local comes first, and otherwise the highest version.
-// Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text. unopenedPlugin hears of the plugin's folder there
-// when Packdeck cannot look inside it, but not of a closed folder above it, which is no one plugin's: only a warning tells of
-// that one. Whoever asked then goes by Packdeck's own folder.
+// Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text.
 export function codexVersion(entries: fs.Dirent[]): string | undefined {
   const versions = entries.filter((entry) => entry.isDirectory() && /^[\w.+-]+$/.test(entry.name)).map((entry) => entry.name).sort();
   return versions.includes("local") ? "local" : versions.at(-1);
 }
 
-export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[], unopenedPlugin?: DiscoverOptions["unopened"]): string | undefined {
+// When a closed folder hides the copy, that folder is named and whoever asked goes by Packdeck's own folder.
+export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[], unopenedPlugin?: UnopenedPlugin): string | undefined {
   const cache = path.join(codexHome, "plugins", "cache", "packdeck", slug);
   try {
     const version = codexVersion(fs.readdirSync(cache, { withFileTypes: true }));
@@ -3179,11 +3191,8 @@ export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarn
     fs.lstatSync(copy);
     return copy;
   } catch (error) {
-    // Whoever shows a closed Codex home names that folder itself.
-    if (!isGone(error) && !closedBy(codexHome)) {
-      pushWarningOnce(warnings, { code: "unreadable-path", harness: "codex", path: cache, message: `${cache} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})` });
-      if ((outermostClosed(cache)?.path ?? cache) === cache) unopenedPlugin?.(cache, error as NodeJS.ErrnoException);
-    }
+    // A folder that can only be entered is not closed to a name in it, but nothing tells which version Codex runs.
+    if (!isGone(error)) tellOfHiddenCopy("codex", codexHome, cache, outermostClosed(cache) ?? { path: cache, error: error as NodeJS.ErrnoException }, warnings, unopenedPlugin);
     return undefined;
   }
 }
@@ -3289,6 +3298,31 @@ export function formerAntigravityCopies(
   }
 }
 
+// When ~/.gemini/config/plugins itself cannot be entered, only a saved profile, the install record or a generated plugin can
+// name a copy Antigravity may still load from it. When it can still be listed, check its own names against the record or
+// generated directory by name, and fall back to outside names only when listing fails. One name suffices to report it once.
+function hiddenAntigravitySlug(
+  root: string,
+  generated: string,
+  current: ReadonlySet<string>,
+  recorded: readonly string[],
+  enabled: (slug: string) => boolean,
+): string | undefined {
+  const saved = [...current].find(enabled);
+  if (saved) return saved;
+  const former = (slug: string) => isPluginSlug(slug) && !current.has(slug) && enabled(slug);
+  let place: string;
+  try { place = normalizePath(fs.realpathSync.native(root)); } catch { place = normalizePath(root); }
+  const known = new Set(recorded.map(normalizePath).filter((file) => path.dirname(file) === place).map((file) => path.basename(file)));
+  try {
+    return fs.readdirSync(root).filter(former).sort()
+      .find((slug) => known.has(slug) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug)));
+  } catch {
+    const generatedNames = folderEntries(generated, undefined).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+    return [...known, ...generatedNames].find(former);
+  }
+}
+
 // The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it
 // installed, which falls behind Packdeck's own when an install fails, so its copy counts wherever it holds one. Grok Build
 // loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
@@ -3301,7 +3335,7 @@ export function loadedPlugins(
   profiles: readonly Profile[],
   warnings?: DedupeWarning[],
   unopened?: DiscoverOptions["unopened"],
-  unopenedPlugin?: DiscoverOptions["unopened"],
+  unopenedPlugin?: UnopenedPlugin,
 ): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const state = loadState(home);
@@ -3330,11 +3364,21 @@ export function loadedPlugins(
     }));
   if (!homes.inactiveAgents?.includes("antigravity")) {
     const current = new Set(profiles.map(({ name }) => pluginSlug(name)));
+    const enabled = (slug: string) => places.antigravity.loads(slug, false);
+    const root = places.antigravity.root;
+    const denied = closedBy(root);
+    const recorded = Object.keys(state.antigravityCopies ?? {});
+    const hidden = denied ? hiddenAntigravitySlug(root, generated, current, recorded, enabled) : undefined;
+    // If a known enabled plugin cannot be looked up, listing for older copies would only warn again for the same folder.
+    if (denied && hidden) {
+      tellOfHiddenCopy("antigravity", homes.gemini, path.join(root, hidden), { path: root, error: denied }, warnings, unopenedPlugin);
+      return { plugins, grokFallbacks };
+    }
     const onClosed = unopenedPlugin && ((slug: string, folder: string, error: NodeJS.ErrnoException) => {
-      if (places.antigravity.loads(slug, false)) unopenedPlugin(folder, error);
+      if (enabled(slug)) unopenedPlugin(folder, error);
     });
-    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, Object.keys(state.antigravityCopies ?? {}), warnings, onClosed)) {
-      if (places.antigravity.loads(slug, false)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
+    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed)) {
+      if (enabled(slug)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
     }
   }
   return { plugins, grokFallbacks };
@@ -3478,10 +3522,10 @@ export function assertPluginsOpen(home: string, registered: Homes): void {
 export function runDedupeCheck(
   home: string,
   registered: Homes,
-  // While showing, unopened hears of Grok Build's plugins folder and unopenedPlugin of a profile's plugin, or a folder in
-  // it, that could not be looked inside. A check that does not only show stops there instead, except at the copy installed
-  // in Codex and at one kept for a former profile, which it warns of and passes over.
-  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: DiscoverOptions["unopened"] },
+  // While showing, unopened hears of Grok Build's plugins folder and unopenedPlugin of a profile's plugin, a folder in it or
+  // one above it, that could not be looked inside. A check that does not only show stops there instead, except at the copy
+  // installed in Codex, one kept for a former profile or a folder above Codex's or Antigravity's copy. It warns there instead.
+  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: UnopenedPlugin },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
   // scan below names it, and still stops at an agent's own closed folder unless the caller is showing.
