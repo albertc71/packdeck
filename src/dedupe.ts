@@ -19,7 +19,7 @@ import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
 import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
-import { assignmentValue, parseTomlHookLayout, readTomlTableBooleans, tomlStatements, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
+import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 
 export type DedupeKind = "skill" | "hook" | "agent";
@@ -935,96 +935,8 @@ export function tomlScalarParts(raw: string): { value: string; suffix: string } 
   return { value: (match?.[1] ?? raw).trim(), suffix: match?.[2] ?? "" };
 }
 
-// Extracts a single balanced TOML inline table `{ ... }` starting at `start` so parsing never scans into later sections.
-function sliceInlineTable(text: string, start: number): string {
-  let i = start;
-  while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
-  if (text[i] !== "{") return "";
-  let depth = 0;
-  let quote: '"' | "'" | null = null;
-  for (let j = i; j < text.length; j++) {
-    const ch = text[j];
-    if (quote) {
-      if (quote === '"' && ch === "\\") {
-        j++;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === "{") {
-      depth++;
-    } else if (ch === "}") {
-      depth--;
-      if (depth === 0) return text.slice(i, j + 1);
-    }
-  }
-  return "";
-}
-
-// Splits a balanced TOML inline table `{ k = v, ... }` into top-level entries, ignoring commas inside strings or nested tables.
-function splitInlineTableEntries(raw: string): Array<{ key: string; value: string }> {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return [];
-  const inner = trimmed.slice(1, -1);
-  const parts: string[] = [];
-  let start = 0;
-  let braceDepth = 0;
-  let bracketDepth = 0;
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if (quote) {
-      if (quote === '"' && ch === "\\") {
-        i++;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === "{") braceDepth++;
-    else if (ch === "}") braceDepth--;
-    else if (ch === "[") bracketDepth++;
-    else if (ch === "]") bracketDepth--;
-    else if (ch === "," && braceDepth === 0 && bracketDepth === 0) {
-      parts.push(inner.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(inner.slice(start));
-  const out: Array<{ key: string; value: string }> = [];
-  for (const part of parts) {
-    const match = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*([\s\S]*?)\s*$/.exec(part);
-    if (!match) continue;
-    const key = match[1] ?? match[2] ?? match[3];
-    if (key) out.push({ key, value: match[4] });
-  }
-  return out;
-}
-
-function readInlineTableBooleans(raw: string): Record<string, boolean> {
-  const out: Record<string, boolean> = {};
-  for (const entry of splitInlineTableEntries(raw)) {
-    if (entry.value === "true" || entry.value === "false") out[entry.key] = entry.value === "true";
-  }
-  return out;
-}
-
-function readNestedInlineCompat(raw: string): { claude?: Record<string, boolean>; cursor?: Record<string, boolean> } {
-  const out: { claude?: Record<string, boolean>; cursor?: Record<string, boolean> } = {};
-  for (const entry of splitInlineTableEntries(raw)) {
-    if ((entry.key === "claude" || entry.key === "cursor") && entry.value.startsWith("{")) {
-      out[entry.key] = readInlineTableBooleans(entry.value);
-    }
-  }
-  return out;
-}
-
 // Grok Build enables Claude and Cursor compatibility by default unless config.toml sets a flag to false
-// (via [compat.claude]/[compat.cursor] tables, dotted keys, or inline tables).
+// (via [compat.claude]/[compat.cursor] tables, dotted keys, or inline tables, respecting TOML key boundaries).
 function readGrokCompatStateFromText(text: string): GrokCompatState {
   const base: GrokCompatState = {
     claude: { skills: true, agents: true, hooks: true },
@@ -1034,56 +946,18 @@ function readGrokCompatStateFromText(text: string): GrokCompatState {
   if (!text) return base;
   base.dottedConflict = hasDottedGrokCompat(text);
 
-  const flags = {
-    claude: { enabled: true, skills: true, agents: true, hooks: true },
-    cursor: { enabled: true, skills: true, agents: true, hooks: true },
+  const resolve = (map: Record<string, boolean>): GrokCompatCategories => {
+    const enabled = map.enabled ?? true;
+    return {
+      skills: enabled && (map.skills ?? true),
+      agents: enabled && (map.agents ?? true),
+      hooks: enabled && (map.hooks ?? true),
+    };
   };
-  const applyMap = (target: "claude" | "cursor", map: Record<string, boolean>) => {
-    for (const k of ["enabled", "skills", "agents", "hooks"] as const) {
-      if (k in map) flags[target][k] = map[k];
-    }
-  };
-
-  let table: string[] = [];
-  for (const statement of tomlStatements(text)) {
-    if ("header" in statement) {
-      const inner = statement.header.replace(/^\[+|\]+$/g, "");
-      table = inner.split(".").map((part) => part.replace(/^["']|["']$/g, ""));
-      continue;
-    }
-    if (!statement.keys || statement.keys.length === 0) continue;
-    const full = [...table, ...statement.keys];
-    if (full[0] !== "compat") continue;
-    const lineEnd = text.indexOf("\n", statement.valueStart);
-    const rawLine = text.slice(statement.valueStart, lineEnd < 0 ? text.length : lineEnd);
-    const value = tomlScalarParts(rawLine).value;
-    if (full.length === 1 && value.startsWith("{")) {
-      const nested = readNestedInlineCompat(sliceInlineTable(text, statement.valueStart));
-      if (nested.claude) applyMap("claude", nested.claude);
-      if (nested.cursor) applyMap("cursor", nested.cursor);
-    } else if (full.length === 2 && (full[1] === "claude" || full[1] === "cursor") && value.startsWith("{")) {
-      applyMap(full[1], readInlineTableBooleans(sliceInlineTable(text, statement.valueStart)));
-    } else if (
-      full.length === 3 &&
-      (full[1] === "claude" || full[1] === "cursor") &&
-      (full[2] === "enabled" || full[2] === "skills" || full[2] === "agents" || full[2] === "hooks")
-    ) {
-      if (value === "false") flags[full[1]][full[2]] = false;
-      else if (value === "true") flags[full[1]][full[2]] = true;
-    }
-  }
 
   return {
-    claude: {
-      skills: flags.claude.enabled && flags.claude.skills,
-      agents: flags.claude.enabled && flags.claude.agents,
-      hooks: flags.claude.enabled && flags.claude.hooks,
-    },
-    cursor: {
-      skills: flags.cursor.enabled && flags.cursor.skills,
-      agents: flags.cursor.enabled && flags.cursor.agents,
-      hooks: flags.cursor.enabled && flags.cursor.hooks,
-    },
+    claude: resolve(readTomlTableBooleans(text, ["compat", "claude"], false, true)),
+    cursor: resolve(readTomlTableBooleans(text, ["compat", "cursor"], false, true)),
     dottedConflict: base.dottedConflict,
   };
 }
@@ -1179,32 +1053,7 @@ export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWar
 // array-of-tables ([[compat.claude]]), or duplicate [compat.claude]/[compat.cursor] header cannot be safely edited
 // by appending or mutating a plain [compat.claude]/[compat.cursor] table header in TOML.
 export function hasDottedGrokCompat(text: string): boolean {
-  let table: string[] = [];
-  const seenCompatTables = new Set<string>();
-  for (const statement of tomlStatements(text)) {
-    if ("header" in statement) {
-      const isArrayTable = statement.header.startsWith("[[");
-      const inner = statement.header.replace(/^\[+|\]+$/g, "");
-      table = inner.split(".").map((part) => part.replace(/^["']|["']$/g, ""));
-      if (isArrayTable && table[0] === "compat" && (table.length === 1 || table[1] === "claude" || table[1] === "cursor")) {
-        return true;
-      }
-      if (!isArrayTable && table.length === 2 && table[0] === "compat" && (table[1] === "claude" || table[1] === "cursor")) {
-        const key = `${table[0]}.${table[1]}`;
-        if (seenCompatTables.has(key)) return true;
-        seenCompatTables.add(key);
-      }
-      continue;
-    }
-    if (!statement.keys || statement.keys.length === 0) continue;
-    const full = [...table, ...statement.keys];
-    if (statement.keys.length > 1 && full[0] === "compat" && (full[1] === "claude" || full[1] === "cursor")) {
-      return true;
-    }
-    if (full.length === 1 && full[0] === "compat") return true;
-    if (full.length === 2 && full[0] === "compat" && (full[1] === "claude" || full[1] === "cursor")) return true;
-  }
-  return false;
+  return hasDottedTableConflict(text, ["compat", "claude"]) || hasDottedTableConflict(text, ["compat", "cursor"]);
 }
 
 export function harnessReads(
@@ -2177,22 +2026,23 @@ export function grokEventSpec(rawEvent: string): { canonical: string; bucket: st
   return { canonical, bucket: GROK_SUBAGENT_END_SPELLINGS.has(rawEvent) ? "subagent_end" : canonical };
 }
 
-// Grok Build 2.0.15 numbers hook groups per canonical event bucket in file key order,
-// keeping raw array indices inside each group's hooks array.
+// Grok Build 2.0.15 deserializes every object entry in a JSON event array as a hook group (even a flat entry
+// without a hooks array) and numbers groups per canonical event bucket in file key order, keeping raw array
+// indices inside each group's hooks array.
 export function grokJsonHookNames(hooksObj: Record<string, unknown>, stem: string): Map<string, string> {
   const out = new Map<string, string>();
   const mergedGroups = new Map<string, number>();
   for (const [rawEvent, groups] of Object.entries(hooksObj)) {
     if (!Array.isArray(groups)) continue;
     const spec = grokEventSpec(rawEvent);
+    if (!spec) continue;
     for (let gi = 0; gi < groups.length; gi += 1) {
       const group = groups[gi];
       if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+      const mergedGi = mergedGroups.get(spec.bucket) ?? 0;
+      mergedGroups.set(spec.bucket, mergedGi + 1);
       const rec = group as Record<string, unknown>;
       if (!Array.isArray(rec.hooks)) continue;
-      const mergedGi = spec ? (mergedGroups.get(spec.bucket) ?? 0) : -1;
-      if (spec) mergedGroups.set(spec.bucket, mergedGi + 1);
-      if (!spec) continue;
       for (let hi = 0; hi < rec.hooks.length; hi += 1) {
         out.set(`${rawEvent}\0${gi}\0${hi}`, `global/${stem}:${spec.canonical}[${mergedGi}].hooks[${hi}]`);
       }
