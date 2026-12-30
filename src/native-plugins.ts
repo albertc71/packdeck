@@ -261,7 +261,7 @@ function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathRe
   return { status: "inside", realPath: cur };
 }
 
-function resolveWithinPlugin(target: string, installPath: string, realRoot: string): PluginPathResolution {
+export function resolveWithinPlugin(target: string, installPath: string, realRoot: string): PluginPathResolution {
   return resolveWithinRoots(target, [{ raw: path.resolve(installPath), real: realRoot }]);
 }
 
@@ -882,7 +882,7 @@ function inspectManifestAt(
   return { manifest: null, status: settled ?? "checked" };
 }
 
-function resolveManifestSubpath(
+export function resolveManifestSubpath(
   root: string,
   rel: string,
   realRoot: string,
@@ -2087,16 +2087,25 @@ export function grokPlugins(homes: Homes) {
   return scanGrokPlugins(resolveHarnessHomes(homes), { version: 1, files: {}, takeovers: [] }, { warnings: [] }, true);
 }
 
-// Never runs agy; reads only plugin metadata files in the Antigravity config folder.
-function scanAntigravityPlugins(
+export interface AntigravityPluginLoad {
+  pluginId: string;
+  folder: string | null;
+  manifest: Record<string, unknown> | null;
+  manifestStatus?: ManifestStatus;
+  state: NativePluginState;
+  stateDetail: string;
+  warnings: string[];
+}
+
+function evaluateAntigravityPlugins(
   geminiHome: string,
   userHome: string,
-  state: StateFile,
   scan: PluginDiscovery,
-): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
-  const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
+  options: { stateOnly?: boolean } = {},
+) {
+  const evaluated: Array<AntigravityPluginLoad & { parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; installationUnknown: boolean }> = [];
   const folders = discoveryFolders("antigravity", geminiHome, scan);
-  if (!folders) return results;
+  if (!folders) return evaluated;
 
   const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
@@ -2112,7 +2121,6 @@ function scanAntigravityPlugins(
   const more = refused.length > 1 ? ` and ${refused.length - 1} more` : "";
   const ignored = `Antigravity ignores every entry in config.json plugins because of an invalid value for "${safeString(refused[0], 100) ?? ""}"${more}`;
 
-  const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(geminiHome, "plugins");
   const skippedPlugins = new Set<string>();
   const folderMap = folders.directPlugins(pluginsDir, geminiHome, "skipped plugins symlink outside Gemini config home", (entry) => {
@@ -2135,7 +2143,7 @@ function scanAntigravityPlugins(
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
     let manifestStatus: ManifestStatus | undefined;
     if (folder) {
-      const inspected = inspectPluginDirectory("antigravity", folder, warnings);
+      const inspected = inspectPluginDirectory("antigravity", folder, warnings, options);
       manifest = inspected.manifest;
       manifestStatus = inspected.manifestStatus;
       parts = inspected.parts;
@@ -2189,10 +2197,44 @@ function scanAntigravityPlugins(
       }
     }
 
+    evaluated.push({
+      pluginId,
+      folder,
+      manifest,
+      manifestStatus,
+      state: stateKind,
+      stateDetail,
+      warnings,
+      parts,
+      unopenedFolders,
+      installationUnknown,
+    });
+  }
+  return evaluated;
+}
+
+export function readAntigravityPluginLoads(geminiHome: string, userHome: string): Map<string, AntigravityPluginLoad> {
+  const scan: PluginDiscovery = { warnings: [] };
+  const map = new Map<string, AntigravityPluginLoad>();
+  for (const { parts: _parts, unopenedFolders: _unopened, installationUnknown: _unknown, ...entry } of evaluateAntigravityPlugins(geminiHome, userHome, scan, { stateOnly: true })) {
+    map.set(entry.pluginId, entry);
+  }
+  return map;
+}
+
+// Never runs agy; reads only plugin metadata files in the Antigravity config folder.
+function scanAntigravityPlugins(
+  geminiHome: string,
+  userHome: string,
+  state: StateFile,
+  scan: PluginDiscovery,
+): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
+  const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
+  return evaluateAntigravityPlugins(geminiHome, userHome, scan).map(({ pluginId, folder, manifest, state: stateKind, stateDetail, warnings, parts, unopenedFolders, installationUnknown }) => {
     const isOwned = folder ? ownedCopies.has(normalizeKeyPath(folder)) : false;
     const { name } = parsePluginRef(pluginId);
 
-    results.push({
+    return {
       id: `antigravity:${pluginId}`,
       agent: "antigravity",
       agentLabel: AGENT_LABELS.antigravity,
@@ -2210,10 +2252,8 @@ function scanAntigravityPlugins(
       parts,
       warnings,
       ...(unopenedFolders.length > 0 ? { unopenedFolders } : {}),
-    });
-  }
-
-  return results;
+    };
+  });
 }
 
 export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): NativePluginReport {

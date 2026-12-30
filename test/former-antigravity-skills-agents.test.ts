@@ -7,7 +7,7 @@ import { buildSkillDuplicateMap } from "../desktop/src/panel/hub-shared.ts";
 import type { CatalogSkill } from "../desktop/src/panel/model.ts";
 import { markAgentPluginDuplicates } from "../src/agents.ts";
 import { grokCustodyOf } from "../src/apply.ts";
-import type { DedupeOverlap } from "../src/dedupe.ts";
+import { loadedPlugins, type DedupeOverlap } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
@@ -194,7 +194,15 @@ test("deleted profile copy without hooks.json or parts record counts via generat
   write(path.join(lookalike, "skills", SKILL, "SKILL.md"), markdown("skill", SKILL));
   write(path.join(lookalike, "agents", AGENT, "agent.md"), markdown("subagent", AGENT));
   write(path.join(lookalike, "plugin.json"), JSON.stringify({ name: "pd-lookalike" }));
+  // Give pd-file a generated-plugin tie so only the directory check keeps the plain file out of loadedPlugins.
+  const plainFileTie = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-file");
+  fs.mkdirSync(plainFileTie, { recursive: true });
   write(path.join(homes.gemini, "plugins", "pd-file"), "not a directory\n");
+  assert.equal(
+    loadedPlugins(homes.packdeck, homes, engine.status().profiles).plugins.some((plugin) => plugin.slug === "pd-file"),
+    false,
+    "plain file pd-file must not be returned by loadedPlugins even with a generated plugin tie",
+  );
 
   const stateSummary = () => {
     const snap = snapshot();
@@ -259,8 +267,9 @@ test("former copy in Packdeck's antigravity-skills layout lists real skills, ski
   assert.equal(snapshot().skillsLoaded.antigravity?.includes(SKILL), false);
 });
 
-test("markAgentPluginDuplicates upgrades shadowed agents, merges active duplicates in sorted order, and skips off or library agents", () => {
+test("markAgentPluginDuplicates upgrades shadowed agents, merges active duplicates in sorted order, and ignores non-former, non-Antigravity, realpath-only, off, or library agents", () => {
   const file = "/home/user/.gemini/agents/release-reviewer/agent.md";
+  const aliasFile = "/home/user/.claude/agents/release-reviewer.md";
   const makeAgent = (overrides: Partial<AgentRecord>): AgentRecord => ({
     id: "agent:installed:gemini:release-reviewer",
     name: AGENT,
@@ -283,12 +292,22 @@ test("markAgentPluginDuplicates upgrades shadowed agents, merges active duplicat
     kind: "agent",
     name: AGENT,
     items: [
-      { id: "root:gemini:agent:release-reviewer", kind: "agent", name: AGENT, root: "gemini", sourceKind: "root", path: file, identity: { realPath: file, sha256: "abc", isSymlink: false } },
+      { id: "root:gemini:agent:release-reviewer", kind: "agent", name: AGENT, root: "gemini", sourceKind: "root", path: file, identity: { realPath: aliasFile, sha256: "abc", isSymlink: false } },
       { id: "published:pd-work:agent:release-reviewer", kind: "agent", name: AGENT, root: "published:pd-work", sourceKind: "profile", slug: "pd-work", path: "/home/user/.gemini/plugins/pd-work/agents/release-reviewer/agent.md", identity: { realPath: "/home/user/.gemini/plugins/pd-work/agents/release-reviewer/agent.md", sha256: "abc", isSymlink: false } },
     ],
     sameContent: true,
     sameRealPath: false,
     detail: "The copy of pd-work installed in Antigravity still carries agent release-reviewer while Antigravity also loads it from gemini; Packdeck leaves that copy in place",
+  };
+  const currentProfileOverlap: DedupeOverlap = {
+    ...overlap,
+    items: [overlap.items[0], { ...overlap.items[1], profileName: "Work" }],
+    detail: "Current profile overlap",
+  };
+  const claudeOverlap: DedupeOverlap = {
+    ...overlap,
+    harness: "claude",
+    detail: "Claude overlap",
   };
   const shadowed = makeAgent({ duplicateStatus: { status: "shadowed", harnesses: ["claude"], detail: "Shadowed by claude" } });
   const merged = makeAgent({
@@ -300,10 +319,21 @@ test("markAgentPluginDuplicates upgrades shadowed agents, merges active duplicat
     ],
     duplicateStatus: { status: "active-duplicate", harnesses: ["claude"], detail: "Matches other (claude)" },
   });
+  const alias = makeAgent({
+    id: "agent:alias",
+    sourceFile: aliasFile,
+    harnesses: ["claude", "grok", "antigravity"],
+    states: [
+      { harness: "claude", status: "on", canToggle: true, mode: "quarantine" },
+      { harness: "grok", status: "on", canToggle: true, mode: "quarantine" },
+      { harness: "antigravity", status: "on", canToggle: true, mode: "quarantine" },
+    ],
+    duplicateStatus: { status: "shadowed", harnesses: ["grok"], detail: "Shadowed by grok" },
+  });
   const off = makeAgent({ id: "agent:off", states: [{ harness: "antigravity", status: "quarantined", canToggle: true, mode: "quarantine" }] });
   const library = makeAgent({ id: "agent:lib", sourceKind: "library" });
 
-  const out = markAgentPluginDuplicates([shadowed, merged, off, library], [overlap]);
+  const out = markAgentPluginDuplicates([shadowed, merged, alias, off, library], [currentProfileOverlap, claudeOverlap, overlap]);
   assert.deepEqual(out[0].duplicateStatus, {
     status: "active-duplicate",
     harnesses: ["antigravity"],
@@ -314,8 +344,9 @@ test("markAgentPluginDuplicates upgrades shadowed agents, merges active duplicat
     harnesses: ["antigravity", "claude"],
     detail: `Matches other (claude); ${overlap.detail}`,
   });
-  assert.deepEqual(out[2].duplicateStatus, { status: "unique" });
+  assert.deepEqual(out[2].duplicateStatus, { status: "shadowed", harnesses: ["grok"], detail: "Shadowed by grok" });
   assert.deepEqual(out[3].duplicateStatus, { status: "unique" });
+  assert.deepEqual(out[4].duplicateStatus, { status: "unique" });
 });
 
 test("CLI packdeck dedupe --check reports renamed and deleted former copies without hooks.json and ignores disabled copies", (t) => {
@@ -349,4 +380,131 @@ test("CLI packdeck dedupe --check reports renamed and deleted former copies with
       assert.match(run.stdout, /^  duplicate \[antigravity\/agent\]: .*pd-work.*release-reviewer/m, id);
     }
   }
+});
+
+test("looping pd-* symlink does not discard sibling former Antigravity copies", (t) => {
+  const { homes, engine, snapshot, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
+  engine.createProfile("Work");
+  engine.deleteProfile("Work");
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
+  write(personalAgentFile, markdown("subagent", AGENT));
+  writeCopy(copyDir, { hooksFile: false });
+  const loop = path.join(homes.gemini, "plugins", "pd-loop");
+  fs.symlinkSync(loop, loop);
+
+  // Check outside whileShowing (where isFolder throws on ELOOP), matching CLI dedupe and hooks.
+  const dedupe = engine.dedupe({});
+  assert.deepEqual(dedupe.activeDuplicates.map((item) => item.kind).sort(), ["agent", "skill"]);
+  const snap = snapshot();
+  assert.deepEqual(snap.dedupe.activeDuplicates.map((item) => item.kind).sort(), ["agent", "skill"]);
+  assert.equal(snap.skillsLoaded.antigravity?.includes(SKILL), true);
+  assert.equal(snap.subagents.find((item) => item.name === AGENT)?.duplicateStatus.status, "active-duplicate");
+});
+
+test("former copy scan enforces the plugin boundary and skips bad manifest routes while keeping readable items", (t) => {
+  const { root, homes, engine, snapshot, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
+  engine.createProfile("Work");
+  engine.deleteProfile("Work");
+  const outsideSkill = write(path.join(root, "outside-skill", "SKILL.md"), markdown("skill", "outside-skill", "outside body"));
+  const outsideAgent = write(path.join(root, "outside-agent.md"), markdown("subagent", "outside-agent", "outside body"));
+  const outsideSecret = write(path.join(root, "outside-secret.txt"), "do not hash");
+
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
+  write(path.join(homes.gemini, "skills", "outside-skill", "SKILL.md"), markdown("skill", "outside-skill", "outside body"));
+  write(personalAgentFile, markdown("subagent", AGENT));
+  write(path.join(homes.gemini, "agents", "outside-agent.md"), markdown("subagent", "outside-agent", "outside body"));
+
+  write(path.join(copyDir, "skills", SKILL, "SKILL.md"), markdown("skill", SKILL));
+  fs.symlinkSync(outsideSecret, path.join(copyDir, "skills", SKILL, "secret.txt"));
+  fs.symlinkSync(path.dirname(outsideSkill), path.join(copyDir, "skills", "outside-skill"));
+  write(path.join(copyDir, "agents", AGENT, "agent.md"), markdown("subagent", AGENT));
+  fs.symlinkSync(outsideAgent, path.join(copyDir, "agents", "outside-agent.md"));
+  write(path.join(copyDir, "not-a-dir"), "plain file");
+  write(path.join(copyDir, "plugin.json"), JSON.stringify({
+    name: "pd-work",
+    skills: ["./skills/"],
+    agents: [path.join(root, "outside-agent.md"), "../outside-agent.md", "./agents/outside-agent.md", "./not-a-dir/agent.md", `./agents/${AGENT}/agent.md`],
+  }));
+  write(path.join(copyDir, PARTS_RECORD), '{"parts":[]}\n');
+
+  const manifestSnap = snapshot();
+  assert.deepEqual(
+    manifestSnap.dedupe.activeDuplicates.map((item) => `${item.kind}:${item.name}`).sort(),
+    [`agent:${AGENT}`, `skill:${SKILL}`],
+  );
+  assert.equal(manifestSnap.skillsLoaded.antigravity?.includes(SKILL), true);
+  assert.ok(manifestSnap.dedupe.warnings.length > 0);
+
+  // Also check directory scanning when manifest.agents is omitted.
+  write(path.join(copyDir, "plugin.json"), JSON.stringify({ name: "pd-work", skills: ["./skills/"] }));
+  const dirSnap = snapshot();
+  assert.deepEqual(
+    dirSnap.dedupe.activeDuplicates.map((item) => `${item.kind}:${item.name}`).sort(),
+    [`agent:${AGENT}`, `skill:${SKILL}`],
+  );
+});
+
+test("former copy skills and subagents follow Antigravity manifest validity, disabled flag, load order, and alternate manifest names", (t) => {
+  for (const mode of ["missing", "invalid", "disabled", "disabled-overridden", "shadowed-name", "gemini-manifest", "upper-manifest"] as const) {
+    const { homes, engine, snapshot, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
+    engine.createProfile("Work");
+    engine.deleteProfile("Work");
+    write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
+    write(personalAgentFile, markdown("subagent", AGENT));
+    write(path.join(copyDir, "skills", SKILL, "SKILL.md"), markdown("skill", SKILL));
+    write(path.join(copyDir, "agents", AGENT, "agent.md"), markdown("subagent", AGENT));
+    write(path.join(copyDir, PARTS_RECORD), '{"parts":[]}\n');
+    write(path.join(homes.gemini, "config.json"), JSON.stringify({
+      plugins: mode === "disabled-overridden" ? { "pd-work": { enabled: true } } : {},
+    }));
+
+    if (mode === "invalid") {
+      write(path.join(copyDir, "plugin.json"), JSON.stringify({ name: 123 }));
+    } else if (mode === "disabled" || mode === "disabled-overridden") {
+      write(path.join(copyDir, "plugin.json"), JSON.stringify({ name: "pd-work", disabled: true, skills: ["./skills/"], agents: [`./agents/${AGENT}/agent.md`] }));
+    } else if (mode === "shadowed-name") {
+      write(path.join(copyDir, "plugin.json"), JSON.stringify({ name: "pd-work", skills: ["./skills/"], agents: [`./agents/${AGENT}/agent.md`] }));
+      write(path.join(homes.gemini, "plugins", "aaa-first", "plugin.json"), JSON.stringify({ name: "pd-work" }));
+    } else if (mode === "gemini-manifest") {
+      write(path.join(copyDir, ".gemini-plugin", "plugin.json"), JSON.stringify({ name: "pd-work", skills: ["./skills/"], agents: [`./agents/${AGENT}/agent.md`] }));
+    } else if (mode === "upper-manifest") {
+      write(path.join(copyDir, "PLUGIN.JSON"), JSON.stringify({ name: "pd-work", skills: ["./skills/"], agents: [`./agents/${AGENT}/agent.md`] }));
+    }
+
+    const expected = mode === "disabled-overridden" || mode === "gemini-manifest" || mode === "upper-manifest";
+    const snap = snapshot();
+    assert.deepEqual(
+      snap.dedupe.activeDuplicates.map((item) => item.kind).sort(),
+      expected ? ["agent", "skill"] : [],
+      mode,
+    );
+    assert.equal(snap.subagents.find((item) => item.name === AGENT)?.duplicateStatus.status, expected ? "active-duplicate" : "unique", mode);
+  }
+});
+
+test("skills.json excludes a former copy skill by its plugin folder name even when the personal copy uses a different folder name", (t) => {
+  const { homes, engine, snapshot, copyDir } = fixture(t);
+  engine.createProfile("Work");
+  engine.deleteProfile("Work");
+  const personalDir = path.join(homes.gemini, "skills", "mine");
+  write(path.join(personalDir, "SKILL.md"), markdown("skill", "release"));
+  writeCopy(copyDir, { skillsDir: "skills", skillName: "release", hooksFile: false });
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "skills.json"), JSON.stringify({ exclude: ["release"] }));
+
+  const snap = snapshot();
+  assert.deepEqual(snap.dedupe.activeDuplicates, []);
+  const catalog = [{
+    key: "installed:gemini:mine",
+    name: "release",
+    packId: "installed:gemini",
+    skill: { name: "release", directory: personalDir },
+    installed: { rootId: "gemini", directory: personalDir },
+  } as unknown as CatalogSkill];
+  assert.equal(buildSkillDuplicateMap(snap.dedupe, catalog, engine.status().profiles).get("installed:gemini:mine"), undefined);
+
+  fs.rmSync(personalDir, { recursive: true, force: true });
+  assert.equal(snapshot().skillsLoaded.antigravity?.includes("release") ?? false, false);
 });

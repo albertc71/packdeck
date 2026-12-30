@@ -598,28 +598,30 @@ function annotateAgentDuplicates(records: AgentRecord[]): void {
   }
 }
 
-// Marks personal subagents that an active plugin copy also loads, from the same duplicate report Home and Skills use.
+// Marks personal subagents that an active former Antigravity copy also loads, from the same duplicate report Home and
+// Skills use. Joining on sourceFile instead of realpath avoids promoting unrelated symlink aliases or hiding shadows.
 export function markAgentPluginDuplicates(records: AgentRecord[], overlaps: readonly DedupeOverlap[]): AgentRecord[] {
   const pluginOverlaps = overlaps.filter((overlap) =>
+    overlap.harness === "antigravity" &&
     overlap.kind === "agent" &&
     overlap.classification === "active-duplicate" &&
-    overlap.items.some((item) => item.sourceKind === "profile"),
+    overlap.items.some((item) => item.sourceKind === "profile" && item.profileName === undefined),
   );
   if (pluginOverlaps.length === 0) return records;
-  const byReal = new Map<string, DedupeOverlap[]>();
+  const byPath = new Map<string, DedupeOverlap[]>();
   for (const overlap of pluginOverlaps) {
     for (const item of overlap.items) {
       if (item.sourceKind !== "root") continue;
-      const key = normalizePath(item.identity.realPath ?? item.path);
-      const list = byReal.get(key);
+      const key = normalizePath(item.path);
+      const list = byPath.get(key);
       if (list) list.push(overlap);
-      else byReal.set(key, [overlap]);
+      else byPath.set(key, [overlap]);
     }
   }
-  if (byReal.size === 0) return records;
+  if (byPath.size === 0) return records;
   return records.map((agent) => {
     if (agent.sourceKind !== "installed") return agent;
-    const matched = byReal.get(normalizePath(safeRealPath(agent.sourceFile) ?? agent.sourceFile));
+    const matched = byPath.get(normalizePath(agent.sourceFile));
     if (!matched) return agent;
     const active = matched.filter((overlap) => agent.states.some((state) => state.harness === overlap.harness && state.status === "on"));
     if (active.length === 0) return agent;
