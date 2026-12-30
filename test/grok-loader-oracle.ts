@@ -114,7 +114,7 @@ export function independentGrokHooks(home: string): GrokOracleHook[] {
     if (!fs.existsSync(file)) return;
     let real: string;
     try {
-      real = fs.realpathSync(file);
+      real = fs.realpathSync.native(file);
     } catch {
       return;
     }
