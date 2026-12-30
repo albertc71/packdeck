@@ -99,6 +99,8 @@ function groupLeftovers(folders: readonly RestoreLeftoverFolder[]): LeftoverRowG
   return groups
 }
 
+const withdrawnAdvice = "Keep this folder. Packdeck could not verify all its contents. The earlier advice below no longer applies."
+
 function RestoreLeftoversAlert({ message, detail, variant }: { message?: string; detail: RestoreLeftoverDetail; variant: "destructive" | "warning" }) {
   useRefusalShown(message)
   const grouped = groupLeftovers(detail.folders)
@@ -150,7 +152,7 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
                 <li key={index} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
                   {superseded.has(line) ? (
                     <>
-                      <strong className="block text-foreground">Keep this folder. Packdeck could not verify all its contents. The earlier advice below no longer applies.</strong>
+                      <strong className="block text-foreground">{withdrawnAdvice}</strong>
                       <q>{line}</q>
                     </>
                   ) : line}
@@ -186,12 +188,15 @@ export function RestoreDialog() {
   const restore = () => void run(async () => {
     setOutcome(null)
     const result = await requestWithDetail("packdeck.restore", listed?.plan ? { expect: listed.plan.sha256 } : undefined).catch(async (error: unknown) => {
-      const message = (error as Error)?.message || String(error)
+      const original = (error as Error)?.message || String(error)
       const raw = error && typeof error === "object" && "detail" in error ? (error as { detail?: unknown }).detail : undefined
-      setOutcome({ message, detail: isRestoreLeftoverDetail(raw) ? raw : undefined, variant: "destructive" })
+      const detail = isRestoreLeftoverDetail(raw) ? raw : undefined
+      // Notices shows the panel error once this dialog closes. Keep the qualification with the quoted notice there too.
+      const message = detail?.superseded?.reduce((text, line) => text.replaceAll(line, () => `${withdrawnAdvice} “${line}”`), original) ?? original
+      setOutcome({ message, detail, variant: "destructive" })
       // A refusal may be that the list no longer holds, so it is read again for the next press.
       await list()
-      throw error
+      throw message === original ? error : new Error(message, { cause: error })
     })
     const leftovers = result && typeof result === "object" && "leftovers" in result ? (result as { leftovers?: unknown }).leftovers : undefined
     if (isRestoreLeftoverDetail(leftovers)) {

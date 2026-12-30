@@ -9,7 +9,7 @@ import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts"
 import { buildApplyDedupePlan, cannotCheckPlugins, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
@@ -549,19 +549,20 @@ export function apply(
 // not finish - a generated plugin it stopped in, or the whole generated plugins folder when it stopped before it had
 // looked at every plugin there - so nothing in it is said to be left as it was, and each is named whether or not the
 // audit finds anything in it.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], restoring = false, unverified: string[] = [], unfinished: string[] = [], onLeftover?: (entry: RestoreLeftoverEntry, line: string) => void, onAuditFailed?: () => void): string[] {
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], restoring = false, unverified: string[] = [], unfinished: string[] = [], run?: RestoreRun): string[] {
+  const onLeftover = run ? (entry: RestoreLeftoverEntry, line: string) => run.leftover(entry, line) : undefined;
   const unfinishedLines = unfinished.map((folder) => {
     const line = `Packdeck did not finish rewriting or checking ${folder}; parts of it may have been changed and it may still hold hooks or tool servers`;
     onLeftover?.({ kind: "unfinished", folder }, line);
     return line;
   });
   try {
-    const items = activeCopies(home, homes, approvals, inventory, profiles);
+    const items = activeCopies(home, homes, approvals, inventory, profiles, undefined, run);
     if (!restoring) return items.map(activeLine);
     return [...restoreLines(items, unverified, unfinished, onLeftover), ...unfinishedLines];
   } catch (error) {
     // The audit failed, so no previously recorded cache or copy folder may be marked safe to remove.
-    onAuditFailed?.();
+    run?.markAuditFailed();
     // The generated plugins Restore left are named without the audit, which is what failed.
     return [
       `the agents' copies could not be checked: ${errorMessage(error)}`,
@@ -577,36 +578,23 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
 
 // What Restore says about audited copies and the generated plugins it left or did not finish.
 export function restoreLines(items: ReturnType<typeof activeCopies>, unverified: string[], unfinished: string[], onLeftover?: (entry: RestoreLeftoverEntry, line: string) => void): string[] {
-  const inside = (item: { where: string; copy?: string }, folder: string) => (item.copy !== undefined && path.resolve(item.copy) === path.resolve(folder)) || path.resolve(item.where) === path.resolve(folder) || path.resolve(item.where).startsWith(path.resolve(folder) + path.sep);
-  // The same folder under another spelling, such as another letter case or a short name on a volume that accepts both:
-  // the place or a folder it is in is that very folder on disk, reached without a link, so a sibling that only differs
-  // in case on a volume that tells case apart is not taken for it. unchecked when no folder on the way is that folder
-  // but at least one could not be told apart from it.
-  const underAlias = (item: { where: string; copy?: string }, folder: string): "same" | "different" | "unchecked" => {
-    let answer: "same" | "different" | "unchecked" = "different";
+  const refused = unverified.length ? indexFolderSpellings(unverified) : undefined;
+  const partial = unfinished.length ? indexFolderSpellings(unfinished) : undefined;
+  const placeIn = (item: { where: string; copy?: string }, compare: typeof refused): "in" | "maybe" | "out" => {
+    if (!compare) return "out";
+    let answer: "maybe" | "out" = "out";
     for (const place of [item.copy, item.where]) {
       if (place === undefined) continue;
       for (let at = path.resolve(place); ; at = path.dirname(at)) {
-        const one = folderSpelling(at, path.resolve(folder));
-        if (one === "same") return "same";
-        if (one === "unchecked") answer = "unchecked";
+        const one = compare(at);
+        if (one === "same") return "in";
+        if (one === "unchecked") answer = "maybe";
         if (path.dirname(at) === at) break;
       }
     }
     return answer;
   };
-  // Place each row once so an intermittent lookup cannot give inconsistent answers to the same audit.
-  const placeIn = (item: { where: string; copy?: string }, folders: string[]): "in" | "maybe" | "out" => {
-    let answer: "in" | "maybe" | "out" = "out";
-    for (const folder of folders) {
-      if (inside(item, folder)) return "in";
-      const one = underAlias(item, folder);
-      if (one === "same") return "in";
-      if (one === "unchecked") answer = "maybe";
-    }
-    return answer;
-  };
-  const placed = new Map(items.map((item) => [item, { unfinished: placeIn(item, unfinished), left: placeIn(item, unverified) }]));
+  const placed = new Map(items.map((item) => [item, { unfinished: placeIn(item, partial), left: placeIn(item, refused) }]));
   const settled = (item: (typeof items)[number]) => placed.get(item)!.unfinished === "out" && placed.get(item)!.left === "out";
   // A copy with a row that could not be read is not told to be removed on the strength of its readable rows; rows
   // belong to the copy the audit found them in.
@@ -615,9 +603,9 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, unverified:
   // Likewise a copy with a row in, or perhaps in, a generated plugin Restore left or did not finish gets no removal
   // advice on any row: each row is placed on its own, so one look that failed can place a copy's rows apart.
   const held = new Set(items.filter((item) => !settled(item)).map(groupOf));
-  // Reading a part is not proof of custody. Grok and Codex copies can belong to the person even when no
-  // journal remains, or when Restore stopped before it could check the journal against the installed copy.
-  const protectedCopies = new Set(items.filter((item) => item.reader === "grok" || item.reader === "codex" || item.antigravity).map(groupOf));
+  // Reading a part is not proof of custody. Claude also reads the generated tree directly, where
+  // even a folder unrelated to any profile may contain hooks or servers of the person's own.
+  const protectedCopies = new Set(items.filter((item) => (item.reader && !item.claude) || item.antigravity).map(groupOf));
   const lines = items.map((item) => {
     const folder = groupOf(item);
     const emit = (kind: RestoreLeftoverEntry["kind"], line: string, observed?: RestoreLeftoverObserved) => {
@@ -817,9 +805,8 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
         run?.note("kept", `Packdeck's own plugin ${path.basename(folder)}`, folder, "Packdeck cannot verify it as what it published, so it may still hold hooks or tool servers");
         run?.leftover({ kind: "unverified", folder });
       }
-      for (const folder of orphanUnverified) {
-        if (!unverified.includes(folder)) unverified.push(folder);
-      }
+      const known = new Set(unverified);
+      for (const folder of new Set(orphanUnverified)) if (!known.has(folder)) unverified.push(folder);
     }
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
       if (listing) throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits, so Restore would put no settings back");
@@ -834,9 +821,7 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
     return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished, run)], profiles, version };
   } catch (error) {
     if (listing) throw error;
-    const collect = run ? (entry: RestoreLeftoverEntry, line: string) => run.leftover(entry, line) : undefined;
-    const onAuditFailed = run ? () => run.markAuditFailed() : undefined;
-    const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins], collect, onAuditFailed);
+    const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins], run);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     const prior = error instanceof Error && "detail" in error ? (error as { detail?: RestoreLeftoverDetail }).detail : undefined;
     let headline = prior?.headline ?? (error instanceof Error ? error.message : undefined);
@@ -1337,9 +1322,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   if (run?.dry) return notices;
   saveState(home, state);
   // A copy named above also appears among the still active ones; each line is said once.
-  const collect = run ? (entry: RestoreLeftoverEntry, line: string) => run.leftover(entry, line) : undefined;
-  const onAuditFailed = run ? () => run.markAuditFailed() : undefined;
-  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished, collect, onAuditFailed)])];
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished, run)])];
 }
 
 const LAST_ENDINGS = /(?:\r?\n)*$/;
@@ -4437,7 +4420,7 @@ export function refreshWithdrawnGrokCopies(
 // its permissions wrong. A row for the plugins folder names no copy.
 // Without the saved switches, a copy for a profile they decide is unverified and everything it holds is named; every other
 // profile is audited in full.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[], readSettings?: SettingsReader): { id: string; where: string; copy?: string; unverified?: true; unopened?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId; observed?: RestoreLeftoverObserved }[] {
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[], readSettings?: SettingsReader, restore?: RestoreRun): { id: string; where: string; copy?: string; unverified?: true; unopened?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId; observed?: RestoreLeftoverObserved }[] {
   const found: ReturnType<typeof activeCopies> = [];
   const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
     const start = found.length;
@@ -4640,7 +4623,10 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     // Claude Code 2.1.354 ran a hook, and 2.1.356 started a tool server, straight from Packdeck's own folder; Codex and
     // Grok Build load copies of their own.
     if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), reader: "claude", moved: false });
-    for (const item of caches) for (const folder of cached(item, path.join(item.cache, slug))) folders.push({ folder, reader: item.claude ? "claude" : "codex", moved: false, claude: item.claude });
+    for (const item of caches) for (const folder of cached(item, path.join(item.cache, slug))) {
+      if (item.claude) restore?.cacheCopy(item.cache, folder);
+      folders.push({ folder, reader: item.claude ? "claude" : "codex", moved: false, claude: item.claude });
+    }
     // Antigravity's install turns a Claude Code plugin's commands into skills of its own, moving their text, so its copy's
     // front matter is matched by text alone.
     for (const geminiHome of geminiHomes) if (mark("antigravity", () => there(path.join(geminiHome, "plugins", slug), geminiHome))) folders.push({ folder: path.join(geminiHome, "plugins", slug), reader: "antigravity", moved: true });

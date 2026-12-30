@@ -987,6 +987,14 @@ test("the Restore window never advises removing an unverified folder inside Clau
   const earlier = [...details.querySelectorAll("li")].find((item) => item.textContent?.includes("you can delete that folder"));
   assert.ok(earlier && earlier.textContent && earlier.textContent.includes(cacheDir));
   assert.match(earlier.textContent, /^Keep this folder\..*no longer applies\..*you can delete that folder/s);
+  assert.ok(!doc.querySelector("#messages .error"));
+  const cancel = [...doc.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Cancel") as HTMLButtonElement;
+  cancel.click();
+  await waitForDom(doc, "Notices shows the refusal after Cancel", () => doc.querySelector("#messages .error"));
+  const notice = doc.querySelector("#messages .error")!.textContent!;
+  assert.ok(notice.includes(cacheDir));
+  assert.match(notice, /Keep this folder\..*no longer applies\..*you can delete that folder/s);
+  assert.equal(notice.match(/you can delete that folder/g)?.length, 1);
 });
 
 test("the Restore window keeps additional instructions in Full details, not in the summary", async (t) => {

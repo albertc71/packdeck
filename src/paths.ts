@@ -531,24 +531,29 @@ export function sameFolderSpelledPlainly(alias: string, folder: string): boolean
   return folderSpelling(alias, folder) === "same";
 }
 
+function folderLook(place: string): fs.BigIntStats | "absent" | null {
+  try {
+    return fs.lstatSync(place, { bigint: true });
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR" ? "absent" : null;
+  }
+}
+
 // Whether two spellings name one plain folder: same as above; different when one names nothing or something that is no
 // folder, or both name folders the volume tells apart; unchecked when that cannot be told: a look fails, a look gives
 // no file identity (an inode of 0, which every folder on such a volume shares), or the spellings agree on the folder but
 // the alias reaches it through a link or something that cannot be read on the way.
 export function folderSpelling(alias: string, folder: string): "same" | "different" | "unchecked" {
-  const look = (place: string): fs.BigIntStats | "absent" | null => {
-    try {
-      return fs.lstatSync(place, { bigint: true });
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR" ? "absent" : null;
-    }
-  };
-  const [a, b] = [look(alias), look(folder)];
+  const [a, b] = [folderLook(alias), folderLook(folder)];
   if (a === "absent" || b === "absent") return "different";
   if (a === null || b === null) return "unchecked";
   if (!a.isDirectory() || !b.isDirectory()) return "different";
   if (a.ino === 0n || b.ino === 0n) return "unchecked";
   if (a.dev !== b.dev || a.ino !== b.ino) return "different";
+  return plainAlias(alias, folder);
+}
+
+function plainAlias(alias: string, folder: string): "same" | "unchecked" {
   try {
     const parts = alias.split(path.sep);
     const known = folder.split(path.sep);
@@ -564,6 +569,49 @@ export function folderSpelling(alias: string, folder: string): "same" | "differe
   } catch {
     return "unchecked";
   }
+}
+
+// The same comparison as folderSpelling, for the duration of one read-only audit. A failed look stays
+// uncertain for every part in that audit. Only matching identities need the link check along the alias.
+export function indexFolderSpellings(folders: readonly string[]) {
+  const exact = new Set(folders.map((folder) => path.resolve(folder)));
+  const byId = new Map<string, string[]>();
+  const id = (stat: fs.BigIntStats) => `${stat.dev}:${stat.ino}`;
+  let present = false, unreadable = false, unidentified = false;
+  for (const folder of exact) {
+    const stat = folderLook(folder);
+    if (stat === "absent") continue;
+    present = true;
+    if (stat === null) unreadable = true;
+    else if (stat.isDirectory()) {
+      if (stat.ino === 0n) unidentified = true;
+      else {
+        const key = id(stat);
+        const bucket = byId.get(key);
+        if (bucket) bucket.push(folder);
+        else byId.set(key, [folder]);
+      }
+    }
+  }
+  const compare = (alias: string): "same" | "different" | "unchecked" => {
+    if (exact.has(alias)) return "same";
+    if (!present) return "different";
+    const stat = folderLook(alias);
+    if (stat === "absent") return "different";
+    if (stat === null) return "unchecked";
+    if (stat.isDirectory()) {
+      const matches = byId.get(id(stat));
+      if (matches) return matches.some((folder) => plainAlias(alias, folder) === "same") ? "same" : "unchecked";
+      if (unidentified || (stat.ino === 0n && byId.size > 0)) return "unchecked";
+    }
+    return unreadable ? "unchecked" : "different";
+  };
+  const seen = new Map<string, ReturnType<typeof compare>>();
+  return (alias: string) => {
+    const result = seen.get(alias) ?? compare(alias);
+    seen.set(alias, result);
+    return result;
+  };
 }
 
 export function skillLinkName(name: string): string {

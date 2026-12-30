@@ -22,6 +22,7 @@ export class RestoreRun {
   // Leftovers observed during a real Restore, kept apart from dry-run listing state so sha256 never depends on them.
   private readonly leftoverEntries: RestoreLeftoverEntry[] = [];
   private readonly coveredNotices = new Set<string>();
+  private readonly caches = new Set<string>();
   private auditFailed = false;
 
   constructor(dry: boolean) {
@@ -30,8 +31,14 @@ export class RestoreRun {
 
   leftover(entry: RestoreLeftoverEntry, notice?: string): void {
     if (this.dry) return;
+    if (entry.kind === "claude-cache") this.caches.add(entry.folder);
     this.leftoverEntries.push(entry);
     if (notice !== undefined) this.coveredNotices.add(notice);
+  }
+
+  // A skills-only version has no part findings but is still a copy in a cache Restore reported.
+  cacheCopy(cache: string, folder: string): void {
+    if (this.caches.has(cache)) this.leftover({ kind: "removable-copy", folder });
   }
 
   coverNotice(notice: string): void {

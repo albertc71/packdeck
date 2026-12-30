@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { activeCopies, restoreLines } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
@@ -386,6 +387,20 @@ test("normal-return Restore with leftovers delivers structured leftovers through
   assert.ok(answer.leftovers.details.length >= 19);
 });
 
+test("Restore counts skills-only Claude cache versions alongside copies with hooks, without claiming they hold hooks", (t) => {
+  const { engine, cacheDir, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
+  const writing = path.join(cacheDir, "pd-writing", "0.0.0");
+  writeSkillFolder(path.join(writing, "skills"), "copy-edit");
+  const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+  assert.ok(leftovers);
+  assert.equal(leftovers.headline, "Restored settings, with 2 leftover folders.");
+  assert.deepEqual(leftovers.folders.map((item) => item.folder).sort(), [dailyCopy, writing].sort());
+  const plain = leftovers.folders.find((item) => item.folder === writing)!;
+  assert.equal(plain.parent, cacheDir);
+  assert.equal(plain.relative, path.join("pd-writing", "0.0.0"));
+  assert.doesNotMatch(plain.summary, /hooks|tool servers/);
+});
+
 test("when Claude Code keeps another plugin installed, Restore names the leftover copy folder once without a cache parent", (t) => {
   const { engine, mineDir, cacheDir, dailyCopy } = openLeftoverScratch(t, { keepExtraPlugin: true });
   let thrown: (Error & { detail?: unknown }) | undefined;
@@ -519,9 +534,32 @@ test("a modified Grok Build plugin associates its settings refusal and folder no
   assert.ok(detail.details.some((line) => line.includes("Packdeck left") && line.includes(grokPlugin)));
 });
 
+// A refused orphan used to cause a disk lookup against every ancestor of every unrelated part.
+test("Restore compares unrelated orphan folders once per audit, not once per part", (t) => {
+  const { homes, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
+  const rows = activeCopies(homes.packdeck, homes, []).filter((item) => item.copy === dailyCopy);
+  assert.ok(rows.length > 1);
+  const plugins = path.join(homes.packdeck, "generated", "marketplace", "plugins");
+  const orphans = ["pd-writing", "pd-planning", "pd-research"].map((name) => path.join(plugins, name));
+  for (const folder of orphans) {
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, "personal.md"), "My release checklist\n");
+  }
+  const look = t.mock.method(fs, "lstatSync");
+  const lines = restoreLines(rows, orphans, []);
+  const orphanLooks = look.mock.calls.filter(({ arguments: [file] }) => orphans.includes(String(file)));
+  t.mock.restoreAll();
+  assert.equal(orphanLooks.length, orphans.length);
+  assert.equal(lines.length, rows.length);
+  for (const line of lines) assert.match(line, /remove it to take it out/);
+});
+
 // Restore's copy audit can run before the install journals are processed, or without a journal at all.
-for (const early of [false, true]) test(`audit never recommends removing an unowned Grok plugin or replaced Codex copy ${early ? "on early failure" : "on completion"}`, (t) => {
+for (const early of [false, true]) test(`audit never recommends removing an unowned generated folder, Grok plugin or replaced Codex copy ${early ? "on early failure" : "on completion"}`, (t) => {
   const { engine, homes, root, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
+  const personal = path.join(homes.packdeck, "generated", "marketplace", "plugins", "personal");
+  fs.mkdirSync(personal);
+  fs.writeFileSync(path.join(personal, ".mcp.json"), JSON.stringify({ mcpServers: { notes: { command: "my-notes" } } }));
   const grok = path.join(homes.grok, "plugins", "pd-daily");
   fs.cpSync(path.join(dailyCopy, "hooks"), path.join(grok, "hooks"), { recursive: true });
   const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily");
@@ -549,12 +587,12 @@ for (const early of [false, true]) test(`audit never recommends removing an unow
     result = error.detail;
   }
   assert.ok(isRestoreLeftoverDetail(result));
-  for (const folder of [grok, codex]) {
+  for (const folder of [personal, grok, codex]) {
     const row = result.folders.find((item) => item.folder === folder);
     assert.ok(row, `names ${folder}`);
     assert.equal(row.removable, false);
     const lines = result.details.filter((line) => line.includes(folder));
-    assert.ok(lines.some((line) => line.includes("hooks.json")), lines.join("\n"));
+    assert.ok(lines.some((line) => line.includes(folder === personal ? ".mcp.json" : "hooks.json")), lines.join("\n"));
     assert.doesNotMatch([row.summary, ...lines].join("\n"), /\b(?:remove|delete|reinstall)\b/i);
   }
 });
@@ -589,7 +627,8 @@ test("a blocked skill stays in the summary and Full details when the later comma
   fs.writeFileSync(path.join(homes.packdeck, "disabled", "entities.json"), "[");
   assert.throws(() => engine.restore(true), (error) => {
     assert.ok(error instanceof Error && "detail" in error && isRestoreLeftoverDetail(error.detail));
-    assert.match(error.detail.headline, /entities\.json/);
+    assert.ok(error instanceof SyntaxError);
+    assert.match(error.detail.headline, /JSON/);
     assert.ok(error.detail.folders.some((item) => item.folder === mineDir && !item.removable));
     assert.ok(error.detail.details.some((line) => line.includes(mineDir!) && line.includes("already exists")));
     return true;
