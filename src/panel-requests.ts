@@ -454,7 +454,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       try { bindings = engine.bindings(); } catch (error) { bindingsError = failure(error); }
       // Each agent's own choice of copies is more than half of a large library's answer, and the screens show only the
       // names of the skills it leaves an agent with.
-      const { harnesses, ...dedupe } = engine.dedupe({ unopened: named({ pluginFolder: true }), unopenedPlugin: named({ profilePlugin: true }) });
+      const { harnesses, ...dedupe } = engine.dedupe({
+        unopened: named({ pluginFolder: true }),
+        unopenedPlugin: (folder, error, above) => named(above ? { pluginFolder: true, switchesGoOn: true } : { profilePlugin: true })(folder, error),
+      });
       // Grok Build's own settings go by a skill's name and Antigravity's by its folder's name, so they hold off a
       // profile's copy too, although the plugin written for the agent has it. That copy's folder has the skill's name.
       const grokSkillsOff = engine.grokSkillsOff();
