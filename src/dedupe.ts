@@ -10,7 +10,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leavingOut, noteSkippedWhileShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readAntigravitySettings, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { antigravityExcludes, buildInstalledInventory, isExactExcludeMatch, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
@@ -3526,11 +3526,6 @@ export function antigravityPluginSetting(setting: unknown): boolean | undefined 
   return enabled === undefined ? true : typeof enabled === "boolean" ? enabled : undefined;
 }
 
-export function antigravityPluginEnabled(plugins: unknown, slug: string): boolean {
-  if (antigravityRefusedEntries(plugins).length > 0) return true;
-  return (plugins as Record<string, { enabled?: unknown }> | null | undefined)?.[slug]?.enabled !== false;
-}
-
 interface LoadedPlugin {
   harness: CopyHarness;
   // Missing for a copy Antigravity keeps under the name of a profile since renamed or deleted.
@@ -3538,6 +3533,7 @@ interface LoadedPlugin {
   slug: string;
   folder: string;
   installedInCodex: boolean;
+  manifest?: Record<string, unknown> | null;
 }
 
 // What Deduplicate can act on in place: refresh a plugin copy, switch off a copy it does not replace, update Grok's
@@ -3732,20 +3728,44 @@ export function loadedPlugins(
       .map((dest) => path.basename(dest));
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings, unopened);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
-  const config = path.join(homes.gemini, "config.json");
-  const agyConfig = readAntigravitySettings(config, readingLibrary() ? undefined :
-    (file) => readJsonTextSafe(file, undefined, "antigravity", homes.userHome ?? "") ?? "");
+  const agyStates: Map<string, AntigravityPluginState> = (() => {
+    if (homes.inactiveAgents?.includes("antigravity")) return new Map();
+    const userHome = resolveHarnessHomes(homes).userHome;
+    if (readingLibrary()) {
+      const config = path.join(homes.gemini, "config.json");
+      const parsed = readJsonSettings(config);
+      const badPlugins = parsed.plugins !== undefined && (!parsed.plugins || typeof parsed.plugins !== "object" || Array.isArray(parsed.plugins));
+      const unread = unreadInLibrary(config) || badPlugins;
+      const plugins = !unread && parsed.plugins && typeof parsed.plugins === "object" && !Array.isArray(parsed.plugins)
+        ? (parsed.plugins as Record<string, unknown>)
+        : {};
+      return antigravityPluginStates(homes.gemini, userHome, { plugins, unread }).states;
+    }
+    return antigravityPluginStates(homes.gemini, userHome).states;
+  })();
+  const noteAntigravityUnknown = (entry: AntigravityPluginState | undefined, folder: string) => {
+    if (entry?.state === "unknown") {
+      pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${entry.stateDetail}` });
+    }
+  };
   const generated = path.join(home, "generated", "marketplace", "plugins");
-  const places: Record<CopyHarness, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
+  const places: Record<Exclude<CopyHarness, "antigravity">, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
     claude: { root: generated, loads: (_, on) => on },
     codex: { root: generated, loads: (_, on) => on },
-    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agyConfig.plugins, slug) },
     grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
   };
   const plugins: LoadedPlugin[] = COPY_HARNESSES
     .filter((harness) => !homes.inactiveAgents?.includes(harness))
-    .flatMap((harness) => profiles.flatMap((profile) => {
+    .flatMap((harness) => profiles.flatMap((profile): LoadedPlugin[] => {
       const slug = pluginSlug(profile.name);
+      if (harness === "antigravity") {
+        const entry = agyStates.get(slug);
+        if (entry?.state !== "on") {
+          noteAntigravityUnknown(entry, entry?.folder ?? path.join(homes.gemini, "plugins", slug));
+          return [];
+        }
+        return [{ harness, profile, slug, folder: entry.folder ?? path.join(homes.gemini, "plugins", slug), installedInCodex: false, manifest: entry.manifest }];
+      }
       if (!places[harness].loads(slug, profile.on)) return [];
       const installed = harness === "codex" ? codexCopy(homes.codex, slug, warnings, unopenedPlugin) : undefined;
       const folder = installed ?? path.join(places[harness].root, slug);
@@ -3753,8 +3773,8 @@ export function loadedPlugins(
     }));
   if (!homes.inactiveAgents?.includes("antigravity")) {
     const current = new Set(profiles.map(({ name }) => pluginSlug(name)));
-    const enabled = (slug: string) => places.antigravity.loads(slug, false);
-    const root = places.antigravity.root;
+    const enabled = (slug: string) => agyStates.get(slug)?.state !== "off";
+    const root = path.join(homes.gemini, "plugins");
     const denied = closedBy(root);
     const recorded = Object.keys(state.antigravityCopies ?? {});
     const hidden = denied ? hiddenAntigravitySlug(root, generated, current, recorded, enabled) : undefined;
@@ -3767,7 +3787,12 @@ export function loadedPlugins(
       if (enabled(slug)) unopenedPlugin(folder, error);
     });
     for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed, formerParts)) {
-      if (enabled(slug)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
+      const entry = agyStates.get(slug);
+      for (const message of entry?.warnings ?? []) {
+        pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: message.includes(slug) ? message : `${slug}: ${message}` });
+      }
+      if (entry?.state === "on") plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false, manifest: entry.manifest });
+      else noteAntigravityUnknown(entry, folder);
     }
   }
   return { plugins, grokFallbacks };
@@ -3847,7 +3872,8 @@ function scanPublishedPluginForHarness(
   slug: string,
   harness: CopyHarness,
   warnings: DedupeWarning[],
-  options: { itemsManifest?: Record<string, unknown> | null; enforceBoundary?: boolean; scanItems?: boolean; unopenedPlugin?: UnopenedPlugin; planned?: PlannedSkills } = {},
+  preloadedManifest?: Record<string, unknown> | null,
+  options: { unopenedPlugin?: UnopenedPlugin; planned?: PlannedSkills } = {},
 ): DedupeItem[] {
   const { planned } = options;
   if (!planned && !fs.existsSync(pluginDir)) return [];
@@ -3857,8 +3883,7 @@ function scanPublishedPluginForHarness(
     catch (error) { if (!isGone(error)) throw error; return false; }
   };
   const items: DedupeItem[] = [];
-  const known = warnings.length;
-  const enforceBoundary = options.enforceBoundary === true;
+  const enforceBoundary = !profile && harness === "antigravity";
   let realRoot: string | undefined;
   if (enforceBoundary) {
     try {
@@ -3879,36 +3904,24 @@ function scanPublishedPluginForHarness(
       : harness === "grok" && hasEntry(path.join(pluginDir, "plugin.json"))
         ? "plugin.json"
         : ".claude-plugin/plugin.json";
-  const isFormerAgy = !profile && harness === "antigravity";
-  const agyHooksFile = path.resolve(pluginDir, "hooks.json");
-  // Hook-free former copies keep skipping hook metadata reads so rejected links never open plugin.json.
-  const readHookMeta = !isFormerAgy || (
-    (!boundary || resolveWithinPlugin(agyHooksFile, boundary.root, boundary.realRoot).status === "inside") &&
-    probeAntigravityEntry(agyHooksFile, "file", agyHooksFile, warnings)
-  );
   const manifestPath = path.join(pluginDir, manifestRel);
-  const rootManifest = readHookMeta && (!boundary || resolveWithinPlugin(manifestPath, boundary.root, boundary.realRoot).status === "inside")
-    ? readJsonSafe(manifestPath, warnings, harness, undefined, planned)
-    : null;
+  const read = preloadedManifest !== undefined ? preloadedManifest : readJsonSafe(manifestPath, warnings, harness, undefined, planned);
   // Without a manifest an agent loads the plugin's usual folders. One that is there but cannot be read may have left some of
   // what they hold out for this agent, so taking it as absent would report those as loaded.
-  const manifestUnread = options.itemsManifest === undefined && rootManifest === null && hasEntry(manifestPath);
+  const manifestUnread = preloadedManifest === undefined && read === null && hasEntry(manifestPath);
   // Packdeck keeps what it gives only some agents apart: a skill in a folder named after the agent, a command written as a
   // skill in command-skills/, which Grok Build may not have been given, and Codex's hooks in a file of their own. Only the
   // subagents share one folder, so there the manifest alone tells which were left out.
-  const itemsManifest = options.itemsManifest !== undefined ? options.itemsManifest
-    : manifestUnread ? { skills: ["./skills/", `./${harness}-skills/`, ...(harness === "codex" || harness === "antigravity" ? ["./command-skills/"] : [])] }
-    : rootManifest;
-  const scanItems = options.scanItems !== false;
+  const manifest = manifestUnread ? { skills: ["./skills/", `./${harness}-skills/`, ...(harness === "codex" ? ["./command-skills/"] : [])] } : read;
   if (manifestUnread && !warnings.some((warning) => warning.path === manifestPath)) {
     pushWarningOnce(warnings, { code: "unreadable-path", harness, path: manifestPath, message: `${manifestPath} does not hold a JSON object` });
   }
 
   // 1. Published skills from the harness's manifest roots.
-  if (scanItems) {
+  {
     const uncheckable = (closed: ClosedFolder) =>
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: closed.path, message: `${couldNotOpen(closed)}, so it cannot check which skills ${agentName(harness)} loads from there` });
-    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, itemsManifest, slug, boundary, uncheckable, planned)) {
+    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, manifest, slug, boundary, uncheckable, planned)) {
       const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot, undefined, boundary?.realRoot, planned);
       if (!identity && planned) throw new Error(`Cannot preview ${skill.directory}`);
       if (!identity) continue;
@@ -3927,7 +3940,7 @@ function scanPublishedPluginForHarness(
     }
     if (planned) return items;
     if (harness === "claude") {
-      for (const hook of pluginSkillHooks(pluginDir, slug, false, itemsManifest)) {
+      for (const hook of pluginSkillHooks(pluginDir, slug, false, manifest)) {
         items.push({ ...hook, sourceKind: "profile", profileName: profile?.name, slug, targetHarnesses: [harness] });
       }
     }
@@ -3938,15 +3951,15 @@ function scanPublishedPluginForHarness(
     const hooksFile = pluginHooksFile(pluginDir, harness, rootManifest, manifestUnread);
     const hooksInside = !boundary || resolveWithinPlugin(hooksFile, boundary.root, boundary.realRoot).status === "inside";
     if (hooksInside) {
-      items.push(...publishedHooks(hooksFile, rootManifest, pluginDir, harness, slug, warnings, profile));
+      items.push(...publishedHooks(hooksFile, manifest, pluginDir, harness, slug, warnings, profile));
     }
   }
 
   // 3. Published agents for harnesses that read plugin agents. Grok Build's own copy holds only what it loads, so its
   // manifest leaves none out.
-  if (scanItems && (harness === "grok" || (!manifestUnread && (harness === "claude" || harness === "antigravity")))) {
-    const rawAgents = (harness === "claude" || harness === "antigravity") && Array.isArray(itemsManifest?.agents)
-      ? itemsManifest.agents.filter((entry): entry is string => typeof entry === "string")
+  if (harness === "antigravity" || harness === "grok" || (harness === "claude" && !manifestUnread)) {
+    const rawAgents = (harness === "claude" || harness === "antigravity") && Array.isArray(read?.agents)
+      ? read.agents.filter((entry): entry is string => typeof entry === "string")
       : null;
     if (rawAgents !== null) {
       for (const relAgent of rawAgents) {
@@ -4151,7 +4164,7 @@ function markRemovableSkillOverlaps(
   homes: Homes,
   grokMode: GrokDedupeMode,
   publishedBefore: ReadonlySet<string>,
-  formerCopies: ReadonlyMap<LoadedPlugin, DedupeItem[]>,
+  antigravitySkills: ReadonlyMap<LoadedPlugin, DedupeItem[]>,
   plugins: readonly LoadedPlugin[],
   harnesses: readonly HarnessDedupeSelection[],
   preview: DedupeApplyPreview,
@@ -4196,10 +4209,9 @@ function markRemovableSkillOverlaps(
       if (copyHarness === "antigravity" && !preview.antigravityEnabledAfter(slug)) continue;
       const folder = plugin.installedInCodex ? codexCopy(homes.codex, slug, warnings, undefined, preview.folders) : plugin.folder;
       if (!folder) continue;
-      // The fix leaves a copy kept for a former profile as it is.
-      const items = plugin.profile
-        ? scanPublishedPluginForHarness(folder, plugin.profile, slug, copyHarness, warnings, { planned: preview.folders })
-        : formerCopies.get(plugin) ?? [];
+      // The fix writes no file in Antigravity's copies, and nothing outside a copy was read for its skills.
+      const items = antigravitySkills.get(plugin)
+        ?? scanPublishedPluginForHarness(folder, plugin.profile, slug, copyHarness, warnings, undefined, { planned: preview.folders });
       if (profilePairs.has(slug)) {
         for (const item of profileSkillsInPlugin(folder, copyHarness, items, warnings, { planned: preview.folders })) publishedAfter.add(profileLoad(copyHarness, item));
       }
@@ -4296,7 +4308,7 @@ export function runDedupeCheck(
     return changeCache.get(key);
   };
   const publishedBefore = new Set<string>();
-  const formerCopies = new Map<LoadedPlugin, DedupeItem[]>();
+  const antigravitySkills = new Map<LoadedPlugin, DedupeItem[]>();
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
@@ -4317,57 +4329,13 @@ export function runDedupeCheck(
       selection.activeDuplicates = selection.activeDuplicates.filter(({ kind, items }) =>
         items.some((item) => item.sourceKind === "root") || (kind !== "hook" && loadsBoth(items)));
       const publishedSkillItems: DedupeItem[] = [];
-      const agyLoadResult = copyHarness === "antigravity" && mine.some(({ profile }) => !profile)
-        ? readAntigravityPluginLoads(homes.gemini, homes.userHome ?? "")
-        : null;
-      if (agyLoadResult) {
-        const pluginsDir = path.join(homes.gemini, "plugins");
-        for (const message of agyLoadResult.warnings) {
-          pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: pluginsDir, message });
-        }
-      }
       const rawPublishedItems = mine.flatMap((plugin) => {
-        const { folder, profile, slug, installedInCodex } = plugin;
+        const { folder, profile, slug, installedInCodex, manifest: loadedManifest } = plugin;
         try {
           const isFormerAgy = !profile && copyHarness === "antigravity";
-          const agyLoad = isFormerAgy ? agyLoadResult?.loads.get(slug) : undefined;
-          if (isFormerAgy) {
-            for (const message of agyLoad?.warnings ?? []) {
-              pushWarningOnce(warnings, {
-                code: "unreadable-path",
-                harness: "antigravity",
-                path: folder,
-                message: message.includes(slug) ? message : `${slug}: ${message}`,
-              });
-            }
-            if (!agyLoad || (agyLoad.state === "unknown" && agyLoad.warnings.length === 0)) {
-              pushWarningOnce(warnings, {
-                code: "unreadable-path",
-                harness: "antigravity",
-                path: folder,
-                message: `${slug}: ${agyLoad?.stateDetail ?? `${folder} could not be checked`}`,
-              });
-            }
-          }
-          const agyAdmitted = Boolean(
-            agyLoad &&
-            agyLoad.state === "on" &&
-            agyLoad.folder !== null &&
-            normalizePath(agyLoad.folder) === normalizePath(folder) &&
-            agyLoad.manifestStatus === "checked" &&
-            agyLoad.manifest !== null,
-          );
-          const unopenedPlugin = isShowing() ? options?.unopenedPlugin : undefined;
-          const items = isFormerAgy
-            ? scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings, {
-                itemsManifest: agyAdmitted ? agyLoad!.manifest : null,
-                enforceBoundary: true,
-                scanItems: agyAdmitted,
-                unopenedPlugin,
-              })
-            : scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings, { unopenedPlugin });
-          if (!isFormerAgy || agyAdmitted) publishedSkillItems.push(...profileSkillsInPlugin(folder, copyHarness, items, warnings, { bounded: isFormerAgy }));
-          if (isFormerAgy) formerCopies.set(plugin, items.filter((item) => item.kind === "skill"));
+          const items = scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings, loadedManifest, { unopenedPlugin: isShowing() ? options?.unopenedPlugin : undefined });
+          publishedSkillItems.push(...profileSkillsInPlugin(folder, copyHarness, items, warnings, { bounded: isFormerAgy }));
+          if (copyHarness === "antigravity") antigravitySkills.set(plugin, items.filter((item) => item.kind === "skill"));
           return items;
         } catch (error) {
           const { code } = error as NodeJS.ErrnoException;
@@ -4500,7 +4468,7 @@ export function runDedupeCheck(
       collectingSettingsErrors(undefined, () => {
         const preview = options.previewFix!();
         if (preview) {
-          leavingOut(preview.leftOut, () => markRemovableSkillOverlaps(home, registered, homes, grokMode, publishedBefore, formerCopies, plugins, harnesses, preview));
+          leavingOut(preview.leftOut, () => markRemovableSkillOverlaps(home, registered, homes, grokMode, publishedBefore, antigravitySkills, plugins, harnesses, preview));
         }
       });
     } catch {

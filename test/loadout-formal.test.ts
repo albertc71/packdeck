@@ -23,6 +23,7 @@ import {
   type RawLoadoutEntry,
 } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { scanNativePlugins } from "../src/native-plugins.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { antigravityMatcher, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { denyEntry, denyList, denyRead, readsEverything } from "./deny-read.ts";
@@ -1250,6 +1251,7 @@ test("bounded check: Loadout reports a hook repeat across ~/ and full-path spell
     }
 
     // An installed copy, unlike a profile comparison, can duplicate the settings hook with the full path.
+    write(path.join(homes.gemini, "plugins", "pd-work", "plugin.json"), JSON.stringify({ name: "pd-work" }));
     write(path.join(homes.gemini, "plugins", "pd-work", "hooks.json"), JSON.stringify({
       notes: { PreToolUse: [{ matcher: "write_to_file|write_file", hooks: [{ type: "command", command: "echo ~/notes.txt" }] }] },
     }));

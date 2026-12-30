@@ -24,7 +24,6 @@ import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt,
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
 import { COPY_HARNESSES } from "./copy-switches.ts";
 import {
-  antigravityPluginEnabled,
   antigravityRuns,
   cannotCheckPlugins,
   canonicalHookIdentity,
@@ -64,6 +63,7 @@ import { isOpenFolder } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, unknownHome, type HomeReader, type HomeReading } from "./hook-home.ts";
 import { isRecord, MAX_SCAN_FILE_BYTES, parseJsonOrJsonc } from "./hook-settings.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
+import { antigravityPluginStates, type AntigravityPluginState } from "./native-plugins.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSavedFile, sameSpelling, skillLinkName } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, packPreToolUseHasWrongCase, PARTS_RECORD, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
@@ -4404,14 +4404,14 @@ function loadedPackHooks(
   const plugins = error
     ? [
       ...[...retained].map(([folder, harness]) => ({
-        folder, harness, installedInCodex: harness === "codex", profile: undefined,
+        folder, harness, installedInCodex: harness === "codex", profile: undefined, manifest: undefined,
         // A Codex cache entry is a version folder under the plugin name.
         slug: path.basename(harness === "codex" ? path.dirname(folder) : folder),
       })),
       ...antigravity,
     ]
     : loadedPlugins(home, homes, profiles, undefined, unopenedPlugins, unopenedPlugins, "hooks").plugins;
-  for (const { harness, folder, slug, profile, installedInCodex } of plugins) {
+  for (const { harness, folder, slug, profile, installedInCodex, manifest: loadedManifest } of plugins) {
     // Checking ownership can read the whole plugin. Do it once per folder, only for a possible fix.
     let owned: boolean | undefined;
     const canReplace = (plan: HookDedupePlan) => {
@@ -4446,8 +4446,8 @@ function loadedPackHooks(
       slugs.add(slug);
       inspected.set(harness, slugs);
     }
-    // Only Antigravity's form of hooks.json depends on plugin.json.
-    const manifest = harness === "antigravity" ? pluginJson(path.join(folder, "plugin.json")) : null;
+    // Only Antigravity's form of hooks.json depends on the manifest Antigravity selected.
+    const manifest = harness === "antigravity" ? (loadedManifest ?? null) : null;
     const pluginItems = pluginHooks(configJson, manifest, hooksFile, folder, harness, slug, true);
     const hidden: string[] = [];
     if (inSkills) {
@@ -4683,21 +4683,38 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     if (!files.has(file)) files.set(file, read(file));
     return files.get(file)!;
   };
-  const readConfig = (file: string) => readAntigravitySettings(file, readingLibrary() ? undefined : (at) => safeReadText(at) ?? "");
+  const userHome = resolveHarnessHomes(homes).userHome;
+  const antigravityHomes = new Map<string, Map<string, AntigravityPluginState>>();
+  const antigravityState = (agentHome: string, slug: string) => {
+    let states = antigravityHomes.get(agentHome);
+    if (!states) {
+      if (readingLibrary()) {
+        const config = path.join(agentHome, "config.json");
+        const parsed = auditedJson(config, readJsonSettings);
+        const badPlugins = parsed.plugins !== undefined && !isRecord(parsed.plugins);
+        const unread = unreadInLibrary(config) || badPlugins;
+        const plugins = !unread && isRecord(parsed.plugins) ? parsed.plugins : {};
+        states = antigravityPluginStates(agentHome, userHome, { plugins, unread }).states;
+      } else {
+        states = antigravityPluginStates(agentHome, userHome).states;
+      }
+      antigravityHomes.set(agentHome, states);
+    }
+    return states.get(slug);
+  };
   for (const { id, where, reader } of audited) {
     if (reader !== "antigravity" || !declaredEntries.has(id) || approved.has(id)) continue;
     const slug = path.basename(where);
     if (loaded.get(id)?.some((copy) => copy.harness === "antigravity" && copy.slug === slug)) continue;
     const agentHome = path.dirname(path.dirname(where));
-    const config = path.join(agentHome, "config.json");
-    const settings = auditedJson(config, readConfig);
-    if (unreadInLibrary(config) || !antigravityPluginEnabled(settings.plugins, slug)) continue;
+    const copyState = antigravityState(agentHome, slug);
+    if (copyState?.state !== "on") continue;
     const hooksFile = path.join(where, "hooks.json");
     const groups = auditedJson(hooksFile);
     if (!enabledAntigravityGroup(groups[id])) continue;
     const entry = declaredEntries.get(id)!;
     const expected = libraryHookIdentity(entry.record, entry.part, "antigravity");
-    if (expected && pluginHooks({ [id]: groups[id] }, null, hooksFile, where, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
+    if (expected && pluginHooks({ [id]: groups[id] }, copyState.manifest, hooksFile, where, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
       loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug }]);
     }
   }
