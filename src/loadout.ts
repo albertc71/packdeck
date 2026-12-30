@@ -5,7 +5,7 @@ import { scanAgents } from "./agents.ts";
 import { antigravitySwitchPreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, buildApplyDedupePlan, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
+import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, buildApplyDedupePlan, codexRuns, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
@@ -869,6 +869,11 @@ function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; 
     ? `${hook.event}${hook.matcher ? ` [${hook.matcher}]` : ""} http -> ${target}`
     : `${hook.event}${hook.matcher ? ` [${hook.matcher}]` : ""} ${target}`;
   return { name, summary };
+}
+
+function formatIgnoredEvent(event: string): string {
+  // HTML collapses leading, trailing, repeated and control whitespace, so quote names where spaces would vanish.
+  return event === "" || /^\s|\s$|\s{2,}|[^\S ]/.test(event) ? JSON.stringify(event) : event;
 }
 
 function installedHookFields(hook: Parameters<typeof safeHookDisplay>[0], sourcePath: string, homeReading: HomeReading | undefined) {
@@ -1998,13 +2003,23 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const state = hook.states.find((s) => s.harness === harness);
       if (!state && !hook.harnesses.includes(harness)) continue;
       const rank = hook.enforced ? 0 : 20 + (hookOrder.get(hook.rootId) ?? 5);
-      // An Agent Plugins copy can run UserPromptSubmit even though the same event in personal settings is ignored.
+      // Antigravity and Codex ignore a settings hook whose event name they do not take; Antigravity can still run
+      // UserPromptSubmit from an Agent Plugins copy, handled in antigravityCopies below.
       const writtenEvent = hook.rawEvent ?? hook.event;
-      const ignored = harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(writtenEvent);
+      const ignored =
+        !hook.enforced &&
+        hook.storage === "inline-json" &&
+        ((harness === "antigravity" && !antigravityRuns(writtenEvent)) ||
+          (harness === "codex" && !codexRuns(writtenEvent)));
       const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && state?.status === "on");
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
         : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
+      const ignoredDetail = ignored && (harness === "antigravity" || (!hook.quarantined && !hook.stashed))
+        ? harness === "codex"
+          ? `Codex ignores ${formatIgnoredEvent(writtenEvent)} in settings`
+          : `Antigravity ignores ${writtenEvent} in settings`
+        : undefined;
       const { claude, everywhere } = hookHome(hook);
       const reading = harness === "claude" && hook.rootId === "claude" ? claude : everywhere;
       baseRaw.push({
@@ -2020,7 +2035,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
         precedenceRank: rank,
         eligible,
         ...(!eligible ? { ineligibleResolution: "disabled" as const } : {}),
-        ...(ignored ? { statusDetail: `Antigravity ignores ${writtenEvent} in settings` } : statusDetail ? { statusDetail } : {}),
+        ...(ignoredDetail ? { statusDetail: ignoredDetail } : statusDetail ? { statusDetail } : {}),
         packId: hook.packId,
         reloadStatus: reloadDetail,
       });

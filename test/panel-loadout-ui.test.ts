@@ -551,3 +551,108 @@ test("Loadout view lists and counts hooks in a renamed or deleted profile's Anti
   assert.ok(!hookRows().some((r) => r.textContent?.includes("pd-vendor")));
   assert.ok(doc.querySelector('[data-testid="loadout-profile-impacts"]')?.textContent?.includes("No profiles created yet."));
 });
+
+// Intent: the Loadout page must not call Codex settings hooks on ignored event names loaded or duplicates,
+// while preserving Active and Duplicate marks for events Codex runs.
+test("Loadout view marks ignored Codex settings events Disabled with written spelling and zero loaded/duplicate counts while keeping Stop duplicates", async (t) => {
+  const { dir, doc, nav } = await setup(t, undefined, (root) => {
+    const homes = defaultHomes(root);
+    fs.mkdirSync(homes.codex, { recursive: true });
+    return { homes };
+  });
+  const bin = path.join(dir, "stand-in-bin");
+  writeExecutableStandIn(bin, "echo");
+  const restorePath = scopeExecutableSearch(bin);
+  t.after(restorePath);
+
+  const codexHooksFile = path.join(dir, ".codex", "hooks.json");
+  fs.writeFileSync(
+    codexHooksFile,
+    JSON.stringify({
+      hooks: {
+        Notification: [
+          { hooks: [{ type: "command", command: "echo notify-guard" }] },
+          { hooks: [{ type: "command", command: "echo notify-guard" }] },
+        ],
+        pre_tool_use: [
+          { matcher: "Bash", hooks: [{ type: "command", command: "echo tool-guard" }] },
+        ],
+        " PreToolUse ": [
+          { matcher: "Write", hooks: [{ type: "command", command: "echo padded-guard" }] },
+        ],
+      },
+    }, null, 2),
+    "utf8",
+  );
+
+  nav("settings");
+  await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
+  doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
+  await waitForDom(doc, "Loadout nav appears", () => Boolean(doc.querySelector('[data-focus-key="nav:loadout"]')));
+  nav("loadout");
+  await waitForDom(doc, "Codex tab appears", () => doc.querySelector('[data-testid="loadout-agent-tab:codex"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:codex"]')!.click();
+  await waitForDom(doc, "Codex panel renders 4 ignored hook rows", () =>
+    Boolean(doc.querySelector('[data-testid="loadout-agent-panel:codex"]')) &&
+    doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]').length === 4,
+  );
+
+  const hookRows = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]')];
+  const filterButton = (label: string) => [...doc.querySelectorAll("button")].find((btn) => btn.textContent?.trim() === label);
+
+  assert.equal(doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.trim(), "00 shadowed");
+  assert.ok(!doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("dup"));
+  assert.match(doc.querySelector('[data-testid="loadout-agent-tab:codex"]')!.textContent!, /0 · ~0 tok/);
+  assert.match(doc.querySelector('[data-testid="loadout-kind-filter:hook"]')!.textContent!, /0 · 0 B cfg/);
+
+  const notifRows = hookRows().filter((r) => r.getAttribute("data-testid") === "loadout-entry:hook:Notification · echo");
+  const preRows = hookRows().filter((r) => r.getAttribute("data-testid") === "loadout-entry:hook:pre_tool_use (Bash) · echo");
+  const paddedRows = hookRows().filter((r) => r.getAttribute("data-testid") === "loadout-entry:hook: PreToolUse  (Write) · echo");
+  assert.equal(notifRows.length, 2);
+  assert.equal(preRows.length, 1);
+  assert.equal(paddedRows.length, 1);
+  for (const row of notifRows) {
+    assert.equal(row.getAttribute("data-resolution"), "disabled");
+    assert.match(row.textContent!, /Codex ignores Notification in settings/);
+    assert.doesNotMatch(row.textContent!, /Duplicate|Active/);
+  }
+  assert.equal(preRows[0].getAttribute("data-resolution"), "disabled");
+  assert.match(preRows[0].textContent!, /Codex ignores pre_tool_use in settings/);
+  assert.doesNotMatch(preRows[0].textContent!, /PreToolUse|Duplicate|Active/);
+  assert.equal(paddedRows[0].getAttribute("data-resolution"), "disabled");
+  assert.ok(paddedRows[0].textContent!.includes('Codex ignores " PreToolUse " in settings'));
+  assert.doesNotMatch(paddedRows[0].textContent!, /Duplicate|Active/);
+
+  // Alternate empty and non-empty filters so every click triggers an observable row-count change.
+  filterButton("Loaded (0)")!.click();
+  await waitForDom(doc, "Loaded filter is empty for ignored Codex events", () => hookRows().length === 0);
+  filterButton("Disabled (4)")!.click();
+  await waitForDom(doc, "Disabled filter shows all 4 ignored Codex hooks", () => hookRows().length === 4);
+  filterButton("Shadow / Dup (0)")!.click();
+  await waitForDom(doc, "Shadow / Dup filter is empty for ignored Codex events", () => hookRows().length === 0);
+  filterButton("All")!.click();
+  await waitForDom(doc, "All filter shows 4 rows again", () => hookRows().length === 4);
+
+  // Switch to two Stop hooks (an event Codex runs) and reload Loadout preview.
+  fs.writeFileSync(
+    codexHooksFile,
+    JSON.stringify({
+      hooks: {
+        Stop: [
+          { hooks: [{ type: "command", command: "echo stop-guard" }] },
+          { hooks: [{ type: "command", command: "echo stop-guard" }] },
+        ],
+      },
+    }, null, 2),
+    "utf8",
+  );
+  doc.querySelector<HTMLButtonElement>('[aria-label="Reload loadout preview"]')!.click();
+  await waitForDom(doc, "Codex panel reloads with 2 Stop rows", () =>
+    hookRows().length === 2 && hookRows().every((r) => r.getAttribute("data-testid") === "loadout-entry:hook:Stop · echo"),
+  );
+  assert.ok(doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("1 dup"));
+  assert.deepEqual(hookRows().map((r) => r.getAttribute("data-resolution")).sort(), ["active", "duplicate"]);
+  filterButton("Shadow / Dup (1)")!.click();
+  await waitForDom(doc, "Shadow / Dup filter shows 1 duplicate Stop hook", () => hookRows().length === 1);
+  assert.equal(hookRows()[0].getAttribute("data-resolution"), "duplicate");
+});
