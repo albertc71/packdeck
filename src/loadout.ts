@@ -5,7 +5,7 @@ import { scanAgents } from "./agents.ts";
 import { antigravitySwitchPreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
+import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, buildApplyDedupePlan, comparableHookIdentity, formerAntigravityCopies, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
@@ -13,16 +13,16 @@ import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
-import { antigravityGroupHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { antigravityGroupHooks, parseJsonOrJsonc, scanLoadoutHooks } from "./hooks.ts";
 import { insideSource, packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
-import { antigravityHookGrouped, antigravityMatcher, commandSkill, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
-import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, loadState, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
+import { antigravityHookGrouped, antigravityMatcher, askedProgram, commandSkill, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
+import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, StateFile } from "./types.ts";
 
 export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
 export type LoadoutScope = "workspace" | "installed" | "profile" | "policy";
-export type LoadoutResolution = "active" | "shadowed" | "duplicate" | "comparison" | "disabled" | "needs-approval" | "refused";
+export type LoadoutResolution = "active" | "shadowed" | "duplicate" | "comparison" | "left-out" | "disabled" | "needs-approval" | "refused";
 export type LoadoutCostKind = "prompt-description" | "config-metadata";
 
 export const WORKSPACE_OVERRIDE_DIRS = [
@@ -118,7 +118,7 @@ export interface RawLoadoutEntry {
   // For a skill of a profile, its place among the skills the profile holds.
   profileOrder?: number;
   eligible: boolean;
-  ineligibleResolution?: "comparison" | "disabled" | "needs-approval" | "refused";
+  ineligibleResolution?: "comparison" | "left-out" | "disabled" | "needs-approval" | "refused";
   statusDetail?: string;
   contentHash?: string;
   // Set for an agent that loads every same-named copy: the folder's real place, since one reached twice loads once.
@@ -184,6 +184,7 @@ export interface LoadoutKindTotals {
   shadowed: number;
   duplicate: number;
   comparison: number;
+  leftOut: number;
   disabled: number;
   needsApproval: number;
   refused: number;
@@ -315,6 +316,7 @@ function emptyKindTotals(): LoadoutKindTotals {
     shadowed: 0,
     duplicate: 0,
     comparison: 0,
+    leftOut: 0,
     disabled: 0,
     needsApproval: 0,
     refused: 0,
@@ -354,6 +356,9 @@ export function summarizeLoadoutEntries(entries: readonly LoadoutEntry[]): Loado
     } else if (entry.resolution === "shadowed") {
       bucket.shadowed++;
       overall.shadowed++;
+    } else if (entry.resolution === "left-out") {
+      bucket.leftOut++;
+      overall.leftOut++;
     } else if (entry.resolution === "disabled") {
       bucket.disabled++;
       overall.disabled++;
@@ -453,13 +458,14 @@ export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): L
           continue;
         }
         if (winner.kind === "hook") {
+          const runs = eligible.length === 2 ? "runs twice" : `runs ${eligible.length} times`;
           resolved.push(
             toResolvedEntry(candidate, "duplicate", true, {
               winnerId: winner.id,
               shadowedBy: winner.sourceLabel,
               winnerReason: candidate.rootId === "gemini"
                 ? `Matches ${winner.sourceLabel}. Both hooks may run.`
-                : `Hooks combine across roots; matches ${winner.sourceLabel} (runs twice)`,
+                : `Matches ${winner.sourceLabel} (${runs})`,
             }),
           );
           continue;
@@ -524,10 +530,11 @@ function resolutionOrder(resolution: LoadoutResolution): number {
     case "active": return 0;
     case "duplicate": return 1;
     case "shadowed": return 2;
-    case "needs-approval": return 3;
-    case "refused": return 4;
-    case "disabled": return 5;
-    case "comparison": return 6;
+    case "left-out": return 3;
+    case "needs-approval": return 4;
+    case "refused": return 5;
+    case "disabled": return 6;
+    case "comparison": return 7;
   }
 }
 
@@ -1482,6 +1489,9 @@ function profilePartSelection(profile: Profile): ProfilePartSelection {
   return { wholePackIds, selectedHookIds, selectedAgentMembers, candidatePackIds };
 }
 
+type ProfileHookUse = "left-out" | "not-confirmed" | { standsBy: string };
+type ProfileHookReader = (slug: string, part: ExecPart) => ProfileHookUse | undefined;
+
 function buildProfileEntriesForHarness(
   harness: HarnessId,
   profiles: readonly Profile[],
@@ -1494,6 +1504,7 @@ function buildProfileEntriesForHarness(
   readSkillCost: ReturnType<typeof makeSkillCostReader>,
   codex: CodexListing,
   warnings: LoadoutWarning[],
+  hookUse?: ProfileHookReader,
 ): { entries: RawLoadoutEntry[]; claimedPartIds: Set<string> } {
   const claimedPartIds = new Set<string>();
   if (!harnessSupportsProfiles(harness)) return { entries: [], claimedPartIds };
@@ -1591,7 +1602,12 @@ function buildProfileEntriesForHarness(
           if (!isWhole && !sel.selectedHookIds.has(hookPart.id)) continue;
           if (!partTargetsHarness(hookPart, harness)) continue;
           claimedPartIds.add(hookPart.id);
-          out.push(execPartToHookEntry(hookPart, harness, profile.name, packId, approvals, reloadText));
+          const row = execPartToHookEntry(hookPart, harness, profile.name, packId, approvals, reloadText);
+          const use = row.eligible ? hookUse?.(pluginSlug(profile.name), hookPart) : undefined;
+          if (use === "left-out") out.push({ ...row, eligible: false, ineligibleResolution: "left-out" });
+          else if (use === "not-confirmed") out.push({ ...row, eligible: false, statusDetail: "No loaded profile copy confirmed" });
+          else if (use) out.push({ ...row, identityKey: row.id, statusDetail: `Runs only if the agent cannot find ${use.standsBy}` });
+          else out.push(row);
         }
         if (isWhole && (harness === "claude" || harness === "codex" || harness === "antigravity")) {
           for (const cmd of group.commands) {
@@ -1878,11 +1894,21 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
     }
   }
   const installedInventory = buildInstalledInventory(homes, home, installedSkills, undefined, readSettings);
-  let hooks: ReturnType<typeof scanHooks> = [];
+  let hookScan: ReturnType<typeof scanLoadoutHooks> | undefined;
   try {
-    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder"), unopenedPlugins: unopened("a plugins folder"), readSettings });
+    hookScan = scanLoadoutHooks(homes, home, { unopened: unopened("a hook folder"), unopenedPlugins: unopened("a plugins folder"), readSettings });
   } catch (error) {
     warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
+  }
+  // Apply deduplicates each profile against agent settings and its own members, even when the profile is off.
+  // The same plan can answer each toggle preview, but cannot say what an already published copy holds today.
+  let plannedHooks: ReturnType<typeof buildApplyDedupePlan>["bySlug"] | undefined;
+  if (profiles.length && approvals.length && [...partsByPack.values()].some((groups) => groups.some((group) => group.hooks.length))) {
+    try {
+      plannedHooks = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, loadSettings(home).grokDedupeMode ?? "smart-omission", readSettings).bySlug;
+    } catch (error) {
+      warnings.push({ scope: "library", message: `Could not check what Apply would leave out: ${error instanceof Error ? error.message : String(error)}` });
+    }
   }
   let subagents: ReturnType<typeof scanAgents> = [];
   try {
@@ -1965,7 +1991,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
 
     // Policy and installed hooks only — library hooks live in profile entries so flipping a profile moves them.
     const hookOrder = new Map((HOOK_ROOTS[harness] ?? []).map((r, idx) => [r, idx]));
-    for (const hook of hooks) {
+    for (const hook of hookScan?.records ?? []) {
       if (hook.sourceKind === "library") continue;
       const state = hook.states.find((s) => s.harness === harness);
       if (!state && !hook.harnesses.includes(harness)) continue;
@@ -2057,7 +2083,22 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       return list;
     };
 
-    const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, warnings);
+    // Antigravity is not given the generated plugin; its profile rows still describe the offered hook form.
+    const delivered = harness === "claude" || harness === "codex" || harness === "grok";
+    const observedHook: ProfileHookReader | undefined = delivered ? (slug, part) => {
+      const copy = hookScan?.loaded.get(part.id)?.find((item) => item.harness === harness && item.slug === slug);
+      if (copy) return copy.standsBy ? { standsBy: copy.standsBy } : undefined;
+      return hookScan?.inspected.get(harness)?.has(slug) ? "left-out" : "not-confirmed";
+    } : undefined;
+    const projectedHook: ProfileHookReader | undefined = delivered ? (slug, part) => {
+      if (isPaused || (harness === "grok" && !report.folderFound)) return "not-confirmed";
+      if (!plannedHooks) return observedHook?.(slug, part);
+      const plan = plannedHooks.get(slug);
+      if (plan?.omitHooks.get(part.id)?.has(harness)) return "left-out";
+      const standsBy = plan?.askHooks.get(part.id)?.has(harness) && askedProgram(part);
+      return standsBy ? { standsBy } : undefined;
+    } : undefined;
+    const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, warnings, observedHook);
     // A closed folder holds the settings that decide what its agent loads, also from ~/.agents, a project or a profile that
     // is on, so nothing is listed for that agent.
     const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...copyHooks(), ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
@@ -2067,7 +2108,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
     const profileImpacts: LoadoutProfileImpact[] = !report.folderClosed && harnessSupportsProfiles(harness)
       ? profiles.map((profile) => {
           const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
-          const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, []);
+          const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, [], projectedHook);
           const projected = resolveLoadoutEntries([...baseRaw, ...copyHooks(flippedProfiles), ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
           const projectedTotals = summarizeLoadoutEntries(projected);
           return computeProfileImpact(profile.name, profile.on, entries, totals, projected, projectedTotals);
@@ -2146,12 +2187,13 @@ export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): 
     }
     const cfg = agent.totals.configOnlyBytes > 0 ? ` · config-only ${agent.totals.configOnlyBytes} B` : "";
     lines.push(`${agent.display} [${agent.reloadStatus}] — ${agent.totals.loaded} loaded, ~${agent.totals.descriptionTokens} tok (${agent.totals.descriptionBytes} B prompt)${cfg}`);
-    if (agent.totals.shadowed || agent.totals.duplicate || agent.totals.needsApproval || agent.totals.refused) {
-      lines.push(`  shadowed: ${agent.totals.shadowed}, duplicates: ${agent.totals.duplicate}, needs-approval: ${agent.totals.needsApproval}, refused: ${agent.totals.refused}`);
+    if (agent.totals.shadowed || agent.totals.duplicate || agent.totals.leftOut || agent.totals.needsApproval || agent.totals.refused) {
+      const leftOut = agent.totals.leftOut ? `, left out: ${agent.totals.leftOut}` : "";
+      lines.push(`  shadowed: ${agent.totals.shadowed}, duplicates: ${agent.totals.duplicate}${leftOut}, needs-approval: ${agent.totals.needsApproval}, refused: ${agent.totals.refused}`);
     }
     const kindSummary = KINDS.map((k) => {
       const b = agent.totals.byKind[k];
-      if (!b.loaded && !b.shadowed && !b.needsApproval && !b.refused) return null;
+      if (!b.loaded && !b.shadowed && !b.leftOut && !b.needsApproval && !b.refused) return null;
       return k === "mcp" || k === "hook"
         ? `${k}: ${b.loaded} (${b.configOnlyBytes} B config)`
         : `${k}: ${b.loaded} (~${b.descriptionTokens} tok)`;
@@ -2159,12 +2201,13 @@ export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): 
     if (kindSummary.length) lines.push(`  by kind: ${kindSummary.join(" · ")}`);
     if (agent.descriptionsOmitted && agent.totals.byKind.skill.loaded > 0) lines.push(`  skills: ${CODEX_OMITS_DESCRIPTIONS}`);
     for (const entry of agent.entries) {
-      const tag = entry.resolution === "active" ? "ON" : entry.resolution.toUpperCase();
+      const tag = entry.resolution === "active" ? "ON" : entry.resolution === "left-out" ? "LEFT OUT" : entry.resolution.toUpperCase();
       if (entry.resolution === "comparison") {
         lines.push(`  [${tag}] ${entry.kind} ${entry.name} — ${entry.sourceLabel}. ${entry.statusDetail}`);
         continue;
       }
-      const extra = entry.shadowedBy ? ` (winner: ${entry.shadowedBy})` : entry.statusDetail ? ` (${entry.statusDetail})` : "";
+      const extra = agent.harness !== "antigravity" && entry.kind === "hook" && entry.winnerReason ? ` · ${entry.winnerReason}`
+        : entry.shadowedBy ? ` (winner: ${entry.shadowedBy})` : entry.statusDetail ? ` (${entry.statusDetail})` : "";
       const cost = entry.costKind === "config-metadata"
         ? `${entry.descriptionBytes} B config-only`
         : `~${entry.descriptionTokens} tok (${entry.descriptionBytes} B)`;
