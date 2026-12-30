@@ -269,7 +269,7 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
     editOwned(home, state, file, writeOptions, (text, place) => {
       if (skillsConfigValue(text, skillMd) === "false") throw new PackdeckError("the suggested skill is already switched off in Codex");
       return rememberSkillsConfig(state, place, text, skillMd, false);
-    }, verifyTarget);
+    }, verifyTarget, undefined, undefined, undefined, "codex");
     saveSwitches(home, switches);
     return report;
   });
@@ -6140,6 +6140,8 @@ function settingsEdit<T>(file: string, edit: () => T): T {
   }
 }
 
+const JOURNAL_AGENTS = new Set<FileJournal["agent"]>(["claude", "codex", "antigravity", "grok", "pi"]);
+
 function editOwned(
   home: string,
   state: StateFile,
@@ -6151,6 +6153,7 @@ function editOwned(
   removeIf?: (next: string, place: string) => boolean,
   // What the agent's folder held when the switch began, for a switch.
   held?: string[],
+  owner: FileJournal["agent"] = JOURNAL_AGENTS.has(agent as FileJournal["agent"]) ? agent as FileJournal["agent"] : undefined,
   finalConfirm?: (place: string) => void,
 ): string {
   // mutate and confirm are given the place read here, so the journal it records to and the Antigravity copies it
@@ -6172,7 +6175,7 @@ function editOwned(
   const first = existed ? fs.readFileSync(place, "utf8") : "";
   const next = settingsEdit(file, () => mutate(first, place));
   if (existed && removeIf?.(next, place)) {
-    commitRemove(file, place, options, first, confirm && (() => confirm(place)), checkPresent, finalConfirm && (() => finalConfirm(place)));
+    commitRemove(file, place, options, first, confirm && (() => confirm(place)), checkPresent, owner, finalConfirm && (() => finalConfirm(place)));
     saveState(home, state);
     return place;
   }
@@ -6180,7 +6183,8 @@ function editOwned(
   // there before is marked created rather than backed up.
   if (existed) backupFirst(home, state, place, first, options);
   else markCreated(state, place);
-  const write = commitWrite(file, place, next, options, existed ? first : null, confirm && (() => confirm(place)), checkPresent, !hadDir, finalConfirm && (() => finalConfirm(place)));
+  if (owner) journal(state, place).agent ??= owner;
+  const write = commitWrite(file, place, next, options, existed ? first : null, confirm && (() => confirm(place)), checkPresent, !hadDir, owner, finalConfirm && (() => finalConfirm(place)));
   if (write) keepWithWrite(place, write.journal = structuredClone(journal(state, place)));
   saveState(home, state);
   return place;
@@ -6245,6 +6249,7 @@ function commitRemove(
   read: string,
   confirm?: () => void,
   checkPresent?: () => void,
+  owner?: FileJournal["agent"],
   finalConfirm?: () => void,
 ): void {
   options.beforeWrite?.(file);
@@ -6258,7 +6263,7 @@ function commitRemove(
     if (current !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
     finalConfirm?.();
   };
-  const access = atomicRemoveSettings(place, { confirm: checkRead });
+  const access = atomicRemoveSettings(place, { confirm: checkRead, owner });
   options[writes]?.push({ file: place, before: read, after: null, confirm, access });
 }
 
@@ -6275,6 +6280,7 @@ function commitWrite(
   confirm?: () => void,
   checkPresent?: () => void,
   allowCreateDir = true,
+  owner?: FileJournal["agent"],
   finalConfirm?: () => void,
 ): SettingsWrite | undefined {
   options.beforeWrite?.(file);
@@ -6295,7 +6301,7 @@ function commitWrite(
   if (allowCreateDir) ensurePluginDirectory(path.dirname(place));
   // finalConfirm runs only inside the forward publication check after staging and ACL checks, never on rollback.
   const checkFinal = finalConfirm ? () => { checkRead(); finalConfirm(); } : checkRead;
-  const access = atomicWriteSettings(place, text, { confirm: checkFinal });
+  const access = atomicWriteSettings(place, text, { confirm: checkFinal, owner });
   const write: SettingsWrite = { file: place, before: read, after: text, confirm, access };
   options[writes]?.push(write);
   return write;
@@ -7043,7 +7049,8 @@ function registerCodex(
   save: () => void,
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
-  const book = state.files[place] ?? (state.files[place] = { path: place, backup: null, created: false, entries: [] });
+  const book = state.files[place] ?? (state.files[place] = { path: place, backup: null, created: false, entries: [], agent: "codex" });
+  book.agent ??= "codex";
   const verified = path.dirname(place);
   const commands: ApplyReport["commands"] = [];
   for (const profile of profiles) {
@@ -7669,7 +7676,7 @@ export function switchNativeHooks(
         const book = state.files[bookKey(at)];
         removed = agent === "grok" && changed && enabled && Boolean(book?.created) && book!.entries.length === 0 && !next.trim();
         return removed;
-      }, undefined, confirmWrite ? () => {
+      }, undefined, agent, confirmWrite ? () => {
         if (changed) confirmWrite(agent);
       } : undefined);
       if (removed) {
@@ -7746,7 +7753,7 @@ export function editGrokSubagentToggles(
       const next = toggles.reduce((so, { name, enabled }) => toggled(so, resolved, name, enabled), text);
       changed = next !== text;
       return next;
-    });
+    }, undefined, undefined, undefined, undefined, "grok");
     return { changed, effects: changed ? [GROK_EFFECT] : [] };
   });
 }

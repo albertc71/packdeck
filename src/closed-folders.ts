@@ -2,10 +2,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { insideSource, resolveHarnessHomes } from "./paths.ts";
-import { filesInLostFolders, waitingPath } from "./plugin-writes.ts";
+import { filesInLostFolders, waitingPath, waitingRecord } from "./plugin-writes.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import type { Homes, StateFile } from "./types.ts";
+import type { Homes } from "./types.ts";
 
 export interface ClosedFolder {
   path: string;
@@ -15,7 +15,7 @@ export interface ClosedFolder {
   // Set for a folder that opens but holds nothing, or that is not there, though Packdeck has something in it on record.
   emptied?: true;
   missing?: true;
-  // Where a profile was written in it, when its links no longer lead there.
+  // Where Packdeck wrote in it, when its links no longer lead there.
   recordedAt?: string[];
 }
 
@@ -135,7 +135,9 @@ export function refuseLeftOut(target: string): void {
 }
 
 // The folder found empty that keeps what is in folder out of sight, if one does.
-export const emptiedWhileShowing = (folder: string): string | undefined => showing ? shownEmptied.find((empty) => insideClosed([empty], folder))?.path : undefined;
+export const emptiedWhileShowing = (folder: string): string | undefined => showing
+  ? shownEmptied.find((empty) => insideClosed([empty, ...(empty.recordedAt ?? []).map((place) => ({ ...empty, path: place }))], folder))?.path
+  : undefined;
 
 export const closedWhileShowing = (folder: string): boolean => showing && (closedBy(folder) !== undefined || emptiedWhileShowing(folder) !== undefined);
 
@@ -201,38 +203,201 @@ export function closedAgentFolders(homes: Homes): ClosedFolder[] {
   return [...closed].map(([at, error]) => ({ path: at, error }));
 }
 
+type OwnerAgent = Exclude<keyof ReturnType<typeof resolveHarnessHomes>, "userHome" | "grokSystem">;
+type JournalAgent = "claude" | "codex" | "gemini" | "grok" | "pi";
+type RecordedEntry = { place: string; owner?: string | null; journal?: true };
+type RawBesideEntry = { place: string; rootId?: string; skill?: true };
+
+const ROOT_ID_OWNER: Record<string, OwnerAgent> = {
+  claude: "claude",
+  codex: "codex",
+  gemini: "gemini",
+  antigravity: "gemini",
+  "gemini-cli": "geminiCli",
+  grok: "grok",
+  pi: "pi",
+  copilot: "copilot",
+  kimi: "kimi",
+  "kimi-code": "kimiCode",
+  opencode: "opencode",
+  "opencode-json": "opencode",
+  "opencode-jsonc": "opencode",
+  cursor: "cursor",
+  agents: "agents",
+};
+
+const JOURNAL_FILES: Record<JournalAgent, readonly string[]> = {
+  claude: ["settings.json"],
+  codex: ["config.toml"],
+  gemini: ["config.json", "settings.json", "hooks.json"],
+  grok: ["config.toml", "disabled-hooks"],
+  pi: ["settings.json"],
+};
+
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+const nonEmptyString = (value: unknown): string | undefined =>
+  typeof value === "string" && value !== "" ? value : undefined;
+
 // One that cannot be read names nothing here: the work that needs it reports it.
-function placesIn<T>(home: string, file: string, places: (record: T) => string[]): string[] {
+function entriesIn<T>(home: string, file: string, extract: (record: T) => RawBesideEntry[]): RawBesideEntry[] {
   try {
-    return places(JSON.parse(fs.readFileSync(path.join(home, file), "utf8")) as T).filter((place) => typeof place === "string");
+    return extract(JSON.parse(fs.readFileSync(path.join(home, file), "utf8")) as T).filter((item) => typeof item.place === "string");
   } catch {
     return [];
   }
 }
 
+function rawBesideJournals(home: string): RawBesideEntry[] {
+  return [
+    ...entriesIn<unknown[]>(home, "disabled/manifest.json", (items) => Array.isArray(items) ? items.flatMap((item) => {
+      const rec = asRecord(item);
+      return typeof rec?.originalPath === "string" ? [{ place: rec.originalPath, rootId: nonEmptyString(rec.rootId), skill: true as const }] : [];
+    }) : []),
+    ...entriesIn<unknown[]>(home, "disabled/entities.json", (items) => Array.isArray(items) ? items.flatMap((item) => {
+      const rec = asRecord(item);
+      return typeof rec?.originalPath === "string" ? [{ place: rec.originalPath, rootId: nonEmptyString(rec.rootId) }] : [];
+    }) : []),
+    ...entriesIn<unknown[]>(home, "disabled-hooks.json", (items) => Array.isArray(items) ? items.flatMap((item) => {
+      const rec = asRecord(item);
+      return typeof rec?.sourceFile === "string" ? [{ place: rec.sourceFile, rootId: nonEmptyString(rec.rootId) }] : [];
+    }) : []),
+    ...entriesIn<unknown>(home, "disabled-mcp.json", (data) => {
+      const entries = asRecord(data)?.entries;
+      return Array.isArray(entries) ? entries.flatMap((item) => {
+        const rec = asRecord(item);
+        return typeof rec?.sourceFile === "string" ? [{ place: rec.sourceFile, rootId: nonEmptyString(rec.rootId) }] : [];
+      }) : [];
+    }),
+    ...entriesIn<unknown>(home, "translated-mcp.json", (data) => {
+      const entries = asRecord(data)?.entries;
+      return Array.isArray(entries) ? entries.flatMap((item) => {
+        const rec = asRecord(item);
+        return typeof rec?.file === "string" ? [{ place: rec.file, rootId: nonEmptyString(rec.target) }] : [];
+      }) : [];
+    }),
+  ];
+}
+
 // The files and folders named by each record Packdeck keeps beside the settings journals in state.json.
 export function placesBesideJournals(home: string): string[] {
-  return [
-    ...["disabled/manifest.json", "disabled/entities.json"].flatMap((file) => placesIn<{ originalPath: string }[]>(home, file, (items) => items.map((item) => item.originalPath))),
-    ...placesIn<{ sourceFile: string }[]>(home, "disabled-hooks.json", (items) => items.map((item) => item.sourceFile)),
-    ...placesIn<{ entries: { sourceFile: string }[] }>(home, "disabled-mcp.json", ({ entries }) => entries.map((entry) => entry.sourceFile)),
-    ...placesIn<{ entries: { file: string }[] }>(home, "translated-mcp.json", ({ entries }) => entries.map((entry) => entry.file)),
-  ];
+  return rawBesideJournals(home).map((entry) => entry.place);
+}
+
+function ownerFolderOf(entry: RawBesideEntry, homes: Homes, resolved: ReturnType<typeof resolveHarnessHomes>): string | null | undefined {
+  if (!entry.rootId) return undefined;
+  if (entry.skill) {
+    const root = homes.skillRoots.find((item) => item.id === entry.rootId);
+    if (root) return root.custom ? null : path.dirname(root.path);
+    const agent = ROOT_ID_OWNER[entry.rootId];
+    return agent ? resolved[agent] : null;
+  }
+  if (entry.rootId === "grok-system") return null;
+  const agent = ROOT_ID_OWNER[entry.rootId];
+  return agent ? resolved[agent] : undefined;
+}
+
+function readState(home: string): Record<string, unknown> | undefined {
+  try {
+    return asRecord(JSON.parse(fs.readFileSync(path.join(home, "state.json"), "utf8")));
+  } catch {
+    return undefined;
+  }
+}
+
+// Identifies the owning agent from a FileJournal's recorded agent or, for earlier state files, its fields and pointers.
+function journalOwner(book: Record<string, unknown>, place: string): OwnerAgent | undefined {
+  const explicit = typeof book.agent === "string" ? ROOT_ID_OWNER[book.agent] : undefined;
+  if (explicit) return explicit;
+  if (Array.isArray(book.codexInstalls) || asRecord(book.codexCopies)) return "codex";
+  if (path.basename(place) === "disabled-hooks") return "grok";
+  const entries = Array.isArray(book.entries) ? book.entries : [];
+  for (const item of entries) {
+    const pointer = asRecord(item)?.pointer;
+    if (typeof pointer !== "string") continue;
+    if (pointer.startsWith("line:") || /^(?:tarray:|tarr(?:-key|-raw)?:|toml-present:\[(?:plugins|skills|compat\.claude|compat\.cursor|subagents\.toggle)\]$|toml-key:\[compat\.(?:claude|cursor)\]\/|toml-keyu?:\[subagents\.toggle\]\/)/.test(pointer)) return "grok";
+    if (pointer.startsWith("skill:") || /^toml(?:-(?:present|key))?:\[(?:plugins\.|marketplaces\.|features\])/.test(pointer)) return "codex";
+    if (/^(?:jarrayu?:(?:extensions|skills)\/|json:(?:extensions|skills)$)/.test(pointer)) return "pi";
+    if (/^json:(?:enabledPlugins|extraKnownMarketplaces|skillOverrides)(?:\/|$)/.test(pointer)) return "claude";
+    if (/^(?:jsonu:|json:(?:plugins|exclude)(?:\/|$)|jarray:exclude\/)/.test(pointer)) return "gemini";
+  }
+  return path.basename(place) === "config.json" ? "gemini" : undefined;
+}
+
+// Best-effort owner folders for pending steps so even a disconnect at publication before keepWithWrite keeps its owner.
+function waitingOwners(home: string, resolved: ReturnType<typeof resolveHarnessHomes>): Map<string, string> {
+  const owners = new Map<string, string>();
+  try {
+    const raw = waitingRecord(home);
+    if (!raw) return owners;
+    const sets = asRecord(JSON.parse(raw))?.sets;
+    if (!Array.isArray(sets)) return owners;
+    for (const item of sets) {
+      const set = asRecord(item);
+      if (set?.phase !== "writing" || !Array.isArray(set.steps)) continue;
+      for (const stepItem of set.steps) {
+        const step = asRecord(stepItem);
+        if (step?.phase === "unwritten" || typeof step?.file !== "string") continue;
+        const explicit = typeof step.owner === "string" ? ROOT_ID_OWNER[step.owner] : undefined;
+        const book = asRecord(step.book);
+        const agent = explicit ?? (book ? journalOwner(book, step.file) : undefined);
+        if (agent) owners.set(step.file, resolved[agent]);
+      }
+    }
+  } catch {
+    return owners;
+  }
+  return owners;
 }
 
 // Where Packdeck wrote in the agents' folders, or moved something out of them, by each record it keeps of that.
 // harness-switches.json is left out, as it names settings only of agents a person added, which no profile switch writes
 // and Restore keeps on record while they are missing.
-function recordedPlaces(home: string): string[] {
+function recordedEntries(home: string, homes: Homes, resolved: ReturnType<typeof resolveHarnessHomes>, state: Record<string, unknown> | undefined): RecordedEntry[] {
+  const files = asRecord(state?.files);
+  const grokPlugins = asRecord(state?.grokPlugins);
+  const antigravityCopies = asRecord(state?.antigravityCopies);
   return [
-    ...placesIn<StateFile>(home, "state.json", (state) => [...Object.values(state.files).map((book) => book.path), ...Object.keys(state.grokPlugins ?? {}), ...Object.keys(state.antigravityCopies ?? {})]),
-    ...placesBesideJournals(home),
+    ...(files ? Object.values(files).flatMap((item) => {
+      const book = asRecord(item);
+      if (typeof book?.path !== "string") return [];
+      const owner = journalOwner(book, book.path);
+      return [{ place: book.path, owner: owner ? resolved[owner] : undefined, journal: true as const }];
+    }) : []),
+    ...(grokPlugins ? Object.keys(grokPlugins).map((place): RecordedEntry => ({ place, owner: resolved.grok })) : []),
+    ...(antigravityCopies ? Object.keys(antigravityCopies).map((place): RecordedEntry => ({ place, owner: resolved.gemini })) : []),
+    ...rawBesideJournals(home).map((entry): RecordedEntry => ({ place: entry.place, owner: ownerFolderOf(entry, homes, resolved) })),
   ];
 }
 
 // The resolved place of each agent's folder a profile was written in.
-const homesWritten = (home: string) => (["claude", "codex", "gemini", "grok"] as const).flatMap((agent) =>
-  placesIn<StateFile>(home, "state.json", ({ agentHomes }) => agentHomes?.[agent] ?? []).map((place) => ({ agent, place })));
+function homesWritten(state: Record<string, unknown> | undefined): { agent: "claude" | "codex" | "gemini" | "grok"; place: string }[] {
+  const homes = asRecord(state?.agentHomes);
+  if (!homes) return [];
+  return (["claude", "codex", "gemini", "grok"] as const).flatMap((agent) => {
+    const list = homes[agent];
+    return Array.isArray(list) ? list.filter((place): place is string => typeof place === "string").map((place) => ({ agent, place })) : [];
+  });
+}
+
+// The first link text on the way from at that steps back through an unread .., without collapsing ..
+function steppingTarget(at: string): string | undefined {
+  let place = path.resolve(at);
+  try {
+    for (let links = 0; links <= 40; links++) {
+      const entry = entryAt(place);
+      if (!entry?.isSymbolicLink()) return undefined;
+      const target = fs.readlinkSync(place);
+      const led = spellOut(fs.realpathSync.native(path.dirname(place)), target);
+      if (stepsBack(led)) return target;
+      place = led;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
 
 // The outermost folder on the way to folder that is not there, by the name its agent uses, so a link that leads nowhere is
 // named as the link.
@@ -291,25 +456,103 @@ function gapsAt(folder: string): { path: string; within: string; empty?: string;
 // Every refresh asks this, so it looks only into folders the record names, and never into one that Packdeck's folder or
 // another agent's shows to hold something: above an agent that is not here, that is the person's whole home folder.
 function lostAgentFolders(home: string, homes: Homes, showing = false): ClosedFolder[] {
-  const recorded = [...new Set([...recordedPlaces(home), ...(showing ? filesInLostFolders(home) : [])].map((file) => path.dirname(file)))];
+  const state = readState(home);
+  const resolved = resolveHarnessHomes(homes);
+  const entries = recordedEntries(home, homes, resolved, state);
+  if (showing) {
+    const seen = new Set(entries.map((entry) => entry.place));
+    const lostFiles = filesInLostFolders(home).filter((file) => !seen.has(file));
+    if (lostFiles.length > 0) {
+      const owners = waitingOwners(home, resolved);
+      for (const file of lostFiles) entries.push({ place: file, owner: owners.get(file) });
+    }
+  }
+  const recorded = [...new Set(entries.map((entry) => path.dirname(entry.place)))];
   if (recorded.length === 0) return [];
+  const written = homesWritten(state);
   const folders = agentFolders(homes);
-  const holdsKnown = (at: string) => [home, ...folders].some((known) => known !== at && insideSource(known, at) && fs.existsSync(known));
-  const lost = (folder: string): ClosedFolder | undefined => {
-    for (const { path: at, within, empty, link } of gapsAt(folder)) {
+  const knownExisting = [...new Set([home, ...folders].filter((known) => fs.existsSync(known)).flatMap((known) => {
+    try {
+      const real = resolveLinks(known);
+      return real === known ? [known] : [known, real];
+    } catch {
+      return [known];
+    }
+  }))];
+  const holdsKnown = (at: string) => knownExisting.some((known) => known !== at && insideSource(known, at));
+  const emptyCache = new Map<string, boolean>();
+  const isEmpty = (dir: string) => {
+    const cached = emptyCache.get(dir);
+    if (cached !== undefined) return cached;
+    const empty = holdsNothing(dir);
+    emptyCache.set(dir, empty);
+    return empty;
+  };
+  const gapsByFolder = folders.map((folder) => ({ folder, gaps: gapsAt(folder) }));
+  const gapsByAt = new Map<string, ReturnType<typeof gapsAt>>();
+  for (const { gaps } of gapsByFolder) {
+    for (const gap of gaps) {
+      const list = gapsByAt.get(gap.path) ?? [];
+      if (!list.some((item) => item.within === gap.within && item.empty === gap.empty)) list.push(gap);
+      gapsByAt.set(gap.path, list);
+    }
+  }
+  const corroborates = (at: string, agent: JournalAgent, dir: string): boolean => {
+    if (!insideSource(resolved[agent], at)) return false;
+    const target = steppingTarget(at);
+    if (!target) return false;
+    const leaf = path.basename(target);
+    if (!leaf || leaf === "." || leaf === "..") return false;
+    const rel = path.relative(at, resolved[agent]);
+    const expected = rel ? path.join(leaf, rel) : leaf;
+    const parts = expected.split(path.sep);
+    return dir.split(path.sep).slice(-parts.length).join(path.sep) === expected;
+  };
+  const aliasesForLink = (at: string, within: string): string[] => {
+    const matched = new Set<string>();
+    for (const entry of entries) {
+      const dir = path.dirname(entry.place);
+      if (!insideSource(dir, within)) continue;
+      if (typeof entry.owner === "string") {
+        if (insideSource(entry.owner, at)) matched.add(dir);
+        continue;
+      }
+      if (entry.owner === null) continue;
+      // Earlier state files without FileJournal.agent: match only when a single compatible stepping link corroborates dir.
+      if (entry.journal) {
+        const compatible = (Object.entries(JOURNAL_FILES) as [JournalAgent, readonly string[]][])
+          .filter(([, names]) => names.includes(path.basename(entry.place)))
+          .map(([agent]) => agent);
+        const corroborated = compatible.filter((agent) =>
+          [...gapsByAt.entries()].some(([linkAt, gaps]) =>
+            gaps.some((gap) => gap.link && gap.within === within) && corroborates(linkAt, agent, dir)));
+        if (corroborated.length === 1 && insideSource(resolved[corroborated[0]], at)) matched.add(dir);
+      }
+    }
+    for (const { agent, place } of written) {
+      if (insideSource(homes[agent], at) && insideSource(place, within)
+        && entries.some((entry) => entry.owner === undefined && insideSource(path.dirname(entry.place), place))) {
+        matched.add(place);
+      }
+    }
+    return [...matched];
+  };
+  const lost = (gaps: ReturnType<typeof gapsAt>): ClosedFolder | undefined => {
+    for (const { path: at, within, empty, link } of gaps) {
+      const recordedAt = link ? aliasesForLink(at, within) : [];
       const found: ClosedFolder = {
         path: at,
         error: Object.assign(new Error(`${at} is ${empty ? "empty" : "missing"}`), { code: "ENOENT" }),
         ...(empty ? { emptied: true } : { missing: true }),
         // A link that is itself on a drive that is out cannot be followed, so the record says where it led.
-        ...(link ? { recordedAt: homesWritten(home).filter(({ agent, place }) => insideSource(homes[agent], at) && insideSource(place, within)).map(({ place }) => place) } : {}),
+        ...(recordedAt.length ? { recordedAt } : {}),
       };
       const places = placesOf(found);
-      if (recorded.some((place) => insidePlaces(places, place)) && (!empty || (!holdsKnown(empty) && holdsNothing(empty)))) return found;
+      if (recorded.some((place) => insidePlaces(places, place)) && (!empty || (!holdsKnown(empty) && isEmpty(empty)))) return found;
     }
     return undefined;
   };
-  return [...new Map(folders.flatMap((folder) => lost(folder) ?? []).map((folder) => [folder.path, folder])).values()];
+  return [...new Map(gapsByFolder.flatMap(({ gaps }) => lost(gaps) ?? []).map((folder) => [folder.path, folder])).values()];
 }
 
 // showing leaves one that lists no names but refuses to look at any to closedAgentFolders, so that it is not named twice.
@@ -324,16 +567,67 @@ export const emptiedAgentFolders = (home: string, homes: Homes, { showing = fals
 // not evidence of a missing drive.
 export function foldersToLeaveOut(home: string, homes: Homes, restoring = false): ClosedFolder[] {
   const found = closedAgentFolders(homes);
-  for (const file of filesInLostFolders(home)) {
-    if (insidePlaces(found.flatMap(placesOf), file)) continue;
-    const lost = (at: string): ClosedFolder => ({ path: at, error: Object.assign(new Error(`${at} is not the folder it was`), { code: "ENOENT" }), record: waitingPath(home) });
-    // The innermost one, since one agent's folder can hold another's.
-    const [own] = agentFolders(homes).map(lost).filter((folder) => insidePlaces(placesOf(folder), file)).sort((a, b) => b.path.length - a.path.length);
-    found.push(own ?? lost(path.dirname(file)));
+  const lostFiles = filesInLostFolders(home);
+  if (lostFiles.length > 0) {
+    const resolved = resolveHarnessHomes(homes);
+    const owners = waitingOwners(home, resolved);
+    const lostForWaiting = lostAgentFolders(home, homes, true);
+    for (const file of lostFiles) {
+      const ownerFolder = owners.get(file);
+      const foundPlaces = found.flatMap(placesOf);
+      if (insidePlaces(foundPlaces, file) && (!ownerFolder || insidePlaces(foundPlaces, ownerFolder))) continue;
+      const lost = (at: string, recordedAt?: string[]): ClosedFolder => ({
+        path: at,
+        error: Object.assign(new Error(`${at} is not the folder it was`), { code: "ENOENT" }),
+        record: waitingPath(home),
+        ...(recordedAt?.length ? { recordedAt } : {}),
+      });
+      const matchDepth = (folder: ClosedFolder) => Math.max(0, ...placesOf(folder).filter((place) => insideSource(file, place)).map((place) => place.length));
+      // Rank a proven waiting owner ahead of path-only aliases, then by deepest matched place without borrowing file's directory onto ancestors.
+      const candidates = [
+        ...agentFolders(homes).map((at) => lost(at)),
+        ...lostForWaiting
+          .filter((folder) => insidePlaces(placesOf(folder), file))
+          .map((folder) => {
+            const matchedAliases = (folder.recordedAt ?? []).filter((alias) => insideSource(file, alias));
+            return lost(folder.path, matchedAliases.length ? matchedAliases : undefined);
+          }),
+      ];
+      const [own] = candidates
+        .map((folder) => ({
+          folder,
+          owner: ownerFolder !== undefined && insideSource(ownerFolder, folder.path) ? 1 : 0,
+          depth: matchDepth(folder),
+        }))
+        .filter(({ depth }) => depth > 0)
+        .sort((a, b) => b.owner - a.owner || b.depth - a.depth || b.folder.path.length - a.folder.path.length);
+      const chosen = own?.folder ?? lost(path.dirname(file));
+      const existing = found.find((entry) => entry.record !== undefined && entry.path === chosen.path);
+      if (existing) {
+        existing.recordedAt = [...new Set([...(existing.recordedAt ?? []), ...(chosen.recordedAt ?? [])])];
+      } else {
+        found.push(chosen);
+      }
+    }
   }
   const gone = lostAgentFolders(home, homes).filter((folder) => folder.emptied || restoring
     || (insideSource(homes.grok, folder.path) && entryAt(folder.path)?.isSymbolicLink()));
-  return [...found, ...gone.filter((folder) => !insidePlaces(found.flatMap(placesOf), folder.path))];
+  const prior = [...found];
+  for (const folder of gone) {
+    const folderPlaces = placesOf(folder);
+    const priorPlaces = prior.flatMap(placesOf);
+    if (folderPlaces.every((place) => insidePlaces(priorPlaces, place))) continue;
+    const overlap = prior.find((entry) =>
+      insideSource(folder.path, entry.path) ||
+      (entry.record !== undefined && insidePlaces(folderPlaces, entry.path)));
+    if (overlap) {
+      const extra = folderPlaces.filter((place) => !insidePlaces(priorPlaces, place));
+      overlap.recordedAt = [...new Set([...(overlap.recordedAt ?? []), ...extra])];
+    } else {
+      found.push(folder);
+    }
+  }
+  return found;
 }
 
 // The skill scan also meets the folders inside a closed one, which its name covers.

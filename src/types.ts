@@ -552,6 +552,8 @@ export interface FileJournal {
   codexInstalls?: string[];
   // The identity of each owned plugin's cached copy, as Codex left it after Packdeck's install succeeded.
   codexCopies?: Record<string, string>;
+  // Which agent's settings folder this journal belongs to, kept even after its last entry is undone.
+  agent?: "claude" | "codex" | "antigravity" | "grok" | "pi";
 }
 
 export interface StateFile {
