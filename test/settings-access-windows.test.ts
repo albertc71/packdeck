@@ -458,6 +458,16 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
     applyWindowsAcl(targetWithUnicode, target, { acl: `D:PAI(A;;FA;;;${USER_SID})`, winOwner: USER_SID });
     resetWindowsNewFileAcl(targetWithUnicode, target);
     assert.equal(parseWindowsDacl(settingsAclOps.readWindowsSecurity([target])[0].dacl)?.isProtected, false);
+    const witness = path.join(dir, "witness");
+    fs.linkSync(target, witness);
+    try {
+      ensureWindowsPrivateStaging(targetWithUnicode, target, 2n);
+      applyWindowsAcl(targetWithUnicode, target, { acl: `D:${parentInherited}`, winOwner: USER_SID }, 2n);
+      resetWindowsNewFileAcl(targetWithUnicode, target, 2n);
+      assert.throws(() => ensureWindowsPrivateStaging(targetWithUnicode, target, 1n), /no longer an owned plain file/);
+    } finally {
+      fs.unlinkSync(witness);
+    }
     ensureWindowsPrivateStaging(targetWithUnicode, target);
     assert.throws(
       () => applyWindowsAcl(targetWithUnicode, target, { acl: `D:PAI(A;;FR;;;BU)(A;;FA;;;${USER_SID})`, winOwner: USER_SID }),
