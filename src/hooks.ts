@@ -5396,7 +5396,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     reservedIds,
     records,
   });
-  scanTomlHookFile(path.join(homes.codex, "config.toml"), {
+  scanTomlHookFile(homes, path.join(homes.codex, "config.toml"), {
     rootId: "codex",
     packId: "installed:codex",
     harness: "codex",
