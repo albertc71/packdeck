@@ -56,7 +56,6 @@ const OPENS: Record<string, string[]> = {
   pi: [".pi/agent/extensions", ".pi/agent/settings.json"],
   cursor: [".cursor/hooks.json", ".cursor/hooks"],
 };
-const SHARED_FOLDER = [".agents/hooks.json", ".agents/hooks"];
 const GROK_ALSO = [...OPENS.claude, ...OPENS.cursor];
 
 interface Layout {
@@ -72,7 +71,6 @@ interface Layout {
   cases: { prompted: number; direct: number; linkRefused: number };
 }
 
-const EVERY: HarnessId[] = ["claude", "codex", "grok", "cursor", "copilot", "kimi", "opencode"];
 const GROK_TOO: Record<string, HarnessId[]> = {
   "claude guard": ["claude", "grok"],
   "claude log": ["claude", "grok"],
@@ -87,10 +85,10 @@ const CODEX_FOLDER: Record<string, HarnessId[]> = {
 const FOLDER_LINKS = { ".copilot": ".codex", ".pi/agent/extensions": ".config/opencode/plugins" };
 
 const LAYOUTS: Record<string, Layout> = {
-  "Grok Build reads other agents' settings, and most agents read the shared folder": {
+  "Grok Build reads other agents' settings": {
     files: { ".agents/hooks.json": bash("shared"), ".agents/hooks/every.sh": script("every") },
-    readers: { "agents shared": EVERY, "agents every.sh": EVERY, ...GROK_TOO },
-    cases: { prompted: 48, direct: 24, linkRefused: 0 },
+    readers: GROK_TOO,
+    cases: { prompted: 20, direct: 24, linkRefused: 0 },
   },
   "Grok Build is set to read only its own": {
     files: { ".grok/config.toml": "[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n" },
@@ -267,7 +265,7 @@ function setup(
     return info ? fs.readFileSync(file, "utf8").trim() || null : null;
   };
   const seen = () => Object.fromEntries(Object.entries(OPENS).map(([agent, own]) => {
-    const places = [...own, ...(["pi", "antigravity"].includes(agent) ? [] : SHARED_FOLDER), ...(agent === "grok" && !grokReadsOnlyItsOwn ? GROK_ALSO : [])];
+    const places = [...own, ...(agent === "grok" && !grokReadsOnlyItsOwn ? GROK_ALSO : [])];
     return [agent, places.map((file) => look(at(file)))];
   }));
   const listHooks = () => app["packdeck.hooks.list"]();

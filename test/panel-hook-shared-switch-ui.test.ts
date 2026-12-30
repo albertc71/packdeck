@@ -218,7 +218,7 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
 });
 
-test("Hook Inspector per-agent switch, Escape keeping Inspector open, 7-agent .agents hook, and Coverage Matrix cells", async (t) => {
+test("Hook Inspector per-agent switch, Escape keeping Inspector open, 3-agent shared hook, and Coverage Matrix cells", async (t) => {
   const { at, doc, idle, findCard, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
   const claudeFile = at(".claude/settings.json");
   const grokFile = at(".grok/config.toml");
@@ -226,6 +226,7 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 7-agent .a
   const claudeOrig = fs.readFileSync(claudeFile, "utf8");
   const grokOrig = fs.readFileSync(grokFile, "utf8");
   const agentsOrig = fs.readFileSync(agentsFile, "utf8");
+  assert.equal(findCard("echo shared"), undefined, "~/.agents/hooks.json is not listed as an active personal hook");
 
   findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
   await waitForDom(doc, "hook overview", () => doc.querySelector('[data-testid="hook-overview"]'));
@@ -289,17 +290,22 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 7-agent .a
 
   doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
   await waitForDom(doc, "inspector closed", () => !doc.querySelector(".inspector-drawer"));
-
-  findCard("echo shared").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:claude:"]')!.click();
-  const sevenDlg = await waitDialog();
-  for (const name of ["Claude Code", "Codex", "Grok Build terminal", "Grok Build desktop", "GitHub Copilot CLI", "Kimi Code CLI", "OpenCode"]) {
-    assert.ok(sevenDlg.textContent!.includes(name), `7-agent dialog names ${name}`);
-  }
-  assert.equal(sevenDlg.textContent!.includes("Antigravity"), false, "7-agent dialog excludes Antigravity");
-  assert.equal(sevenDlg.querySelectorAll("[data-shared-reader]").length, 7);
   assert.equal(fs.readFileSync(agentsFile, "utf8"), agentsOrig);
-  clickButton(sevenDlg, "Cancel");
-  await waitNoDialog();
+
+  if (canLinkFiles(t, scratchFolder(t, "packdeck-ui-3agent-probe-"))) {
+    const copilotLink = at(".copilot/hooks.json");
+    fs.symlinkSync(claudeFile, copilotLink, "file");
+    findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-agent:claude:"]')!.click();
+    const threeDlg = await waitDialog();
+    for (const name of ["Claude Code", "Grok Build terminal", "GitHub Copilot CLI"]) {
+      assert.ok(threeDlg.textContent!.includes(name), `3-agent dialog names ${name}`);
+    }
+    assert.equal(threeDlg.querySelectorAll("[data-shared-reader]").length, 3);
+    assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig);
+    clickButton(threeDlg, "Cancel");
+    await waitNoDialog();
+    fs.rmSync(copilotLink, { force: true });
+  }
 
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
   await waitForDom(doc, "coverage matrix", () => doc.querySelector('[data-testid="coverage-matrix"]'));
