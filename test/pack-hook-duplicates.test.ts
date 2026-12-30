@@ -1508,15 +1508,38 @@ test("Antigravity hook deduplication respects enabled: false groups and preserve
   assert.match(enabledOmissions[0].name, /^pretooluse:run_command:/);
 });
 
-// Intent: the Hooks list, the Inspector and packdeck hooks never say a pack's hook is already active in Antigravity
-// when its event is one Packdeck knows Antigravity does not have (docs/plugin-parts.md), and do say so on the events it
-// has, PreInvocation and PostInvocation among them.
-// Rule: beside an active hook in Antigravity's settings with the same event, command and Antigravity matcher, an
-// approved pack hook is marked as a duplicate in Antigravity exactly when its event is one of Antigravity's six events,
-// and never for any event Antigravity lacks; other agents keep matching the pack's event as before. A settings hook
-// under a snake-case name is not active, since Antigravity ignores a name with an underscore: of the 19 names it runs
-// only stop.
-test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity exactly for Antigravity's six events and never for events Antigravity lacks or snake-case names it ignores (19 events, 3 Antigravity settings layouts, with and without a plugin copy and sibling agents)", (t) => {
+test("bounded check: the Antigravity hook list and dedupe count Stop copies only in hooks.json (up to two entries there and two files in hooks/)", (t) => {
+  const { homes, list, reported } = open(t);
+  const settings = path.join(homes.gemini, "hooks.json");
+  const dir = path.join(homes.gemini, "hooks");
+  const stop = { type: "command", command: "echo stop-check" };
+  for (const diskCopies of [0, 1, 2]) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    for (let i = 0; i < diskCopies; i++) {
+      write(path.join(dir, `${i}.json`), JSON.stringify({ hooks: { Stop: [stop] } }));
+    }
+    for (const loadedCopies of [0, 1, 2]) {
+      const where = `${diskCopies} files in hooks/, ${loadedCopies} entries in hooks.json`;
+      fs.rmSync(settings, { force: true });
+      if (loadedCopies > 0) {
+        write(settings, JSON.stringify(Object.fromEntries(
+          Array.from({ length: loadedCopies }, (_, i) => [`check-${i}`, { Stop: [stop] }]),
+        )));
+      }
+      const hooks = list("installed");
+      assert.deepEqual(hooks.map(({ sourceFile }) => sourceFile), Array(loadedCopies).fill(settings), where);
+      for (const hook of hooks) {
+        assert.deepEqual(hook.states.map(({ harness, status }) => [harness, status]), [["antigravity", "on"]], where);
+        assert.equal(hook.duplicateStatus.status, loadedCopies === 2 ? "active-duplicate" : "unique", where);
+      }
+      assert.deepEqual(reported(), loadedCopies === 2 ? ["antigravity"] : [], where);
+    }
+  }
+});
+
+// An approved pack hook can duplicate one of the six events Packdeck writes for Antigravity (docs/plugin-parts.md).
+// Antigravity ignores files in hooks/ and event names with underscores; of the snake-case names below it runs only stop.
+test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity only for events and settings it loads (19 events, two hooks.json layouts and hooks/, with and without a plugin copy and sibling agents)", (t) => {
   const supported = new Set(antigravitySupported);
   const events: { event: string; snake: string; agyEvent?: string; matcher?: string; agyMatcher?: string }[] = [
     { event: "PreToolUse", snake: "pre_tool_use", matcher: "Bash", agyMatcher: "run_command" },
@@ -1602,9 +1625,15 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
       writeAgyLayout(layout);
       const packs = list("library");
       const installed = list("installed");
+      if (layout === "hooks-dir") assert.deepEqual(installed, [], layout);
       for (const { event } of events) {
         const where = `${event}, ${layout}, ${withCopy ? "with" : "without"} Antigravity copy`;
         const packHook = packs.find((item) => item.rawEvent === event)!;
+        if (layout === "hooks-dir") {
+          assert.deepEqual(packHook.duplicateStatus, { status: "unique" }, where);
+          checked++;
+          continue;
+        }
         const ownHook = installed.find((item) => item.command === `echo evt-${event}`)!;
         assert.equal(ownHook.states[0].status, "on", `settings hook state: ${where}`);
         if (layout === "named-group-snake" ? event === "Stop" : supported.has(event)) {
