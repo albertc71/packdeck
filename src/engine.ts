@@ -36,7 +36,7 @@ import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harne
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
-import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./harnesses.ts";
+import { HARNESSES, absentAgents, harnessReports, unreadableGeminiCliFiles, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
@@ -305,10 +305,14 @@ export function openEngine(options: EngineOptions) {
     options.allowRoots = current.allowRoots;
   };
   refreshAgents();
-  // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
+  // An agent's own closed folder already covers the subagents and Gemini CLI marker files in it, so it alone is named.
   const closedFolders = (homes: Homes = registry().homes, restoring = false) => {
     const agents = foldersToLeaveOut(options.home, homes, restoring);
-    return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
+    return {
+      agents,
+      subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)),
+      geminiCliFiles: unreadableGeminiCliFiles(homes).filter((file) => !insideClosed(agents, file.path)),
+    };
   };
   // What Restore knows before its first step: the yes for code views it takes back, and the folders it leaves out.
   const noteBefore = (run: RestoreRun, views: boolean, closed: ClosedFolder[]) => {
@@ -327,8 +331,8 @@ export function openEngine(options: EngineOptions) {
     return run.plan();
   };
   onWithdrawnRecovery(options.home, (withheld) => {
-    const { agents, subagents } = closedFolders(options.homes);
-    return leavingOut([...agents, ...subagents], () => refreshAfterWithdrawal(options.home, options, withheld));
+    const { agents, subagents, geminiCliFiles } = closedFolders(options.homes);
+    return leavingOut([...agents, ...subagents], () => refreshAfterWithdrawal(options.home, options, withheld), geminiCliFiles);
   }, (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
   onChangedWhileWaiting(options.home, (book) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => keepStoppedWrite(options.home, options, book)));
   const promptCopies = () => pluginEffects(options.home).prompts;
@@ -1034,19 +1038,31 @@ export function openEngine(options: EngineOptions) {
       input.signal?.removeEventListener("abort", cancel);
     }
   };
-  // Skill and profile switches, All off, the duplicate fix, the Grok setting and Restore go on for everything else while
-  // an agent's own folder or one of its subagents' is closed or emptied, or missing for Restore or for a recorded linked
-  // Grok folder, and say so for each folder they left out. The result a receipt keeps is this one, so it names the folders too.
+  // Name each folder or Gemini CLI file a switch or Restore skips so that the receipt records it too.
   type Outcome = (once: string) => string;
-  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome: Outcome = (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again.`, subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
+  const leavingClosed = <T,>(
+    run: (closed: ClosedFolder[]) => T,
+    name: (result: T, lines: string[]) => T,
+    outcome: Outcome = (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again.`,
+    subagentOutcome = outcome,
+    { agents, subagents, geminiCliFiles } = closedFolders(),
+    fileOutcome = "it changed nothing for Gemini CLI.",
+  ) => {
     const closed = [...agents, ...subagents];
-    if (!closed.length) return run(closed);
+    if (!closed.length && !geminiCliFiles.length) return run(closed);
     const line = (folder: ClosedFolder, said: Outcome) => {
       if (folder.emptied) return `${couldNotOpen(folder)}, so ${said("Once its files are back")} If you emptied it yourself, put any file in it first.`;
       if (folder.missing) return `${couldNotOpen(folder)}, so ${said("Once that folder is back")} If you removed it yourself, make it again with any file in it first.`;
       return `${couldNotOpen(folder)}, so ${said("Once you can open that folder")}${folder.record ? ` If it will not come back, move ${folder.record} elsewhere, and Packdeck goes on without it.` : ""}`;
     };
-    return name(leavingOut(closed, () => run(closed)), [...agents.map((folder) => line(folder, outcome)), ...subagents.map((folder) => line(folder, subagentOutcome))]);
+    return name(
+      leavingOut(closed, () => run(closed), geminiCliFiles),
+      [
+        ...agents.map((folder) => line(folder, outcome)),
+        ...subagents.map((folder) => line(folder, subagentOutcome)),
+        ...geminiCliFiles.map((file) => `${couldNotOpen(file)}, so ${fileOutcome}`),
+      ],
+    );
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
@@ -1055,7 +1071,7 @@ export function openEngine(options: EngineOptions) {
   // cannot be taken back twice, so the line says what refreshes a pack's part instead.
   const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named,
     (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again or, for a pack's hook or tool server, switch its profile off and on.`,
-    undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record || folder.emptied || folder.missing), subagents: [] });
+    undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record || folder.emptied || folder.missing), subagents: [], geminiCliFiles: [] });
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
@@ -1065,7 +1081,9 @@ export function openEngine(options: EngineOptions) {
     const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary(), shownChecks);
     if (!onlySwitches(set)) return check();
     return leavingClosed(check, (checked, lines) => ({ ...checked, note: [checked.note, ...lines].filter(Boolean).join("\n") }),
-      (once) => `this changes nothing there and keeps its record of what it wrote there. ${once}, switch again.`);
+      (once) => `this changes nothing there and keeps its record of what it wrote there. ${once}, switch again.`,
+      undefined, undefined,
+      "this changes nothing for Gemini CLI.");
   };
   const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
     const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest, shownChecks);
@@ -4025,7 +4043,8 @@ export function openEngine(options: EngineOptions) {
           }, (notices, lines) => [...notices, ...lines],
             (once) => `it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. ${once}, run Restore again.`,
             (once) => `it restored nothing there and kept its record of what it wrote there. ${once}, run Restore again.`,
-            closedFolders(registry().homes, true));
+            closedFolders(registry().homes, true),
+            "it restored nothing for Gemini CLI.");
           recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {

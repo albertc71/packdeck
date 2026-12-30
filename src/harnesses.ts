@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { closedBy, closedWhileShowing, emptiedWhileShowing, isLeftOut, isShowing } from "./closed-folders.ts";
+import { closedBy, closedWhileShowing, emptiedWhileShowing, isLeftOut, isShowing, type ClosedFolder } from "./closed-folders.ts";
 import { blockedByPlainFile } from "./paths.ts";
-import { settingsRead } from "./store.ts";
+import { isGone } from "./skills.ts";
+import { readingLibrary, settingsRead } from "./store.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
 import { HARNESSES, type HarnessSpec } from "./harness-registry.ts";
@@ -76,14 +77,48 @@ export const isFolder = (dir: string): boolean => {
 export const isOpenFolder = (dir: string): boolean => isFolder(dir) && !closedWhileShowing(dir);
 
 const geminiCliFolder = (homes: Homes): string => homes.geminiCli ?? path.join(homes.userHome ?? path.dirname(homes.claude), ".gemini");
+const GEMINI_CLI_FILES = ["settings.json", "GEMINI.md"] as const;
+
+const isRegularFile = (file: string): boolean => {
+  try {
+    return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch (error) {
+    if (isGone(error)) return false;
+    throw error;
+  }
+};
+
+// Stops at the first regular file so a valid settings.json avoids reading GEMINI.md, while keeping any file that
+// failed before it so switches and Restore can still name it.
+export function unreadableGeminiCliFiles(homes: Homes): ClosedFolder[] {
+  const folder = geminiCliFolder(homes);
+  const unreadable: ClosedFolder[] = [];
+  for (const name of GEMINI_CLI_FILES) {
+    const file = path.join(folder, name);
+    if (isLeftOut(file)) continue;
+    try {
+      if (isRegularFile(file)) return unreadable;
+    } catch (error) {
+      unreadable.push({ path: file, error: error as NodeJS.ErrnoException });
+    }
+  }
+  return unreadable;
+}
 
 // Antigravity keeps its own settings under ~/.gemini as well, so that folder alone does not show Gemini CLI was used
 // here; Gemini CLI's own settings.json or GEMINI.md beside it does.
 export function geminiCliFound(homes: Homes): boolean {
   const folder = geminiCliFolder(homes);
-  return isOpenFolder(folder) && ["settings.json", "GEMINI.md"].some((name) => {
+  return isOpenFolder(folder) && GEMINI_CLI_FILES.some((name) => {
     const file = path.join(folder, name);
-    return settingsRead(file, () => fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false, () => false);
+    if (isLeftOut(file)) return false;
+    // Display reads outside a Library snapshot (such as dedupe, loadout, and blind spots) have no settingsError
+    // collector, so read an unreadable marker file as absent instead of throwing out of settingsRead.
+    if (isShowing() && !readingLibrary()) {
+      try { return isRegularFile(file); }
+      catch { return false; }
+    }
+    return settingsRead(file, () => isRegularFile(file), () => false);
   });
 }
 
