@@ -15,7 +15,7 @@ import { COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, gateFrontMatter, isSafeRelative
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import type { DiscoverOptions } from "./skills.ts";
-import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError, readProfiles } from "./store.ts";
+import { isWholePackMember, loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, PROFILES_FILE, readProfiles } from "./store.ts";
 import type {
   ApplyReport,
   CommandSkillCollision,
@@ -343,7 +343,13 @@ export function* codexCommandSkills(homes: Homes, home: string, unread: LoadoutW
     unread.push({ path: file, scope, message: `Could not read SKILL.md, so ${skill.name} is not counted for Codex` });
     return [];
   };
-  const profiles = loadProfiles(home).filter((profile) => profile.on);
+  const { profiles: saved, error } = readProfiles(home);
+  if (error) {
+    const file = path.join(home, PROFILES_FILE);
+    if (!unread.some((warning) => warning.path === file)) unread.push({ path: file, scope: "library", message: error });
+    return;
+  }
+  const profiles = saved.filter((profile) => profile.on);
   const index = buildEmittedCommandsIndex(home, profiles);
   for (const { name: profileName } of profiles) {
     const slug = pluginSlug(profileName);

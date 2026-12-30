@@ -7660,7 +7660,8 @@ function takeoverPack(packs: PackRecord[], pluginId: string): PackRecord | undef
 
 // Only a verified copy follows a profile switch. Check its identity and contents once, not once per preview.
 export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], plugins: Record<string, unknown>, installed: Set<string>) {
-  const state = loadState(home);
+  const { state, error } = readState(home);
+  if (error) return () => new Map<string, boolean | undefined>();
   const place = placeKey(gemini);
   const managed = [...installed].filter((slug) => foreignAntigravityCopy(gemini, place, state, slug) === null);
   const takeovers: StateFile["takeovers"] = [];

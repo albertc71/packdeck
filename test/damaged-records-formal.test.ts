@@ -22,7 +22,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
+import { computeBlindSpots } from "../src/blind-spots.ts";
+import { codexCommandSkills } from "../src/commands.ts";
 import { openEngine } from "../src/engine.ts";
+import type { LoadoutWarning } from "../src/loadout.ts";
 import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import type { Profile, StateFile } from "../src/types.ts";
 import { mcpStateBadgeText } from "../desktop/src/panel/hub-shared.ts";
@@ -574,4 +577,36 @@ test("switching an own hook off on a damaged profiles.json or state.json keeps t
     assert.ok(result.effects.includes(`The switch went through, but Packdeck could not write the saved profiles again: ${error}`), `${name}: ${JSON.stringify(result.effects)}`);
     assert.equal(fs.readFileSync(file, "utf8"), text, name);
   }
+});
+
+// Intent: origin/main added loadState inside antigravitySwitchPreview (called by loadout) and loadProfiles inside
+// codexCommandSkills (called by blind-spots). Both read-only paths must name the damaged file and leave it intact.
+test("loadout keeps working and names a damaged state.json when an Antigravity copy holds hooks", (t) => {
+  const { engine, homes, at } = hookedLibrary(t);
+  const hooksFile = path.join(homes.gemini, "plugins", "pd-daily", "hooks.json");
+  fs.mkdirSync(path.dirname(hooksFile), { recursive: true });
+  fs.writeFileSync(hooksFile, JSON.stringify({ "daily-hook": { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "true" }] }] } }));
+  fs.writeFileSync(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-daily": { enabled: true } } }));
+  const [, text, error] = both[1].damaged.at(-1)!;
+  const file = at("state.json");
+  fs.writeFileSync(file, text);
+  const report = engine.loadout();
+  assert.deepEqual(report.warnings.filter((warning) => warning.path === file), [{ path: file, scope: "library", message: error }]);
+  const agy = report.agents.find((agent) => agent.harness === "antigravity")!;
+  assert.ok(agy.entries.some((entry) => entry.kind === "hook" && entry.sourceLabel === "gemini/plugins/pd-daily/hooks.json" && entry.activeOnSession));
+  assert.equal(fs.readFileSync(file, "utf8"), text);
+});
+
+test("blind-spots keeps working and names a damaged profiles.json once when Codex is detected", (t) => {
+  const { homes, at } = hookedLibrary(t);
+  fs.mkdirSync(path.join(homes.codex, "skills"), { recursive: true });
+  const [, text, error] = both[0].damaged.at(-1)!;
+  const file = at("profiles.json");
+  fs.writeFileSync(file, text);
+  const audit = computeBlindSpots(homes, homes.packdeck);
+  assert.deepEqual(audit.warnings.filter((warning) => warning.path === file), [{ path: file, scope: "library", message: error }]);
+  const directWarnings: LoadoutWarning[] = [];
+  assert.deepEqual([...codexCommandSkills(homes, homes.packdeck, directWarnings)], []);
+  assert.deepEqual(directWarnings, [{ path: file, scope: "library", message: error }]);
+  assert.equal(fs.readFileSync(file, "utf8"), text);
 });
