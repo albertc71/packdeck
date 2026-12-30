@@ -678,15 +678,38 @@ export function refuseWaiting(file: string): void {
   }
 }
 
-// The files a stopped set still has to put back in a folder that is gone or another one now.
-export function filesInLostFolders(home: string): string[] {
+export interface LostFolderStep {
+  file: string;
+  owner?: string;
+  book?: FileJournal;
+}
+
+// The steps a stopped set still has to put back in a folder that is gone or another one now.
+export function lostFolderSteps(home: string): LostFolderStep[] {
   try {
     home = fs.realpathSync.native(home);
-    return filesLeftWritten(home, (set, step) => stepAway(home, step, set.phase));
+    const byFile = new Map<string, LostFolderStep>();
+    for (const step of stepsLeftWritten(home, (set, item) => stepAway(home, item, set.phase))) {
+      const owner = typeof step.owner === "string" ? step.owner : undefined;
+      const book = step.book && typeof step.book === "object" && !Array.isArray(step.book) ? step.book : undefined;
+      const existing = byFile.get(step.file);
+      if (!existing) {
+        byFile.set(step.file, { file: step.file, ...(owner ? { owner } : {}), ...(book ? { book } : {}) });
+      } else {
+        if (!existing.owner && owner) existing.owner = owner;
+        if (!existing.book && book) existing.book = book;
+      }
+    }
+    return [...byFile.values()];
   } catch {
     // The next write reports a record that cannot be read.
     return [];
   }
+}
+
+// The files a stopped set still has to put back in a folder that is gone or another one now.
+export function filesInLostFolders(home: string): string[] {
+  return lostFolderSteps(home).map((step) => step.file);
 }
 
 // The folders where Packdeck still has to remove the recovery copies of a set that finished.
@@ -1476,8 +1499,11 @@ export function recoverPluginWrites(home: string): boolean {
   return rebuilt || more;
 }
 
+const stepsLeftWritten = (home: string, which: (set: Pending, step: Step) => boolean = () => true): Step[] =>
+  readWaiting(home).filter((set) => set.phase === "writing").flatMap((set) => set.steps.filter((step) => step && typeof step === "object" && step.phase !== "unwritten" && typeof step.file === "string" && which(set, step)));
+
 const filesLeftWritten = (home: string, which: (set: Pending, step: Step) => boolean = () => true): string[] =>
-  [...new Set(readWaiting(home).filter((set) => set.phase === "writing").flatMap((set) => set.steps.filter((step) => step.phase !== "unwritten" && which(set, step)).map((step) => step.file)))];
+  [...new Set(stepsLeftWritten(home, which).map((step) => step.file))];
 
 // Goes on with each set that waits for a folder, as far as its folders open again. Each goes through the pending record, so a stop
 // on the way is recovered like any other. A folder that still does not open changes nothing.

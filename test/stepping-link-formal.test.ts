@@ -501,14 +501,13 @@ test("a plugin lists a subagent whose link steps back only where the system open
   });
 });
 
-// README, Skills (PACK-1339 + PACK-1543): stepping links onto empty mounts and missing drives keep standalone and pre-upgrade records while protecting unrecorded links.
-test("a stepping link onto an empty mount or missing drive keeps standalone and pre-upgrade Grok and Pi records while protecting unrecorded links", { skip }, (t) => {
-  // 1. Standalone Grok subagent toggled off and back on (pre-existing, created, and pre-upgrade without agent) on empty ~/.agents and missing drive.
+test("a stepping link onto an empty mount or missing drive keeps standalone and pre-upgrade Grok records including shared leaf suffixes", { skip }, (t) => {
   for (const scenario of [
-    { label: "empty mount, pre-existing", existed: true, preUpgrade: false, missingDrive: false },
-    { label: "empty mount, created", existed: false, preUpgrade: false, missingDrive: false },
-    { label: "empty mount, pre-upgrade without agent", existed: true, preUpgrade: true, missingDrive: false },
-    { label: "missing drive, pre-upgrade without agent", existed: true, preUpgrade: true, missingDrive: true },
+    { label: "empty mount, pre-existing", existed: true, preUpgrade: false, missingDrive: false, sharedLeaf: false },
+    { label: "empty mount, created", existed: false, preUpgrade: false, missingDrive: false, sharedLeaf: false },
+    { label: "empty mount, pre-upgrade without agent", existed: true, preUpgrade: true, missingDrive: false, sharedLeaf: false },
+    { label: "empty mount, pre-upgrade shared leaf suffix", existed: true, preUpgrade: true, missingDrive: false, sharedLeaf: true },
+    { label: "missing drive, pre-upgrade without agent", existed: true, preUpgrade: true, missingDrive: true, sharedLeaf: false },
   ] as const) {
     const { home, homes, engine, skill, write, snapshot } = agentFolders(t);
     const away = path.join(home, "disconnected");
@@ -517,16 +516,23 @@ test("a stepping link onto an empty mount or missing drive keeps standalone and 
       fs.mkdirSync(mountDir, { recursive: true });
       fs.writeFileSync(path.join(home, "media", "readme.txt"), "Where drives go\n");
     }
-    const grokDir = path.join(mountDir, "grok");
+    const grokDir = scenario.sharedLeaf ? path.join(mountDir, "grok", "home") : path.join(mountDir, "grok");
+    fs.mkdirSync(path.dirname(grokDir), { recursive: true });
     fs.mkdirSync(path.join(mountDir, "real-team"), { recursive: true });
     fs.renameSync(homes.grok, grokDir);
+    if (scenario.sharedLeaf) {
+      const codexDir = path.join(mountDir, "codex", "home");
+      fs.mkdirSync(path.dirname(codexDir), { recursive: true });
+      fs.renameSync(homes.codex, codexDir);
+      link(homes.codex, `${path.relative(home, mountDir)}/team/../codex/home`);
+    }
     const relGrok = path.relative(home, grokDir);
     write(`${relGrok}/agents/my.reviewer.md`, "---\nname: my.reviewer\ndescription: Reviews pull requests\n---\n\nCheck edge cases.\n");
     const grokConfig = path.join(grokDir, "config.toml");
     const originalConfig = 'model = "grok-4"\n';
     if (scenario.existed) fs.writeFileSync(grokConfig, originalConfig);
     link(path.join(mountDir, "team"), "real-team");
-    link(homes.grok, `${path.relative(home, mountDir)}/team/../grok`);
+    link(homes.grok, `${path.relative(home, mountDir)}/team/../${scenario.sharedLeaf ? "grok/home" : "grok"}`);
     skill("team/skills/sprint-notes", "Writes the notes of a sprint");
     engine.createProfile("Daily");
     engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
@@ -538,6 +544,7 @@ test("a stepping link onto an empty mount or missing drive keeps standalone and 
 
     const statePath = path.join(homes.packdeck, "state.json");
     if (scenario.preUpgrade) {
+      // Earlier versions wrote no agent field on standalone journals, and toggling back on clears entries without agentHomes.
       const raw = JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, { agent?: string }> };
       for (const book of Object.values(raw.files)) delete book.agent;
       fs.writeFileSync(statePath, JSON.stringify(raw, null, 2) + "\n");
@@ -554,6 +561,7 @@ test("a stepping link onto an empty mount or missing drive keeps standalone and 
     if (!scenario.missingDrive) {
       const shown = emptiedAgentFolders(homes.packdeck, homes, { showing: true }).map(({ path }) => path);
       assert.ok(shown.includes(homes.grok), `${scenario.label}: expected ${homes.grok} in emptied folders: ${shown.join(", ")}`);
+      if (scenario.sharedLeaf) assert.equal(shown.includes(homes.codex), false, `${scenario.label}: unrecorded Codex link should not be marked empty`);
       const grokAgent = snapshot().agents.find((agent) => agent.id === "grok")!;
       assert.ok(grokAgent.emptiedFolders?.includes(homes.grok), `${scenario.label}: sidebar should mark Grok emptied`);
     }
@@ -578,9 +586,10 @@ test("a stepping link onto an empty mount or missing drive keeps standalone and 
     else assert.equal(fs.existsSync(grokConfig), false, `${scenario.label}: created config.toml should be removed`);
     assert.deepEqual((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, unknown> }).files, {}, scenario.label);
   }
+});
 
-  // 2. Standalone Pi extension switch behind a stepping link on an empty mount keeps its journal through Restore and reconnection.
-  {
+test("a stepping link onto an empty or nonempty replacement keeps missing Pi records without skipping an intact folder", { skip }, (t) => {
+  for (const replacement of ["empty", "nonempty", "nested-nonempty", "intact"] as const) {
     const { home, homes, engine, write, snapshot } = agentFolders(t);
     const disk = path.join(homes.agents!, "disk");
     const away = path.join(home, "disconnected");
@@ -592,29 +601,53 @@ test("a stepping link onto an empty mount or missing drive keeps standalone and 
     const settings = path.join(piDir, "settings.json");
     const originalSettings = "{}\n";
     fs.writeFileSync(settings, originalSettings);
-    link(path.join(disk, "team"), "real-team");
-    link(piHome, "../.agents/disk/team/../pi");
+    if (replacement === "nested-nonempty") {
+      fs.mkdirSync(path.join(disk, "sub"), { recursive: true });
+      link(path.join(disk, "sub", "team"), "../real-team");
+      link(piHome, "../.agents/disk/sub/team/../pi");
+    } else {
+      link(path.join(disk, "team"), "real-team");
+      link(piHome, "../.agents/disk/team/../pi");
+    }
     const guard = snapshot().hooks.find((hook) => hook.rootId === "pi" && hook.name === "guard.ts");
-    assert.ok(guard, "Pi extension should be listed");
+    assert.ok(guard, `${replacement}: Pi extension should be listed`);
     engine.toggleHook(guard.id, false);
-    assert.notEqual(fs.readFileSync(settings, "utf8"), originalSettings);
+    assert.notEqual(fs.readFileSync(settings, "utf8"), originalSettings, replacement);
+
+    if (replacement === "intact") {
+      // Only the intermediate link vanished while the recorded Pi directory stayed intact, so Restore must still undo it.
+      fs.unlinkSync(path.join(disk, "team"));
+      const restored = engine.restore();
+      assert.equal(restored.some((line) => line.startsWith(`Packdeck found ${piHome} `)), false, restored.join("\n"));
+      assert.equal(fs.readFileSync(settings, "utf8"), originalSettings);
+      assert.deepEqual((JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8")) as { files: Record<string, unknown> }).files, {});
+      continue;
+    }
 
     fs.renameSync(disk, away);
     fs.mkdirSync(disk);
-    const restoreWhileEmpty = engine.restore();
-    assert.ok(restoreWhileEmpty.some((line) => line.startsWith(`Packdeck found ${piHome} empty,`)), restoreWhileEmpty.join("\n"));
-    const whileEmpty = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8")) as { files: Record<string, { path: string }> };
-    assert.ok(Object.values(whileEmpty.files).some((book) => book.path === settings));
+    const hasMarker = replacement === "nonempty" || replacement === "nested-nonempty";
+    if (hasMarker) fs.writeFileSync(path.join(disk, "marker.txt"), "keep\n");
+    const expectedWord = hasMarker ? "missing" : "empty";
+    const restoreWhileAway = engine.restore();
+    assert.ok(restoreWhileAway.some((line) => line.startsWith(`Packdeck found ${piHome} ${expectedWord},`)), `${replacement}: ${restoreWhileAway.join("\n")}`);
+    const whileAway = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8")) as { files: Record<string, { path: string }> };
+    assert.ok(Object.values(whileAway.files).some((book) => book.path === settings), replacement);
 
+    if (hasMarker) {
+      assert.equal(fs.readFileSync(path.join(disk, "marker.txt"), "utf8"), "keep\n");
+      fs.unlinkSync(path.join(disk, "marker.txt"));
+    }
     fs.rmdirSync(disk);
     fs.renameSync(away, disk);
     const after = engine.restore();
-    assert.equal(after.some((line) => line.startsWith(`Packdeck found ${piHome} empty,`)), false, after.join("\n"));
-    assert.equal(fs.readFileSync(settings, "utf8"), originalSettings);
-    assert.deepEqual((JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8")) as { files: Record<string, unknown> }).files, {});
+    assert.equal(after.some((line) => line.startsWith(`Packdeck found ${piHome} ${expectedWord},`)), false, `${replacement}: ${after.join("\n")}`);
+    assert.equal(fs.readFileSync(settings, "utf8"), originalSettings, replacement);
+    assert.deepEqual((JSON.parse(fs.readFileSync(path.join(homes.packdeck, "state.json"), "utf8")) as { files: Record<string, unknown> }).files, {}, replacement);
   }
+});
 
-  // 3. Codex MCP and Kimi hook switches under empty ~/.agents must not clear an unrecorded broken ~/.grok link, and refresh skips unrecorded directories and parses state.json once.
+test("a stepping link with an identifiable Codex or Kimi record preserves refusal of an unrecorded broken Grok link", { skip }, (t) => {
   for (const kind of ["codex", "kimi"] as const) {
     const { home, homes, engine, skill, write, snapshot } = agentFolders(t);
     const agentsDir = homes.agents!;
@@ -668,136 +701,157 @@ test("a stepping link onto an empty mount or missing drive keeps standalone and 
   }
 });
 
-// README, Skills: a first stopped change set behind a stepping link keeps the actual waiting owner ahead of shared parents, equal-depth aliases, and publication disconnects.
-test("a first stopped change set behind a stepping link keeps the actual waiting owner ahead of shared parents and equal-depth aliases", { skip }, (t) => {
-  // 1. Equal-depth direct alias (~/.cursor -> .agents/claude) beside stepping ~/.claude -> .agents/team/../claude, interrupted at .gemini and at publication (renameSync).
-  for (const mode of ["gemini-write", "publication-rename"] as const) {
-    let onWrite = (_file: string) => {};
-    const { home, write, skill } = agentFolders(t);
-    const separateSkills = path.join(home, "separate-claude", "skills");
-    write("separate-claude/skills/standup/SKILL.md", "---\nname: standup\ndescription: Writes standup notes\n---\n\nKeep it brief.\n");
-    const homes = homesFromEnv({ PACKDECK_CLAUDE_SKILLS: separateSkills }, home);
-    const agentsDir = homes.agents!;
-    const away = path.join(home, "disconnected");
-    const claudeDir = path.join(agentsDir, "claude");
-    fs.mkdirSync(path.join(agentsDir, "real-team"), { recursive: true });
-    fs.renameSync(homes.claude, claudeDir);
-    fs.rmSync(homes.cursor!, { recursive: true, force: true });
-    link(homes.cursor!, ".agents/claude");
-    link(path.join(agentsDir, "team"), "real-team");
-    link(homes.claude, ".agents/team/../claude");
-    skill("team/skills/sprint-notes", "Writes the notes of a sprint");
-    skill("bugs/skills/triage", "Sorts new bugs by area");
-    const settings = path.join(claudeDir, "settings.json");
-    const originalSettings = fs.readFileSync(settings, "utf8");
-    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false, beforeWrite: (file) => onWrite(file) });
-    engine.createProfile("Daily");
-    engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
-    engine.createProfile("Release");
-    engine.addToProfile("Release", engine.add(path.join(home, "bugs")).id);
+test("a first stopped change set behind a stepping link keeps the actual waiting owner ahead of shared parents and equal-depth aliases", { skip }, async (t) => {
+  for (const mode of ["gemini-write", "publication-rename", "publication-nonempty"] as const) {
+    await t.test(mode, (st) => {
+      let onWrite = (_file: string) => {};
+      const { home, write, skill } = agentFolders(st);
+      // Keep Claude's skill root outside ~/.agents so Claude stays present on switches even when ~/.claude is dangling.
+      const separateSkills = path.join(home, "separate-claude", "skills");
+      write("separate-claude/skills/standup/SKILL.md", "---\nname: standup\ndescription: Writes standup notes\n---\n\nKeep it brief.\n");
+      const homes = homesFromEnv({ PACKDECK_CLAUDE_SKILLS: separateSkills }, home);
+      const agentsDir = homes.agents!;
+      const away = path.join(home, "disconnected");
+      const claudeDir = path.join(agentsDir, "claude");
+      fs.mkdirSync(path.join(agentsDir, "real-team"), { recursive: true });
+      fs.renameSync(homes.claude, claudeDir);
+      fs.rmSync(homes.cursor!, { recursive: true, force: true });
+      link(homes.cursor!, ".agents/claude");
+      link(path.join(agentsDir, "team"), "real-team");
+      link(homes.claude, ".agents/team/../claude");
+      skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+      skill("bugs/skills/triage", "Sorts new bugs by area");
+      const settings = path.join(claudeDir, "settings.json");
+      const originalSettings = fs.readFileSync(settings, "utf8");
+      const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false, beforeWrite: (file) => onWrite(file) });
+      engine.createProfile("Daily");
+      engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+      engine.createProfile("Release");
+      engine.addToProfile("Release", engine.add(path.join(home, "bugs")).id);
 
-    if (mode === "gemini-write") {
+      if (mode === "gemini-write") {
+        onWrite = (file) => {
+          if (!file.startsWith(path.join(home, ".gemini"))) return;
+          onWrite = () => {};
+          fs.renameSync(agentsDir, away);
+          fs.mkdirSync(agentsDir);
+          throw new Error("the disk is full");
+        };
+        assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }), /the disk is full/, mode);
+      } else {
+        const { renameSync } = fs;
+        let disconnected = false;
+        const hook = st.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+          renameSync(from, to);
+          if (String(to) === settings && !disconnected) {
+            disconnected = true;
+            renameSync(agentsDir, away);
+            fs.mkdirSync(agentsDir);
+            if (mode === "publication-nonempty") fs.writeFileSync(path.join(agentsDir, "marker.txt"), "keep\n");
+            throw new Error("drive lost at publication");
+          }
+        });
+        try {
+          assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }), /drive lost at publication/, mode);
+        } finally {
+          hook.mock.restore();
+        }
+        assert.equal(disconnected, true, mode);
+      }
+
+      assert.deepEqual(filesInLostFolders(homes.packdeck), [settings], mode);
+      let waitingReads = 0;
+      const { readFileSync } = fs;
+      const readMock = st.mock.method(fs, "readFileSync", ((...args: Parameters<typeof readFileSync>) => {
+        if (String(args[0]).endsWith(".plugin-waiting.json")) waitingReads++;
+        return readFileSync(...args);
+      }) as typeof fs.readFileSync);
+      let left;
+      try {
+        left = foldersToLeaveOut(homes.packdeck, homes);
+      } finally {
+        readMock.mock.restore();
+      }
+      assert.deepEqual(left.filter((entry) => entry.record !== undefined).map(({ path }) => path), [homes.claude], mode);
+      assert.equal(waitingReads, 1, `${mode}: expected 1 waiting-record read, got ${waitingReads}`);
+      assert.deepEqual(leavingOut(left, () => ({ link: isLeftOut(homes.claude), real: isLeftOut(settings) })), { link: true, real: true }, mode);
+
+      const codexBefore = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
+      const switched = engine.on("Release");
+      assert.ok(switched.effects.some((line) => line.includes(homes.claude)), `${mode}: ${switched.effects.join("\n")}`);
+      assert.equal(switched.effects.some((line) => line.includes(`wrote in ${agentsDir}`) || line.includes(`wrote in ${homes.cursor!}`)), false, `${mode}: ${switched.effects.join("\n")}`);
+      assert.notEqual(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), codexBefore, mode);
+      if (mode === "publication-nonempty") {
+        assert.deepEqual(fs.readdirSync(agentsDir), ["marker.txt"], mode);
+        fs.unlinkSync(path.join(agentsDir, "marker.txt"));
+      } else {
+        assert.deepEqual(fs.readdirSync(agentsDir), [], mode);
+      }
+
+      fs.rmdirSync(agentsDir);
+      fs.renameSync(away, agentsDir);
+      engine.on("Release");
+      assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-waiting.json")), false, mode);
+      const after = engine.restore();
+      assert.equal(after.some((line) => line.includes("empty")), false, `${mode}: ${after.join("\n")}`);
+      assert.equal(fs.readFileSync(settings, "utf8"), originalSettings, mode);
+    });
+  }
+
+  await t.test("home is mount itself", (st) => {
+    for (const replacement of ["empty", "nonempty"] as const) {
+      let onWrite = (_file: string) => {};
+      const { home, write, skill } = agentFolders(st);
+      const separateSkills = path.join(home, "separate-claude", "skills");
+      write("separate-claude/skills/standup/SKILL.md", "---\nname: standup\ndescription: Writes standup notes\n---\n\nKeep it brief.\n");
+      const homes = homesFromEnv({ PACKDECK_CLAUDE_SKILLS: separateSkills }, home);
+      const agentsDir = homes.agents!;
+      const away = path.join(home, "disconnected");
+      const settings = path.join(agentsDir, "settings.json");
+      const originalSettings = fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8");
+      fs.writeFileSync(settings, originalSettings);
+      fs.rmSync(homes.claude, { recursive: true, force: true });
+      fs.mkdirSync(path.join(agentsDir, "real-team"), { recursive: true });
+      link(path.join(agentsDir, "team"), "real-team");
+      link(homes.claude, ".agents/team/..");
+      skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+      skill("bugs/skills/triage", "Sorts new bugs by area");
+      const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false, beforeWrite: (file) => onWrite(file) });
+      engine.createProfile("Daily");
+      engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+      engine.createProfile("Release");
+      engine.addToProfile("Release", engine.add(path.join(home, "bugs")).id);
+
       onWrite = (file) => {
         if (!file.startsWith(path.join(home, ".gemini"))) return;
         onWrite = () => {};
         fs.renameSync(agentsDir, away);
         fs.mkdirSync(agentsDir);
+        if (replacement === "nonempty") fs.writeFileSync(path.join(agentsDir, "marker.txt"), "keep\n");
         throw new Error("the disk is full");
       };
-      assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }), /the disk is full/, mode);
-    } else {
-      const { renameSync } = fs;
-      let disconnected = false;
-      const hook = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-        renameSync(from, to);
-        if (String(to) === settings && !disconnected) {
-          disconnected = true;
-          renameSync(agentsDir, away);
-          fs.mkdirSync(agentsDir);
-          throw new Error("drive lost at publication");
-        }
-      });
-      try {
-        assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }), /drive lost at publication/, mode);
-      } finally {
-        hook.mock.restore();
-      }
-      assert.equal(disconnected, true, mode);
+      assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }), /the disk is full/, replacement);
+      const left = foldersToLeaveOut(homes.packdeck, homes);
+      assert.deepEqual(left.filter((entry) => entry.record !== undefined).map(({ path }) => path), [homes.claude], replacement);
+      assert.deepEqual(leavingOut(left, () => ({ link: isLeftOut(homes.claude), real: isLeftOut(settings) })), { link: true, real: true }, replacement);
+
+      const codexBefore = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
+      const switched = engine.on("Release");
+      assert.ok(switched.effects.some((line) => line.includes(homes.claude)), `${replacement}: ${switched.effects.join("\n")}`);
+      assert.notEqual(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), codexBefore, replacement);
+
+      if (replacement === "nonempty") fs.unlinkSync(path.join(agentsDir, "marker.txt"));
+      fs.rmdirSync(agentsDir);
+      fs.renameSync(away, agentsDir);
+      engine.restore();
+      assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-waiting.json")), false, replacement);
+      assert.equal(fs.readFileSync(settings, "utf8"), originalSettings, replacement);
     }
+  });
 
-    assert.deepEqual(filesInLostFolders(homes.packdeck), [settings], mode);
-    const left = foldersToLeaveOut(homes.packdeck, homes);
-    assert.deepEqual(left.filter((entry) => entry.record !== undefined).map(({ path }) => path), [homes.claude], mode);
-    assert.deepEqual(leavingOut(left, () => ({ link: isLeftOut(homes.claude), real: isLeftOut(settings) })), { link: true, real: true }, mode);
-
-    const codexBefore = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
-    const switched = engine.on("Release");
-    assert.ok(switched.effects.some((line) => line.includes(homes.claude)), `${mode}: ${switched.effects.join("\n")}`);
-    assert.equal(switched.effects.some((line) => line.includes(`wrote in ${agentsDir}`) || line.includes(`wrote in ${homes.cursor!}`)), false, `${mode}: ${switched.effects.join("\n")}`);
-    assert.notEqual(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), codexBefore, mode);
-    assert.deepEqual(fs.readdirSync(agentsDir), [], mode);
-
-    fs.rmdirSync(agentsDir);
-    fs.renameSync(away, agentsDir);
-    engine.on("Release");
-    assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-waiting.json")), false, mode);
-    const after = engine.restore();
-    assert.equal(after.some((line) => line.includes("empty")), false, `${mode}: ${after.join("\n")}`);
-    assert.equal(fs.readFileSync(settings, "utf8"), originalSettings, mode);
-  }
-
-  // 2. When ~/.claude steps back directly onto ~/.agents itself (~/.claude -> .agents/team/..), the waiting owner still wins over ~/.agents.
-  {
+  await t.test("two waiting agents on one mount", (st) => {
     let onWrite = (_file: string) => {};
-    const { home, write, skill } = agentFolders(t);
-    const separateSkills = path.join(home, "separate-claude", "skills");
-    write("separate-claude/skills/standup/SKILL.md", "---\nname: standup\ndescription: Writes standup notes\n---\n\nKeep it brief.\n");
-    const homes = homesFromEnv({ PACKDECK_CLAUDE_SKILLS: separateSkills }, home);
-    const agentsDir = homes.agents!;
-    const away = path.join(home, "disconnected");
-    const settings = path.join(agentsDir, "settings.json");
-    const originalSettings = fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8");
-    fs.writeFileSync(settings, originalSettings);
-    fs.rmSync(homes.claude, { recursive: true, force: true });
-    fs.mkdirSync(path.join(agentsDir, "real-team"), { recursive: true });
-    link(path.join(agentsDir, "team"), "real-team");
-    link(homes.claude, ".agents/team/..");
-    skill("team/skills/sprint-notes", "Writes the notes of a sprint");
-    skill("bugs/skills/triage", "Sorts new bugs by area");
-    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false, beforeWrite: (file) => onWrite(file) });
-    engine.createProfile("Daily");
-    engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
-    engine.createProfile("Release");
-    engine.addToProfile("Release", engine.add(path.join(home, "bugs")).id);
-
-    onWrite = (file) => {
-      if (!file.startsWith(path.join(home, ".gemini"))) return;
-      onWrite = () => {};
-      fs.renameSync(agentsDir, away);
-      fs.mkdirSync(agentsDir);
-      throw new Error("the disk is full");
-    };
-    assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }), /the disk is full/);
-    const left = foldersToLeaveOut(homes.packdeck, homes);
-    assert.deepEqual(left.filter((entry) => entry.record !== undefined).map(({ path }) => path), [homes.claude]);
-    assert.deepEqual(leavingOut(left, () => ({ link: isLeftOut(homes.claude), real: isLeftOut(settings) })), { link: true, real: true });
-
-    const codexBefore = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
-    const switched = engine.on("Release");
-    assert.ok(switched.effects.some((line) => line.includes(homes.claude)), switched.effects.join("\n"));
-    assert.notEqual(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), codexBefore);
-
-    fs.rmdirSync(agentsDir);
-    fs.renameSync(away, agentsDir);
-    engine.restore();
-    assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-waiting.json")), false);
-    assert.equal(fs.readFileSync(settings, "utf8"), originalSettings);
-  }
-
-  // 3. Two waiting owners (Claude and Codex) on the same empty ~/.agents mount keep both linked homes.
-  {
-    let onWrite = (_file: string) => {};
-    const { home, homes, engine, skill } = agentFolders(t, { beforeWrite: (file) => onWrite(file) });
+    const { home, homes, engine, skill } = agentFolders(st, { beforeWrite: (file) => onWrite(file) });
     const agentsDir = homes.agents!;
     const away = path.join(home, "disconnected");
     const claudeDir = path.join(agentsDir, "claude");
@@ -843,5 +897,5 @@ test("a first stopped change set behind a stepping link keeps the actual waiting
     assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-waiting.json")), false);
     assert.equal(fs.readFileSync(claudeSettings, "utf8"), originalClaude);
     assert.equal(fs.readFileSync(codexConfig, "utf8"), originalCodex);
-  }
+  });
 });

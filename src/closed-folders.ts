@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { insideSource, resolveHarnessHomes } from "./paths.ts";
-import { filesInLostFolders, waitingPath, waitingRecord } from "./plugin-writes.ts";
+import { lostFolderSteps, waitingPath, type LostFolderStep } from "./plugin-writes.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import type { Homes } from "./types.ts";
@@ -71,11 +71,31 @@ function placesOf({ path: folder, recordedAt = [] }: ClosedFolder): string[] {
 
 const insidePlaces = (places: string[], target: string): boolean => places.some((place) => insideSource(target, place));
 
+// The literal path segments after the last unread .., followed by any unresolved tail.
+function steppedSuffix(led: string, rest: string): string[] {
+  const parts = led.split(/[\\/]+/);
+  const lastBack = parts.lastIndexOf("..");
+  const after = lastBack >= 0 ? parts.slice(lastBack + 1) : [];
+  const tail = rest ? rest.split(path.sep) : [];
+  return [...after, ...tail].filter((part) => part !== "" && part !== ".");
+}
+
+function isAbsent(target: string): boolean {
+  try {
+    fs.statSync(target);
+    return false;
+  } catch (error) {
+    return isGone(error);
+  }
+}
+
 // Where target leads, by every link on the way, as far as that way can be followed when its end is not there. there is the
 // deepest folder on it that is, or the root of a drive that is out, unless the way is closed, ends at a file or leads in a
 // circle.
-function follow(target: string, lookingForGap = false): { place: string; there?: string } {
+function follow(target: string, lookingForGap = false): { place: string; there?: string; steppedBack?: true; suffix?: string[] } {
   let place = path.resolve(target);
+  let steppedBack: true | undefined;
+  let suffix: string[] | undefined;
   try {
     // No more links are followed than Linux itself follows, even if a link changes during the lookup.
     for (let links = 0; links <= 40; links++) {
@@ -85,7 +105,12 @@ function follow(target: string, lookingForGap = false): { place: string; there?:
       const rest = path.relative(there, place);
       if (!entry?.isSymbolicLink()) {
         const real = entry ? fs.realpathSync.native(there) : there;
-        return { place: path.join(real, rest), ...(entry && !entry.isDirectory() ? {} : { there: real }) };
+        return {
+          place: path.join(real, rest),
+          ...(entry && !entry.isDirectory() ? {} : { there: real }),
+          ...(steppedBack ? { steppedBack } : {}),
+          ...(suffix?.length ? { suffix } : {}),
+        };
       }
       // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
       const led = spellOut(fs.realpathSync.native(path.dirname(there)), fs.readlinkSync(there));
@@ -94,6 +119,8 @@ function follow(target: string, lookingForGap = false): { place: string; there?:
         const missing = lookingForGap && missingFrom(led);
         // ENOTDIR can leave .. just after a link to a file. Joining that suffix would invent a reachable folder.
         if (!missing || stepsBack(missing)) return { place };
+        steppedBack = true;
+        if (!suffix) suffix = steppedSuffix(led, rest);
         place = missing;
       } else {
         place = path.join(led, rest);
@@ -205,7 +232,7 @@ export function closedAgentFolders(homes: Homes): ClosedFolder[] {
 
 type OwnerAgent = Exclude<keyof ReturnType<typeof resolveHarnessHomes>, "userHome" | "grokSystem">;
 type JournalAgent = "claude" | "codex" | "gemini" | "grok" | "pi";
-type RecordedEntry = { place: string; owner?: string | null; journal?: true };
+type RecordedEntry = { place: string; owner?: string | null; journal?: true; waiting?: true };
 type RawBesideEntry = { place: string; rootId?: string; skill?: true };
 
 const ROOT_ID_OWNER: Record<string, OwnerAgent> = {
@@ -325,30 +352,11 @@ function journalOwner(book: Record<string, unknown>, place: string): OwnerAgent 
   return path.basename(place) === "config.json" ? "gemini" : undefined;
 }
 
-// Best-effort owner folders for pending steps so even a disconnect at publication before keepWithWrite keeps its owner.
-function waitingOwners(home: string, resolved: ReturnType<typeof resolveHarnessHomes>): Map<string, string> {
-  const owners = new Map<string, string>();
-  try {
-    const raw = waitingRecord(home);
-    if (!raw) return owners;
-    const sets = asRecord(JSON.parse(raw))?.sets;
-    if (!Array.isArray(sets)) return owners;
-    for (const item of sets) {
-      const set = asRecord(item);
-      if (set?.phase !== "writing" || !Array.isArray(set.steps)) continue;
-      for (const stepItem of set.steps) {
-        const step = asRecord(stepItem);
-        if (step?.phase === "unwritten" || typeof step?.file !== "string") continue;
-        const explicit = typeof step.owner === "string" ? ROOT_ID_OWNER[step.owner] : undefined;
-        const book = asRecord(step.book);
-        const agent = explicit ?? (book ? journalOwner(book, step.file) : undefined);
-        if (agent) owners.set(step.file, resolved[agent]);
-      }
-    }
-  } catch {
-    return owners;
-  }
-  return owners;
+function waitingStepOwner(step: LostFolderStep, resolved: ReturnType<typeof resolveHarnessHomes>): string | undefined {
+  const explicit = typeof step.owner === "string" ? ROOT_ID_OWNER[step.owner] : undefined;
+  const book = asRecord(step.book);
+  const agent = explicit ?? (book ? journalOwner(book, step.file) : undefined);
+  return agent ? resolved[agent] : undefined;
 }
 
 // Where Packdeck wrote in the agents' folders, or moved something out of them, by each record it keeps of that.
@@ -379,24 +387,6 @@ function homesWritten(state: Record<string, unknown> | undefined): { agent: "cla
     const list = homes[agent];
     return Array.isArray(list) ? list.filter((place): place is string => typeof place === "string").map((place) => ({ agent, place })) : [];
   });
-}
-
-// The first link text on the way from at that steps back through an unread .., without collapsing ..
-function steppingTarget(at: string): string | undefined {
-  let place = path.resolve(at);
-  try {
-    for (let links = 0; links <= 40; links++) {
-      const entry = entryAt(place);
-      if (!entry?.isSymbolicLink()) return undefined;
-      const target = fs.readlinkSync(place);
-      const led = spellOut(fs.realpathSync.native(path.dirname(place)), target);
-      if (stepsBack(led)) return target;
-      place = led;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
 }
 
 // The outermost folder on the way to folder that is not there, by the name its agent uses, so a link that leads nowhere is
@@ -434,18 +424,20 @@ function holdsNothing(folder: string): boolean {
 // nothing: that is the folder itself, or the nearest one above it that is there, such as the one a drive is mounted on. The
 // second is the outermost folder that is missing. within is the folder that holds nothing now, and link is set when path is
 // a link that leads nowhere.
-function gapsAt(folder: string): { path: string; within: string; empty?: string; link?: boolean }[] {
+function gapsAt(folder: string): { path: string; within: string; empty?: string; link?: boolean; missingOnly?: true; suffix?: string[] }[] {
   const missing = missingFrom(folder);
   if (!missing) return [{ path: folder, within: folder, empty: folder }];
-  const { place, there } = follow(missing, true);
+  const { place, there, steppedBack, suffix } = follow(missing, true);
   if (!there) return [];
   const link = entryAt(missing) !== undefined;
   // On Windows a drive that is out takes its root with it, so nothing on it is there, whichever folder a link leads to.
-  if (!entryAt(there)) return [{ path: missing, within: there, link }];
+  if (!entryAt(there)) return [{ path: missing, within: there, link, ...(suffix ? { suffix } : {}) }];
   const above = path.dirname(missing);
+  const narrower = path.join(there, path.relative(there, place).split(path.sep)[0]);
   return [
-    link ? { path: missing, within: there, empty: there, link } : { path: above, within: there, empty: above },
-    { path: missing, within: path.join(there, path.relative(there, place).split(path.sep)[0]), link },
+    link ? { path: missing, within: there, empty: there, link, ...(suffix ? { suffix } : {}) } : { path: above, within: there, empty: above },
+    { path: missing, within: narrower, link, ...(steppedBack ? { missingOnly: true as const } : {}), ...(suffix ? { suffix } : {}) },
+    ...(steppedBack && narrower !== there ? [{ path: missing, within: there, link, missingOnly: true as const, ...(suffix ? { suffix } : {}) }] : []),
   ];
 }
 
@@ -455,16 +447,21 @@ function gapsAt(folder: string): { path: string; within: string; empty?: string;
 // showing also counts what a stopped change still has to put back, which a switch names by that record instead.
 // Every refresh asks this, so it looks only into folders the record names, and never into one that Packdeck's folder or
 // another agent's shows to hold something: above an agent that is not here, that is the person's whole home folder.
-function lostAgentFolders(home: string, homes: Homes, showing = false): ClosedFolder[] {
-  const state = readState(home);
+function lostAgentFolders(home: string, homes: Homes, showing = false, waiting?: LostFolderStep[], state = readState(home)): ClosedFolder[] {
   const resolved = resolveHarnessHomes(homes);
   const entries = recordedEntries(home, homes, resolved, state);
   if (showing) {
-    const seen = new Set(entries.map((entry) => entry.place));
-    const lostFiles = filesInLostFolders(home).filter((file) => !seen.has(file));
-    if (lostFiles.length > 0) {
-      const owners = waitingOwners(home, resolved);
-      for (const file of lostFiles) entries.push({ place: file, owner: owners.get(file) });
+    for (const step of waiting ?? lostFolderSteps(home)) {
+      const owner = waitingStepOwner(step, resolved);
+      const matching = entries.filter((entry) => entry.place === step.file);
+      if (matching.length > 0) {
+        for (const entry of matching) {
+          entry.waiting = true;
+          if (entry.owner === undefined && owner) entry.owner = owner;
+        }
+      } else {
+        entries.push({ place: step.file, owner, waiting: true });
+      }
     }
   }
   const recorded = [...new Set(entries.map((entry) => path.dirname(entry.place)))];
@@ -497,22 +494,20 @@ function lostAgentFolders(home: string, homes: Homes, showing = false): ClosedFo
       gapsByAt.set(gap.path, list);
     }
   }
-  const corroborates = (at: string, agent: JournalAgent, dir: string): boolean => {
-    if (!insideSource(resolved[agent], at)) return false;
-    const target = steppingTarget(at);
-    if (!target) return false;
-    const leaf = path.basename(target);
-    if (!leaf || leaf === "." || leaf === "..") return false;
+  const corroborates = (at: string, suffix: string[] | undefined, agent: JournalAgent, dir: string): boolean => {
+    if (!suffix?.length || !insideSource(resolved[agent], at)) return false;
     const rel = path.relative(at, resolved[agent]);
-    const expected = rel ? path.join(leaf, rel) : leaf;
-    const parts = expected.split(path.sep);
-    return dir.split(path.sep).slice(-parts.length).join(path.sep) === expected;
+    const expected = [...suffix, ...(rel ? rel.split(path.sep).filter((part) => part !== "" && part !== ".") : [])];
+    const parts = dir.split(path.sep).filter((part) => part !== "");
+    return parts.length >= expected.length && expected.every((part, index) => parts[parts.length - expected.length + index] === part);
   };
-  const aliasesForLink = (at: string, within: string): string[] => {
+  const missingOk = (entry: RecordedEntry, dir: string, within: string, missingOnly: boolean): boolean =>
+    !missingOnly || isAbsent(dir) || Boolean(entry.waiting) || (Boolean(entry.journal) && dir === within && isAbsent(entry.place));
+  const aliasesForLink = (at: string, within: string, missingOnly: boolean): string[] => {
     const matched = new Set<string>();
     for (const entry of entries) {
       const dir = path.dirname(entry.place);
-      if (!insideSource(dir, within)) continue;
+      if (!insideSource(dir, within) || !missingOk(entry, dir, within, missingOnly)) continue;
       if (typeof entry.owner === "string") {
         if (insideSource(entry.owner, at)) matched.add(dir);
         continue;
@@ -525,21 +520,21 @@ function lostAgentFolders(home: string, homes: Homes, showing = false): ClosedFo
           .map(([agent]) => agent);
         const corroborated = compatible.filter((agent) =>
           [...gapsByAt.entries()].some(([linkAt, gaps]) =>
-            gaps.some((gap) => gap.link && gap.within === within) && corroborates(linkAt, agent, dir)));
+            gaps.some((gap) => gap.link && gap.within === within && corroborates(linkAt, gap.suffix, agent, dir))));
         if (corroborated.length === 1 && insideSource(resolved[corroborated[0]], at)) matched.add(dir);
       }
     }
     for (const { agent, place } of written) {
       if (insideSource(homes[agent], at) && insideSource(place, within)
-        && entries.some((entry) => entry.owner === undefined && insideSource(path.dirname(entry.place), place))) {
+        && entries.some((entry) => entry.owner === undefined && insideSource(path.dirname(entry.place), place) && missingOk(entry, path.dirname(entry.place), within, missingOnly))) {
         matched.add(place);
       }
     }
     return [...matched];
   };
   const lost = (gaps: ReturnType<typeof gapsAt>): ClosedFolder | undefined => {
-    for (const { path: at, within, empty, link } of gaps) {
-      const recordedAt = link ? aliasesForLink(at, within) : [];
+    for (const { path: at, within, empty, link, missingOnly } of gaps) {
+      const recordedAt = link ? aliasesForLink(at, within, Boolean(missingOnly)) : [];
       const found: ClosedFolder = {
         path: at,
         error: Object.assign(new Error(`${at} is ${empty ? "empty" : "missing"}`), { code: "ENOENT" }),
@@ -567,13 +562,14 @@ export const emptiedAgentFolders = (home: string, homes: Homes, { showing = fals
 // not evidence of a missing drive.
 export function foldersToLeaveOut(home: string, homes: Homes, restoring = false): ClosedFolder[] {
   const found = closedAgentFolders(homes);
-  const lostFiles = filesInLostFolders(home);
-  if (lostFiles.length > 0) {
+  const lostSteps = lostFolderSteps(home);
+  const state = readState(home);
+  if (lostSteps.length > 0) {
     const resolved = resolveHarnessHomes(homes);
-    const owners = waitingOwners(home, resolved);
-    const lostForWaiting = lostAgentFolders(home, homes, true);
-    for (const file of lostFiles) {
-      const ownerFolder = owners.get(file);
+    const lostForWaiting = lostAgentFolders(home, homes, true, lostSteps, state);
+    for (const step of lostSteps) {
+      const { file } = step;
+      const ownerFolder = waitingStepOwner(step, resolved);
       const foundPlaces = found.flatMap(placesOf);
       if (insidePlaces(foundPlaces, file) && (!ownerFolder || insidePlaces(foundPlaces, ownerFolder))) continue;
       const lost = (at: string, recordedAt?: string[]): ClosedFolder => ({
@@ -610,7 +606,7 @@ export function foldersToLeaveOut(home: string, homes: Homes, restoring = false)
       }
     }
   }
-  const gone = lostAgentFolders(home, homes).filter((folder) => folder.emptied || restoring
+  const gone = lostAgentFolders(home, homes, false, undefined, state).filter((folder) => folder.emptied || restoring
     || (insideSource(homes.grok, folder.path) && entryAt(folder.path)?.isSymbolicLink()));
   const prior = [...found];
   for (const folder of gone) {
