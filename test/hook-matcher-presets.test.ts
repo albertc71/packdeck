@@ -72,12 +72,11 @@ function readMatchField(dialect: HookDialect, event: string, payload: Record<str
 }
 
 // Independent oracle of matcher aliases: maps an emitted tool name to every literal matcher token the agent accepts for it.
-function acceptedByMatcher(dialect: HookDialect, event: string, emitted: string, matcher: string): boolean {
+function acceptedByMatcher(dialect: HookDialect, emitted: string, matcher: string): boolean {
   const re = new RegExp(`^(?:${matcher})$`);
   if (re.test(emitted)) return true;
   if (dialect === "codex" && emitted === "apply_patch") return re.test("Edit") || re.test("Write");
   if (dialect === "codex" && emitted === "spawn_agent") return re.test("Agent");
-  if (dialect === "copilot" && /^[A-Z]/.test(event) && emitted === "Agent") return re.test("Task");
   return false;
 }
 
@@ -126,7 +125,7 @@ test("bounded check: supported matchers with a valid named alternative emit a va
     { dialect: "grok", events: ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied"], values: ["Bash", "Edit", "mcp__fs__read"], grokAlsoToolName: true },
     { dialect: "cursor", events: ["preToolUse", "postToolUse", "postToolUseFailure"], values: ["Shell", "Read", "MCP:search"] },
     { dialect: "antigravity", events: ["PreToolUse", "PostToolUse"], values: ["run_command", "read_file", "edit_file"] },
-    { dialect: "copilot", events: ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"], values: ["Bash", "Read", "Task"] },
+    { dialect: "copilot", events: ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"], values: ["Bash", "Read", "Agent"] },
     { dialect: "copilot", events: ["preToolUse", "postToolUse", "postToolUseFailure", "permissionRequest"], values: ["bash", "view", "apply_patch"] },
   ];
 
@@ -141,9 +140,13 @@ test("bounded check: supported matchers with a valid named alternative emit a va
             assert.equal(preset.event, rawEvent, label);
             const emitted = readMatchField(row.dialect, preset.event, preset.payload);
             assert.equal(typeof emitted, "string", `${label}: emitted match field missing`);
-            assert.equal(acceptedByMatcher(row.dialect, preset.event, emitted as string, matcher), true, `${label}: emitted=${JSON.stringify(emitted)}`);
+            assert.equal(acceptedByMatcher(row.dialect, emitted as string, matcher), true, `${label}: emitted=${JSON.stringify(emitted)}`);
             if (row.grokAlsoToolName) {
               assert.equal(preset.payload.toolName, emitted, `${label}: Grok camelCase toolName`);
+            }
+            if (row.dialect === "grok" && (rawEvent === "SubagentStop" || rawEvent === "SubagentEnd")) {
+              assert.equal(preset.payload.phase, "gate", `${label}: Grok stop phase`);
+              assert.equal(preset.payload.hook_event_name, "SubagentStop", `${label}: Grok wire event`);
             }
             checked += 1;
           }
@@ -156,6 +159,8 @@ test("bounded check: supported matchers with a valid named alternative emit a va
   const nativePreference: Array<[HookDialect, string, string, string]> = [
     ["copilot", "PreToolUse", "^(apply_patch|Read)$", "Read"],
     ["copilot", "PermissionRequest", "^(apply_patch|Read)$", "Read"],
+    ["copilot", "PreToolUse", "^(Task|Read)$", "Read"],
+    ["copilot", "PermissionRequest", "^(Task|Read)$", "Read"],
     ["copilot", "preToolUse", "^(Edit|view)$", "view"],
     ["copilot", "permissionRequest", "^(Edit|view)$", "view"],
     ["cursor", "preToolUse", "^(Edit|Read)$", "Read"],
@@ -170,7 +175,7 @@ test("bounded check: supported matchers with a valid named alternative emit a va
     const preset = buildHookStdinPreset(dialect, event, cwd, matcher);
     const emitted = readMatchField(dialect, preset.event, preset.payload);
     assert.equal(emitted, expected, `${dialect} ${event} ${matcher}`);
-    assert.equal(acceptedByMatcher(dialect, preset.event, emitted as string, matcher), true, `${dialect} ${event} ${matcher}`);
+    assert.equal(acceptedByMatcher(dialect, emitted as string, matcher), true, `${dialect} ${event} ${matcher}`);
     checked += 1;
   }
 
@@ -215,7 +220,13 @@ test("dialect-specific edge cases, exact lists, anchors, dotted names, and unsup
   assert.equal("trigger" in grokCompact, false);
   const grokSubagentEnd = buildHookStdinPreset("grok", "SubagentEnd", cwd, "^worker$").payload;
   assert.equal(grokSubagentEnd.subagentType, "worker");
+  assert.equal(grokSubagentEnd.phase, "gate");
+  assert.equal(grokSubagentEnd.hook_event_name, "SubagentStop");
   assert.equal("tool_name" in grokSubagentEnd, false);
+
+  // Plain Copilot Task still translates to Agent on PascalCase events when no candidate matches verbatim.
+  assert.equal(buildHookStdinPreset("copilot", "PreToolUse", cwd, "Task").payload.tool_name, "Agent");
+  assert.equal(buildHookStdinPreset("copilot", "PermissionRequest", cwd, "Task").payload.tool_name, "Agent");
 
   // Codex patch and permission shapes follow the resolved tool.
   const codexPatch = buildHookStdinPreset("codex", "PermissionRequest", cwd, "^apply_patch$|^Bash$").payload;
@@ -327,6 +338,12 @@ test("Codex engine preview and run deliver matcher-selected fields with Codex's 
     { event: "PreToolUse", matcher: "^Agent$", field: "tool_name", expected: "spawn_agent" },
   ];
   const { engine, ids, outFiles } = installHooks(t, "codex", cases);
+  // Grok desktop exposes its four preserved tool and subagent presets so selecting another event does not drop them.
+  const cursorPresets = engine.previewHookTest(ids[0], { dialect: "cursor" }).availablePresets.map(({ event }) => event);
+  assert.equal(cursorPresets[0], "beforeShellExecution");
+  for (const event of ["preToolUse", "postToolUseFailure", "subagentStart", "subagentStop"]) {
+    assert.ok(cursorPresets.includes(event), `missing cursor preset ${event}`);
+  }
   await Promise.all(cases.map(async (exp, index) => {
     const preview = engine.previewHookTest(ids[index]);
     assert.equal(JSON.parse(preview.stdinJson)[exp.field], exp.expected, `preview ${exp.event} ${exp.matcher}`);
