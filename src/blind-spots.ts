@@ -7,8 +7,9 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { auditSettingsReader, CODEX_DESCRIPTION_CHARS, codexPluginSkillFile, codexPluginSkillName } from "./harness-state.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { createMcpAuditContext, redactMcpArgs, redactMcpUrl, scanMcpServers, type McpAuditContext } from "./mcp.ts";
-import { packFilesRoot } from "./paths.ts";
+import { packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
+import { savedProfileCopies } from "./saved-copies.ts";
 import { packageRunnersAllowed } from "./store.ts";
 import type { HarnessId, Homes, McpServerRecord } from "./types.ts";
 
@@ -139,8 +140,10 @@ function folderOf(rootId: string, rootPaths: Map<string, string>): string {
   return dir === ".github/skills" ? dir : `${dir}/skills`;
 }
 
-function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillFolder[] {
+function findSkippedFolders(agents: AgentLoadout[], homes: Homes, home: string): SkippedSkillFolder[] {
   const rootPaths = new Map(homes.skillRoots.map((root) => [root.id, root.path]));
+  // The Grok Build desktop app also has what Claude Code's saved copies of the profiles hold, which no folder of its own shows.
+  const saved = new Set(savedProfileCopies(resolveHarnessHomes(homes).userHome, home, []).flatMap((copy) => copy.skills));
   const sources = new Map<string, { entry: LoadoutEntry; readers: Set<HarnessId>; enabledFor: Set<HarnessId> }>();
   const detected = new Map(agents.filter((agent) => agent.folderFound && !agent.paused).map((agent) => [agent.harness, agent.display]));
   for (const agent of agents) {
@@ -161,6 +164,7 @@ function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillF
     const seen = new Set(skillEntries(agent).filter((entry) => entry.activeOnSession).map((entry) => entry.name.toLowerCase()));
     for (const { entry, readers, enabledFor } of sources.values()) {
       if (readers.has(agent.harness) || seen.has(entry.name.toLowerCase())) continue;
+      if (agent.harness === "cursor" && saved.has(skillLinkName(entry.name))) continue;
       // A quarantined skill is off for every reader, and one switched off in every detected reader was put away on purpose.
       const detectedReaders = [...readers].filter((harness) => detected.has(harness));
       if (enabledFor.size === 0 || (detectedReaders.length > 0 && !detectedReaders.some((harness) => enabledFor.has(harness)))) continue;
@@ -393,7 +397,7 @@ export function computeBlindSpots(homes: Homes, home: string, options: BlindSpot
 function audit(homes: Homes, home: string, options: BlindSpotOptions): BlindSpotAudit {
   const loadout = computeLoadout(homes, home, { workspaceDir: options.workspaceDir });
   const mcp = createMcpAuditContext(homes, home, auditSettingsReader(homes));
-  const skippedFolders = findSkippedFolders(loadout.agents, homes);
+  const skippedFolders = findSkippedFolders(loadout.agents, homes, home);
   const warnings = [...loadout.warnings];
   const records = scanMcpServers(homes, home, mcp, (file) => {
     if (!warnings.some((warning) => warning.path === file)) warnings.push({ path: file, scope: "user", message: "Could not parse tool server settings" });

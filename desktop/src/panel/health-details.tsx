@@ -3,6 +3,7 @@ import * as React from "react"
 
 import { Button } from "@/components/ui/button"
 
+import { agentName } from "../../../src/harness-registry"
 import { agentReach, nameList } from "./home-model"
 import { SheetRow, SMALL } from "./home-parts"
 import type { HealthRow, SecretServer } from "./health-needs"
@@ -41,8 +42,12 @@ function Unread({ files }: { files: string[] }) {
 function Unseen({ need }: { need: Extract<HealthRow, { kind: "unseen" }> }) {
   const { agents, profiles } = usePanel()
   const { display } = need.folders[0]
-  const reached = agentReach(agents).reached.some((agent) => agent.id === need.agent)
+  const here = agentReach(agents).reached
+  const reached = here.some((agent) => agent.id === need.agent)
+  // The Grok Build desktop app takes no profile of its own, so no profile here can be told to bring it these.
+  const through = need.agent === "cursor" && here.some((agent) => agent.id === "claude")
   const one = new Set(need.folders.flatMap((folder) => folder.skills).map((name) => name.toLowerCase())).size === 1
+  const copy = `Copy ${one ? "it" : "the ones you want"} into a folder it reads.`
   return (
     <>
       <List>
@@ -51,7 +56,7 @@ function Unseen({ need }: { need: Extract<HealthRow, { kind: "unseen" }> }) {
             detail={`In ${folder.folder}${folder.readBy.length ? `, which ${nameList(folder.readBy)} ${folder.readBy.length === 1 ? "reads" : "read"}` : ""}`} />
         ))}
       </List>
-      <Next>{reached ? `Add ${one ? "it" : "them"} to a profile ${profiles.some((profile) => profile.on) ? "that is on" : "and turn it on"}, and ${display} gets ${one ? "it" : "them"} too.` : `Profiles do not reach ${display}. Copy ${one ? "it" : "the ones you want"} into a folder it reads.`}</Next>
+      <Next>{reached ? `Add ${one ? "it" : "them"} to a profile ${profiles.some((profile) => profile.on) ? "that is on" : "and turn it on"}, and ${display} gets ${one ? "it" : "them"} too.` : `${through ? `${display} gets profiles through ${agentName("claude")}, from the copy saved when each was installed.` : `Profiles do not reach ${display}.`} ${copy}`}</Next>
     </>
   )
 }

@@ -11,6 +11,8 @@ import { desktopLeftovers } from "../desktop/src/panel/home-model.ts";
 import { installedOn, withSavedCopies } from "../desktop/src/panel/hub-shared.ts";
 import { hasStatus, keptOn, skillEntry } from "../desktop/src/panel/library-model.ts";
 import type { CatalogSkill, HarnessSkillState, HarnessSkillStateKind, InstalledSkill } from "../desktop/src/panel/model.ts";
+import { computeBlindSpots } from "../src/blind-spots.ts";
+import { defaultHomes, skillLinkName } from "../src/paths.ts";
 import { savedProfileCopies } from "../src/saved-copies.ts";
 import type { HarnessId, SavedCopy } from "../src/types.ts";
 
@@ -138,5 +140,33 @@ test("bounded check: the notice counts exactly the skills every other agent has 
     ];
     const counted = one.app && !one.system && !one.moved && one.desktop === "switchable" && others.length > 0 && others.every(Boolean) && !one.elsewhere;
     assert.deepEqual(desktopLeftovers([item], loaded, agents).map((skill) => skill.name), counted ? ["alpha"] : [], JSON.stringify(one));
+  }
+});
+
+test("bounded check: the desktop app is never said to be unable to see a skill a folder it reads or a saved copy gives it (16 cases)", (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-unseen-rule-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // The second name cannot be a folder's, so the saved copy holds it under another one.
+  const cases = product({ folder: [".codex/skills", ".pi/agent/skills"], name: ["alpha", "team:alpha"], copy: ["holds", "lacks", "disabled", "none"] } as const);
+  assert.equal(cases.length, 16);
+  const skill = (folder: string, name: string) => {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: Notes.\n---\n`);
+  };
+  for (const [index, one] of cases.entries()) {
+    const home = path.join(root, String(index)), homes = defaultHomes(home);
+    for (const folder of [".claude/plugins", ".codex", ".cursor", ".pi/agent"]) fs.mkdirSync(path.join(home, folder), { recursive: true });
+    skill(path.join(home, one.folder, skillLinkName(one.name)), one.name);
+    if (one.copy !== "none") {
+      const saved = path.join(home, ".claude", "plugins", "cache", "packdeck", "pd-work", "0.0.0");
+      const held = one.copy === "lacks" ? "other" : one.name;
+      skill(path.join(saved, "skills", skillLinkName(held)), held);
+      fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "pd-work@packdeck": one.copy !== "disabled" } }));
+      fs.writeFileSync(path.join(home, ".claude", "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "pd-work@packdeck": [{ scope: "user", installPath: saved, version: "0.0.0" }] } }));
+    }
+
+    const unseen = computeBlindSpots(homes, homes.packdeck).skippedFolders.filter((found) => found.harness === DESKTOP).flatMap((found) => found.skills);
+    const given = one.folder === ".codex/skills" || one.copy === "holds";
+    assert.deepEqual(unseen, given ? [] : [one.name], JSON.stringify(one));
   }
 });

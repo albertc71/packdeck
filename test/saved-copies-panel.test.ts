@@ -86,3 +86,23 @@ test("the desktop app's notice and a saved copy's skill in the Library", async (
   await waitForDom(doc, "the notice to go", () => !notice() && doc.querySelector("#app[aria-busy=false]"));
   assert.equal(fs.existsSync(off), false, "the press moves the folder aside");
 });
+
+// Intent (PACK-749, "Correct Home's sentence that profiles do not reach Cursor: they reach the app through Claude Code
+// when Claude Code has the profile"): the row for skills the app cannot see says so too.
+test("a skill the desktop app cannot see is not said to be out of a profile's reach", async (t) => {
+  const { doc, requests, refresh } = await setup(t, undefined, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    for (const folder of [homes.claude, homes.cursor!, homes.pi!]) fs.mkdirSync(folder, { recursive: true });
+    fs.mkdirSync(path.join(homes.pi!, "skills", "docs"), { recursive: true });
+    fs.writeFileSync(path.join(homes.pi!, "skills", "docs", "SKILL.md"), "---\nname: docs\ndescription: Docs notes.\n---\nNotes.\n");
+    return { homes };
+  });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  refresh();
+  const row = () => [...doc.querySelectorAll<HTMLElement>('[data-need="unseen"]')].find((item) => item.textContent!.startsWith("Grok Build desktop cannot see"));
+  await waitForDom(doc, "the desktop app's row", row);
+  [...row()!.querySelectorAll("button")].find((button) => button.textContent === "Show")!.click();
+  await waitForDom(doc, "its next step", () => row()?.textContent!.includes("into a folder it reads"));
+  assert.match(row()!.textContent!, /Grok Build desktop gets profiles through Claude Code, from the copy saved when each was installed\. Copy it into a folder it reads\./);
+  assert.doesNotMatch(row()!.textContent!, /Profiles do not reach/);
+});
