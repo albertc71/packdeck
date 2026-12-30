@@ -733,6 +733,15 @@ test("parent-only approval withdrawal refreshes owned legacy Grok copies across 
   }
   assert.equal(failedPostRead, true);
   assert.equal(transientRes.effects.includes(GROK_EFFECT), true, transientRes.effects.join("\n"));
+  assert.ok(
+    transientRes.effects.some((line) => line.includes("could not be verified as the copy of pd-work Packdeck staged")),
+    transientRes.effects.join("\n"),
+  );
+  assert.equal(
+    transientRes.effects.some((line) => line.includes("is not the copy of pd-work Packdeck staged")),
+    false,
+    transientRes.effects.join("\n"),
+  );
   assert.ok(loadState(homes.packdeck).grokPlugins?.[grokDir], "staged custody must stay recorded after transient post-rename read failure");
   const transientRestored = engine.restore();
   assertRestoreSucceeded(transientRestored, "pd-work", "restore after transient post-rename failure");
@@ -755,12 +764,17 @@ test("parent-only approval withdrawal refreshes owned legacy Grok copies across 
       foreignSwapInode = fs.lstatSync(grokDir, { bigint: true }).ino;
     }
   }) as typeof fs.renameSync;
+  let foreignRes: { effects: string[] };
   try {
-    engine.denyPart(hook.id!);
+    foreignRes = engine.denyPart(hook.id!);
   } finally {
     fs.renameSync = origRenameF;
   }
   assert.equal(swappedForeign, true);
+  assert.ok(
+    foreignRes.effects.some((line) => line.includes("is not the copy of pd-work Packdeck staged")),
+    foreignRes.effects.join("\n"),
+  );
   assert.equal(loadState(homes.packdeck).grokPlugins?.[grokDir], undefined);
   engine.restore();
   assert.equal(fs.existsSync(grokDir), true);
@@ -813,11 +827,12 @@ test("parent-only approval withdrawal refreshes owned legacy Grok copies across 
   engine.on("Work");
   writeFile(otherLibNotes, "v2 unpublished edit\n");
   engine.allowPart(hook.id!, hook.hash!);
-  seedBothOwned();
-  if (process.platform !== "win32") {
-    seedLegacyPublishedFile(homes.packdeck, "pd-work", "skills/parent/sub\nline/SKILL.md", runnerHookSkill);
-    seedLegacyGrokFile(homes.packdeck, grokDir, "skills/parent/sub\nline/SKILL.md", runnerHookSkill, true);
-  }
+  // On POSIX, keep child/SKILL.md clean so the line-separator path is the sole unsafe Grok file.
+  const boundaryRel = process.platform !== "win32" ? "skills/parent/sub\nline/SKILL.md" : "skills/parent/child/SKILL.md";
+  const boundaryGrokFile = path.join(grokDir, ...boundaryRel.split("/"));
+  assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
+  seedLegacyPublishedFile(homes.packdeck, "pd-work", boundaryRel, runnerHookSkill);
+  seedLegacyGrokFile(homes.packdeck, grokDir, boundaryRel, runnerHookSkill, true);
   // Find the smallest file limit where antigravityCopy still verifies the whole Grok tree (readPayload charges more).
   let minFiles = 1;
   SOURCE_LIMITS.files = minFiles;
@@ -828,13 +843,11 @@ test("parent-only approval withdrawal refreshes owned legacy Grok copies across 
   assert.ok(grokCustodyOf(homes.packdeck, grokDir).custody !== null);
   const partialAudit = readPayload(folderSource(grokDir));
   assert.ok(partialAudit.unreadable.length > 0, "minFiles must push readPayload past its file limit while wholeCopyHash still fits");
-  assert.equal(partialAudit.declarations.some((item) => item.file === "skills/parent/child/SKILL.md"), false, "readPayload must miss the nested hook at minFiles");
+  assert.equal(partialAudit.declarations.some((item) => item.file === boundaryRel), false, "readPayload must miss the unsafe nested hook at minFiles");
   const boundaryRes = engine.denyPart(hook.id!);
   SOURCE_LIMITS.files = savedFilesLimit;
+  assert.equal(fs.readFileSync(boundaryGrokFile, "utf8"), strippedRunnerSkill);
   assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
-  if (process.platform !== "win32") {
-    assert.equal(fs.readFileSync(path.join(grokDir, "skills", "parent", "sub\nline", "SKILL.md"), "utf8"), strippedRunnerSkill);
-  }
   assert.equal(boundaryRes.effects.includes(GROK_EFFECT), true, boundaryRes.effects.join("\n"));
   assert.equal(fs.readFileSync(otherGrokNotes, "utf8"), "v1 notes\n");
   for (let i = 0; i < 10; i += 1) fs.rmSync(path.join(libParentDir, `h${i}.txt`), { force: true });

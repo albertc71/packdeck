@@ -5789,7 +5789,11 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
         if (installed !== null) recordGrok(state, key, null);
         if (asideReplaced) changes.notices.push(`Packdeck left the earlier copy at ${aside}`);
       }
-      throw new PackdeckError(`the folder at ${dest} is not the copy of ${slug} Packdeck staged`);
+      throw new PackdeckError(
+        installed === null
+          ? `the folder at ${dest} could not be verified as the copy of ${slug} Packdeck staged`
+          : `the folder at ${dest} is not the copy of ${slug} Packdeck staged`,
+      );
     }
     changes.changed = true;
     if (asideReplaced) {
