@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Finding } from "./checks.ts";
 import { assertCommandsStopped } from "./command-records.ts";
-import { couldNotOpen, isLeftOut, leftOutAt } from "./closed-folders.ts";
+import { couldNotOpen, currentLeftOut, isLeftOut, leftOutAt } from "./closed-folders.ts";
 import { credentialIn } from "./draft-requests.ts";
 import { agentRegistry, manifestPlugin, storedAgent } from "./agent-plugins.ts";
 import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-logo.ts";
@@ -521,8 +521,13 @@ function inspectChangeSet(
       const profile = name === null ? undefined : world.profiles.get(name);
       if (!profile) return refuse(n, `no profile ${op.profile}; add it earlier in this set`);
       const pack = packIdOf(op.pack);
-      if (pack === null || !world.packs.has(pack)) return refuse(n, `no pack ${op.pack}; add it earlier in this set`);
       const what = `${op.pack}${op.skill ? `/${op.skill}` : ""}`;
+      if (pack === null || !world.packs.has(pack)) {
+        const root = pack?.startsWith("installed:") ? registry().homes.skillRoots.find((item) => `installed:${item.id}` === pack) : undefined;
+        const folder = root ? leftOutAt(root.path) : undefined;
+        if (folder) return refuse(n, op.op === "add-member" ? `${op.profile} cannot take ${what}: ${couldNotOpen(folder)}` : couldNotOpen(folder));
+        return refuse(n, `no pack ${op.pack}; add it earlier in this set`);
+      }
       affectedProfiles.add(profile.name);
       affectedPacks.add(pack);
       if (op.op === "add-member") {
@@ -796,9 +801,15 @@ function inspectChangeSet(
     const active = library.profileClashes(finalProfiles, [...world.packs.values()]);
     clashes = switchClashes(finalProfiles, enabled, active, []);
   }
+  const writtenHomes = written?.homes;
+  const shownHomes = writtenHomes
+    ? Object.fromEntries(HARNESSES.flatMap((spec) => (spec.settings && writtenHomes[spec.settings.home] ? [[spec.id, writtenHomes[spec.settings.home]!]] : [])))
+    : undefined;
+  const shownPacks = Object.fromEntries(library.packs.filter((pack) => pack.origin === "installed").map((pack) => [pack.id, pack.source]));
   const bound: Bound = {
     operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []),
     withdrawals, drafts: [...drafts].map(([id, stamp]) => ({ id, stamp })), restores: [...restores.values()], profiles, packs, kept, outcome, clashes: clashes ?? [],
+    leftOut: currentLeftOut(), ...(shownHomes ? { shownHomes } : {}), shownPacks,
   };
   return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, ...(clashes ? { clashes } : {}), digest: boundDigest(bound), bound, ...(note ? { note } : {}) };
 }

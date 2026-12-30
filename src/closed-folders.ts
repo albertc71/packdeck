@@ -19,6 +19,13 @@ export interface ClosedFolder {
   recordedAt?: string[];
 }
 
+export interface LeftOutFolder {
+  path: string;
+  // Both path and its resolved target when path is a link, so files recorded through the link match too.
+  places: string[];
+  message: string;
+}
+
 let showing = false;
 let shownEmptied: ClosedFolder[] = [];
 let leftOut: { folder: ClosedFolder; places: string[] }[] = [];
@@ -58,6 +65,12 @@ export function leavingOut<T>(closed: ClosedFolder[], work: () => T, files: Clos
   } finally {
     leftOut = outer;
   }
+}
+
+export function currentLeftOut(): LeftOutFolder[] {
+  const byPath = new Map<string, LeftOutFolder>();
+  for (const { folder, places } of leftOut) if (!byPath.has(folder.path)) byPath.set(folder.path, { path: folder.path, places, message: couldNotOpen(folder) });
+  return [...byPath.values()];
 }
 
 // Packdeck's record names the resolved place of a file, so a folder behind a link is left out under every name it has there.

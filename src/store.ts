@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { insideClosed, isLeftOut, type ClosedFolder } from "./closed-folders.ts";
+import { couldNotOpen, insideClosed, isLeftOut, leftOutAt, type ClosedFolder } from "./closed-folders.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { matchGithubSource, splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
@@ -1809,7 +1809,11 @@ function selectSkills(profile: Profile, packs: PackRecord[], selection: SkillSel
 
 function copiesOf(pack: PackRecord, skillName: string, { within, leaveOut }: SkillSelection = {}, relativePath?: string): SkillRecord[] {
   const named = pack.skills.filter((skill) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath));
-  if (named.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
+  if (named.length === 0) {
+    const folder = pack.origin === "installed" ? leftOutAt(pack.source) : undefined;
+    if (folder) throw new PackdeckError(couldNotOpen(folder));
+    throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
+  }
   if (named.length === 1) return named;
   // An unreadable copy cannot be compared, so a readable one is meant. With none, publishing leaves the first out and names its file.
   const boundary = within?.(pack.id);
