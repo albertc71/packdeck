@@ -329,13 +329,15 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
     return probe.ok;
   }
 
-  let firstSkipped: string | undefined;
+  // The first Grok entry after which a folder may be hidden or cut off.
+  let unsureAfter: string | undefined;
   function directPlugins(folder: string, home: string, outside: string): Map<string, string> {
     const found = new Map<string, string>();
     if (!inside(folder, [home], outside)) return found;
     const boundary = safeRealPath(folder);
     // Apply Grok's precedence before the entry cap so a later copy cannot displace the winner.
-    for (const entry of readPluginDir(folder, record, agent === "grok" ? grokPathOrder : undefined) ?? []) {
+    const entries = readPluginDir(folder, record, agent === "grok" ? grokPathOrder : undefined) ?? [];
+    for (const entry of entries) {
       // Grok includes hidden plugins when deciding which directory wins a name collision.
       if (entry.name.startsWith(".") && agent !== "grok") continue;
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
@@ -348,17 +350,18 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
         if (agent === "grok" && (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP")) continue;
       }
       if (!target || !boundary || !insideRoot(target, [boundary])) {
-        if (agent === "grok") firstSkipped ??= entry.name;
+        if (agent === "grok") unsureAfter ??= entry.name;
         scan.warnings.push(`${label}: skipped plugin symlink outside plugins/: ${entry.name}`);
         continue;
       }
       if (agent === "grok" && entry.isSymbolicLink() && safeLstat(target)?.isDirectory() === false) continue;
       found.set(entry.name, plugin);
     }
+    if (agent === "grok") unsureAfter ??= entries[MAX_DIR_ENTRIES - 1]?.name;
     return found;
   }
 
-  return { hasChild, inside, directPlugins, record, blocked, get firstSkipped() { return firstSkipped; } };
+  return { hasChild, inside, directPlugins, record, blocked, get unsureAfter() { return unsureAfter; } };
 }
 
 function createUnopenedTracker(installPath: string, realRoot: string) {
@@ -935,6 +938,7 @@ function inspectPluginDirectory(
     preloadedManifest?: ManifestReading;
     initialUnopened?: Array<{ folder: string; error: NodeJS.ErrnoException }>;
     modsFor?: string;
+    stateOnly?: boolean;
   } = {},
 ): { mods?: NativeMod[]; manifest: Record<string, unknown> | null; parts: NativePluginParts; unopenedFolders: NativePluginUnopenedFolder[]; realRoot?: string; manifestStatus?: ManifestStatus; grokConvention?: string | null } {
   const unseen = (problem: string) => (options.modsFor === undefined ? {} : { mods: [unseenCopy(options.modsFor, installPath, problem)] });
@@ -984,7 +988,7 @@ function inspectPluginDirectory(
   const declared = mods.filter((mod) => !mod.unknown).length;
   const grokConvention = agent === "grok" && !manifest && status === "checked"
     ? grokConventionName(realRoot, path.basename(installPath)) : null;
-  const parts = inspectPluginParts(installPath, realRoot, agent, reading, warnings, tracker, declared, grokConvention);
+  const parts = options.stateOnly ? EMPTY_PARTS() : inspectPluginParts(installPath, realRoot, agent, reading, warnings, tracker, declared, grokConvention);
 
   const finalized = tracker.finalize();
   for (const item of finalized) warnings.push(item.warning);
@@ -1874,7 +1878,7 @@ function grokClaudeSettings({ userHome, claude }: ReturnType<typeof resolveHarne
   const original = path.join(userHome, ".claude");
   const shared = path.relative(claude, original) === "";
   const label = shared ? "settings.json" : "~/.claude/settings.json";
-  const bytes = safeReadBytes(path.join(original, "settings.json"), userHome, MAX_JSON_BYTES, warnings, label, "agent-settings");
+  const bytes = safeReadBytes(path.join(original, "settings.json"), [original, userHome], MAX_JSON_BYTES, warnings, label, "agent-settings");
   if (!bytes) {
     for (const warning of warnings) {
       const message = `${shared ? AGENT_LABELS.claude : AGENT_LABELS.grok}: ${warning}`;
@@ -1894,7 +1898,7 @@ function grokClaudeSettings({ userHome, claude }: ReturnType<typeof resolveHarne
   return settings;
 }
 
-function grokSelectors(value: unknown) {
+export function grokSelectors(value: unknown) {
   const entries = new Set<string>();
   let dynamic = false;
   // Grok reads just the strings in each array. Its terminal environment is private and can differ from ours.
@@ -1946,26 +1950,31 @@ function grokPluginSettings(homes: ReturnType<typeof resolveHarnessHomes>, scan:
     }
     return enabled.dynamic ? ["unknown", variable] : ["off", "Off by default. Not listed in config.toml [plugins].enabled"];
   }
-  return { status, disabled: disabled.entries, remaining: new Set([...disabled.entries, ...enabled.entries]) };
+  return { status, unread, disabled: disabled.entries, remaining: new Set([...disabled.entries, ...enabled.entries]) };
 }
 
 function scanGrokPlugins(
   homes: ReturnType<typeof resolveHarnessHomes>,
   state: StateFile,
   scan: PluginDiscovery,
-): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
+  stateOnly = false,
+) {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
   const grokHome = homes.grok;
+  const roots = new Map<string, NativePluginState>();
+  // Grok loads a folder through the first path that reaches it, so a link beside it can be the one in use.
+  const stateOf = (folder: string) => roots.get(safeRealPath(folder) ?? "");
   const folders = discoveryFolders("grok", grokHome, scan);
-  if (!folders) return results;
-  const { status, disabled, remaining } = grokPluginSettings(homes, scan);
+  if (!folders) return { plugins: results, stateOf, canSupply: () => false };
+  const { status, unread, disabled, remaining } = grokPluginSettings(homes, scan);
   const ownedGrok = new Set(Object.keys(state.grokPlugins ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(grokHome, "plugins");
   const folderMap = folders.directPlugins(pluginsDir, grokHome, "skipped plugins symlink outside GROK_HOME");
 
-  const roots = new Set<string>();
-  const names = new Set<string>();
-  let unknownEarlierCopy = false;
+  const names = new Map<string, string>();
+  const isBefore = (earlier: string | undefined, pluginId: string) => earlier !== undefined && grokPathOrder(earlier, pluginId) < 0;
+  // The empty name comes before every folder.
+  let unsureAfter = unread || folders.blocked.has(pluginsDir) ? "" : folders.unsureAfter;
   for (const pluginId of new Set([...folderMap.keys(), ...remaining])) {
     const folder = folderMap.get(pluginId) ?? null;
     if (!folder && !remaining.has(pluginId)) continue;
@@ -1977,12 +1986,12 @@ function scanGrokPlugins(
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Could not check the plugin folder";
     if (folder) {
-      const inspected = inspectPluginDirectory("grok", folder, warnings);
+      const inspected = inspectPluginDirectory("grok", folder, warnings, { stateOnly });
       ({ manifest, parts, unopenedFolders } = inspected);
       // collect_plugin reserves the canonical path before validating the manifest or resolving name conflicts.
       const root = inspected.realRoot;
       const duplicate = root && roots.has(root);
-      if (root) roots.add(root);
+      if (root && !duplicate) roots.set(root, "off");
       const convention = inspected.grokConvention;
       const uncertain = !root || inspected.manifestStatus === "unknown" || convention === undefined;
       if (pluginId.startsWith(".") && !manifest && !convention && !uncertain && !warnings.length) continue;
@@ -1995,7 +2004,7 @@ function scanGrokPlugins(
         stateKind = "off";
         stateDetail = "Grok Build uses an earlier path to this folder";
       } else if (uncertain || !id) {
-        unknownEarlierCopy = true;
+        if (!isBefore(unsureAfter, pluginId)) unsureAfter = pluginId;
         stateDetail = "Could not verify the plugin manifest or folder";
       } else if (manifest ? !validGrokManifest(manifest) : !convention) {
         stateKind = "off";
@@ -2004,13 +2013,14 @@ function scanGrokPlugins(
         stateKind = "off";
         stateDetail = "Grok Build uses an earlier copy of this plugin";
       } else {
-        names.add(name);
+        names.set(name, pluginId);
         [stateKind, stateDetail] = status(name, id);
-        if (stateKind === "on" && (unknownEarlierCopy || (folders.firstSkipped && grokPathOrder(folders.firstSkipped, pluginId) < 0))) {
+        if (stateKind === "on" && isBefore(unsureAfter, pluginId)) {
           stateKind = "unknown";
           stateDetail = "Could not check whether an earlier folder supplies this plugin";
         }
       }
+      if (root && !duplicate) roots.set(root, stateKind);
     } else {
       if (!folders.blocked.has(pluginsDir)) {
         stateDetail = "No matching plugin in $GROK_HOME/plugins";
@@ -2048,7 +2058,14 @@ function scanGrokPlugins(
     });
   }
 
-  return results;
+  // Whether a folder with this name would give Grok its plugin, with no earlier folder that has the name or might.
+  const canSupply = (name: string) => !isBefore(names.get(name), name) && !isBefore(unsureAfter, name);
+  return { plugins: results, stateOf, canSupply };
+}
+
+// Which of its user plugins Grok Build uses. Every read of the commands asks, so it does not list what each contains.
+export function grokPlugins(homes: Homes) {
+  return scanGrokPlugins(resolveHarnessHomes(homes), { version: 1, files: {}, takeovers: [] }, { warnings: [] }, true);
 }
 
 // Never runs agy; reads only plugin metadata files in the Antigravity config folder.
@@ -2186,7 +2203,7 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
   const rawPlugins = [
     ...scanClaudePlugins(resolved.claude, resolved.userHome, discovery),
     ...scanCodexPlugins(resolved.codex, resolved.userHome, state, discovery),
-    ...scanGrokPlugins(resolved, state, discovery),
+    ...scanGrokPlugins(resolved, state, discovery).plugins,
     ...scanAntigravityPlugins(resolved.gemini, resolved.userHome, state, discovery),
   ];
 

@@ -1246,10 +1246,12 @@ test("round-5: command conflict read/toggle consistency, live-only duplicate ove
     assert.deepEqual(engine.commands().find((c) => c.id === "library:emit-check:.:commands/same-out.md")!.activeInProfiles, ["EmitProf"]);
     writeFile(path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("EmitProf"), "commands", "same-out.md"), "different content\n");
     const afterCmdCorrupt = engine.commands().find((c) => c.id === "library:emit-check:.:commands/same-out.md")!;
-    assert.deepEqual(afterCmdCorrupt.activeHarnesses, ["codex", "antigravity"], "corrupting Claude command keeps derived skill active for Codex/Antigravity only");
+    assert.deepEqual(afterCmdCorrupt.activeHarnesses, ["codex", "grok"], "the Codex skill and separate Grok publication survive a changed Claude command");
     const emitSkillPath = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("EmitProf"), "command-skills", "same-out", "SKILL.md");
     if (fs.existsSync(emitSkillPath)) fs.unlinkSync(emitSkillPath);
-    assert.equal(engine.commands().find((c) => c.id === "library:emit-check:.:commands/same-out.md")!.activeInProfiles, undefined);
+    assert.deepEqual(engine.commands().find((c) => c.id === afterCmdCorrupt.id)!.activeHarnesses, ["grok"]);
+    fs.unlinkSync(path.join(homes.grok, "plugins", pluginSlug("EmitProf"), "commands", "same-out.md"));
+    assert.equal(engine.commands().find((c) => c.id === afterCmdCorrupt.id)!.activeInProfiles, undefined);
 
     // CLI colon-containing MCP name resolves as a name when no exact ID matches.
     const packRoot = path.join(homes.packdeck, "library", "colon-pack");
@@ -1489,7 +1491,7 @@ test("round-7: exact stash source path, JSON delta property key, invalid TOML sc
     if (fs.existsSync(skillCopy)) fs.unlinkSync(skillCopy);
     const indRec = engine.commands().find((c) => c.id === "library:ind-cmd:.:commands/only-cl.md")!;
     assert.deepEqual(indRec.activeInProfiles, ["IndProf"], "Claude command stays active when derived skill is removed");
-    assert.deepEqual(indRec.activeHarnesses, ["claude"], "Codex must not be marked live when derived skill is missing");
+    assert.deepEqual(indRec.activeHarnesses, ["claude", "grok"], "Codex must not be marked live when derived skill is missing");
     assert.equal(indRec.duplicateStatus.status, "unique", "a retired Codex prompt must not appear as a duplicate");
 
     // 6. Malformed .packdeck-commands.json (bad skillFile traversal) must not crash scanCommands.
@@ -1621,19 +1623,25 @@ test("round-8: aliased home stash restore, JSONC comments beside separator and m
     const absentRec = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
     assert.match(absentRec.states[0].detail ?? "", /Publication status unverified/i);
 
-    // 3c. Malformed row beside a valid row preserves the valid copy AND keeps the warning visible.
+    // Editing the marketplace record invalidates even its plausible row. Only the independent Grok copy survives.
     const emittedCmdFile = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("PubWarn"), "commands", "pub-warn.md");
     const emittedBytes = fs.readFileSync(emittedCmdFile);
     const emittedSha = crypto.createHash("sha256").update(emittedBytes).digest("hex");
-    writeFile(recPath, JSON.stringify({
-      commands: [
-        { id: "claude:command:pub-warn.md", file: "commands/pub-warn.md", sha256: emittedSha },
-        { id: "broken-row", file: "../escape", sha256: "not-a-sha" },
-      ],
-    }));
+    const plausible = { id: "claude:command:pub-warn.md", file: "commands/pub-warn.md", sha256: emittedSha };
+    writeFile(recPath, JSON.stringify({ commands: [plausible] }));
+    assert.deepEqual(engine.commands().find((c) => c.id === plausible.id)!.activeHarnesses, ["grok"]);
+    writeFile(recPath, JSON.stringify({ commands: [plausible, { id: "broken-row", file: "../escape", sha256: "not-a-sha" }] }));
     const mixedRec = engine.commands().find((c) => c.id === "claude:command:pub-warn.md")!;
     assert.deepEqual(mixedRec.activeInProfiles, ["PubWarn"]);
+    assert.deepEqual(mixedRec.activeHarnesses, ["grok"]);
     assert.match(mixedRec.states[0].detail ?? "", /Publication status unverified/i);
+    const grokCopy = path.join(homes.grok, "plugins", pluginSlug("PubWarn"));
+    fs.renameSync(grokCopy, `${grokCopy}.aside`);
+    const noCopy = engine.commands().find((c) => c.id === mixedRec.id)!;
+    assert.equal(noCopy.activeInProfiles, undefined);
+    assert.equal(noCopy.activeHarnesses, undefined);
+    assert.match(noCopy.states[0].detail ?? "", /Publication status unverified/i);
+    fs.renameSync(`${grokCopy}.aside`, grokCopy);
 
     // 4. Linked parent folder after quarantine marks backup read-only with unverified route (never offers On),
     // and keeps the publication warning alongside the route warning.
@@ -1762,6 +1770,8 @@ test("round-10: moved-and-aliased stash location refusal, JSON stash enabled fla
     engine.on("LibPub");
     const libRecPath = path.join(homes.packdeck, "generated", "marketplace", "plugins", pluginSlug("LibPub"), ".packdeck-commands.json");
     fs.unlinkSync(libRecPath);
+    assert.deepEqual(engine.commands().find((c) => c.id === libCmd.id)!.activeHarnesses, ["grok"]);
+    fs.unlinkSync(path.join(homes.grok, "plugins", pluginSlug("LibPub"), ".packdeck-commands.json"));
     const libScan = engine.commands().find((c) => c.id === libCmd.id)!;
     assert.equal(libScan.activeInProfiles, undefined);
     assert.ok(libScan.states.every((s) => /Publication status unverified/i.test(s.detail ?? "")));
