@@ -2219,22 +2219,25 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     leaveOut(what, pack.id, `Packdeck could not find or open ${them} in ${folder}. The first switch after Packdeck finds ${them} there again adds ${them} back`)));
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
+  const outputBase = dry ? null : resolvedPlace(output);
+  const targetRoot = dry ? output : (outputBase ?? output);
+  const targetDirectory = path.join(targetRoot, "generated", "marketplace", "plugins", name);
+  const checkOutput = () => {
+    if (!dry && (outputBase === null || resolvedPlace(output) !== outputBase)) {
+      throw new PackdeckError(`${directory} is reached through a link or moved while Packdeck was writing it`);
+    }
+  };
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
   // leaves the earlier plugin as it was.
-  let staging = `${directory}.next`;
+  let staging = `${targetDirectory}.next`;
   // A set never clears an earlier write's folder at that name: its recovery compares the whole generated folder.
   let stagingMade = false;
-  const pluginsSegments = ["generated", "marketplace", "plugins"] as const;
-  const dirSegments = [...pluginsSegments, name] as const;
-  const stagingSegments = [...pluginsSegments, `${name}.next`] as const;
-  let plainCheck: ((place: string) => void) | null = null;
-  let realDirectory = directory;
-  let realStaging = staging;
+  const plainCheck = dry || pluginWriteActive() ? null : plainUnder(targetRoot);
   const checkPlainDirectory = () => {
-    plainCheck?.(realDirectory);
+    plainCheck?.(targetDirectory);
   };
   const checkPlainStaging = () => {
-    plainCheck?.(realStaging);
+    plainCheck?.(staging);
   };
   // What the writer wrote, for Packdeck's record of what it published: each file's digest and length, every folder those
   // files and the skills folder sit in, and each file as the handle its create returned shows it, so a later Restore
@@ -2251,17 +2254,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   };
   try {
     if (!dry) {
-      if (!pluginWriteActive()) {
-        const { base, check } = plainHome(output, directory);
-        plainCheck = check;
-        realDirectory = path.join(base, ...dirSegments);
-        realStaging = path.join(base, ...stagingSegments);
+      checkOutput();
+      if (plainCheck === null) ensurePluginDirectory(path.dirname(targetDirectory));
+      else {
         checkPlainDirectory();
-        ensurePlainDirectory(base, check, pluginsSegments);
+        ensurePlainDirectory(targetRoot, plainCheck, ["generated", "marketplace", "plugins"]);
         checkPlainStaging();
-        removeTree(realStaging, true);
-      } else {
-        ensurePluginDirectory(path.dirname(directory));
+        removeTree(staging, true);
       }
     }
     const entries: PluginEntry[] = [];
@@ -2278,7 +2277,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const put = (entry: PluginEntry) => {
       if ("from" in entry && entry.unread.has(entry.from)) return;
       checkPlainStaging();
-      const target = path.join(realStaging, ...entry.name.split("/"));
+      const target = path.join(staging, ...entry.name.split("/"));
       fs.mkdirSync(path.dirname(target), { recursive: true });
       if ("from" in entry) {
         // The record holds the file's true digest and length; the copy audit's own limit only shapes what is kept.
@@ -2292,7 +2291,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           // A read can fail part way, and Restore refuses a plugin that holds a file or folder its record does not list.
           checkPlainStaging();
           fs.rmSync(target, { force: true });
-          for (let dir = path.posix.dirname(entry.name); dir !== "." && !staged.dirs.has(dir); dir = path.posix.dirname(dir)) fs.rmdirSync(path.join(realStaging, dir));
+          for (let dir = path.posix.dirname(entry.name); dir !== "." && !staged.dirs.has(dir); dir = path.posix.dirname(dir)) fs.rmdirSync(path.join(staging, dir));
           return;
         }
         recordStaged(staged, entry.name, exact);
@@ -2948,41 +2947,42 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       return notices;
     }
     const leftOut = [...omissions.values()];
-    if (keepUnchanged && alreadyPublished(output, name, entries, leftOut, (hash) => Buffer.from(codexManifest(hash)))) {
+    if (keepUnchanged && outputBase !== null && alreadyPublished(output, outputBase, name, entries, leftOut, (hash) => Buffer.from(codexManifest(hash)))) {
       leaveOutUnreadFiles();
       return notices;
     }
-    const outputBase = resolvedPlace(output);
-    if (pluginWriteActive()) realStaging = staging = fs.mkdtempSync(path.join(output, ".publish-"));
+    checkOutput();
+    if (pluginWriteActive()) staging = fs.mkdtempSync(path.join(targetRoot, ".publish-"));
     else {
       checkPlainStaging();
-      fs.mkdirSync(realStaging);
+      fs.mkdirSync(staging);
     }
     stagingMade = true;
     checkPlainStaging();
-    held = holdFolder(realStaging, fs.lstatSync(realStaging, { bigint: true }))?.handle ?? null;
-    fs.mkdirSync(path.join(realStaging, "skills"));
+    held = holdFolder(staging, fs.lstatSync(staging, { bigint: true }))?.handle ?? null;
+    fs.mkdirSync(path.join(staging, "skills"));
     for (const entry of entries) put(entry);
     leaveOutUnreadFiles();
-    write(CODEX_MANIFEST, codexManifest(contentHash(realStaging)));
+    write(CODEX_MANIFEST, codexManifest(contentHash(staging)));
     put(entries.at(-1)!);
     // A marketplace plugin can gain skills without changing either agent's settings, and one that is off is still installed
     // in Claude Code, so both kinds are compared.
     let previous: Published | null;
-    try { previous = outputBase === null ? null : loadPublished(outputBase, name, plainUnder(outputBase)); }
+    try { previous = loadPublished(targetRoot, name, plainUnder(targetRoot)); }
     catch { previous = null; } // A missing comparison must not block publication or hide its reload step.
     const files = previous?.files;
-    const differs = !files || files.size !== staged.files.size || [...staged.files].some(([file, entry]) => files.get(file)?.find(isWrote)?.sum !== entry.sum) || !sameModes(realStaging, realDirectory, staged.files.keys());
+    const differs = !files || files.size !== staged.files.size || [...staged.files].some(([file, entry]) => files.get(file)?.find(isWrote)?.sum !== entry.sum) || !sameModes(staging, targetDirectory, staged.files.keys());
     const confirmPublish = () => {
+      checkOutput();
       checkPlainDirectory();
       checkPlainStaging();
     };
     confirmPublish();
     if (differs) changedPlugins?.add(name);
     // Before the new files are live, so a stop right after they are leaves every install of them still to be asked for.
-    if (differs && output === home) forgetInstall(home, `${name}@packdeck`);
-    if (!pluginWriteActive()) removeTree(realDirectory, true);
-    replacePluginPath(realDirectory, realStaging, {
+    if (differs && targetRoot === resolvedPlace(home)) forgetInstall(targetRoot, `${name}@packdeck`);
+    if (!pluginWriteActive()) removeTree(targetDirectory, true);
+    replacePluginPath(targetDirectory, staging, {
       ...(replacing === undefined ? {} : { expected: replacing.digest, expectedNode: replacing.node }),
       ...(plainCheck === null ? {} : { confirm: confirmPublish }),
     });
@@ -2993,21 +2993,19 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // folder is kept in the record as the one found there. Without a record, a later Restore leaves this plugin as it is,
     // which is said.
     try {
-      const base = resolvedPlace(output);
-      if (base === null || base !== outputBase) throw new PackdeckError(`${directory} is reached through a link or could not be checked`);
-      const target = path.join(base, "generated", "marketplace", "plugins", name);
-      const check = plainUnder(base);
+      checkOutput();
+      const check = plainUnder(targetRoot);
       if (held === null) throw new PackdeckError(`${directory} could not be held open as it was made`);
       const holds = fs.fstatSync(held, { bigint: true });
       const files = new Map([...staged.files].map(([file, entry]): [string, Wrote[]] => [file, [{ ...entry, made: madeFiles.get(file)! }]]));
       const folders = new Map<string, Made>();
-      checkPublished(target, { instance: null, files, dirs: new Map([...staged.dirs].map((dir): [string, DirAlternative[]] => [dir, [null]])) }, check, new Map(), [], folders);
-      check(target);
-      const there = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
-      const root = folders.get(target);
+      checkPublished(targetDirectory, { instance: null, files, dirs: new Map([...staged.dirs].map((dir): [string, DirAlternative[]] => [dir, [null]])) }, check, new Map(), [], folders);
+      check(targetDirectory);
+      const there = fs.lstatSync(targetDirectory, { bigint: true, throwIfNoEntry: false });
+      const root = folders.get(targetDirectory);
       if (there === undefined || root === undefined || !there.isDirectory() || there.ino === 0n || !isMade(madeOf(holds), there) || !isMade(root, holds)) throw new PackdeckError(`${directory} is not the folder Packdeck made`);
-      const dirs = new Map([...staged.dirs].map((dir): [string, DirAlternative[]] => [dir, [folders.get(path.join(target, ...dir.split("/")))!]]));
-      savePublished(base, name, { files, dirs, leftOut }, { held }, check);
+      const dirs = new Map([...staged.dirs].map((dir): [string, DirAlternative[]] => [dir, [folders.get(path.join(targetDirectory, ...dir.split("/")))!]]));
+      savePublished(targetRoot, name, { files, dirs, leftOut }, { held }, check);
     } catch (error) {
       if (pluginWriteActive()) throw error;
       notices.push(`Packdeck's generated plugin ${name}: Packdeck could not keep its record of what it published there (${errorMessage(error)}), so a later Restore will leave this plugin as it is`);
@@ -3020,7 +3018,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (stagingMade) {
       try {
         checkPlainStaging();
-        removeTree(realStaging, true);
+        removeTree(staging, true);
       } catch (failed) {
         cleanup = `its staging folder could not be cleaned: ${errorMessage(failed)}`;
       }
@@ -3058,10 +3056,8 @@ type PluginEntry = { name: string } & ({ bytes: Buffer; mode: number | null } | 
 // cannot be read is added to its entry's unread and compared as left out, so it does not make every switch write the plugin
 // again. Whatever else is missing, extra, linked or cannot be read answers no, and the write that follows then replaces it
 // or names what is wrong.
-function alreadyPublished(output: string, name: string, entries: readonly PluginEntry[], leftOut: SkillOmission[], codexManifest: (hash: string) => Buffer): boolean {
+function alreadyPublished(output: string, base: string, name: string, entries: readonly PluginEntry[], leftOut: SkillOmission[], codexManifest: (hash: string) => Buffer): boolean {
   try {
-    const base = resolvedPlace(output);
-    if (base === null) return false;
     const directory = path.join(base, "generated", "marketplace", "plugins", name);
     const check = plainUnder(base);
     const record = loadPublished(base, name, check);
@@ -4288,21 +4284,24 @@ export function pluginOutput(home: string, options: ApplyOptions, file: string):
   return !("refusal" in grok) && path.dirname(place) === grok.folder;
 }
 
-// Maps a path spelled beneath root onto root's resolved directory, without following any link below root.
-function resolvedUnder(root: string, place: string): { base: string; place: string } | null {
-  const base = resolvedPlace(root);
-  if (base === null) return null;
+// Maps a path spelled beneath root onto base (root's resolved directory), without following any link below root.
+function underResolved(root: string, base: string, place: string): string | null {
   const fullRoot = path.resolve(root);
   const fullPlace = path.resolve(place);
-  if (fullPlace === fullRoot) return { base, place: base };
+  if (fullPlace === fullRoot) return base;
   const sep = fullRoot.endsWith(path.sep) ? fullRoot : fullRoot + path.sep;
   if (!fullPlace.startsWith(sep)) return null;
-  return { base, place: path.join(base, fullPlace.slice(sep.length)) };
+  return path.join(base, fullPlace.slice(sep.length));
 }
 
 function savedAsWritten(home: string, saved: string, slug: string, folder: string): boolean {
-  const mapped = resolvedUnder(saved, folder);
-  return mapped !== null && publishedAsWritten(home, slug, mapped.place, plainUnder(mapped.base), mapped.base) && resolvedPlace(saved) === mapped.base;
+  const homeBase = resolvedPlace(home);
+  if (homeBase === null) return false;
+  const savedPath = underResolved(home, homeBase, saved) ?? underResolved(homeBase, homeBase, saved);
+  if (savedPath === null) return false;
+  const folderPath = underResolved(saved, savedPath, folder);
+  if (folderPath === null) return false;
+  return publishedAsWritten(homeBase, slug, folderPath, plainUnder(homeBase), savedPath) && resolvedPlace(home) === homeBase;
 }
 
 // Whether a plugin folder in a saved copy of the generated folder is one Packdeck published: the very folder its record in that
@@ -4345,7 +4344,9 @@ export function savedPluginUnsafe(home: string, saved: string, slug: string, fol
 // with the contents the record lists, and a Grok Build folder is copied only from a generated plugin that pass positively
 // built or verified, with the contents it saw; anything else is left as it is and named in what it returns.
 export function refreshAfterWithdrawal(home: string, options: ApplyOptions, withheld: string[] = []): string[] {
-  const plugins = path.join(home, "generated", "marketplace", "plugins");
+  const homeBase = resolvedPlace(home);
+  if (homeBase === null) return [`Packdeck left its generated plugins as they are: ${home} is reached through a link or could not be checked`];
+  const plugins = path.join(homeBase, "generated", "marketplace", "plugins");
   const profiles = loadProfiles(home);
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
@@ -4356,20 +4357,21 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
   const dedupePlan = buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokMode);
   const grokOverrides = new Map<string, GrokPluginOverrides>();
   for (const file of withheld) {
-    if (path.dirname(path.resolve(file)) !== plugins) continue;
+    const mapped = underResolved(home, homeBase, file) ?? underResolved(homeBase, homeBase, file);
+    if (mapped === null || path.dirname(mapped) !== plugins) continue;
     // The slot was emptied by recovery; whatever is there now is not Packdeck's to replace.
-    if (fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined) {
+    if (fs.lstatSync(mapped, { throwIfNoEntry: false }) !== undefined) {
       left.push(`Packdeck left ${file} as it is: something else is there now`);
       continue;
     }
-    const slug = path.basename(file);
+    const slug = path.basename(mapped);
     const profile = profiles.find((item) => pluginSlug(item.name) === slug);
     const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan.bySlug.get(slug), inventory);
     if (unknown !== undefined) left.push(`Packdeck left ${file} out: ${unknown}, and the next switch writes it again`);
-    else if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupe, grokOverrides, options.homes, options.allowRoots);
+    else if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, homeBase, { digest: "-", node: null }, switches, undefined, dedupe, grokOverrides, options.homes, options.allowRoots);
   }
   const verified = new Map<string, string>();
-  left.push(...refreshUndoPlugins(home, home, true, verified, options.homes, grokOverrides).filter((effect) => effect.startsWith("Packdeck left ")));
+  left.push(...refreshUndoPlugins(home, homeBase, true, verified, options.homes, grokOverrides).filter((effect) => effect.startsWith("Packdeck left ")));
   if (!isFolder(options.homes.grok)) return left;
   const state = loadState(home);
   const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
@@ -4516,10 +4518,10 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     }
     if (!profile) {
       replacePluginPath(folder, undefined, seen === undefined ? {} : { expected: seen.digest, expectedNode: seen.node });
-      replacePluginPath(publishedRecord(output, slot.name));
+      replacePluginPath(publishedRecord(base, slot.name));
       effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
     } else {
-      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output, seen, switches, undefined, dedupe, grokOverridesOut, homes));
+      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, base, seen, switches, undefined, dedupe, grokOverridesOut, homes));
       verify(true);
     }
   }

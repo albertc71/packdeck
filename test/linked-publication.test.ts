@@ -2,17 +2,21 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { rememberInstall } from "../src/agent-installs.ts";
 import {
   activeCopies,
   profileOmissions,
   publishedPluginReader,
+  refreshAfterWithdrawal,
   refreshUndoPlugins,
   savedPluginPublished,
   savedPluginUnsafe,
+  writeProfilePlugins,
 } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { COMMANDS_RECORD } from "../src/plugin-parts.ts";
+import { withPluginWrites } from "../src/plugin-writes.ts";
 import { loadProfiles } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -147,6 +151,89 @@ test("saved plugin checks and undo refresh work through a linked Packdeck home a
   assert.equal(savedPluginUnsafe(dangling, danglingSaved, "pd-notes", danglingFolder), true);
   assert.equal(profileOmissions(dangling, loadProfiles(homes.packdeck)[0], new Set(["claude"])).length, 0);
   assert.ok(refreshUndoPlugins(dangling, dangling, true, new Map(), homes)[0]?.includes("Packdeck left"));
+});
+
+test("a publication refuses a Packdeck home link retargeted after staging without mutating the second home", (t) => {
+  const { root, homes, target } = setup(t, "linked home");
+  const other = path.join(root, "other-packdeck");
+  const sentinel = path.join(other, "generated", "marketplace", "plugins", "pd-notes", "commands", "sentinel.md");
+  fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+  fs.writeFileSync(sentinel, "sentinel\n");
+
+  const realMkdir = fs.mkdirSync;
+  let switched = false;
+  const mock = t.mock.method(fs, "mkdirSync", ((file: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
+    const made = realMkdir(file, options);
+    if (!switched && String(file).endsWith(path.join("marketplace", "plugins", "pd-notes.next"))) {
+      switched = true;
+      fs.unlinkSync(homes.packdeck);
+      fs.symlinkSync(other, homes.packdeck, "junction");
+    }
+    return made;
+  }) as typeof fs.mkdirSync);
+
+  assert.throws(
+    () => writeProfilePlugins(homes.packdeck, []),
+    /moved while Packdeck was writing it/,
+  );
+  mock.mock.restore();
+  assert.equal(switched, true);
+  assert.equal(fs.readFileSync(sentinel, "utf8"), "sentinel\n");
+  assert.equal(fs.existsSync(path.join(other, "generated", "published", "pd-notes.json")), false);
+  assert.ok(fs.existsSync(path.join(target, "generated", "published", "pd-notes.json")));
+});
+
+test("saved plugin checks reject a redirected generated folder under a linked Packdeck home", (t) => {
+  const { root, homes, target } = setup(t, "linked home");
+  const saved = path.join(homes.packdeck, "generated");
+  const savedFolder = path.join(saved, "marketplace", "plugins", "pd-notes");
+  assert.equal(savedPluginPublished(homes.packdeck, saved, "pd-notes", savedFolder), true);
+  assert.equal(savedPluginUnsafe(homes.packdeck, saved, "pd-notes", savedFolder), false);
+
+  const realGenerated = path.join(target, "generated");
+  const movedGenerated = path.join(root, "moved-generated");
+  fs.renameSync(realGenerated, movedGenerated);
+  fs.symlinkSync(movedGenerated, realGenerated, "junction");
+  assert.equal(savedPluginPublished(homes.packdeck, saved, "pd-notes", savedFolder), false);
+
+  fs.writeFileSync(path.join(movedGenerated, "marketplace", "plugins", "pd-notes", ".mcp.json"), '{"mcpServers":{"x":{"command":"echo"}}}\n');
+  assert.equal(savedPluginUnsafe(homes.packdeck, saved, "pd-notes", savedFolder), true);
+});
+
+test("recovery writes and refreshAfterWithdrawal use the resolved base under a linked Packdeck home", (t) => {
+  const { root, homes, target, engine, folder, record, packId } = setup(t, "linked home");
+  const claudeSettings = path.join(homes.claude, "settings.json");
+  const installsFile = path.join(target, "agent-installs.json");
+  rememberInstall(homes.packdeck, claudeSettings, "pd-notes@packdeck");
+  assert.match(fs.readFileSync(installsFile, "utf8"), /pd-notes@packdeck/);
+
+  // Rebuilding a changed plugin during recorded recovery uses the checked resolved base and clears stale installs.
+  fs.writeFileSync(path.join(target, "library", packId, "files", "commands", "draft-notes.md"), `${commandText}\nUpdated.\n`);
+  fs.writeFileSync(path.join(folder, ".mcp.json"), '{"mcpServers":{"x":{"command":"echo"}}}\n');
+  const rebuilt = withPluginWrites(homes.packdeck, () => refreshUndoPlugins(homes.packdeck, homes.packdeck, false, new Map(), homes));
+  assert.ok(rebuilt.some((line) => line.includes("Rebuilt Notes's plugin")), rebuilt.join("\n"));
+  assert.equal(fs.existsSync(path.join(folder, ".mcp.json")), false);
+  assert.doesNotMatch(fs.readFileSync(installsFile, "utf8"), /pd-notes@packdeck/);
+
+  // Recreating a withheld slot under a linked home succeeds inside recorded recovery.
+  fs.rmSync(folder, { recursive: true, force: true });
+  const withheld = withPluginWrites(homes.packdeck, () => refreshAfterWithdrawal(
+    homes.packdeck,
+    { homes, allowRoots: [root], registerWithCli: false },
+    [path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-notes")],
+  ));
+  assert.deepEqual(withheld.filter((line) => line.includes("Packdeck left")), []);
+  assert.ok(fs.lstatSync(path.join(folder, "commands", "draft-notes.md")).isFile());
+  assert.ok(fs.lstatSync(record).isFile());
+
+  // Deleting a profile removes both its folder and its publishing record through the resolved base during recovery.
+  engine.off("Notes");
+  engine.deleteProfile("Notes");
+  fs.writeFileSync(path.join(folder, ".mcp.json"), '{"mcpServers":{"x":{"command":"echo"}}}\n');
+  const removed = withPluginWrites(homes.packdeck, () => refreshUndoPlugins(homes.packdeck, homes.packdeck, false, new Map(), homes));
+  assert.ok(removed.some((line) => line.includes("Left out the saved plugin pd-notes")), removed.join("\n"));
+  assert.equal(fs.existsSync(folder), false);
+  assert.equal(fs.existsSync(record), false);
 });
 
 test("profileOmissions and unreadable switches read the record under a linked Packdeck home", (t) => {

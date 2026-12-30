@@ -205,7 +205,6 @@ test("a home reached through a link keeps its record, skips unchanged installs, 
   assert.ok(fs.lstatSync(record).isFile());
   assert.deepEqual(unrelated().sent, []);
   assert.equal(turnedOn(), true);
-  // Removing the record forces installs again and writes a fresh record.
   fs.rmSync(record);
   assert.deepEqual(unrelated().sent.sort(), [...CLAUDE, ...CODEX].sort());
   assert.ok(fs.lstatSync(record).isFile());
