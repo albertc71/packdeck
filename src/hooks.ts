@@ -1777,9 +1777,30 @@ function toGrokCompatHooks(
   return { claude: grokCompat.claude.hooks, cursor: grokCompat.cursor.hooks };
 }
 
-function readGrokCompatHooksState(homes: Homes): GrokCompatHooks {
+function readGrokDisabledForRun(homes: Homes, run?: RestoreRun): { names: Set<string>; unreadable?: string } {
+  const disabledFile = path.join(homes.grok, "disabled-hooks");
+  const disabledHeld = run?.dry ? run.held(disabledFile) : undefined;
+  return disabledHeld === undefined
+    ? readGrokDisabledHooksState(homes.grok, homes.userHome)
+    : readGrokDisabledHooksState(homes.grok, homes.userHome, run!.exists(disabledFile) ? disabledHeld : null);
+}
+
+function readGrokCompatHooksState(homes: Homes, run?: RestoreRun): GrokCompatHooks {
   const grokConfig = path.join(homes.grok, "config.toml");
   const warnings: DedupeWarning[] = [];
+  if (run?.dry) {
+    const held = run.held(grokConfig);
+    if (held !== undefined) {
+      if (!run.exists(grokConfig)) return { claude: true, cursor: true };
+      try {
+        return toGrokCompatHooks(grokConfig, readGrokCompatState(grokConfig, warnings, homes.userHome, () => held), warnings);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return { claude: true, cursor: true, unreadable: `${grokConfig} could not be read (${detail})` };
+      }
+    }
+  }
+  if (isLeftOut(grokConfig)) return { claude: true, cursor: true };
   try {
     const lstat = fs.lstatSync(grokConfig, { throwIfNoEntry: false });
     if (!lstat) return { claude: true, cursor: true };
@@ -2124,6 +2145,7 @@ function discoverGrokReaders(
     [path.join(homes.grok, "config.toml"), "user:"],
     [path.join(homes.grok, "requirements.toml"), "requirements/user:"],
   ] as const) {
+    if (isLeftOut(file)) continue;
     const res = resolve(file);
     if (res.status === "ok") toml.push({ kind: "toml", realPath: res.realPath, prefix });
     else if (res.status === "unreadable") tomlErrors.push({ file, prefixFilter: prefix, message: res.error });
@@ -2133,7 +2155,7 @@ function discoverGrokReaders(
   const jsonErrors: GrokReaderError[] = [];
   const grokHooksPath = path.join(homes.grok, "hooks");
   const grokJsonNamesSet = new Set<string>();
-  const grokHooksDir = resolve(grokHooksPath);
+  const grokHooksDir: GrokPathResult = isLeftOut(grokHooksPath) ? { status: "missing" } : resolve(grokHooksPath);
   if (grokHooksDir.status === "unreadable") {
     jsonErrors.push({ file: grokHooksPath, prefixFilter: "global/", message: grokHooksDir.error });
   } else if (grokHooksDir.status === "ok") {
@@ -2174,6 +2196,7 @@ function discoverGrokReaders(
 
   const seenRealPaths = new Set<string>();
   for (const candidate of candidates) {
+    if (isLeftOut(candidate.file)) continue;
     const prefix = `global/${candidate.stem}:`;
     const res = resolve(candidate.file);
     if (res.status === "missing") continue;
@@ -2723,6 +2746,7 @@ function assertRestoreDoesNotRedirectOtherReaders(
     preflightOffOccurrences?: ReadonlySet<string>;
     preWriteTexts?: ReadonlyMap<string, string | null>;
     action?: "restoring" | "removing";
+    run?: RestoreRun;
   },
 ): void {
   const action = opts?.action ?? "restoring";
@@ -2738,7 +2762,7 @@ function assertRestoreDoesNotRedirectOtherReaders(
     createdRealPaths.add(res.status === "ok" ? res.realPath : path.resolve(place));
   }
   let loadedDisabled: { names: Set<string>; unreadable?: string } | undefined;
-  const getDisabled = () => (loadedDisabled ??= readGrokDisabledHooksState(homes.grok, homes.userHome));
+  const getDisabled = () => (loadedDisabled ??= readGrokDisabledForRun(homes, opts?.run));
 
   const tableCount = Math.min(beforeStates.tables.length, afterStates.tables.length);
   for (let k = 0; k < tableCount; k += 1) {
@@ -2952,10 +2976,11 @@ function captureGrokGuardSnapshot(
   sourceFile: string,
   trackedLines: readonly string[] = [],
   createdPlacesOrPlan?: ReadonlySet<string> | GrokBatchPlan,
+  run?: RestoreRun,
 ): GrokGuardSnapshot | undefined {
   if (!homes) return undefined;
   const isPlan = createdPlacesOrPlan !== undefined && "plannedStates" in createdPlacesOrPlan;
-  const compatHooks = isPlan ? createdPlacesOrPlan.compatHooks : readGrokCompatHooksState(homes);
+  const compatHooks = isPlan ? createdPlacesOrPlan.compatHooks : readGrokCompatHooksState(homes, run);
   const createdPlaces = isPlan ? createdPlacesOrPlan.createdPlaces : createdPlacesOrPlan;
   const disabledFile = path.join(homes.grok, "disabled-hooks");
   let beforeStates: GrokReaderStates | undefined = isPlan ? createdPlacesOrPlan.beforeStates : undefined;
@@ -2963,7 +2988,7 @@ function captureGrokGuardSnapshot(
   if (!isPlan && createdPlaces && createdPlaces.size > 0) {
     beforeStates = discoverGrokReaderStates(homes, compatHooks);
     plannedStates = discoverGrokReaderStates(homes, compatHooks, createdPlaces);
-    assertRestoreDoesNotRedirectOtherReaders(homes, compatHooks, disabledFile, beforeStates, plannedStates, sourceFile, createdPlaces);
+    assertRestoreDoesNotRedirectOtherReaders(homes, compatHooks, disabledFile, beforeStates, plannedStates, sourceFile, createdPlaces, run ? { run } : undefined);
   }
   const resolved = lookupGrokGuardTarget(homes, sourceFile, compatHooks, createdPlaces, plannedStates);
   const uniqueTracked = [...new Set(trackedLines)].sort();
@@ -2971,7 +2996,7 @@ function captureGrokGuardSnapshot(
     const disabledNames = isPlan
       ? new Set(createdPlacesOrPlan.disabledNames)
       : createdPlaces && createdPlaces.size > 0
-        ? readGrokDisabledHooksState(homes.grok, homes.userHome).names
+        ? readGrokDisabledForRun(homes, run).names
         : new Set<string>();
     const preflightOffOccurrences = isPlan
       ? createdPlacesOrPlan.preflightOffOccurrences
@@ -2980,7 +3005,7 @@ function captureGrokGuardSnapshot(
         : undefined;
     return { homes, sourceFile, compatHooks, createdPlaces, beforeStates, preflightOffOccurrences, target: null, trackedLines: uniqueTracked, disabledFile, disabledNames, disabledLines: [] };
   }
-  const disabledState = readGrokDisabledHooksState(homes.grok, homes.userHome);
+  const disabledState = readGrokDisabledForRun(homes, run);
   assertGrokReaderCertainty(resolved, disabledState, disabledFile, sourceFile, uniqueTracked);
   const preflightOffOccurrences = isPlan
     ? createdPlacesOrPlan.preflightOffOccurrences
@@ -3298,7 +3323,7 @@ export function unstashInlineHook(
   const currentText = existed ? run?.held(place) ?? fs.readFileSync(place, "utf8") : null;
   const createdPlaces = currentText === null ? new Set([place]) : undefined;
   const savedLines = savedGrokDisabledLines(entry);
-  const grokGuard = captureGrokGuardSnapshot(homes, entry.sourceFile, savedLines, createdPlaces);
+  const grokGuard = captureGrokGuardSnapshot(homes, entry.sourceFile, savedLines, createdPlaces, run);
   const { text: nextText, mutation } = putHookBack(entry, currentText, allStashed);
   assertGrokDisabledHooksUnshifted(grokGuard, currentText, nextText, true, mutation, savedLines);
   if (run?.dry) {
@@ -3334,6 +3359,7 @@ export function restoreAllStashedHooks(
     entries = readStashedHooksStrict(home);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    run?.note("kept", "stashed hooks", path.join(home, STASH_FILE), msg);
     return { restored: 0, effects: [], notices: [`Packdeck could not restore stashed hooks: ${msg}`] };
   }
   if (entries.length === 0) return { restored: 0, effects: [], notices: [] };

@@ -4174,6 +4174,63 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
           );
         }
       }
+
+      // When ~/.grok cannot be opened (chmod 0o000) and Restore leaves ~/.grok out, Restore must still restore
+      // unrelated agents' stashed hooks (such as ~/.codex/hooks.json) while continuing to refuse restoring
+      // Grok Build compatibility files (~/.claude/settings.json) whose disabled-hooks cannot be read.
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const { home, homes, write, engine } = openFixture(t, "packdeck-compat-closed-grok-restore-");
+        const grokDir = path.join(home, ".grok");
+        const codexPath = path.join(home, ".codex", "hooks.json");
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const origCodex = makeGroupJson(COMPAT_FILES[2], ["echo codex-only"]);
+        const origClaude = makeGroupJson(COMPAT_FILES[0], ["echo claude-only"]);
+        write(".grok/hooks/extra.json", makeGroupJson(COMPAT_FILES[0], ["echo grok-only"]));
+        write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[0]\n");
+        write(".codex/hooks.json", origCodex);
+        write(".claude/settings.json", origClaude);
+        const codexId = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
+        const claudeId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo claude-only")!.id;
+        engine.toggleHook(codexId, false);
+        engine.toggleHook(claudeId, false);
+        const stashedClaude = fs.readFileSync(claudePath, "utf8");
+        fs.chmodSync(grokDir, 0o000);
+        try {
+          const notices = engine.restore(true);
+          assert.equal(fs.readFileSync(codexPath, "utf8"), origCodex);
+          assert.equal(fs.readFileSync(claudePath, "utf8"), stashedClaude);
+          assert.ok(
+            notices.some((line) => line.includes(claudePath) && line.includes("disabled-hooks could not be read")),
+            notices.join(" | "),
+          );
+          assert.deepEqual(loadStashedHooks(homes.packdeck).map((e) => e.id), [claudeId]);
+        } finally {
+          fs.chmodSync(grokDir, 0o755);
+        }
+      }
+
+      // restorePlan() (restore --dry-run) must agree with real restore() for compatibility-file stashes both when
+      // ~/.grok/disabled-hooks blocks restoration (kept, zero writes) and when Restore clears a journaled compat
+      // or disabled-hooks entry first (returned).
+      {
+        const { home, write, engine } = openFixture(t, "packdeck-compat-restore-plan-");
+        const claudePath = path.join(home, ".claude", "settings.json");
+        const origClaude = makeGroupJson(COMPAT_FILES[0], ["echo log", "echo noisy"]);
+        write(".claude/settings.json", origClaude);
+        const logId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo log")!.id;
+        engine.toggleHook(logId, false);
+        const stashedClaude = fs.readFileSync(claudePath, "utf8");
+        write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[0]\n");
+
+        const plan = engine.restorePlan();
+        assert.equal(fs.readFileSync(claudePath, "utf8"), stashedClaude);
+        const kept = plan.changes.find((c) => c.group === "kept" && c.file === claudePath);
+        assert.ok(kept && /global\/settings:pre_tool_use\[0\]\.hooks\[0\]/.test(kept.reason ?? ""), JSON.stringify(plan.changes));
+        let done: ReturnType<typeof engine.restorePlan> | undefined;
+        engine.restore(false, { expect: plan.sha256, done: (told) => { done = told; } });
+        assert.deepEqual(done?.changes, plan.changes);
+        assert.equal(fs.readFileSync(claudePath, "utf8"), stashedClaude);
+      }
     }
   }
 });
