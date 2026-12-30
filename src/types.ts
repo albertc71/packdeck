@@ -1,3 +1,5 @@
+import type { unknownHome } from "./hook-home.ts";
+
 export type HarnessId = string;
 
 export interface SkillRecord {
@@ -246,6 +248,7 @@ export interface HookRecord {
   prompt?: true;
   // The shell the hook's own entry asks for.
   shell?: string;
+  [unknownHome]?: true;
   url?: string;
   host?: string | null;
   timeout?: number;
