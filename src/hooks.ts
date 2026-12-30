@@ -26,6 +26,7 @@ import {
   cannotCheckPlugins,
   canonicalHookIdentity,
   codexRuns,
+  comparableHookIdentity,
   comparableMatcher,
   enabledAntigravityGroup,
   grokJsonHookNames,
@@ -4142,7 +4143,7 @@ interface LoadedPackHooks {
   // A missing hook is only known to be left out once the profile's hook file has been inspected.
   inspected: Map<HarnessId, Set<string>>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
-  held: Map<HarnessId, { slug: string; profile?: Profile; skillFolder?: string; identity: CanonicalIdentity; stale?: boolean; canReplace: (plan: HookDedupePlan) => boolean }[]>;
+  held: Map<HarnessId, { slug: string; folder: string; profile?: Profile; skillFolder?: string; identity: CanonicalIdentity; stale?: boolean; canReplace: (plan: HookDedupePlan) => boolean }[]>;
 }
 
 function pluginJson(file: string): Record<string, unknown> {
@@ -4261,7 +4262,7 @@ function loadedPackHooks(
         // twice even after the plugin installed the replacement.
         if (asksFirst || (harness === "antigravity" && !antigravityEvents.has(hookMeta!.event))) continue;
         const skillFolder = declaredBySkill ? path.basename(path.dirname(file)) : undefined;
-        copies.push({ slug, profile, skillFolder, identity, canReplace, stale: plain !== undefined && !plain.some((other) => sameContent(identity, other.identity)) });
+        copies.push({ slug, folder, profile, skillFolder, identity, canReplace, stale: plain !== undefined && !plain.some((other) => sameContent(identity, other.identity)) });
       }
       if (copies.length) held.set(harness, copies);
     }
@@ -4627,6 +4628,13 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     }).map((s) => s.harness);
   const active = records.filter(isActive);
   const oldCodexCopies = (held.get("codex") ?? []).filter((copy) => copy.stale);
+  // A file passed to a program is an argument, not a script identified by its bytes. The library row's
+  // emitted command already quotes each word and includes the pack alias. Expand it in this copy only.
+  const matchesEmitted = (row: HookRecord, copy: { folder: string; identity: CanonicalIdentity }) => {
+    if (!parts.has(row.id) || !row.command?.includes(ROOT_WORD)) return false;
+    const target = row.command.replaceAll(ROOT_WORD, () => copy.folder);
+    return sameContent(copy.identity, comparableHookIdentity(row.rawEvent ?? row.event, row.matcher, row.kind, target));
+  };
   // Three agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
   // loads those hooks too. Codex and Antigravity lack some events, and there a pack's hook on one matches nothing, though
   // the agent's settings may name it. Antigravity also names tools differently, so there a pack's hook has the matcher
@@ -4709,7 +4717,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       const { everywhere, claude } = hookHome(hook);
       const home = harness === "claude" && hook.rootId === "claude" ? claude : everywhere;
       const own = comparedBy(hook, parts.get(hook.id), home, hook.matcher);
-      return copies.filter(({ identity }) => sameContent(own, identity));
+      return copies.filter((copy) => sameContent(own, copy.identity) || matchesEmitted(hook, copy));
     };
     const loadedFrom = (harness: HarnessId): string[] => {
       const from = same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)).map((other) => other.rootId);
@@ -4725,33 +4733,41 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     const twice = alsoIn(running);
     // hookIds combines matches across agents. Only a copy that contributes to this agent's warning can clear a load.
     if (plan && twice.harnesses.some((harness) => {
-      const peers = [hook, ...same.get(readingOf(harness))!];
       const selection = plan.harnesses.find((entry) => entry.harness === harness);
       if (!selection || harness === "antigravity") return false;
       const copies = matchingCopies(harness);
+      if (!copies.length) return false;
+      // A setting can name the generated file without matching any path in the library.
+      const reading = readingOf(harness);
+      const peers = [hook, ...same.get(reading)!];
+      const candidates = byPlace.get(placeOf(hook, reading) ?? "") ?? [];
+      const byId = new Map(candidates.map((row) => [row.id, row]));
       // Changing which part supplies a start need not remove it. Count each matching start once in its own
       // profile, excluding future standbys even when the installed copy still runs unconditionally.
-      const futureHooks = selection.emittedProfileItems.filter((item) =>
-        item.kind === "hook" && peers.some(({ id }) => id === item.partId) &&
-        !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId),
-      );
-      const futureSkillHooks = peers.flatMap((row) => {
+      const futureHooks = selection.emittedProfileItems.flatMap((item) => {
+        const row = item.kind === "hook" && item.partId && byId.get(item.partId);
+        return row && !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId)
+          ? [{ row, slug: item.slug }] : [];
+      });
+      const futureSkillHooks = candidates.flatMap((row) => {
         if (row.approvalStatus !== "allowed" || !parts.get(row.id)?.inText) return [];
         const skillKey = path.dirname(path.resolve(row.sourceFile));
         return selection.emittedProfileItems.flatMap((item) =>
           item.kind === "skill" && item.skillKey === skillKey
-            ? [{ packId: row.packId, slug: item.slug, skillFolder: skillLinkName(item.name) }]
+            ? [{ row, slug: item.slug, skillFolder: skillLinkName(item.name) }]
             : [],
         );
       });
       return copies.some((copy) => {
+        const matches = (row: HookRecord) => peers.includes(row) || matchesEmitted(row, copy);
         // Only a whole pack writes hooks back into a skill. Another skill in the same plugin can keep
         // the same hook even when a personal copy displaces this one.
         if (copy.skillFolder) {
           const at = futureSkillHooks.findIndex((future) =>
             future.slug === copy.slug &&
             future.skillFolder === copy.skillFolder &&
-            Boolean(copy.profile?.members.some((member) => member.packId === future.packId && isWholePackMember(member))),
+            matches(future.row) &&
+            Boolean(copy.profile?.members.some((member) => member.packId === future.row.packId && isWholePackMember(member))),
           );
           if (at >= 0) {
             futureSkillHooks.splice(at, 1);
@@ -4759,7 +4775,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
           }
           return copy.canReplace(plan);
         }
-        const at = futureHooks.findIndex((item) => item.slug === copy.slug);
+        const at = futureHooks.findIndex((future) => future.slug === copy.slug && matches(future.row));
         if (at < 0) return copy.canReplace(plan);
         futureHooks.splice(at, 1);
         return false;

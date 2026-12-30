@@ -325,6 +325,47 @@ test("Deduplicate follows whether the next plugin keeps an approved skill hook",
   }
 });
 
+// The Inspector must recognize the same pack-file argument from the library and from settings naming its published path.
+test("Deduplicate follows a pack file passed to a program when Claude Code keeps or displaces its skill", (t) => {
+  const root = scratchFolder(t, "pd-argument-");
+  const homes = defaultHomes(path.join(root, "First $& Last"));
+  fs.mkdirSync(homes.claude, { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = path.join(root, "release");
+  const group = (file: string, matcher?: string) => ({ matcher, hooks: [{ type: "command", command: `echo "${file}" "release check"` }] });
+  const file = "${CLAUDE_PLUGIN_ROOT}/check.mjs";
+  writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "release", version: "1.0.0" });
+  fs.writeFileSync(path.join(pack, "check.mjs"), "#!/usr/bin/env node\nprocess.exit(0);\n");
+  writeJson(path.join(pack, "hooks/hooks.json"), { hooks: { PreToolUse: [group(file)] } });
+  const ship = path.join(pack, "skills/ship");
+  fs.mkdirSync(ship, { recursive: true });
+  const hooks = { PreToolUse: [group(file, "*")] };
+  fs.writeFileSync(path.join(ship, "SKILL.md"), `---\nname: ship\ndescription: Ships a release.\nhooks: ${JSON.stringify(hooks)}\n---\nShip it.\n`);
+  const { id } = engine.add(pack);
+  for (const part of engine.hooks({ sourceKind: "library" })) engine.allowPart(part.id, part.approvalHash!);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", id);
+  engine.on("Work");
+  const panel = createPanelRequests(engine);
+  const rows = () => panel["packdeck.snapshot"]().hooks.filter((row) => row.duplicateStatus.status === "active-duplicate")
+    .map((row) => [row.relativePath, Boolean(row.canDeduplicate)]).sort();
+  const ordinary = "hooks/hooks.json", skill = "skills/ship/SKILL.md";
+  assert.deepEqual(rows(), [[ordinary, false], [skill, false]]);
+  const personal = path.join(homes.claude, "skills/ship");
+  fs.cpSync(ship, personal, { recursive: true });
+  assert.deepEqual(rows(), [[ordinary, true], [skill, true]], "both pack rows can lose the skill start");
+  fs.rmSync(personal, { recursive: true });
+  const parts = path.join(homes.packdeck, "generated/marketplace/plugins/pd-work/parts");
+  const [alias] = fs.readdirSync(parts);
+  const installed = path.join(parts, alias, "check.mjs");
+  edit(path.join(homes.claude, "settings.json"), (value) => { value.hooks = { PreToolUse: [group(installed)] }; });
+  assert.deepEqual(rows(), [[ordinary, false], ["settings.json", false], [skill, false]], "all three starts are retained");
+  fs.cpSync(ship, personal, { recursive: true });
+  assert.deepEqual(rows(), [[ordinary, true], ["settings.json", true], [skill, true]], "only the plugin skill will lose a start");
+  engine.dedupe({ fix: true });
+  assert.deepEqual(rows(), [["settings.json", false]], "settings still name the generated file beside the retained ordinary hook");
+});
+
 // Match loaded and future skill-hook occurrences once each by profile, skill folder and effective hook,
 // so a wildcard matcher with a different part ID stays retained while dropping one of two declarations offers a rebuild.
 test("Deduplicate matches skill hook occurrences by effective hook and count", (t) => {
