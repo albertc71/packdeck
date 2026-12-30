@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { hookedLibrary } from "./hooked-library.ts";
-import { panelWindow, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, panelWindow, waitForDom } from "./panel-setup.ts";
 
 for (const [name, notice, what] of [["profiles.json", "profiles-error", "a list of profiles"], ["state.json", "state-error", "a record of changed agent settings"]] as const) {
   test(`a ${name} of the wrong kind is named above every screen, at start and while open, and all shows again once it is back`, async (t) => {
@@ -94,6 +94,44 @@ for (const [name, notice, what] of [["profiles.json", "profiles-error", "a list 
     }
   });
 }
+
+// VISION.md: an unreadable journal leaves ownership unknown, not the disabled setting the agent still reads.
+test("Off still finds disabled hooks, subagents and library skills without attributing them to someone else", async (t) => {
+  const { engine, requests, homes, at } = hookedLibrary(t);
+  const grok = (...names: string[]) => path.join(homes.grok, ...names);
+  fs.mkdirSync(grok("agents"), { recursive: true });
+  fs.writeFileSync(grok("agents", "reviewer.md"), "---\nname: reviewer\ndescription: Reviews a patch for regressions.\n---\nCheck the diff.\n");
+  // A matching installed skill makes Grok's own settings decide the library skill as well.
+  fs.mkdirSync(grok("skills", "test-first"), { recursive: true });
+  fs.writeFileSync(grok("skills", "test-first", "SKILL.md"), "---\nname: test-first\ndescription: Run a failing test first.\n---\nRead the test plan.\n");
+  fs.writeFileSync(grok("config.toml"), '[skills]\ndisabled = ["test-first"]\n[subagents.toggle]\nreviewer = false\n[[hooks.pre_tool_use]]\nmatcher = "Shell"\nhooks = [{ type = "command", command = "npm run verify" }]\n');
+  fs.writeFileSync(grok("disabled-hooks"), "user:pre_tool_use[0].hooks[0]\n");
+  engine.scan();
+  fs.writeFileSync(at("state.json"), "{}");
+  const hook = engine.hooks().find((h) => h.command === "npm run verify")!;
+  const agent = engine.agents().find((a) => a.name === "reviewer")!;
+  const { dom, mount } = panelWindow(t);
+  const doc = dom.window.document;
+  mount(async (request, input) => requests[request](input));
+  await waitForDom(doc, "the journal warning", () => doc.querySelector('[data-testid="state-error"]'));
+  const click = (key: string) => doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();
+  click("nav:skills");
+  const skill = '[data-skill-key="team:skills/test-first"]';
+  await waitForDom(doc, "the library skill", () => doc.querySelector(skill));
+  await chooseFilter(doc, "Filter by agent", "grok");
+  await chooseFilter(doc, "Filter by status", "off");
+  assert.ok(doc.querySelector(skill), "Off includes the library copy");
+  await chooseFilter(doc, "Filter by status", "external-off");
+  assert.ok(!doc.querySelector(skill), "External off does not include the library copy");
+  for (const [tab, selector] of [["hooks", `[data-hook-id="${hook.id}"]`], ["agents", `[data-agent-id="${agent.id}"]`]]) {
+    click(`hub-tab:${tab}`);
+    await waitForDom(doc, tab, () => doc.querySelector(selector));
+    await chooseFilter(doc, `Filter ${tab} by status`, "off");
+    const row = doc.querySelector(selector);
+    assert.ok(row, `Off includes ${tab}`);
+    assert.doesNotMatch(row.textContent!, /External off/);
+  }
+});
 
 // The Skills screen with these cards picked, over the engine's real answers.
 async function pickSkills(t: TestContext, requests: ReturnType<typeof hookedLibrary>["requests"], ...picked: string[]) {

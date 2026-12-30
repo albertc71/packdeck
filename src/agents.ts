@@ -321,6 +321,7 @@ function scanAgentDir(
             status: "read-only",
             canToggle: false,
             mode: "config",
+            knownOff: true,
             detail: `Disabled in ~/.grok/config.toml; Packdeck cannot tell whether it switched this subagent off: ${opts.stateError}`,
           };
         }

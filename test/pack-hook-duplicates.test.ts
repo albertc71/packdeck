@@ -993,7 +993,7 @@ test("one held hook shared by two packs in a profile counts for one pack only af
 // Intent: a renamed or deleted profile hid a hook that ran twice, since its copy was looked for only under the names of
 // saved profiles. Antigravity's plugin setting and each hook's own switch still decide what runs (README, Hooks and duplicate loads).
 for (const change of ["renamed", "deleted"]) {
-  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (24 states)`, (t) => {
+  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (32 states)`, (t) => {
     const { home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
     const script = "process.exit(0);\n", own = path.join(home, "guard.mjs");
     write(own, script);
@@ -1016,7 +1016,7 @@ for (const change of ["renamed", "deleted"]) {
         assert.equal(fs.existsSync(plugin), false, "nothing outside the copy names the old profile any more");
       }
       const both = pack === "approved" ? ["installed antigravity", "library antigravity"] : ["installed antigravity"];
-      for (const damagedProfiles of pack === "removed" ? [false, true] : [false]) {
+      for (const damagedProfiles of [false, true]) {
         write(path.join(homes.packdeck, "profiles.json"), damagedProfiles ? "{}\n" : savedProfiles);
         for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
           write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": { enabled: false } } }));
@@ -1025,14 +1025,13 @@ for (const change of ["renamed", "deleted"]) {
           const marks = panel["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate")
             .map(({ sourceKind, duplicateStatus }) => `${sourceKind} ${duplicateStatus.harnesses}`).sort();
           const twice = pluginOn && hookOn && personalOn;
-          const expectedMarks = damagedProfiles ? ["installed antigravity"] : both;
-          assert.deepEqual([marks, reported()], twice ? [expectedMarks, ["antigravity"]] : [[], []], JSON.stringify({ pack, damagedProfiles, pluginOn, hookOn, personalOn }));
+          assert.deepEqual([marks, reported()], twice ? [both, ["antigravity"]] : [[], []], JSON.stringify({ pack, damagedProfiles, pluginOn, hookOn, personalOn }));
           checked++;
         }
       }
       write(path.join(homes.packdeck, "profiles.json"), savedProfiles);
     }
-    assert.equal(checked, 24);
+    assert.equal(checked, 32);
   });
 }
 

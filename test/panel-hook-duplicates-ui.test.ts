@@ -4,7 +4,7 @@
 // Antigravity's own name (while an event Antigravity lacks is never marked as active in Antigravity), and where both
 // start the script directly, which Deduplicate used to leave running twice. While profiles.json cannot be read they say
 // that both may run, rather than guessing that the pack's copy is not loaded (VISION.md: "Failures are named, never
-// guessed"), except for a personal Antigravity hook whose installed Antigravity copy still decides independently.
+// guessed"), except when Antigravity's own switches confirm both loads independently.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";

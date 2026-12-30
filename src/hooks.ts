@@ -3543,6 +3543,7 @@ function scanStandardJsonHookFile(
                 return {
                   harness,
                   status: "read-only",
+                  knownOff: true,
                   detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks; Packdeck cannot tell whether it switched this hook off: ${opts.stateError}`,
                   canToggle: false,
                   mode: "read-only",
@@ -3789,7 +3790,7 @@ function scanAntigravityHooksJson(
             harness: "antigravity",
             status,
             ...(unknownOwner
-              ? { detail: `Disabled in hooks.json; Packdeck cannot tell whether it switched this hook off: ${stateError}`, canToggle: false, mode: "read-only" as const }
+              ? { knownOff: true as const, detail: `Disabled in hooks.json; Packdeck cannot tell whether it switched this hook off: ${stateError}`, canToggle: false, mode: "read-only" as const }
               : parsed.hasComments
                 ? { detail: "JSONC file has comments; edit by hand to preserve them", canToggle: false, mode: "read-only" as const }
                 : { canToggle: true, mode: "config" as const }),
@@ -3949,6 +3950,7 @@ function scanTomlHookFile(
         state = {
           harness: opts.harness,
           status: "read-only",
+          knownOff: true,
           detail: `Disabled by ${grokHookName} in ~/.grok/disabled-hooks; Packdeck cannot tell whether it switched this hook off: ${opts.stateError}`,
           canToggle: false,
           mode: "read-only",
@@ -4175,7 +4177,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
       states: [unreadInLibrary(piSettingsFile)
         ? { harness: "pi", status: "read-only", canToggle: false, mode: "config", detail: "Packdeck could not read this agent’s settings." }
         : unknownOwner
-          ? { harness: "pi", status: "read-only", canToggle: false, mode: "config", detail: `Disabled in settings.json; Packdeck cannot tell whether it switched this extension off: ${stateError}` }
+          ? { harness: "pi", status: "read-only", knownOff: true, canToggle: false, mode: "config", detail: `Disabled in settings.json; Packdeck cannot tell whether it switched this extension off: ${stateError}` }
           : { harness: "pi", status, canToggle: true, mode: "config" }],
       sha256: sha256Buffer(bytes),
       duplicateStatus: { status: "unique" },
@@ -4311,7 +4313,7 @@ interface LoadedPackHooks {
   loaded: Map<string, { harness: HarnessId; slug: string; standsBy?: string }[]>;
   // A missing hook is only known to be left out once the profile's hook file has been inspected.
   inspected: Map<HarnessId, Set<string>>;
-  // Without the profiles, an approved hook may be loaded anywhere, but a withdrawn one only where a matching copy remains.
+  // Only loads that depend on profiles are uncertain. A withdrawn hook also needs a matching retained copy.
   unread: Map<string, HarnessId[]>;
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
   held: Map<HarnessId, { slug: string; folder: string; profile?: Profile; skillFolder?: string; identity: CanonicalIdentity; stale?: boolean; canReplace: (plan: HookDedupePlan) => boolean }[]>;
@@ -4352,7 +4354,7 @@ function loadedPackHooks(
   const { profiles, error } = readProfiles(home);
   const retained = new Map<string, CopyHarness>();
   if (error) {
-    const agents = COPY_HARNESSES.filter((harness) => !homes.inactiveAgents?.includes(harness));
+    const agents = COPY_HARNESSES.filter((harness) => harness !== "antigravity" && !homes.inactiveAgents?.includes(harness));
     for (const id of hooks.keys()) unread.set(id, agents);
     // The audit gives us folders, not proof of a load. Claude Code ignores its cache, and Antigravity's own switches decide independently.
     for (const { id, reader, where, claude } of audited) {
@@ -4458,7 +4460,8 @@ function loadedPackHooks(
         hidden.push(closed.path);
       }));
     }
-    if ((!error || harness === "antigravity") && pluginItems.length) {
+    const loadKnown = !error || harness === "antigravity";
+    if (loadKnown && pluginItems.length) {
       // Only call a copy old when both selected routes are known and the replacement no longer runs this hook unconditionally.
       const next = path.join(home, "generated", "marketplace", "plugins", slug);
       const offered = installed && codexHooks(next, slug);
@@ -4528,7 +4531,7 @@ function loadedPackHooks(
       const program = askedProgram(hook.part);
       const plain = holds();
       if (plain || (program && holds(true))) {
-        if (!error) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, ...(plain ? {} : { standsBy: program! }) }]);
+        if (loadKnown) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, ...(plain ? {} : { standsBy: program! }) }]);
         if (plain && form !== "antigravity") {
           const entry = declared.get(hook.part.id);
           const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
@@ -5439,6 +5442,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       relativeBase: homes.grok,
       ...(signed === false ? { grokDisabledPrefix: "requirements/user" as const, grokDisabledState, grokDisabledFile } : {}),
       state,
+      stateError,
       enforced: signed === true,
       ...(signed === null ? { allowManagedOnly: null } : {}),
       ...(signed ? { policyReason: "Enforced by signed requirements.toml; cannot be disabled" } : {}),

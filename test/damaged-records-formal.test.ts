@@ -656,19 +656,31 @@ test("damaging takeovers in a populated state.json keeps ownership unknown inste
   const grokAgent = path.join(homes.grok, "agents", "helper.md");
   fs.mkdirSync(path.dirname(grokAgent), { recursive: true });
   fs.writeFileSync(grokAgent, "---\nname: helper\ndescription: Helps\n---\n\nHelp.\n");
-  fs.writeFileSync(path.join(homes.grok, "config.toml"), '[skills]\ndisabled = ["test-first"]\n[subagents.toggle]\nhelper = false\n');
+  const shellHook = (command: string) => `[[hooks.pre_tool_use]]\nmatcher = "Shell"\nhooks = [{ type = "command", command = "${command}" }]\n`;
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), '[skills]\ndisabled = ["test-first"]\n[subagents.toggle]\nhelper = false\n' + shellHook("npm run lint"));
+  fs.writeFileSync(path.join(homes.grok, "requirements.toml"), shellHook("npm run verify"));
+  fs.mkdirSync(path.join(homes.grok, "hooks"));
+  fs.writeFileSync(path.join(homes.grok, "hooks", "check.json"), JSON.stringify({ hooks: { pre_tool_use: [{ matcher: "Shell", hooks: [{ type: "command", command: "npm run check" }] }] } }));
+  const exclusions = ["requirements/user", "user", "global/check"].map((source) => `${source}:pre_tool_use[0].hooks[0]`);
+  fs.writeFileSync(path.join(homes.grok, "disabled-hooks"), exclusions.join("\n") + "\n");
   const grokPluginDir = path.join(homes.grok, "plugins", "pd-daily");
   fs.mkdirSync(path.join(grokPluginDir, ".claude-plugin"), { recursive: true });
   fs.writeFileSync(path.join(grokPluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "pd-daily" }));
   const file = at("state.json");
   const good = JSON.parse(fs.readFileSync(file, "utf8"));
   fs.writeFileSync(file, JSON.stringify({ ...good, takeovers: "not-a-list" }));
-  const agyHook = engine.hooks().find((h) => h.rootId === "gemini" && h.groupName === "guard")!;
-  assert.equal(agyHook.states[0].status, "read-only");
-  const piHook = engine.hooks().find((h) => h.rootId === "pi" && h.name === "sample.ts")!;
-  assert.equal(piHook.states[0].status, "read-only");
-  const helperAgent = engine.agents().find((a) => a.name === "helper")!;
-  assert.equal(helperAgent.states.find((s) => s.harness === "grok")?.status, "read-only");
+  const hooks = engine.hooks();
+  const disabled = [
+    ...exclusions.map((name) => hooks.find((h) => h.grokHookName === name)),
+    hooks.find((h) => h.rootId === "gemini" && h.groupName === "guard"),
+    hooks.find((h) => h.rootId === "pi" && h.name === "sample.ts"),
+    engine.agents().find((a) => a.name === "helper"),
+  ];
+  for (const item of disabled) {
+    assert.ok(item);
+    const state = item.states[0];
+    assert.deepEqual([state.status, state.knownOff, state.canToggle], ["read-only", true, false], item.sourceFile);
+  }
   const grokOff = engine.grokSkillsOff().find((item) => item.name === "test-first")!;
   assert.equal(grokOff.ownershipUnknown, true);
   const grokPlugin = engine.nativePlugins().plugins.find((p) => p.agent === "grok" && p.pluginId === "pd-daily")!;

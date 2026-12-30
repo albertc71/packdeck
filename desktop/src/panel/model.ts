@@ -51,6 +51,7 @@ export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "cu
 export type HarnessSkillState = {
   harness: HarnessId
   status: HarnessSkillStateKind
+  knownOff?: true
   detail?: string
   canToggle: boolean
   mode?: "config" | "quarantine"
@@ -515,7 +516,7 @@ export function buildCatalogSkills(
           harness: h,
           status: pack.libraryOnly ? "read-only" : on ? "on" : settings === "off-unknown" ? "read-only" : settings ?? "off-packdeck",
           ...(!on && holders.length ? { detail: `Off by the switch of ${holders.join(", ")}: switching ${skill.name} on here leaves it off for ${HARNESS_LABELS[h]}` }
-            : settings === "off-unknown" ? { detail: `Off in ${HARNESS_LABELS[h]}'s settings; Packdeck could not read state.json to tell whether it wrote that entry` }
+            : !on && settings === "off-unknown" ? { knownOff: true as const, detail: `Off in ${HARNESS_LABELS[h]}'s settings; Packdeck could not read state.json to tell whether it wrote that entry` }
             : settings === "off-external" ? { detail: `Off in ${HARNESS_LABELS[h]}'s own settings, which Packdeck leaves as they are: switching ${skill.name} on here leaves it off` }
             : settings === "off-packdeck" ? { detail: `Off by an entry Packdeck wrote in ${HARNESS_LABELS[h]}'s settings, which switching ${skill.name} on here takes out` }
             : kept.includes(h) ? { detail: `Kept on: ${keptWhy(skill.name, HARNESS_LABELS[h], enabled.keptPlugin(pack.id, skill.name, h))}` }

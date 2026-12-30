@@ -199,6 +199,8 @@ export type EntityStateStatus =
 export interface HarnessEntityState {
   harness: HarnessId;
   status: EntityStateStatus;
+  // Read-only can mean the setting itself is unreadable, or just that the journal cannot say who switched it off.
+  knownOff?: true;
   detail?: string;
   canToggle: boolean;
   mode: EntityToggleMode;
