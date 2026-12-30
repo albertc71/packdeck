@@ -2249,7 +2249,7 @@ export function readPayload(source: PayloadSource): Payload {
   const visited = new Set<string>();
   const readText = (top: string) => (file: string) => {
       // Skill folders are read as skills through their SKILL.md alone; the other files in them are what a skill reads.
-      if (top === "file" ? false : top === "skills" || top === "command-skills" ? path.posix.basename(file) !== "SKILL.md" : !file.endsWith(".md")) return;
+      if (top === "file" ? false : top === "skills" || top === "command-skills" ? path.posix.basename(file).toLowerCase() !== "skill.md" : !file.endsWith(".md")) return;
       if (visited.has(file)) return;
       visited.add(file);
       const bytes = source.read(file);

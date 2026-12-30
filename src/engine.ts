@@ -68,7 +68,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { MOD_LEFT_OUT, modsBesideParts, packMods, type ListedMod } from "./mods.ts";
-import { gateFrontMatter, packParts, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
+import { gateFrontMatter, packParts, shownEntries, SOURCE_LIMITS, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
@@ -3877,7 +3877,26 @@ export function openEngine(options: EngineOptions) {
   // Packdeck does not read. Commands and subagents are left out: no agent runs what theirs declare.
   const declaresParts = (profile: Profile): boolean => profileSkills(profile, loadPacks(options.home)).some((skill) => {
     const gated = gateFrontMatter(readSkillText(skill));
-    return !gated || gated.removed.length > 0;
+    if (!gated || gated.removed.length > 0) return true;
+    let unopened = false;
+    const files = listSkillFiles(skill.directory, undefined, () => { unopened = true; });
+    if (unopened) return true;
+    for (const file of files) {
+      if (file === "SKILL.md" || path.posix.basename(file).toLowerCase() !== "skill.md") continue;
+      const target = path.join(skill.directory, file);
+      const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+      let raw: Buffer;
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) return true;
+        raw = fs.readFileSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const nested = gateFrontMatter(raw);
+      if (!nested || nested.removed.length > 0) return true;
+    }
+    return false;
   });
   const switchesWithoutPreview = (name: string, enabled: boolean, exclusive: boolean): boolean => {
     try {

@@ -1949,7 +1949,12 @@ function writable(profile: Profile, packs: PackRecord[], leaveOut?: LeaveOut): {
   return profile.on ? present : { ...present, profile: availableMembers(present.profile, present.packs, true) };
 }
 
-const PROFILE_TEXT_FILE = /^(?:(?:commands|agents|command-skills)\/|(?:(?:claude|codex|antigravity|grok)-)?skills\/[^/]+\/SKILL\.md$)/;
+const PROFILE_TEXT_FILE = /^(?:(?:commands|agents|command-skills)\/|(?:(?:claude|codex|antigravity|grok)-)?skills\/.+\/SKILL\.md$)/i;
+
+// Case-insensitive so case-variant skill.md files on case-insensitive volumes cannot bypass front-matter gating.
+function isSkillMdFile(relative: string): boolean {
+  return path.posix.basename(relative.replaceAll("\\", "/")).toLowerCase() === "skill.md";
+}
 
 type GrokPluginOverrides = {
   hooksJson?: Buffer | null;
@@ -2251,6 +2256,19 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       }
       return result;
     };
+    // A nested SKILL.md inside another skill never receives approved hooks here: when the profile holds the whole pack,
+    // the nested skill gets its own top-level folder subject to its own switches, dedupe and name claims.
+    const nestedSkillText = (bytes: Buffer, what: string, from: string, isWhole: boolean): Buffer | null => {
+      const gated = gateFrontMatter(bytes);
+      if (!gated) {
+        leaveOut(what, from, "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see");
+        return null;
+      }
+      if (gated.removed.length > 0) {
+        notices.push(`${profile.name}: left out the ${gated.removed.join(" and ")} that ${what} from ${from} declares in its front matter; ${isWhole ? "nested skill files do not carry hooks or tool servers" : "they come only with the whole pack"}`);
+      }
+      return gated.bytes;
+    };
     // Every skill or profile switch and Restore works through every profile, so refusing a file that cannot be read would
     // block them all.
     const leaveOutUnread = (what: string, from: string, failed: Map<string, unknown>, off = "") => {
@@ -2352,22 +2370,50 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       if (leftOut.length > 0) leaveOut(`${leftOut.join(", ")} of the skill ${skill.name}`, skill.packId, `${leftOut.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`);
       const failed = new Map<string, unknown>();
       unreadFiles.push({ skill, failed, closed });
-      // A dry write copies none of a skill's other files; for Restore each is opened to find those to leave out and record its source.
+      // Nested SKILL.md files are read once and filtered like top-level skill files; non-skill helpers are checked for
+      // readability during Restore so unreadable ones are left out and recorded.
+      const nestedTexts = new Map<string, Buffer>();
+      const omittedNested = new Set<string>();
       const readableHelpers: string[] = [];
-      for (const file of dry ? files : []) {
+      for (const file of files) {
         if (file === "SKILL.md") continue;
         const source = path.join(skill.directory, file);
-        try {
-          fs.closeSync(fs.openSync(source, OPEN_PLAIN));
-          readableHelpers.push(file);
-        } catch (error) {
-          failed.set(source, error);
+        if (isSkillMdFile(file)) {
+          let raw: Buffer;
+          try {
+            raw = readPackFile(source, { remaining: SOURCE_LIMITS.bytes })!.bytes;
+          } catch (error) {
+            omittedNested.add(file);
+            if (error instanceof OverBudget) {
+              leaveOut(`${file} of the skill ${skill.name}`, skill.packId, "it holds more than Packdeck checks");
+            } else if (error instanceof SourceUnread) {
+              failed.set(source, error.cause);
+            } else {
+              throw error;
+            }
+            continue;
+          }
+          const filtered = nestedSkillText(raw, `${file} of the skill ${skill.name}`, skill.packId, wholePackIds.has(skill.packId));
+          if (!filtered) omittedNested.add(file);
+          else nestedTexts.set(file, filtered);
+          continue;
+        }
+        if (dry) {
+          try {
+            fs.closeSync(fs.openSync(source, OPEN_PLAIN));
+            readableHelpers.push(file);
+          } catch (error) {
+            failed.set(source, error);
+          }
         }
       }
       for (const root of roots) {
         const folder = `${root}/${skillLinkName(skill.name)}`;
         if (dry) {
           dry.set(`${folder}/SKILL.md`, text);
+          for (const [file, nestedText] of nestedTexts) {
+            dry.set(`${folder}/${file.split(path.sep).join("/")}`, nestedText);
+          }
           skillFolders?.add(folder);
           if (unread?.helpers) {
             for (const file of readableHelpers) {
@@ -2378,13 +2424,23 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           continue;
         }
         kept?.set(`${folder}/SKILL.md`, text);
+        for (const [file, nestedText] of nestedTexts) {
+          kept?.set(`${folder}/${file.split(path.sep).join("/")}`, nestedText);
+        }
         for (const file of files) {
+          if (omittedNested.has(file)) continue;
           const relativeName = `${folder}/${file.split(path.sep).join("/")}`;
-          entries.push(file === "SKILL.md" ? { name: relativeName, bytes: text, mode: null } : { name: relativeName, from: path.join(skill.directory, file), unread: failed });
+          const rendered = file === "SKILL.md" ? text : nestedTexts.get(file);
+          entries.push(rendered !== undefined ? { name: relativeName, bytes: rendered, mode: null } : { name: relativeName, from: path.join(skill.directory, file), unread: failed });
         }
       }
       for (const source of [...failed.keys(), ...closed.keys()]) {
         const place = path.relative(skill.directory, source).split(path.sep).join("/");
+        for (const root of roots) unread?.places.push(path.posix.join(root, skillLinkName(skill.name), place));
+      }
+      for (const file of omittedNested) {
+        if (failed.has(path.join(skill.directory, file))) continue;
+        const place = file.split(path.sep).join("/");
         for (const root of roots) unread?.places.push(path.posix.join(root, skillLinkName(skill.name), place));
       }
     }
@@ -2972,7 +3028,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     // A skill gained since publication waits for the next switch, including all its helpers.
     const liveSkillFolders = new Set([...skillFolders].filter((folder) => actual.has(`${folder}/SKILL.md`)));
     const skillFolderOf = (file: string) => file.split("/", 2).join("/");
-    const isSkillHelper = (file: string) => skillFolders.has(skillFolderOf(file)) && !target.has(file);
+    // Any SKILL.md (top-level or nested) belongs to the security cleanup phase rather than optional helper updates.
+    const isSkillHelper = (file: string) => skillFolders.has(skillFolderOf(file)) && !target.has(file) && !isSkillMdFile(file);
     type Replacement = { bytes: Buffer; mode?: number };
     const cleanRemove: string[] = [];
     const cleanReplace = new Map<string, Replacement>();
@@ -3028,9 +3085,9 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       if (made !== undefined) dirs.set(dir, [made]);
     }
     const underLiveSkill = (dir: string) => dir !== skillFolderOf(dir) && liveSkillFolders.has(skillFolderOf(dir));
-    // Subfolders containing a file an earlier Restore could not verify must stay, even after its source disappears.
+    // Subfolders containing a kept nested SKILL.md, a live helper, or an unverified earlier Restore file must stay.
     const needed = new Set<string>();
-    for (const file of [...helpers.keys(), ...leftovers]) {
+    for (const file of [...helpers.keys(), ...leftovers, ...[...actual.keys()].filter((file) => target.has(file))]) {
       for (let slash = file.lastIndexOf("/"); slash > 0; slash = file.lastIndexOf("/", slash - 1)) {
         const dir = file.slice(0, slash);
         if (!underLiveSkill(dir)) break;
