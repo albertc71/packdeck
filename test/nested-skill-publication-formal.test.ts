@@ -13,6 +13,7 @@ import { defaultHomes, packFilesRoot } from "../src/paths.ts";
 import { folderSource, readPayload, SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -490,6 +491,9 @@ test("Grok-only saved tree under grok-skills is caught by readPayload, activeCop
 
 test("parent-only approval withdrawal refreshes owned legacy Grok copies across deny, named-hook switch and package-runner off while leaving unowned copies alone", (t) => {
   const { root, homes, engine } = setupHomes(t, "packdeck-nested-withdraw-");
+  const bin = path.join(root, "bin");
+  for (const name of ["node", "npx"]) writeExecutableStandIn(bin, name);
+  t.after(scopeExecutableSearch(bin));
   const packSrc = path.join(root, "runner-kit");
   const runnerHookSkill = [
     "---",
