@@ -15,6 +15,7 @@ import { existingGitRemote } from "../src/pack-recovery.ts";
 import { sanitizeRemoteSource } from "../src/profile-sync.ts";
 import { addPack, parseSource } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
+import { updateAndApply } from "./apply-update.ts";
 import { answer, fixtureGitEnv, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -120,7 +121,7 @@ test("a pack saved with its # part keeps the branch it was fetched from through 
     const latest = advance(`Follow up on ${route}.`);
     assert.notEqual(latest, commits.tagged);
     engine.setPackUpdates(true);
-    assert.equal((await engine.update(packId)).after, latest);
+    assert.equal((await updateAndApply(engine, packId)).after, latest);
     assert.equal(saved().source, links[route]);
     if (route === "add") assert.equal(engine.add(links[route]).ignoredLinkPart, "v1.2");
     fs.rmSync(files, { recursive: true });
