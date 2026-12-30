@@ -47,9 +47,11 @@ export const isShowing = (): boolean => showing;
 // before it started read as absent, for as long as it runs: one that opens meanwhile stays left out, since part of the
 // work has already passed it by, and one that closes meanwhile stops the work, which then rolls back. Whatever Packdeck
 // has on record about a place where isLeftOut is true must stay on record, because it cannot see whether that is still so.
-export function leavingOut<T>(closed: ClosedFolder[], work: () => T): T {
+// Files passed as files are added by their own path without placesOf, so a link pointing into another agent's
+// folder cannot hide an error there.
+export function leavingOut<T>(closed: ClosedFolder[], work: () => T, files: ClosedFolder[] = []): T {
   const outer = leftOut;
-  leftOut = [...outer, ...closed.map((folder) => ({ folder, places: placesOf(folder) }))];
+  leftOut = [...outer, ...closed.map((folder) => ({ folder, places: placesOf(folder) })), ...files.map((folder) => ({ folder, places: [folder.path] }))];
   try {
     return work();
   } finally {
@@ -112,7 +114,7 @@ export function couldNotOpen(folder: ClosedFolder): string {
 
 export const isLeftOut = (target: string): boolean => leftOutAt(target) !== undefined;
 
-// The folder left out that holds target, for a message that has to name it.
+// The folder or file left out that holds target, for a message that has to name it.
 export const leftOutAt = (target: string): ClosedFolder | undefined => leftOut.find(({ places }) => insidePlaces(places, target))?.folder;
 
 // For whatever writes at target itself, such as something of the person's it puts back. A closed folder refuses that, but
