@@ -635,7 +635,7 @@ const GROK_MANIFEST_ORDER = ["plugin.json", ".grok-plugin/plugin.json", ".claude
 // Checked with agy 1.6.4 (plugin validate and the skills a new session offers): Antigravity uses these three in order and
 // ignores .claude-plugin, .codex-plugin, .grok-plugin and .cursor-plugin. The first entry with the file's name decides:
 // when it is a folder or a link to nothing, agy loads nothing from the plugin, although plugin list still shows it.
-const ANTIGRAVITY_MANIFEST_ORDER = [".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"];
+export const ANTIGRAVITY_MANIFEST_ORDER = [".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"] as const;
 // DISCOVERABLE_PLUGIN_MANIFEST_PATHS in codex-rs/exec-server-protocol/src/protocol.rs (openai/codex) and
 // find_plugin_manifest_path in codex-rs/utils/plugins/src/plugin_namespace.rs, checked with codex-cli 0.180.0.
 const CODEX_LEGACY_MANIFEST_ORDER = [".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"];
@@ -663,7 +663,7 @@ function validGrokFields(text: string, fields = GROK_FIELDS): boolean {
 // The JSON agy 1.6.4 takes beyond the standard (checked on 1.6.6 for mcp_config.json and mcp.json): closed comments
 // (a line comment by a newline), one trailing comma after a value, null for an empty file, and a leading byte order
 // mark except in mcp.json. Text it refuses stays invalid here.
-function antigravityJson(text: string, allowBom = true): string {
+export function antigravityJson(text: string, allowBom = true): string {
   const out: string[] = [];
   let before = "";
   let last = "";
@@ -692,8 +692,17 @@ function antigravityJson(text: string, allowBom = true): string {
   return /^[ \t\r\n]*null[ \t\r\n]*$/.test(json) ? "{}" : json;
 }
 
+export function parseAntigravityManifestText(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(antigravityJson(text));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 // The fields whose wrong type makes agy 1.6.4 skip the whole plugin. It takes any value in every other field.
-function antigravityManifestFault(manifest: Record<string, unknown>): string | null {
+export function antigravityManifestFault(manifest: Record<string, unknown>): string | null {
   const isText = (value: unknown) => value === null || typeof value === "string";
   const isTexts = (value: unknown) => value === null || (Array.isArray(value) && value.every(isText));
   const accepts: Record<string, (value: unknown) => boolean> = {
@@ -710,10 +719,11 @@ function antigravityManifestFault(manifest: Record<string, unknown>): string | n
 }
 
 // agy 1.6.4 goes through plugin folders by their URL-escaped path, so review-1.0/ comes before review/.
-function antigravityLoadKey(folder: string): string {
+export function antigravityLoadKey(folder: string): string {
   return `${encodeURI(folder.toWellFormed()).replace(/[!#'()*?]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}/`;
 }
 
+export type AntigravityManifestStatus = ManifestStatus;
 type ManifestStatus = "checked" | "rejected" | "unknown";
 
 type ManifestReading = {
@@ -844,6 +854,60 @@ function isValidCodexHooksFile(value: unknown): boolean {
     }
   }
   return true;
+}
+
+export function antigravityPluginState(opts: {
+  pluginId: string;
+  hasFolder: boolean;
+  manifest: Record<string, unknown> | null;
+  manifestStatus: ManifestStatus | undefined;
+  rawSetting: unknown;
+  configUnread?: boolean;
+  configHasJson?: boolean;
+  loadedNames: Set<string>;
+}): { state: NativePluginState; detail: string; warning?: string } {
+  const { pluginId, hasFolder, manifest, manifestStatus, rawSetting, configUnread, configHasJson, loadedNames } = opts;
+  let stateKind: NativePluginState = "unknown";
+  let stateDetail = "Present in Antigravity plugins folder";
+  let warning: string | undefined;
+  const fault = manifest && manifestStatus === "checked" ? antigravityManifestFault(manifest) : null;
+  if (manifestStatus === "checked" && !manifest) {
+    stateKind = "off";
+    stateDetail = "No Antigravity plugin manifest in this folder";
+  } else if (manifestStatus === "rejected" || fault) {
+    stateKind = "off";
+    stateDetail = `Antigravity rejects this plugin manifest${fault ? ` (${fault})` : ""}`;
+  } else if (configUnread) {
+    stateDetail = configHasJson ? "Could not read config.json plugins" : "Could not read config.json";
+  } else if (rawSetting === true || (isRecord(rawSetting) && rawSetting.enabled === true)) {
+    stateKind = "on";
+    stateDetail = "Enabled in config.json plugins";
+  } else if (rawSetting === false || (isRecord(rawSetting) && rawSetting.enabled === false)) {
+    stateKind = "off";
+    stateDetail = "Disabled in config.json plugins";
+  } else if (rawSetting !== undefined && !isRecord(rawSetting)) {
+    warning = "Unrecognized value in config.json plugins";
+    stateDetail = "Unrecognized config.json plugins entry";
+  } else if (hasFolder) {
+    stateKind = "on";
+    stateDetail = "Present in plugins folder (no explicit disable in config.json)";
+  }
+  if (hasFolder && stateKind === "on") {
+    const loadedName = typeof manifest?.name === "string" && manifest.name ? manifest.name : pluginId;
+    if (manifestStatus !== "checked") {
+      stateKind = "unknown";
+      stateDetail = "Could not verify the plugin manifest or folder";
+    } else if (manifest?.disabled === true && !(isRecord(rawSetting) && rawSetting.enabled === true)) {
+      stateKind = "off";
+      stateDetail = "Disabled in the plugin's own manifest";
+    } else if (loadedNames.has(loadedName)) {
+      stateKind = "off";
+      stateDetail = "Antigravity uses an earlier copy of this plugin";
+    } else {
+      loadedNames.add(loadedName);
+    }
+  }
+  return { state: stateKind, detail: stateDetail, ...(warning ? { warning } : {}) };
 }
 
 function inspectCodexManifest(

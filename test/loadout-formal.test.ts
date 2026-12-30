@@ -2283,11 +2283,12 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   assert.equal(impact.removedItems, 92);
 });
 
-// Rule: for every combination of profile state, installed Antigravity copy state, plugin setting, skill exclusion,
-// server switch, manifest filter, ownership record and personal skill overlap, Antigravity Loadout counts zero
-// undelivered profile skills, commands, subagents or tool servers, counts only enabled parts read from the installed
-// copy with secrets redacted, and previews a switch delta only for a verified Packdeck-owned copy.
-test("bounded check: Antigravity Loadout excludes undelivered profile skills, commands, subagents and servers and counts only enabled installed copy parts (44 combinations + real switches, blind-spots and trigger-test)", (t) => {
+// Rule: across 2 profile states, 2 personal-overlap states and 11 bundled Antigravity copy fixtures, plus dedicated
+// checks for route anchoring, copy budget, command redaction, native manifest/winner rules, former copies, malformed
+// state.json, subagent front matter and server eligibility, Antigravity Loadout counts zero undelivered profile skills,
+// commands, subagents or tool servers, counts only enabled eligible parts from loadable copies with secrets redacted,
+// and previews a switch delta only for verified Packdeck-owned copies.
+test("bounded check: Antigravity Loadout excludes undelivered profile parts and counts enabled copy parts (2 profile x 2 personal-overlap x 11 bundled fixtures + real switches and edge checks)", (t) => {
   const root = scratchFolder(t, "packdeck-loadout-agy-parts-");
   const home = path.join(root, "home");
   const bin = path.join(root, "bin");
@@ -2663,7 +2664,7 @@ test("bounded check: Antigravity Loadout excludes undelivered profile skills, co
           `${where}: deltaTotalFileBytes`,
         );
 
-        // Other agents keep their exact profile accounting regardless of Antigravity copy state.
+        // Other agents keep their expected active profile entry counts regardless of Antigravity copy state.
         const claude = report.agents.find((a) => a.harness === "claude")!;
         const codex = report.agents.find((a) => a.harness === "codex")!;
         const grok = report.agents.find((a) => a.harness === "grok")!;
@@ -2676,7 +2677,6 @@ test("bounded check: Antigravity Loadout excludes undelivered profile skills, co
   }
   assert.equal(checked, 44);
 
-  // Real switch round-trip (off then on) for a verified copy whose parts differ from the generated plugin.
   fs.rmSync(personalArchiveDir, { recursive: true, force: true });
   fs.rmSync(skillsConfigPath, { force: true });
   engine.on("Work");
@@ -2701,11 +2701,9 @@ test("bounded check: Antigravity Loadout excludes undelivered profile skills, co
     prev = next;
   }
 
-  // Blind-spots must not report an Antigravity plugin copy skill as a skipped skill folder for other agents.
   const audit = computeBlindSpots(homes, homes.packdeck);
   assert.equal(audit.skippedFolders.some((f) => f.skills.includes("archive") || f.skills.includes("audit")), false);
 
-  // Trigger test routes to installed copy skills and never to undelivered profile skills.
   const routedInstalled = computeTriggerTest(homes, homes.packdeck, "Find archived specifications", { agent: "antigravity" });
   assert.deepEqual(routedInstalled.agents[0]?.skills, ["archive"]);
 
@@ -2713,7 +2711,6 @@ test("bounded check: Antigravity Loadout excludes undelivered profile skills, co
   const routedAbsent = computeTriggerTest(homes, homes.packdeck, "Prepare a release", { agent: "antigravity" });
   assert.deepEqual(routedAbsent.agents, []);
 
-  // Wrong Agent Plugins mcp.json schema is not counted, and malformed plugin.json warns and counts zero parts.
   const schema = "https://agent-plugins.org/schemas/1.1.0/";
   write(path.join(copyDir, "plugin.json"), { name: "pd-work", $schema: `${schema}plugin.schema.json` });
   write(path.join(copyDir, "mcp.json"), {
@@ -2730,7 +2727,6 @@ test("bounded check: Antigravity Loadout excludes undelivered profile skills, co
   assert.equal(badManifestAgy.totals.loaded, 0);
   assert.ok(badManifestReport.warnings.some((w) => w.path === path.join(copyDir, "plugin.json")));
 
-  // Two enabled installed copies holding the same skill name report active + duplicate.
   engine.createProfile("Extra");
   const extraCopyDir = path.join(homes.gemini, "plugins", "pd-extra");
   write(path.join(copyDir, "plugin.json"), { name: "pd-work", version: "0.0.0", skills: ["./skills/"] });
@@ -2741,4 +2737,256 @@ test("bounded check: Antigravity Loadout excludes undelivered profile skills, co
   const dupRows = dupAgy.entries.filter((e) => e.kind === "skill" && e.name === "archive");
   assert.deepEqual(dupRows.map((e) => e.resolution).sort(), ["active", "duplicate"]);
   assert.equal(dupAgy.totals.duplicate, 1);
+});
+
+test("Antigravity copy reader anchors routes below gemini home, bounds traversal, redacts inline MCP commands, enforces native manifest/winner/agent/server rules, preserves former hookless copies and handles malformed state.json", (t) => {
+  const root = scratchFolder(t, "packdeck-loadout-agy-hardening-");
+  const home = path.join(root, "home");
+  const homes = defaultHomes(home);
+  for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok, homes.agents]) fs.mkdirSync(dir, { recursive: true });
+  const write = (file: string, content: string | object) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content, null, 2) + "\n", "utf8");
+  };
+  const skillDoc = (name: string, desc: string) => `---\nname: ${name}\ndescription: ${desc}\n---\n\n${desc}.\n`;
+
+  const packDir = path.join(root, "pack");
+  write(path.join(packDir, ".claude-plugin", "plugin.json"), { name: "pack", version: "1.0.0" });
+  write(path.join(packDir, "skills", "checklist", "SKILL.md"), skillDoc("checklist", "Prepare a release"));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+  const added = engine.add(packDir, []);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", added.id);
+  engine.on("Work");
+
+  const pluginsDir = path.join(homes.gemini, "plugins");
+  const copyDir = path.join(pluginsDir, "pd-work");
+  const configPath = path.join(homes.gemini, "config.json");
+  const linkedGemini = path.join(root, "linked-gemini");
+  fs.symlinkSync(homes.gemini, linkedGemini, "junction");
+  const linkedHomes = { ...homes, gemini: linkedGemini };
+
+  const externalCopy = path.join(root, "external-copy");
+  write(path.join(externalCopy, "plugin.json"), { name: "pd-work" });
+  write(path.join(externalCopy, "skills", "leaked-copy", "SKILL.md"), skillDoc("leaked-copy", "Outside copy"));
+  fs.mkdirSync(pluginsDir, { recursive: true });
+  fs.symlinkSync(externalCopy, copyDir, "junction");
+  const linkedCopyReport = computeLoadout(linkedHomes, homes.packdeck);
+  assert.equal(linkedCopyReport.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(linkedCopyReport.warnings.some((w) => w.path === path.join(linkedGemini, "plugins", "pd-work") && /link/i.test(w.message)));
+  fs.rmSync(copyDir, { force: true });
+
+  const externalPlugins = path.join(root, "external-plugins");
+  write(path.join(externalPlugins, "pd-work", "plugin.json"), { name: "pd-work" });
+  write(path.join(externalPlugins, "pd-work", "skills", "leaked-parent", "SKILL.md"), skillDoc("leaked-parent", "Outside plugins dir"));
+  fs.rmSync(pluginsDir, { recursive: true, force: true });
+  fs.symlinkSync(externalPlugins, pluginsDir, "junction");
+  const linkedPluginsReport = computeLoadout(linkedHomes, homes.packdeck);
+  assert.equal(linkedPluginsReport.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(linkedPluginsReport.warnings.some((w) => w.path === path.join(linkedGemini, "plugins") && /link/i.test(w.message)));
+  fs.rmSync(pluginsDir, { force: true });
+  fs.mkdirSync(pluginsDir, { recursive: true });
+
+  const schema = "https://agent-plugins.org/schemas/1.1.0/";
+  const workspaceDir = path.join(root, "workspace");
+  write(path.join(workspaceDir, ".mcp.json"), {
+    mcpServers: {
+      wsInline: { command: "node --token WS_INLINE_SECRET" },
+      wsFlag: { command: "--secret=WS_FLAG_SECRET" },
+    },
+  });
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work", $schema: `${schema}plugin.schema.json` });
+  write(path.join(copyDir, "mcp_config.json"), {
+    mcpServers: {
+      inlineCmd: { command: "node --token COPY_INLINE_SECRET" },
+      posCmd: { command: "/usr/bin/my-tool POS_ARG_SECRET" },
+      flagOnly: { command: "--token=FLAG_ONLY_SECRET" },
+      emptyObj: {},
+      sseOnly: { type: "sse", url: "https://sse.example.test/events" },
+      badUrl: { url: "ftp://files.example.test/share" },
+      fallbackName: {},
+      sseBlocked: { type: "sse", url: "https://sse2.example.test/events" },
+    },
+  });
+  write(path.join(copyDir, "mcp.json"), {
+    $schema: `${schema}mcp.schema.json`,
+    mcpServers: {
+      envCmd: { type: "stdio", command: "API_KEY=ENV_INLINE_SECRET /usr/bin/node server.js" },
+      fallbackName: { type: "streamable-http", url: "https://fallback.example.test/SECRET_URL_PATH" },
+      sseBlocked: { type: "http", url: "https://http-wins.example.test/mcp" },
+      portableEmpty: {},
+      portableSse: { type: "sse", url: "https://sse3.example.test/events" },
+    },
+  });
+  const mcpReport = computeLoadout(linkedHomes, homes.packdeck, { workspaceDir });
+  const mcpDump = JSON.stringify(mcpReport) + formatLoadoutText(mcpReport);
+  for (const secret of ["WS_INLINE_SECRET", "WS_FLAG_SECRET", "COPY_INLINE_SECRET", "POS_ARG_SECRET", "FLAG_ONLY_SECRET", "ENV_INLINE_SECRET", "SECRET_URL_PATH"]) {
+    assert.ok(!mcpDump.includes(secret), `leaked ${secret}`);
+  }
+  const agyMcp = mcpReport.agents.find((a) => a.harness === "antigravity")!.entries.filter((e) => e.kind === "mcp" && e.activeOnSession);
+  assert.deepEqual(agyMcp.map((e) => e.name).sort(), ["envCmd", "fallbackName", "flagOnly", "inlineCmd", "posCmd", "sseBlocked"]);
+  assert.equal(agyMcp.find((e) => e.name === "inlineCmd")?.commandSummary, "node");
+  assert.equal(agyMcp.find((e) => e.name === "posCmd")?.commandSummary, "my-tool");
+  assert.equal(agyMcp.find((e) => e.name === "flagOnly")?.commandSummary, "command");
+  assert.equal(agyMcp.find((e) => e.name === "envCmd")?.commandSummary, "node");
+  assert.equal(agyMcp.find((e) => e.name === "fallbackName")?.sourceLabel, "gemini/plugins/pd-work/mcp.json");
+  assert.equal(agyMcp.find((e) => e.name === "sseBlocked")?.sourceLabel, "gemini/plugins/pd-work/mcp.json");
+  const claudeWs = mcpReport.agents.find((a) => a.harness === "claude")!.entries.filter((e) => e.scope === "workspace" && e.kind === "mcp");
+  assert.equal(claudeWs.find((e) => e.name === "wsInline")?.commandSummary, "node");
+  assert.equal(claudeWs.find((e) => e.name === "wsFlag")?.commandSummary, "command");
+
+  fs.rmSync(copyDir, { recursive: true, force: true });
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work" });
+  write(path.join(copyDir, "agents", "good-flat.md"), "---\nname: good-flat\ndescription: Valid flat\ntools:\n  - Read\n  - Grep\n---\nBody.\n");
+  write(path.join(copyDir, "agents", "nested", "agent.md"), "---\ndescription: Nested agent\n---\nBody.\n");
+  write(path.join(copyDir, "agents", "planner", "notes.md"), "---\nname: stray-notes\ndescription: Not agent.md\n---\nBody.\n");
+  write(path.join(copyDir, "agents", "comma-tools.md"), "---\nname: comma-tools\ndescription: Skipped\ntools: Read, Grep\n---\nBody.\n");
+  write(path.join(copyDir, "agents", "quoted-comma.md"), "---\nname: quoted-comma\ndescription: Skipped\ntools: \"Read, Grep\"\n---\nBody.\n");
+  write(path.join(copyDir, "agents", "mcp-list.md"), "---\nname: mcp-list\ndescription: Skipped\nmcpServers:\n  - github\n---\nBody.\n");
+  write(path.join(copyDir, "agents", "mcp-map.md"), "---\nname: mcp-map\ndescription: Skipped\nmcpServers:\n  github:\n    url: https://mcp.example.test\n---\nBody.\n");
+  const defaultAgents = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.entries.filter((e) => e.kind === "agent");
+  assert.deepEqual(defaultAgents.map((e) => e.name).sort(), ["good-flat", "nested"]);
+
+  write(path.join(copyDir, "plugin.json"), {
+    name: "pd-work",
+    agents: ["./agents/good-flat.md", "./agents/comma-tools.md", "./agents/mcp-list.md"],
+  });
+  const explicitAgents = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.entries.filter((e) => e.kind === "agent");
+  assert.deepEqual(explicitAgents.map((e) => e.name), ["good-flat"]);
+
+  fs.rmSync(copyDir, { recursive: true, force: true });
+  write(path.join(copyDir, "skills", "archive", "SKILL.md"), skillDoc("archive", "Find archived specs"));
+  const noManifest = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(noManifest.totals.loaded, 0);
+  assert.equal(noManifest.entries.length, 0);
+
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work", version: 5 });
+  const badVersion = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(badVersion.totals.loaded, 0);
+  assert.equal(badVersion.entries.length, 0);
+
+  fs.rmSync(path.join(copyDir, "plugin.json"), { force: true });
+  fs.mkdirSync(path.join(copyDir, "plugin.json"), { recursive: true });
+  const dirManifest = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(dirManifest.totals.loaded, 0);
+  assert.equal(dirManifest.entries.length, 0);
+  fs.rmSync(path.join(copyDir, "plugin.json"), { recursive: true, force: true });
+
+  write(path.join(copyDir, "plugin.json"), "null");
+  assert.equal(computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
+
+  fs.rmSync(path.join(copyDir, "plugin.json"), { force: true });
+  write(path.join(copyDir, "Plugin.json"), '\uFEFF// comment\n{ "name": "pd-work", "disabled": true, }\n');
+  fs.rmSync(configPath, { force: true });
+  const startsOff = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(startsOff.totals.loaded, 0);
+  assert.equal(startsOff.entries[0]?.resolution, "disabled");
+  assert.equal(startsOff.entries[0]?.statusDetail, "Disabled in the plugin's own manifest");
+
+  engine.off("Work");
+  const { key: disKey, custody: disCustody } = grokCustodyOf(homes.packdeck, copyDir);
+  assert.ok(disCustody);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [disKey]: disCustody } });
+  const startsOffProj = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(startsOffProj.totals.loaded, 0);
+  assert.equal(startsOffProj.profileImpacts[0].deltaLoadedCount, 1);
+
+  write(configPath, { plugins: { "pd-work": { enabled: true } } });
+  assert.equal(computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: {} });
+
+  fs.rmSync(pluginsDir, { recursive: true, force: true });
+  fs.rmSync(configPath, { force: true });
+  write(path.join(pluginsDir, "pd-work-1.0", "plugin.json"), { name: "pd-work" });
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work" });
+  write(path.join(copyDir, "skills", "unique-skill", "SKILL.md"), skillDoc("unique-skill", "Only in later copy"));
+  const blockedByEarlier = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(blockedByEarlier.totals.loaded, 0);
+  assert.equal(blockedByEarlier.entries[0]?.statusDetail, "Antigravity uses an earlier copy of this plugin");
+
+  write(configPath, { plugins: { "pd-work-1.0": { enabled: false } } });
+  assert.equal(computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
+
+  fs.rmSync(pluginsDir, { recursive: true, force: true });
+  fs.rmSync(configPath, { force: true });
+  engine.createProfile("Alpha");
+  engine.createProfile("Beta");
+  engine.addToProfile("Alpha", added.id);
+  engine.addToProfile("Beta", added.id);
+  engine.on("Alpha");
+  engine.on("Beta");
+  const alphaDir = path.join(pluginsDir, "pd-alpha");
+  const betaDir = path.join(pluginsDir, "pd-beta");
+  write(path.join(alphaDir, "plugin.json"), { name: "shared-name" });
+  write(path.join(alphaDir, "skills", "one", "SKILL.md"), skillDoc("one", "First skill"));
+  write(path.join(betaDir, "plugin.json"), { name: "shared-name" });
+  write(path.join(betaDir, "skills", "two", "SKILL.md"), skillDoc("two", "Second skill"));
+  write(path.join(betaDir, "skills", "three", "SKILL.md"), skillDoc("three", "Third skill"));
+  write(configPath, { plugins: { "pd-alpha": { enabled: true }, "pd-beta": { enabled: true } } });
+  const { key: alphaKey, custody: alphaCustody } = grokCustodyOf(homes.packdeck, alphaDir);
+  assert.ok(alphaCustody);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [alphaKey]: alphaCustody } });
+
+  const alphaOn = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.deepEqual(alphaOn.entries.filter((e) => e.activeOnSession).map((e) => e.name), ["one"]);
+  const alphaImpactOff = alphaOn.profileImpacts.find((p) => p.name === "Alpha")!;
+  assert.equal(alphaImpactOff.deltaLoadedCount, 1);
+  assert.equal(alphaImpactOff.addedItems, 2);
+  assert.equal(alphaImpactOff.removedItems, 1);
+
+  engine.off("Alpha");
+  const alphaOff = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.deepEqual(alphaOff.entries.filter((e) => e.activeOnSession).map((e) => e.name).sort(), ["three", "two"]);
+  const alphaImpactOn = alphaOff.profileImpacts.find((p) => p.name === "Alpha")!;
+  assert.equal(alphaImpactOn.deltaLoadedCount, -1);
+  assert.equal(alphaImpactOn.addedItems, 1);
+  assert.equal(alphaImpactOn.removedItems, 2);
+
+  fs.rmSync(pluginsDir, { recursive: true, force: true });
+  fs.rmSync(configPath, { force: true });
+  engine.off("Beta");
+  engine.deleteProfile("Alpha");
+  engine.deleteProfile("Beta");
+  engine.on("Work");
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work" });
+  write(path.join(copyDir, "skills", "archive", "SKILL.md"), skillDoc("archive", "Find archived specs"));
+  write(path.join(copyDir, "agents", "scribe.md"), skillDoc("scribe", "Summarise notes"));
+  write(path.join(copyDir, "mcp_config.json"), { mcpServers: { notes: { url: "https://notes.example.test/mcp" } } });
+  write(path.join(copyDir, PARTS_RECORD), { parts: [] });
+  const { key: workKey, custody: workCustody } = grokCustodyOf(homes.packdeck, copyDir);
+  assert.ok(workCustody);
+  engine.off("Work");
+  engine.renameProfile("Work", "Daily");
+  engine.on("Daily");
+  fs.rmSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), { recursive: true, force: true });
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [workKey]: workCustody } });
+
+  const formerRenamed = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.deepEqual(formerRenamed.entries.filter((e) => e.activeOnSession).map((e) => e.name).sort(), ["archive", "notes", "scribe"]);
+  assert.equal(formerRenamed.profileImpacts.find((p) => p.name === "Daily")?.deltaLoadedCount, 0);
+
+  const statePath = path.join(homes.packdeck, "state.json");
+  const savedStateText = fs.readFileSync(statePath, "utf8");
+  write(statePath, "{broken");
+  const badStateReport = computeLoadout(homes, homes.packdeck);
+  assert.ok(badStateReport.warnings.some((w) => w.path === statePath && w.scope === "library"));
+  const badStateAgy = badStateReport.agents.find((a) => a.harness === "antigravity")!;
+  assert.deepEqual(badStateAgy.entries.filter((e) => e.activeOnSession).map((e) => e.name).sort(), ["archive", "notes", "scribe"]);
+  assert.equal(badStateAgy.profileImpacts.find((p) => p.name === "Daily")?.deltaLoadedCount, 0);
+  write(statePath, savedStateText);
+
+  engine.off("Daily");
+  engine.deleteProfile("Daily");
+  const formerDeleted = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.deepEqual(formerDeleted.entries.filter((e) => e.activeOnSession).map((e) => e.name).sort(), ["archive", "notes", "scribe"]);
+
+  engine.createProfile("Budget");
+  const budgetDir = path.join(pluginsDir, "pd-budget");
+  const manyPaths = Array.from({ length: 10005 }, (_, i) => `./missing/s-${i}`);
+  manyPaths.push("./skills/");
+  write(path.join(budgetDir, "plugin.json"), { name: "pd-budget", skills: manyPaths });
+  write(path.join(budgetDir, "skills", "late", "SKILL.md"), skillDoc("late", "Beyond budget"));
+  const budgetReport = computeLoadout(homes, homes.packdeck);
+  assert.ok(budgetReport.warnings.some((w) => w.path === budgetDir && /10,000-file/.test(w.message)));
+  assert.ok(!budgetReport.agents.find((a) => a.harness === "antigravity")!.entries.some((e) => e.name === "late"));
 });
