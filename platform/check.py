@@ -7,6 +7,7 @@ import platform
 import re
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -31,6 +32,42 @@ def listen(taken):
             return outside
         outside.close()
     raise RuntimeError('No controller port free in the guest')
+
+
+class RoundTerminated(BaseException):
+    pass
+
+
+@contextlib.contextmanager
+def round_resources(native_linux):
+    active = stopping = False
+
+    def terminate(_signum, _frame):
+        nonlocal stopping
+        # A second SIGTERM must not interrupt a subprocess wait or the cleanup it is unwinding into.
+        if not stopping:
+            stopping = True
+            if active:
+                raise RoundTerminated
+
+    def workspace_ready():
+        nonlocal active
+        active = True
+        if stopping:
+            raise RoundTerminated
+
+    previous = signal.signal(signal.SIGTERM, terminate) if native_linux else None
+    try:
+        with contextlib.ExitStack() as stack:
+            try:
+                yield stack, workspace_ready
+            finally:
+                active = False
+    finally:
+        if native_linux:
+            signal.signal(signal.SIGTERM, previous)
+        if stopping:
+            raise RoundTerminated
 
 
 def main():
@@ -98,7 +135,7 @@ def main():
         for name in options.tests:
             if name not in committed or not name.endswith('.test.ts'):
                 parser.error(f'{name} is not a root test file committed at HEAD')
-    with contextlib.ExitStack() as stack:
+    with round_resources(not options.windows_guest and not options.unisolated_mac_host) as (stack, workspace_ready):
         guest = None
         arch = 'x64'
         if options.windows_guest or options.unisolated_mac_host:
@@ -118,6 +155,8 @@ def main():
             raise ValueError('Unexpected OS identifier')
         print('CHECK OS ' + image + ' ' + arch)
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='packdeck-'))).resolve()
+        # A signal cannot unwind the round until the directory has an owner to clean it up.
+        workspace_ready()
         if guest and hasattr(guest, 'cleanup'):
             # Register after TemporaryDirectory so LIFO runs host cleanup while work still exists.
             stack.callback(guest.cleanup, work)
@@ -208,6 +247,9 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except RoundTerminated:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.raise_signal(signal.SIGTERM)
     except Exception as error:
         print('BLOCKED or FAILED:', type(error).__name__)
         sys.exit(1)
