@@ -378,7 +378,8 @@ test("blind-spots names the commands it could not read for Codex, and only for a
     for (const place of [made, cache]) {
       fs.rmSync(place, { recursive: true });
       fs.symlinkSync(place, place);
-      assert.deepEqual(names(), [releaseUnverified, place]);
+      // The hook scan visits and names a closed Codex plugin cache copy before command publications run.
+      assert.deepEqual(names(), place === cache ? [place, releaseUnverified] : [releaseUnverified, place]);
       fs.rmSync(place);
       fs.mkdirSync(place, { recursive: true });
     }
