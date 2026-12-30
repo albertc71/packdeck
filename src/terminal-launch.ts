@@ -625,7 +625,8 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
 
   const window = opts.targetInfo.kind === "profile" ? opts.profileCommand!(selectedId, workspace.cwd) : null;
   const harnessArgv = buildHarnessArgv(selectedId, rawPrompt);
-  const argv = window ? [...window.argv, ...harnessArgv.slice(1)] : harnessArgv;
+  // A window refused before it was built has no command, and the prompt alone must not pass for one.
+  const argv = !window ? harnessArgv : window.argv.length ? [...window.argv, ...harnessArgv.slice(1)] : [];
   const generatedCommand = formatShellCommand(argv, platform, window?.env);
   const commandCustomized = opts.command !== undefined && opts.command !== generatedCommand;
   const command = opts.command !== undefined ? opts.command : generatedCommand;

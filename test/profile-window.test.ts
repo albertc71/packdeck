@@ -244,3 +244,18 @@ test("a Claude Code window beside an emptied Codex folder gives Codex no second 
   assert.deepEqual(plugin(), before);
   putBack();
 });
+
+// The dialog takes its choice of agent from the preview, so a refusal for one agent still has to answer with one.
+test("an emptied Claude Code folder blocks only its own window, with no command to run", (t) => {
+  const { home, project, engine } = setup(t);
+  engine.on("writing");
+  engine.off("writing");
+  const putBack = dropOut(path.join(home, ".claude"));
+  const preview = (harness: "claude" | "codex") =>
+    engine.previewTerminalLaunch({ target: { kind: "profile", name: "writing" }, harness, cwd: project, prompt: "Read the notes" });
+  const claude = preview("claude");
+  assert.match(claude.profile!.blocked!, /Packdeck found .*\.claude empty, so it opened no window there/);
+  assert.deepEqual([claude.command, claude.canLaunch], ["", false]);
+  assert.equal(preview("codex").profile!.blocked, null);
+  putBack();
+});

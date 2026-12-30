@@ -1509,7 +1509,11 @@ export function openEngine(options: EngineOptions) {
     assertCanTurnOn(options.home, profile);
     const { agents, subagents } = closedFolders(options.homes);
     const own = agents.find((folder) => insideClosed([folder], options.homes[agent]));
-    if (own) throw new PackdeckError(`${couldNotOpen(own)}, so it opened no window there.${own.emptied ? " Once its files are back, open it again. If you emptied it yourself, put any file in it first." : ""}`);
+    // Answered rather than thrown, so the dialog keeps its choice of agent when only this one's folder is left out.
+    if (own) {
+      const blocked = `${couldNotOpen(own)}, so it opened no window there.${own.emptied ? " Once its files are back, open it again. If you emptied it yourself, put any file in it first." : ""}`;
+      return { profile: name, agent, argv: [], env: [], outside: [], blocked, notices: [] };
+    }
     // Beside another agent's folder it goes on as a switch does: the plugin both load keeps what was found there before.
     return leavingOut([...agents, ...subagents], () => profileWindow(options.home, options, { name, agent, cwd, write }));
   };

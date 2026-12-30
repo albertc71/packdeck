@@ -337,7 +337,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
       {preview.profile.notices.map((notice) => <li key={notice} className="[overflow-wrap:anywhere]">{notice}</li>)}
     </ul>
   ) : null
-  const outside = preview?.profile ? (
+  const outside = preview?.profile?.outside.length ? (
     <section className="flex flex-col gap-1.5" data-testid="terminal-outside-profile">
       <h3 className="text-xs font-semibold">Also loaded from outside the profile</h3>
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs max-[560px]:grid-cols-1">
