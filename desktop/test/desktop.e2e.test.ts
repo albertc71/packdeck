@@ -1060,8 +1060,9 @@ journey("Hooks names a rejected Antigravity file and shows its hooks on only aft
 
   await click(page, "Coverage Matrix");
   const matrixRows = page.locator('[data-matrix-row-kind="hook"]');
-  const agyCells = matrixRows.filter({ hasText: /finish-check|guard/ }).locator('[data-matrix-cell$="::antigravity"]');
+  const agyCells = matrixRows.filter({ hasText: /finish \(Stop:\*\)|guard \(PreToolUse:run_command\)/ }).locator('[data-matrix-cell$="::antigravity"]');
   const codexCell = matrixRows.filter({ hasText: "echo codex-control" }).locator('[data-matrix-cell$="::codex"]');
+  await codexCell.waitFor();
   const matrixStates = () => agyCells.evaluateAll((cells) => cells.map((cell) => cell.getAttribute("data-matrix-state")));
   assert.deepEqual(await matrixStates(), ["not-loaded", "not-loaded"]);
   assert.equal(await agyCells.locator('[aria-label*="Not loaded"]').count(), 2);
