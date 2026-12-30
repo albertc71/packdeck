@@ -256,8 +256,9 @@ test("PostToolUse Edit|Write fixture, documented fields, dialect isolation, and 
   fs.writeFileSync(path.join(homes.gemini, "hooks.json"), JSON.stringify({
     hooks: { PreToolUse: [{ name: "agy-guard", enabled: true, matcher: "run_command", hooks: [{ type: "command", command: "echo ok" }] }] },
   }));
-  fs.writeFileSync(path.join(root, "agents", "hooks.json"), JSON.stringify({
-    hooks: { PreToolUse: [{ matcher: "Bash", customField: true, hooks: [{ type: "command", command: "echo shared" }] }] },
+  fs.mkdirSync(homes.cursor!, { recursive: true });
+  fs.writeFileSync(path.join(homes.cursor!, "hooks.json"), JSON.stringify({
+    hooks: { preToolUse: [{ matcher: "Bash", customField: true, hooks: [{ type: "command", command: "echo desktop" }] }] },
   }));
 
   const hooks = scanHooks(homes, home);
@@ -348,7 +349,7 @@ test("PostToolUse Edit|Write fixture, documented fields, dialect isolation, and 
   assert.equal(badEventRes.status, "not-evaluated");
   assert.match(badEventRes.eventCheck.detail, /case-sensitive/);
 
-  // Unsupported dialects (Antigravity and shared ~/.agents) must not collect Claude conditions or contradict themselves
+  // Claude's settings conditions don't apply to Antigravity or the Grok Build desktop app.
   const agy = hooks.find((h) => h.rootId === "gemini")!;
   assert.ok(agy);
   assert.equal(agy.unsupportedConditions, undefined, "non-Claude hooks must not collect Claude field conditions");
@@ -356,14 +357,14 @@ test("PostToolUse Edit|Write fixture, documented fields, dialect isolation, and 
   assert.equal(agyRes.status, "not-evaluated");
   assert.equal(agyRes.conditionsCheck, null);
 
-  const sharedAgents = hooks.find((h) => h.rootId === "agents")!;
-  assert.ok(sharedAgents);
-  assert.equal(sharedAgents.unsupportedConditions, undefined, "shared ~/.agents hooks must not collect Claude field conditions");
-  const sharedRes = evaluateClaudeHookTrigger(sharedAgents, "PreToolUse", "Bash");
-  assert.equal(sharedRes.status, "not-evaluated");
-  assert.equal(sharedRes.conditionsCheck, null);
-  assert.match(sharedRes.dialect.label, /Shared agents/);
-  assert.doesNotMatch(sharedRes.summary, /^claude hooks/i);
+  const desktop = hooks.find((h) => h.rootId === "cursor")!;
+  assert.ok(desktop);
+  assert.equal(desktop.unsupportedConditions, undefined);
+  const desktopRes = evaluateClaudeHookTrigger(desktop, "PreToolUse", "Bash");
+  assert.equal(desktopRes.status, "not-evaluated");
+  assert.equal(desktopRes.conditionsCheck, null);
+  assert.equal(desktopRes.dialect.label, agentName("cursor"));
+  assert.doesNotMatch(desktopRes.summary, /^claude hooks/i);
 
   // Stash persists only group-level facts (groupConditions), never derived handler conditions
   const toggled = toggleHook(home, { homes, allowRoots: [root] }, ifHook.id, false, "claude");
