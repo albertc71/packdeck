@@ -22,6 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
+import { antigravitySwitchPreview } from "../src/apply.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { codexCommandSkills } from "../src/commands.ts";
 import { openEngine } from "../src/engine.ts";
@@ -597,6 +598,7 @@ test("loadout keeps working and names a damaged state.json when an Antigravity c
   assert.deepEqual(report.warnings.filter((warning) => warning.path === file), [{ path: file, scope: "library", message: error }]);
   const agy = report.agents.find((agent) => agent.harness === "antigravity")!;
   assert.ok(agy.entries.some((entry) => entry.kind === "hook" && entry.sourceLabel === "gemini/plugins/pd-daily/hooks.json" && entry.activeOnSession));
+  assert.deepEqual([...antigravitySwitchPreview(homes.packdeck, homes.gemini, [], { "pd-daily": { enabled: true } }, new Set(["pd-daily"]))([])], []);
   assert.equal(fs.readFileSync(file, "utf8"), text);
 });
 

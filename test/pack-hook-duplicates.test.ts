@@ -993,7 +993,7 @@ test("one held hook shared by two packs in a profile counts for one pack only af
 // Intent: a renamed or deleted profile hid a hook that ran twice, since its copy was looked for only under the names of
 // saved profiles. Antigravity's plugin setting and each hook's own switch still decide what runs (README, Hooks and duplicate loads).
 for (const change of ["renamed", "deleted"]) {
-  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (16 states)`, (t) => {
+  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (24 states)`, (t) => {
     const { home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
     const script = "process.exit(0);\n", own = path.join(home, "guard.mjs");
     write(own, script);
@@ -1008,7 +1008,7 @@ for (const change of ["renamed", "deleted"]) {
     if (change === "renamed") panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
     else panel["packdeck.profile.delete"]({ name: "Work" });
     let checked = 0;
-    const savedProfiles = fs.readFileSync(path.join(home, "profiles.json"), "utf8");
+    const savedProfiles = fs.readFileSync(path.join(homes.packdeck, "profiles.json"), "utf8");
     for (const pack of ["approved", "removed"]) {
       if (pack === "removed") {
         if (change === "renamed") panel["packdeck.profile.remove"]({ name: "Daily", pack: part.packId! });
@@ -1017,7 +1017,7 @@ for (const change of ["renamed", "deleted"]) {
       }
       const both = pack === "approved" ? ["installed antigravity", "library antigravity"] : ["installed antigravity"];
       for (const damagedProfiles of pack === "removed" ? [false, true] : [false]) {
-        write(path.join(home, "profiles.json"), damagedProfiles ? "{}\n" : savedProfiles);
+        write(path.join(homes.packdeck, "profiles.json"), damagedProfiles ? "{}\n" : savedProfiles);
         for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
           write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": { enabled: false } } }));
           write(hooksFile, JSON.stringify({ [part.id]: { ...installed[part.id], enabled: hookOn } }));
@@ -1030,7 +1030,7 @@ for (const change of ["renamed", "deleted"]) {
           checked++;
         }
       }
-      write(path.join(home, "profiles.json"), savedProfiles);
+      write(path.join(homes.packdeck, "profiles.json"), savedProfiles);
     }
     assert.equal(checked, 24);
   });
