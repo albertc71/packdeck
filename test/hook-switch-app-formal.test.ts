@@ -802,7 +802,7 @@ test("enable undo preserves stash order for byte-exact restore across switchName
         fs.symlinkSync(pathAt(".grok/hooks/tidy.sh"), pathAt(".copilot/hooks/borrowed.sh"), "file");
       } else if (stage === "corrupt-stash" && file === pathAt(".grok/config.toml")) {
         stage = "off";
-        fs.writeFileSync(path.join(packdeckHome, "disabled-hooks.json"), "{corrupt", "utf8");
+        fs.writeFileSync(path.join(packdeckHome, "disabled-hooks.json"), "[SECRET_STASH_SENTINEL]", "utf8");
         fs.writeFileSync(pathAt(".grok/config.toml"), handEditGrok, "utf8");
       }
     },
@@ -853,20 +853,31 @@ test("enable undo preserves stash order for byte-exact restore across switchName
   assert.equal(afterAppRestore.notices.length, 0);
   assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), origClaude, "Restore rebuilt original byte-exact single matcher group after toggleHooksMany undo");
 
-  // A corrupt disabled-hooks.json during undo must fail instead of being treated as empty and overwritten.
+  // A corrupt disabled-hooks.json during undo or switch must fail with a safe diagnosis (never quoting file contents)
+  // instead of being treated as empty and overwritten.
   app["packdeck.hooks.toggle"]({ id: guard.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] });
   app["packdeck.hooks.toggle"]({ id: grokOk.id, enabled: false, harness: "grok", singleAgent: true });
   stage = "corrupt-stash";
   assert.throws(
     () => service.switchNamedHooks([guard.id, grokOk.id], true),
-    /config\.toml changed.*could not be put back.*disabled-hooks\.json could not be parsed/i,
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /config\.toml changed.*could not be put back.*disabled-hooks\.json is not valid JSON/i);
+      assert.doesNotMatch(error.message, /SECRET_STA/i, "corrupt stash rollback error must not quote file text");
+      return true;
+    },
   );
-  assert.equal(fs.readFileSync(path.join(packdeckHome, "disabled-hooks.json"), "utf8"), "{corrupt");
+  assert.equal(fs.readFileSync(path.join(packdeckHome, "disabled-hooks.json"), "utf8"), "[SECRET_STASH_SENTINEL]");
   assert.throws(
     () => app["packdeck.hooks.toggle"]({ id: log.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] }),
-    /disabled-hooks\.json could not be parsed/i,
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /disabled-hooks\.json is not valid JSON/i);
+      assert.doesNotMatch(error.message, /SECRET_STA/i, "corrupt stash switch error must not quote file text");
+      return true;
+    },
   );
-  assert.equal(fs.readFileSync(path.join(packdeckHome, "disabled-hooks.json"), "utf8"), "{corrupt");
+  assert.equal(fs.readFileSync(path.join(packdeckHome, "disabled-hooks.json"), "utf8"), "[SECRET_STASH_SENTINEL]");
 });
 
 test("two independent Pi bundles retain earlier observed fallbacks across retries and finish on confirm", (t) => {

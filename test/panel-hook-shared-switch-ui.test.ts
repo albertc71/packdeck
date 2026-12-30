@@ -221,8 +221,10 @@ test("Hooks tab Card Grid, Compact List, single-agent-only switches, and main sw
 test("Hook Inspector per-agent switch, Escape keeping Inspector open, 7-agent .agents hook, and Coverage Matrix cells", async (t) => {
   const { at, doc, idle, findCard, dialog, waitDialog, waitNoDialog, clickButton } = await setupHookPanel(t);
   const claudeFile = at(".claude/settings.json");
+  const grokFile = at(".grok/config.toml");
   const agentsFile = at(".agents/hooks.json");
   const claudeOrig = fs.readFileSync(claudeFile, "utf8");
+  const grokOrig = fs.readFileSync(grokFile, "utf8");
   const agentsOrig = fs.readFileSync(agentsFile, "utf8");
 
   findCard("echo guard").querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
@@ -250,6 +252,32 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 7-agent .a
   (await waitDialog()).querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
   await waitNoDialog();
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false);
+
+  // Verify changed-readers warning stays pinned outside the scrollable body in the nested Hook Inspector dialog too.
+  inspGrokSwitch().click();
+  const inspRetryDlg = await waitDialog();
+  fs.writeFileSync(grokFile, `${grokOrig}\n[compat.claude]\nhooks = false\n`, "utf8");
+  inspRetryDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();
+  await waitForDom(doc, "updated Inspector confirm dialog", () => {
+    const el = dialog();
+    const busy = doc.querySelector("#app")?.getAttribute("aria-busy");
+    return Boolean(el && busy === "false" && el.querySelector('[data-testid="shared-hook-readers-changed"]'));
+  });
+  const updatedInspDlg = dialog()!;
+  const inspAlert = updatedInspDlg.querySelector<HTMLElement>('[data-testid="shared-hook-readers-changed"]')!;
+  const inspBody = updatedInspDlg.querySelector<HTMLElement>('[data-testid="shared-hook-dialog-body"]')!;
+  assert.equal(inspBody.contains(inspAlert), false, "Inspector changed-readers warning stays outside scrollable body");
+  assert.equal(
+    Boolean(inspAlert.compareDocumentPosition(inspBody) & doc.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
+    true,
+    "Inspector changed-readers warning sits above scrollable body",
+  );
+  assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false, "stale Inspector Confirm did not mutate disk");
+  fs.writeFileSync(grokFile, grokOrig, "utf8");
+  clickButton(updatedInspDlg, "Cancel");
+  await waitNoDialog();
+  assert.ok(doc.querySelector('[data-testid="hook-overview"]'), "Hook Inspector stays open after Cancel");
+
   const headerSwitch = [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button[role="switch"]')].find((node) =>
     (node.getAttribute("aria-label") ?? "").startsWith("Switch hook "),
   )!;
@@ -379,7 +407,17 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
     return Boolean(el && busy === "false" && el.textContent?.includes("GitHub Copilot CLI"));
   });
   const updatedDlg = dialog()!;
-  assert.match(updatedDlg.textContent!, /changed while this dialog was open/i);
+  const readersChangedAlert = updatedDlg.querySelector<HTMLElement>('[data-testid="shared-hook-readers-changed"]');
+  const dialogBody = updatedDlg.querySelector<HTMLElement>('[data-testid="shared-hook-dialog-body"]');
+  assert.ok(readersChangedAlert, "changed-readers warning alert renders");
+  assert.ok(dialogBody, "scrollable dialog body renders");
+  assert.equal(dialogBody.contains(readersChangedAlert), false, "changed-readers warning stays pinned outside the scrollable body");
+  assert.equal(
+    Boolean(readersChangedAlert.compareDocumentPosition(dialogBody) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING),
+    true,
+    "changed-readers warning sits above the scrollable body beside the fixed heading",
+  );
+  assert.match(readersChangedAlert.textContent!, /changed while this dialog was open/i);
   assert.equal(updatedDlg.querySelectorAll("[data-shared-reader]").length, 3);
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig, "disk still unchanged after stale Confirm");
 

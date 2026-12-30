@@ -71,17 +71,18 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
           <DialogDescription className="[overflow-wrap:anywhere]">{description}</DialogDescription>
         </DialogHeader>
 
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto py-0.5">
-          {confirm.readersChanged ? (
-            <Alert variant="warning">
-              <TriangleAlertIcon className="size-4" />
-              <AlertDescription className="text-xs">
-                {isBatch
-                  ? "The agents reading one or more selected files changed while this dialog was open. Review the updated list below before confirming."
-                  : "The agents reading this file changed while this dialog was open. Review the updated list below before confirming."}
-              </AlertDescription>
-            </Alert>
-          ) : null}
+        {confirm.readersChanged ? (
+          <Alert variant="warning" data-testid="shared-hook-readers-changed" className="shrink-0">
+            <TriangleAlertIcon className="size-4" />
+            <AlertDescription className="text-xs">
+              {isBatch
+                ? "The agents reading one or more selected files changed while this dialog was open. Review the updated list below before confirming."
+                : "The agents reading this file changed while this dialog was open. Review the updated list below before confirming."}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
+        <div data-testid="shared-hook-dialog-body" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto py-0.5">
 
           {single ? (
             <>

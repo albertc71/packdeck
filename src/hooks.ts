@@ -4825,8 +4825,8 @@ export interface HookSharedReaders {
   sourceFile: string;
   requestedHarness: HarnessId;
   readers: HarnessId[];
-  // Set when a mid-batch fallback exposed readers absent at batch start, so preflight verifies the starting set
-  // while execution verifies the full disclosed fallback set.
+  // Set when an earlier batch step changes this item's live readers (exposing or shadowing a reader), so preflight
+  // verifies the starting set while execution verifies the disclosed write-time set.
   initialReaders?: HarnessId[];
 }
 
@@ -5460,8 +5460,9 @@ export function toggleHooksMany(
       const targetState = hook.states.find((state) => state.harness === item.harness);
       if (!targetState || !targetState.canToggle || targetState.mode === "read-only") continue;
       const readers = sharedHookReaders(readBy, hook, item.enabled, item.harness);
-      // Compare each item's current starting readers against its confirmed starting set: a mid-batch fallback carries
-      // confirmedInitialReaders, while a removed starting reader re-prompts before any earlier hook mutates.
+      // Compare each item's current starting readers against its confirmed starting set: a mid-batch reader change
+      // carries confirmedInitialReaders, while any starting-reader mismatch re-prompts before earlier hooks mutate as
+      // long as a shared target remains.
       const starting: HarnessId[] = readers ?? [item.harness];
       const expected = index > 0 && item.confirmedInitialReaders !== undefined
         ? item.confirmedInitialReaders
@@ -5524,14 +5525,17 @@ export function toggleHooksMany(
         item.harness,
         libraryOps ? { ...libraryOps, ...(item.approvalHash ? { approvalHash: item.approvalHash } : {}) } : undefined,
         itemMode,
-        {
-          onUndo: (undo) => { stepUndo = undo; },
-          onShared: (shared) => { stepShared = shared; },
-        },
+        mode?.askShared
+          ? {
+              onUndo: (undo) => { stepUndo = undo; },
+              onShared: (shared) => { stepShared = shared; },
+            }
+          : undefined,
       );
       if (res.needsConfirmation) {
-        // An earlier switch in this batch (e.g. a Pi index.ts/index.js fallback) or an outside change exposed a new
-        // reader before this write. Reverse earlier switches with their checked undo closures so hand edits stay intact.
+        // An earlier switch in this batch (e.g. a Pi index.ts/index.js fallback gaining or losing a reader) or an
+        // outside change altered the live readers before this write. Reverse earlier switches with their checked undo
+        // closures so hand edits stay intact.
         const stuck: string[] = [];
         const remaining: HookToggleResult[] = [];
         for (const prev of [...switched].reverse()) {
@@ -5574,8 +5578,10 @@ export function toggleHooksMany(
         return { hooks: restored.map(publicHookRecord), changed: false, effects: [], notices: [], needsConfirmation: nextShared };
       }
       done.push(res);
-      switched.push({ result: res, undo: stepUndo });
-      if (stepShared) observed.push(stepShared);
+      if (mode?.askShared) {
+        switched.push({ result: res, undo: stepUndo });
+        if (stepShared) observed.push(stepShared);
+      }
     }
   } catch (error) {
     // The hooks switched before this one stay switched, so the profiles must match them, and no report follows to say what
