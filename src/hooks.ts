@@ -8,6 +8,7 @@ import {
   placesOf,
   checkNativeHook,
   grokCustodyOf,
+  journalHasPointer,
   piExtensionMatches,
   sameCustody,
   settingsPlace,
@@ -116,15 +117,6 @@ const DISPLAY_EVENTS: Record<string, string> = {
 function displayHookEvent(rawEvent: string): string {
   const norm = normalizeHookEvent(rawEvent);
   return DISPLAY_EVENTS[norm] ?? rawEvent;
-}
-
-function journalHasPointer(state: StateFile, filePath: string, pointer: string): boolean {
-  const target = normalizePath(filePath);
-  for (const book of Object.values(state.files)) {
-    if (normalizePath(book.path) !== target) continue;
-    if (book.entries.some((entry) => entry.pointer === pointer)) return true;
-  }
-  return false;
 }
 
 const STASH_FILE = "disabled-hooks.json";

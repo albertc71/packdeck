@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, settingsPlace, type ApplyOptions } from "./apply.ts";
+import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, journalHasPointer, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { folderEntries, isLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
@@ -172,15 +172,6 @@ function sharedAgentHarness(readBy: AgentReaders[], agent: AgentRecord, enabled:
 function harnessReloadLine(harness: HarnessId): string | null {
   const spec = HARNESSES.find((item) => item.id === harness);
   return spec ? reloadLine(spec) : null;
-}
-
-function journalHasPointer(state: StateFile, filePath: string, pointer: string): boolean {
-  const target = normalizePath(filePath);
-  for (const book of Object.values(state.files)) {
-    if (normalizePath(book.path) !== target) continue;
-    if (book.entries.some((entry) => entry.pointer === pointer)) return true;
-  }
-  return false;
 }
 
 function stripFrontMatterBody(text: string): string {

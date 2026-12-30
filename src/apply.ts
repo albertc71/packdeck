@@ -6848,6 +6848,27 @@ function editOwned(
 // restore to another file nor lends one file's record to another.
 const bookKey = (file: string): string => copyKey(file);
 
+// Match the resolved folder and filename settingsPlace writes to, without re-resolving saved book paths
+// (so a folder later replaced by a link cannot lend its record to another file) and refusing a symlinked
+// settings file (which settingsPlace never writes through).
+export function journalHasPointer(state: StateFile, filePath: string, pointer: string): boolean {
+  const file = path.resolve(filePath);
+  const folder = resolvedPlace(path.dirname(file));
+  if (folder === null) return false;
+  const place = path.join(folder, path.basename(file));
+  try {
+    if (fs.lstatSync(place, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
+  } catch {
+    return false;
+  }
+  const target = normalizePath(place);
+  for (const book of Object.values(state.files)) {
+    if (normalizePath(book.path) !== target) continue;
+    if (book.entries.some((entry) => entry.pointer === pointer)) return true;
+  }
+  return false;
+}
+
 // Where a settings write lands: the file's folder as the file system resolves it, and its own name. It must be inside
 // one of Packdeck's homes as they resolve, and the file there must not itself be a link, so the place checked is the
 // place written, whatever spelling led to it.
