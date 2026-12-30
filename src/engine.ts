@@ -2074,16 +2074,28 @@ export function openEngine(options: EngineOptions) {
         if (!insideClosed(leftOut, folder) && !unopened.has(folder)) unopened.set(folder, { path: folder, error });
       };
       const library: LibraryReads = { errors: new Map<string, string>(), closed: leftOut };
+      const withheld = (target?: string) => {
+        if (!target) return false;
+        if (isLeftOut(target)) return true;
+        try { return isLeftOut(fs.realpathSync(target)); } catch { return false; }
+      };
       const { installedRaw, installedInventory, allHooks, allAgents, allMcp, allCommands } = leavingOut(leftOut, () =>
         whileShowing(() => collectingSettingsErrors(library, () => {
           const missing = absentAgents(homes);
           // Read-only scan: rootSkills inspects folders without writing pack.json or retiring inventories.
-          const installedRaw = homes.skillRoots.flatMap((root) => rootSkills(root, quarantine, { knownName: recordedName(options.home, root), unopened: onUnopened }));
+          const installedRaw = homes.skillRoots
+            .filter((root) => !withheld(root.path))
+            .flatMap((root) => rootSkills(root, quarantine, { knownName: recordedName(options.home, root), unopened: onUnopened }))
+            .filter((skill) => !withheld(skill.directory));
           const installedInventory = buildInstalledInventory(homes, options.home, installedRaw, missing);
-          const allHooks = scanHooks(homes, options.home, { unopened: onUnopened });
-          const allAgents = scanAgents(homes, options.home, { unopened: onUnopened });
-          const allMcp = scanMcpServers(homes, options.home);
-          const allCommands = scanCommands(homes, options.home, { unopened: onUnopened });
+          const allHooks = scanHooks(homes, options.home, { unopened: onUnopened })
+            .filter((hook) => hook.sourceKind === "library" || !withheld(hook.sourceFile));
+          const allAgents = scanAgents(homes, options.home, { unopened: onUnopened })
+            .filter((agent) => agent.sourceKind === "library" || (!withheld(agent.sourceFile) && !withheld(agent.originalPath)));
+          const allMcp = scanMcpServers(homes, options.home)
+            .filter((srv) => srv.sourceKind === "library" || !withheld(srv.sourceFile));
+          const allCommands = scanCommands(homes, options.home, { unopened: onUnopened })
+            .filter((cmd) => cmd.sourceKind === "library" || !withheld(cmd.sourceFile));
           return { installedRaw, installedInventory, allHooks, allAgents, allMcp, allCommands };
         }), emptied),
       );
@@ -2453,10 +2465,12 @@ export function openEngine(options: EngineOptions) {
 
       const resolved = effectiveHomes();
       const preview = engine.previewCurrentStateProfile(resolved);
-      if (digest !== preview.digest) {
-        throw new PackdeckError("Your current setup changed since this preview was generated; review the updated preview before saving.");
-      }
       const skipped = preview.omitted.filter((item) => item.reason === "unopened-folder" || item.reason === "emptied-folder");
+      if (digest !== preview.digest) {
+        throw new PackdeckError(skipped.length
+          ? `Your current setup changed since this preview was generated; review the updated preview before saving. ${skipped.map((item) => item.detail).join(" ")}`
+          : "Your current setup changed since this preview was generated; review the updated preview before saving.");
+      }
       if (preview.members.length === 0) {
         throw new PackdeckError(skipped.length
           ? `No supported active items were found to save in a profile. ${skipped.map((item) => item.detail).join(" ")}`
@@ -2470,7 +2484,8 @@ export function openEngine(options: EngineOptions) {
       if (neededInstalled.size > 0) {
         const referenced = new Set([...profiles.flatMap((profile) => profile.members.map((member) => member.packId)), ...neededInstalled]);
         const quarantine = loadQuarantine(options.home);
-        // Only scan open skill roots that contributed skills to this profile so unavailable folders keep their saved inventories.
+        // Scan only open skill roots that contributed skills here; whole unavailable roots stay untouched by the save
+        // itself (a partially closed contributing root or a later snapshot/scan can still update its inventory).
         leavingOut(foldersToLeaveOut(options.home, resolved.homes), () => {
           for (const root of resolved.homes.skillRoots) {
             if (neededInstalled.has(`installed:${root.id}`)) scanRoot(options.home, root, referenced, quarantine);

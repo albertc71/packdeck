@@ -172,11 +172,20 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
                   <ul className="flex flex-col gap-1.5 text-xs">
                     {preview.omitted.map((item, idx) => (
                       <li key={`${item.reason}:${item.name}:${idx}`} className="flex flex-col gap-0.5 rounded border border-warning-border/50 bg-warning-soft/40 px-2 py-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-medium [overflow-wrap:anywhere]">{item.name}</span>
-                          <Badge variant="warning" className="px-1.5 py-0 text-[10px]">{OMISSION_LABELS[item.reason]}</Badge>
-                        </div>
-                        <span className="text-[11px] text-muted-foreground">{item.detail}</span>
+                        {item.kind === "folder" ? (
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="min-w-0 [overflow-wrap:anywhere] text-foreground">{item.detail}</span>
+                            <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">{OMISSION_LABELS[item.reason]}</Badge>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-medium [overflow-wrap:anywhere]">{item.name}</span>
+                              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">{OMISSION_LABELS[item.reason]}</Badge>
+                            </div>
+                            <span className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{item.detail}</span>
+                          </>
+                        )}
                       </li>
                     ))}
                   </ul>
