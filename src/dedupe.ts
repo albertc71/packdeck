@@ -1732,7 +1732,7 @@ export function localScriptPlace(
   const candidate = tokens[scriptIndex];
   if (!candidate || candidate.startsWith("-") || candidate.includes("${")) return null;
   if (baseDir === null && !path.isAbsolute(candidate)) return null;
-  const file = baseDir === null || path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(baseDir, candidate);
+  const file = baseDir === null || path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
   return within !== undefined && !insideRoot(file, [within]) ? null : { file, scriptIndex };
 }
 
