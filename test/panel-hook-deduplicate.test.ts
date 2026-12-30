@@ -136,22 +136,27 @@ function matchingProfiles(t: TestContext, present: ("claude" | "grok" | "gemini"
 
 // The Inspector promises fewer starts, not a different winner among equivalent parts in a profile.
 test("Deduplicate counts ordinary starts once each across both Work orders beside Home", (t) => {
-  const { homes, engine, generated, snapshot } = matchingProfiles(t, ["claude"]);
+  // Both readers of the generated plugin need a home so both start with one Work declaration.
+  const { homes, engine, generated, snapshot } = matchingProfiles(t, ["claude", "codex"]);
   const file = path.join(generated, "pd-work/hooks/hooks.json");
   const [start] = readJson(file).hooks.Stop;
   const profiles = path.join(homes.packdeck, "profiles.json");
-  const rows = () => snapshot().hooks.filter((row) => row.duplicateStatus.status === "active-duplicate")
-    .map((row) => [row.packId, Boolean(row.canDeduplicate)]).sort();
+  const rows = () => snapshot().hooks.map((row) => [row.packId, row.duplicateStatus.status, Boolean(row.canDeduplicate)]).sort();
   for (const swap of [false, true]) {
     if (swap) edit(profiles, (list) => { list.find((profile: { name: string }) => profile.name === "Work").members.reverse(); });
     for (const count of [1, 2]) {
       edit(file, (copy) => { copy.hooks.Stop = Array(count).fill(start); });
-      assert.deepEqual(rows(), [["first", count === 2], ["third", count === 2]], `Work starts: ${count}, swap: ${swap}`);
+      const extra = count === 2;
+      assert.deepEqual(rows(), [
+        ["first", "active-duplicate", extra],
+        ["second", extra ? "active-duplicate" : "inactive-duplicate", extra],
+        ["third", "active-duplicate", extra],
+      ], `Work starts: ${count}, swap: ${swap}`);
     }
   }
   engine.dedupe({ fix: true });
   assert.equal(readJson(file).hooks.Stop.length, 1);
-  assert.deepEqual(rows(), [["second", false], ["third", false]]);
+  assert.deepEqual(rows(), [["first", "inactive-duplicate", false], ["second", "active-duplicate", false], ["third", "active-duplicate", false]]);
 });
 
 // The README distinguishes a closed plugin that stops the entire fix from one it can replace or skip.
@@ -166,7 +171,7 @@ test("Deduplicate keeps a Claude Code warning but offers no rebuild beside a blo
     fs.cpSync(path.join(generated, "pd-work"), folder, { recursive: true });
   }
   const stops = [grok, path.join(grok, "pd-work"), path.join(grok, "pd-work/hooks"), current];
-  const continues = [former, cache, path.join(cache, "0.0.0"), path.join(generated, "pd-home/hooks")];
+  const continues = [path.dirname(current), former, path.dirname(cache), cache, path.join(cache, "0.0.0"), path.join(generated, "pd-home/hooks")];
   for (const folder of [...stops, ...continues]) closed([folder], () => {
     const { hooks, unopenedFolders } = snapshot();
     const own = hooks.find((row) => row.rootId === "claude")!;
