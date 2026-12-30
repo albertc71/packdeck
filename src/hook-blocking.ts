@@ -297,8 +297,12 @@ const DEFAULT_CANONICAL_EVENTS = new Map<string, string>([
 export function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undefined): string {
   const norm = normalizeHookEvent(rawEvent ?? "");
   if (dialect === "cursor") {
-    if (!norm || norm === "pretooluse" || norm === "beforeshellexecution" || norm === "hookscript") return "beforeShellExecution";
+    if (!norm || norm === "beforeshellexecution" || norm === "hookscript") return "beforeShellExecution";
+    if (norm === "pretooluse") return "preToolUse";
     if (norm === "posttooluse") return "postToolUse";
+    if (norm === "posttoolusefailure") return "postToolUseFailure";
+    if (norm === "subagentstart") return "subagentStart";
+    if (norm === "subagentstop") return "subagentStop";
     if (norm === "aftershellexecution") return "afterShellExecution";
     if (norm === "beforereadfile") return "beforeReadFile";
     if (norm === "afterfileedit") return "afterFileEdit";
