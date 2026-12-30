@@ -255,6 +255,51 @@ test("Deduplicate follows whether the next plugin keeps an approved skill hook",
   }
 });
 
+// Match loaded and future skill-hook occurrences once each by profile, skill folder and effective hook,
+// so a wildcard matcher with a different part ID stays retained while dropping one of two declarations offers a rebuild.
+test("Deduplicate matches skill hook occurrences by effective hook and count", (t) => {
+  const root = scratchFolder(t, "packdeck-hook-skill-occ-");
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.claude, { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = path.join(root, "release");
+  writeJson(path.join(pack, ".claude-plugin/plugin.json"), { name: "release", version: "1.0.0" });
+  const writeSkill = (name: string, hooksYaml: string) => {
+    const dir = path.join(pack, "skills", name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Ships a release.\nhooks:\n  Stop:\n${hooksYaml}---\nShip it.\n`);
+  };
+  const plain = "    - hooks:\n        - type: command\n          command: echo audit\n";
+  writeSkill("ship", plain);
+  writeSkill("tag", plain);
+  const { id } = engine.add(pack);
+  for (const hook of engine.hooks({ sourceKind: "library" })) engine.allowPart(hook.id, hook.approvalHash!);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", id);
+  engine.on("Work");
+  edit(path.join(homes.claude, "settings.json"), (settings) => { settings.hooks = { Stop: [{ hooks: [{ type: "command", command: "echo audit" }] }] }; });
+  const panel = createPanelRequests(engine);
+  const rows = () => panel["packdeck.snapshot"]().hooks.filter((row) => row.duplicateStatus.status === "active-duplicate")
+    .map((row) => [row.relativePath, Boolean(row.canDeduplicate)]).sort();
+
+  const publishedShip = path.join(homes.packdeck, "generated/marketplace/plugins/pd-work/skills/ship/SKILL.md");
+  const originalShip = fs.readFileSync(publishedShip, "utf8");
+  const hookLine = /^hooks: (.+)$/m.exec(originalShip)![1];
+  const parsed = JSON.parse(hookLine) as { Stop: Array<Record<string, unknown>> };
+  const writeShipHooks = (stop: Array<Record<string, unknown>>) =>
+    fs.writeFileSync(publishedShip, originalShip.replace(hookLine, JSON.stringify({ Stop: stop })));
+
+  // Case 1: published ship carries matcher "*" (different part ID) while the approved unqualified hook is back in the library.
+  writeShipHooks([{ matcher: "*", ...parsed.Stop[0] }]);
+  assert.deepEqual(rows(), [["settings.json", false], ["skills/tag/SKILL.md", false]], "wildcard copy still written back under unqualified ID");
+
+  // Case 2: published ship carries two identical occurrences while the library keeps only one approved declaration.
+  writeShipHooks([parsed.Stop[0], parsed.Stop[0]]);
+  assert.deepEqual(rows(), [["settings.json", true], ["skills/ship/SKILL.md", true], ["skills/tag/SKILL.md", true]], "extra duplicate occurrence can be dropped");
+  engine.dedupe({ fix: true });
+  assert.deepEqual(rows(), [["settings.json", false], ["skills/ship/SKILL.md", false], ["skills/tag/SKILL.md", false]], "after rebuild only one occurrence remains in ship");
+});
+
 // The README's Codex retry still helps when the replacement pack stands by beside a direct start.
 test("Deduplicate retries a stale Codex install when the replacement hook will stand by", {
   skip: process.platform === "win32" && "direct starts use a POSIX script's first line",

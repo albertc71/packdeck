@@ -4748,16 +4748,31 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       // A rebuild can clear an old plugin start even when two other rows will still match.
       const selection = plan.harnesses.find((entry) => entry.harness === harness);
       if (!selection || harness === "antigravity") return false;
-      return matchingCopies(harness).some((copy) => {
+      const copies = matchingCopies(harness);
+      // Match loaded and future skill-hook occurrences once each by profile, skill folder and effective hook.
+      const futureSkillHooks = peers.flatMap((row) => {
+        if (row.approvalStatus !== "allowed" || !parts.get(row.id)?.inText) return [];
+        const skillKey = path.dirname(path.resolve(row.sourceFile));
+        return selection.emittedProfileItems.flatMap((item) =>
+          item.kind === "skill" && item.skillKey === skillKey
+            ? [{ packId: row.packId, slug: item.slug, skillFolder: skillLinkName(item.name) }]
+            : [],
+        );
+      });
+      return copies.some((copy) => {
         // Only a whole pack writes hooks back into a skill. Another skill in the same plugin can keep
         // the same hook even when a personal copy displaces this one.
         if (copy.skillFolder) {
-          return !peers.some((row) => row.approvalStatus === "allowed" && parts.get(row.id)?.inText &&
-            copiesIn(row, harness).some(({ slug }) => slug === copy.slug) &&
-            copy.profile?.members.some((member) => member.packId === row.packId && isWholePackMember(member)) &&
-            selection.emittedProfileItems.some((item) => item.kind === "skill" && item.slug === copy.slug &&
-              item.skillKey === path.dirname(path.resolve(row.sourceFile)) && skillLinkName(item.name) === copy.skillFolder),
-          ) && copy.canReplace(plan);
+          const at = futureSkillHooks.findIndex((future) =>
+            future.slug === copy.slug &&
+            future.skillFolder === copy.skillFolder &&
+            Boolean(copy.profile?.members.some((member) => member.packId === future.packId && isWholePackMember(member))),
+          );
+          if (at >= 0) {
+            futureSkillHooks.splice(at, 1);
+            return false;
+          }
+          return copy.canReplace(plan);
         }
         return !selection.emittedProfileItems.some((item) =>
           item.kind === "hook" && item.slug === copy.slug && peers.some(({ id }) => id === item.partId) &&
