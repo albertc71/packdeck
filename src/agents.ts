@@ -8,6 +8,7 @@ import {
   readGrokCompatState,
   readGrokSubagentTogglesFromFile,
   SKIP_DIRS,
+  type DedupeOverlap,
 } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -595,6 +596,53 @@ function annotateAgentDuplicates(records: AgentRecord[]): void {
       };
     }
   }
+}
+
+// Marks personal subagents that an active former Antigravity copy also loads, from the same duplicate report Home and
+// Skills use. Joining on sourceFile instead of realpath avoids promoting unrelated symlink aliases or hiding shadows.
+export function markAgentPluginDuplicates(records: AgentRecord[], overlaps: readonly DedupeOverlap[]): AgentRecord[] {
+  const pluginOverlaps = overlaps.filter((overlap) =>
+    overlap.harness === "antigravity" &&
+    overlap.kind === "agent" &&
+    overlap.classification === "active-duplicate" &&
+    overlap.items.some((item) => item.sourceKind === "profile" && item.profileName === undefined),
+  );
+  if (pluginOverlaps.length === 0) return records;
+  const byPath = new Map<string, DedupeOverlap[]>();
+  for (const overlap of pluginOverlaps) {
+    for (const item of overlap.items) {
+      if (item.sourceKind !== "root") continue;
+      const key = normalizePath(item.path);
+      const list = byPath.get(key);
+      if (list) list.push(overlap);
+      else byPath.set(key, [overlap]);
+    }
+  }
+  if (byPath.size === 0) return records;
+  return records.map((agent) => {
+    if (agent.sourceKind !== "installed") return agent;
+    const matched = byPath.get(normalizePath(agent.sourceFile));
+    if (!matched) return agent;
+    const active = matched.filter((overlap) => agent.states.some((state) => state.harness === overlap.harness && state.status === "on"));
+    if (active.length === 0) return agent;
+    // Active duplicate outranks every other DuplicateStatus kind (unique, alias, inactive, standby, shadowed).
+    const isAlreadyActive = agent.duplicateStatus.status === "active-duplicate";
+    const harnesses = new Set<HarnessId>(isAlreadyActive ? (agent.duplicateStatus.harnesses ?? []) : []);
+    const details = new Set<string>(isAlreadyActive && agent.duplicateStatus.detail ? [agent.duplicateStatus.detail] : []);
+    for (const overlap of active) {
+      harnesses.add(overlap.harness);
+      if (overlap.detail) details.add(overlap.detail);
+    }
+    const detail = [...details].sort().join("; ");
+    return {
+      ...agent,
+      duplicateStatus: {
+        status: "active-duplicate",
+        harnesses: [...harnesses].sort(),
+        ...(detail ? { detail } : {}),
+      },
+    };
+  });
 }
 
 // unopened hears of each folder of subagents, or folder inside one, that Packdeck cannot look inside.

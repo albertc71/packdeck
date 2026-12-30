@@ -6,7 +6,7 @@ import { blockedSettingsAgents } from "./harnesses.ts";
 import { pluginSlug, readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { loadQuarantine, readingLibrary, readSwitches, settingsRead, settingsText, unreadInLibrary, unreadSetting } from "./store.ts";
+import { loadQuarantine, PackdeckError, readingLibrary, readSwitches, settingsRead, settingsText, unreadInLibrary, unreadSetting } from "./store.ts";
 import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   HarnessId,
@@ -512,15 +512,23 @@ export function readCodexSkillDescriptions(codexHome: string): CodexSkillDescrip
   }
 }
 
-export function readJsonSettings(file: string, read: SettingsReader = readIf): Record<string, unknown> {
-  const text = read(file);
+export function readJsonSettings(file: string, read: SettingsReader = readIf, onUnread?: (message: string) => void): Record<string, unknown> {
+  let text: string;
+  try {
+    text = read(file);
+  } catch (error) {
+    if (!onUnread) throw error;
+    onUnread(error instanceof PackdeckError ? error.message : unreadSetting(file, error));
+    return {};
+  }
   if (!text.trim()) return {};
   try {
     const parsed = JSON.parse(text);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
     return parsed;
   } catch (error) {
-    unreadSetting(file, error);
+    const message = unreadSetting(file, error);
+    onUnread?.(message);
     return {};
   }
 }
@@ -531,9 +539,9 @@ export function readClaudeOverrides(file: string, read: SettingsReader = readIf)
 }
 
 // The entries of Antigravity's own list of excluded skills. Each names a skill folder, wherever that folder is.
-export function antigravityExcludes(homes: Homes, read: SettingsReader = readIf): string[] {
+export function antigravityExcludes(homes: Homes, read: SettingsReader = readIf, onUnread?: (message: string) => void): string[] {
   if (homes.inactiveAgents?.includes("antigravity") || blockedSettingsAgents(homes).has("antigravity")) return [];
-  const { exclude } = readJsonSettings(path.join(homes.gemini, "skills.json"), read);
+  const { exclude } = readJsonSettings(path.join(homes.gemini, "skills.json"), read, onUnread);
   return Array.isArray(exclude) ? exclude.filter((item): item is string => typeof item === "string") : [];
 }
 

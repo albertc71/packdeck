@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
+import { markAgentPluginDuplicates } from "./agents.ts";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { liveText } from "./live-text.ts";
@@ -458,6 +459,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         unopened: named({ pluginFolder: true }),
         unopenedPlugin: (folder, error, above) => named(above ? { pluginFolder: true, switchesGoOn: true } : { profilePlugin: true })(folder, error),
       });
+      const markedSubagents = markAgentPluginDuplicates(subagents, dedupe.activeDuplicates);
       // Grok Build's own settings go by a skill's name and Antigravity's by its folder's name, so they hold off a
       // profile's copy too, although the plugin written for the agent has it. That copy's folder has the skill's name.
       const grokSkillsOff = engine.grokSkillsOff();
@@ -480,7 +482,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       const skillsLoaded = Object.fromEntries(harnesses.filter(({ harness }) => !unknown.has(harness)).map(({ harness, activeItems, emittedProfileItems, publishedSkills = [] }) =>
         [harness, [...new Set([
           ...activeItems.flatMap((item) => item.kind === "skill" ? [item.name] : []),
-          ...[...emittedProfileItems.flatMap((item) => item.kind === "skill" ? [item.name] : []), ...publishedSkills].filter((name) => !heldOff(harness, name)),
+          ...emittedProfileItems.flatMap((item) => item.kind === "skill" ? [item.name] : []).filter((name) => !heldOff(harness, name)),
+          // Antigravity published skills are already filtered by actual folder name in dedupe.ts.
+          ...(harness === "antigravity" ? publishedSkills : publishedSkills.filter((name) => !heldOff(harness, name))),
           ...keptByPlugin.flatMap((item) => item.harness === harness ? [item.name] : []),
         ])].sort()]));
       const allClashes = status.profiles.every((profile) => profile.on)
@@ -493,7 +497,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         unreadPackFiles,
         hooks,
         ...(rejectedAntigravityHookFile ? { rejectedAntigravityHookFile } : {}),
-        subagents,
+        subagents: markedSubagents,
         mcpServers: mcpServers.map((server) => ({ ...server, reach: mcpReach(server) })),
         partSummaries,
         ...(stashError ? { mcpStashError: stashError } : {}),

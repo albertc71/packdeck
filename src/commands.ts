@@ -10,8 +10,8 @@ import { frontMatterText } from "./front-matter.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, codexPluginSkillFile, codexPluginSkillName } from "./harness-state.ts";
 import type { LoadoutWarning } from "./loadout.ts";
-import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
-import { COMMANDS_RECORD, gateFrontMatter, packParts, type Inventory } from "./plugin-parts.ts";
+import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, resolveInstalledCommandFile, safeReadPlainBytes } from "./paths.ts";
+import { COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, gateFrontMatter, isSafeRelativeCommandPath, packParts, readCommandRecord, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import type { DiscoverOptions } from "./skills.ts";
@@ -241,10 +241,7 @@ function assignDuplicateAndCollisionStatuses(commands: SlashCommandRecord[], del
   }
 }
 
-const MAX_COMMANDS_RECORD_BYTES = 8 * 1024 * 1024;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-// Every place a published command's skill can have, which says by its folder which agents load it.
-const COMMAND_SKILL_FILE_RE = /^(?:command|codex|antigravity)-skills\/[^/\\]+\/SKILL\.md$/;
 
 interface EmittedCommandRecord {
   id: string;
@@ -257,11 +254,6 @@ interface EmittedCommandRecord {
 interface EmittedCommandsIndex {
   byProfile: Map<string, EmittedCommandRecord[]>;
   unavailable: Set<string>;
-}
-
-function isSafeRelativeCommandPath(rel: unknown): rel is string {
-  if (typeof rel !== "string" || !rel || rel.includes("\0") || path.isAbsolute(rel)) return false;
-  return !rel.split(/[\\/]/).some((seg) => seg === "" || seg === "." || seg === "..");
 }
 
 function hasCommandOutputDir(pluginDir: string): boolean {
@@ -284,8 +276,8 @@ function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loa
     try {
       const pluginDir = path.join(generatedRoot, "marketplace", "plugins", pluginSlug(p.name));
       const recPath = path.join(pluginDir, COMMANDS_RECORD);
-      const stat = fs.lstatSync(recPath, { throwIfNoEntry: false });
-      if (!stat) {
+      const record = readCommandRecord(recPath, generatedRoot);
+      if (record.status === "missing") {
         if (p.members.some((m) => m.kind === "command") || hasCommandOutputDir(pluginDir)) {
           unavailable.add(p.name);
         } else {
@@ -293,23 +285,13 @@ function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loa
         }
         continue;
       }
-      if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_COMMANDS_RECORD_BYTES) {
-        unavailable.add(p.name);
-        continue;
-      }
-      const bytes = safeReadPlainBytes(recPath, generatedRoot, MAX_COMMANDS_RECORD_BYTES);
-      if (!bytes) {
-        unavailable.add(p.name);
-        continue;
-      }
-      const parsed = JSON.parse(bytes.toString("utf8")) as { commands?: unknown };
-      if (!Array.isArray(parsed.commands)) {
+      if (record.status !== "ok") {
         unavailable.add(p.name);
         continue;
       }
       const valid: EmittedCommandRecord[] = [];
       let hadInvalidRow = false;
-      for (const item of parsed.commands) {
+      for (const item of record.commands) {
         if (!item || typeof item !== "object") {
           hadInvalidRow = true;
           continue;
@@ -547,16 +529,6 @@ function commandQuarantineState(homes: Homes, home: string, id: string): Command
   const entry = managedCommandQuarantine(home, installedCommandRoots(homes)).find((item) => item.id === baseId);
   if (!entry) return null;
   return installedCommandDestinationState(homes, baseId, entry);
-}
-
-function safeReadPlainBytes(file: string, boundary: string, maxBytes: number): Buffer | null {
-  try {
-    const leaf = routeLeaf(file, boundary);
-    if (!leaf || !leaf.isFile() || leaf.size > BigInt(maxBytes)) return null;
-    return readPlain(file, boundary, leaf, (fd) => fs.readFileSync(fd));
-  } catch {
-    return null;
-  }
 }
 
 // The command files in each agent's folder of commands. unopened hears of each such folder, or folder inside one, that

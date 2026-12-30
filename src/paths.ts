@@ -474,6 +474,16 @@ export function readPlain<T>(file: string, boundary: string, seen: fs.BigIntStat
   } finally { fs.closeSync(fd); }
 }
 
+export function safeReadPlainBytes(file: string, boundary: string, maxBytes: number): Buffer | null {
+  try {
+    const leaf = routeLeaf(file, boundary);
+    if (!leaf || !leaf.isFile() || leaf.size > BigInt(maxBytes)) return null;
+    return readPlain(file, boundary, leaf, (fd) => fs.readFileSync(fd));
+  } catch {
+    return null;
+  }
+}
+
 export async function readPlainYielding<T>(file: string, boundary: string, seen: fs.BigIntStats, read: (fd: number) => Promise<T>): Promise<T> {
   const { fd, check } = plainReader(file, boundary, seen);
   try {

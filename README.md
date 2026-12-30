@@ -669,6 +669,8 @@ If a pack's hook changed since you allowed it and the plugin Packdeck wrote earl
 
 If [an old plugin copy in Antigravity](docs/plugin-parts.md#antigravity-copies) still runs your hook, `packdeck dedupe --check` names that copy, `packdeck hooks` marks your settings hook `active-duplicate` and the Hooks page shows **Duplicate load**, even after you change or delete the pack, or rename or delete its profile. Antigravity's plugin setting and the hook's own `enabled` switch in the copy's `hooks.json` decide whether it runs, not the profile switch.
 
+If Antigravity still loads a skill or subagent from that copy and from your personal folder, `packdeck dedupe --check` names the old copy even without `hooks.json`. Home, Skills and Subagents show **Duplicate load**. The Matrix shows **Duplicate** for Antigravity. Packdeck includes the copy's skills in Antigravity's loaded skills unless `skills.json` excludes them by folder name.
+
 #### Claude Code mods
 
 A [mod](https://code.claude.com/docs/en/plugins/mods/overview) is JavaScript or TypeScript that a plugin loads through `modules` in a hooks file. **A mod runs with your own access and is not sandboxed: it can read and change your files, run programs and use the network.** Packdeck reads where a mod is declared and never runs, blocks or changes it.
