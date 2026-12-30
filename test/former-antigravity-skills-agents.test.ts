@@ -678,10 +678,49 @@ test("command record paths stay local to each former copy and reject escaping or
   }));
   write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true, "pd-other": true, "pd-linked": true } }));
 
-  const loaded = snapshot().skillsLoaded.antigravity ?? [];
+  const snap = snapshot();
+  const loaded = snap.skillsLoaded.antigravity ?? [];
   assert.equal(loaded.includes("alpha"), true);
   assert.equal(loaded.includes("beta"), true);
   assert.equal(loaded.includes("gamma"), false);
+  assert.ok(snap.dedupe.warnings.some((warning) => warning.path?.endsWith(COMMANDS_RECORD) && warning.message.includes("symlink")));
+  assert.equal(engine.dedupe({}).clean, false);
+});
+
+test("incomplete former copy scan warns and marks dedupe not clean while keeping readable siblings", (t) => {
+  const { homes, engine, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
+  engine.createProfile("Work");
+  engine.deleteProfile("Work");
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  writeCopy(copyDir, { hooksFile: false });
+  write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
+  write(personalAgentFile, markdown("subagent", AGENT));
+
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    const badSkill = write(path.join(copyDir, "skills", "unreadable-skill", "SKILL.md"), markdown("skill", "unreadable-skill"));
+    const closedSub = path.join(copyDir, "skills", "closed-sub");
+    fs.mkdirSync(closedSub, { recursive: true });
+    fs.chmodSync(badSkill, 0o000);
+    fs.chmodSync(closedSub, 0o000);
+    try {
+      const report = engine.dedupe({});
+      assert.equal(report.clean, false);
+      assert.deepEqual(report.activeDuplicates.map((item) => item.kind).sort(), ["agent", "skill"]);
+      assert.ok(report.warnings.some((warning) => warning.path === badSkill));
+      assert.ok(report.warnings.some((warning) => warning.path === closedSub));
+    } finally {
+      fs.chmodSync(badSkill, 0o644);
+      fs.chmodSync(closedSub, 0o755);
+    }
+  }
+
+  const badCopy = path.join(homes.gemini, "plugins", "pd-broken");
+  write(path.join(badCopy, "plugin.json"), "{broken");
+  write(path.join(badCopy, PARTS_RECORD), '{"parts":[]}\n');
+  const invalidReport = engine.dedupe({});
+  assert.equal(invalidReport.clean, false);
+  assert.deepEqual(invalidReport.activeDuplicates.map((item) => item.kind).sort(), ["agent", "skill"]);
+  assert.ok(invalidReport.warnings.some((warning) => warning.path === badCopy));
 });
 
 test("root plugin.json keeps driving hooks.json 1.1.0 when .gemini-plugin/plugin.json lacks $schema", (t) => {

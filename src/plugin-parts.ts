@@ -6,7 +6,7 @@ import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNN
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { shellHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { missingPlainly, reachedThroughLink, routeLeaf } from "./paths.ts";
+import { missingPlainly, reachedThroughLink, routeLeaf, safeReadPlainBytes } from "./paths.ts";
 import { isGone, isLink } from "./skills.ts";
 import { DEEPEST, WIDEST, beyondLimits, readBlockValue } from "./yaml-block.ts";
 import type { PackRecord, UnreadPackFile } from "./types.ts";
@@ -2379,13 +2379,43 @@ export const PARTS_RECORD = ".packdeck-parts.json";
 
 // Lists each command written into a generated plugin, with the file of the skill that offers it to Codex and Antigravity.
 export const COMMANDS_RECORD = ".packdeck-commands.json";
-export const MAX_COMMANDS_RECORD_BYTES = 8 * 1024 * 1024;
+const MAX_COMMANDS_RECORD_BYTES = 8 * 1024 * 1024;
 // Every place a published command's skill can have, which says by its folder which agents load it.
 export const COMMAND_SKILL_FILE_RE = /^(?:command|codex|antigravity)-skills\/[^/\\]+\/SKILL\.md$/;
 
 export function isSafeRelativeCommandPath(rel: unknown): rel is string {
   if (typeof rel !== "string" || !rel || rel.includes("\0") || path.isAbsolute(rel)) return false;
   return !rel.split(/[\\/]/).some((seg) => seg === "" || seg === "." || seg === "..");
+}
+
+export type CommandRecordRead =
+  | { status: "missing" }
+  | { status: "ok"; commands: unknown[] }
+  | { status: "unreadable"; reason: string };
+
+// Reads a plugin's commands record without following symlinks or blocking on pipes.
+export function readCommandRecord(file: string, boundary: string): CommandRecordRead {
+  let stat: fs.Stats | undefined;
+  try {
+    stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  } catch (error) {
+    return isGone(error) ? { status: "missing" } : { status: "unreadable", reason: (error as NodeJS.ErrnoException).code ?? "error" };
+  }
+  if (!stat) return { status: "missing" };
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_COMMANDS_RECORD_BYTES) {
+    return { status: "unreadable", reason: stat.isSymbolicLink() ? "symlink" : !stat.isFile() ? "not a regular file" : "too large" };
+  }
+  const bytes = safeReadPlainBytes(file, boundary, MAX_COMMANDS_RECORD_BYTES);
+  if (!bytes) return { status: "unreadable", reason: "unreadable or linked path" };
+  try {
+    const parsed = JSON.parse(bytes.toString("utf8")) as { commands?: unknown };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.commands)) {
+      return { status: "unreadable", reason: "invalid command record" };
+    }
+    return { status: "ok", commands: parsed.commands };
+  } catch {
+    return { status: "unreadable", reason: "invalid JSON" };
+  }
 }
 
 export function commandSkillName(file: string): string | null {

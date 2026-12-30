@@ -10,18 +10,18 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
-import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, readPlain, resolveHarnessHomes, routeLeaf, skillLinkName, skillNameKey } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, MAX_COMMANDS_RECORD_BYTES, packParts, PARTS_RECORD, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
+import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import type { FolderView } from "./returned-skills.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
-import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, settingsText, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 
@@ -1614,8 +1614,12 @@ function publishedSkillDirs(
       : ["./skills/"];
   const seen = new Set<string>();
   const found: Array<{ absRoot: string; skill: ReturnType<typeof discoverSkills>[number] }> = [];
+  const escaped = new Set<string>();
   const view = boundary
-    ? boundedFolderView(boundary.realRoot, (place) => pushWarningOnce(boundary.warnings, { code: "unreadable-path", harness: boundary.harness, path: place, message: `${place} links outside ${pluginDir}` }))
+    ? boundedFolderView(boundary.realRoot, (place) => {
+        escaped.add(place);
+        pushWarningOnce(boundary.warnings, { code: "unreadable-path", harness: boundary.harness, path: place, message: `${place} links outside ${pluginDir}` });
+      })
     : undefined;
   for (const relRoot of skillRoots) {
     const absRoot = path.resolve(pluginDir, relRoot);
@@ -1634,9 +1638,34 @@ function publishedSkillDirs(
     }
     try {
       if (!fs.existsSync(absRoot)) continue;
-      for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, { keepUnreadable: true, ...(view ? { view } : {}) })) {
+      for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, {
+        keepUnreadable: true,
+        ...(view ? { view } : {}),
+        ...(boundary ? {
+          unopened: (place: string, error: NodeJS.ErrnoException) => {
+            if (escaped.has(place)) return;
+            pushWarningOnce(boundary.warnings, {
+              code: "unreadable-path",
+              harness: boundary.harness,
+              path: place,
+              message: `${place} could not be opened (${error.code ?? "error"})`,
+            });
+          },
+        } : {}),
+      })) {
         if (boundary) {
-          if (skill.unreadable) continue;
+          if (skill.unreadable) {
+            const file = path.join(skill.directory, "SKILL.md");
+            if (!escaped.has(file)) {
+              pushWarningOnce(boundary.warnings, {
+                code: "unreadable-path",
+                harness: boundary.harness,
+                path: file,
+                message: `${file} could not be read (${skill.unreadable})`,
+              });
+            }
+            continue;
+          }
           const checkedSkill = resolveWithinPlugin(skill.directory, boundary.root, boundary.realRoot);
           if (checkedSkill.status !== "inside") {
             if (checkedSkill.status === "outside" || checkedSkill.status === "closed") {
@@ -1921,7 +1950,7 @@ function scanAgentDirectory(
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch (error) {
-    warnings.push({ code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+    pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     return;
   }
   const checkBound = (target: string): boolean => {
@@ -3722,33 +3751,46 @@ export function runDedupeCheck(
       selection.activeDuplicates = selection.activeDuplicates.filter(({ kind, items }) =>
         items.some((item) => item.sourceKind === "root") || (kind !== "hook" && loadsBoth(items)));
       const publishedSkillItems: DedupeItem[] = [];
-      const agyLoads = copyHarness === "antigravity" && mine.some(({ profile }) => !profile)
+      const agyLoadResult = copyHarness === "antigravity" && mine.some(({ profile }) => !profile)
         ? readAntigravityPluginLoads(homes.gemini, homes.userHome ?? "")
         : null;
+      if (agyLoadResult) {
+        const pluginsDir = path.join(homes.gemini, "plugins");
+        for (const message of agyLoadResult.warnings) {
+          pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: pluginsDir, message });
+        }
+      }
       const readCopyCommandSkills = (folder: string, bounded: boolean): Set<string> => {
         const local = new Set<string>();
         const commandsFile = path.join(folder, COMMANDS_RECORD);
-        let parsed: Record<string, unknown> | null = null;
+        let commands: unknown[] | undefined;
         if (bounded) {
+          let realRoot: string;
           try {
-            const realRoot = resolveLinks(folder);
-            // Match routeLeaf's prefix walk against the resolved root while keeping the displayed folder for item matching.
-            const realCommandsFile = path.join(realRoot, COMMANDS_RECORD);
-            const leaf = routeLeaf(realCommandsFile, realRoot);
-            if (!leaf || !leaf.isFile() || leaf.size > BigInt(MAX_COMMANDS_RECORD_BYTES)) return local;
-            const bytes = readPlain(realCommandsFile, realRoot, leaf, (fd) => fs.readFileSync(fd));
-            const raw = JSON.parse(bytes.toString("utf8"));
-            if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
-          } catch {
+            realRoot = resolveLinks(folder);
+          } catch (error) {
+            pushLinkWarning(warnings, folder, error, copyHarness, false);
             return local;
           }
+          // Match routeLeaf's prefix walk against the resolved root while keeping the displayed folder for item matching.
+          const record = readCommandRecord(path.join(realRoot, COMMANDS_RECORD), realRoot);
+          if (record.status === "unreadable") {
+            pushWarningOnce(warnings, {
+              code: "unreadable-path",
+              harness: copyHarness,
+              path: commandsFile,
+              message: `${commandsFile} could not be read (${record.reason})`,
+            });
+            return local;
+          }
+          commands = record.status === "ok" ? record.commands : undefined;
         } else {
-          parsed = readJsonSafe(commandsFile, [], copyHarness);
+          const parsed = readJsonSafe(commandsFile, [], copyHarness);
+          commands = Array.isArray(parsed?.commands) ? parsed.commands : undefined;
         }
-        const written = parsed?.commands;
-        if (!Array.isArray(written)) return local;
-        for (const item of written) {
-          const skillFile = item?.skillFile;
+        if (!commands) return local;
+        for (const item of commands) {
+          const skillFile = (item as { skillFile?: unknown } | null)?.skillFile;
           if (!isSafeRelativeCommandPath(skillFile) || !COMMAND_SKILL_FILE_RE.test(skillFile)) continue;
           local.add(normalizePath(path.join(folder, path.dirname(skillFile))));
         }
@@ -3757,7 +3799,20 @@ export function runDedupeCheck(
       const rawPublishedItems = mine.flatMap(({ folder, profile, slug, installedInCodex }) => {
         try {
           const isFormerAgy = !profile && copyHarness === "antigravity";
-          const agyLoad = isFormerAgy ? agyLoads?.get(slug) : undefined;
+          const agyLoad = isFormerAgy ? agyLoadResult?.loads.get(slug) : undefined;
+          if (isFormerAgy) {
+            for (const message of agyLoad?.warnings ?? []) {
+              pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message });
+            }
+            if (!agyLoad || (agyLoad.state === "unknown" && agyLoad.warnings.length === 0)) {
+              pushWarningOnce(warnings, {
+                code: "unreadable-path",
+                harness: "antigravity",
+                path: folder,
+                message: agyLoad?.stateDetail ?? `${folder} could not be checked`,
+              });
+            }
+          }
           const agyAdmitted = Boolean(
             agyLoad &&
             agyLoad.state === "on" &&
@@ -3795,26 +3850,18 @@ export function runDedupeCheck(
           return [];
         }
       });
-      let agyExcludes: string[] = [];
       let agyExcludesUnread = false;
-      if (copyHarness === "antigravity" && rawPublishedItems.some((item) => item.kind === "skill")) {
-        const skillsFile = path.join(homes.gemini, "skills.json");
-        try {
-          if (fs.lstatSync(skillsFile, { throwIfNoEntry: false }) !== undefined) {
-            const text = fs.readFileSync(skillsFile, "utf8");
-            if (text.trim()) {
-              const parsed = JSON.parse(text);
-              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
-              if (Array.isArray((parsed as Record<string, unknown>).exclude)) {
-                agyExcludes = ((parsed as Record<string, unknown>).exclude as unknown[]).filter((entry): entry is string => typeof entry === "string");
-              }
-            }
-          }
-        } catch (error) {
-          agyExcludesUnread = true;
-          pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: skillsFile, message: unreadSetting(skillsFile, error) });
-        }
-      }
+      const agyExcludes = copyHarness === "antigravity" && rawPublishedItems.some((item) => item.kind === "skill")
+        ? antigravityExcludes(homes, settingsText, (message) => {
+            agyExcludesUnread = true;
+            pushWarningOnce(warnings, {
+              code: "unreadable-path",
+              harness: "antigravity",
+              path: path.join(homes.gemini, "skills.json"),
+              message,
+            });
+          })
+        : [];
       const excludedSkill = (item: DedupeItem) =>
         item.kind === "skill" && (agyExcludesUnread || agyExcludes.some((entry) => isExactExcludeMatch(entry, path.basename(item.path))));
       const filterAgySkills = copyHarness === "antigravity" && (agyExcludesUnread || agyExcludes.length > 0);

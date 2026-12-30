@@ -2213,13 +2213,18 @@ function evaluateAntigravityPlugins(
   return evaluated;
 }
 
-export function readAntigravityPluginLoads(geminiHome: string, userHome: string): Map<string, AntigravityPluginLoad> {
+export interface AntigravityPluginLoads {
+  loads: Map<string, AntigravityPluginLoad>;
+  warnings: string[];
+}
+
+export function readAntigravityPluginLoads(geminiHome: string, userHome: string): AntigravityPluginLoads {
   const scan: PluginDiscovery = { warnings: [] };
-  const map = new Map<string, AntigravityPluginLoad>();
+  const loads = new Map<string, AntigravityPluginLoad>();
   for (const { parts: _parts, unopenedFolders: _unopened, installationUnknown: _unknown, ...entry } of evaluateAntigravityPlugins(geminiHome, userHome, scan, { stateOnly: true })) {
-    map.set(entry.pluginId, entry);
+    loads.set(entry.pluginId, entry);
   }
-  return map;
+  return { loads, warnings: scan.warnings };
 }
 
 // Never runs agy; reads only plugin metadata files in the Antigravity config folder.
