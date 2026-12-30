@@ -477,9 +477,13 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
                       ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } } })
                       : dialect === "codex" && p.name === "null-rewrite-is-allow"
                         ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: null } })
-                        : dialect === "codex" && p.name === "inject"
-                          ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "extra context" } })
-                          : p.stdout;
+                        : dialect === "codex" && p.name === "non-string-decision"
+                          ? JSON.stringify({ decision: 123 })
+                          : dialect === "codex" && p.name === "inject"
+                            ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "extra context" } })
+                            : dialect === "codex" && p.name === "deny"
+                              ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "no" } })
+                              : p.stdout;
         const v = parseHookVerdict({ dialect, event: caseEvent, exitCode: 0, stdout, stderr: "", ...config });
         const expectedKind = dialect === "cursor" && configuredClosed && p.name === "empty"
           ? "fail-closed"

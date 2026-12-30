@@ -2025,7 +2025,7 @@ function printHookTestResult(result: HookTestResult): void {
   console.log(`Verdict:  ${kind}${blocksAction ? " (blocks action)" : kind === "deny" || kind === "fail-closed" || kind === "invalid-json" ? " (does not block)" : ""}`);
   if (blockNote) console.log(`Blocking: ${visible(blockNote)}`);
   console.log(`Status:   ${statusPart}  duration: ${result.durationMs}ms  dialect: ${result.dialect}  event: ${visible(result.event)}`);
-  if (result.verdict.reason) console.log(`Reason:   ${visible(result.verdict.reason)}`);
+  if (result.verdict.reason && result.verdict.reason !== blockNote) console.log(`Reason:   ${visible(result.verdict.reason)}`);
   if (result.verdict.updatedInput !== undefined) {
     console.log(`Rewrite:  ${visible(JSON.stringify(result.verdict.updatedInput))}`);
   }
