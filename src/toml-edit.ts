@@ -926,6 +926,8 @@ export interface ParsedTomlHook {
   declarationSpans: HookDeclarationSpan[];
   // Shared reference to the enclosing group's spans so many children and subtables stay linear in memory and time.
   groupSpans?: HookDeclarationSpan[];
+  // True when a parted [[hooks.<Event>.hooks]] block omitted matcher and inherited a non-empty group matcher that older versions read as "".
+  legacyLostMatcher?: boolean;
   rawHookIndex?: number;
   groupOrderIndex?: number;
   // Exact character span of the removable block in source text (the [[hooks]] or [[hooks.<Event>]] / [[hooks.<Event>.hooks]] block).
@@ -1797,7 +1799,9 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         // This child also interrupts the other event if its next child follows here.
         currentEventBlock = null;
       }
-      const matcher = typeof fields.matcher === "string" ? fields.matcher : (ownerBlock?.matcher ?? "");
+      const ownMatcher = typeof fields.matcher === "string" ? fields.matcher : undefined;
+      const matcher = ownMatcher ?? ownerBlock?.matcher ?? "";
+      const legacyLostMatcher = ownMatcher === undefined && !parentMatch && matcher !== "";
       const groupIndex = ownerBlock ? ownerBlock.groupIndex : (eventGroupCounts.get(event) ?? 0);
       // Count every nested handler before skipping non-command/url entries so both group removal and legacy guardrail hookIndex stay aligned.
       const hookIndex = ownerBlock ? ownerBlock.hookIndex++ : 0;
@@ -1858,6 +1862,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         ...(last ? { grouped: { group: last.group, hook } } : {}),
         declarationSpans: [span],
         ...(ownerBlock ? { groupSpans: ownerBlock.groupSpans } : {}),
+        ...(legacyLostMatcher ? { legacyLostMatcher: true } : {}),
         groupIndex,
         hookIndex,
         rawHookIndex,
