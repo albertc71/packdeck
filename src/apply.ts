@@ -6851,23 +6851,30 @@ const bookKey = (file: string): string => copyKey(file);
 // Match the resolved folder and filename settingsPlace writes to, without re-resolving saved book paths
 // (so a folder later replaced by a link cannot lend its record to another file) and refusing a symlinked
 // settings file (which settingsPlace never writes through). Only an entry whose last recorded write matches
-// expectedWrote counts, so enabling an externally disabled item never claims a later manual switch-off.
+// expectedWrote counts, so enabling an externally disabled item never claims a later manual switch-off;
+// allowLegacySameSpelling keeps the old same-spelling match only for pre-upgrade entries written without wrote.
 export function journalHasPointer(
   state: StateFile,
   filePath: string,
   pointer: string,
   expectedWrote: string | ((wrote: string | undefined) => boolean),
+  allowLegacySameSpelling = false,
 ): boolean {
   const file = path.resolve(filePath);
   const place = placeIf(file, [path.dirname(file)]);
   if (place === null) return false;
   const target = normalizePath(place);
+  const sameSpelling = target === normalizePath(file);
   const matches = typeof expectedWrote === "function"
     ? expectedWrote
     : (wrote: string | undefined) => wrote === expectedWrote;
   for (const book of Object.values(state.files)) {
     if (normalizePath(book.path) !== target) continue;
-    if (book.entries.some((entry) => entry.pointer === pointer && matches(entry.wrote))) return true;
+    if (book.entries.some((entry) => entry.pointer === pointer && (
+      matches(entry.wrote) || (allowLegacySameSpelling && sameSpelling && entry.wrote === undefined)
+    ))) {
+      return true;
+    }
   }
   return false;
 }
@@ -7045,6 +7052,9 @@ function rememberJsonArray(
   remove: string[],
   // Items that hold a slash, such as a folder path, are journaled percent-encoded, as jarrayu.
   encoded = false,
+  // Only callers that read write direction back (Pi extensions) record wrote, keeping skill journals
+  // byte-stable across no-op replays so prior profile Undo snapshots stay valid.
+  recordWrote = false,
 ): string {
   let next = text.trim() === "" ? "{}\n" : text;
   const built: string[] = [];
@@ -7060,11 +7070,19 @@ function rememberJsonArray(
     next = setJsonKey(next, keyPath, key, []);
   }
   const current = jsonArray(next, keyPath, key);
-  for (const item of remove) {
-    remember(state, file, `${encoded ? "jarrayu" : "jarray"}:${[...keyPath, key].join("/")}/${encoded ? encodeURIComponent(item) : item}`, current.includes(item) ? "present" : "absent", "absent");
-  }
-  for (const item of add) {
-    remember(state, file, `${encoded ? "jarrayu" : "jarray"}:${[...keyPath, key].join("/")}/${encoded ? encodeURIComponent(item) : item}`, current.includes(item) ? "present" : "absent", "present");
+  const pointerOf = (item: string): string =>
+    `${encoded ? "jarrayu" : "jarray"}:${[...keyPath, key].join("/")}/${encoded ? encodeURIComponent(item) : item}`;
+  if (recordWrote) {
+    for (const item of remove) {
+      remember(state, file, pointerOf(item), current.includes(item) ? "present" : "absent", "absent");
+    }
+    for (const item of add) {
+      remember(state, file, pointerOf(item), current.includes(item) ? "present" : "absent", "present");
+    }
+  } else {
+    for (const item of [...add, ...remove]) {
+      remember(state, file, pointerOf(item), current.includes(item) ? "present" : "absent");
+    }
   }
   return editJsonStringArray(next, keyPath, key, add, remove);
 }
@@ -8321,7 +8339,7 @@ const NATIVE_HOOKS: Record<NativeHook["agent"], { file: (homes: Homes) => string
       const spelled = jsonArray(text, [], "extensions").filter((entry) => entry.startsWith("-") && piExtensionMatches(entry, extensionPath, piHome));
       if ((spelled.length === 0) === enabled) return text;
       const own = `-${extensionPath}`;
-      return rememberJsonArray(state, place, text, [], "extensions", enabled ? [] : [own], enabled ? [...new Set([own, ...spelled])] : [], true);
+      return rememberJsonArray(state, place, text, [], "extensions", enabled ? [] : [own], enabled ? [...new Set([own, ...spelled])] : [], true, true);
     },
   },
 };

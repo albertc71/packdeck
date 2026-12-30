@@ -3989,7 +3989,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
     const relPath = path.relative(extDir, targetPath).split(path.sep).join("/");
     const matchedExcl = exclusions.find((entry) => piExtensionMatches(entry, targetPath, piHome));
     const disabled = matchedExcl !== undefined;
-    const byPackdeck = disabled && journalHasPointer(state, piSettingsFile, `jarrayu:extensions/${encodeURIComponent(matchedExcl)}`, "present");
+    const byPackdeck = disabled && journalHasPointer(state, piSettingsFile, `jarrayu:extensions/${encodeURIComponent(matchedExcl)}`, "present", true);
     const status: EntityStateStatus = disabled ? (byPackdeck ? "off-packdeck" : "off-external") : "on";
     records.push({
       id: `pi:ext:${relPath}`,

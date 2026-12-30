@@ -9,7 +9,9 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { journalHasPointer, switchNativeHooks } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
-import { homesFromEnv } from "../src/paths.ts";
+import { normalizePath } from "../src/harness-state.ts";
+import { defaultHomes, homesFromEnv } from "../src/paths.ts";
+import { readHistory } from "../src/plugins.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { commandHome } from "./command-home.ts";
 import { canLinkFiles } from "./link-swap.ts";
@@ -372,7 +374,8 @@ test("bounded check: Packdeck switch-offs read off-packdeck and external/repoint
   }
 
   // An originally-on Pi extension switched off then back on by Packdeck must read off-external if later disabled
-  // by hand, and a legacy journal entry lacking wrote must not guess ownership from before.
+  // by hand, and a legacy journal entry lacking wrote keeps its old same-spelling match only in an untouched plain
+  // home after safe-place checks (never in a linked home or after the home/file target changes).
   {
     const root = scratchFolder(t, "packdeck-pi-direction-");
     const { homes, engine, pi, piOurs } = seedWorld(root, "direct-link");
@@ -391,11 +394,145 @@ test("bounded check: Packdeck switch-offs read off-packdeck and external/repoint
       for (const entry of book.entries) delete entry.wrote;
     }
     saveState(homes.packdeck, state);
-    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "legacy pi journal without wrote does not guess off-packdeck");
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "legacy linked pi journal without wrote does not match");
     cases += 1;
   }
 
-  assert.ok(cases === 90 || cases === 86, `expected 90 (or 86 without file symlinks) bounded cases, ran ${cases}`);
+  {
+    const root = scratchFolder(t, "packdeck-pi-legacy-plain-");
+    const { homes, engine, pi, piOurs } = seedWorld(root, "plain");
+    const piSettingsFile = path.join(pi.home, "settings.json");
+    const piPointer = `jarrayu:extensions/${encodeURIComponent(`-${piOurs}`)}`;
+    engine.toggleHook("pi:ext:guard.ts", false, "pi");
+    const state = loadState(homes.packdeck);
+    for (const book of Object.values(state.files)) {
+      for (const entry of book.entries) delete entry.wrote;
+    }
+    saveState(homes.packdeck, state);
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-packdeck", "untouched legacy plain-home pi switch-off keeps off-packdeck");
+    cases += 1;
+
+    if (canLinkFiles(t, root)) {
+      const settingsText = fs.readFileSync(piSettingsFile, "utf8");
+      const externalCopy = path.join(root, "legacy-pi-settings-copy.json");
+      fs.writeFileSync(externalCopy, settingsText);
+      fs.unlinkSync(piSettingsFile);
+      fs.symlinkSync(externalCopy, piSettingsFile);
+      assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "symlinked settings.json refuses legacy plain-home fallback");
+      assert.equal(journalHasPointer(loadState(homes.packdeck), piSettingsFile, piPointer, "present", true), false);
+      fs.unlinkSync(piSettingsFile);
+      fs.writeFileSync(piSettingsFile, settingsText);
+      assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-packdeck");
+      cases += 1;
+    }
+
+    const savedPlain = path.join(root, "legacy-pi-plain-saved");
+    const otherHome = path.join(root, "legacy-pi-other");
+    fs.cpSync(pi.home, otherHome, { recursive: true });
+    fs.renameSync(pi.home, savedPlain);
+    fs.symlinkSync(otherHome, pi.home, "junction");
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "plain-to-link replacement refuses legacy plain-home fallback");
+    fs.unlinkSync(pi.home);
+    fs.renameSync(savedPlain, pi.home);
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-packdeck");
+    cases += 1;
+
+    engine.toggleHook("pi:ext:guard.ts", true, "pi");
+    const doc = JSON.parse(fs.readFileSync(piSettingsFile, "utf8")) as { extensions: string[] };
+    doc.extensions.push(`-${piOurs}`);
+    fs.writeFileSync(piSettingsFile, json(doc));
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "legacy plain-home pi enabled then re-disabled by hand reads off-external");
+    cases += 1;
+  }
+
+  assert.ok(cases === 94 || cases === 89, `expected 94 (or 89 without file symlinks) bounded cases, ran ${cases}`);
+});
+
+test("no-op replay of Antigravity exclude and Pi skills journals preserves field shape, entry order, and profile Undo", (t: TestContext) => {
+  const root = scratchFolder(t, "packdeck-skill-journal-replay-");
+  const homes = defaultHomes(root);
+  for (const dir of [homes.packdeck, homes.claude, homes.codex, homes.gemini, homes.grok, homes.pi!]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const writeSkill = (dir: string, name: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Test skill ${name}.\n---\nBody.\n`);
+  };
+
+  writeSkill(path.join(homes.gemini, "skills", "off-agy"), "off-agy");
+  writeSkill(path.join(homes.gemini, "skills", "on-agy"), "on-agy");
+  const agySkillsFile = path.join(homes.gemini, "skills.json");
+  const origAgy = json({ exclude: ["on-agy"] });
+  fs.writeFileSync(agySkillsFile, origAgy);
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), "[cli]\ninstaller = \"internal\"\n");
+
+  const offPiDir = path.join(homes.pi!, "skills", "off-pi");
+  const onPiDir = path.join(homes.pi!, "skills", "on-pi");
+  writeSkill(offPiDir, "off-pi");
+  writeSkill(onPiDir, "on-pi");
+  const piSettings = path.join(homes.pi!, "settings.json");
+  const origPi = json({ skills: [`-${onPiDir}`] });
+  fs.writeFileSync(piSettings, origPi);
+
+  const packSource = path.join(root, "demo-pack");
+  writeSkill(path.join(packSource, "skills", "demo"), "demo");
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(packSource);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id, "demo");
+  engine.installed();
+  engine.skillSwitchMany([
+    { packId: "installed:gemini", name: "off-agy", harness: "antigravity", enabled: false },
+    { packId: "installed:gemini", name: "on-agy", harness: "antigravity", enabled: true },
+    { packId: "installed:pi", name: "off-pi", harness: "pi", enabled: false },
+    { packId: "installed:pi", name: "on-pi", harness: "pi", enabled: true },
+  ]);
+
+  const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
+  const historyEntry = readHistory(homes.packdeck).sets.find((item) => item.id === set.id);
+  assert.ok(
+    historyEntry?.targets.some((target) => path.basename(target.path) === "state.json" && target.afterJournal !== undefined),
+    "profile set must record state.json with afterJournal",
+  );
+
+  const stateFile = path.join(homes.packdeck, "state.json");
+  const state = loadState(homes.packdeck);
+  const agyBook = Object.values(state.files).find((book) => normalizePath(book.path) === normalizePath(agySkillsFile));
+  const agyEntries = agyBook?.entries.filter((entry) => entry.pointer.startsWith("jarray:exclude/")) ?? [];
+  assert.deepEqual(
+    agyEntries.map((entry) => entry.pointer),
+    ["jarray:exclude/off-agy", "jarray:exclude/on-agy"],
+    "Antigravity exclude journal keeps add-before-remove order",
+  );
+  for (const entry of agyEntries) {
+    assert.equal(Object.prototype.hasOwnProperty.call(entry, "wrote"), false, `Antigravity ${entry.pointer} must not record wrote`);
+  }
+
+  const piBook = Object.values(state.files).find((book) => normalizePath(book.path) === normalizePath(piSettings));
+  const piEntries = piBook?.entries.filter((entry) => entry.pointer.startsWith("jarrayu:skills/")) ?? [];
+  assert.deepEqual(
+    piEntries.map((entry) => entry.pointer),
+    [`jarrayu:skills/${encodeURIComponent(`-${offPiDir}`)}`, `jarrayu:skills/${encodeURIComponent(`-${onPiDir}`)}`],
+    "Pi skills journal keeps add-before-remove order",
+  );
+  for (const entry of piEntries) {
+    assert.equal(Object.prototype.hasOwnProperty.call(entry, "wrote"), false, `Pi ${entry.pointer} must not record wrote`);
+  }
+
+  const stateBeforeReplay = fs.readFileSync(stateFile, "utf8");
+  const agyBeforeReplay = fs.readFileSync(agySkillsFile, "utf8");
+  const piBeforeReplay = fs.readFileSync(piSettings, "utf8");
+
+  engine.dedupe({ fix: true });
+
+  assert.equal(fs.readFileSync(agySkillsFile, "utf8"), agyBeforeReplay, "no-op replay leaves Antigravity skills.json unchanged");
+  assert.equal(fs.readFileSync(piSettings, "utf8"), piBeforeReplay, "no-op replay leaves Pi settings unchanged");
+  assert.equal(fs.readFileSync(stateFile, "utf8"), stateBeforeReplay, "no-op replay leaves state.json byte-identical");
+
+  engine.plugins.undo(set.id);
+  assert.equal(fs.readFileSync(agySkillsFile, "utf8"), agyBeforeReplay, "Undo succeeds without altering Antigravity skills.json");
+  assert.equal(fs.readFileSync(piSettings, "utf8"), piBeforeReplay, "Undo succeeds without altering Pi settings.json");
 });
 
 test("CLI packdeck agents and hooks report off-packdeck for Packdeck switch-offs and off-external for external ones in a linked Grok home", async (t: TestContext) => {
