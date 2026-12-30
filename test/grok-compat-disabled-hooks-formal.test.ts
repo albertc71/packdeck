@@ -1032,12 +1032,12 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
       const idY = engine.hooks({ harness: "grok" }).find((h) => h.command === "echo grokY")!.id;
       const origEnsure = settingsAclOps.ensurePrivateStaging;
       let mutatedDuringStaging = false;
-      settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+      settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
         if (sourceFile === disabledPath && !mutatedDuringStaging) {
           mutatedDuringStaging = true;
           write(".claude/settings.json", claudeAB);
         }
-        return origEnsure(sourceFile, target, identity);
+        return origEnsure(sourceFile, target, identity, links);
       };
       try {
         assert.throws(() => engine.toggleHook(idY, true, "grok"), /also matches a hook in/);
@@ -1155,12 +1155,12 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
           }
         };
       } else {
-        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
           if (sourceFile === disabledPath && !mutated) {
             mutated = true;
             write(".claude/settings.json", docABC);
           }
-          return origEnsure(sourceFile, target, identity);
+          return origEnsure(sourceFile, target, identity, links);
         };
       }
       try {
@@ -1767,11 +1767,52 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         assert.equal(fs.existsSync(codexDir), false);
         const restoreNotices = engine.restore(true);
         assert.ok(
-          restoreNotices.some((line) => line.includes("global/settings:pre_tool_use[0].hooks[0]") && line.includes("echo noisy")),
+          restoreNotices.some((line) => line.includes(".cursor") && line.includes("missing")),
           restoreNotices.join(" | "),
         );
         assert.equal(fs.existsSync(cursorDir), false);
+        assert.equal(fs.existsSync(codexDir), false);
         assert.deepEqual(disabledTargets(independentGrokHooks(home)), ["claude:settings.json|pre_tool_use|echo noisy"]);
+
+        // Also exercise full engine.restore(true) directly hitting the parent-creation redirect guard when the
+        // target parent is not currently an agent's own folder (e.g., ~/.claude after CLAUDE_CONFIG_DIR moved),
+        // or when a stashed file's parent is absent outside missing-agent-folder skipping.
+        {
+          const { home: rHome, homes: rHomes, write: rWrite, engine: rEngine } = openFixture(t, "packdeck-compat-restore-redirect-restore-");
+          const rClaudeDir = path.join(rHome, ".claude");
+          const rClaudePath = path.join(rClaudeDir, "settings.json");
+          const rCursorPath = path.join(rHome, ".cursor", "hooks.json");
+          const rHooksDir = path.join(rHome, ".grok", "hooks");
+          rWrite(".cursor/hooks.json", makeGroupJson(COMPAT_FILES[2], ["echo noisy"]));
+          rWrite(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claude-only"]));
+          rWrite(".grok/disabled-hooks", "global/hooks:pre_tool_use[0].hooks[0]\n");
+          const claudeId = rEngine.hooks().find((h) => h.sourceFile === rClaudePath && h.command === "echo claude-only")!.id;
+          rEngine.toggleHook(claudeId, false);
+          fs.rmSync(rClaudeDir, { recursive: true });
+          fs.mkdirSync(rHooksDir, { recursive: true });
+          fs.symlinkSync("../../.claude/../.cursor/hooks.json", path.join(rHooksDir, "linked.json"));
+
+          const customClaudeDir = path.join(rHome, ".custom-claude");
+          fs.mkdirSync(customClaudeDir, { recursive: true });
+          const movedEngine = openEngine({
+            home: rHomes.packdeck,
+            homes: {
+              ...rHomes,
+              claude: customClaudeDir,
+              skillRoots: rHomes.skillRoots.filter((r) => !r.path.startsWith(rClaudeDir)),
+            },
+            allowRoots: [rHome],
+          });
+          assert.deepEqual(disabledTargets(independentGrokHooks(rHome)), ["cursor:hooks.json|pre_tool_use|echo noisy"]);
+          const redirectNotices = movedEngine.restore(true);
+          assert.ok(
+            redirectNotices.some((line) => line.includes("global/hooks:pre_tool_use[0].hooks[0]") && line.includes("echo noisy")),
+            redirectNotices.join(" | "),
+          );
+          assert.equal(fs.existsSync(rClaudeDir), false);
+          assert.equal(fs.readFileSync(rCursorPath, "utf8"), makeGroupJson(COMPAT_FILES[2], ["echo noisy"]));
+          assert.deepEqual(disabledTargets(independentGrokHooks(rHome)), ["cursor:hooks.json|pre_tool_use|echo noisy"]);
+        }
 
         if (fs.existsSync(codexPath)) {
           const codexBack = engine.hooks().find((h) => h.sourceFile === codexPath && h.command === "echo codex-only")!.id;
@@ -1815,9 +1856,9 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         if (stage === "beforeWrite") {
           onWrite = (file) => { if (file === cursorPath) plantLink(); };
         } else {
-          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
             if (sourceFile === cursorPath) plantLink();
-            return origEnsure(sourceFile, target, identity);
+            return origEnsure(sourceFile, target, identity, links);
           };
         }
         try {
@@ -1882,7 +1923,7 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         const origEnsure = settingsAclOps.ensurePrivateStaging;
         let replaced = false;
         let replacementIno = 0n;
-        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
           if (sourceFile === cursorPath && !replaced) {
             replaced = true;
             fs.rmSync(cursorDir, { recursive: true });
@@ -1890,7 +1931,7 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
             replacementIno = fs.lstatSync(cursorDir, { bigint: true }).ino;
             fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "linked.json"));
           }
-          return origEnsure(sourceFile, target, identity);
+          return origEnsure(sourceFile, target, identity, links);
         };
         try {
           assert.throws(() => engine.toggleHook(cursorId, true), /was replaced after Packdeck created it/);
@@ -2142,9 +2183,9 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         if (stage === "beforeWrite") {
           onWrite = (file) => { if (file === codexPath) plantLink(); };
         } else {
-          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
             if (sourceFile === codexPath) plantLink();
-            return origEnsure(sourceFile, target, identity);
+            return origEnsure(sourceFile, target, identity, links);
           };
         }
         try {
@@ -2356,12 +2397,12 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
 
         const origEnsure = settingsAclOps.ensurePrivateStaging;
         let injected = false;
-        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
           if (sourceFile === cursorPath && !injected) {
             injected = true;
             write(".grok/disabled-hooks", "global/linked:pre_tool_use[0].hooks[0]\n");
           }
-          return origEnsure(sourceFile, target, identity);
+          return origEnsure(sourceFile, target, identity, links);
         };
         try {
           assert.throws(
@@ -2397,12 +2438,12 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
 
         const origEnsure = settingsAclOps.ensurePrivateStaging;
         let injected = false;
-        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
           if (sourceFile === cursorPath && !injected) {
             injected = true;
             write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[0]\n");
           }
-          return origEnsure(sourceFile, target, identity);
+          return origEnsure(sourceFile, target, identity, links);
         };
         try {
           assert.throws(
@@ -2445,7 +2486,7 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
 
         const origEnsure = settingsAclOps.ensurePrivateStaging;
         let injected = false;
-        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
           if (sourceFile === cursorPath && !injected) {
             injected = true;
             if (variant === "replaced-command") {
@@ -2454,7 +2495,7 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
             write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo claude-0", "echo claude-new"]));
             throw new Error("simulated staging failure");
           }
-          return origEnsure(sourceFile, target, identity);
+          return origEnsure(sourceFile, target, identity, links);
         };
         try {
           assert.throws(
@@ -2557,12 +2598,12 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         let codexFailed = false;
         let injectedDuringUndo = false;
         const origEnsure = settingsAclOps.ensurePrivateStaging;
-        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
           if (codexFailed && sourceFile === claudePath && !injectedDuringUndo) {
             injectedDuringUndo = true;
             write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[1]\n");
           }
-          return origEnsure(sourceFile, target, identity);
+          return origEnsure(sourceFile, target, identity, links);
         };
         onWrite = (file) => {
           if (file === codexPath) {
@@ -3094,9 +3135,9 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         if (stage === "beforeWrite") {
           onWrite = (file) => { if (file === targetPath) injectLine(); };
         } else {
-          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
             if (sourceFile === targetPath) injectLine();
-            return origEnsure(sourceFile, target, identity);
+            return origEnsure(sourceFile, target, identity, links);
           };
         }
         try {
@@ -3174,12 +3215,12 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
             }
           };
         } else {
-          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
             if (sourceFile === claudePath && !injected) {
               injected = true;
               addPostToolUse();
             }
-            return origEnsure(sourceFile, target, identity);
+            return origEnsure(sourceFile, target, identity, links);
           };
         }
         try {
@@ -3561,12 +3602,12 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         if (label === "distinct-env") {
           const origEnsure = settingsAclOps.ensurePrivateStaging;
           let mutated = false;
-          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
             if (sourceFile === disabledPath && !mutated) {
               mutated = true;
               write(".grok/requirements.toml", reqMid.replace('SLOT = "C"', 'SLOT = "B"'));
             }
-            return origEnsure(sourceFile, target, identity);
+            return origEnsure(sourceFile, target, identity, links);
           };
           try {
             assert.throws(() => engine.toggleHook(idC, true, "grok"), /changed while Packdeck was preparing|now matches/);
@@ -3685,12 +3726,12 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         const claudeId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo claude-only")!.id;
         const origEnsure = settingsAclOps.ensurePrivateStaging;
         let tampered = false;
-        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
           if (sourceFile === claudePath && !tampered) {
             tampered = true;
             fs.writeFileSync(stashFile, "[]\n");
           }
-          return origEnsure(sourceFile, target, identity);
+          return origEnsure(sourceFile, target, identity, links);
         };
         try {
           assert.throws(() => engine.toggleHook(claudeId, false), /no longer holds the saved recovery record/);
@@ -3795,14 +3836,14 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
 
         const origEnsure = settingsAclOps.ensurePrivateStaging;
         let injected = false;
-        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
           if (sourceFile === cursorPath && !injected) {
             injected = true;
             fs.symlinkSync("../../.cursor/../.claude/settings.json", path.join(hooksDir, "linked.json"));
             write(".claude/settings.json", makeHttpSettings("secret-route-beta"));
             throw new Error("simulated staging failure");
           }
-          return origEnsure(sourceFile, target, identity);
+          return origEnsure(sourceFile, target, identity, links);
         };
         try {
           assert.throws(
@@ -3908,7 +3949,7 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
         const claudeId = engine.hooks().find((h) => h.sourceFile === claudePath && h.command === "echo claude-only")!.id;
         const origEnsure = settingsAclOps.ensurePrivateStaging;
         let editedStash = "";
-        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+        settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
           if (sourceFile === claudePath && !editedStash) {
             const records = JSON.parse(fs.readFileSync(stashFile, "utf8")) as Array<{ hookSnapshot: { name: string } }>;
             records[0].hookSnapshot.name = "hand-edited-backup";
@@ -3916,7 +3957,7 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
             fs.writeFileSync(stashFile, editedStash);
             fs.appendFileSync(claudePath, "\n");
           }
-          return origEnsure(sourceFile, target, identity);
+          return origEnsure(sourceFile, target, identity, links);
         };
         try {
           assert.throws(() => engine.toggleHook(claudeId, false), /no longer holds the saved recovery record/);
@@ -4101,12 +4142,12 @@ test("example: custom CLAUDE_CONFIG_DIR, shared-line collision, mixed native-Gro
             }
           };
         } else {
-          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+          settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
             if (sourceFile === cursorPath && !injected) {
               injected = true;
               addPostToolUse();
             }
-            return origEnsure(sourceFile, target, identity);
+            return origEnsure(sourceFile, target, identity, links);
           };
         }
         try {
@@ -4244,13 +4285,13 @@ test("spec check replay: recovery orders from written finite-state spec against 
       }
       return origRename(oldPath, newPath);
     });
-    settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity) => {
+    settingsAclOps.ensurePrivateStaging = (sourceFile, target, identity, links) => {
       if (dropFailed && sourceFile === claudePath && !mutatedDuringComp) {
         mutatedDuringComp = true;
         write(".claude/settings.json", makeGroupJson(COMPAT_FILES[0], ["echo log"]) + "\n");
         write(".grok/disabled-hooks", "global/settings:pre_tool_use[0].hooks[1]\n");
       }
-      return origEnsure(sourceFile, target, identity);
+      return origEnsure(sourceFile, target, identity, links);
     };
     try {
       assert.throws(() => engine.toggleHook(noisyId, true), /simulated drop failure.*rollback failed.*settings\.json changed.*kept stashed record/);
