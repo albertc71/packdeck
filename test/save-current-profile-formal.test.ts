@@ -171,8 +171,8 @@ const ALL_AGENT_FOLDERS = [
 
 // Intent: whichever agent folder or subfolder cannot be opened, or is found empty after Packdeck wrote in it,
 // previewing and saving what is on now stays read-only on preview, includes every supported active item outside the
-// unavailable folder, names the unavailable folder in preview and save effects, preserves saved inventories for unavailable
-// folders, and invalidates digests when availability changes.
+// unavailable folder, names the unavailable folder in preview and save effects, preserves saved inventories for whole
+// unavailable agent roots during the direct save itself, and invalidates digests when availability changes.
 test("bounded check: save-current-profile works beside closed agent folders, linked folders, closed subfolders and emptied folders", { skip: skipClosed }, (t) => {
   const buildWorld = (linked?: string) => {
     const world = agentFolders(t);
@@ -347,60 +347,88 @@ test("save-current-profile refuses naming the unavailable folder when nothing el
 });
 
 // Intent: when an agent folder was replaced while a stopped write still waits to put back the original folder's settings,
-// previewCurrentStateProfile and saveCurrentStateProfile must exclude plain skills (even those another open agent reads),
-// subagents, hooks, MCP servers and slash commands placed in the replacement folder and name that folder.
-test("save-current-profile excludes plain files in a replacement folder waiting on a stopped write, including skills read by another agent", (t) => {
-  const home = scratchFolder(t, "packdeck-capture-replaced-");
-  const homes = defaultHomes(home);
-  for (const dir of [homes.claude, homes.codex, homes.grok, homes.cursor!]) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
-  fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
-  fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
-  writeSkill(path.join(homes.codex, "skills/deploy-checks"), "deploy-checks");
-  fs.mkdirSync(path.join(homes.cursor!, "commands"), { recursive: true });
-  fs.writeFileSync(path.join(homes.cursor!, "commands/release.md"), "---\ndescription: Release\n---\n\nRelease.\n");
-  writeSkill(path.join(home, "team/skills/sprint-notes"), "sprint-notes");
+// previewCurrentStateProfile and saveCurrentStateProfile must exclude plain skills (including skills another open agent
+// reads and open skill directories whose SKILL.md links into the replacement folder), subagents, hooks and slash commands
+// under the replacement folder and name that folder.
+test("save-current-profile excludes plain and linked files in a replacement folder waiting on a stopped write", { skip: process.platform === "win32" && "Links to files need a right that Windows accounts lack by default." }, (t) => {
+  const buildReplacementWorld = (triggerWaiting: boolean) => {
+    const home = scratchFolder(t, triggerWaiting ? "packdeck-capture-replaced-" : "packdeck-capture-readable-");
+    const homes = defaultHomes(home);
+    for (const dir of [homes.claude, homes.codex, homes.grok, homes.cursor!]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+    fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
+    fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+    writeSkill(path.join(homes.codex, "skills/deploy-checks"), "deploy-checks");
+    fs.mkdirSync(path.join(homes.cursor!, "commands"), { recursive: true });
+    fs.writeFileSync(path.join(homes.cursor!, "commands/release.md"), "---\ndescription: Release\n---\n\nRelease.\n");
+    writeSkill(path.join(home, "team/skills/sprint-notes"), "sprint-notes");
 
-  const realClaude = path.join(home, ".claude-original");
-  let replaced = false;
-  const engine = openEngine({
-    home: homes.packdeck,
-    homes,
-    allowRoots: [home],
-    registerWithCli: false,
-    beforeWrite: (file) => {
-      if (!replaced && file.startsWith(homes.codex)) {
-        replaced = true;
-        fs.renameSync(homes.claude, realClaude);
-        fs.mkdirSync(homes.claude, { recursive: true });
-        throw new Error("disk full");
-      }
-    },
-  });
-  const { id } = engine.add(path.join(home, "team"));
-  engine.createProfile("Daily");
-  engine.addToProfile("Daily", id);
-  const set = { operations: [{ op: "switch" as const, id: "profile:Daily", enabled: true }] };
-  const checked = engine.plugins.check(set);
-  assert.throws(() => engine.plugins.apply(set, checked.digest), /disk full/);
-  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-waiting.json")), true);
+    const realClaude = path.join(home, ".claude-original");
+    let replaced = false;
+    const engine = openEngine({
+      home: homes.packdeck,
+      homes,
+      allowRoots: [home],
+      registerWithCli: false,
+      beforeWrite: triggerWaiting ? (file) => {
+        if (!replaced && file.startsWith(homes.codex)) {
+          replaced = true;
+          fs.renameSync(homes.claude, realClaude);
+          fs.mkdirSync(homes.claude, { recursive: true });
+          throw new Error("disk full");
+        }
+      } : undefined,
+    });
+    if (triggerWaiting) {
+      const { id } = engine.add(path.join(home, "team"));
+      engine.createProfile("Daily");
+      engine.addToProfile("Daily", id);
+      const set = { operations: [{ op: "switch" as const, id: "profile:Daily", enabled: true }] };
+      const checked = engine.plugins.check(set);
+      assert.throws(() => engine.plugins.apply(set, checked.digest), /disk full/);
+      assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-waiting.json")), true);
+    }
 
-  writeSkill(path.join(homes.claude, "skills/replacement-skill"), "replacement-skill");
-  fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
-  fs.writeFileSync(path.join(homes.claude, "agents/replacement-agent.md"), "---\nname: replacement-agent\ndescription: Replaced\n---\n\nNo.\n");
-  fs.mkdirSync(path.join(homes.claude, "commands"), { recursive: true });
-  fs.writeFileSync(path.join(homes.claude, "commands/ship.md"), "---\ndescription: Ship\n---\n\nNo.\n");
-  fs.writeFileSync(path.join(homes.claude, "settings.local.json"), JSON.stringify({
-    hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "echo replaced" }] }] },
-  }));
+    const replacementSkillDir = path.join(homes.claude, "skills/replacement-skill");
+    writeSkill(replacementSkillDir, "replacement-skill");
+    const wrapperDir = path.join(homes.codex, "skills/wrapper");
+    fs.mkdirSync(wrapperDir, { recursive: true });
+    fs.symlinkSync(path.join(replacementSkillDir, "SKILL.md"), path.join(wrapperDir, "SKILL.md"));
+    fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "agents/replacement-agent.md"), "---\nname: replacement-agent\ndescription: Replaced\n---\n\nNo.\n");
+    fs.mkdirSync(path.join(homes.claude, "commands"), { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, "commands/ship.md"), "---\ndescription: Ship\n---\n\nNo.\n");
+    fs.writeFileSync(path.join(homes.claude, "settings.local.json"), JSON.stringify({
+      hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "echo replaced" }] }] },
+    }));
+    return { homes, engine };
+  };
 
+  // Readable control without a waiting stopped write confirms every replacement fixture (including the symlinked SKILL.md
+  // and settings.local.json hook) is discovered when .claude is not withheld.
+  const control = buildReplacementWorld(false).engine.previewCurrentStateProfile();
+  assert.deepEqual(
+    control.included.map((item) => `${item.kind}:${item.name}`).sort(),
+    ["agent:replacement-agent", "command:release", "command:ship", "skill:deploy-checks", "skill:replacement-skill"],
+  );
+  assert.ok(
+    control.omitted.some((item) => item.reason === "duplicate-skill-name" && item.name === "replacement-skill" && item.detail.includes("installed:codex")),
+    `expected wrapper symlink skill in readable control: ${JSON.stringify(control.omitted)}`,
+  );
+  assert.ok(
+    control.omitted.some((item) => item.reason === "installed-hook" && item.name.includes("echo replaced")),
+    `expected settings.local.json hook in readable control: ${JSON.stringify(control.omitted)}`,
+  );
+
+  const { homes, engine } = buildReplacementWorld(true);
   const preview = engine.previewCurrentStateProfile();
   assert.deepEqual(
     preview.included.map((item) => `${item.kind}:${item.name}`).sort(),
     ["command:release", "skill:deploy-checks"],
     `replacement folder files leaked into preview: ${JSON.stringify(preview.included)}`,
   );
-  assert.equal(preview.omitted.some((item) => item.detail.includes("echo replaced")), false);
+  assert.equal(preview.omitted.some((item) => item.reason === "installed-hook" || item.name.includes("echo replaced")), false);
+  assert.equal(preview.omitted.some((item) => item.name === "replacement-skill"), false);
   const folderOmissions = preview.omitted.filter((item) => item.kind === "folder");
   assert.equal(folderOmissions.length, 1);
   assert.equal(folderOmissions[0].name, homes.claude);
@@ -410,4 +438,50 @@ test("save-current-profile excludes plain files in a replacement folder waiting 
   assert.equal(saved.profile.on, false);
   assert.deepEqual(saved.profile.members, preview.members);
   assert.deepEqual(saved.effects, [folderOmissions[0].detail]);
+});
+
+// Intent: when an active profile holds an installed skill whose own folder closes, preview keeps the single gone-skill
+// row without duplicating an unopened-folder row, while Save still names the closed folder in stale refusals, empty
+// refusals, and successful save effects.
+test("save-current-profile retains a held skill's closed folder in Save notices and refusals without duplicating its preview row", { skip: skipClosed }, (t) => {
+  for (const withOtherSkill of [true, false]) {
+    const home = scratchFolder(t, `packdeck-capture-held-closed-${withOtherSkill ? "other" : "only"}-`);
+    const homes = defaultHomes(home);
+    fs.mkdirSync(path.join(homes.claude, "skills"), { recursive: true });
+    fs.mkdirSync(path.join(homes.codex, "skills"), { recursive: true });
+    const closedSkillDir = path.join(homes.claude, "skills", "sql-tuning");
+    writeSkill(closedSkillDir, "sql-tuning");
+    if (withOtherSkill) writeSkill(path.join(homes.codex, "skills", "deploy-checks"), "deploy-checks");
+    fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+    fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+    engine.scan();
+    engine.createProfile("Daily");
+    engine.addManyToProfile("Daily", [{ packId: "installed:claude", skillName: "sql-tuning", relativePath: "sql-tuning" }]);
+    engine.on("Daily");
+
+    const openPreview = engine.previewCurrentStateProfile();
+    closed([closedSkillDir], () => {
+      const closedPreview = engine.previewCurrentStateProfile();
+      assert.deepEqual(
+        closedPreview.omitted.map((item) => [item.reason, item.name]),
+        [["gone-skill", "sql-tuning"]],
+      );
+      assert.throws(
+        () => engine.saveCurrentStateProfile("Stale Held", openPreview.digest),
+        (err: Error) => err.message.includes("changed since this preview") && err.message.includes(closedSkillDir) && err.message.includes("EACCES"),
+      );
+      if (withOtherSkill) {
+        const saved = engine.saveCurrentStateProfile("Saved Other", closedPreview.digest);
+        assert.deepEqual(saved.profile.members.map((m) => m.skillName), ["deploy-checks"]);
+        assert.equal(saved.effects.length, 1);
+        assert.ok(saved.effects[0].includes(closedSkillDir) && saved.effects[0].includes("EACCES"), saved.effects.join("\n"));
+      } else {
+        assert.throws(
+          () => engine.saveCurrentStateProfile("Empty Held", closedPreview.digest),
+          (err: Error) => err.message.includes("No supported active items") && err.message.includes(closedSkillDir) && err.message.includes("EACCES"),
+        );
+      }
+    });
+  }
 });

@@ -20,6 +20,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, homesFromEnv, withCustomSkillRoots } from "../src/paths.ts";
 import { loadProfiles, loadState, loadSwitches } from "../src/store.ts";
+import { assignmentValue } from "../src/toml-edit.ts";
 import { agents, readJson, source, writeJson } from "./agent-commands.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFiles, agentFolders, closed, filesOf, inside, passesThrough } from "./agent-folders.ts";
@@ -1367,11 +1368,20 @@ test("bounded check: single-skill-switch and grok-dedupe keep and release instal
     const grok = setupTakeover();
     grok.engine.setGrokDedupeMode("disable-compat");
     const grokCompat = filesOf(grok.home);
-    assert.match(grokCompat.get(".grok/config.toml")!, /\[compat\.claude\][\s\S]*skills = false/);
-    assert.match(grokCompat.get(".grok/config.toml")!, /\[compat\.cursor\][\s\S]*skills = false/);
+    const grokCompatToml = grokCompat.get(".grok/config.toml")!;
+    for (const header of ["[compat.claude]", "[compat.cursor]"]) {
+      for (const key of ["skills", "agents", "hooks"]) {
+        assert.equal(assignmentValue(grokCompatToml, header, key), "false", `${header}.${key} disabled`);
+      }
+    }
     grok.engine.setGrokDedupeMode("smart-omission");
     const grokSmart = filesOf(grok.home);
-    assert.doesNotMatch(grokSmart.get(".grok/config.toml")!, /\[compat\.claude\]|\[compat\.cursor\]/);
+    const grokSmartToml = grokSmart.get(".grok/config.toml")!;
+    for (const header of ["[compat.claude]", "[compat.cursor]"]) {
+      for (const key of ["skills", "agents", "hooks"]) {
+        assert.equal(assignmentValue(grokSmartToml, header, key), "absent", `${header}.${key} removed`);
+      }
+    }
     return { singleOn, singleOff, singleRestored, grokCompat, grokSmart };
   })();
 
@@ -1491,9 +1501,9 @@ test("bounded check: single-skill-switch and grok-dedupe keep and release instal
 });
 
 // Intent: after single-skill-switch turns off while an agent folder is closed, a hand-edited or unverified plugin entry
-// (including a Codex table whose enabled key was deleted by hand) must be left untouched by both draft checks and later
-// switches and named in the switch report.
-test("reopening Codex, Claude or Antigravity after turning single-skill-switch off leaves hand-edited or unverified plugin keys alone and names them", { skip }, (t) => {
+// (including a Codex table whose enabled key was deleted by hand) must be left untouched by draft checks, later switches,
+// and Restore while untouched keys and files still restore cleanly.
+test("reopening Codex, Claude or Antigravity after turning single-skill-switch off leaves hand-edited or unverified plugin keys alone through Restore and names them", { skip }, (t) => {
   const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
   const setupAfterClosedOff = (closedFolder: "codex" | "claude" | "gemini") => {
     const home = scratchFolder(t, `packdeck-reopen-hand-edit-${closedFolder}-`);
@@ -1508,6 +1518,12 @@ test("reopening Codex, Claude or Antigravity after turning single-skill-switch o
     fs.copyFileSync(path.join(fixtures, "settings/grok-config.toml"), path.join(homes.grok, "config.toml"));
     const pstackSrc = path.join(home, "pstack");
     fs.cpSync(path.join(fixtures, "pstack"), pstackSrc, { recursive: true });
+    const originals = {
+      claude: fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"),
+      codex: fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"),
+      grok: fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"),
+      gemini: JSON.parse(fs.readFileSync(path.join(homes.gemini, "config.json"), "utf8")),
+    };
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
     const { id } = engine.add(pstackSrc);
     engine.createProfile("Daily mix");
@@ -1523,19 +1539,19 @@ test("reopening Codex, Claude or Antigravity after turning single-skill-switch o
     closed([shut], () => {
       engine.setSingleSkillSwitch(false);
     });
-    return { home, homes, engine };
+    return { home, homes, engine, originals };
   };
 
   // Codex: user deletes enabled = false by hand while keeping the plugin table.
   {
-    const { homes, engine } = setupAfterClosedOff("codex");
+    const { homes, engine, originals } = setupAfterClosedOff("codex");
     const codexConfig = path.join(homes.codex, "config.toml");
     const edited = fs.readFileSync(codexConfig, "utf8").replace(
       /(\[plugins\."pstack@pstack-claude"\]\r?\n)enabled = false\r?\n/,
       '$1note = "manual"\n',
     );
     assert.match(edited, /\[plugins\."pstack@pstack-claude"\]\r?\nnote = "manual"\r?\n/);
-    assert.doesNotMatch(edited, /\[plugins\."pstack@pstack-claude"\]\r?\nenabled\s*=/);
+    assert.equal(assignmentValue(edited, '[plugins."pstack@pstack-claude"]', "enabled"), "absent");
     fs.writeFileSync(codexConfig, edited);
 
     const checked = engine.plugins.check({ operations: [{ op: "switch", id: "profile:Daily mix", enabled: false }] });
@@ -1544,16 +1560,25 @@ test("reopening Codex, Claude or Antigravity after turning single-skill-switch o
 
     const report = engine.on("Daily mix");
     const after = fs.readFileSync(codexConfig, "utf8");
-    assert.match(after, /\[plugins\."pstack@pstack-claude"\]\r?\nnote = "manual"\r?\n(?![ \t]*enabled[ \t]*=)/);
+    assert.equal(assignmentValue(after, '[plugins."pstack@pstack-claude"]', "note"), '"manual"');
+    assert.equal(assignmentValue(after, '[plugins."pstack@pstack-claude"]', "enabled"), "absent");
     assert.ok(
       report.effects.some((line) => line.includes("pstack@pstack-claude") && line.includes("config.toml") && line.includes("changed since Packdeck wrote it")),
       report.effects.join("\n"),
     );
+
+    engine.restore();
+    const restoredCodex = fs.readFileSync(codexConfig, "utf8");
+    assert.equal(assignmentValue(restoredCodex, '[plugins."pstack@pstack-claude"]', "note"), '"manual"');
+    assert.equal(assignmentValue(restoredCodex, '[plugins."pstack@pstack-claude"]', "enabled"), "absent");
+    assert.doesNotMatch(restoredCodex, /pd-daily-mix@packdeck|\[marketplaces\.packdeck\]/);
+    assert.equal(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"), originals.claude);
+    assert.equal(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), originals.grok);
   }
 
   // Codex: user changes enabled = false to enabled = true by hand.
   {
-    const { homes, engine } = setupAfterClosedOff("codex");
+    const { homes, engine, originals } = setupAfterClosedOff("codex");
     const codexConfig = path.join(homes.codex, "config.toml");
     const edited = fs.readFileSync(codexConfig, "utf8").replace(
       /(\[plugins\."pstack@pstack-claude"\]\r?\n)enabled = false\r?\n/,
@@ -1566,11 +1591,15 @@ test("reopening Codex, Claude or Antigravity after turning single-skill-switch o
       report.effects.some((line) => line.includes("pstack@pstack-claude") && line.includes("config.toml") && line.includes("changed since Packdeck wrote it")),
       report.effects.join("\n"),
     );
+    engine.restore();
+    assert.match(fs.readFileSync(codexConfig, "utf8"), /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = true # manual\r?\n/);
+    assert.doesNotMatch(fs.readFileSync(codexConfig, "utf8"), /pd-daily-mix@packdeck|\[marketplaces\.packdeck\]/);
+    assert.equal(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"), originals.claude);
   }
 
-  // Codex: legacy state entry with no recorded wrote value is left alone as unverified and named.
+  // Codex: legacy state entry with no recorded wrote value is left alone as unverified through Restore and named.
   {
-    const { homes, engine } = setupAfterClosedOff("codex");
+    const { homes, engine, originals } = setupAfterClosedOff("codex");
     const stateFile = path.join(homes.packdeck, "state.json");
     const codexConfig = fs.realpathSync(path.join(homes.codex, "config.toml"));
     const state = JSON.parse(fs.readFileSync(stateFile, "utf8")) as ReturnType<typeof loadState>;
@@ -1586,24 +1615,38 @@ test("reopening Codex, Claude or Antigravity after turning single-skill-switch o
       report.effects.some((line) => line.includes("pstack@pstack-claude") && line.includes("config.toml") && line.includes("does not name the value Packdeck last wrote")),
       report.effects.join("\n"),
     );
+    engine.restore();
+    const restoredCodex = fs.readFileSync(codexConfig, "utf8");
+    assert.equal(assignmentValue(restoredCodex, '[plugins."pstack@pstack-claude"]', "enabled"), "false");
+    assert.doesNotMatch(restoredCodex, /pd-daily-mix@packdeck|\[marketplaces\.packdeck\]/);
+    assert.equal(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"), originals.claude);
   }
 
-  // Claude and Antigravity: hand-edited JSON takeover entries are left alone and named on catch-up.
+  // Claude: user deletes the plugin key by hand; switch and Restore must not recreate it.
   {
-    const { homes, engine } = setupAfterClosedOff("claude");
+    const { homes, engine, originals } = setupAfterClosedOff("claude");
     const claudeFile = path.join(homes.claude, "settings.json");
     const claudeJson = JSON.parse(fs.readFileSync(claudeFile, "utf8")) as { enabledPlugins: Record<string, boolean> };
-    claudeJson.enabledPlugins["pstack@cursor-plugins"] = true;
+    delete claudeJson.enabledPlugins["pstack@cursor-plugins"];
     fs.writeFileSync(claudeFile, `${JSON.stringify(claudeJson, null, 2)}\n`);
     const report = engine.on("Daily mix");
-    assert.equal((JSON.parse(fs.readFileSync(claudeFile, "utf8")) as { enabledPlugins: Record<string, boolean> }).enabledPlugins["pstack@cursor-plugins"], true);
+    assert.equal("pstack@cursor-plugins" in (JSON.parse(fs.readFileSync(claudeFile, "utf8")) as { enabledPlugins: Record<string, boolean> }).enabledPlugins, false);
     assert.ok(
       report.effects.some((line) => line.includes("pstack@cursor-plugins") && line.includes("settings.json") && line.includes("changed since Packdeck wrote it")),
       report.effects.join("\n"),
     );
+    engine.restore();
+    const restoredClaude = JSON.parse(fs.readFileSync(claudeFile, "utf8")) as { enabledPlugins?: Record<string, boolean>; extraKnownMarketplaces?: Record<string, unknown> };
+    assert.equal("pstack@cursor-plugins" in (restoredClaude.enabledPlugins ?? {}), false);
+    assert.equal("pd-daily-mix@packdeck" in (restoredClaude.enabledPlugins ?? {}), false);
+    assert.equal(restoredClaude.extraKnownMarketplaces?.packdeck, undefined);
+    assert.equal(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), originals.codex);
+    assert.equal(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), originals.grok);
   }
+
+  // Antigravity: hand-edited plugin note must stay intact through both switch catch-up and Restore.
   {
-    const { homes, engine } = setupAfterClosedOff("gemini");
+    const { homes, engine, originals } = setupAfterClosedOff("gemini");
     const gemFile = path.join(homes.gemini, "config.json");
     const gemJson = JSON.parse(fs.readFileSync(gemFile, "utf8")) as { plugins: Record<string, Record<string, unknown>> };
     gemJson.plugins.pstack = { enabled: true, note: "hand-edited" };
@@ -1614,5 +1657,12 @@ test("reopening Codex, Claude or Antigravity after turning single-skill-switch o
       report.effects.some((line) => line.includes("pstack") && line.includes("config.json") && line.includes("changed since Packdeck wrote it")),
       report.effects.join("\n"),
     );
+    engine.restore();
+    const restoredGem = JSON.parse(fs.readFileSync(gemFile, "utf8")) as { plugins: Record<string, unknown> };
+    assert.deepEqual(restoredGem.plugins.pstack, { enabled: true, note: "hand-edited" });
+    assert.equal(restoredGem.plugins["pd-daily-mix"], undefined);
+    assert.equal(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"), originals.claude);
+    assert.equal(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), originals.codex);
+    assert.equal(fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8"), originals.grok);
   }
 });

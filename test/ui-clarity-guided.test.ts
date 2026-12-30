@@ -465,7 +465,6 @@ test('Home Save what is on now saves off beside a closed folder, deduplicates it
   );
   const claudeBefore = fs.readFileSync(claudeSettings, 'utf8');
 
-  // Closing codex between preview and Save rejects the stale digest and names the newly closed folder.
   await chooseMenu(doc, 'New', 'Save what is on now');
   await until('open preview lists both skills before codex closes', () =>
     doc.querySelector('[data-testid="capture-included"]')?.textContent?.includes('deploy-checks'),
