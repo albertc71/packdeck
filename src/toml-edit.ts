@@ -1907,10 +1907,12 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         last.group.set(segs.slice(2).join("."), undefined);
         last.block.groupSpans.push(span);
       }
-      // Resolve metadata by TOML ownership, but extend a removable range only for adjacent blocks below.
+      // Resolve headers by TOML ownership, keep detached env out of hook records and Test Hook,
+      // and extend a removable range only for adjacent blocks below.
+      const subKey = segs[segs.length - 1];
       const owner = nested && segs.length === 4 ? last?.hook?.entry
         : segs.length === 3 && last?.block.groupInfo.kind === "direct" ? last.block.groupResults[0] : undefined;
-      if (owner && !isArray) attachHookFields(owner, segs[segs.length - 1], fields);
+      if (owner && !isArray && subKey !== "env") attachHookFields(owner, subKey, fields);
     }
 
     // Subtable belonging directly to the preceding TOML hook block (headers, http_headers, env, etc.).
@@ -1936,7 +1938,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         last.blockEnd = contentEnd;
         lastHookRawEnd = block.end;
         if (last.splice?.kind === "block" || last.splice?.kind === "nested-table") last.splice.end = contentEnd;
-        if (isKimiSub) attachHookFields(last, segs[segs.length - 1], fields);
+        attachHookFields(last, segs[segs.length - 1], fields);
         continue;
       }
       if (attachedPromptChild) {
