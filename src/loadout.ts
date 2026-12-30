@@ -2607,9 +2607,10 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const writtenEvent = hook.rawEvent ?? hook.event;
       const ignored =
         !hook.enforced &&
-        hook.storage === "inline-json" &&
-        ((harness === "antigravity" && !antigravityRuns(writtenEvent)) ||
-          (harness === "codex" && !codexRuns(writtenEvent)));
+        ((harness === "antigravity" && hook.storage === "inline-json" && !antigravityRuns(writtenEvent)) ||
+          (harness === "codex" &&
+            (hook.storage === "inline-json" || isCodexConfigTomlHook(hook)) &&
+            !codexRuns(writtenEvent)));
       const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && (state?.status === "on" || (isCodexConfigTomlHook(hook) && state?.status === "read-only")));
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")

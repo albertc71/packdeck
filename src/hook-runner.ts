@@ -2439,14 +2439,32 @@ function indexGuardrailHooks(hooks: readonly HookRecord[]): {
   return { byCurrentKey, byLegacyKey };
 }
 
-function resolveGuardrailHook(
+const AMBIGUOUS_GUARDRAIL_MESSAGE = "A saved guardrail matches more than one hook declaration; Packdeck left saved cases unchanged.";
+
+type GuardrailResolution =
+  | { status: "none" }
+  | { status: "unique"; hook: HookRecord }
+  | { status: "ambiguous"; candidates: HookRecord[] };
+
+function resolveGuardrailFixture(
   index: ReturnType<typeof indexGuardrailHooks>,
-  hookKey: string,
-): HookRecord | null {
-  const current = index.byCurrentKey.get(hookKey);
-  if (current && current.length > 0) return current.length === 1 ? current[0] : null;
-  const legacy = index.byLegacyKey.get(hookKey);
-  return legacy && legacy.length === 1 ? legacy[0] : null;
+  fixture: Pick<HookGuardrail, "hookKey" | "hookId">,
+): GuardrailResolution {
+  const candidates: HookRecord[] = [];
+  const seen = new Set<HookRecord>();
+  for (const hook of index.byCurrentKey.get(fixture.hookKey) ?? []) {
+    if (!seen.has(hook)) { seen.add(hook); candidates.push(hook); }
+  }
+  for (const hook of index.byLegacyKey.get(fixture.hookKey) ?? []) {
+    if (!seen.has(hook)) { seen.add(hook); candidates.push(hook); }
+  }
+  if (candidates.length === 0) return { status: "none" };
+  if (candidates.length === 1) return { status: "unique", hook: candidates[0] };
+  const idMatches = candidates.filter(
+    (hook) => hook.id === fixture.hookId || legacyHookRefOf(hook)?.legacyId === fixture.hookId,
+  );
+  if (idMatches.length === 1) return { status: "unique", hook: idMatches[0] };
+  return { status: "ambiguous", candidates };
 }
 
 function guardrailsForHook(
@@ -2455,7 +2473,15 @@ function guardrailsForHook(
   fixtures: readonly HookGuardrail[],
 ): HookGuardrail[] {
   const index = indexGuardrailHooks(hooks);
-  return fixtures.filter((fixture) => resolveGuardrailHook(index, fixture.hookKey) === target);
+  const owned: HookGuardrail[] = [];
+  for (const fixture of fixtures) {
+    const resolved = resolveGuardrailFixture(index, fixture);
+    if (resolved.status === "ambiguous" && resolved.candidates.includes(target)) {
+      throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE);
+    }
+    if (resolved.status === "unique" && resolved.hook === target) owned.push(fixture);
+  }
+  return owned;
 }
 
 // An inline hook's ID ends in a short hash of its declaration and script bytes, plus a count when two are alike (see
@@ -2472,13 +2498,13 @@ function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookG
   const stem = (hookId: string) => hookId.replace(INLINE_ID_HASH, "");
   const savedUnder = fixtures.filter((fixture) => fixture.hookId === id);
   const alone = INLINE_ID_HASH.test(id) && hooks.filter((hook) => stem(hook.id) === stem(id)).length === 1;
-  const prior = new Set((savedUnder.length || !alone ? savedUnder : fixtures.filter((fixture) => stem(fixture.hookId) === stem(id)))
-    .map((fixture) => fixture.hookKey));
+  const prior = savedUnder.length || !alone ? savedUnder : fixtures.filter((fixture) => stem(fixture.hookId) === stem(id));
   const index = indexGuardrailHooks(hooks);
   const resolved = new Set<HookRecord>();
-  for (const key of prior) {
-    const match = resolveGuardrailHook(index, key);
-    if (match) resolved.add(match);
+  for (const fixture of prior) {
+    const match = resolveGuardrailFixture(index, fixture);
+    if (match.status === "ambiguous") throw new PackdeckError(AMBIGUOUS_GUARDRAIL_MESSAGE);
+    if (match.status === "unique") resolved.add(match.hook);
   }
   if (resolved.size !== 1) {
     const displaced = hooks.some((hook) => legacyHookRefOf(hook)?.legacyId === id);
@@ -2515,9 +2541,16 @@ export function saveHookGuardrail(homes: Homes, home: string, hookId: string, in
   const target = guardrailTarget(homes, home, hookId, fixtures);
   const preview = previewHookTest(homes, home, target.id, options);
   requireLocalGuardrail(preview);
-  const hookKey = guardrailHookKey(preview.hook);
   const siblings = guardrailsForHook(target.hooks, target.hook, fixtures);
-  if (siblings.length >= MAX_GUARDRAILS_PER_HOOK) throw new PackdeckError(`A hook can hold up to ${MAX_GUARDRAILS_PER_HOOK} guardrails.`);
+  const hookKey = guardrailHookKey(preview.hook);
+  const index = indexGuardrailHooks(target.hooks);
+  const ownerCheck = resolveGuardrailFixture(index, { hookKey, hookId: preview.hook.id });
+  if ((index.byCurrentKey.get(hookKey)?.length ?? 0) !== 1 || ownerCheck.status !== "unique" || ownerCheck.hook !== target.hook) {
+    throw new PackdeckError("More than one hook shares this declaration key, so Packdeck cannot safely save a guardrail for it; resolve the duplicate hook first.");
+  }
+  if (siblings.length >= MAX_GUARDRAILS_PER_HOOK || fixtures.filter((fixture) => fixture.hookKey === hookKey).length >= MAX_GUARDRAILS_PER_HOOK) {
+    throw new PackdeckError(`A hook can hold up to ${MAX_GUARDRAILS_PER_HOOK} guardrails.`);
+  }
   const name = input.name.trim();
   if (siblings.some((fixture) => fixture.name === name)) throw new PackdeckError("A guardrail with that name already exists for this hook.");
   const fixture = { id: randomUUID(), hookId: preview.hook.id, hookKey, name, expect: input.expect, dialect: preview.dialect, event: preview.event, stdinJson: preview.stdinJson };
@@ -2559,11 +2592,15 @@ export async function verifyHookGuardrails(homes: Homes, home: string, hookId: s
   const changed = "Saved guardrails or hook bytes changed since preview; preview again before verifying.";
   if (previewHash !== review.previewHash) throw new PackdeckError(changed);
   const saved = JSON.stringify(review.cases.map(({ fixture }) => fixture));
-  const trackedKeys = new Set(review.cases.map(({ fixture }) => fixture.hookKey));
+  const targetId = review.cases[0].preview.hook.id;
+  const targetKey = guardrailHookKey(review.cases[0].preview.hook);
   const results: HookGuardrailResult[] = [];
   for (const { fixture, preview } of review.cases) {
     if (signal?.aborted) throw new PackdeckError("Guardrail verification cancelled.");
-    if (JSON.stringify(readGuardrails(home).filter((item) => trackedKeys.has(item.hookKey))) !== saved) throw new PackdeckError(changed);
+    const currentHooks = scanHooks(homes, home);
+    const currentHook = currentHooks.find((item) => item.id === targetId);
+    if (!currentHook || guardrailHookKey(currentHook) !== targetKey) throw new PackdeckError(changed);
+    if (JSON.stringify(guardrailsForHook(currentHooks, currentHook, readGuardrails(home))) !== saved) throw new PackdeckError(changed);
     const { id, name, expect, dialect, event, stdinJson } = fixture;
     const result = await runHookTest(homes, home, preview.hook.id, { dialect, event, stdinJson, baseEnv, previewHash: preview.previewHash, signal });
     if (result.cancelled) throw new PackdeckError("Guardrail verification cancelled.");

@@ -203,6 +203,8 @@ function mergeTags(existing: string[], add: string[], remove: Set<string> = new 
   return normalizeTags([...existing.filter((item) => !remove.has(item.toLowerCase())), ...add]);
 }
 
+const rawHooksForSnapshot = new WeakMap<HookRecord[], HookRecord[]>();
+
 function hookTagBindings(hooks: HookRecord[]): Map<string, string> {
   const keys = new Map<string, string>();
   const idCounts = new Map<string, number>();
@@ -685,7 +687,7 @@ export function openEngine(options: EngineOptions) {
   // displayed declaration directly, so a settings change between display and save cannot redirect the edit. An older tag
   // no snapshot has bound yet is bound before either edit, or the next snapshot would bring back what the edit cleared.
   const tagKeys = (keys: string[], tags: Record<string, string[]>) => {
-    if (!keys.some((key) => key.startsWith("hook:")) && !Object.keys(tags).some((key) => key.startsWith("hook:"))) return keys;
+    if (!keys.some((key) => key.startsWith("hook:"))) return keys;
     const bound = bindHookTags(tags, scanHooks(options.homes, options.home));
     return keys.map((key) => bound.get(key) ?? key);
   };
@@ -3350,12 +3352,15 @@ export function openEngine(options: EngineOptions) {
       ));
       return { packageRunners: next, ...refreshed };
     },
-    bindSettingsHookTags(_hooks: HookRecord[], tags: Record<string, string[]>) {
+    bindSettingsHookTags(hooks: HookRecord[], tags: Record<string, string[]>) {
       if (!Object.keys(tags).some((key) => key.startsWith("hook:"))) return tags;
-      if (!hasBindableHookTags(tags, scanHooks(options.homes, options.home))) return tags;
+      const sourceHooks = rawHooksForSnapshot.get(hooks) ?? hooks;
+      if (!hasBindableHookTags(tags, sourceHooks)) return tags;
       return locked(() => {
         const current = loadTags(options.home);
-        bindHookTags(current, scanHooks(options.homes, options.home));
+        const freshHooks = scanHooks(options.homes, options.home);
+        if (!hasBindableHookTags(current, freshHooks)) return current;
+        bindHookTags(current, freshHooks);
         saveTags(options.home, current);
         return current;
       });
@@ -3430,13 +3435,17 @@ export function openEngine(options: EngineOptions) {
       unopenedPlugins?: UnopenedHookPlugin,
     ): HookRecord[] {
       const all = scanHooks(options.homes, options.home, { unopened, unopenedPlugins, rejectedAntigravityFile });
-      if (!filters) return all.map(publicHookRecord);
-      return all.filter((item) => {
-        if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
-        if (filters.sourceKind && item.sourceKind !== filters.sourceKind) return false;
-        if (filters.event && item.event.toLowerCase() !== filters.event.toLowerCase()) return false;
-        return true;
-      }).map(publicHookRecord);
+      const selected = !filters
+        ? all
+        : all.filter((item) => {
+            if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
+            if (filters.sourceKind && item.sourceKind !== filters.sourceKind) return false;
+            if (filters.event && item.event.toLowerCase() !== filters.event.toLowerCase()) return false;
+            return true;
+          });
+      const mapped = selected.map(publicHookRecord);
+      rawHooksForSnapshot.set(mapped, all);
+      return mapped;
     },
     readHook(id: string): HookSourceRead {
       return readHookSource(options.homes, options.home, id);

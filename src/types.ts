@@ -304,6 +304,7 @@ export interface StashedHookEntry {
   removedEvent?: boolean;
   removedHooksContainer?: boolean;
   flatEntry?: boolean;
+  legacyLostMatcher?: boolean;
   grokHookName?: string;
   grokDisabledLine?: string;
   grokDisabledLines?: string[];
@@ -577,7 +578,15 @@ export interface StateFile {
   // Each Grok Build plugin folder Packdeck published, by its full path, as its publish left it. A folder not recorded
   // here, or one that no longer matches, is not Packdeck's to replace or remove.
   grokPlugins?: Record<string, { identity: string; hash: string }>;
+  legacyPartedHooks?: Record<string, LegacyPartedHook[]>;
   installedCopies?: InstalledCopy[];
+}
+
+export interface LegacyPartedHook {
+  event: string;
+  groupIndex: number;
+  hookIndex: number;
+  identitySha256: string;
 }
 
 // A skill or subagent in an agent's own folder, as the last switch that could open the folder left it. While the folder is

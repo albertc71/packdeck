@@ -6,8 +6,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { canonicalHookIdentity } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
+import { previewHookGuardrails, verifyHookGuardrails } from "../src/hook-runner.ts";
 import { hookReads, loadStashedHooks } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
@@ -24,8 +24,8 @@ function write(file: string, text: string, mode?: number): void {
 
 let restoreSearch = () => {};
 
-function openEnv(t: TestContext) {
-  const root = scratchFolder(t, "packdeck-toml-parted-");
+function openEnv(t: TestContext, prefix = "packdeck-toml-parted-") {
+  const root = scratchFolder(t, prefix);
   const home = path.join(root, "home");
   const bin = path.join(root, "bin");
   for (const name of ["sh", "node", "echo"]) writeExecutableStandIn(bin, name);
@@ -479,11 +479,14 @@ test("bounded check: Codex config.toml [[hooks.<Event>]] hooks stay read-only, i
   assert.equal(stale, null);
 });
 
-test("Codex config.toml read-only hooks count as loaded in Loadout and profile capture while ignored Antigravity events and unreadable Grok disabled-hooks stay excluded", (t) => {
+test("Codex config.toml read-only hooks count as loaded in Loadout and profile capture while ignored events and unreadable Grok disabled-hooks stay excluded", (t) => {
   const { homes, engine } = openEnv(t);
   write(
     path.join(homes.codex, "config.toml"),
-    '[[hooks.PreToolUse]]\nmatcher = "Read"\n\n[ui]\ntheme = "dark"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run docs"\n',
+    [
+      '[[hooks.PreToolUse]]\nmatcher = "Read"\n\n[ui]\ntheme = "dark"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run docs"\n',
+      '[[hooks.Notification]]\n[[hooks.Notification.hooks]]\ntype = "command"\ncommand = "npm run notify"\n',
+    ].join("\n"),
   );
   write(
     path.join(homes.gemini, "hooks.json"),
@@ -511,10 +514,15 @@ test("Codex config.toml read-only hooks count as loaded in Loadout and profile c
   const loadout = engine.loadout();
   const codexAgent = loadout.agents.find((agent) => agent.harness === "codex");
   assert.ok(codexAgent, "Codex agent present in loadout");
-  const loadoutHook = codexAgent.entries.find((entry) => entry.kind === "hook" && entry.sourceLabel === "codex/config.toml");
-  assert.ok(loadoutHook, "Codex config.toml hook listed in loadout");
+  const codexEntries = codexAgent.entries.filter((entry) => entry.kind === "hook" && entry.sourceLabel === "codex/config.toml");
+  const loadoutHook = codexEntries.find((entry) => entry.event === "PreToolUse");
+  assert.ok(loadoutHook, "Codex config.toml PreToolUse hook listed in loadout");
   assert.equal(loadoutHook.resolution, "active");
   assert.equal(loadoutHook.matcher, "Read");
+  const ignoredCodexHook = codexEntries.find((entry) => entry.event === "Notification");
+  assert.ok(ignoredCodexHook, "Codex config.toml Notification hook listed in loadout");
+  assert.equal(ignoredCodexHook.resolution, "disabled");
+  assert.equal(ignoredCodexHook.statusDetail, "Codex ignores Notification in settings");
 
   const antigravityAgent = loadout.agents.find((agent) => agent.harness === "antigravity");
   const ignoredHook = antigravityAgent?.entries.find((entry) => entry.kind === "hook" && entry.sourceLabel === "gemini/hooks.json");
@@ -541,30 +549,43 @@ test("Codex config.toml read-only hooks count as loaded in Loadout and profile c
   );
 });
 
-test("readHook omits scriptContent when a Codex config.toml hook points to config.toml itself or a symlink to it", (t) => {
+test("readHook omits scriptContent when a Codex config.toml hook points to config.toml itself, a symlink, or a hard link while keeping separate scripts", (t) => {
   const { homes, engine } = openEnv(t);
   const configFile = path.join(homes.codex, "config.toml");
+  const separateScript = path.join(homes.codex, "helper.mjs");
+  write(separateScript, "export const ok = true;\n");
   const secretLine = 'API_KEY = "do-not-expose"';
   const lines = [
     `[mcp_servers.secret.env]\n${secretLine}\n`,
     '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node ./config.toml"\n',
+    '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node ./helper.mjs"\n',
   ];
+  let expectedCount = 2;
   if (process.platform !== "win32") {
     const linkFile = path.join(homes.codex, "alias.mjs");
+    const hardLinkFile = path.join(homes.codex, "hardlink.mjs");
     fs.mkdirSync(homes.codex, { recursive: true });
     fs.writeFileSync(configFile, "");
     fs.symlinkSync(configFile, linkFile);
+    fs.linkSync(configFile, hardLinkFile);
     lines.push('[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node ./alias.mjs"\n');
+    lines.push('[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node ./hardlink.mjs"\n');
+    expectedCount = 4;
   }
   write(configFile, lines.join("\n"));
 
   const tomlHooks = engine.hooks({ harness: "codex" }).filter((h) => h.relativePath === "config.toml");
-  assert.equal(tomlHooks.length, process.platform !== "win32" ? 2 : 1);
+  assert.equal(tomlHooks.length, expectedCount);
   for (const hook of tomlHooks) {
     const read = engine.readHook(hook.id);
-    assert.equal(read.scriptPath, undefined);
-    assert.equal(read.scriptContent, undefined);
     assert.doesNotMatch(read.content, /do-not-expose/);
+    if (hook.command === "node ./helper.mjs") {
+      assert.equal(read.scriptPath, fs.realpathSync(separateScript));
+      assert.equal(read.scriptContent, "export const ok = true;\n");
+    } else {
+      assert.equal(read.scriptPath, undefined, hook.command);
+      assert.equal(read.scriptContent, undefined, hook.command);
+    }
   }
 });
 
@@ -604,12 +625,20 @@ test("parseTomlHooks shares groupSpans across children while extractTomlHookDecl
   assert.equal(extracted.includes('command = "echo c-0"'), false);
 });
 
-const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+// Pre-fix ID hashes and tag bases for `node ./check.mjs` running `process.exit(0);\n` in grok/config.toml.
+const RECOVERY_COMMAND = "node ./check.mjs";
+const RECOVERY_SCRIPT = "process.exit(0);\n";
+const RECOVERY_ID_EMPTY_0 = "grok:config.toml:PreToolUse:b0647fb6";
+const RECOVERY_ID_EMPTY_1 = `${RECOVERY_ID_EMPTY_0}:1`;
+const RECOVERY_ID_EMPTY_2 = `${RECOVERY_ID_EMPTY_0}:2`;
+const RECOVERY_ID_BASH_0 = "grok:config.toml:PreToolUse:829392d0";
+const RECOVERY_ID_BASH_1 = `${RECOVERY_ID_BASH_0}:1`;
+const RECOVERY_TAG_EMPTY_BASE = "0c7193f496a22a25a751f4b8ce0175cf2eee6e649a5c2424055de10db3d930c1";
+const RECOVERY_TAG_BASH_BASE = "ccd330dc59014b8faf2cd7b4fbd71d5258d90f501fe07e5df462c34bd2b06992";
+const recoveryTagEmpty = (index: number) => `hook:settings:${RECOVERY_TAG_EMPTY_BASE}:${index}`;
+const recoveryTagBash = (index: number) => `hook:settings:${RECOVERY_TAG_BASH_BASE}:${index}`;
 
-function legacyGrokTagKey(relPath: string, rawEvent: string, matcher: string, command: string, index: number): string {
-  const base = sha256(JSON.stringify(["grok", relPath, undefined, rawEvent, matcher, undefined, "command", command, null, undefined]));
-  return `hook:settings:${base}:${index}`;
-}
+const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
 
 function legacyGrokGuardrailKey(sourceFile: string, rawEvent: string, matcher: string, command: string, groupIndex: number, hookIndex: number): string {
   const grokName = `config.toml:${rawEvent}[${groupIndex}].hooks[${hookIndex}]`;
@@ -619,133 +648,101 @@ function legacyGrokGuardrailKey(sourceFile: string, rawEvent: string, matcher: s
 }
 
 test("restoring a parted Grok matcher reserves displaced IDs, keeps unchanged hook IDs and tag slots, and refuses displaced switches", (t) => {
-  const { homes, engine } = openEnv(t);
+  const { homes, engine } = openEnv(t, "packdeck-toml parted-");
   const configFile = path.join(homes.grok, "config.toml");
-  const scriptFile = path.join(homes.grok, "check.mjs");
-  write(scriptFile, "process.exit(0);\n");
-  const command = `node ${scriptFile}`;
-  const scriptBytes = fs.readFileSync(scriptFile);
-  const shortHash = (matcher: string) =>
-    canonicalHookIdentity("PreToolUse", matcher, "command", command, null, scriptBytes, "").sha256.slice(0, 8);
-  const idEmpty0 = `grok:config.toml:PreToolUse:${shortHash("")}`;
-  const idEmpty1 = `${idEmpty0}:1`;
-  const idEmpty2 = `${idEmpty0}:2`;
-  const idBash0 = `grok:config.toml:PreToolUse:${shortHash("Bash")}`;
-  const idBash1 = `${idBash0}:1`;
-  const tagEmpty0 = legacyGrokTagKey("config.toml", "PreToolUse", "", command, 0);
-  const tagEmpty1 = legacyGrokTagKey("config.toml", "PreToolUse", "", command, 1);
-  const tagBash0 = legacyGrokTagKey("config.toml", "PreToolUse", "Bash", command, 0);
-  const tagBash1 = legacyGrokTagKey("config.toml", "PreToolUse", "Bash", command, 1);
+  write(path.join(homes.grok, "check.mjs"), RECOVERY_SCRIPT);
 
-  // Case 1: parted Bash before contiguous empty matcher.
   const partedBeforeEmpty = [
     '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
     '[ui]\ntheme = "dark"\n',
-    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
-    `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
+    `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
   ].join("\n");
   write(configFile, partedBeforeEmpty);
 
   const hooks1 = engine.hooks({ harness: "grok" });
   assert.deepEqual(hooks1.map((h) => [h.matcher, h.id, h.tagKey]), [
-    ["Bash", idBash0, tagBash0],
-    ["", idEmpty1, tagEmpty1],
+    ["Bash", RECOVERY_ID_BASH_0, recoveryTagBash(0)],
+    ["", RECOVERY_ID_EMPTY_1, recoveryTagEmpty(1)],
   ]);
-  assert.equal(hooks1.some((h) => h.id === idEmpty0), false);
+  assert.equal(hooks1.some((h) => h.id === RECOVERY_ID_EMPTY_0), false);
 
-  // Displaced ID is refused by single switch, multi switch, batch toggle, and read without editing config.toml.
-  assert.throws(() => engine.toggleHook(idEmpty0, false), new RegExp(`changed ID to ${idBash0}`));
-  assert.throws(() => engine.switchNamedHooks([idEmpty0, idEmpty1], false), new RegExp(`changed ID to ${idBash0}`));
-  assert.throws(() => engine.toggleHooksMany([{ id: idEmpty0, enabled: false }, { id: idEmpty1, enabled: false }]), new RegExp(`changed ID to ${idBash0}`));
-  assert.throws(() => engine.readHook(idEmpty0), new RegExp(`changed ID to ${idBash0}`));
+  assert.throws(() => engine.toggleHook(RECOVERY_ID_EMPTY_0, false), new RegExp(`changed ID to ${RECOVERY_ID_BASH_0}`));
+  assert.throws(() => engine.switchNamedHooks([RECOVERY_ID_EMPTY_0, RECOVERY_ID_EMPTY_1], false), new RegExp(`changed ID to ${RECOVERY_ID_BASH_0}`));
+  assert.throws(() => engine.toggleHooksMany([{ id: RECOVERY_ID_EMPTY_0, enabled: false }, { id: RECOVERY_ID_EMPTY_1, enabled: false }]), new RegExp(`changed ID to ${RECOVERY_ID_BASH_0}`));
+  assert.throws(() => engine.readHook(RECOVERY_ID_EMPTY_0), new RegExp(`changed ID to ${RECOVERY_ID_BASH_0}`));
   assert.equal(fs.readFileSync(configFile, "utf8"), partedBeforeEmpty);
   assert.deepEqual(loadStashedHooks(homes.packdeck), []);
 
-  // Contiguous hook keeps its original ID and still switches off and back on byte-for-byte.
-  engine.toggleHook(idEmpty1, false);
-  assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.id === idEmpty1)?.stashed, true);
-  engine.toggleHook(idEmpty1, true);
+  engine.toggleHook(RECOVERY_ID_EMPTY_1, false);
+  assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.id === RECOVERY_ID_EMPTY_1)?.stashed, true);
+  engine.toggleHook(RECOVERY_ID_EMPTY_1, true);
   assert.equal(fs.readFileSync(configFile, "utf8"), partedBeforeEmpty);
 
-  // Case 2: contiguous empty, parted Bash, contiguous empty — unchanged hooks keep slots 0 and 2 while slot 1 stays reserved.
+  // Unchanged hooks keep slots 0 and 2 while the parted group's displaced slot 1 stays reserved.
   write(configFile, [
-    `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
+    `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
     '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[ui]\ntheme = "dark"\n',
-    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
-    `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
+    `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
   ].join("\n"));
   assert.deepEqual(engine.hooks({ harness: "grok" }).map((h) => [h.matcher, h.id, h.tagKey]), [
-    ["", idEmpty0, tagEmpty0],
-    ["Bash", idBash0, tagBash0],
-    ["", idEmpty2, legacyGrokTagKey("config.toml", "PreToolUse", "", command, 2)],
+    ["", RECOVERY_ID_EMPTY_0, recoveryTagEmpty(0)],
+    ["Bash", RECOVERY_ID_BASH_0, recoveryTagBash(0)],
+    ["", RECOVERY_ID_EMPTY_2, recoveryTagEmpty(2)],
   ]);
 
-  // Case 3: parted Bash before contiguous Bash — contiguous Bash keeps idBash0 and tagBash0.
+  // Contiguous Bash keeps slot 0 while the parted Bash group moves to slot 1.
   write(configFile, [
     '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[ui]\ntheme = "dark"\n',
-    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
-    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
   ].join("\n"));
   assert.deepEqual(engine.hooks({ harness: "grok" }).map((h) => [h.matcher, h.id, h.tagKey]), [
-    ["Bash", idBash1, tagBash1],
-    ["Bash", idBash0, tagBash0],
+    ["Bash", RECOVERY_ID_BASH_1, recoveryTagBash(1)],
+    ["Bash", RECOVERY_ID_BASH_0, recoveryTagBash(0)],
   ]);
-  assert.throws(() => engine.toggleHook(idEmpty0, false), new RegExp(`changed ID to ${idBash1}`));
+  assert.throws(() => engine.toggleHook(RECOVERY_ID_EMPTY_0, false), new RegExp(`changed ID to ${RECOVERY_ID_BASH_1}`));
 });
 
 test("legacy Grok tags and guardrails recover unambiguously for parted hooks without moving onto unchanged siblings", (t) => {
-  const { homes, engine } = openEnv(t);
+  const { homes, engine } = openEnv(t, "packdeck-toml parted-");
   const configFile = path.join(homes.grok, "config.toml");
-  const scriptFile = path.join(homes.grok, "check.mjs");
-  write(scriptFile, "process.exit(0);\n");
-  const command = `node ${scriptFile}`;
-  const scriptBytes = fs.readFileSync(scriptFile);
-  const shortHash = (matcher: string) =>
-    canonicalHookIdentity("PreToolUse", matcher, "command", command, null, scriptBytes, "").sha256.slice(0, 8);
-  const idEmpty0 = `grok:config.toml:PreToolUse:${shortHash("")}`;
-  const idEmpty1 = `${idEmpty0}:1`;
-  const idBash0 = `grok:config.toml:PreToolUse:${shortHash("Bash")}`;
-  const tagEmpty0 = legacyGrokTagKey("config.toml", "PreToolUse", "", command, 0);
-  const tagEmpty1 = legacyGrokTagKey("config.toml", "PreToolUse", "", command, 1);
-  const tagEmpty5 = legacyGrokTagKey("config.toml", "PreToolUse", "", command, 5);
-  const tagBash0 = legacyGrokTagKey("config.toml", "PreToolUse", "Bash", command, 0);
+  write(path.join(homes.grok, "check.mjs"), RECOVERY_SCRIPT);
 
   write(configFile, [
     '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
     '[ui]\ntheme = "dark"\n',
-    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
-    `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
+    `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
   ].join("\n"));
 
   saveTags(homes.packdeck, {
-    [`hook:${idEmpty0}`]: ["via-id"],
-    [tagEmpty0]: ["bash-parted"],
-    [tagEmpty1]: ["unfiltered"],
-    [tagEmpty5]: ["unmatched"],
+    [`hook:${RECOVERY_ID_EMPTY_0}`]: ["via-id"],
+    [recoveryTagEmpty(0)]: ["bash-parted"],
+    [recoveryTagEmpty(1)]: ["unfiltered"],
+    [recoveryTagEmpty(5)]: ["unmatched"],
   });
   const bound = engine.bindSettingsHookTags(engine.hooks({ harness: "grok" }), loadTags(homes.packdeck));
-  assert.deepEqual(bound[tagBash0]?.sort(), ["bash-parted", "via-id"]);
-  assert.deepEqual(bound[tagEmpty1], ["unfiltered"]);
-  assert.deepEqual(bound[tagEmpty5], ["unmatched"]);
-  assert.equal(bound[`hook:${idEmpty0}`], undefined);
-  assert.equal(bound[tagEmpty0], undefined);
+  assert.deepEqual(bound[recoveryTagBash(0)]?.sort(), ["bash-parted", "via-id"]);
+  assert.deepEqual(bound[recoveryTagEmpty(1)], ["unfiltered"]);
+  assert.deepEqual(bound[recoveryTagEmpty(5)], ["unmatched"]);
+  assert.equal(bound[`hook:${RECOVERY_ID_EMPTY_0}`], undefined);
+  assert.equal(bound[recoveryTagEmpty(0)], undefined);
 
-  // Clearing the recovered tag stays cleared (no resurrection from old keys).
-  const cleared = engine.setTags(tagBash0, []).allTags;
-  assert.equal(cleared[tagBash0], undefined);
-  assert.equal(cleared[tagEmpty0], undefined);
+  const cleared = engine.setTags(recoveryTagBash(0), []).allTags;
+  assert.equal(cleared[recoveryTagBash(0)], undefined);
+  assert.equal(cleared[recoveryTagEmpty(0)], undefined);
 
-  // setTags through either displaced key routes to the recovered hook's tagKey.
-  assert.equal(engine.setTags(tagEmpty0, ["retagged"]).key, tagBash0);
-  assert.equal(engine.setTags(`hook:${idEmpty0}`, ["from-old-id"]).key, tagBash0);
+  assert.equal(engine.setTags(recoveryTagEmpty(0), ["retagged"]).key, recoveryTagBash(0));
+  assert.equal(engine.setTags(`hook:${RECOVERY_ID_EMPTY_0}`, ["from-old-id"]).key, recoveryTagBash(0));
 
-  // Guardrails saved under pre-fix matcher "" keys recover uniquely for each hook.
   const caseAId = "11111111-1111-4111-8111-111111111111";
   const caseBId = "22222222-2222-4222-8222-222222222222";
   const caseA = {
     id: caseAId,
-    hookId: idEmpty0,
-    hookKey: legacyGrokGuardrailKey(configFile, "PreToolUse", "", command, 0, 0),
+    hookId: RECOVERY_ID_EMPTY_0,
+    hookKey: legacyGrokGuardrailKey(configFile, "PreToolUse", "", RECOVERY_COMMAND, 0, 0),
     name: "blocks-rm",
     expect: "deny",
     dialect: "grok",
@@ -754,8 +751,8 @@ test("legacy Grok tags and guardrails recover unambiguously for parted hooks wit
   };
   const caseB = {
     id: caseBId,
-    hookId: idEmpty1,
-    hookKey: legacyGrokGuardrailKey(configFile, "PreToolUse", "", command, 1, 0),
+    hookId: RECOVERY_ID_EMPTY_1,
+    hookKey: legacyGrokGuardrailKey(configFile, "PreToolUse", "", RECOVERY_COMMAND, 1, 0),
     name: "allows-ls",
     expect: "allow",
     dialect: "grok",
@@ -764,55 +761,283 @@ test("legacy Grok tags and guardrails recover unambiguously for parted hooks wit
   };
   write(path.join(homes.packdeck, "hook-guardrails.json"), JSON.stringify({ version: 1, cases: [caseA, caseB] }, null, 2));
 
-  assert.deepEqual(engine.hookGuardrails(idBash0).map((c) => c.id), [caseAId]);
-  assert.deepEqual(engine.hookGuardrails(idEmpty1).map((c) => c.id), [caseBId]);
-  assert.deepEqual(engine.hookGuardrails(idEmpty0).map((c) => c.id), [caseAId]);
-  assert.equal(engine.previewHookGuardrails(idBash0).cases[0].fixture.id, caseAId);
-  assert.throws(() => engine.saveHookGuardrail(idBash0, { name: "blocks-rm", expect: "deny" }), /already exists/);
-  engine.removeHookGuardrail(idBash0, caseAId);
-  assert.deepEqual(engine.hookGuardrails(idBash0), []);
-  assert.deepEqual(engine.hookGuardrails(idEmpty1).map((c) => c.id), [caseBId]);
+  assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_0).map((c) => c.id), [caseAId]);
+  assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_EMPTY_1).map((c) => c.id), [caseBId]);
+  assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_EMPTY_0).map((c) => c.id), [caseAId]);
+  assert.equal(engine.previewHookGuardrails(RECOVERY_ID_BASH_0).cases[0].fixture.id, caseAId);
+  assert.throws(() => engine.saveHookGuardrail(RECOVERY_ID_BASH_0, { name: "blocks-rm", expect: "deny" }), /already exists/);
+  engine.removeHookGuardrail(RECOVERY_ID_BASH_0, caseAId);
+  assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_0), []);
+  assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_EMPTY_1).map((c) => c.id), [caseBId]);
   // Once case-a is removed, the displaced ID no longer has an unambiguous match and refuses instead of reading case-b.
-  assert.throws(() => engine.hookGuardrails(idEmpty0), new RegExp(`changed ID`));
+  assert.throws(() => engine.hookGuardrails(RECOVERY_ID_EMPTY_0), new RegExp(`changed ID`));
 });
 
-test("legacy Grok ID and tag recovery stay clear of a colliding stashed hook", (t) => {
-  const { homes, engine } = openEnv(t);
+test("legacy Grok ID, tag, and guardrail recovery stay clear of a colliding stashed hook and refuse ambiguity", async (t) => {
+  const { homes, engine } = openEnv(t, "packdeck-toml parted-");
   const configFile = path.join(homes.grok, "config.toml");
-  const scriptFile = path.join(homes.grok, "check.mjs");
-  write(scriptFile, "process.exit(0);\n");
-  const command = `node ${scriptFile}`;
-  const scriptBytes = fs.readFileSync(scriptFile);
-  const shortHash = (matcher: string) =>
-    canonicalHookIdentity("PreToolUse", matcher, "command", command, null, scriptBytes, "").sha256.slice(0, 8);
-  const idEmpty0 = `grok:config.toml:PreToolUse:${shortHash("")}`;
-  const idBash0 = `grok:config.toml:PreToolUse:${shortHash("Bash")}`;
-  const tagEmpty0 = legacyGrokTagKey("config.toml", "PreToolUse", "", command, 0);
-  const tagEmpty1 = legacyGrokTagKey("config.toml", "PreToolUse", "", command, 1);
-  const tagBash0 = legacyGrokTagKey("config.toml", "PreToolUse", "Bash", command, 0);
+  write(path.join(homes.grok, "check.mjs"), RECOVERY_SCRIPT);
 
-  // Stash an existing contiguous hook with idEmpty0 first, then add a parted Bash hook running the same command.
-  write(configFile, `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`);
-  engine.toggleHook(idEmpty0, false);
+  write(configFile, `[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`);
+  engine.toggleHook(RECOVERY_ID_EMPTY_0, false);
   write(configFile, [
     '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[ui]\ntheme = "dark"\n',
-    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`,
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
   ].join("\n"));
 
   const hooks = engine.hooks({ harness: "grok" });
   const stashed = hooks.find((h) => h.stashed)!;
   const parted = hooks.find((h) => !h.stashed)!;
-  assert.equal(stashed.id, idEmpty0);
-  assert.equal(stashed.tagKey, tagEmpty0);
-  assert.equal(parted.id, idBash0);
-  assert.equal(parted.tagKey, tagBash0);
+  assert.equal(stashed.id, RECOVERY_ID_EMPTY_0);
+  assert.equal(stashed.tagKey, recoveryTagEmpty(0));
+  assert.equal(parted.id, RECOVERY_ID_BASH_0);
+  assert.equal(parted.tagKey, recoveryTagBash(0));
 
   saveTags(homes.packdeck, {
-    [tagEmpty0]: ["stashed-tag"],
-    [tagEmpty1]: ["parted-tag"],
+    [recoveryTagEmpty(0)]: ["stashed-tag"],
+    [recoveryTagEmpty(1)]: ["parted-tag"],
   });
   const bound = engine.bindSettingsHookTags(hooks, loadTags(homes.packdeck));
-  assert.deepEqual(bound[tagEmpty0], ["stashed-tag"]);
-  assert.deepEqual(bound[tagBash0], ["parted-tag"]);
-  assert.equal(bound[tagEmpty1], undefined);
+  assert.deepEqual(bound[recoveryTagEmpty(0)], ["stashed-tag"]);
+  assert.deepEqual(bound[recoveryTagBash(0)], ["parted-tag"]);
+  assert.equal(bound[recoveryTagEmpty(1)], undefined);
+
+  const collidingKey = legacyGrokGuardrailKey(configFile, "PreToolUse", "", RECOVERY_COMMAND, 0, 0);
+  const caseId = "33333333-3333-4333-8333-333333333333";
+  const ambiguousStore = JSON.stringify({
+    version: 1,
+    cases: [{
+      id: caseId,
+      // Neither the stashed hook's ID nor the parted hook's current/legacy ID matches this older saved ID.
+      hookId: "grok:config.toml:PreToolUse:00000000",
+      hookKey: collidingKey,
+      name: "ambiguous-case",
+      expect: "allow",
+      dialect: "grok",
+      event: "PreToolUse",
+      stdinJson: "{}",
+    }],
+  }, null, 2);
+  const guardrailsFile = path.join(homes.packdeck, "hook-guardrails.json");
+  write(guardrailsFile, ambiguousStore);
+
+  for (const id of [RECOVERY_ID_EMPTY_0, RECOVERY_ID_BASH_0]) {
+    assert.throws(() => engine.hookGuardrails(id), /more than one hook declaration/);
+    assert.throws(() => engine.previewHookGuardrails(id), /more than one hook declaration/);
+    assert.throws(() => engine.saveHookGuardrail(id, { name: "new-case", expect: "allow" }), /more than one hook declaration/);
+    assert.throws(() => engine.removeHookGuardrail(id, caseId), /more than one hook declaration/);
+  }
+  for (const id of [RECOVERY_ID_EMPTY_0, RECOVERY_ID_BASH_0]) {
+    await assert.rejects(() => verifyHookGuardrails(homes, homes.packdeck, id, "a".repeat(64)), /more than one hook declaration/);
+  }
+  assert.equal(fs.readFileSync(guardrailsFile, "utf8"), ambiguousStore);
+
+  for (const [savedId, owner, other] of [
+    [RECOVERY_ID_EMPTY_0, RECOVERY_ID_EMPTY_0, RECOVERY_ID_BASH_0],
+    [RECOVERY_ID_BASH_0, RECOVERY_ID_BASH_0, RECOVERY_ID_EMPTY_0],
+  ] as const) {
+    write(guardrailsFile, JSON.stringify({
+      version: 1,
+      cases: [{
+        id: caseId,
+        hookId: savedId,
+        hookKey: collidingKey,
+        name: "decisive-case",
+        expect: "allow",
+        dialect: "grok",
+        event: "PreToolUse",
+        stdinJson: "{}",
+      }],
+    }, null, 2));
+    assert.deepEqual(engine.hookGuardrails(owner).map((c) => c.id), [caseId]);
+    assert.deepEqual(engine.hookGuardrails(other), []);
+  }
+});
+
+test("interleaved PostToolUse child does not invent a legacy lost matcher or swap Grok PreToolUse IDs", (t) => {
+  const { homes, engine } = openEnv(t, "packdeck-toml parted-");
+  const configFile = path.join(homes.grok, "config.toml");
+  write(path.join(homes.grok, "check.mjs"), RECOVERY_SCRIPT);
+  write(configFile, [
+    "[[hooks.PostToolUse]]\n",
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
+    '[[hooks.PostToolUse.hooks]]\ntype = "command"\ncommand = "echo post"\n',
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`,
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
+  ].join("\n"));
+
+  const preHooks = engine.hooks({ harness: "grok" }).filter((h) => h.event === "PreToolUse");
+  assert.deepEqual(preHooks.map((h) => [h.id, h.tagKey, h.timeout]), [
+    [RECOVERY_ID_BASH_0, recoveryTagBash(0), 11],
+    [RECOVERY_ID_BASH_1, recoveryTagBash(1), 22],
+  ]);
+  assert.throws(() => engine.toggleHook(RECOVERY_ID_BASH_0, false), /cannot splice safely/);
+  assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.id === RECOVERY_ID_BASH_1)?.stashed, undefined);
+  const toggled = engine.toggleHook(RECOVERY_ID_BASH_1, false);
+  assert.equal(toggled.hook.timeout, 22);
+  assert.equal(engine.hooks({ harness: "grok" }).find((h) => h.id === RECOVERY_ID_BASH_0)?.stashed, undefined);
+});
+
+test("stashing the only separator between a Grok header and child preserves sibling IDs, tag slots, and guardrails", (t) => {
+  const { homes, engine } = openEnv(t, "packdeck-toml parted-");
+  const configFile = path.join(homes.grok, "config.toml");
+  write(path.join(homes.grok, "check.mjs"), RECOVERY_SCRIPT);
+  write(configFile, [
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n',
+    '[[hooks.PostToolUse]]\ntype = "command"\ncommand = "echo post"\n',
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 11\n`,
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\ntimeout = 22\n`,
+  ].join("\n"));
+
+  const initial = engine.hooks({ harness: "grok" });
+  const postHook = initial.find((h) => h.event === "PostToolUse")!;
+  const partedPre = initial.find((h) => h.event === "PreToolUse" && h.timeout === 11)!;
+  const contiguousPre = initial.find((h) => h.event === "PreToolUse" && h.timeout === 22)!;
+  assert.equal(partedPre.id, RECOVERY_ID_BASH_1);
+  assert.equal(contiguousPre.id, RECOVERY_ID_BASH_0);
+  const caseId = "44444444-4444-4444-8444-444444444444";
+  write(path.join(homes.packdeck, "hook-guardrails.json"), JSON.stringify({
+    version: 1,
+    cases: [{
+      id: caseId,
+      hookId: RECOVERY_ID_EMPTY_0,
+      hookKey: legacyGrokGuardrailKey(configFile, "PreToolUse", "", RECOVERY_COMMAND, 0, 0),
+      name: "parted-case",
+      expect: "allow",
+      dialect: "grok",
+      event: "PreToolUse",
+      stdinJson: "{}",
+    }],
+  }, null, 2));
+
+  engine.toggleHooksMany([
+    { id: postHook.id, enabled: false },
+    { id: RECOVERY_ID_BASH_0, enabled: false },
+  ]);
+  const afterOff = engine.hooks({ harness: "grok" });
+  assert.equal(afterOff.find((h) => h.id === RECOVERY_ID_BASH_0)?.stashed, true);
+  assert.equal(afterOff.find((h) => h.id === RECOVERY_ID_BASH_0)?.timeout, 22);
+  const liveParted = afterOff.find((h) => h.id === RECOVERY_ID_BASH_1)!;
+  assert.equal(liveParted.stashed, undefined);
+  assert.equal(liveParted.timeout, 11);
+  assert.equal(liveParted.tagKey, recoveryTagBash(1));
+  assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_1).map((c) => c.id), [caseId]);
+
+  engine.toggleHook(postHook.id, true);
+  engine.toggleHook(RECOVERY_ID_BASH_0, true);
+  const restored = engine.hooks({ harness: "grok" }).filter((h) => h.event === "PreToolUse");
+  assert.deepEqual(restored.map((h) => [h.id, h.tagKey, h.timeout]), [
+    [RECOVERY_ID_BASH_1, recoveryTagBash(1), 11],
+    [RECOVERY_ID_BASH_0, recoveryTagBash(0), 22],
+  ]);
+  assert.deepEqual(engine.hookGuardrails(RECOVERY_ID_BASH_1).map((c) => c.id), [caseId]);
+});
+
+test("saveHookGuardrail refuses duplicate current keys and enforces the stored-key limit", (t) => {
+  const { homes, engine } = openEnv(t, "packdeck-toml parted-");
+  const configFile = path.join(homes.grok, "config.toml");
+  write(path.join(homes.grok, "check.mjs"), RECOVERY_SCRIPT);
+  write(configFile, [
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
+    `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
+  ].join("\n"));
+
+  engine.toggleHook(RECOVERY_ID_BASH_0, false);
+  const guardrailsFile = path.join(homes.packdeck, "hook-guardrails.json");
+  assert.throws(() => engine.saveHookGuardrail(RECOVERY_ID_BASH_0, { name: "dup-a", expect: "allow" }), /More than one hook shares this declaration key/);
+  assert.throws(() => engine.saveHookGuardrail(RECOVERY_ID_BASH_1, { name: "dup-b", expect: "allow" }), /More than one hook shares this declaration key/);
+  assert.equal(fs.existsSync(guardrailsFile), false);
+
+  // Restore the duplicate so a single declaration owns the key, then verify the 16-case stored-key limit.
+  const singleConfig = `[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`;
+  engine.toggleHook(RECOVERY_ID_BASH_0, true);
+  write(configFile, singleConfig);
+  const currentKey = legacyGrokGuardrailKey(configFile, "PreToolUse", "Bash", RECOVERY_COMMAND, 0, 0);
+  const sixteen = Array.from({ length: 16 }, (_, i) => ({
+    id: `88888888-8888-4888-8888-${String(i).padStart(12, "0")}`,
+    hookId: RECOVERY_ID_BASH_0,
+    hookKey: currentKey,
+    name: `case-${i}`,
+    expect: "allow",
+    dialect: "grok",
+    event: "PreToolUse",
+    stdinJson: "{}",
+  }));
+  write(guardrailsFile, JSON.stringify({ version: 1, cases: sixteen }, null, 2));
+  assert.throws(() => engine.saveHookGuardrail(RECOVERY_ID_BASH_0, { name: "case-16", expect: "allow" }), /up to 16 guardrails/);
+});
+
+test("verifyHookGuardrails stops when a case is added under the current key during a recovered legacy preview", async (t) => {
+  const { homes, engine } = openEnv(t, "packdeck-toml parted-");
+  const configFile = path.join(homes.grok, "config.toml");
+  const guardrailsFile = path.join(homes.packdeck, "hook-guardrails.json");
+  const pendingFile = path.join(homes.grok, "pending.json");
+  const countFile = path.join(homes.grok, "runs.txt");
+  const scriptSource = [
+    'import fs from "node:fs";',
+    `fs.appendFileSync(${JSON.stringify(countFile)}, "run\\n");`,
+    `if (fs.existsSync(${JSON.stringify(pendingFile)})) {`,
+    `  fs.writeFileSync(${JSON.stringify(guardrailsFile)}, fs.readFileSync(${JSON.stringify(pendingFile)}, "utf8"));`,
+    `  fs.rmSync(${JSON.stringify(pendingFile)});`,
+    "}",
+    "process.exit(0);\n",
+  ].join("\n");
+  write(path.join(homes.grok, "check.mjs"), scriptSource);
+  write(configFile, [
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[ui]\ntheme = "dark"\n',
+    `[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(RECOVERY_COMMAND)}\n`,
+  ].join("\n"));
+
+  const [partedHook] = engine.hooks({ harness: "grok" });
+  const legacyKey = legacyGrokGuardrailKey(configFile, "PreToolUse", "", RECOVERY_COMMAND, 0, 0);
+  const currentKey = legacyGrokGuardrailKey(configFile, "PreToolUse", "Bash", RECOVERY_COMMAND, 0, 0);
+  const initialCases = [
+    { id: "55555555-5555-4555-8555-555555555555", hookId: RECOVERY_ID_EMPTY_0, hookKey: legacyKey, name: "first", expect: "allow", dialect: "grok", event: "PreToolUse", stdinJson: "{}" },
+    { id: "66666666-6666-4666-8666-666666666666", hookId: RECOVERY_ID_EMPTY_0, hookKey: legacyKey, name: "second", expect: "allow", dialect: "grok", event: "PreToolUse", stdinJson: "{}" },
+  ];
+  write(guardrailsFile, JSON.stringify({ version: 1, cases: initialCases }, null, 2));
+  write(pendingFile, JSON.stringify({
+    version: 1,
+    cases: [
+      ...initialCases,
+      { id: "77777777-7777-4777-8777-777777777777", hookId: partedHook.id, hookKey: currentKey, name: "added-under-current", expect: "allow", dialect: "grok", event: "PreToolUse", stdinJson: "{}" },
+    ],
+  }, null, 2));
+
+  const realBin = path.join(homes.packdeck, "real-node");
+  fs.mkdirSync(realBin, { recursive: true });
+  fs.symlinkSync(process.execPath, path.join(realBin, process.platform === "win32" ? "node.exe" : "node"));
+  const baseEnv = { PATH: realBin };
+  const preview = previewHookGuardrails(homes, homes.packdeck, partedHook.id, baseEnv);
+  await assert.rejects(
+    () => verifyHookGuardrails(homes, homes.packdeck, partedHook.id, preview.previewHash, undefined, baseEnv),
+    /changed since preview/,
+  );
+  assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 1);
+});
+
+test("assignSettingsTagKeys scales linearly across many identical parted Grok copies and preserves snapshot bindings", (t) => {
+  const { homes, engine } = openEnv(t);
+  const configFile = path.join(homes.grok, "config.toml");
+  const count = 400;
+  const parts = ['[[hooks.PreToolUse]]\nmatcher = "Bash"\n[ui]\ntheme = "dark"\n'];
+  for (let i = 0; i < count; i += 1) {
+    parts.push('[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo many"\n[hooks.PreToolUse.hooks.env]\nAPI_KEY = "secret"\n');
+  }
+  write(configFile, parts.join("\n"));
+
+  const listed = engine.hooks({ harness: "grok" });
+  assert.equal(listed.length, count);
+  assert.equal(new Set(listed.map((h) => h.tagKey)).size, count);
+  assert.equal(listed[0].env?.API_KEY, "[redacted: hook-config env]");
+
+  // A snapshot with env-redacted rows still carries its raw legacy binding into bindSettingsHookTags.
+  const partedTag = `hook:${listed[0].id.replace(/:[0-9a-f]{8}(?::\d+)?$/, ":00000000")}`;
+  saveTags(homes.packdeck, { [partedTag]: ["untouched"] });
+  engine.setTags("skill:notes", ["docs"]);
+  assert.deepEqual(loadTags(homes.packdeck)[partedTag], ["untouched"]);
+
+  const bound = engine.bindSettingsHookTags(listed, loadTags(homes.packdeck));
+  assert.deepEqual(bound[partedTag], ["untouched"]);
+  assert.equal(fs.existsSync(path.join(homes.packdeck, "tags.json")), true);
 });

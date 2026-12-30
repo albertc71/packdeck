@@ -68,7 +68,7 @@ import { checkedMove, runAllOrNone, type QuarantineEntityInput, type SwitchStep 
 import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
+import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, saveState, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
 import { extractTomlHookDeclaration, parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -83,6 +83,7 @@ import type {
   HookFailureAction,
   HookKind,
   HookRecord,
+  LegacyPartedHook,
   Profile,
   StashedHookEntry,
   StateFile,
@@ -782,6 +783,7 @@ function takeHookOut(hook: HookRecord, place: string, beforeText: string): { tex
       groupIndex: hook.groupIndex,
       hookIndex: hook.hookIndex,
       ...(hook.grokHookName ? { grokHookName: hook.grokHookName } : {}),
+      ...(legacyHookRefOf(hook) ? { legacyLostMatcher: true } : {}),
       ...(json
         ? { removedGroup: json.removedGroup, removedEvent: json.removedEvent, removedHooksContainer: json.removedHooksContainer }
         : {
@@ -1702,18 +1704,206 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
 
   beforeWrite?.(place);
   transition(!enabled, text[0], text[1], "forward", false);
+  let revertLegacyState: () => void;
+  try {
+    revertLegacyState = applyLegacyPartedHooksState(home, place, format, entries, steps, enabled);
+  } catch (error) {
+    try {
+      transition(enabled, text[1], text[0], "inverse", false);
+    } catch (rollbackError) {
+      if (error instanceof Error) {
+        error.message += `; rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
+      }
+    }
+    throw error;
+  }
   return (restored) => {
     // An atomic undo publishes a new file even when it restores the exact bytes. Follow only a successful
     // sibling's replacement of this step's own publication, never a fresh stat of a possibly replaced path.
     const sibling = restored?.get(place);
     if (sibling && publishedFile?.identity === sibling.previous) publishedFile.identity = sibling.current;
     transition(enabled, text[1], text[0], "inverse", false);
+    revertLegacyState();
     const problems = cleanupCreatedDirs();
     if (problems.length > 0) throw new PackdeckError(problems.join("; "));
     if (previousIdentity && publishedFile?.identity) {
       restored?.set(place, { previous: previousIdentity, current: publishedFile.identity });
     }
   };
+}
+
+function tomlHookIdentityMeta(item: ParsedTomlHook, baseDir: string): {
+  kind: HookKind;
+  fullCommand: string | undefined;
+  listed: string[] | undefined;
+  identity: ReturnType<typeof buildHookIdentity>;
+} {
+  const kind: HookKind = item.type === "http" || (!item.type && item.url)
+    ? "http"
+    : item.type === "prompt"
+      ? "prompt"
+      : "command";
+  const fullCommand = item.command && item.args && item.args.length > 0
+    ? [item.command, ...item.args].join(" ")
+    : item.command;
+  const listed = item.command && item.args ? [item.command, ...item.args] : undefined;
+  const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
+  return { kind, fullCommand, listed, identity };
+}
+
+function computeNextLegacyPartedHooks(
+  prev: readonly LegacyPartedHook[],
+  steps: readonly StashSwitchStep[],
+  entries: readonly StashedHookEntry[],
+  enabled: boolean,
+  baseDir: string,
+): LegacyPartedHook[] {
+  let current: LegacyPartedHook[] = prev.map((entry) => ({ ...entry }));
+  const entryById = new Map(entries.map((entry) => [entry.id, entry]));
+  for (const step of steps) {
+    const m = step.mutation;
+    if (!enabled) {
+      if (step.before === null) continue;
+      const beforeHooks = parseTomlHookLayout(step.before).hooks;
+      const afterHooks = parseTomlHookLayout(step.after).hooks;
+      const beforeHashes = new Map<ParsedTomlHook, string>();
+      const afterHashes = new Map<ParsedTomlHook, string>();
+      const hashBefore = (item: ParsedTomlHook) => {
+        let hash = beforeHashes.get(item);
+        if (!hash) {
+          hash = tomlHookIdentityMeta(item, baseDir).identity.sha256;
+          beforeHashes.set(item, hash);
+        }
+        return hash;
+      };
+      const hashAfter = (item: ParsedTomlHook) => {
+        let hash = afterHashes.get(item);
+        if (!hash) {
+          hash = tomlHookIdentityMeta(item, baseDir).identity.sha256;
+          afterHashes.set(item, hash);
+        }
+        return hash;
+      };
+      const matchesSaved = (item: ParsedTomlHook) =>
+        item.matcher !== "" &&
+        current.some(
+          (saved) =>
+            saved.event === item.event &&
+            saved.groupIndex === item.groupIndex &&
+            saved.hookIndex === item.hookIndex &&
+            hashBefore(item) === saved.identitySha256,
+        );
+      const next: LegacyPartedHook[] = [];
+      const seen = new Set<string>();
+      for (const item of beforeHooks) {
+        const wasSaved = matchesSaved(item);
+        if (!item.legacyLostMatcher && !wasSaved) continue;
+        const rawIndex = item.rawHookIndex ?? item.hookIndex;
+        const removed =
+          m.event === item.event &&
+          m.groupIndex === item.groupIndex &&
+          (m.groupChanged || rawIndex === m.hookIndex);
+        if (removed) continue;
+        const nextGroupIndex = m.groupChanged && item.event === m.event && m.groupIndex < item.groupIndex
+          ? item.groupIndex - 1
+          : item.groupIndex;
+        const nextHookIndex = !m.groupChanged && item.event === m.event && m.groupIndex === item.groupIndex && m.hookIndex < rawIndex
+          ? item.hookIndex - 1
+          : item.hookIndex;
+        const sha = hashBefore(item);
+        const afterItem = afterHooks.find(
+          (candidate) =>
+            candidate.event === item.event &&
+            candidate.groupIndex === nextGroupIndex &&
+            candidate.hookIndex === nextHookIndex &&
+            candidate.matcher === item.matcher &&
+            hashAfter(candidate) === sha,
+        );
+        if (!afterItem) continue;
+        if (!afterItem.legacyLostMatcher || wasSaved) {
+          const dedupeKey = `${item.event}\0${nextGroupIndex}\0${nextHookIndex}\0${sha}`;
+          if (!seen.has(dedupeKey)) {
+            seen.add(dedupeKey);
+            next.push({ event: item.event, groupIndex: nextGroupIndex, hookIndex: nextHookIndex, identitySha256: sha });
+          }
+        }
+      }
+      current = next;
+    } else {
+      for (const entry of current) {
+        if (m.groupChanged && entry.event === m.event && m.groupIndex <= entry.groupIndex) {
+          entry.groupIndex += 1;
+        } else if (!m.groupChanged && entry.event === m.event && entry.groupIndex === m.groupIndex && m.hookIndex <= entry.hookIndex) {
+          entry.hookIndex += 1;
+        }
+      }
+      if (entryById.get(step.entryId)?.legacyLostMatcher) {
+        const afterHooks = parseTomlHookLayout(step.after).hooks;
+        const restored = afterHooks.find(
+          (item) =>
+            item.event === m.event &&
+            item.groupIndex === m.groupIndex &&
+            (item.rawHookIndex ?? item.hookIndex) === m.hookIndex &&
+            item.matcher !== "",
+        );
+        if (restored && !restored.legacyLostMatcher) {
+          const sha = tomlHookIdentityMeta(restored, baseDir).identity.sha256;
+          if (
+            !current.some(
+              (saved) =>
+                saved.event === restored.event &&
+                saved.groupIndex === restored.groupIndex &&
+                saved.hookIndex === restored.hookIndex &&
+                saved.identitySha256 === sha,
+            )
+          ) {
+            current.push({
+              event: restored.event,
+              groupIndex: restored.groupIndex,
+              hookIndex: restored.hookIndex,
+              identitySha256: sha,
+            });
+          }
+        }
+      }
+    }
+  }
+  return current;
+}
+
+function applyLegacyPartedHooksState(
+  home: string,
+  place: string,
+  format: StashedHookEntry["format"] | undefined,
+  entries: readonly StashedHookEntry[],
+  steps: readonly StashSwitchStep[],
+  enabled: boolean,
+): () => void {
+  if (format !== "toml" || !entries.some((entry) => entry.rootId === "grok" || entry.rootId === "grok-system")) {
+    return () => {};
+  }
+  const fileKey = sameSpelling(path.resolve(place));
+  const initialState = loadState(home);
+  const prev = initialState.legacyPartedHooks?.[fileKey];
+  if (!prev?.length) {
+    const mightMatter = enabled
+      ? entries.some((entry) => entry.legacyLostMatcher)
+      : steps.some((step) => step.before !== null && parseTomlHookLayout(step.before).hooks.some((item) => item.legacyLostMatcher));
+    if (!mightMatter) return () => {};
+  }
+  const next = computeNextLegacyPartedHooks(prev ?? [], steps, entries, enabled, path.dirname(place));
+  if (JSON.stringify(next) === JSON.stringify(prev ?? [])) return () => {};
+  const writeMap = (value: LegacyPartedHook[] | undefined) => {
+    const state = loadState(home);
+    const map = { ...(state.legacyPartedHooks ?? {}) };
+    if (value && value.length > 0) map[fileKey] = value;
+    else delete map[fileKey];
+    if (Object.keys(map).length > 0) state.legacyPartedHooks = map;
+    else delete state.legacyPartedHooks;
+    saveState(home, state);
+  };
+  writeMap(next);
+  return () => writeMap(prev);
 }
 
 // Grok Build 2.0.15 reads ~/.claude and ~/.cursor under the user's home regardless of CLAUDE_CONFIG_DIR.
@@ -3768,35 +3958,42 @@ function scanTomlHookFile(
   const fileName = path.basename(filePath);
   const relPath = path.relative(opts.relativeBase, filePath).split(path.sep).join("/") || fileName;
 
-  const trackLegacy = opts.harness === "grok" && Array.isArray(opts.records) && parsed.some((item) => item.legacyLostMatcher);
+  const fileKey = sameSpelling(safeRealPath(filePath) ?? path.resolve(filePath));
+  const savedLegacy = opts.harness === "grok" && Array.isArray(opts.records)
+    ? opts.state.legacyPartedHooks?.[fileKey]
+    : undefined;
+  const itemMeta: Array<ReturnType<typeof tomlHookIdentityMeta>> = [];
+  const itemLegacy: boolean[] = new Array(parsed.length);
+  let hasLegacy = false;
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i];
+    let isLegacy = Boolean(item.legacyLostMatcher);
+    if (!isLegacy && savedLegacy && savedLegacy.length > 0 && item.matcher !== "") {
+      const candidates = savedLegacy.filter(
+        (saved) => saved.event === item.event && saved.groupIndex === item.groupIndex && saved.hookIndex === item.hookIndex,
+      );
+      if (candidates.length > 0) {
+        const meta = tomlHookIdentityMeta(item, baseDir);
+        itemMeta[i] = meta;
+        isLegacy = candidates.some((saved) => saved.identitySha256 === meta.identity.sha256);
+      }
+    }
+    itemLegacy[i] = isLegacy;
+    if (isLegacy) hasLegacy = true;
+  }
+  const trackLegacy = opts.harness === "grok" && Array.isArray(opts.records) && hasLegacy;
   const legacyIds: string[] = [];
   const legacySeen = new Map<string, number>();
   const currentSeen = new Map<string, number>();
   const reservedForDisplaced = trackLegacy ? new Set(opts.reservedIds ?? []) : null;
-  const itemMeta: Array<{
-    kind: HookKind;
-    fullCommand: string | undefined;
-    listed: string[] | undefined;
-    identity: ReturnType<typeof buildHookIdentity>;
-  }> = [];
 
   if (trackLegacy && reservedForDisplaced) {
     for (let i = 0; i < parsed.length; i += 1) {
       const item = parsed[i];
-      const kind: HookKind = item.type === "http" || (!item.type && item.url)
-        ? "http"
-        : item.type === "prompt"
-          ? "prompt"
-          : "command";
-      const fullCommand = item.command && item.args && item.args.length > 0
-        ? [item.command, ...item.args].join(" ")
-        : item.command;
-      const listed = item.command && item.args ? [item.command, ...item.args] : undefined;
-      const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
-      itemMeta[i] = { kind, fullCommand, listed, identity };
-      const legacyIdentity = item.legacyLostMatcher
-        ? buildHookIdentity(item.event, "", kind, fullCommand, item.url, baseDir, listed)
-        : identity;
+      const meta = itemMeta[i] ?? (itemMeta[i] = tomlHookIdentityMeta(item, baseDir));
+      const legacyIdentity = itemLegacy[i]
+        ? buildHookIdentity(item.event, "", meta.kind, meta.fullCommand, item.url, baseDir, meta.listed)
+        : meta.identity;
       const legacyId = makeStableInlineId(opts.rootId, relPath, item.event, legacyIdentity.idHash.slice(0, 8), legacySeen, opts.reservedIds);
       legacyIds[i] = legacyId;
       // Reserve every pre-fix ID (kept and displaced) so matcher restoration never moves an ID onto another declaration.
@@ -3831,11 +4028,11 @@ function scanTomlHookFile(
     const itemEnforced = Boolean(opts.enforced || (opts.harness !== "codex" && item.enforced));
     const reason = opts.policyReason ?? (item.enforced ? "Enforced by policy configuration; cannot be disabled" : undefined);
     const id = trackLegacy && reservedForDisplaced
-      ? (item.legacyLostMatcher
+      ? (itemLegacy[i]
           ? makeStableInlineId(opts.rootId, relPath, item.event, identity.idHash.slice(0, 8), currentSeen, reservedForDisplaced)
           : legacyIds[i])
       : makeStableInlineId(opts.rootId, relPath, item.event, identity.idHash.slice(0, 8), opts.seenIds, opts.reservedIds);
-    if (trackLegacy && reservedForDisplaced && item.legacyLostMatcher) {
+    if (trackLegacy && reservedForDisplaced && itemLegacy[i]) {
       reservedForDisplaced.add(id);
     }
     const name = `${normEvent}:${item.matcher || "*"}:${(fullCommand ?? item.url ?? "").trim()}`;
@@ -3949,7 +4146,7 @@ function scanTomlHookFile(
       sha256: identity.sha256,
       duplicateStatus: { status: "unique" },
     };
-    if (trackLegacy && item.legacyLostMatcher) {
+    if (trackLegacy && itemLegacy[i]) {
       legacyHookRefs.set(record, { legacyId: legacyIds[i], legacyMatcher: "", currentId: id });
     }
     opts.records.push(record);
@@ -5007,17 +5204,19 @@ function assignSettingsTagKeys(records: HookRecord[]): void {
       else entry.keptTagKey = slotKey;
     });
   }
+  const nextSlot = new Map<string, number>();
   for (const entry of entries) {
     if (!entry.ref) {
       entry.hook.tagKey = entry.keptTagKey;
       continue;
     }
-    let idx = 0;
+    let idx = nextSlot.get(entry.currentBase) ?? 0;
     let candidate = `hook:settings:${entry.currentBase}:${idx}`;
     while (reservedTagKeys.has(candidate)) {
       idx += 1;
       candidate = `hook:settings:${entry.currentBase}:${idx}`;
     }
+    nextSlot.set(entry.currentBase, idx + 1);
     reservedTagKeys.add(candidate);
     entry.hook.tagKey = candidate;
   }
@@ -6445,12 +6644,24 @@ function packScript(hook: HookRecord): { file: string; root: string; startsItsel
   return root && inPack(at) ? { file: path.join(root, words[at].slice(ROOT_WORD.length)), root, startsItself: at === 0 } : null;
 }
 
-function readScript(file: string, allowRoots: string[], startsItself = false): { scriptPath: string; scriptContent: string } | null {
+function readScript(
+  file: string,
+  allowRoots: string[],
+  startsItself = false,
+  excludeFile?: { path: string; stat: fs.BigIntStats },
+): { scriptPath: string; scriptContent: string } | null {
   const real = safeRealPath(file);
   if (!real || !insideRoot(real, allowRoots)) return null;
   try {
-    const stat = fs.statSync(real);
-    if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) return null;
+    const stat = fs.statSync(real, { bigint: true });
+    if (!stat.isFile() || stat.size > BigInt(SOURCE_LIMITS.bytes)) return null;
+    if (
+      excludeFile &&
+      (sameSpelling(real) === sameSpelling(excludeFile.path) ||
+        (stat.ino !== 0n && excludeFile.stat.ino !== 0n && stat.dev === excludeFile.stat.dev && stat.ino === excludeFile.stat.ino))
+    ) {
+      return null;
+    }
     const bytes = fs.readFileSync(real);
     // A compiled program has no text to show. Only a file the hook starts itself can be left out as one: node runs a
     // script that opens with a program's first bytes, so a pack could hide the script it gives node behind them.
@@ -6669,7 +6880,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   if (!resolved || !insideRoot(resolved, allowRoots)) {
     throw new PackdeckError(`refusing to read hook source outside allowed folders: ${targetFile}`);
   }
-  const stat = fs.statSync(resolved);
+  const stat = fs.statSync(resolved, { bigint: true });
   if (stat.isDirectory()) {
     const idx = ["index.ts", "index.js"].map((f) => path.join(resolved, f)).find((f) => fs.existsSync(f));
     if (!idx) throw new PackdeckError(`hook folder ${targetFile} has no readable index file`);
@@ -6677,7 +6888,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
     if (idxStat.size > SOURCE_LIMITS.bytes) throw new PackdeckError(`hook source exceeds size limit: ${idx}`);
     return { hook, content: fs.readFileSync(idx, "utf8") };
   }
-  if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) {
+  if (!stat.isFile() || stat.size > BigInt(SOURCE_LIMITS.bytes)) {
     throw new PackdeckError(`hook source is unreadable or exceeds size limit: ${targetFile}`);
   }
   const rawContent = fs.readFileSync(resolved, "utf8");
@@ -6707,11 +6918,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
     const read = (word: string | undefined, startsItself = false) => {
       if (!word) return null;
       const candidate = path.resolve(baseDir, word);
-      if (isCodexConfigToml) {
-        const candidateReal = safeRealPath(candidate);
-        if (candidateReal && sameSpelling(candidateReal) === sameSpelling(resolved)) return null;
-      }
-      return readScript(candidate, allowRoots, startsItself);
+      return readScript(candidate, allowRoots, startsItself, isCodexConfigToml ? { path: resolved, stat } : undefined);
     };
     script = read(own, true) ?? read(named);
   }
