@@ -13,6 +13,7 @@ import { reviewInstalledServerLaunch } from "./plugin-parts.ts";
 import { packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { formatTomlKey, tomlMcpNameTaken, tomlMcpServerDefinition, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
+import type { RestoreRun } from "./restore-plan.ts";
 
 const JOURNAL = "translated-mcp.json";
 const SETTINGS_LIMIT = 2 * 1024 * 1024;
@@ -382,29 +383,39 @@ function restoredText(text: string, item: Owned, target: Target, sha256: string)
   return withoutAdded(text, table.mainBlock.start, body.length);
 }
 
-export function restoreMcpTranslations(options: Options): { notices: string[]; effects: string[] } {
+export function restoreMcpTranslations(options: Options, run?: RestoreRun): { notices: string[]; effects: string[] } {
   const notices: string[] = [];
   const effects = new Set<string>();
   const known = targets(options.homes);
   const initial = loadJournal(options.home);
   for (const item of initial.entries.toReversed()) {
+    const name = `tool server ${item.name}`;
     try {
       // An agent whose folder is left out reads as absent, so its settings location would seem to have changed.
       refuseLeftOut(item.file);
       const target = known.find((entry) => entry.key === item.target);
       if (!target || safeTarget(target.file, options) !== item.file) throw new PackdeckError("the destination no longer matches the configured settings location");
       const before = read(item.file, SETTINGS_LIMIT);
-      if (before.text === null) throw new PackdeckError("the settings file no longer exists");
-      const next = restoredText(before.text, item, target, before.sha256!);
-      const current = loadJournal(options.home);
-      withPluginWrites(options.home, () => {
-        publish(before, next, options);
-        saveJournal(current.snapshot, current.entries.filter((entry) => !(entry.file === item.file && entry.name === item.name)));
-      }, [expected(before), expected(current.snapshot)]);
+      const held = run?.held(item.file);
+      const text = run && !run.exists(item.file) ? null : (held ?? before.text);
+      if (text === null) throw new PackdeckError("the settings file no longer exists");
+      const next = restoredText(text, item, target, held === undefined ? before.sha256! : digest(text));
+      if (run?.dry) run.leftOut(item.file, next);
+      else {
+        const current = loadJournal(options.home);
+        withPluginWrites(options.home, () => {
+          publish(before, next, options);
+          saveJournal(current.snapshot, current.entries.filter((entry) => !(entry.file === item.file && entry.name === item.name)));
+        }, [expected(before), expected(current.snapshot)]);
+      }
+      if (next === null) run?.note("removed", "the whole file, which Packdeck created", item.file);
+      run?.note("part", name, item.file);
+      run?.dropRecord(item.file);
       const spec = HARNESSES.find((entry) => entry.id === target.harness);
       if (spec) effects.add(reloadLine(spec));
     } catch (error) {
       notices.push(`Packdeck kept the ownership record for translated MCP server ${item.name} in ${item.file}: ${error instanceof Error ? error.message : String(error)}`);
+      run?.note("kept", name, item.file, (error as Error).message);
     }
   }
   return { notices, effects: [...effects] };

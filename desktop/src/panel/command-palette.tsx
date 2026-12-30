@@ -164,7 +164,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       subtitle: "Sign in or check which agents can receive requests",
       badge: "Settings",
       icon: <SlidersHorizontalIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); set({ view: "settings", reader: null, confirmPack: "", confirmRestore: false, focusConnections: true }) },
+      run: () => { close(); set({ view: "settings", reader: null, confirmPack: "", focusConnections: true }) },
     },
     {
       id: "action:restore",

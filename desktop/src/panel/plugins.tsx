@@ -185,7 +185,7 @@ export function Plugins() {
         {loadError || historyError ? (
           <div className="flex items-center gap-2 rounded-lg border bg-card p-3 text-xs">
             <span className="min-w-0 flex-1">Restore settings takes back what Packdeck changed in each agent's settings, even when the list or History cannot be read.</span>
-            <Button variant="outline" size="sm" onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Restore settings</Button>
+            <Button variant="outline" size="sm" onClick={() => set({ restoreOpen: true })}>Restore settings</Button>
           </div>
         ) : null}
         {plugins === null && !loadError ? <Note>Reading the plugin list…</Note> : null}
@@ -222,7 +222,7 @@ export function Plugins() {
                         <Button variant="outline" size="sm" onClick={() => void edit(plugin)}>Edit copy</Button>
                       ) : null}
                       {plugin.id === "core:journal" ? (
-                        <Button variant="outline" size="sm" onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Restore settings</Button>
+                        <Button variant="outline" size="sm" onClick={() => set({ restoreOpen: true })}>Restore settings</Button>
                       ) : null}
                       {/* A prompt is edited and a pack is switched through a profile, so neither has a switch of its own. */}
                       {copy || plugin.kind === "pack" ? null : (
@@ -331,7 +331,7 @@ export function Plugins() {
               <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{item.recovery}</span>
             </div>
           ))}
-          <Button variant="outline" size="sm" className="self-start" onClick={() => set({ view: "settings", reader: null, confirmRestore: true })}>Review Restore settings</Button>
+          <Button variant="outline" size="sm" className="self-start" onClick={() => set({ restoreOpen: true })}>Review Restore settings</Button>
         </section>
       </aside>
     </div>

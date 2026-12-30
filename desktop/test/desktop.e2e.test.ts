@@ -776,7 +776,9 @@ journey("desktop window drives every panel action through the shared engine", { 
   assert.notEqual(fs.readFileSync(claude, "utf8"), original);
   await tab(page, "Settings");
   await click(page, "Restore settings");
-  await click(page, "Confirm restore");
+  assert.match(await page.getByTestId("restore-list").innerText(), /Profiles turned off[^]*Daily[^]*pd-daily@packdeck/, "Restore lists the person's own items before it runs");
+  await shot(page, "restore-list");
+  await click(page, "Restore");
   await tab(page, "Home");
   assert.equal(await profilesOn(page), "Nothing is on");
   await click(page, "Show how to tell your agents");
@@ -1002,7 +1004,7 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
 
   await tab(page, "Settings");
   await click(page, "Restore settings");
-  await click(page, "Confirm restore");
+  await click(page, "Restore");
   await shot(page, "left-out-files-restore");
   missing.set("a file of the skill changelog", `Packdeck could not read ${template} (`);
   await leftOut("restoring the settings");
@@ -1229,7 +1231,7 @@ journey("a subagent switched off in the window stays in the saved profile that h
 
   await tab(page, "Settings");
   await click(page, "Restore settings");
-  await click(page, "Confirm restore");
+  await click(page, "Restore");
   await shot(page, "subagent-restored-in-profile");
   await kept("restoring the settings", true);
 });
@@ -1280,7 +1282,7 @@ journey("a command switched off in the window stays in the saved profile that ho
 
   await tab(page, "Settings");
   await click(page, "Restore settings");
-  await click(page, "Confirm restore");
+  await click(page, "Restore");
   await shot(page, "command-restored-in-profile");
   await kept("restoring the settings", true);
 });
@@ -1362,7 +1364,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
 
     await tab(page, "Settings");
     await click(page, "Restore settings");
-    await click(page, "Confirm restore");
+    await click(page, "Restore");
     await goesOn("restored", "Restore");
     assert.equal(fs.readFileSync(codexSettings, "utf8"), original[0]);
   } finally {
@@ -1370,7 +1372,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
   }
   assert.equal(fs.readFileSync(claudeSettings, "utf8"), written, "nothing in the closed folder changed");
   await click(page, "Restore settings");
-  await click(page, "Confirm restore");
+  await click(page, "Restore");
   await idle(page);
   assert.equal(fs.readFileSync(claudeSettings, "utf8"), original[1], "Restore still knows what Packdeck wrote there");
 
@@ -2044,7 +2046,7 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
     reopen = denyRead(subagents);
     await tab(page, "Settings");
     await click(page, "Restore settings");
-    await click(page, "Confirm restore");
+    await click(page, "Restore");
     await goesOn(subagents, "restored", "Restore", "restore");
     assert.deepEqual(read(), original);
   } finally {
@@ -2052,7 +2054,7 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
   }
   assert.equal(fs.existsSync(planner), false);
   await click(page, "Restore settings");
-  await click(page, "Confirm restore");
+  await click(page, "Restore");
   await idle(page);
   assert.ok(fs.existsSync(planner), "Restore still knows what Packdeck moved out of the folder");
 });

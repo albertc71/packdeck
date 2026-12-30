@@ -237,7 +237,7 @@ async function run() {
     record('reopened');
     step('second-restore');
     await nav.getByRole('button', { name: /^Settings/ }).click();
-    for (const name of ['Restore settings', 'Confirm restore']) await page.getByRole('button', { name, exact: true }).click();
+    for (const name of ['Restore settings', 'Restore']) await page.getByRole('button', { name, exact: true }).click();
     step('second-turned-off');
     await nav.getByRole('button', { name: /^Home/ }).click();
     await page.getByRole('heading', { name: 'Nothing is on', exact: true }).waitFor();

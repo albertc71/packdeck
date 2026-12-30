@@ -28,6 +28,7 @@ import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transa
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, findTables, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
+import type { RestoreRun } from "./restore-plan.ts";
 
 const GROK_NAME = agentName("grok");
 
@@ -696,21 +697,36 @@ export const activeLine = (item: { id: string; where: string; kept?: true; unche
 // Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
 // from, which the caller holds its own later steps to. optionsFor gives the homes and the places
 // Restore may write from the settings it reads under the lock, never from the ones read when Packdeck opened.
-export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): { notices: string[]; profiles: Profile[]; version: string | null } {
-  assertCommandsStopped(home);
+export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions, run?: RestoreRun): { notices: string[]; profiles: Profile[]; version: string | null } {
+  const listing = run?.dry === true;
+  assertCommandsStopped(home, { readOnly: listing });
   // Resolve Packdeck's home before publishing so a redirected home is not used as a source.
   const homePlace = placeKey(home);
-  // Every yes is withdrawn on record first, before any other file is read, so neither a failure on the way nor a record
-  // that cannot be read can bring a part back with a later switch; Claude Code loads Packdeck's plugins where they are,
-  // so every hook and tool server leaves them next. Both touch only Packdeck's own home, so they come before the Grok
-  // refusals, which stop only the agents' settings and copies.
-  saveApprovals(home, [], "all");
+  // Every yes is withdrawn on record first, so neither a failure on the way nor a record that cannot be read can bring a
+  // part back with a later switch. Only that record is read before, to name what is taken back, and no trouble reading it
+  // stops the withdrawal. Claude Code loads Packdeck's plugins where they are, so every hook and tool server leaves them
+  // next. Both touch only Packdeck's own home, so they come before the Grok refusals, which stop only the agents'
+  // settings and copies.
+  const approved = run ? approvalsToName(home) : null;
+  if (!listing) saveApprovals(home, [], "all");
+  // The parts are named last: naming them reads the pack records, and a read before the cleanup's own would take the
+  // failure the cleanup stops on and reports.
+  try {
+    return cleanAfterWithdrawal(home, homePlace, optionsFor, run);
+  } finally {
+    if (run) noteApprovedParts(home, run, approved);
+  }
+}
+
+function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions, run?: RestoreRun): { notices: string[]; profiles: Profile[]; version: string | null } {
+  const listing = run?.dry === true;
   // Every file the cleanup depends on is read now, under the write lock, so a file that became unreadable after
   // Packdeck opened is found before anything else is changed.
   const read = <T>(what: string, load: () => T): T => {
     try {
       return load();
     } catch (error) {
+      if (listing) throw new PackdeckError(`Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)}), so it cannot list what Restore would do`);
       throw unreadSettings(what, error);
     }
   };
@@ -735,7 +751,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   // and others never checked, so the folder is named as not finished, never with advice to remove what is in it.
   let rewritten = false;
   try {
-    forgetInstalls(home);
+    if (!listing) forgetInstalls(home);
     // Each plugin folder, and each place in it or in Packdeck's record that Restore reads or changes, checked where it is
     // used. null when the route is plain; otherwise the cause restore names: a moved home, or a link or an unreadable route.
     // seen receives, for every place a walk that accepted the route passed, what it found there or that it found it missing.
@@ -756,23 +772,26 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     const skipped: string[] = [];
     try {
       // First, since it reads no pack: a pack that cannot be read stops the rewrite of the plugins still in use.
-      unrouted.push(...removeOrphanPlugins(homePlace, profiles, allows));
-      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, unfinished, notices: unrouted, profiles }, options.homes);
+      unrouted.push(...removeOrphanPlugins(homePlace, profiles, allows, run));
+      writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, unfinished, notices: unrouted, profiles, rehearse: listing }, options.homes);
       rewritten = true;
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one. Each
       // plugin named says why Packdeck stopped and, for one it had begun to change, what it had changed and what not.
       if (skipped.length > 0) unrouted.push(`Packdeck did not finish rewriting its generated plugins ${skipped.join(", ")}; every yes was taken back, but they may still hold hooks or tool servers`);
+      for (const folder of unverified) run?.note("kept", `Packdeck's own plugin ${path.basename(folder)}`, folder, "Packdeck cannot verify it as what it published, so it may still hold hooks or tool servers");
     }
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
+      if (listing) throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits, so Restore would put no settings back");
       throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
     }
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     // Grok's own journal is what the check protects, so it is left out; any other journal that leads to Grok's file is not.
     assertGrokSettingsProtected(options, Object.values(state.files).filter((journal) => !grokOwnJournal(journal, options)).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished)], profiles, version };
+    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished, run)], profiles, version };
   } catch (error) {
+    if (listing) throw error;
     const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins]);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
@@ -782,7 +801,101 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   }
 }
 
-function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = []): string[] {
+// null for a record that cannot be read, or holds an entry that is no yes.
+function approvalsToName(home: string): Pick<Approval, "kind" | "id" | "packId" | "command">[] | null {
+  try {
+    return loadApprovals(home).map(({ kind, id, packId, command }) => ({ kind, id, packId, command }));
+  } catch {
+    return null;
+  }
+}
+
+// Every yes Restore takes back, named as the hook or tool server it was given to.
+function noteApprovedParts(home: string, run: RestoreRun, approvals: ReturnType<typeof approvalsToName>): void {
+  if (approvals === null) {
+    run.note("part", "every hook and tool server you allowed");
+    return;
+  }
+  let packs: PackRecord[] = [];
+  try { packs = loadPacks(home); } catch { /* each yes is then named by its record alone */ }
+  const read = new Map<string, Map<string, string>>();
+  for (const approval of approvals) {
+    let labels = read.get(approval.packId);
+    if (!labels) {
+      labels = new Map();
+      const pack = packs.find((item) => item.id === approval.packId);
+      try {
+        if (pack) for (const root of packParts(packFilesRoot(home, pack.id), pack, undefined, { allowPackageRunners: false })) for (const part of [...root.hooks, ...root.servers]) labels.set(part.id, part.label);
+      } catch { /* a pack that cannot be read is named by its record */ }
+      read.set(approval.packId, labels);
+    }
+    run.note("part", `${labels.get(approval.id) ?? `${approval.kind === "hook" ? "hook" : "tool server"} ${approval.command}`} from ${approval.packId}`);
+  }
+}
+
+const EDITED_SINCE = "you changed it after Packdeck wrote it";
+
+// The name a person finds the entry by in its file, or null for a table or list that only holds other entries.
+function entryName(pointer: string): string | null {
+  const colon = pointer.indexOf(":");
+  const kind = pointer.slice(0, colon);
+  const body = pointer.slice(colon + 1);
+  const slash = body.lastIndexOf("/");
+  const decoded = (text: string) => kind.endsWith("u") ? decodeURIComponent(text) : text;
+  if (kind === "toml-present" || kind === "tarr-key") return null;
+  if (kind === "toml-key" || kind === "toml-keyu") return `${body.slice(0, slash)} ${decoded(body.slice(slash + 1))}`;
+  if (kind === "skill") return `skill ${body}`;
+  if (kind === "tarr-raw") return body.replace("/", ".");
+  if (kind === "tarr") return `${body.slice(0, body.indexOf("/"))}: ${body.slice(body.indexOf("/") + 1)}`;
+  if (kind === "jarray" || kind === "jarrayu") return `${body.slice(0, slash).split("/").join(".")}: ${decoded(body.slice(slash + 1))}`;
+  if (kind === "json" || kind === "jsonu") return body.split("/").filter(Boolean).map(decoded).join(".");
+  if (kind === "line") return decodeURIComponent(body);
+  return body;
+}
+
+// What undoing one journal entry did to its file, or why it left the entry: had and has are the text before and after.
+function noteEntry(run: RestoreRun, file: string, entry: FileJournal["entries"][number], journal: FileJournal["entries"], had: string, has: string): void {
+  // An object or table that other entries sit in is named by them.
+  const name = journal.some((other) => other.pointer.startsWith(`${entry.pointer}/`)) ? null : entryName(entry.pointer);
+  if (name === null) return;
+  const { pointer, before, wrote } = entry;
+  const json = /^jsonu?:/.test(pointer);
+  // Describing a step never stops it: Restore leaves some entries in a file that is no longer valid JSON and goes on.
+  const unreadable = Symbol("unreadable");
+  const valueIn = (text: string): unknown => {
+    const parts = pointer.slice(pointer.indexOf(":") + 1).split("/").filter(Boolean).map((part) => pointer.startsWith("jsonu:") ? decodeURIComponent(part) : part);
+    const key = parts.pop() as string;
+    try {
+      return jsonValue(text, parts, key);
+    } catch {
+      return unreadable;
+    }
+  };
+  if (had !== has) {
+    const gone = json ? valueIn(had) : undefined;
+    // A container Packdeck added goes once it is empty; what it held is named by its own entry.
+    if (json && before === "absent" && (sameJson(gone, {}) || sameJson(gone, []))) return;
+    run.note(before === "absent" ? "removed" : "returned", name, file);
+    if (json && before === "absent" && valueIn(has) !== undefined) run.note("kept", name, file, EDITED_SINCE);
+    return;
+  }
+  if (wrote === undefined) return;
+  if (json) {
+    const now = valueIn(has);
+    if (now === unreadable) run.note("kept", name, file, "the file is not valid JSON");
+    else if (now !== undefined && !sameJson(now, JSON.parse(wrote)) && !(before !== "absent" && sameJson(now, JSON.parse(before)))) run.note("kept", name, file, EDITED_SINCE);
+    return;
+  }
+  if (/^toml-keyu?:/.test(pointer)) {
+    const body = pointer.slice(pointer.indexOf(":") + 1);
+    const slash = body.lastIndexOf("/");
+    const key = body.slice(slash + 1);
+    const now = assignmentValue(has, body.slice(0, slash), pointer.startsWith("toml-keyu:") ? decodeURIComponent(key) : key);
+    if (now !== "absent" && now !== wrote && now !== before) run.note("kept", name, file, EDITED_SINCE);
+  }
+}
+
+function cleanAll(home: string, homePlace: string, options: ApplyOptions, state: StateFile, inventory: Inventory, written: Map<string, Map<string, Buffer | string>>, notices: string[], unverified: string[] = [], profiles?: Profile[], unfinished: string[] = [], run?: RestoreRun): string[] {
   let grokTouched = false;
   const changedFiles: string[] = [];
   // What the writer just kept on purpose, a named reference to a server declared elsewhere, is read from the files it
@@ -806,6 +919,10 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   const gemini = placeKey(options.homes.gemini);
   for (const profile of blockedByPlainFile(options.homes.gemini, options.homes.userHome ?? "") || isLeftOut(options.homes.gemini) ? [] : (profiles ?? loadProfiles(home))) {
     const slug = pluginSlug(profile.name);
+    const leftCopy = (line: string) => {
+      notices.push(line);
+      run?.note("kept", `Antigravity's copy of ${slug}`, path.join(options.homes.gemini, "config", "plugins", slug), "it may still run hooks or tool servers");
+    };
     // Read only a copy whose route has no link; name one that cannot be checked without following it.
     const copy = plainCopy(options.homes.gemini, gemini, slug);
     const present = copy === null ? [] : holding(copy, slug);
@@ -870,7 +987,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const stamped = copy === null ? null : copyStamp(copy);
     let problem = copy === null ? null : sourceProblem();
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
-    if (refusal) notices.push(refusal.notice);
+    if (refusal) leftCopy(refusal.notice);
     if (copy === null || refusal) continue;
     // A copy that has gone since it was read has nothing left to report.
     if (!fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"))) continue;
@@ -906,17 +1023,17 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const last = before === "plain" ? copyStamp(copy) : null;
     const after = route();
     if (before === "unchecked" || after === "unchecked") {
-      notices.push(`Antigravity's copy at ${copy} could not be checked, since ${fault}, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      leftCopy(`Antigravity's copy at ${copy} could not be checked, since ${fault}, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
     // Seen absent on a route that is plain after the copy was looked at: finished cleanup.
     if (after === "absent") continue;
     if (stamped === null || last === null) {
-      notices.push(`Antigravity's copy at ${copy} could not be read to confirm it is the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      leftCopy(`Antigravity's copy at ${copy} could not be read to confirm it is the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
     if (last !== stamped) {
-      notices.push(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
+      leftCopy(`Antigravity's copy at ${copy} is not the one Packdeck installed, so Packdeck left it as it is; it may still run hooks or tool servers`);
       continue;
     }
     // The copy and the plugin are each still the very folder that was stamped, and the plugin's route is looked at once more:
@@ -924,7 +1041,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const look = observe();
     if (look.state === "absent") continue;
     if (look.state !== "plain" || look.identity !== rootOfStamp(last)) {
-      notices.push(look.state === "unchecked"
+      leftCopy(look.state === "unchecked"
         ? `Antigravity's copy at ${copy} could not be checked, since ${fault}, so Packdeck left it as it is; it may still run hooks or tool servers`
         : look.state === "unreadable"
           ? `Antigravity's copy at ${copy} could not be read, so Packdeck left it as it is; it may still run hooks or tool servers`
@@ -942,10 +1059,10 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     };
     problem ??= sourceIdentityProblem();
     if (problem) {
-      notices.push(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}; Packdeck did not run agy or replace it. ${problem}`);
+      leftCopy(`Antigravity's copy at ${copy} still holds ${present.map((item) => item.file).join(", ")}; Packdeck did not run agy or replace it. ${problem}`);
       continue;
     }
-    notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; Packdeck did not run agy or replace it`);
+    leftCopy(`Antigravity's copy at ${copy} still holds hooks or tool servers; Packdeck did not run agy or replace it`);
   }
   const declaring = () => Object.values(state.files).filter((journal) => journal.entries.some((entry) => entry.pointer === CLAUDE_MARKETPLACE)).map((journal) => path.dirname(journal.path));
   // Read before the journals below are cleared: they are the only record of the profile plugins this library switched.
@@ -953,30 +1070,33 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   // Claude Code's home now is looked at without a record too: the entry outlives it when a Restore could not take it out,
   // or was run by Packdeck 0.3.0 or earlier.
   const claudeHomes = new Set([placeKey(options.homes.claude), ...declaring(), ...claudePlugins.keys()]);
-  settingsTransaction(home, options, (writeOptions) => {
+  const cleanSettings = (writeOptions: ApplyOptions) => {
     // Restore may switch one of an agent's own copies on or off, and only the next switch reads them all again.
     rememberCopies(state, copiesOutOfSight(home, options.homes, state.installedCopies));
-    saveState(home, state);
+    if (!run?.dry) saveState(home, state);
     const places = placesBesideJournals(home);
     const moved: StateFile["files"] = {};
     for (const [key, journal] of Object.entries(state.files)) {
       // The caller names the folder once for everything in it.
-      if (isLeftOut(journal.path)) {
+      const out = leftOutAt(journal.path);
+      if (out) {
+        run?.note("kept", "its settings", journal.path, couldNotOpen(out));
         moved[key] = journal;
         continue;
       }
       const trouble = restoreTrouble(journal.path, options.allowRoots);
       if (trouble) {
+        run?.note("kept", "its settings", journal.path, trouble);
         notices.push(trouble);
         moved[key] = journal;
         continue;
       }
-      const deferred = journal.codexInstalls?.length ? restoreCodex(home, writeOptions, state, journal, notices) : [];
+      const deferred = journal.codexInstalls?.length ? restoreCodex(home, writeOptions, state, journal, notices, run) : [];
       // An install whose copy could not be checked stays on record, with the settings entries kept for it, so a later
       // restore can finish once its route is plain again.
       const retry = journal.codexInstalls?.length ? journal : null;
       const left: typeof journal.entries = [];
-      if (!fs.existsSync(journal.path)) {
+      if (!(run?.exists(journal.path) ?? fs.existsSync(journal.path))) {
         if (retry) moved[key] = { ...retry, entries: [] };
         continue;
       }
@@ -988,9 +1108,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         return folder !== undefined && sameFile(journal.path, path.join(folder, spec.settings.file));
       });
       const codexJournal = journal.codexInstalls !== undefined || ownsCopies("codex-marketplace");
-      const kept = codexJournal ? keptCodexTables(path.dirname(journal.path), journal, deferred) : [];
+      const kept = codexJournal ? keptCodexTables(path.dirname(journal.path), journal, deferred, run) : [];
       const antigravityHome = path.basename(journal.path) === "config.json" ? path.dirname(journal.path) : null;
-      const read = fs.readFileSync(journal.path, "utf8");
+      const read = run?.held(journal.path) ?? fs.readFileSync(journal.path, "utf8");
       let next = read;
       const undone: string[] = [];
       const listRestored = new Set<string>();
@@ -1004,6 +1124,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           const refusal = slug === undefined ? null : foreignGrokFolder(options, state, slug);
           if (slug !== undefined && refusal) {
             foreign.add(slug);
+            run?.note("kept", `Grok Build plugin ${slug}`, journal.path, refusal);
             notices.push(refusal);
           }
         }
@@ -1052,6 +1173,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           if (plugin) {
             const refusal = foreignAntigravityCopy(antigravityHome, antigravityHome, state, plugin);
             if (refusal) {
+              run?.note("kept", `Antigravity plugin ${plugin}`, journal.path, refusal.notice);
               notices.push(refusal.notice);
               if (refusal.status === "unchecked") {
                 // Only reinstating a previous value replaces the whole object. Guard that retry against intervening edits.
@@ -1059,7 +1181,10 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
               }
               continue;
             }
-            if (entry.restoreIfUnchanged && entry.wrote !== undefined && JSON.stringify(jsonValue(next, ["plugins"], plugin)) !== entry.wrote) continue;
+            if (entry.restoreIfUnchanged && entry.wrote !== undefined && JSON.stringify(jsonValue(next, ["plugins"], plugin)) !== entry.wrote) {
+              run?.note("kept", `plugins.${plugin}`, journal.path, EDITED_SINCE);
+              continue;
+            }
             undone.push(plugin);
           }
         }
@@ -1071,11 +1196,15 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           if (assignmentValue(next, `[${section}]`, key) === entry.wrote) listRestored.add(`${section}/${key}`);
         }
         try {
+          const had = next;
           next = undoEntry(next, entry.pointer, entry.before, entry.wrote);
+          if (run) noteEntry(run, journal.path, entry, journal.entries, had, next);
         } catch (error) {
           if (!(error instanceof CodexSkillConfigError) || !entry.pointer.startsWith("skill:")) throw error;
           left.unshift(entry);
-          notices.push(unverifiedCodexSkill(entry.pointer.slice("skill:".length), error));
+          const notice = unverifiedCodexSkill(entry.pointer.slice("skill:".length), error);
+          run?.note("kept", `skill ${entry.pointer.slice("skill:".length)}`, journal.path, notice);
+          notices.push(notice);
         }
         // The record of a table or list Packdeck made stays only while that table or list is still there to take out.
         if (grokJournal && foreign.size > 0) {
@@ -1099,35 +1228,54 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
         confirmAntigravity(path.dirname(journal.path), state, undone);
         confirmGrokRestore(options, state, grokSlugs);
       };
-      if (original === null) commitRemove(journal.path, journal.path, writeOptions, read, confirmRestore);
+      if (original === null) run?.note("removed", "the whole file, which Packdeck created", journal.path);
+      else if (original !== read && !run?.changes.some((change) => change.file === journal.path && change.group !== "kept")) run?.note("removed", "what Packdeck added", journal.path);
+      // A listing has not saved what is left of this record, so finishRestore is told which files wait for it.
+      if (shared && !retry && left.length === 0) run?.waitFor(journal.path);
+      if (run?.dry) run.leftOut(journal.path, original);
+      else if (original === null) commitRemove(journal.path, journal.path, writeOptions, read, confirmRestore);
       else commitWrite(journal.path, journal.path, original, writeOptions, read, confirmRestore);
       if (retry || left.length > 0 || shared) moved[key] = { ...journal, entries: left };
     }
-    changedFiles.push(...writeOptions[writes]!.map(({ file }) => file));
+    changedFiles.push(...(writeOptions[writes] ?? []).map(({ file }) => file));
     state.files = moved;
-    saveState(home, state);
-  });
+    if (!run?.dry) saveState(home, state);
+  };
+  if (run?.dry) cleanSettings(options);
+  else settingsTransaction(home, options, cleanSettings);
   // Settings Restore could not reach still declare the marketplace, and Claude Code would list it again from them.
   // Their journals stay, so a Restore that reaches them later uninstalls and names their plugins too.
   for (const claude of [...declaring(), ...recordedClaudePlugins(state).keys()]) claudeHomes.delete(claude);
   for (const claude of claudeHomes) {
     if (isLeftOut(claude)) continue;
     // Before the marketplace entry goes, since that entry is what shows the plugins came from this library's folder.
-    notices.push(...uninstallClaudePlugins(home, options, claude, claudePlugins.get(claude) ?? new Set()));
-    const notice = unlistClaudeMarketplace(home, options, claude);
-    if (notice) notices.push(notice);
+    notices.push(...uninstallClaudePlugins(home, options, claude, claudePlugins.get(claude) ?? new Set(), run));
+    const notice = unlistClaudeMarketplace(home, options, claude, run);
+    if (notice) {
+      const list = path.join(claude, "plugins", "known_marketplaces.json");
+      run?.note("kept", "packdeck marketplace", list, notice.replace(` ${list}`, ""));
+      notices.push(notice);
+    }
   }
   // Each plugin folder Packdeck published for Grok Build goes only while it is still exactly what Packdeck left there.
   for (const dest of Object.keys(state.grokPlugins ?? {})) {
     // Keep the custody record while a plain file temporarily blocks the path so a later Restore can still clean it up once the folder returns.
     if (blockedByPlainFile(path.dirname(dest)) || isLeftOut(dest)) continue;
     const existed = pathExists(dest);
-    const taken = removeGrokPlugin(options, state, dest);
-    if (taken.notice) notices.push(taken.notice);
-    if (taken.gone && existed) grokTouched = true;
+    const taken = removeGrokPlugin(options, state, dest, undefined, run?.dry);
+    if (taken.notice) {
+      run?.note("kept", `Grok Build plugin ${path.basename(dest)}`, dest, taken.notice);
+      notices.push(taken.notice);
+    }
+    if (taken.gone && existed) {
+      run?.note("removed", `Grok Build plugin ${path.basename(dest)}`, dest);
+      grokTouched = true;
+    }
   }
   if (options.restoreReloads) options.restoreReloads.push(...settingsReloads(options.homes, changedFiles));
   if (grokTouched) notices.push(GROK_EFFECT);
+  // The audit reads the plugins and copies as they are, which a listing has not cleaned.
+  if (run?.dry) return notices;
   saveState(home, state);
   // A copy named above also appears among the still active ones; each line is said once.
   return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished)])];
@@ -1167,20 +1315,31 @@ function withoutPackdeck(book: FileJournal, next: string, options: ApplyOptions)
 // Restore undoes each of Packdeck's records on its own, and one settings file can hold entries of several, such as a
 // profile's tables and a translated tool server. The journals are undone first, so a file that still held another
 // record's entry then gets its earlier bytes back here, or is removed, once no record names it.
-export function finishRestore(home: string, options: ApplyOptions): void {
+export function finishRestore(home: string, options: ApplyOptions, run?: RestoreRun): void {
   const state = loadState(home);
-  const places = placesBesideJournals(home);
-  const finished = Object.entries(state.files).filter(([, book]) => book.entries.length === 0 && !book.codexInstalls?.length && !isLeftOut(book.path)
+  // A listing leaves every record on disk, so it takes away those it would have dropped.
+  const places = run?.dry ? run.recordsLeft(placesBesideJournals(home)) : placesBesideJournals(home);
+  const finished = Object.entries(state.files).filter(([, book]) => (run?.dry ? run.waitsFor(book.path) : book.entries.length === 0 && !book.codexInstalls?.length) && !isLeftOut(book.path)
     && restoreTrouble(book.path, options.allowRoots) === null && !places.some((file) => sameFile(file, book.path)));
   if (finished.length === 0) return;
+  const removing = (file: string) => run?.note("removed", "the whole file, which Packdeck created", file);
+  if (run?.dry) {
+    for (const [, book] of finished) {
+      if (!run.exists(book.path)) continue;
+      if (withoutPackdeck(book, run.held(book.path) ?? fs.readFileSync(book.path, "utf8"), options) === null) removing(book.path);
+    }
+    return;
+  }
   settingsTransaction(home, options, (writeOptions) => {
     for (const [key, book] of finished) {
       delete state.files[key];
       if (!fs.existsSync(book.path)) continue;
       const read = fs.readFileSync(book.path, "utf8");
       const original = withoutPackdeck(book, read, options);
-      if (original === null) commitRemove(book.path, book.path, writeOptions, read);
-      else commitWrite(book.path, book.path, original, writeOptions, read);
+      if (original === null) {
+        commitRemove(book.path, book.path, writeOptions, read);
+        removing(book.path);
+      } else commitWrite(book.path, book.path, original, writeOptions, read);
     }
     saveState(home, state);
   });
@@ -1209,14 +1368,20 @@ const withClaudeHome = (options: ApplyOptions, claude: string) =>
 // here throws: the settings are already restored and on record, and no plugin command may undo that.
 // It runs after the settings are restored, since Claude Code lays out settings.json anew when it uninstalls a plugin the
 // file still names, and leaves the file alone when it does not. --keep-data keeps what the plugin saved.
-function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: string, recorded: Set<string>): string[] {
+function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: string, recorded: Set<string>, run?: RestoreRun): string[] {
   const file = path.join(claude, "plugins", "installed_plugins.json");
   const reachable = options.registerWithCli && placeKey(options.homes.claude) === claude ? options.runner : undefined;
   let failure = "";
   try {
     const atUser = (id: string) => (claudePluginEntries(file).get(id) ?? []).some((entry) => isRecord(entry) && entry.scope === "user");
+    const listing = new Set<string>();
     for (const id of recorded) {
-      if (!reachable || !atUser(id) || !releasedClaudePlugin(home, claude, id)) continue;
+      if (!reachable || !atUser(id) || !releasedClaudePlugin(home, claude, id, run)) continue;
+      if (run?.dry) {
+        run.note("removed", `Claude Code plugin ${id}`, file);
+        listing.add(id);
+        continue;
+      }
       let said: string;
       try {
         const result = reachable.run("claude", ["plugin", "uninstall", id, "--scope", "user", "--keep-data"]);
@@ -1230,8 +1395,14 @@ function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: str
         failure = `, since uninstalling ${id} failed${said ? ` (${said.replace(/\s+/g, " ").slice(0, 200)})` : ""}`;
         break;
       }
+      run?.note("removed", `Claude Code plugin ${id}`, file);
     }
     const listed = claudePluginEntries(file);
+    for (const id of listing) {
+      const others = (listed.get(id) ?? []).filter((entry) => !isRecord(entry) || entry.scope !== "user");
+      if (others.length > 0) listed.set(id, others);
+      else listed.delete(id);
+    }
     const left = [...listed].filter(([id]) => isClaudeProfilePlugin(id));
     if (left.length > 0) {
       // Claude Code finds a project's install only when it runs in that project's folder.
@@ -1245,23 +1416,28 @@ function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: str
         }
       }
       const steps = [...commands].filter(([, run]) => run.size > 0).map(([folder, run]) => `${folder ? `in ${folder}, ` : ""}run ${[...run].join("; ")}`);
-      return [`Claude Code still lists ${left.map(([id]) => id).join(", ")}${failure}; to take ${left.length === 1 ? "it" : "them"} out${withClaudeHome(options, claude)}, ${steps.join(", then ")}`];
+      const line = `Claude Code still lists ${left.map(([id]) => id).join(", ")}${failure}; to take ${left.length === 1 ? "it" : "them"} out${withClaudeHome(options, claude)}, ${steps.join(", then ")}`;
+      const ids = left.map(([id]) => id).join(", ");
+      run?.note("kept", `Claude Code ${left.length === 1 ? "plugin" : "plugins"} ${ids}`, file, line.replace(ids, left.length === 1 ? "it" : "them"));
+      return [line];
     }
     const copies = path.join(claude, "plugins", "cache", "packdeck");
     if (listed.size > 0 || !isFolder(copies) || fs.readdirSync(copies).length === 0) return [];
     return [`Claude Code clears old plugin copies only while it has a plugin installed, and it has none, so Packdeck's copies stay in ${copies}; you can delete that folder`];
   } catch (error) {
-    return [`Packdeck could not read ${file} or the plugin copies beside it (${errorMessage(error)}), so Claude Code may still list Packdeck's plugins; repair that file, then run packdeck restore again to have them named`];
+    const line = `Packdeck could not read ${file} or the plugin copies beside it (${errorMessage(error)}), so Claude Code may still list Packdeck's plugins; repair that file, then run packdeck restore again to have them named`;
+    run?.note("kept", "Claude Code's plugin list", file, line);
+    return [line];
   }
 }
 
 // Whether Claude Code still leads packdeck to this library's folder and its restored settings no longer name the plugin.
 // A file that cannot be read shows neither, so the plugin is left and named.
-function releasedClaudePlugin(home: string, claude: string, id: string): boolean {
+function releasedClaudePlugin(home: string, claude: string, id: string, run?: RestoreRun): boolean {
   try {
     const folder = packdeckFolder(readIf(path.join(claude, "plugins", "known_marketplaces.json")), []);
     return folder !== null && placeKey(folder) === placeKey(path.join(home, "generated", "marketplace"))
-      && jsonValue(readIf(path.join(claude, "settings.json")), ["enabledPlugins"], id) === undefined;
+      && jsonValue(run?.held(path.join(claude, "settings.json")) ?? readIf(path.join(claude, "settings.json")), ["enabledPlugins"], id) === undefined;
   } catch {
     return false;
   }
@@ -1288,7 +1464,7 @@ function claudePluginEntries(file: string): Map<string, unknown[]> {
 // Edited here rather than with `claude plugin marketplace remove`, which also deletes what the marketplace's plugins
 // saved and changes the settings of the project it runs in, and cannot run while agent commands are off. It runs after
 // the settings are restored and on record, so a list that cannot be changed never undoes them.
-function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: string): string | null {
+function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: string, run?: RestoreRun): string | null {
   const file = path.join(claude, "plugins", "known_marketplaces.json");
   const settings = path.join(claude, "settings.json");
   const own = placeKey(path.join(home, "generated", "marketplace"));
@@ -1298,7 +1474,7 @@ function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: st
   let text: string;
   let listed: string | null;
   try {
-    declared = packdeckFolder(readIf(settings), ["extraKnownMarketplaces"]);
+    declared = packdeckFolder(run?.held(settings) ?? readIf(settings), ["extraKnownMarketplaces"]);
     reading = file;
     text = readIf(file);
     listed = packdeckFolder(text, []);
@@ -1319,6 +1495,10 @@ function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: st
   }
   try {
     const place = settingsPlace(file, options.allowRoots);
+    if (run?.dry) {
+      run.note("removed", "packdeck marketplace", file);
+      return null;
+    }
     options.beforeWrite?.(file);
     atomicWriteSettings(place, setJsonKey(text, [], "packdeck", undefined), {
       confirm: () => {
@@ -1326,6 +1506,7 @@ function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: st
         if (fs.readFileSync(place, "utf8") !== text) throw new PackdeckError("it changed while Packdeck was reading it");
       },
     });
+    run?.note("removed", "packdeck marketplace", file);
     return null;
   } catch (error) {
     return `Packdeck could not take its entry out of Claude Code's marketplace list ${file} (${errorMessage(error)}); ${remove}`;
@@ -2693,7 +2874,7 @@ function folderOf(looks: (fs.BigIntStats | "absent")[]): "absent" | string | nul
 // part way leaves a plugin the next Restore can check and finish. For a skill copy already published in the plugin, its
 // helper files and subfolders are updated to match the skill's current readable plain files; other additions wait for the
 // next switch and are named. Anything that cannot be checked is left as it is.
-function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inventory: Inventory, kept: Map<string, Buffer | string> | undefined, route: RouteCheck, switches?: SkillSwitch[], dedupe?: ProfilePluginDedupe, homes?: Homes): string[] {
+function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inventory: Inventory, kept: Map<string, Buffer | string> | undefined, route: RouteCheck, switches?: SkillSwitch[], dedupe?: ProfilePluginDedupe, homes?: Homes, rehearse = false): string[] {
   const name = pluginSlug(profile.name);
   const directory = path.join(home, "generated", "marketplace", "plugins", name);
   const look = (place?: string): RouteSeen => {
@@ -2919,6 +3100,11 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     }
     // Every entry still as the full check saw it, just before anything is changed.
     if (!unchangedSince(observed, check)) throw new RouteChanged(name, "foreign");
+    if (rehearse) {
+      // The copies the agents hold are compared with what the plugin would hold, as after a Restore.
+      for (const [file, bytes] of target) kept?.set(file, bytes);
+      return notices;
+    }
     // One change of files: each removal, and each replacement written first under a fresh name beside its file. The fresh
     // names are kept in the record before any is created, so a Restore stopped before it records which file it made at one
     // leaves the next Restore a file it knows to leave alone, not one that makes the whole plugin unknown. All of the
@@ -3456,7 +3642,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
 // whose route is not plain, or that Packdeck cannot verify as the one it published, is skipped and its name put in
 // skipped, and the others are still changed. With notices given there, each plugin's notices go into it as that plugin is
 // done, so a later plugin's failure does not lose them. writes is for a change that may be put back, never beside a route.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[] }, homes?: Homes, writes?: PluginWrites): string[] {
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[]; rehearse?: boolean }, homes?: Homes, writes?: PluginWrites): string[] {
   const packs = loadPacks(home);
   const { switches, error }: ReturnType<typeof readSwitches> = route ? { switches: loadSwitches(home) } : readSwitches(home);
   const profileList = route?.profiles ?? loadProfiles(home);
@@ -3485,7 +3671,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
       if (files) kept?.set(slug, files);
       try {
         if (route) {
-          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen), switches, dedupe, homes);
+          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen), switches, dedupe, homes, route.rehearse);
           if (!route.notices) return said;
           route.notices.push(...said);
           return [];
@@ -3527,7 +3713,7 @@ export function applyAfterHookSwitch(home: string, options: ApplyOptions): Pick<
 // by Restore, never by a switch. Returns a line for each plugin removed or left. A failure is named and does not stop the
 // caller, except inside a change set, which has to roll back a removal it began. A file added to a plugin while it is
 // checked is seen by one more look just before the plugin moves; like Restore's, that look is not a lock.
-export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProfiles(home), allows?: (slug: string, place: string) => RouteCause | null): string[] {
+export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProfiles(home), allows?: (slug: string, place: string) => RouteCause | null, run?: RestoreRun): string[] {
   const base = placeKey(home);
   const plugins = path.join(base, "generated", "marketplace", "plugins");
   const plain = plainUnder(base);
@@ -3547,14 +3733,34 @@ export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProf
     names = fs.readdirSync(plugins);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    return [`Packdeck did not look for plugins of deleted profiles in ${plugins}: ${error instanceof RouteChanged ? ROUTE_CAUSES[error.cause] : errorMessage(error)}`];
+    const why = error instanceof RouteChanged ? ROUTE_CAUSES[error.cause] : errorMessage(error);
+    run?.note("kept", "plugins of deleted or renamed profiles", plugins, why);
+    return [`Packdeck did not look for plugins of deleted profiles in ${plugins}: ${why}`];
   }
   const used = new Set(profiles.map((profile) => pluginSlug(profile.name)));
   const orphans = names.filter((name) => isPluginSlug(name) && !used.has(name));
   if (orphans.length === 0) return [];
+  const named = (slug: string) => `Packdeck's plugin ${slug}, left from a deleted or renamed profile`;
+  const removing = (slug: string) => run?.note("removed", named(slug), path.join(plugins, slug));
+  const keeping = (slug: string, why: string) => run?.note("kept", named(slug), path.join(plugins, slug), `${why}, so it may still hold hooks or tool servers`);
+  const leftLine = (slug: string, cause: RouteCause) => {
+    keeping(slug, ROUTE_CAUSES[cause]);
+    return `Packdeck left ${path.join(plugins, slug)} as it is: no profile uses it any more, but ${ROUTE_CAUSES[cause]}, so it may still hold hooks or tool servers`;
+  };
+  if (run?.dry) {
+    return orphans.flatMap((slug) => {
+      const cause = orphanTrouble(base, slug, path.join(plugins, slug), (place) => {
+        const refused = route(slug, place);
+        if (refused !== null) throw new RouteChanged(slug, refused);
+      }, new Map());
+      if (cause !== null) return [leftLine(slug, cause)];
+      removing(slug);
+      return [];
+    });
+  }
   return changeForUndo(base, path.join(base, "generated"), () => orphans.map((slug) => {
     const folder = path.join(plugins, slug);
-    const left = (cause: RouteCause) => `Packdeck left ${folder} as it is: no profile uses it any more, but ${ROUTE_CAUSES[cause]}, so it may still hold hooks or tool servers`;
+    const left = (cause: RouteCause) => leftLine(slug, cause);
     const check = (place: string) => {
       const refused = route(slug, place);
       if (refused !== null) throw new RouteChanged(slug, refused);
@@ -3577,15 +3783,18 @@ export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProf
         fs.renameSync(folder, aside);
       } catch (error) {
         if (error instanceof RouteChanged) return left(error.cause);
+        keeping(slug, `Packdeck could not remove it (${errorMessage(error)})`);
         return `Packdeck could not remove ${folder}, which no profile uses any more (${errorMessage(error)}), so it may still hold hooks or tool servers`;
       }
       try {
         replacePluginPath(publishedRecord(base, slug));
         removeTree(aside, true);
       } catch (error) {
+        removing(slug);
         return `Packdeck took ${folder}, which no profile uses any more, out of its marketplace but could not delete all of it (${errorMessage(error)}); what is left is in ${aside}, where no agent looks for plugins`;
       }
     }
+    removing(slug);
     return `Packdeck removed ${folder}, the plugin it generated for a profile that was deleted or renamed`;
   }));
 }
@@ -5182,7 +5391,7 @@ type Taken = { gone: boolean; notice?: string };
 // Takes away a folder Packdeck published, only while it is still the one it recorded. A folder it did not publish is
 // named and left, never counted as taken. With changes the folder is set aside until the switch succeeds, so a failed
 // switch puts it back.
-function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string, changes?: GrokChanges): Taken {
+function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string, changes?: GrokChanges, rehearse = false): Taken {
   const key = copyKey(dest);
   const recorded = state.grokPlugins?.[key];
   if (!recorded) {
@@ -5198,6 +5407,7 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
   }
   if (!sameCustody(antigravityCopy(dest), recorded)) return { gone: false, notice: `Packdeck left ${dest} in ${GROK_NAME}'s plugins: it is no longer exactly what Packdeck published there` };
   assertGrokDest(options, dest, recorded);
+  if (rehearse) return { gone: true };
   if (changes && !isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`);
   if (changes && pluginWriteActive()) {
     replacePluginPath(dest, undefined, { expected: writeDigest(dest) });
@@ -6175,10 +6385,10 @@ function hasCodexVersion(home: string, slug: string): boolean {
 // installed only with its own settings table and the marketplace it came from, so restore keeps both as they are now.
 // deferred names the installs restore left on record because their copy could not be checked: their settings are kept
 // by that one decision, never by looking at the copy again.
-function keptCodexTables(codex: string, book: FileJournal, deferred: string[]): string[] {
+function keptCodexTables(codex: string, book: FileJournal, deferred: string[], run?: RestoreRun): string[] {
   const plugins = book.entries
     .map((entry) => /^toml-present:(\[plugins\."([^"@]+)@packdeck"\])$/.exec(entry.pointer))
-    .filter((match): match is RegExpExecArray => Boolean(match) && (deferred.includes(`${match![2]}@packdeck`) || hasCodexVersion(codex, match![2])))
+    .filter((match): match is RegExpExecArray => Boolean(match) && (deferred.includes(`${match![2]}@packdeck`) || (!run?.removes(codexCache(codex, match![2])) && hasCodexVersion(codex, match![2]))))
     .map((match) => match[1]);
   return plugins.length ? [...plugins, "[marketplaces.packdeck]"] : [];
 }
@@ -6193,8 +6403,9 @@ function keptCodexTables(codex: string, book: FileJournal, deferred: string[]): 
 // a profile folder missing on a plain route is absent too. One that is there but cannot be listed, such as a file in
 // its place, and a version entry that is not a plain folder when looked at itself, are unchecked.
 const UNCHECKED = Symbol("unchecked");
+const codexCache = (home: string, slug: string) => path.join(home, "plugins", "cache", "packdeck", slug);
 function codexVersions(home: string, slug: string): string | null | typeof UNCHECKED {
-  const cache = path.join(home, "plugins", "cache", "packdeck", slug);
+  const cache = codexCache(home, slug);
   if (resolvedPlace(home) !== home) return UNCHECKED;
   if (missingPlainly(cache, home)) return "";
   if (reachedThroughLink(cache, home)) return UNCHECKED;
@@ -6818,7 +7029,7 @@ function codexChoices(codex: string, id: string): string {
 
 // Each install's copy is looked at once, and that one reading decides it. Returns the installs left on record because
 // their copy could not be checked, each named in notices, so their settings are kept for a later restore.
-function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string], notices: string[]): string[] {
+function restoreCodex(home: string, options: ApplyOptions, state: StateFile, book: StateFile["files"][string], notices: string[], run?: RestoreRun): string[] {
   if (placeIf(book.path, options.allowRoots) !== book.path || book.path !== copyKey(path.join(options.homes.codex, "config.toml"))) {
     throw new PackdeckError("restore needs the Codex home Packdeck installed into");
   }
@@ -6829,6 +7040,7 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
     const copy = codexVersions(codex, slug);
     if (copy === UNCHECKED) {
       deferred.push(id);
+      run?.note("kept", `Codex plugin ${id}`, book.path, "its copy could not be checked, so Packdeck leaves it and its settings");
       notices.push(`Codex's copy of ${id} could not be checked, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read, so Packdeck left it and its Codex settings as they are; a later packdeck restore removes it only once Packdeck can read it in the Codex home ${codex} and it is still the copy Packdeck installed`);
       continue;
     }
@@ -6838,12 +7050,19 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         throw new PackdeckError("restore needs plugin commands to remove installed Codex plugins");
       }
       const header = `[plugins."${id}"]`;
-      const current = readCodexSettings(book.path, options.allowRoots).text;
+      const current = run?.held(book.path) ?? readCodexSettings(book.path, options.allowRoots).text;
       const childPrefix = `${header.slice(0, -1)}.`;
       const hasChildTable = [...tomlTableHeaders(current)].some((name) => name.startsWith(childPrefix) || name.startsWith(`[${childPrefix}`));
       // Codex's uninstall removes the entire plugin table, not just Packdeck's enabled flag.
       if (hasChildTable || !tableIsEmpty(removeAssignment(current, header, "enabled"), header)) {
         throw new PackdeckError(`restore would remove other Codex settings for ${id}`);
+      }
+      if (run?.dry) {
+        run.note("removed", `Codex plugin ${id}`, book.path);
+        run.leftOut(book.path, upsertTable(current, header, null));
+        run.leftOut(codexCache(codex, slug), null);
+        forgetCodexInstall(book, id);
+        continue;
       }
       // Packdeck gives up the install before Codex may delete it: if Packdeck stops or fails before it sees the
       // outcome, a copy found later may be one installed by hand, so it is left alone. Only a removal never sent, or
@@ -6877,8 +7096,13 @@ function restoreCodex(home: string, options: ApplyOptions, state: StateFile, boo
         if (codexVersions(codex, slug) === original) giveBack();
         throw new PackdeckError(`Codex could not remove ${id}: ${result.stderr || result.stdout}`);
       }
+      run?.note("removed", `Codex plugin ${id}`, book.path);
     // Gone, or not the copy Packdeck's install left: no longer Packdeck's, and any copy there is left alone.
-    } else retireCodexInstall(home, state, book, id);
+    } else {
+      if (copy !== "") run?.note("kept", `Codex plugin ${id}`, book.path, "its copy is not the one Packdeck installed");
+      if (run?.dry) forgetCodexInstall(book, id);
+      else retireCodexInstall(home, state, book, id);
+    }
   }
   return deferred;
 }

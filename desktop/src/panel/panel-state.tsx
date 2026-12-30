@@ -41,10 +41,9 @@ export const acting = (state: State) => state.busy && !state.unchecked
 export const viewOn = (data: { pluginsOff?: string[]; loadoutView?: "on" | "off" } | null | undefined, name: string) =>
   name === "loadout" ? data?.loadoutView === "on" : !data?.pluginsOff?.includes(`view:${name}`)
 // The view on screen, which the header, sidebar and body all follow. A view switched off gives way to Plugins, where it
-// can be switched on (except Loadout, which lives in Settings and falls back to Profiles); Restore's confirmation still
-// opens Settings, so switching Settings off never takes Restore away.
-export const shownView = (state: { view: View; confirmRestore: boolean; data: { pluginsOff?: string[]; loadoutView?: "on" | "off" } | null }): View =>
-  viewOn(state.data, state.view) || (state.view === "settings" && state.confirmRestore)
+// can be switched on (except Loadout, which lives in Settings and falls back to Profiles).
+export const shownView = (state: { view: View; data: { pluginsOff?: string[]; loadoutView?: "on" | "off" } | null }): View =>
+  viewOn(state.data, state.view)
     ? state.view
     : state.view === "loadout"
       ? "profiles"
@@ -139,7 +138,6 @@ export type State = {
   confirmPack: string
   confirmOff: "skills" | "profiles" | LinkedSkillOff | null
   profileImpact: ProfileImpactRequest | null
-  confirmRestore: boolean
   focusConnections: boolean
   focusAgents: boolean
   // The profile whose own page is open on Home, or none for the profiles themselves.
@@ -261,7 +259,7 @@ const initial: State = {
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false, focusAgents: false,
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, focusConnections: false, focusAgents: false,
   profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, clipboardFailed: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
@@ -818,7 +816,7 @@ function usePanelState() {
   }, [updatePlan])
 
   const sendViewPatch = ({ target, scope, send }: Pick<ActiveSend, "target" | "scope" | "send">, data: Snapshot | null, drafts: DraftSummary[], current: State): Partial<State> => {
-    const clear = { reader: null, confirmPack: "", confirmRestore: false, focusConnections: false, focusAgents: false, revealSend: send }
+    const clear = { reader: null, confirmPack: "", focusConnections: false, focusAgents: false, revealSend: send }
     if (scope === "draft") {
       if (viewOn(data, "studio")) {
         const known = drafts.some((d) => d.id === target) || Boolean(current.sending[target])
@@ -845,7 +843,7 @@ function usePanelState() {
     const asking = active.find((item) => item.permission !== null)
     if (asking) return sendViewPatch(asking, data, drafts, current)
     const draft = active.find((item) => item.scope === "draft")
-    if (draft && data?.liveReply === "tab" && viewOn(data, "live")) return { view: "live", reader: null, confirmPack: "", confirmRestore: false, revealSend: draft.send }
+    if (draft && data?.liveReply === "tab" && viewOn(data, "live")) return { view: "live", reader: null, confirmPack: "", revealSend: draft.send }
     const first = active[0]
     return first ? sendViewPatch(first, data, drafts, current) : {}
   }
@@ -1096,7 +1094,6 @@ function usePanelState() {
         ...(nextHubTab ? { hubTab: nextHubTab, ...(nextHubTab !== s.hubTab ? { selectedKeys: [] } : {}) } : {}),
         reader: null,
         confirmPack: "",
-        confirmRestore: false,
         focusConnections: false,
         focusAgents: false,
         ...(view === "profiles" ? { profileOpen: "" } : {}),
@@ -1141,7 +1138,7 @@ function usePanelState() {
       const change: ChangeSet = { operations: switches.map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
       void run(() => applyChecked(change).catch(actions.refreshAfterSwitchRefusal), "Undoing the switch", undoOf("Undone", back.profiles))
     },
-    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", confirmRestore: false }),
+    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "" }),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
       const p = packFor(pack)
@@ -1539,7 +1536,7 @@ function usePanelState() {
       set({ terminalTarget: null })
     },
     // Create opens on its composer, or on a thread.
-    studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", confirmRestore: false })),
+    studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "" })),
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
@@ -1572,7 +1569,7 @@ function usePanelState() {
           set({ notice: "Create is switched off in Plugins; switch view:studio on, or dock Ask Packdeck in Settings" })
           return
         }
-        set({ view: "studio", thread: "", compose: "plan", reader: null, confirmPack: "", confirmRestore: false, askDock: false })
+        set({ view: "studio", thread: "", compose: "plan", reader: null, confirmPack: "", askDock: false })
         return
       }
       set((s) => ({ askDock: !s.askDock }))
