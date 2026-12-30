@@ -2439,8 +2439,13 @@ export interface AntigravityPluginState {
   parts: NativePluginParts;
 }
 
-export interface AntigravityPluginCatalog {
-  warnings: string[];
+interface AntigravityResolution {
+  states: Map<string, AntigravityPluginState>;
+  refused: string[];
+  refusedConfigWarning?: string;
+}
+
+interface AntigravityPluginCatalog {
   blockedPluginsDir: boolean;
   pluginsDirWarning?: string;
   skippedPlugins: Map<string, string>;
@@ -2448,19 +2453,14 @@ export interface AntigravityPluginCatalog {
     configPlugins: Record<string, unknown>,
     configUnread: boolean,
     options?: { configJsonPresent?: boolean; includeConfigOnly?: boolean },
-  ): Map<string, AntigravityPluginState>;
+  ): AntigravityResolution;
 }
 
-export interface AntigravityPluginInspection {
+export interface AntigravityPluginInspection extends AntigravityResolution {
   catalog: AntigravityPluginCatalog;
-  states: Map<string, AntigravityPluginState>;
   configPlugins: Record<string, unknown>;
   configUnread: boolean;
   configWarnings: string[];
-  refusedConfigWarning?: string;
-  skippedPlugins: Map<string, string>;
-  pluginsDirWarning?: string;
-  warnings: string[];
 }
 
 function readAntigravityConfig(geminiHome: string, userHome: string | undefined, scan: PluginDiscovery) {
@@ -2489,7 +2489,6 @@ function readAntigravityConfig(geminiHome: string, userHome: string | undefined,
 function inspectAntigravityPluginFolders(
   geminiHome: string,
   folders: NonNullable<ReturnType<typeof discoveryFolders>>,
-  scan: PluginDiscovery,
   options: { includeParts?: boolean } = {},
 ): AntigravityPluginCatalog {
   const pluginsDir = path.join(geminiHome, "plugins");
@@ -2565,7 +2564,6 @@ function inspectAntigravityPluginFolders(
   }
 
   return {
-    warnings: scan.warnings,
     blockedPluginsDir,
     pluginsDirWarning,
     skippedPlugins,
@@ -2654,12 +2652,12 @@ function inspectAntigravityPluginFolders(
           parts: entry?.parts ?? EMPTY_PARTS(),
         });
       }
-      return resolved;
+      return { states: resolved, refused, ...(refused.length ? { refusedConfigWarning: ignored } : {}) };
     },
   };
 }
 
-// Single shared Antigravity plugin and config.json decision used by hooks, dedupe, Loadout and Third-party plugins.
+// Hook reports need the same load decision as Third-party plugins without inspecting unrelated plugin parts.
 export function antigravityPluginStates(
   geminiHome: string,
   userHome?: string,
@@ -2668,42 +2666,30 @@ export function antigravityPluginStates(
   const scan: PluginDiscovery = { warnings: [] };
   const folders = discoveryFolders("antigravity", geminiHome, scan);
   if (!folders) {
-    const emptyCatalog: AntigravityPluginCatalog = {
-      warnings: scan.warnings,
-      blockedPluginsDir: scan.warnings.length > 0,
-      pluginsDirWarning: scan.warnings[0],
-      skippedPlugins: new Map(),
-      resolve: () => new Map(),
-    };
     return {
-      catalog: emptyCatalog,
+      catalog: {
+        blockedPluginsDir: scan.warnings.length > 0,
+        pluginsDirWarning: scan.warnings[0],
+        skippedPlugins: new Map(),
+        resolve: () => ({ states: new Map(), refused: [] }),
+      },
       states: new Map(),
+      refused: [],
       configPlugins: {},
       configUnread: Boolean(options?.extraConfigUnread),
       configWarnings: [],
-      skippedPlugins: emptyCatalog.skippedPlugins,
-      pluginsDirWarning: emptyCatalog.pluginsDirWarning,
-      warnings: scan.warnings,
     };
   }
   const { value: configJson, unread: nativeUnread, configWarnings } = readAntigravityConfig(geminiHome, userHome, scan);
   const configUnread = nativeUnread || Boolean(options?.extraConfigUnread);
   const configPlugins = !configUnread && isRecord(configJson?.plugins) ? configJson.plugins : {};
-  const refused = antigravityRefusedEntries(configPlugins);
-  const refusedConfigWarning = refused.length > 0
-    ? `Antigravity ignores every entry in config.json plugins because of an invalid value for "${safeString(refused[0], 100) ?? ""}"${refused.length > 1 ? ` and ${refused.length - 1} more` : ""}`
-    : undefined;
-  const catalog = inspectAntigravityPluginFolders(geminiHome, folders, scan);
+  const catalog = inspectAntigravityPluginFolders(geminiHome, folders);
   return {
     catalog,
-    states: catalog.resolve(configPlugins, configUnread, { configJsonPresent: Boolean(configJson), includeConfigOnly: catalog.blockedPluginsDir }),
+    ...catalog.resolve(configPlugins, configUnread, { configJsonPresent: Boolean(configJson), includeConfigOnly: catalog.blockedPluginsDir }),
     configPlugins,
     configUnread,
     configWarnings,
-    ...(refusedConfigWarning ? { refusedConfigWarning } : {}),
-    skippedPlugins: catalog.skippedPlugins,
-    pluginsDirWarning: catalog.pluginsDirWarning,
-    warnings: scan.warnings,
   };
 }
 
@@ -2721,9 +2707,9 @@ function scanAntigravityPlugins(
 
   const { value: configJson, unread: configUnread } = readAntigravityConfig(geminiHome, userHome, scan);
   const configPlugins = isRecord(configJson?.plugins) ? configJson.plugins : {};
-  const catalog = inspectAntigravityPluginFolders(geminiHome, folders, scan, { includeParts: true });
+  const catalog = inspectAntigravityPluginFolders(geminiHome, folders, { includeParts: true });
   const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
-  const resolved = catalog.resolve(configPlugins, configUnread, { configJsonPresent: Boolean(configJson), includeConfigOnly: true });
+  const { states: resolved } = catalog.resolve(configPlugins, configUnread, { configJsonPresent: Boolean(configJson), includeConfigOnly: true });
 
   for (const { pluginId, folder, manifest, state: stateKind, stateDetail, warnings, unopenedFolders, parts, installationUnknown } of resolved.values()) {
     const isOwned = folder ? ownedCopies.has(normalizeKeyPath(folder)) : false;

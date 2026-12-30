@@ -992,6 +992,40 @@ test("one held hook shared by two packs in a profile counts for one pack only af
   );
 });
 
+test("bounded check: two packs can claim each portable Antigravity hook only once across the profile and the audit", (t) => {
+  const { homes, plugin, add, allowAll, profileOn, panel, list } = open(t);
+  for (const name of ["first", "second"]) add(name, [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const schema = "https://agent-plugins.org/schemas/1.1.0/";
+  write(path.join(copy, "plugin.json"), JSON.stringify({ name: "pd-work", $schema: `${schema}plugin.schema.json` }));
+  const group = { matcher: "run_command", hooks: [{ type: "command", command: "echo guard" }] };
+  const check = (folder: string, phase: string) => {
+    for (const count of [0, 1, 2]) {
+      write(path.join(folder, "hooks.json"), JSON.stringify({ $schema: `${schema}hooks.schema.json`, hooks: { PreToolUse: Array(count).fill(group) } }));
+      const rows = list("library");
+      assert.equal(rows.find((hook) => hook.packId === "second")?.approvalStatus, "still-active");
+      const twice = rows.filter(({ duplicateStatus: mark }) => mark.status === "active-duplicate" && mark.harnesses?.includes("antigravity"));
+      assert.equal(twice.length, count === 2 ? 2 : 0, `${phase}, portable occurrences: ${count}`);
+    }
+  };
+  for (const withdrawn of ["second", "first"]) {
+    const id = list("library").find((hook) => hook.packId === withdrawn)!.id;
+    panel["packdeck.part.deny"]({ id });
+    check(copy, `after withdrawing ${withdrawn}`);
+  }
+  // A previous home is visited by the audit alone, so it must also consume each occurrence there.
+  const old = path.join(homes.packdeck, "former-gemini");
+  fs.mkdirSync(path.join(old, "plugins"), { recursive: true });
+  const former = path.join(old, "plugins", "pd-work");
+  fs.renameSync(copy, former);
+  const state = loadState(homes.packdeck);
+  saveState(homes.packdeck, { ...state, agentHomes: { codex: [], ...state.agentHomes, gemini: [fs.realpathSync(old)] } });
+  check(former, "audit alone");
+});
+
 // Intent: a renamed or deleted profile hid a hook that ran twice, since its copy was looked for only under the names of
 // saved profiles. Antigravity's plugin setting and each hook's own switch still decide what runs (README, Hooks and duplicate loads).
 for (const change of ["renamed", "deleted"]) {
@@ -2739,6 +2773,33 @@ test("a hook a pack's skill declares is listed for Claude Code beside each alway
   allowAll();
   profileOn("Always");
   assert.deepEqual(listed().sort(), [["claude", "pd-always", true], ...twice], "one plugin's hooks.json holds it too");
+});
+
+test("dedupe reads only agents inside the installed plugin from Antigravity's preferred manifest", (t) => {
+  const { root, homes, panel, add, profileOn } = open(t);
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const outside = path.join(homes.gemini, "plugins", "private.md");
+  const inside = path.join(copy, "review", "reader.md");
+  write(outside, "Private.\n");
+  write(inside, "Review.\n");
+  const agents = ["review/reader.md", "../private.md", outside];
+  const link = path.join(copy, "linked.md");
+  if (canLinkFiles(t, root)) {
+    fs.symlinkSync(outside, link);
+    agents.push("linked.md");
+  }
+  write(path.join(copy, ".antigravity-plugin", "plugin.json"), JSON.stringify({ name: "pd-work", agents }));
+  const read = t.mock.method(fs, "readFileSync");
+  for (const fix of [false, true]) {
+    read.mock.resetCalls();
+    const report = panel["packdeck.dedupe"]({ fix });
+    const files = read.mock.calls.map(({ arguments: args }) => args[0]);
+    assert.ok(files.includes(fs.realpathSync(inside)), "an in-plugin entry is read");
+    assert.ok(!files.includes(fs.realpathSync(outside)) && !files.includes(link), "no outside agent is read or hashed");
+    assert.ok(report.warnings.some((w) => w.harness === "antigravity" && /outside.*plugin/i.test(w.message)));
+  }
 });
 
 test("a skill and a subagent in two switched-on profiles are listed for the agents given both plugins, and for Antigravity only while it holds both copies", (t) => {

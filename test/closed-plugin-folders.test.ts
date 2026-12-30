@@ -401,6 +401,24 @@ test("a hook switch beside the closed manifest folder of a profile's plugin is r
   assert.notDeepEqual(files(), before, "it goes through once the folder opens");
 });
 
+test("Deduplicate checks the agent folder named only by Antigravity's preferred manifest before changing any file", { skip }, (t) => {
+  const { at, engine, files } = daily(t, true, release);
+  const manifest = at(`${ANTIGRAVITY}/.antigravity-plugin/plugin.json`);
+  const folder = at(`${ANTIGRAVITY}/review`);
+  fs.mkdirSync(path.dirname(manifest), { recursive: true });
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "agent.md"), "Review the changes.\n");
+  fs.writeFileSync(manifest, JSON.stringify({ name: "pd-daily", agents: ["review/agent.md"] }));
+  const before = files();
+  closed([folder], () => {
+    assert.throws(() => engine.dedupe(), { message: cannotCheck(folder, "Antigravity") });
+    assert.throws(() => engine.dedupe({ fix: true }), { message: cannotCheck(folder, "Antigravity", " and changed nothing") });
+  });
+  assert.deepEqual(files(), before);
+  engine.dedupe({ fix: true });
+  assert.notDeepEqual(files(), before, "the same fix writes once the folder opens");
+});
+
 // The look before the fix cannot see a folder that closes while the fix runs. The check after it still has to stop, and must
 // not say that nothing changed.
 test("a copy of a profile's plugin that closes while the duplicate fix runs still stops it by name, without a claim that nothing changed", { skip }, (t) => {

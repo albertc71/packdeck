@@ -3736,7 +3736,7 @@ export function loadedPlugins(
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${entry.stateDetail}` });
       return;
     }
-    const skipped = agy?.skippedPlugins.get(slug);
+    const skipped = agy?.catalog.skippedPlugins.get(slug);
     if (skipped) {
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${skipped}` });
     }
@@ -3789,10 +3789,10 @@ export function loadedPlugins(
       if (entry?.state === "on") plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false, manifest: entry.manifest });
       else noteAntigravityUnknown(entry, folder, slug);
     }
-    if (agy?.pluginsDirWarning && !closedBy(homes.gemini)) {
+    if (agy?.catalog.pluginsDirWarning && !closedBy(homes.gemini)) {
       const pluginsDir = path.join(homes.gemini, "plugins");
       if (!warnings?.some((warning) => warning.path === pluginsDir)) {
-        pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: pluginsDir, message: `${pluginsDir}: ${agy.pluginsDirWarning}` });
+        pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: pluginsDir, message: `${pluginsDir}: ${agy.catalog.pluginsDirWarning}` });
       }
     }
   }
@@ -3963,19 +3963,20 @@ function scanPublishedPluginForHarness(
       ? read.agents.filter((entry): entry is string => typeof entry === "string")
       : null;
     if (rawAgents !== null) {
+      const realRoot = fs.realpathSync(pluginDir);
       for (const relAgent of rawAgents) {
-        const agentPath = boundary ? publishedManifestPath(boundary, relAgent) : path.resolve(pluginDir, relAgent);
-        if (agentPath === undefined) continue;
-        try {
-          if (fs.lstatSync(agentPath, { throwIfNoEntry: false }) === undefined) continue;
-        } catch (error) {
-          pushWarningOnce(warnings, { code: "unreadable-path", harness, path: agentPath, message: `${agentPath} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+        const full = path.resolve(pluginDir, relAgent);
+        const resolved = resolveWithinPlugin(full, pluginDir, realRoot);
+        if (resolved.status === "closed") throw resolved.error;
+        if (resolved.status === "outside") {
+          pushWarningOnce(warnings, { code: "unreadable-path", harness, path: full, message: `Skipped agent outside the plugin ${slug}: ${relAgent}` });
           continue;
         }
-        const identity = canonicalFileIdentity(agentPath, warnings, harness);
+        if (resolved.status === "gone") continue;
+        const identity = canonicalFileIdentity(full, warnings, harness);
         if (!identity) continue;
-        const fallbackName = path.basename(agentPath).replace(/\.md$/i, "");
-        const name = readAgentName(agentPath, fallbackName);
+        const fallbackName = path.basename(full).replace(/\.md$/i, "");
+        const name = readAgentName(resolved.realPath, fallbackName);
         items.push({
           id: `published:${slug}:agent:${name}`,
           kind: "agent",
@@ -3984,7 +3985,7 @@ function scanPublishedPluginForHarness(
           sourceKind: "profile",
           profileName: profile?.name,
           slug,
-          path: agentPath,
+          path: full,
           identity,
           targetHarnesses: [harness],
         });
@@ -4122,7 +4123,7 @@ export function assertPluginsOpen(home: string, registered: Homes): void {
   for (const { harness, folder, profile, slug } of loadedPlugins(home, homes, loadProfiles(home), undefined, stopAt("grok", outcome)).plugins) {
     if (!profile || (harness !== "grok" && harness !== "antigravity")) continue;
     try {
-      scanPublishedPluginForHarness(folder, profile, slug, harness, []);
+      scanPublishedPluginForHarness(folder, profile, slug, harness, [], manifest);
     } catch (error) {
       const closed = closedAround(error);
       if (closed) throw cannotCheckPlugins(harness, closed, outcome);

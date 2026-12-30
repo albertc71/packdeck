@@ -53,6 +53,7 @@ import {
   unquoteShellWord,
   writtenHookIdentity,
   type CanonicalIdentity,
+  type DedupeItem,
   type DedupeWarning,
   type CopyHarness,
   type HarnessDedupeSelection,
@@ -4332,6 +4333,13 @@ function libraryHookIdentity(record: HookRecord, part: ExecPart, harness: Harnes
   return comparedBy(record, part, null, harness === "antigravity" && !antigravityHookGrouped(part.event) ? "" : matcher);
 }
 
+function takeMatchingHook(remaining: DedupeItem[], expected: CanonicalIdentity, asks = false): boolean {
+  const at = remaining.findIndex((item) => Boolean(item.asksFirst) === asks && sameContent(item.identity, expected));
+  if (at < 0) return false;
+  remaining.splice(at, 1);
+  return true;
+}
+
 // The agents that load a plugin holding each approved pack hook, plus every hook each loaded plugin currently holds.
 // A yes alone loads nothing: a profile leaves out a hook for an agent that already has it from its settings, and a
 // skill's hook together with the skill. Two hooks with the same words give the same text, so each text found is counted
@@ -4342,6 +4350,7 @@ function loadedPackHooks(
   hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>,
   declared: ReadonlyMap<string, { part: ExecPart; record: HookRecord; skill?: string }>,
   audited: ReturnType<typeof activeCopies>,
+  portableHooks: (folder: string, read: () => DedupeItem[]) => DedupeItem[],
   unopenedPlugins: DiscoverOptions["unopened"],
 ): LoadedPackHooks {
   const loaded: LoadedPackHooks["loaded"] = new Map();
@@ -4497,7 +4506,9 @@ function loadedPackHooks(
       return files.some((file) => insideRoot(file, hidden)) &&
         !files.some((file) => !insideRoot(file, hidden) && safeReadText(file) !== null);
     };
-    const remaining = pluginItems.filter((item) => !item.asksFirst);
+    const remaining = form === "antigravity" && configJson.$schema !== undefined
+      ? portableHooks(folder, () => pluginItems)
+      : pluginItems.filter((item) => !item.asksFirst);
     const stillActive: string[] = [];
     for (const row of written) {
       if (!isRecord(row) || typeof row.id !== "string") continue;
@@ -4521,10 +4532,7 @@ function loadedPackHooks(
           }
           const entry = declared.get(hook.part.id);
           const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
-          if (!expected) return false;
-          return asks
-            ? pluginItems.some((item) => item.asksFirst && sameContent(item.identity, expected))
-            : remaining.some(({ identity }) => sameContent(identity, expected));
+          return expected !== null && takeMatchingHook(remaining, expected, asks);
         }
         const entry = targetEntry(hook.part, form, asks);
         if ("reason" in entry) return false;
@@ -4541,11 +4549,10 @@ function loadedPackHooks(
       const plain = holds();
       if (plain || (program && holds(true))) {
         if (loadKnown) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, ...(plain ? {} : { standsBy: program! }) }]);
-        if (plain && (form !== "antigravity" || configJson.$schema !== undefined)) {
+        if (plain && form !== "antigravity") {
           const entry = declared.get(hook.part.id);
           const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
-          const at = expected ? remaining.findIndex(({ identity }) => sameContent(identity, expected)) : -1;
-          if (at >= 0) remaining.splice(at, 1);
+          if (expected) takeMatchingHook(remaining, expected);
         }
       } else if (mayBeHidden(hook.skill)) {
         // Denied listing need not prevent a read by name. Only a missing match is uncertain.
@@ -4564,12 +4571,9 @@ function loadedPackHooks(
         }
         continue;
       }
-      const at = remaining.findIndex(({ identity }) => sameContent(identity, expected));
-      if (at >= 0) {
-        remaining.splice(at, 1);
-        if (error) unread.set(id, [...(unread.get(id) ?? []), harness]);
-        else loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug }]);
-      }
+      if (!takeMatchingHook(remaining, expected)) continue;
+      if (loadKnown) loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug }]);
+      else unread.set(id, [...(unread.get(id) ?? []), harness]);
     }
   }
   return { loaded, inspected, held, unread, closedSkills, uncheckedSkills, unknownSkillHook };
@@ -4684,7 +4688,14 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       }
     }
   }
-  const copies = loadedPackHooks(home, homes, approved, declaredEntries, audited, unopenedPlugins);
+  // Portable hooks have no pack ids. The audit can reach the same copy through a different spelling of the agent home.
+  const unclaimed = new Map<string, DedupeItem[]>();
+  const portableHooks = (folder: string, read: () => DedupeItem[]) => {
+    const key = normalizePath(safeRealPath(folder) ?? folder);
+    if (!unclaimed.has(key)) unclaimed.set(key, read());
+    return unclaimed.get(key)!;
+  };
+  const copies = loadedPackHooks(home, homes, approved, declaredEntries, audited, portableHooks, unopenedPlugins);
   const { loaded } = copies;
   // The audit can find an older hash or a profile's former name. Check the switches and script at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
@@ -4720,9 +4731,10 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     const declaredHooks = nativeFile ? { [id]: groups[id] } : groups;
     const entry = declaredEntries.get(id)!;
     const expected = libraryHookIdentity(entry.record, entry.part, "antigravity");
-    if (expected && pluginHooks(declaredHooks, copyState.manifest, hooksFile, where, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
-      loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug }]);
-    }
+    if (!expected) continue;
+    const read = () => pluginHooks(declaredHooks, copyState.manifest, hooksFile, where, "antigravity", slug, true);
+    const remaining = nativeFile ? read() : portableHooks(where, read);
+    if (takeMatchingHook(remaining, expected)) loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug }]);
   }
   return { parts: declared, ...copies };
 }
