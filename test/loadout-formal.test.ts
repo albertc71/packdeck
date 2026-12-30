@@ -27,6 +27,7 @@ import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { antigravityMatcher, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { denyEntry, denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // Deterministic Mulberry32 PRNG for reproducible property checks (no external dependency).
@@ -2287,7 +2288,8 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
 // checks for route anchoring, copy budget, command redaction, native manifest/winner rules, former copies, malformed
 // state.json, subagent front matter and server eligibility, Antigravity Loadout counts zero undelivered profile skills,
 // commands, subagents or tool servers, counts only enabled eligible parts from loadable copies with secrets redacted,
-// and previews a switch delta only for verified Packdeck-owned copies.
+// and previews direct switches only for verified copies. Switching a native plugin through a whole-pack takeover
+// can also reveal or hide an independent copy with the same manifest name.
 test("bounded check: Antigravity Loadout excludes undelivered profile parts and counts enabled copy parts (2 profile x 2 personal-overlap x 11 bundled fixtures + real switches and edge checks)", (t) => {
   const root = scratchFolder(t, "packdeck-loadout-agy-parts-");
   const home = path.join(root, "home");
@@ -2739,6 +2741,65 @@ test("bounded check: Antigravity Loadout excludes undelivered profile parts and 
   assert.equal(dupAgy.totals.duplicate, 1);
 });
 
+test("Antigravity copy counts a long skill by its front matter and full file size", (t) => {
+  const { homes, panel, write } = openLoadoutFixture(t);
+  panel["packdeck.profile.create"]({ name: "Work" });
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  write(path.join(copy, "plugin.json"), "{}");
+  const file = path.join(copy, "skills", "reference", "SKILL.md");
+  const text = "---\nname: api\ndescription: Find an endpoint\n---\n".padEnd(257 * 1024, "x");
+  write(file, text);
+  const report = computeLoadout(homes, homes.packdeck);
+  const agy = report.agents.find((a) => a.harness === "antigravity")!;
+  assert.deepEqual(agy.entries.map((e) => [e.name, e.resolution]), [["api", "active"]]);
+  assert.equal(agy.totals.descriptionBytes, Buffer.byteLength("api: Find an endpoint"));
+  assert.equal(agy.totals.totalFileBytes, Buffer.byteLength(text));
+  assert.equal(agy.totals.totalFileTokens, Math.ceil(Buffer.byteLength(text) / 4));
+  assert.ok(!report.warnings.some((w) => w.path === file));
+});
+
+test("Antigravity copy keeps disabled server spellings without hiding the enabled one", (t) => {
+  const { homes, panel, write } = openLoadoutFixture(t);
+  panel["packdeck.profile.create"]({ name: "Work" });
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const schema = "https://agent-plugins.org/schemas/1.1.0/";
+  for (const portable of [false, true]) {
+    const file = portable ? "mcp.json" : "mcp_config.json";
+    const mcpServers = {
+      Docs: { command: "old", disabled: true },
+      docs: { command: "node" },
+      Wiki: { command: "node" },
+      wiki: { command: "other", enabled: false },
+    };
+    write(path.join(copy, "plugin.json"), JSON.stringify(portable ? { $schema: `${schema}plugin.schema.json` } : {}));
+    write(path.join(copy, file), JSON.stringify({ mcpServers, ...(portable ? { $schema: `${schema}mcp.schema.json` } : {}) }));
+    const agy = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+    assert.deepEqual(agy.entries.map((e) => [e.name, e.resolution]), [
+      ["docs", "active"], ["Wiki", "active"], ["Docs", "disabled"], ["wiki", "disabled"],
+    ], file);
+    const metadata = { name: "docs", transport: "stdio", command: "node", argCount: 0 };
+    const wiki = { ...metadata, name: "Wiki" };
+    assert.equal(agy.totals.configOnlyBytes, Buffer.byteLength(JSON.stringify(metadata)) + Buffer.byteLength(JSON.stringify(wiki)), file);
+  }
+});
+
+test("Antigravity copy warns once for hooks skipped under a null switch, not for empty groups", (t) => {
+  const { homes, panel, write, declared } = openLoadoutFixture(t);
+  panel["packdeck.profile.create"]({ name: "Work" });
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const config = path.join(homes.gemini, "config.json");
+  write(path.join(copy, "plugin.json"), "{}");
+  write(config, JSON.stringify({ plugins: { "pd-work": { enabled: null } } }));
+  for (const hooks of [[], [{ command: "echo one" }, { command: "echo two" }]]) {
+    write(path.join(copy, "hooks.json"), declared(hooks));
+    const report = computeLoadout(homes, homes.packdeck);
+    const warnings = report.warnings.filter((w) => w.path === config);
+    assert.equal(warnings.length, hooks.length ? 1 : 0);
+    if (hooks.length) assert.match(warnings[0].message, /hooks.*pd-work/i);
+    assert.equal(report.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  }
+});
+
 test("Antigravity copy reader anchors routes below gemini home, bounds traversal, redacts inline MCP commands, enforces native manifest/winner/agent/server rules, preserves former hookless copies and handles malformed state.json", (t) => {
   const root = scratchFolder(t, "packdeck-loadout-agy-hardening-");
   const home = path.join(root, "home");
@@ -3111,6 +3172,7 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
 
   fs.rmSync(pluginsDir, { recursive: true, force: true });
   fs.rmSync(configPath, { force: true });
+  // Unique output and no budget warning are observable here, not the number of walks over a cached listing.
   write(path.join(budgetDir, "plugin.json"), {
     name: "pd-budget",
     agents: Array.from({ length: 20000 }, () => "./agents/"),
@@ -3124,17 +3186,20 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
   );
 
   fs.rmSync(pluginsDir, { recursive: true, force: true });
-  const strangerDir = path.join(pluginsDir, "pd-stranger");
-  const externalMarker = path.join(root, "external-parts.json");
-  write(externalMarker, { parts: [] });
-  write(path.join(strangerDir, "plugin.json"), { name: "pd-stranger" });
-  write(path.join(strangerDir, "skills", "stranger-skill", "SKILL.md"), skillDoc("stranger-skill", "Unrelated"));
-  fs.symlinkSync(externalMarker, path.join(strangerDir, PARTS_RECORD));
-  const linkedMarkerReport = computeLoadout(homes, homes.packdeck);
-  assert.equal(linkedMarkerReport.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
-  assert.ok(linkedMarkerReport.warnings.some((w) => w.path === path.join(strangerDir, PARTS_RECORD) && /link/i.test(w.message)));
+  const fileLinks = canLinkFiles(t, root);
+  if (fileLinks) {
+    const strangerDir = path.join(pluginsDir, "pd-stranger");
+    const externalMarker = path.join(root, "external-parts.json");
+    write(externalMarker, { parts: [] });
+    write(path.join(strangerDir, "plugin.json"), { name: "pd-stranger" });
+    write(path.join(strangerDir, "skills", "stranger-skill", "SKILL.md"), skillDoc("stranger-skill", "Unrelated"));
+    fs.symlinkSync(externalMarker, path.join(strangerDir, PARTS_RECORD), "file");
+    const linkedMarkerReport = computeLoadout(homes, homes.packdeck);
+    assert.equal(linkedMarkerReport.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+    assert.ok(linkedMarkerReport.warnings.some((w) => w.path === path.join(strangerDir, PARTS_RECORD) && /link/i.test(w.message)));
+    fs.rmSync(pluginsDir, { recursive: true, force: true });
+  }
 
-  fs.rmSync(pluginsDir, { recursive: true, force: true });
   fs.rmSync(configPath, { force: true });
   const takeoverPackDir = path.join(root, "aaa-team");
   write(path.join(takeoverPackDir, ".claude-plugin", "plugin.json"), { name: "aaa-team", version: "1.0.0" });
@@ -3170,9 +3235,7 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
   fs.rmSync(pluginsDir, { recursive: true, force: true });
   fs.rmSync(configPath, { force: true });
   const extDir = path.join(root, "ext-unreadable-dir");
-  const extAgent = path.join(root, "ext-agent.md");
   fs.mkdirSync(extDir, { recursive: true });
-  write(extAgent, skillDoc("ext-agent", "External"));
   write(path.join(laterCopyDir, "plugin.json"), {
     name: "pd-budget",
     skills: ["./skills/", "./linked-skills/"],
@@ -3181,7 +3244,12 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
   write(path.join(laterCopyDir, "skills", "good-skill", "SKILL.md"), skillDoc("good-skill", "Readable skill"));
   fs.symlinkSync(extDir, path.join(laterCopyDir, "linked-skills"), "junction");
   write(path.join(laterCopyDir, "agents", "good-agent.md"), skillDoc("good-agent", "Readable agent"));
-  fs.symlinkSync(extAgent, path.join(laterCopyDir, "agents", "linked-agent.md"));
+  const linkedAgent = path.join(laterCopyDir, "agents", "linked-agent.md");
+  if (fileLinks) {
+    const extAgent = path.join(root, "ext-agent.md");
+    write(extAgent, skillDoc("ext-agent", "External"));
+    fs.symlinkSync(extAgent, linkedAgent, "file");
+  }
   fs.symlinkSync(extDir, path.join(laterCopyDir, "linked-agents"), "junction");
   const unreadableLinks = computeLoadout(homes, homes.packdeck);
   assert.deepEqual(
@@ -3190,7 +3258,7 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
   );
   assert.ok(unreadableLinks.warnings.some((w) => w.path === path.join(laterCopyDir, "linked-skills")));
   assert.ok(unreadableLinks.warnings.some((w) => w.path === path.join(laterCopyDir, "linked-agents")));
-  assert.ok(unreadableLinks.warnings.some((w) => w.path === path.join(laterCopyDir, "agents", "linked-agent.md")));
+  if (fileLinks) assert.ok(unreadableLinks.warnings.some((w) => w.path === linkedAgent));
 
   fs.symlinkSync(extDir, path.join(laterCopyDir, ".antigravity-plugin"), "junction");
   const unreadableManifestDir = computeLoadout(homes, homes.packdeck);

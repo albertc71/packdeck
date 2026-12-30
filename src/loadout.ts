@@ -1259,13 +1259,18 @@ function antigravityCopies(
 
     // Hook rows keep their existing manifest-independent and per-entry setting behavior while skills, subagents and
     // servers below follow Antigravity's manifest and whole-map config.json rules.
-    const hookEnabled = antigravityPluginSetting(rawSetting);
-    if (hookEnabled !== undefined) {
-      const hooksDisplay = path.join(displayCopyDir, "hooks.json");
-      const groups = readSourceJson(source, "hooks.json", hooksDisplay, warnings, "Antigravity plugin hooks", () => limitHit);
-      if (groups && groups !== "missing" && Object.keys(groups).length) {
+    const hooksDisplay = path.join(displayCopyDir, "hooks.json");
+    const groups = readSourceJson(source, "hooks.json", hooksDisplay, warnings, "Antigravity plugin hooks", () => limitHit);
+    if (groups && groups !== "missing") {
+      const hookEnabled = antigravityPluginSetting(rawSetting);
+      const hookGroups = antigravityCopyHooks(groups, manifestInfo.manifest);
+      if (hookEnabled === undefined) {
+        if (hookGroups.some(({ events }) => !antigravityGroupHooks(events).next().done)) {
+          warnings.push({ scope: "user", path: configFile, message: `Skipped hooks for ${slug}: unknown Antigravity plugin setting` });
+        }
+      } else {
         let index = 0;
-        for (const group of antigravityCopyHooks(groups, manifestInfo.manifest)) {
+        for (const group of hookGroups) {
           const reason = group.enabled ? undefined : "Hook group disabled in hooks.json";
           for (const { normEvent, matcher, details } of antigravityGroupHooks(group.events)) {
             const entry: RawLoadoutEntry = {
@@ -1319,8 +1324,8 @@ function antigravityCopies(
         const skillDisplay = path.join(displayCopyDir, skillRel);
         const folderName = dirRel === "." ? slug : path.posix.basename(dirRel);
         let read: { text: string; size: number } | null = null;
-        if (bytes instanceof Buffer && bytes.length <= SKILL_MD_BYTES) {
-          read = { text: bytes.toString("utf8"), size: bytes.length };
+        if (bytes instanceof Buffer) {
+          read = { text: bytes.subarray(0, SKILL_MD_BYTES).toString("utf8"), size: bytes.length };
         } else if (!limitHit && bytes !== null) {
           pushWarningOnce({ scope: "user", path: skillDisplay, message: "Could not read SKILL.md" });
         }
@@ -1479,10 +1484,12 @@ function antigravityCopies(
           for (const [serverName, rawVal] of Object.entries(servers).sort(([a], [b]) => cmpCode(a, b))) {
             if (!isRecord(rawVal) || !antigravityServerUsable(rawVal)) continue;
             const key = serverName.toLowerCase();
-            if (seenServers.has(key)) continue;
-            seenServers.add(key);
-            const meta = redactMcpMetadata(serverName, rawVal);
             const serverDisabled = rawVal.disabled === true || rawVal.enabled === false;
+            if (!serverDisabled) {
+              if (seenServers.has(key)) continue;
+              seenServers.add(key);
+            }
+            const meta = redactMcpMetadata(serverName, rawVal);
             items.push({
               slug,
               isHook: false,
