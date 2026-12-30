@@ -59,6 +59,7 @@ import { parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedT
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
+  AntigravityHookFileRejection,
   ApplyReport,
   EntityStateStatus,
   EntityToggleMode,
@@ -493,6 +494,8 @@ function extractHookDetails(
   url?: string;
   timeout?: number;
   failClosed?: boolean;
+  async?: boolean;
+  asyncRewake?: boolean;
   env?: Record<string, string>;
 } | null {
   const rawType = typeof record.type === "string" ? record.type.toLowerCase() : "";
@@ -520,6 +523,8 @@ function extractHookDetails(
     : typeof record.fail_closed === "boolean"
       ? record.fail_closed
       : undefined;
+  const asyncHook = record.async === true ? true : undefined;
+  const asyncRewake = record.asyncRewake === true ? true : undefined;
   const env = parseEnvRecord(record.env);
   return {
     kind,
@@ -530,6 +535,8 @@ function extractHookDetails(
     ...(url !== undefined ? { url } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
     ...(failClosed !== undefined ? { failClosed } : {}),
+    ...(asyncHook ? { async: true } : {}),
+    ...(asyncRewake ? { asyncRewake: true } : {}),
     ...(env ? { env } : {}),
   };
 }
@@ -774,6 +781,8 @@ function takeHookOut(hook: HookRecord, place: string, beforeText: string): { tex
         ...(hook.url !== undefined ? { url: hook.url } : {}),
         ...(hook.timeout !== undefined ? { timeout: hook.timeout } : {}),
         ...(hook.failClosed !== undefined ? { failClosed: hook.failClosed } : {}),
+        ...(hook.async ? { async: true } : {}),
+        ...(hook.asyncRewake ? { asyncRewake: true } : {}),
         ...(hook.env !== undefined ? { env: hook.env } : {}),
         // Persist only group-level facts entryJson cannot recover; handler conditions are re-derived on scan.
         ...(json?.groupConditions.length ? { groupConditions: json.groupConditions } : {}),
@@ -1090,14 +1099,14 @@ function scanStandardJsonHookFile(
     seenIds: Map<string, number>;
     reservedIds?: ReadonlySet<string>;
     records: HookRecord[] | FoundCommands;
+    parsed?: NonNullable<ReturnType<typeof parseJsonOrJsonc>>;
   },
 ): void {
   noteReaders(opts.records, filePath, opts.harnesses);
   const settings = opts.rootId === "claude" && opts.storage === "inline-json";
-  const text = safeReadText(filePath, settings);
-  if (!text) return;
-  const parsed = parseJsonOrJsonc(text);
-  if (settings && !parsed && text.trim()) unreadSetting(filePath, new SyntaxError());
+  const text = opts.parsed ? null : safeReadText(filePath, settings);
+  const parsed = opts.parsed ?? (text ? parseJsonOrJsonc(text) : null);
+  if (settings && !parsed && text?.trim()) unreadSetting(filePath, new SyntaxError());
   if (!parsed || !isRecord(parsed.value)) return;
   const doc = parsed.value;
   if (!isRecord(doc.hooks)) return;
@@ -1230,6 +1239,8 @@ function scanStandardJsonHookFile(
           ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
           ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
           ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
+          ...(details.async ? { async: true } : {}),
+          ...(details.asyncRewake ? { asyncRewake: true } : {}),
           ...(details.env ? { env: details.env } : {}),
           ...(grokHookName ? { grokHookName } : {}),
           groupIndex,
@@ -1272,6 +1283,53 @@ export function* antigravityGroupHooks(groupVal: Record<string, unknown>) {
   }
 }
 
+function antigravityField(record: unknown, field: string): unknown {
+  if (!isRecord(record)) return undefined;
+  // Go decodes these scalar fields case-insensitively and leaves the previous value alone on null.
+  return Object.entries(record).findLast(([key, value]) => key.toLowerCase() === field && value !== null)?.[1];
+}
+
+function antigravityCommandRejection(handler: unknown, at: string, flat = false): string | undefined {
+  const type = antigravityField(handler, "type");
+  if (type === "http") return `${at}: HTTP hooks are not supported`;
+  if (type != null && type !== "" && type !== "command") return undefined;
+  const command = antigravityField(handler, "command");
+  if (typeof command === "string" && command !== "") return undefined;
+  if (command !== undefined && typeof command !== "string") return `${at}: command must be a string`;
+  return flat ? `${at}: put a command directly in the entry, not inside a hooks list` : `${at}: a command is required`;
+}
+
+// In agy 1.6.5 a malformed supported handler rejects the whole file, even inside a disabled group.
+// This detects confirmed rejections, not every setting the agent might validate or every hook that can run.
+function antigravityGroupRejection(doc: Record<string, unknown>): string | undefined {
+  for (const [name, group] of Object.entries(doc)) {
+    const at = JSON.stringify(name);
+    if (Array.isArray(group)) return `${at}: put the event inside a named hook group`;
+    if (!isRecord(group)) continue;
+    const enabled = antigravityField(group, "enabled");
+    if (enabled != null && typeof enabled !== "boolean") return `${at}: enabled must be true or false`;
+    for (const [event, entries] of Object.entries(group)) {
+      if (!antigravityRuns(event) || !Array.isArray(entries)) continue;
+      const grouped = antigravityHookGrouped(displayHookEvent(event));
+      for (const [i, entry] of entries.entries()) {
+        const slot = `${at} ${event}[${i}]`;
+        const handlers = antigravityField(entry, "hooks");
+        if (grouped && Array.isArray(handlers)) {
+          for (const [j, handler] of handlers.entries()) {
+            const reason = antigravityCommandRejection(handler, `${slot}.hooks[${j}]`);
+            if (reason) return reason;
+          }
+        } else if (!grouped) {
+          const reason = antigravityCommandRejection(entry, slot, Array.isArray(handlers));
+          if (reason) return reason;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+type AntigravityRejectionReader = (rejection: AntigravityHookFileRejection) => void;
 function scanAntigravityHooksJson(
   filePath: string,
   geminiHome: string,
@@ -1279,11 +1337,27 @@ function scanAntigravityHooksJson(
   seenIds: Map<string, number>,
   reservedIds: ReadonlySet<string>,
   records: HookRecord[] | FoundCommands,
+  reject?: AntigravityRejectionReader,
 ): void {
   noteReaders(records, filePath, ["antigravity"]);
   const text = safeReadText(filePath);
-  if (!text) return;
-  const parsed = parseJsonOrJsonc(text);
+  if (text === null) return;
+  let parsed: ReturnType<typeof parseJsonOrJsonc>;
+  let invalidJson = false;
+  try {
+    parsed = { value: JSON.parse(text), hasComments: false };
+  } catch {
+    // Keep readable declarations inspectable without treating comments or a trailing comma as accepted JSON.
+    parsed = parseJsonOrJsonc(text);
+    invalidJson = true;
+  }
+  if (reject) {
+    const value = parsed?.value;
+    const reason = invalidJson ? (parsed ? "Use valid JSON without comments or trailing commas" : "The file contains invalid JSON")
+      : isRecord(value) ? antigravityGroupRejection(value)
+        : value === null ? undefined : "Use a JSON object with named hook groups";
+    if (reason) reject({ file: filePath, reason });
+  }
   if (!parsed || !isRecord(parsed.value)) return;
   const doc = parsed.value;
   // Fall back to standard hooks object format if top-level "hooks" is an event map rather than a named group.
@@ -1298,6 +1372,7 @@ function scanAntigravityHooksJson(
       seenIds,
       reservedIds,
       records,
+      parsed,
     });
     return;
   }
@@ -1510,6 +1585,7 @@ function scanTomlHookFile(
       ...(item.url !== undefined ? { url: item.url, host: parseHost(item.url) } : {}),
       ...(item.timeout !== undefined ? { timeout: item.timeout } : {}),
       ...(item.failClosed !== undefined ? { failClosed: item.failClosed } : {}),
+      ...(item.async ? { async: true } : {}),
       ...(item.env ? { env: item.env } : {}),
       ...(grokHookName ? { grokHookName } : {}),
       groupIndex: item.groupIndex,
@@ -2155,6 +2231,8 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(entry.hookSnapshot.url !== undefined ? { url: entry.hookSnapshot.url, host: parseHost(entry.hookSnapshot.url) } : {}),
       ...(stashedTimeout !== undefined ? { timeout: stashedTimeout } : {}),
       ...(entry.hookSnapshot.failClosed !== undefined ? { failClosed: entry.hookSnapshot.failClosed } : {}),
+      ...(entry.hookSnapshot.async === true || entry.entryJson?.async === true ? { async: true } : {}),
+      ...(entry.hookSnapshot.asyncRewake === true || entry.entryJson?.asyncRewake === true ? { asyncRewake: true } : {}),
       ...(entry.hookSnapshot.env !== undefined ? { env: entry.hookSnapshot.env } : {}),
       ...(entry.groupIndex !== undefined ? { groupIndex: entry.groupIndex } : {}),
       ...(entry.hookIndex !== undefined ? { hookIndex: entry.hookIndex } : {}),
@@ -2186,10 +2264,14 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   // A yes alone runs nothing, and a still-active copy runs the pack's current hook only while that loaded copy still holds it.
   // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
   const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
-  // Antigravity and Codex ignore a settings hook whose event name they do not take, though the hook's own switch says on.
-  const takes: Partial<Record<HarnessId, (event: string) => boolean>> = { antigravity: antigravityRuns, codex: codexRuns };
+  // Antigravity and Codex ignore a settings hook whose event name they do not take, and Codex also ignores a flat entry
+  // written straight under an event without a hooks list, though the hook's own switch says on.
+  const takes: Partial<Record<HarnessId, (hook: HookRecord) => boolean>> = {
+    antigravity: (hook) => antigravityRuns(hook.rawEvent ?? hook.event),
+    codex: (hook) => codexRuns(hook.rawEvent ?? hook.event, hook.flatEntry),
+  };
   const readIn = (hook: HookRecord) =>
-    hook.states.filter((s) => isHookFile(hook) || parts.has(hook.id) || takes[s.harness]?.(hook.rawEvent ?? hook.event) !== false);
+    hook.states.filter((s) => isHookFile(hook) || parts.has(hook.id) || takes[s.harness]?.(hook) !== false);
   const runsIn = (hook: HookRecord) =>
     readIn(hook).filter((s) => {
       if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
@@ -2346,8 +2428,32 @@ function assignSettingsTagKeys(records: HookRecord[]): void {
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
 // unopenedPlugins hears of an agent's plugins folder that could not be checked for the profiles' plugins. The duplicate
 // check asks about the same folder, so whoever shows that check too names the folder from there.
-export function scanHooks(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings }: Pick<DiscoverOptions, "unopened"> & { unopenedPlugins?: DiscoverOptions["unopened"]; readSettings?: SettingsReader } = {}): HookRecord[] {
-  const records = scanInstalledHooks(homes, home, [], unopened);
+export function scanHooks(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings, rejectedAntigravityFile }: Pick<DiscoverOptions, "unopened"> & {
+  unopenedPlugins?: DiscoverOptions["unopened"];
+  readSettings?: SettingsReader;
+  rejectedAntigravityFile?: AntigravityRejectionReader;
+} = {}): HookRecord[] {
+  let rejected: AntigravityHookFileRejection | undefined;
+  const records = scanInstalledHooks(homes, home, [], unopened, (issue) => { rejected = issue; });
+  if (rejected) {
+    const { file, reason } = rejected;
+    rejectedAntigravityFile?.(rejected);
+    const full = `Antigravity did not load ${file}: ${reason}`;
+    // Keep the full diagnosis once at file level so a huge group name is not copied into every row.
+    const detail = full.length <= 240
+      ? full
+      : `Antigravity did not load ${file.length <= 160 ? file : "this file"}; see the file warning for the full reason.`;
+    for (const hook of records) {
+      if (hook.sourceFile !== file) continue;
+      for (const reading of hook.states) {
+        if (reading.harness !== "antigravity") continue;
+        if (reading.status === "on") reading.status = "not-loaded";
+        reading.canToggle = false;
+        reading.mode = "read-only";
+        reading.detail = detail;
+      }
+    }
+  }
   const library = scanLibraryHooks(homes, home, records, readSettings, unopenedPlugins);
   appendQuarantinedAndStashedHooks(home, records);
   assignSettingsTagKeys(records);
@@ -2459,9 +2565,9 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
   return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders], shells: [...shells] };
 }
 
-function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], unopened: DiscoverOptions["unopened"]): HookRecord[];
+function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], unopened: DiscoverOptions["unopened"], reject?: AntigravityRejectionReader): HookRecord[];
 function scanInstalledHooks(homes: Homes, home: string, records: FoundCommands): FoundCommands;
-function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands, unopened?: DiscoverOptions["unopened"]): HookRecord[] | FoundCommands {
+function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands, unopened?: DiscoverOptions["unopened"], reject?: AntigravityRejectionReader): HookRecord[] | FoundCommands {
   const seenIds = new Map<string, number>();
   const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
   const resolved = resolveHarnessHomes(homes);
@@ -2618,7 +2724,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   });
 
   // Antigravity does not discover hooks in the sibling hooks/ directory.
-  scanAntigravityHooksJson(path.join(homes.gemini, "hooks.json"), homes.gemini, state, seenIds, reservedIds, records);
+  scanAntigravityHooksJson(path.join(homes.gemini, "hooks.json"), homes.gemini, state, seenIds, reservedIds, records, reject);
 
   if (wantsReaders) scanPiExtensions(resolved.pi, state, records, unopened);
 

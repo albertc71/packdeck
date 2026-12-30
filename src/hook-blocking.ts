@@ -250,14 +250,35 @@ function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parse
   return [httpStatus === undefined ? "a failed hook" : "a failed HTTP hook"];
 }
 
+// Claude Code treats async and asyncRewake on command hooks as background runs that cannot block (and ignores both on
+// Interrupt, which cannot be blocked anyway); asyncRewake still wakes Claude on exit code 2. Codex treats async on
+// command hooks as background runs that drop Stop and Feedback (and runs SessionEnd synchronously, which cannot be
+// blocked anyway).
+function isBackgroundCommand(outcome: HookOutcome): boolean {
+  if (outcome.httpStatus !== undefined || outcome.prompt) return false;
+  if (outcome.dialect === "claude") return Boolean(outcome.async || outcome.asyncRewake);
+  if (outcome.dialect === "codex") return Boolean(outcome.async);
+  return false;
+}
+
 // Whether the agent documents that this hook's answer blocks the event, and the sentence to show when the badge alone
-// would mislead. A hook that did not try to block has a sentence only on an event nothing can block.
+// would mislead. A hook that did not try to block has a sentence only on an event nothing can block or for a background
+// command hook in Claude Code or Codex.
 export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string } {
   const { dialect, event } = outcome;
   const agent = agentName(dialect);
   const cannot = `A hook cannot block ${event} in ${agent}`;
   const rule = BLOCKING[dialect].get(normalizeHookEvent(event))?.rule;
   if (rule?.length === 0) return { blocks: false, note: `${cannot}.` };
+  if (isBackgroundCommand(outcome)) {
+    const note = `A background command hook cannot block ${event} in ${agent}`;
+    return {
+      blocks: false,
+      note: dialect === "claude" && outcome.asyncRewake && outcome.exitCode === 2
+        ? `${note}; exit code 2 still wakes Claude.`
+        : `${note}.`,
+    };
+  }
   const answers = verdict.blocksAction ? blockingAnswers({ ...outcome, event: documentedEvent(dialect, event) }, rule ?? [], verdict) : [];
   const accepted = answers.filter((answer) => rule?.includes(answer));
   const unusable = verdict.kind === "deny" && accepted.length > 0 && accepted.every((answer) => answer === "unusable output");

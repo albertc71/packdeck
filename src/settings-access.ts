@@ -30,7 +30,6 @@ export interface OwnedFileHandle {
   parentStat: fs.BigIntStats;
   parentReal: string;
   cleanup: (checkFolder?: () => void) => void;
-  forget?: () => void;
 }
 
 export interface DarwinAclInfo {
@@ -45,10 +44,10 @@ export type DarwinApplyPlan =
   | { action: "noop" | "refuse" }
   | { action: "insert-explicit" | "reset-then-insert"; rules: string[] };
 
-export function assertPlainWritableSettingsTarget(file: string, stat: fs.Stats | fs.BigIntStats | undefined): void {
+export function assertPlainWritableSettingsTarget(file: string, stat: fs.Stats | fs.BigIntStats | undefined, links = 1): void {
   if (!stat) return;
   if (!stat.isFile()) throw new ChangedOutside(`${file} is not a plain settings file`);
-  if (Number(stat.nlink) > 1) throw new ChangedOutside(`${file} has another hard link, so Packdeck cannot replace it without breaking the link`);
+  if (Number(stat.nlink) > links) throw new ChangedOutside(`${file} has another hard link, so Packdeck cannot replace it without breaking the link`);
   // rename(2) checks only parent directory write permission on POSIX, so enforce the target file's own write permission first.
   fs.accessSync(file, fs.constants.W_OK);
 }
@@ -66,16 +65,24 @@ export function assertOwnedTemp(
   targetPath: string,
   expected: fs.BigIntStats,
   message: string,
-  options: { expectZero?: boolean; checkMetadata?: boolean } = {},
+  options: { expectZero?: boolean; checkMetadata?: boolean; links?: 1n | 2n } = {},
 ): fs.BigIntStats {
   const now = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
-  const sameInode = !now || expected.ino === 0n || (now.dev === expected.dev && now.ino === expected.ino);
+  const sameInode = !now || expected.ino === 0n || (now.dev === expected.dev && now.ino === expected.ino && now.birthtimeNs === expected.birthtimeNs);
   const metaOk = !options.checkMetadata || (
     now !== undefined && now.size === expected.size &&
     (!POSIX || (now.uid === expected.uid && now.gid === expected.gid && (now.mode & 0o777n) === (expected.mode & 0o777n) && now.ctimeNs === expected.ctimeNs))
   );
-  if (!now || !now.isFile() || now.nlink !== 1n || !sameInode || (options.expectZero && now.size !== 0n) || !metaOk) throw new Error(message);
+  if (!now || !now.isFile() || now.nlink !== (options.links ?? 1n) || !sameInode || (options.expectZero && now.size !== 0n) || !metaOk) throw new Error(message);
   return now;
+}
+
+export const settingsCopyOwners = (creator = process.getuid?.(), preserved?: number): number[] =>
+  [creator, preserved].filter((uid): uid is number => uid !== undefined);
+
+export function settingsOwnersForFingerprint(owners: number[], exact: boolean, size: number): number[] | undefined {
+  // Only the creating owner can have a pre-write blank; access is restored after the bytes are written.
+  return exact ? owners : size === 0 ? owners.slice(0, 1) : undefined;
 }
 
 export function cleanupOwnedFile(
@@ -85,17 +92,26 @@ export function cleanupOwnedFile(
   parentRealBefore: string | undefined,
   identity: fs.BigIntStats | undefined,
   checkFolder?: () => void,
-): void {
+  expectedOwners = settingsCopyOwners(),
+  { expectEmpty = false }: { expectEmpty?: boolean } = {},
+): boolean {
   // Verify parent folder identity and owned inode before unlinking so a moved folder or external collision never removes an unowned path.
   checkFolder?.();
   if (!sameParentDirectory(parent, dirBefore, parentRealBefore)) throw new Error("parent folder changed");
   const now = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
-  if (!now) return;
+  if (!now) return false;
   if (!identity) throw new Error("temporary file ownership could not be verified");
-  if (identity.ino !== 0n && (now.dev !== identity.dev || now.ino !== identity.ino)) throw new Error("temporary file was replaced");
+  if (identity.ino !== 0n && (now.dev !== identity.dev || now.ino !== identity.ino || now.birthtimeNs !== identity.birthtimeNs)) throw new Error("temporary file was replaced");
   if (!now.isFile() || now.nlink !== 1n) throw new Error("temporary path is no longer an owned plain file");
-  if (POSIX && process.getuid && Number(now.uid) !== process.getuid()) throw new Error("temporary file is no longer owned by this user");
-  fs.rmSync(targetPath, { force: true });
+  if (POSIX && expectedOwners.length && !expectedOwners.includes(Number(now.uid))) throw new Error("temporary file is no longer owned by the expected user");
+  if (expectEmpty && now.size !== 0n) throw new ChangedOutside(`${targetPath} was edited before its settings claim was saved`);
+  try {
+    fs.unlinkSync(targetPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
+  }
 }
 
 export function parseLinuxPosixAcl(stdout: string): { canonical: string; extended: boolean } | null {
@@ -427,8 +443,8 @@ export const settingsAclOps = {
   resetNewFileAcl(file: string, target: string): void {
     if (HOST_PLATFORM === "win32") resetWindowsNewFileAcl(file, target);
   },
-  ensurePrivateStaging(sourceFile: string, target: string, identity: fs.BigIntStats): void {
-    const now = assertOwnedTemp(target, identity, `Packdeck could not verify private staging file for ${sourceFile}`, { expectZero: true });
+  ensurePrivateStaging(sourceFile: string, target: string, identity: fs.BigIntStats, links?: 1n | 2n): void {
+    const now = assertOwnedTemp(target, identity, `Packdeck could not verify private staging file for ${sourceFile}`, { expectZero: true, links });
     if (POSIX && (now.mode & 0o777n) !== 0o600n) throw new Error(`Packdeck could not verify private 0o600 staging permissions for ${sourceFile}`);
     if (HOST_PLATFORM === "darwin") ensureDarwinPrivateStaging(sourceFile, target);
     else if (HOST_PLATFORM === "win32") ensureWindowsPrivateStaging(sourceFile, target);
@@ -449,40 +465,45 @@ export function createPrivateOwnedFile(
   contents: string | Buffer,
   writeVia: "path" | "fd",
   checkFolder?: () => void,
-  remember?: (owned: OwnedFileHandle) => () => void,
+  stage?: { anchor: string; expose: (owned: OwnedFileHandle) => boolean; cleanup: (checkFolder?: () => void) => void; conflictPath?: (error: unknown) => string },
 ): OwnedFileHandle {
   const parent = path.dirname(targetPath);
   const parentStat = fs.statSync(parent, { bigint: true });
   const parentReal = fs.realpathSync.native(parent);
-  const fd = fs.openSync(targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
-  let identity: fs.BigIntStats | undefined;
+  const fd = fs.openSync(stage?.anchor ?? targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+  let owned: OwnedFileHandle | undefined;
+  let linked = false;
   try {
-    identity = fs.fstatSync(fd, { bigint: true });
-    if (POSIX) fs.fchmodSync(fd, 0o600);
-  } catch (error) {
-    try { fs.closeSync(fd); } catch { /* report original error */ }
-    if (identity) { try { cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, checkFolder); } catch { /* report original error */ } }
-    throw error;
-  }
-  fs.closeSync(fd);
-  const owned: OwnedFileHandle = {
-    identity, parentStat, parentReal,
-    cleanup(overrideCheckFolder) {
-      cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder);
-      owned.forget?.();
-    },
-  };
-  try {
-    owned.forget = remember?.(owned);
-    settingsAclOps.ensurePrivateStaging(sourceFile, targetPath, identity);
-    assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true });
+    try {
+      const identity = fs.fstatSync(fd, { bigint: true });
+      const handle: OwnedFileHandle = {
+        identity, parentStat, parentReal,
+        cleanup(overrideCheckFolder) {
+          if (stage) stage.cleanup(overrideCheckFolder ?? checkFolder);
+          else cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder, settingsCopyOwners(Number(identity.uid)));
+        },
+      };
+      owned = handle;
+      linked = stage?.expose(handle) ?? false;
+      if (POSIX) fs.fchmodSync(fd, 0o600);
+    } catch (error) {
+      try { fs.closeSync(fd); } catch { /* report original error */ }
+      throw error;
+    }
+    fs.closeSync(fd);
+    const { identity } = owned;
+    const links = linked ? 2n : 1n;
+    const writable = stage && !linked ? stage.anchor : targetPath;
+    settingsAclOps.ensurePrivateStaging(sourceFile, writable, identity, links);
+    assertOwnedTemp(writable, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
+    if (stage && linked) assertOwnedTemp(stage.anchor, identity, `Packdeck's private witness for ${sourceFile} changed before writing bytes`, { expectZero: true, links });
     if (writeVia === "path") {
-      fs.writeFileSync(targetPath, contents, { flag: "r+", flush: true });
+      fs.writeFileSync(writable, contents, { flag: "r+", flush: true });
     } else {
-      const writeFd = fs.openSync(targetPath, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      const writeFd = fs.openSync(writable, fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0));
       try {
         const opened = fs.fstatSync(writeFd, { bigint: true });
-        if (!opened.isFile() || opened.nlink !== 1n || (identity.ino !== 0n && (opened.dev !== identity.dev || opened.ino !== identity.ino))) {
+        if (!opened.isFile() || opened.nlink !== links || (identity.ino !== 0n && (opened.dev !== identity.dev || opened.ino !== identity.ino || opened.birthtimeNs !== identity.birthtimeNs))) {
           throw new Error(`Packdeck's private recovery file for ${sourceFile} changed before writing bytes`);
         }
         const buf = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
@@ -490,12 +511,14 @@ export function createPrivateOwnedFile(
         fs.fsyncSync(writeFd);
       } finally { fs.closeSync(writeFd); }
     }
-    assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`);
+    assertOwnedTemp(writable, identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`, { links });
     return owned;
   } catch (error) {
-    try { owned.cleanup(); } catch (cleanupError) {
+    try { owned?.cleanup(); } catch (cleanupError) {
       if (error instanceof Error) {
-        error.message += `; ${path.basename(targetPath)} was left beside ${path.basename(sourceFile)}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
+        const place = stage?.conflictPath?.(cleanupError) ?? (stage && !linked ? stage.anchor : targetPath);
+        const kept = place === targetPath ? `${path.basename(targetPath)} was left beside ${path.basename(sourceFile)}` : `Packdeck kept ${place}`;
+        error.message += `; ${kept}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
       }
     }
     throw error;
@@ -546,20 +569,20 @@ export function verifySettingsAclExternal(file: string, expected: SettingsAccess
 
 // Durable recovery can run in a fresh process after a crash without a prior ctimeNs baseline, so Windows verifies
 // both owner and DACL together in one batched Get-Acl call.
-export function verifySettingsAclExternalMany(items: Array<{ file: string; expected: SettingsAccess; errorMessage: string }>): void {
+export function verifySettingsAclExternalMany(items: Array<{ file: string; expected: SettingsAccess; errorMessage: string; createError?: () => Error }>): void {
   if (items.length === 0) return;
   if (HOST_PLATFORM === "win32") {
     const results = settingsAclOps.readWindowsSecurity(items.map((item) => item.file));
     for (let i = 0; i < items.length; i++) {
-      const { expected, errorMessage } = items[i];
+      const { expected, errorMessage, createError } = items[i];
       if (results[i].dacl !== expected.acl || (expected.winOwner !== undefined && !sameWindowsPrincipal(results[i].owner, expected.winOwner))) {
-        throw new ChangedOutside(errorMessage);
+        throw createError ? createError() : new ChangedOutside(errorMessage);
       }
     }
     return;
   }
-  for (const { file, expected, errorMessage } of items) {
-    if (settingsAclOps.readAcl(file) !== expected.acl) throw new ChangedOutside(errorMessage);
+  for (const { file, expected, errorMessage, createError } of items) {
+    if (settingsAclOps.readAcl(file) !== expected.acl) throw createError ? createError() : new ChangedOutside(errorMessage);
   }
 }
 
@@ -568,8 +591,9 @@ export function verifySettingsFastStat(
   expected: SettingsAccess,
   expectedStat: fs.BigIntStats | undefined,
   now: fs.BigIntStats | undefined,
+  links = 1,
 ): void {
-  assertPlainWritableSettingsTarget(file, now);
+  assertPlainWritableSettingsTarget(file, now, links);
   if (!now) throw new ChangedOutside(`${file} disappeared while Packdeck was preparing to write it`);
   if (expectedStat && expectedStat.ino !== 0n && (now.dev !== expectedStat.dev || now.ino !== expectedStat.ino)) {
     throw new ChangedOutside(`${file} was replaced while Packdeck was preparing to write it`);

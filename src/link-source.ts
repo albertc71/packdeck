@@ -44,6 +44,28 @@ export function githubRepo(owner: string, repo: string, extra: Partial<GitSource
   return { kind: "git", remote: `https://github.com/${owner}/${name}.git`, packBase: `${owner}/${name}`, author: owner, ...extra };
 }
 
+// Anchors GitHub URL, SSH and bare github.com/owner/repo forms at the start so a local path that
+// merely contains github.com/owner/repo never matches as a remote repository.
+export function matchGithubSource(trimmed: string): {
+  explicit: boolean;
+  owner: string;
+  repo: string;
+  kind: "tree" | "blob" | null;
+  rawRefpath: string | null;
+} | null {
+  const explicit = trimmed.match(/^(?:[a-z][a-z\d+.-]*:\/\/(?:[^/\\@]+@)?(?:www\.)?github\.com[:/]|[^/\\:@\s]+@github\.com:)([^/]+)\/([^/]+)(?:\/(tree|blob)\/(.+))?$/i);
+  const bare = explicit ? null : trimmed.match(/^github\.com\/([^/]+)\/([^/]+)(?:\/(tree|blob)\/(.+))?$/i);
+  const match = explicit ?? bare;
+  if (!match) return null;
+  return {
+    explicit: explicit !== null,
+    owner: match[1],
+    repo: match[2].replace(/\.git$/, ""),
+    kind: match[3] === "blob" ? "blob" : match[3] === "tree" ? "tree" : null,
+    rawRefpath: match[4] ?? null,
+  };
+}
+
 // Turns "rest@name" into its two parts; "@" is a ref when the remote has that branch, tag or
 // commit, and otherwise a skill name, which the Git stage decides once it can list the refs.
 function splitAt(value: string): { base: string; at?: string } {

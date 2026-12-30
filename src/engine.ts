@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchGrokFolder, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -135,7 +135,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentKind, AgentRecord, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
+import type { AgentId, AgentKind, AgentRecord, AntigravityHookFileRejection, ApplyReport, AskPerson, Clash, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord, UnreadPackFile } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -1374,8 +1374,12 @@ export function openEngine(options: EngineOptions) {
       const parsed = parseSource(source);
       assertOn(`link-source:${parsed.local === null ? "github" : "folder"}`, "Links from this kind of source");
       checkImportSlot(options.home, parsed.id, reservedRoots, "locked");
-      const { source: chosen, ignoredLinkPart } = sourceWithVersion(options.home, source);
-      const pack = addPackAtomic(options.home, chosen, skillFolders);
+      // Once classified as remote, stripping an ignored # fragment must not re-match a local folder of the bare name.
+      const sourceOptions = parsed.local === null ? { remoteOnly: true } : undefined;
+      const { source: chosen, ignoredLinkPart } = sourceOptions
+        ? sourceWithVersion(options.home, source, sourceOptions)
+        : { source, ignoredLinkPart: undefined };
+      const pack = addPackAtomic(options.home, chosen, skillFolders, sourceOptions);
       return ignoredLinkPart === undefined ? pack : { ...pack, ignoredLinkPart };
     },
     stageMix(name: string, profiles: string[]) {
@@ -3304,8 +3308,12 @@ export function openEngine(options: EngineOptions) {
     fingerprint() {
       return fingerprint(registry().homes.skillRoots);
     },
-    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }, unopened?: DiscoverOptions["unopened"]): HookRecord[] {
-      const all = scanHooks(options.homes, options.home, { unopened });
+    hooks(
+      filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string },
+      unopened?: DiscoverOptions["unopened"],
+      rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
+    ): HookRecord[] {
+      const all = scanHooks(options.homes, options.home, { unopened, rejectedAntigravityFile });
       if (!filters) return all.map(publicHookRecord);
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
@@ -4563,7 +4571,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
     // could stay on record after a refusal that nothing about the part caused.
     loadSwitches(options.home);
     const changed = new Set<string>();
-    const lostFromGrok = watchGrokFolder(options.home, options);
+    const lostMeanwhile = watchAgentFolders(options.home, options);
     saveApprovals(options.home, approvals);
     try {
       if (holds) return apply(options.home, options, { approvals, plugins: { changed } });
@@ -4574,7 +4582,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       const leftOut: string[] = [];
       let outOfReach: string[] = [];
       try {
-        const { folders, copies } = lostFromGrok();
+        const { folders, copies } = lostMeanwhile();
         outOfReach = copies.map((copy) => `the copy at ${copy}, which Packdeck could not reach`);
         // An agent's folder that closed during the write would stop this too, and leave the part in the other agents' plugins.
         leavingOut([...foldersToLeaveOut(options.home, options.homes), ...folders], () => {

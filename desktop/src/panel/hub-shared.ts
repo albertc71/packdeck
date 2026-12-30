@@ -107,6 +107,7 @@ export function hookStatusLabel(hook: HookRecord): string {
   const onCount = toggleable.filter((s) => s.status === "on").length
   if (toggleable.length > 1 && onCount > 0 && onCount < toggleable.length) return `${onCount}/${toggleable.length} on`
   if (hookIsOn(hook)) return "On"
+  if (hook.states.some((s) => s.status === "not-loaded")) return "Not loaded"
   if (hook.states.some((s) => s.status === "off-external")) return "External off"
   if (hook.states.some((s) => s.status === "read-only")) return "Read-only"
   return "Off"
@@ -148,6 +149,7 @@ export function entityStateLabel(status: string): string {
     case "changed": return "Changed (re-approve)"
     case "refused": return "Refused"
     case "still-active": return "Still active"
+    case "not-loaded": return "Not loaded"
     default: return "Read-only"
   }
 }

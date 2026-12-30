@@ -19,6 +19,7 @@ import {
   TriangleAlertIcon,
   WebhookIcon,
 } from "@/components/icons"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -78,6 +79,7 @@ export function Skills() {
   const deferred = React.useDeferredValue(search)
   const busy = state.busy
   const hubTab = state.hubTab
+  const rejection = state.data?.rejectedAntigravityHookFile
   const all = hubTab !== "skills" || state.skillsMode === "all"
   const totalSkills = React.useMemo(() => packs.reduce((n, p) => n + p.skills.length, 0), [packs])
   const anyPackOn = React.useMemo(() => packs.some((p) => packSwitchState(p, installed, enabled).onCount > 0), [packs, installed, enabled])
@@ -159,6 +161,18 @@ export function Skills() {
       <ClosedAgentFolders />
       {hubTab === "skills" ? <UnreadNotices /> : null}
       <UnreadPackNotices tab={hubTab} />
+      {hubTab === "hooks" && rejection ? (
+        <div className="mx-[18px] mt-2.5 shrink-0">
+          <Alert variant="warning">
+            <HarnessIcon harness="antigravity" className="size-4" />
+            <AlertTitle>Antigravity did not load any hooks from this file</AlertTitle>
+            <AlertDescription className="text-xs [overflow-wrap:anywhere]">
+              <code>{rejection.file}</code>
+              <div>{rejection.reason}. Fix the file, then select Refresh.</div>
+            </AlertDescription>
+          </Alert>
+        </div>
+      ) : null}
       {emptySkills ? (
         <Empty className="m-auto max-w-[380px] flex-none">
           <EmptyHeader>

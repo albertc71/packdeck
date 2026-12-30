@@ -1308,9 +1308,11 @@ for (const event of antigravitySupported) test(`bounded check: a hook in Antigra
   assert.deepEqual([...written.keys()].sort(), wordsOf(known));
   const onTools = event === "PreToolUse" || event === "PostToolUse";
   assert.deepEqual([...new Set([...written.values()].map(({ bare }) => bare === true))], [!onTools]);
-  const settingsWith = (formOf: (matcher: string, index: number) => Form) => JSON.stringify({ hooks: { [event]: matchers.map((own, index) => {
+  const settingsWith = (formOf: (matcher: string, index: number) => Form, grouped = onTools) => JSON.stringify({ hooks: { [event]: matchers.map((own, index) => {
     const { matcher, bare } = formOf(own, index), hook = { type: "command", command: `echo hook${index}` };
-    return bare ? hook : { ...(matcher ? { matcher } : {}), hooks: [hook] };
+    if (bare) return hook;
+    const match = matcher ? { matcher } : {};
+    return grouped ? { ...match, hooks: [hook] } : { ...match, ...hook };
   }) } });
   const layouts: [string, (matcher: string, index: number) => Form, string[]][] = [
     ["as Packdeck writes Antigravity's hooks", (_, index) => written.get(`hook${index}`) ?? { bare: !onTools }, wordsOf(known)],
@@ -1345,7 +1347,7 @@ for (const event of antigravitySupported) test(`bounded check: a hook in Antigra
   assert.equal(checked, 2 * 3 * (3 + 10 + 45));
   // Packdeck writes Claude Code and Grok Build a pack's matcher on every event, so there only a hook for every tool matches.
   fs.rmSync(path.join(homes.gemini, "hooks.json"));
-  write(path.join(homes.claude, "settings.json"), settingsWith(() => ({})));
+  write(path.join(homes.claude, "settings.json"), settingsWith(() => ({}), true));
   assert.deepEqual(marks("library"), matchers.map((matcher, index) => `hook${index} ${everyTool(matcher) ? "active-duplicate claude grok" : "unique"}`).sort(), `${event} in Claude Code's settings`);
 });
 
@@ -1656,7 +1658,10 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
     }
     const entries: Record<string, unknown[]> = {};
     for (const { event, agyEvent = event, agyMatcher } of events) {
-      (entries[agyEvent] ??= []).push({ ...(agyMatcher ? { matcher: agyMatcher } : {}), hooks: [{ type: "command", command: `echo evt-${event}` }] });
+      const handler = { type: "command", command: `echo evt-${event}` };
+      const match = agyMatcher ? { matcher: agyMatcher } : {};
+      const flat = layout === "standard" && /^(SessionStart|Stop|PreInvocation|PostInvocation)$/.test(agyEvent);
+      (entries[agyEvent] ??= []).push(flat ? { ...match, ...handler } : { ...match, hooks: [handler] });
     }
     write(layout === "standard" ? agyHooksFile : agyDirFile, JSON.stringify({ hooks: entries }, null, 2));
   };
@@ -1832,7 +1837,9 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
   const settingsFile = path.join(homes.gemini, "hooks.json");
   const copyOf = (slug: string) => path.join(homes.gemini, "plugins", slug);
   const hook = { type: "command", command: "echo by-hand" };
-  const entry = (event: string) => (/^(?:Pre|Post)ToolUse$/.test(event) ? { matcher: "run_command", hooks: [hook] } : hook);
+  const entry = (event: string, matcher = "run_command") => /^(?:Pre|Post)ToolUse$/.test(event)
+    ? { ...(matcher ? { matcher } : {}), hooks: [hook] }
+    : hook;
   const groups = (event: string, ...names: string[]) => Object.fromEntries(names.map((name) => [name, { [event]: [entry(event)] }]));
   const settings = (declaration: unknown) => write(settingsFile, JSON.stringify(declaration));
   const copy = (slug: string, declaration: unknown, manifest: Record<string, unknown> = {}) => {
@@ -1859,7 +1866,7 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
     "two 1.0.0 copies in Antigravity's own form": { runs: own, place: (event) => twoCopies(groups(event, "added"), schemaOf("1.0.0", "plugin")) },
     "two copies with 1.1.0 hooks and no format in plugin.json": { runs: [], place: (event) => twoCopies({ ...schemaOf("1.1.0", "hooks"), ...portableHooks(event) }, {}) },
     "two Agent Plugins copies whose hooks map says enabled is false": { runs: portable, place: (event) => twoCopies({ ...schemaOf("1.1.0", "hooks"), hooks: { enabled: false, ...portableHooks(event).hooks } }, schemaOf("1.1.0", "plugin")) },
-    "settings and an Agent Plugins copy": { runs: own.filter((event) => portable.includes(event)), besideSettings: true, place: (event) => { settings({ hooks: { [event]: [{ hooks: [hook] }] } }); portableCopy("pd-work", event); } },
+    "settings and an Agent Plugins copy": { runs: own.filter((event) => portable.includes(event)), besideSettings: true, place: (event) => { settings({ hooks: { [event]: [entry(event, "")] } }); portableCopy("pd-work", event); } },
   };
   const placeOnly = (name: string, event: string) => {
     fs.rmSync(settingsFile, { force: true });
@@ -2106,6 +2113,236 @@ test("bounded check: the Codex plugin leaves out a pack's hook exactly when Code
     const { status, harnesses } = packs.find(({ command }) => command!.endsWith(` ${word}`))!.duplicateStatus;
     assert.deepEqual([inPlugin.includes(` ${word}`), status, harnesses], spelling === event ? [false, "inactive-duplicate", ["codex"]] : [true, "unique", undefined], JSON.stringify(spelling));
   }
+});
+
+// Intent: a flat hook entry written straight under an event in Codex's hooks.json (without a surrounding { hooks: [...] }
+// group) is ignored by Codex 0.180.0 (app-server hooks/list lists 0 hooks for it on all 14 events, and only the grouped
+// entry when mixed with a grouped entry). Packdeck counted flat entries as active duplicates and left approved pack hooks
+// out of the Codex plugin beside them.
+// Rule: Packdeck counts two hooks in Codex's hooks.json as running twice in Codex exactly when both stand inside groups
+// with their own hooks list on an event name Codex takes as written. Other agents keep their flat-entry marks.
+test("bounded check: dedupe and the Hooks list count two hooks in Codex's hooks.json as running twice only when both stand inside groups on a Codex event, and other agents keep flat marks (14 events, 7 layouts, 3 edge shapes, 2 other-agent files)", (t) => {
+  const { homes, panel, list } = open(t);
+  const events = [...codexSupported];
+  assert.equal(events.length, 14);
+  const codex = path.join(homes.codex, "hooks.json");
+  const claude = path.join(homes.claude, "settings.json");
+  const shared = path.join(homes.agents, "hooks.json");
+  const flat = (command: string, extra: Record<string, unknown> = {}) => ({ type: "command", command, ...extra });
+  const grouped = (command: string, matcher?: string) => ({ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] });
+
+  const layouts: Array<{ name: string; entries: (command: string) => unknown[]; twice: boolean }> = [
+    { name: "two flat", entries: (cmd) => [flat(cmd), flat(cmd)], twice: false },
+    { name: "two flat with matcher", entries: (cmd) => [flat(cmd, { matcher: "Bash" }), flat(cmd, { matcher: "Bash" })], twice: false },
+    { name: "two flat without type", entries: (cmd) => [{ command: cmd }, { command: cmd }], twice: false },
+    { name: "flat then grouped", entries: (cmd) => [flat(cmd), grouped(cmd)], twice: false },
+    { name: "grouped then flat", entries: (cmd) => [grouped(cmd), flat(cmd)], twice: false },
+    { name: "two grouped plus flat", entries: (cmd) => [grouped(cmd), flat(cmd), grouped(cmd)], twice: true },
+    { name: "two grouped", entries: (cmd) => [grouped(cmd), grouped(cmd)], twice: true },
+  ];
+
+  let checked = 0;
+  for (const layout of layouts) {
+    const hooksObj = Object.fromEntries(events.map((event, idx) => [event, layout.entries(`echo flat-${idx}.`)]));
+    write(codex, JSON.stringify({ hooks: hooksObj }));
+    const dedupeDups = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook");
+    assert.deepEqual(
+      dedupeDups.map(({ harness, name }) => `${harness}:${name.slice(name.indexOf("echo "))}`).sort(),
+      layout.twice ? events.map((_, idx) => `codex:echo flat-${idx}.`).sort() : [],
+      `dedupe: ${layout.name}`,
+    );
+    const rows = list("installed");
+    for (const [idx, event] of events.entries()) {
+      const cmd = `echo flat-${idx}.`;
+      const mine = rows.filter((row) => row.rawEvent === event && row.command === cmd);
+      const flatRows = mine.filter((row) => row.flatEntry);
+      const groupedRows = mine.filter((row) => !row.flatEntry);
+      for (const row of flatRows) {
+        assert.deepEqual([row.duplicateStatus.status, row.duplicateStatus.harnesses], ["unique", undefined], `flat row: ${layout.name} ${event}`);
+      }
+      for (const row of groupedRows) {
+        if (!layout.twice) {
+          assert.deepEqual([row.duplicateStatus.status, row.duplicateStatus.harnesses], ["unique", undefined], `grouped row: ${layout.name} ${event}`);
+        } else {
+          assert.deepEqual([row.duplicateStatus.status, row.duplicateStatus.harnesses], ["active-duplicate", ["codex"]], `grouped row: ${layout.name} ${event}`);
+          for (const flatRow of flatRows) {
+            assert.ok(!row.duplicateStatus.hookIds?.includes(flatRow.id), `grouped hookIds must exclude flat row: ${layout.name} ${event}`);
+          }
+        }
+      }
+      checked++;
+    }
+  }
+  assert.equal(checked, 14 * 7);
+
+  // Codex 0.180.0 ignores a command beside a hooks array, and refuses the whole file when hooks is null, loading nothing from it.
+  write(codex, JSON.stringify({
+    hooks: {
+      PreToolUse: [
+        { command: "echo empty-arr", hooks: [] },
+        { command: "echo empty-arr", hooks: [] },
+        { command: "echo extra-group", hooks: [{ type: "command", command: "echo inner-only" }] },
+        { command: "echo extra-group", hooks: [{ type: "command", command: "echo inner-only" }] },
+      ],
+    },
+  }));
+  const edgeDups = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook");
+  assert.deepEqual(edgeDups.map(({ harness, name }) => `${harness}:${name.slice(name.indexOf("echo "))}`), ["codex:echo inner-only"]);
+  const edgeRows = list("installed");
+  assert.deepEqual(
+    edgeRows.filter(({ duplicateStatus }) => duplicateStatus.status !== "unique").map(({ command, duplicateStatus: { harnesses } }) => `${command}:${harnesses}`),
+    ["echo inner-only:codex", "echo inner-only:codex"],
+  );
+
+  // Kept in a file of its own with no groups: Codex refuses any hooks.json containing hooks: null as a whole.
+  write(codex, JSON.stringify({
+    hooks: {
+      PreToolUse: [
+        { command: "echo null-hooks", hooks: null },
+        { command: "echo null-hooks", hooks: null },
+      ],
+    },
+  }));
+  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook"), [], "dedupe: hooks: null file alone");
+  assert.deepEqual(list("installed").map(({ duplicateStatus: { status } }) => status), ["unique", "unique"], "Hooks list: hooks: null file alone");
+  fs.rmSync(codex);
+
+  write(claude, JSON.stringify({ hooks: { PreToolUse: [flat("echo claude-flat"), flat("echo claude-flat")] } }));
+  assert.deepEqual(
+    panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness }) => harness).sort(),
+    ["claude", "grok"],
+    "Claude Code and Grok Build keep flat marks in ~/.claude/settings.json",
+  );
+  assert.deepEqual(
+    list("installed").map(({ duplicateStatus: { status, harnesses } }) => [status, harnesses]),
+    [["active-duplicate", ["claude", "grok"]], ["active-duplicate", ["claude", "grok"]]],
+    "Hooks list keeps flat marks for Claude Code and Grok Build",
+  );
+  fs.rmSync(claude);
+
+  write(shared, JSON.stringify({ hooks: { PreToolUse: [flat("echo shared-flat"), flat("echo shared-flat")] } }));
+  const sharedMarks = list("installed").map(({ duplicateStatus: { harnesses = [] } }) => [harnesses.includes("claude"), harnesses.includes("codex")]);
+  assert.deepEqual(sharedMarks, [[true, false], [true, false]], "~/.agents/hooks.json flat entries: Claude Code kept, Codex dropped");
+});
+
+// Intent: an approved pack hook beside a flat entry in Codex's hooks.json must still reach the generated Codex plugin
+// (neither omitted nor put on standby), and neither hook should be marked as a duplicate for Codex.
+// Rule: a profile's Codex plugin leaves out an approved pack hook (and the Hooks list marks it for Codex) exactly when
+// Codex's hooks.json holds the same hook inside a group with its own hooks list on a Codex event.
+test("bounded check: the Codex plugin leaves out a pack's hook only when Codex's hooks.json holds it inside a group, and keeps it plainly beside a flat entry (14 events, 5 shapes plus separate null-hooks file, after-switch, direct script, and Claude Code control)", (t) => {
+  const events = [...codexSupported];
+  assert.equal(events.length, 14);
+  const shapes: Array<{ name: string; matcher?: string; entries: (command: string) => unknown[]; omitted: boolean }> = [
+    { name: "flat", entries: (command) => [{ type: "command", command }], omitted: false },
+    { name: "flat with matcher", matcher: "Bash", entries: (command) => [{ matcher: "Bash", type: "command", command }], omitted: false },
+    { name: "flat without type", entries: (command) => [{ command }], omitted: false },
+    { name: "grouped", entries: (command) => [{ hooks: [{ type: "command", command }] }], omitted: true },
+    { name: "flat plus grouped", entries: (command) => [{ type: "command", command }, { hooks: [{ type: "command", command }] }], omitted: true },
+  ];
+
+  const { homes, plugin, add, allowAll, profileOn, list, reported } = open(t);
+  const items = events.flatMap((event, ei) => shapes.map((shape, si) => ({
+    event,
+    shape,
+    word: `shape-${ei}-${si}.`,
+    command: `echo shape-${ei}-${si}.`,
+  })));
+  assert.equal(items.length, 14 * 5);
+
+  const codexHooksObj: Record<string, unknown[]> = {};
+  for (const { event, shape, command } of items) {
+    (codexHooksObj[event] ??= []).push(...shape.entries(command));
+  }
+  write(path.join(homes.codex, "hooks.json"), JSON.stringify({ hooks: codexHooksObj }));
+  add("guard", items.map(({ event, shape, command }) => ({ event, ...(shape.matcher ? { matcher: shape.matcher } : {}), command })));
+  allowAll();
+  profileOn();
+
+  const inCodexPlugin = fs.readFileSync(path.join(plugin, "hooks", "codex-hooks.json"), "utf8");
+  const packs = list("library");
+  const installed = list("installed");
+  for (const { event, shape, word, command } of items) {
+    const packHook = packs.find((row) => row.command!.endsWith(` ${word}`))!;
+    const matchingInstalled = installed.filter((row) => row.rawEvent === event && row.command === command);
+    const flatIds = matchingInstalled.filter((row) => row.flatEntry).map((row) => row.id);
+    const groupedIds = matchingInstalled.filter((row) => !row.flatEntry).map((row) => row.id);
+    assert.deepEqual(
+      [inCodexPlugin.includes(` ${word}`), packHook.duplicateStatus.status, packHook.duplicateStatus.harnesses],
+      shape.omitted ? [false, "inactive-duplicate", ["codex"]] : [true, "unique", undefined],
+      `${event} ${shape.name}`,
+    );
+    if (shape.omitted) {
+      assert.deepEqual(packHook.duplicateStatus.hookIds, groupedIds, `hookIds must name only grouped settings hooks: ${event} ${shape.name}`);
+      for (const id of flatIds) assert.ok(!packHook.duplicateStatus.hookIds?.includes(id), `hookIds must exclude flat hook: ${event} ${shape.name}`);
+    }
+    for (const row of matchingInstalled) {
+      assert.deepEqual([row.duplicateStatus.status, row.duplicateStatus.harnesses], ["unique", undefined], `installed row: ${event} ${shape.name}`);
+    }
+  }
+  assert.deepEqual(reported(), [], "no active duplicates when profile switched on beside flat and grouped Codex hooks");
+
+  // Kept in a hooks.json of its own with no groups: Codex refuses any file containing hooks: null as a whole.
+  const nullHome = open(t);
+  write(path.join(nullHome.homes.codex, "hooks.json"), JSON.stringify({
+    hooks: Object.fromEntries(events.map((event, idx) => [event, [{ type: "command", command: `echo null-${idx}.`, hooks: null }]])),
+  }));
+  nullHome.add("guard", events.map((event, idx) => ({ event, command: `echo null-${idx}.` })));
+  nullHome.allowAll();
+  nullHome.profileOn();
+  const nullPlugin = fs.readFileSync(path.join(nullHome.plugin, "hooks", "codex-hooks.json"), "utf8");
+  for (const [idx, event] of events.entries()) {
+    assert.ok(nullPlugin.includes(` null-${idx}.`), `pack hook reaches codex-hooks.json beside hooks: null (${event})`);
+  }
+  assert.deepEqual(nullHome.reported(), [], "no active duplicates beside hooks: null file");
+  assert.deepEqual(
+    [...new Set([...nullHome.list("library"), ...nullHome.list("installed")].map((row) => row.duplicateStatus.status))],
+    ["unique"],
+    "Hooks list stays unique beside hooks: null file",
+  );
+
+  const afterHome = open(t);
+  afterHome.add("guard", [{ event: "PreToolUse", command: "echo after-flat" }]);
+  afterHome.allowAll();
+  afterHome.profileOn();
+  assert.equal(afterHome.held("codex", "after-flat"), 1);
+  write(path.join(afterHome.homes.codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ type: "command", command: "echo after-flat" }] } }));
+  assert.deepEqual(afterHome.reported(), [], "dedupe stays clean when flat entry is added after profile switch-on");
+  assert.deepEqual(
+    [...afterHome.list("library"), ...afterHome.list("installed")].map((row) => row.duplicateStatus.status),
+    ["unique", "unique"],
+    "Hooks list stays unique when flat entry is added after profile switch-on",
+  );
+
+  if (process.platform !== "win32") {
+    const directHome = open(t);
+    const script = "#!/usr/bin/env sh\nexit 0\n";
+    const ownScript = path.join(directHome.home, "check.sh");
+    write(ownScript, script);
+    write(path.join(directHome.homes.codex, "hooks.json"), JSON.stringify({
+      hooks: { PreToolUse: [{ type: "command", command: `"${ownScript}" --strict` }] },
+    }));
+    directHome.add("guard", [{ event: "PreToolUse", command: `"${ROOT}/check.sh" --strict` }], { "check.sh": script });
+    directHome.allowAll();
+    directHome.profileOn();
+    const codexText = fs.readFileSync(path.join(directHome.plugin, "hooks", "codex-hooks.json"), "utf8");
+    assert.ok(codexText.includes("check.sh"), "pack script hook reaches codex-hooks.json beside flat direct start");
+    assert.ok(!codexText.includes("command -v"), "pack script hook runs plainly (not standby) beside flat direct start");
+    assert.deepEqual(directHome.reported(), [], "no duplicate beside flat direct start");
+    assert.deepEqual(
+      [...directHome.list("library"), ...directHome.list("installed")].map((row) => row.duplicateStatus.status),
+      ["unique", "unique"],
+      "Hooks list stays unique beside flat direct start",
+    );
+  }
+
+  const claudeHome = open(t);
+  write(path.join(claudeHome.homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: [{ type: "command", command: "echo claude-ctrl" }] } }));
+  claudeHome.add("guard", [{ event: "PreToolUse", command: "echo claude-ctrl" }]);
+  claudeHome.allowAll();
+  claudeHome.profileOn();
+  assert.deepEqual([claudeHome.held("claude", "claude-ctrl"), claudeHome.held("codex", "claude-ctrl"), claudeHome.held("grok", "claude-ctrl")], [0, 1, 0], "flat entry in ~/.claude/settings.json still omits pack hook for Claude Code and Grok Build");
+  assert.deepEqual(claudeHome.list("library")[0].duplicateStatus.harnesses, ["claude", "grok"]);
+  assert.equal(claudeHome.list("library")[0].duplicateStatus.status, "inactive-duplicate");
 });
 
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {

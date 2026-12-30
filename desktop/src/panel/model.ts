@@ -7,7 +7,7 @@ import type { DedupeReport } from "../../../src/dedupe"
 import type { HealthReport } from "../../../src/health"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
 import type { TerminalTestTarget } from "../../../src/terminal-command"
-import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, KeptByPlugin, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, UnopenedFolder, UnreadPackFile } from "../../../src/types"
+import type { AgentRecord, AntigravityHookFileRejection, DuplicateStatus, GrokDedupeMode, HookRecord, KeptByPlugin, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, UnopenedFolder, UnreadPackFile } from "../../../src/types"
 import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES, oldAgentNames } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
@@ -107,6 +107,7 @@ export type Snapshot = {
   unreadPackFiles?: UnreadPackFile[]
   settingsError?: string
   hooks?: HookRecord[]
+  rejectedAntigravityHookFile?: AntigravityHookFileRejection
   subagents?: AgentRecord[]
   mcpServers?: McpSourceRead["mcp"][]
   partSummaries?: PartItem[]

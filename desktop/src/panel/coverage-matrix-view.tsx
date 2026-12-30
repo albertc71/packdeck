@@ -66,6 +66,7 @@ const CELL_STYLES: Record<Exclude<MatrixCellState, "not-applicable">, string> = 
   "needs-approval": "border-warning-border bg-warning-soft text-warning-foreground",
   refused: "border-destructive/40 bg-destructive/10 text-destructive-foreground",
   enforced: "border-brand-border bg-brand-soft text-brand-foreground",
+  "not-loaded": "border-warning-border bg-warning-soft text-warning-foreground",
   "read-only": "border-border bg-muted/60 text-muted-foreground",
 }
 
@@ -94,6 +95,7 @@ const STATUS_OPTIONS: Array<[MatrixStatusFilter, string]> = [
   ["needs-approval", "Needs approval"],
   ["refused", "Refused"],
   ["enforced", "Enforced"],
+  ["not-loaded", "Not loaded"],
   ["read-only", "Read-only"],
 ]
 
@@ -106,7 +108,7 @@ function defaultKindForTab(hubTab: HubTab): MatrixKindFilter {
 }
 
 function CellGlyph({ state }: { state: Exclude<MatrixCellState, "not-applicable"> }) {
-  if (state === "drifted" || state === "shadowed" || state === "off-external" || state === "quarantined" || state === "on-elsewhere") {
+  if (state === "drifted" || state === "shadowed" || state === "off-external" || state === "quarantined" || state === "on-elsewhere" || state === "not-loaded") {
     return <TriangleAlertIcon className="size-3 shrink-0" />
   }
   if (state === "needs-approval") return <ShieldAlertIcon className="size-3 shrink-0" />

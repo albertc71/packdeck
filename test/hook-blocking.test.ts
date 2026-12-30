@@ -1,13 +1,15 @@
 // The report: a Codex hook that exits 2 on Interrupt, PreModelRequest or SessionEnd was tested as blocking the action,
 // though Codex documents that no hook can block those events, so someone could trust a guard that never guards.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { parseHookVerdict, type HookDialect } from "../src/hook-runner.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { parseTomlHooks } from "../src/toml-edit.ts";
 import { fileOnlyEnv, stripAgentEnv } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -691,4 +693,311 @@ console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_eve
   packdeck("test", copilotId, "--save-case", "Deny Copilot permission", "--expect", "deny");
   const copilotVerifyPrev = JSON.parse(packdeck("test", copilotId, "--verify", "--json"));
   assert.equal(packdeck("test", copilotId, "--verify", "--run", "--preview-hash", copilotVerifyPrev.previewHash), "PASS  Deny Copilot permission: expected deny, observed deny\n");
+});
+
+// Rule (from the ask and published Claude Code and Codex hook docs, plus Codex's codex-rs/hooks/src/engine/discovery.rs
+// and command_runner.rs): a Claude Code command hook with async or asyncRewake set to true, or a Codex command hook with
+// async set to true, never counts as blocking its event, regardless of answer or failure policy; events no hook can block
+// keep their own sentence; cancelled tests carry no note; non-command hooks and other agents ignore these fields.
+test("bounded check: Claude Code and Codex background command hooks never block (every documented event of 6 agents in both spellings plus one unknown event, command/agent/http, non-default flag pairs, allow/deny/failure/cancelled answers, both failure policies)", (t) => {
+  const kinds = [
+    { label: "command" },
+    { label: "agent", prompt: true as const },
+    { label: "http", httpStatus: 200 },
+  ];
+  const flags = [
+    { async: true, asyncRewake: false },
+    { async: false, asyncRewake: true },
+    { async: true, asyncRewake: true },
+  ];
+  const answers: { how: string; run: Run }[] = [
+    { how: "allows", run: ran({}) },
+    { how: "exits 2", run: ran({ exitCode: 2, stderr: reason }) },
+    { how: "returns continue: false", run: prints({ continue: false }) },
+    { how: "prints broken JSON", run: ran({ stdout: '{"decision":}' }) },
+    { how: "exits 1", run: ran({ exitCode: 1, stderr: "crash" }) },
+    { how: "times out", run: ran({ exitCode: null, timedOut: true }) },
+    { how: "floods output", run: ran({ outputLimitExceeded: true }) },
+    { how: "is cancelled", run: ran({ exitCode: null, cancelled: true }) },
+  ];
+  let checked = 0;
+  for (const dialect of dialects) {
+    const { agent, unblockable } = pages[dialect];
+    const events = [...blockableEvents(dialect), ...otherEvents(dialect), "SomeFutureEvent"];
+    for (const event of events) {
+      const eventUnblockable = has(unblockable, event);
+      const spellings = [...new Set([event, event === "SomeFutureEvent" ? event : snakeCase(event)])];
+      for (const spelled of spellings) {
+        for (const kindSpec of kinds) {
+          for (const flag of flags) {
+            const isCommand = kindSpec.label === "command";
+            const background = isCommand && (
+              (dialect === "claude" && (flag.async || flag.asyncRewake))
+              || (dialect === "codex" && flag.async)
+            );
+            for (const { how, run } of answers) {
+              for (const failClosed of [false, true]) {
+                const outcome = {
+                  dialect,
+                  event: spelled,
+                  ...(kindSpec.prompt ? { prompt: true as const } : {}),
+                  ...(kindSpec.httpStatus !== undefined ? { httpStatus: kindSpec.httpStatus } : {}),
+                  ...(flag.async ? { async: true } : {}),
+                  ...(flag.asyncRewake ? { asyncRewake: true } : {}),
+                  ...run,
+                  failClosed,
+                };
+                const verdict = parseHookVerdict(outcome);
+                const context = `${agent} ${spelled} ${kindSpec.label} async=${flag.async} asyncRewake=${flag.asyncRewake} failClosed=${failClosed}: ${how}`;
+                if (run.cancelled) {
+                  assert.deepEqual([verdict.kind, verdict.blocksAction, verdict.blockNote], ["cancelled", false, undefined], context);
+                } else if (eventUnblockable) {
+                  assert.deepEqual([verdict.blocksAction, verdict.blockNote], [false, `A hook cannot block ${spelled} in ${agent}.`], context);
+                } else if (background) {
+                  const expectedNote = dialect === "claude" && flag.asyncRewake && run.exitCode === 2
+                    ? `A background command hook cannot block ${spelled} in ${agent}; exit code 2 still wakes Claude.`
+                    : `A background command hook cannot block ${spelled} in ${agent}.`;
+                  assert.deepEqual([verdict.blocksAction, verdict.blockNote], [false, expectedNote], context);
+                } else {
+                  const base = parseHookVerdict({
+                    dialect,
+                    event: spelled,
+                    ...(kindSpec.httpStatus !== undefined ? { httpStatus: kindSpec.httpStatus } : {}),
+                    ...run,
+                    failClosed,
+                  });
+                  assert.deepEqual(
+                    [verdict.kind, verdict.blocksAction, verdict.blockNote],
+                    [base.kind, base.blocksAction, base.blockNote],
+                    context,
+                  );
+                }
+                checked += 1;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  t.diagnostic(`${checked} cases`);
+});
+
+test("packdeck hooks test reports Claude Code and Codex background command hooks as non-blocking, preserves async on stash and TOML, and rejects stale previews", async (t) => {
+  const root = scratchFolder(t, "packdeck-bg-hooks-");
+  const homes = { ...defaultHomes(root), grokSystem: path.join(root, "etc-grok") };
+  const binDir = path.join(root, "bin");
+  for (const dir of [homes.claude, homes.codex, homes.grok, homes.grokSystem, binDir]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const { port } = server.address() as { port: number };
+
+  const script = (name: string, src: string) => {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, src);
+    return `"${process.execPath}" "${file}"`;
+  };
+  const freeze = script("freeze.mjs", `process.stderr.write(${JSON.stringify(reason)});\nprocess.exit(2);\n`);
+  const allow = script("allow.mjs", "process.exit(0);\n");
+  const crash = script("crash.mjs", 'process.stderr.write("crash");\nprocess.exit(1);\n');
+  const jsonDeny = script("json-deny.mjs", `console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: ${JSON.stringify(reason)} } }));\n`);
+
+  const claudeSettings = path.join(homes.claude, "settings.json");
+  fs.writeFileSync(claudeSettings, JSON.stringify({
+    hooks: {
+      PreToolUse: [{
+        matcher: "Bash",
+        hooks: [
+          { type: "command", command: freeze, async: true },
+          { type: "command", command: freeze, asyncRewake: true },
+          { type: "command", command: jsonDeny, asyncRewake: true },
+          { type: "command", command: allow, async: true },
+          { type: "command", command: crash, async: true, failClosed: true },
+          { type: "command", command: freeze },
+          { type: "http", url: `http://127.0.0.1:${port}/hook`, async: true },
+        ],
+      }],
+    },
+  }));
+  fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [{
+        matcher: "Bash",
+        hooks: [
+          { type: "command", command: freeze, async: true },
+          { type: "command", command: allow, async: true },
+          { type: "command", command: crash, async: true, failClosed: true },
+          { type: "command", command: freeze, asyncRewake: true },
+          { type: "command", command: freeze },
+        ],
+      }],
+      PostToolUse: [{
+        matcher: "Bash",
+        hooks: [
+          { type: "command", command: freeze, async: true },
+        ],
+      }],
+    },
+  }));
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), [
+    "[[hooks.PreToolUse]]",
+    'matcher = "Bash"',
+    "",
+    "[[hooks.PreToolUse.hooks]]",
+    'type = "command"',
+    `command = ${JSON.stringify(freeze)}`,
+    "async = true",
+    "",
+  ].join("\n"));
+
+  const tomlParsed = parseTomlHooks([
+    "[[hooks]]",
+    'event = "PreToolUse"',
+    'command = "a"',
+    "async = true",
+    "",
+    "[[hooks.PreToolUse]]",
+    'hooks = [{ type = "command", command = "b", async = true }, { type = "command", command = "c", async = false }, { type = "command", command = "d", async = "true" }]',
+    "",
+    "[[hooks.UserPromptSubmit]]",
+    'type = "command"',
+    'command = "e"',
+    "async = true",
+    "",
+    "[[hooks.Stop]]",
+    'matcher = ""',
+    "[[hooks.Stop.hooks]]",
+    'type = "command"',
+    'command = "f"',
+    "async = true",
+    "",
+    "[hooks]",
+    'Notification = [{ matcher = "", hooks = [{ type = "command", command = "g", async = true }, { type = "command", command = "h", async = false }] }]',
+    "",
+  ].join("\n"));
+  assert.deepEqual(
+    tomlParsed.map((item) => [item.style, item.command, Boolean(item.async)]),
+    [
+      ["kimi-array-table", "a", true],
+      ["grok-event-table", "b", true],
+      ["grok-event-table", "c", false],
+      ["grok-event-table", "d", false],
+      ["grok-event-table", "e", true],
+      ["grok-event-table", "f", true],
+      ["grok-table-array", "g", true],
+      ["grok-table-array", "h", false],
+    ],
+  );
+
+  const env = { ...fileOnlyEnv(root), PACKDECK_GROK_SYSTEM_DIR: homes.grokSystem };
+  const cli = (...args: string[]) => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [path.resolve("src/bin.js"), "hooks", ...args], {
+      cwd: root,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    child.once("error", (err) => { clearTimeout(timer); reject(err); });
+    child.once("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+  });
+  const ok = async (...args: string[]) => {
+    const res = await cli(...args);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    return res.stdout;
+  };
+  const lines = (output: string) => output.split("\n").filter((line) => /^(Verdict|Blocking):/.test(line));
+  const run = async (id: string, ...args: string[]) => {
+    const preview = JSON.parse(await ok("test", id, ...args, "--json"));
+    return ok("test", id, ...args, "--run", "--preview-hash", preview.previewHash);
+  };
+
+  type ListedHook = { id: string; rootId: string; event: string; kind: string; command?: string; async?: boolean; asyncRewake?: boolean; failClosed?: boolean };
+  const installed: ListedHook[] = JSON.parse(await ok("list", "--json"));
+  const pick = (pred: (h: ListedHook) => boolean) => {
+    const hit = installed.find(pred);
+    assert.ok(hit, "expected hook in list");
+    return hit;
+  };
+
+  const claudeAsync = pick((h) => h.rootId === "claude" && h.event === "PreToolUse" && Boolean(h.async) && !h.asyncRewake && h.kind === "command" && Boolean(h.command?.includes("freeze.mjs")));
+  const claudeRewake = pick((h) => h.rootId === "claude" && h.event === "PreToolUse" && Boolean(h.asyncRewake) && Boolean(h.command?.includes("freeze.mjs")));
+  const claudeRewakeJson = pick((h) => h.rootId === "claude" && h.event === "PreToolUse" && Boolean(h.asyncRewake) && Boolean(h.command?.includes("json-deny.mjs")));
+  const claudeAllow = pick((h) => h.rootId === "claude" && h.event === "PreToolUse" && Boolean(h.async) && Boolean(h.command?.includes("allow.mjs")));
+  const claudeCrash = pick((h) => h.rootId === "claude" && h.event === "PreToolUse" && Boolean(h.async) && Boolean(h.failClosed) && Boolean(h.command?.includes("crash.mjs")));
+  const claudeSync = pick((h) => h.rootId === "claude" && h.event === "PreToolUse" && !h.async && !h.asyncRewake && h.kind === "command" && Boolean(h.command?.includes("freeze.mjs")));
+  const claudeHttp = pick((h) => h.rootId === "claude" && h.kind === "http");
+
+  assert.deepEqual(lines(await run(claudeAsync.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
+  assert.deepEqual(lines(await run(claudeRewake.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code; exit code 2 still wakes Claude."]);
+  assert.deepEqual(lines(await run(claudeRewakeJson.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
+  assert.deepEqual(lines(await run(claudeAllow.id)), ["Verdict:  allow", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
+  assert.deepEqual(lines(await run(claudeCrash.id)), ["Verdict:  fail-closed (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
+  assert.deepEqual(lines(await run(claudeSync.id)), ["Verdict:  deny (blocks action)"]);
+  assert.deepEqual(lines(await run(claudeHttp.id, "--allow-http")), ["Verdict:  deny (blocks action)"]);
+
+  const codexAsync = pick((h) => h.rootId === "codex" && h.event === "PreToolUse" && Boolean(h.async) && Boolean(h.command?.includes("freeze.mjs")));
+  const codexAllow = pick((h) => h.rootId === "codex" && h.event === "PreToolUse" && Boolean(h.async) && Boolean(h.command?.includes("allow.mjs")));
+  const codexCrash = pick((h) => h.rootId === "codex" && h.event === "PreToolUse" && Boolean(h.async) && Boolean(h.failClosed) && Boolean(h.command?.includes("crash.mjs")));
+  const codexRewakeOnly = pick((h) => h.rootId === "codex" && h.event === "PreToolUse" && !h.async && Boolean(h.asyncRewake));
+  const codexSync = pick((h) => h.rootId === "codex" && h.event === "PreToolUse" && !h.async && !h.asyncRewake && Boolean(h.command?.includes("freeze.mjs")));
+  const codexPostAsync = pick((h) => h.rootId === "codex" && h.event === "PostToolUse" && Boolean(h.async));
+
+  assert.deepEqual(lines(await run(codexAsync.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
+  assert.deepEqual(lines(await run(codexAllow.id)), ["Verdict:  allow", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
+  assert.deepEqual(lines(await run(codexCrash.id)), ["Verdict:  fail-closed (does not block)", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
+  assert.deepEqual(lines(await run(codexRewakeOnly.id)), ["Verdict:  deny (blocks action)"]);
+  assert.deepEqual(lines(await run(codexSync.id)), ["Verdict:  deny (blocks action)"]);
+  assert.deepEqual(lines(await run(codexPostAsync.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PostToolUse in Codex."]);
+
+  await ok("test", codexAsync.id, "--save-case", "Freeze async", "--expect", "deny");
+  const verifyPreview = JSON.parse(await ok("test", codexAsync.id, "--verify", "--json"));
+  assert.equal(await ok("test", codexAsync.id, "--verify", "--run", "--preview-hash", verifyPreview.previewHash), [
+    "PASS  Freeze async: expected deny, observed deny",
+    "      A background command hook cannot block PreToolUse in Codex.",
+    "",
+  ].join("\n"));
+
+  const grokToml = pick((h) => h.rootId === "grok" && Boolean(h.async));
+  assert.deepEqual(lines(await run(grokToml.id, "--dialect", "codex")), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
+  assert.deepEqual(lines(await run(grokToml.id, "--dialect", "claude")), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
+
+  // Stashing a background hook preserves its async/asyncRewake flag across rescans.
+  const engine = openEngine({
+    home: homes.packdeck,
+    homes,
+    crewEnv: { ...stripAgentEnv(), HOME: root, USERPROFILE: root },
+    allowRoots: entityAllowRoots(homes),
+    registerWithCli: false,
+  });
+  engine.toggleHook(claudeRewake.id, false, "claude");
+  const stashed = engine.hooks({ harness: "claude" }).find((h) => h.stashed && h.command?.includes("freeze.mjs"));
+  assert.ok(stashed?.asyncRewake, "stashed hook keeps asyncRewake");
+  const stashedPreview = engine.previewHookTest(stashed.id);
+  const stashedRes = await engine.runHookTest(stashed.id, { confirmed: true, previewHash: stashedPreview.previewHash });
+  assert.deepEqual(
+    [stashedRes.verdict.kind, stashedRes.verdict.blocksAction, stashedRes.verdict.blockNote],
+    ["deny", false, "A background command hook cannot block PreToolUse in Claude Code; exit code 2 still wakes Claude."],
+  );
+
+  // Removing async invalidates a previewHash created while async was true.
+  const beforeHash = JSON.parse(await ok("test", claudeAsync.id, "--json")).previewHash;
+  const doc = JSON.parse(fs.readFileSync(claudeSettings, "utf8"));
+  delete doc.hooks.PreToolUse[0].hooks[0].async;
+  fs.writeFileSync(claudeSettings, JSON.stringify(doc, null, 2));
+  const staleRun = await cli("test", claudeAsync.id, "--run", "--preview-hash", beforeHash);
+  assert.notEqual(staleRun.status, 0);
+  assert.match(staleRun.stderr, /preview changed/i);
 });

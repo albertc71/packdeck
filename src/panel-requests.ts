@@ -17,7 +17,7 @@ import { createSharedReads } from "./dedupe.ts";
 import { isExactExcludeMatch } from "./harness-state.ts";
 import { skillLinkName } from "./paths.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
-import type { HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from "./types.ts";
+import type { AntigravityHookFileRejection, HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
 
@@ -441,7 +441,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     const installed = engine.installed(undefined, named({}), library);
     const snapshot = whileShowing(() => reads.during(() => collectingSettingsErrors(library, () => {
       const subagents = engine.agents(undefined, named({ subagentFolder: true }));
-      const hooks = engine.hooks(undefined, named({ hookFolder: true }));
+      let rejectedAntigravityHookFile: AntigravityHookFileRejection | undefined;
+      const hooks = engine.hooks(undefined, named({ hookFolder: true }), (issue) => { rejectedAntigravityHookFile = issue; });
       const commands = engine.commands(undefined, named({ commandFolder: true }));
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
@@ -488,6 +489,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         unopenedFolders: [...unopened.values()],
         unreadPackFiles,
         hooks,
+        ...(rejectedAntigravityHookFile ? { rejectedAntigravityHookFile } : {}),
         subagents,
         mcpServers: mcpServers.map((server) => ({ ...server, reach: mcpReach(server) })),
         partSummaries,

@@ -30,19 +30,38 @@ export function testRunnerEnv(base, home, cache, platform = process.platform) {
   return env;
 }
 
+// Node sorts the CLI's expanded paths again. Absolute names sort before test/…
+// from the project root, letting the long suites start while short ones can
+// still fill the other slots. Order is only a hint, never a discovery filter.
+// Keep the slowest suites and heavy alphabetical-tail files here so parallel
+// slots stay balanced locally and under round-robin --test-shard.
+export const EARLY_TEST_FILES = new Set([
+  "agent-removal-set-formal.test.ts",
+  "closed-folder-switches.test.ts",
+  "command-timeout.test.ts",
+  "fetch-any-link.test.ts",
+  "folder-closes-mid-set.test.ts",
+  "folder-closes-mid-switch.test.ts",
+  "gone-skill.test.ts",
+  "panel-interactions.test.ts",
+  "plugin-parts.test.ts",
+  "same-name-skill.test.ts",
+  "skill-switch-presence-formal.test.ts",
+  "staged-transactions.test.ts",
+  "unopened-folder.test.ts",
+  "unreadable-pack-settings.test.ts",
+  "unreadable-skill.test.ts",
+]);
+
 export function selectTestArgs(argv, dir = import.meta.dirname, cwd = process.cwd()) {
   const firstFlag = argv.findIndex((arg) => arg.startsWith("-"));
   const named = firstFlag === -1 ? argv : argv.slice(0, firstFlag);
   const flags = firstFlag === -1 ? [] : argv.slice(firstFlag);
   if (named.length > 0) return { flags, files: named };
-  // Node sorts the CLI's expanded paths again. Absolute names sort before test/…
-  // from the project root, letting the long suites start while short ones can
-  // still fill the other slots. Order is only a hint, never a discovery filter.
-  const early = new Set(["command-timeout.test.ts", "fetch-any-link.test.ts", "panel-interactions.test.ts", "plugin-parts.test.ts", "staged-transactions.test.ts"]);
   const prioritize = relative(cwd, dir) === "test";
   const files = readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
-    .map(({ name }) => join(prioritize && !early.has(name) ? "test" : dir, name))
+    .map(({ name }) => join(prioritize && !EARLY_TEST_FILES.has(name) ? "test" : dir, name))
     .sort();
   return { flags, files };
 }
