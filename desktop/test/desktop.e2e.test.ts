@@ -1664,8 +1664,9 @@ journey("Grok Build's plugins folder closed while Claude Code lists a profile's 
 
 // A profile Daily with a skill installed for one agent, which Grok Build loads from the profile's plugin and from a copy of the
 // person's own. Codex loads its own skill already, so the plugin then holds that one in a folder for each other agent. A skill
-// of Pi's is in the plugin's skills folder.
-function dailyTwiceInGrok(t: TestContext, from: "codex" | "pi") {
+// of Pi's is in the plugin's skills folder. Placing the copy in Claude Code's folder keeps a readable duplicate for Claude Code
+// when Grok Build's skills folder closes, without creating a manual-to-manual overlap in Grok Build desktop.
+function dailyTwiceInGrok(t: TestContext, from: "codex" | "pi", duplicateIn: "grok" | "claude" = "grok") {
   const root = scratchRoot(t);
   const env = scratch(root);
   const deploy = path.join(from === "pi" ? env.PACKDECK_PI_SKILLS! : env.PACKDECK_CODEX_SKILLS!, "deploy-checks");
@@ -1679,7 +1680,8 @@ function dailyTwiceInGrok(t: TestContext, from: "codex" | "pi") {
   const plugin = path.join(env.PACKDECK_GROK_HOME!, "plugins", "pd-daily");
   assert.ok(fs.existsSync(plugin), "Grok Build has its copy of the profile's plugin");
   // A copy of the person's own, which Grok Build then loads beside the profile's, so Deduplicate has something to take out.
-  fs.cpSync(deploy, path.join(env.PACKDECK_GROK_SKILLS!, "deploy-checks"), { recursive: true });
+  const copyRoot = duplicateIn === "claude" ? env.PACKDECK_CLAUDE_SKILLS! : env.PACKDECK_GROK_SKILLS!;
+  fs.cpSync(deploy, path.join(copyRoot, "deploy-checks"), { recursive: true });
   const agentFiles = () => ["CLAUDE", "CODEX", "GEMINI", "GROK"].flatMap((name) => fs.readdirSync(env[`PACKDECK_${name}_HOME`]!, { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name)).sort().map((file) => [path.relative(root, file), fs.readFileSync(file, "utf8")]));
   return { root, env, plugin, agentFiles };
@@ -1916,9 +1918,7 @@ journey("Third-party plugins shows a folderless Antigravity entry as Off without
 journey("a closed skills folder in Grok Build's copy of a profile's plugin is named in the Library, and Deduplicate goes on and names it", {
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
 }, async (t) => {
-  const { root, env, plugin, agentFiles } = dailyTwiceInGrok(t, "pi");
-  // Keep a readable duplicate for Codex so a watch refresh while Grok Build's skills folder is closed does not hide Deduplicate.
-  fs.cpSync(path.join(env.PACKDECK_PI_SKILLS!, "deploy-checks"), path.join(env.PACKDECK_CODEX_SKILLS!, "deploy-checks"), { recursive: true });
+  const { root, env, plugin, agentFiles } = dailyTwiceInGrok(t, "pi", "claude");
   const skills = path.join(plugin, "skills");
   assert.ok(fs.existsSync(path.join(skills, "deploy-checks")), "the copy holds the skill in the folder that closes");
   let reopen = denyRead(skills);
