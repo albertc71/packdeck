@@ -89,6 +89,8 @@ import {
   fileStep,
   goneHeldNames,
   goneSkills,
+  unopenedFolderForHeldName,
+  unopenedWholeFolders,
   inventoryOf,
   loadHeldNames,
   isSkillMember,
@@ -331,6 +333,10 @@ export function openEngine(options: EngineOptions) {
   const baseHomes = initial.homes;
   options = { ...initial };
   const registry = (base = baseHomes, images = false) => configuredAgentRegistry(base, options.home, images);
+  const currentSkillRoots = () => {
+    try { return registry().homes.skillRoots; }
+    catch { return options.homes.skillRoots; }
+  };
   const reservedRoots = () => registry().reserved;
   const effectiveHomes = () => {
     const { homes, all } = registry();
@@ -809,7 +815,7 @@ export function openEngine(options: EngineOptions) {
       if (!hasProfileMember(profile, resolved)) appendProfileMember(profile, resolved);
     }
     const packs = loadPacks(options.home);
-    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home));
+    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home), options.homes.skillRoots);
     let report: ApplyReport | null = null;
     if (profile.on) report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     else {
@@ -860,10 +866,26 @@ export function openEngine(options: EngineOptions) {
     }
     // A skill gone from a folder the profile holds whole has no member of its own, only its kept name.
     if (index < 0 && skillName !== undefined && (member?.kind ?? "skill") === "skill" && keepsName(options.home, name, packId, skillName)) {
+      const held = loadHeldNames(options.home);
+      const packs = loadPacks(options.home);
+      const blocked = unopenedFolderForHeldName(profile, packs, held, skillName, options.homes.skillRoots);
+      if (blocked) {
+        throw new PackdeckError(`${couldNotOpen(blocked)}, so ${name} cannot give up the name ${skillName} until the folder opens`);
+      }
       // The folder's record may predate the skill's going, and only a name the folder no longer has can be let go.
-      const root = options.homes.skillRoots.find((item) => `installed:${item.id}` === packId);
-      if (root) scanRoot(options.home, root, new Set(profiles.flatMap((item) => item.members.map((held) => held.packId))), loadQuarantine(options.home));
-      const folder = releaseHeldName(options.home, profile, packId, skillName);
+      const key = skillNameKey(skillName);
+      const heldForProfile = held.filter((entry) => entry.profile === name && entry.names.some((item) => skillNameKey(item) === key));
+      const referenced = new Set(profiles.flatMap((item) => item.members.map((itemMember) => itemMember.packId)));
+      const quarantine = loadQuarantine(options.home);
+      let metUnopened: ClosedFolder | undefined;
+      for (const entry of heldForProfile) {
+        const root = options.homes.skillRoots.find((item) => `installed:${item.id}` === entry.packId);
+        if (root) scanRoot(options.home, root, referenced, quarantine, { unopened: (folder, error) => { metUnopened ??= { path: folder, error }; } });
+      }
+      if (metUnopened) {
+        throw new PackdeckError(`${couldNotOpen(metUnopened)}, so ${name} cannot give up the name ${skillName} until the folder opens`);
+      }
+      const folder = releaseHeldName(options.home, profile, packId, skillName, options.homes.skillRoots);
       if (folder !== null) {
         const effects = [`${name} no longer keeps the name ${skillName}. A skill of that name put back in ${folder} is part of the profile again`];
         return { profile, report: { clashes: [], effects, commands: [] } };
@@ -1473,7 +1495,7 @@ export function openEngine(options: EngineOptions) {
       const { source: chosen, ignoredLinkPart } = sourceOptions
         ? sourceWithVersion(options.home, source, sourceOptions)
         : { source, ignoredLinkPart: undefined };
-      const pack = addPackAtomic(options.home, chosen, skillFolders, sourceOptions);
+      const pack = addPackAtomic(options.home, chosen, skillFolders, sourceOptions, options.homes.skillRoots);
       return ignoredLinkPart === undefined ? pack : { ...pack, ignoredLinkPart };
     },
     stageMix(name: string, profiles: string[]) {
@@ -2527,10 +2549,10 @@ export function openEngine(options: EngineOptions) {
       });
     },
     previewProfileImport(input: string | unknown, opts?: { mode?: ImportMode }): ProfileImportPreview {
-      return previewPortableProfileImport(options.home, input, opts);
+      return previewPortableProfileImport(options.home, input, { ...opts, skillRoots: currentSkillRoots() });
     },
     importProfiles(input: string | unknown, opts?: { mode?: ImportMode; digest?: string; picks?: Record<string, string> }): ImportProfilesResult {
-      return applyPortableProfileImport(options.home, input, opts);
+      return applyPortableProfileImport(options.home, input, { ...opts, skillRoots: options.homes.skillRoots });
     },
     addToProfile(
       name: string,
@@ -3243,11 +3265,15 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const { switches, error: switchesError } = readSwitches(options.home);
       const held = loadHeldNames(options.home);
-      const packs = held.length > 0 ? loadPacks(options.home) : [];
+      const hasWhole = profiles.some((profile) => profile.members.some((member) => isWholePackMember(member) && member.packId.startsWith("installed:")));
+      const packs = held.length > 0 || hasWhole ? loadPacks(options.home) : [];
+      const roots = currentSkillRoots();
       return {
         profiles,
         // Skills gone from a folder a profile holds whole, whose names it still keeps.
-        goneNames: profiles.flatMap((profile) => goneHeldNames(profile, packs, held).map(({ packId, name }) => ({ profile: profile.name, packId, name }))),
+        goneNames: profiles.flatMap((profile) => goneHeldNames(profile, packs, held, roots).map(({ packId, name }) => ({ profile: profile.name, packId, name }))),
+        // Whole installed folders held by a profile that Packdeck could not open, so their kept names stay taken.
+        unopenedWholeFolders: profiles.flatMap((profile) => unopenedWholeFolders(profile, packs, held, roots)),
         clashes: clashes(options.home, profiles, switches),
         switches,
         ...(switchesError ? { switchesError } : {}),
@@ -3375,7 +3401,7 @@ export function openEngine(options: EngineOptions) {
       return updatePack(options.home, id, locked, reservedRoots, (source, kind) => {
         if (kind === "link") assertLinkSourceOn(source);
         else assertOn(`link-source:${kind}`, "Links from this kind of source");
-      }, options.network);
+      }, options.network, () => options.homes.skillRoots);
     },
     setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
       const before = loadSettings(options.home);

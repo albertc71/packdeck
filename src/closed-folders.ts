@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { insideSource, resolveHarnessHomes } from "./paths.ts";
-import { lostFolderSteps, waitingPath, type LostFolderStep } from "./plugin-writes.ts";
+import { lostFolderSteps, parkedNames, waitingPath, type LostFolderStep } from "./plugin-writes.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
 import type { HarnessId, Homes } from "./types.ts";
@@ -232,6 +232,70 @@ export function unopenedParent(target: string): ClosedFolder | undefined {
     if (isGone(error)) return undefined;
     return outermostClosed(parent) ?? { path: parent, error: error as NodeJS.ErrnoException };
   }
+}
+
+const UNOPENED_SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
+
+// The outermost closed folder that stops Packdeck from looking inside folder, or folder itself when its listing
+// cannot be read (such as mode 300 or Windows denied Read Data). A missing folder or plain file is gone, not unopened.
+export function unopenedFolder(folder: string): ClosedFolder | undefined {
+  const closed = outermostClosed(folder);
+  if (closed) return closed;
+  try {
+    fs.opendirSync(folder).closeSync();
+    return undefined;
+  } catch (error) {
+    return isGone(error) ? undefined : { path: folder, error: error as NodeJS.ErrnoException };
+  }
+}
+
+// Like unopenedFolder, and when folder opens, finds the first subfolder (or linked folder when followLinks is true)
+// inside it that Packdeck cannot look inside, matching discoverSkills' skip and cycle rules.
+export function unopenedInSkillsFolder(folder: string, followLinks = true): ClosedFolder | undefined {
+  const top = unopenedFolder(folder);
+  if (top) return top;
+  const visited = new Set<string>();
+  const parked = parkedNames();
+  const visit = (directory: string, knownReal?: string): ClosedFolder | undefined => {
+    let real: string;
+    try {
+      real = knownReal ?? fs.realpathSync(directory);
+    } catch (error) {
+      return isGone(error) ? undefined : { path: directory, error: error as NodeJS.ErrnoException };
+    }
+    if (visited.has(real)) return undefined;
+    visited.add(real);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true }).sort((left, right) => (left.name < right.name ? -1 : 1));
+    } catch (error) {
+      return isGone(error) ? undefined : { path: directory, error: error as NodeJS.ErrnoException };
+    }
+    const denied = closedBy(directory);
+    if (denied) return { path: directory, error: denied };
+    for (const entry of entries) {
+      if (UNOPENED_SKIP.has(entry.name) || parked.has(entry.name)) continue;
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        const found = visit(full, path.join(real, entry.name));
+        if (found) return found;
+      } else if (followLinks && entry.isSymbolicLink()) {
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(full);
+        } catch (error) {
+          if (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP" || entry.name === "SKILL.md") continue;
+          return { path: full, error: error as NodeJS.ErrnoException };
+        }
+        if (stat.isDirectory()) {
+          const found = visit(full);
+          if (found) return found;
+        }
+      }
+    }
+    return undefined;
+  };
+  return visit(folder);
 }
 
 // What is directly in folder, or nothing when it is not there or cannot be opened, which unopened then hears.

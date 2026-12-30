@@ -1704,6 +1704,68 @@ journey("Undo in Plugins handles a closed Grok Build plugin folder cleanly insid
   assert.equal(fs.readFileSync(grokSettings, "utf8"), original[2], "Restore puts Grok config.toml back byte for byte");
 });
 
+// Intent: "While an installed skills folder that a profile holds whole cannot be opened, Packdeck says it could not open
+// the folder instead of calling its skills gone, and does not let the profile give up their names until the folder opens."
+journey("a profile holding a whole installed skills folder says Packdeck could not open it instead of calling its skills gone", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const closed = env.PACKDECK_CLAUDE_HOME!;
+  env.PACKDECK_CLAUDE_SKILLS = path.join(closed, "skills");
+  for (const [folder, name, description] of [
+    [env.PACKDECK_CLAUDE_SKILLS, "code-review", "Reviews a pull request for regressions"],
+    [path.join(root, "notes", "skills"), "code-review", "Reviews notes before publishing"],
+  ]) {
+    fs.mkdirSync(path.join(folder, name), { recursive: true });
+    fs.writeFileSync(path.join(folder, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\nRead the project's instructions first.\n`);
+  }
+  const engine = engineFromEnv(env);
+  engine.add(path.join(root, "notes"));
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:claude");
+
+  const reopen = denyRead(closed);
+  const { page } = await launch(root, env).catch((error) => { reopen(); throw error; });
+  try {
+    await page.locator('[data-focus-key="profile:Daily"]').click();
+    await page.locator('[data-testid="profile-page"]').waitFor();
+    await settled(page);
+    const pageText = await page.locator('[data-testid="profile-page"]').innerText();
+    assert.match(pageText, /Can't open folder/);
+    assert.ok(pageText.includes(`Packdeck could not open ${closed} (permission denied, EACCES)`), pageText);
+    assert.doesNotMatch(pageText, /Gone from Claude Code, name still taken/);
+    assert.doesNotMatch(pageText, /Whole pack\. It has nothing a profile can turn on\./);
+    assert.equal(await page.locator('button[aria-label="Remove code-review from Daily"]').count(), 0);
+    await shot(page, "profile-closed-whole-folder");
+
+    await page.locator('[data-focus-key="profile-add-skills"]').click();
+    await page.getByLabel("Pack to add from").selectOption("notes");
+    await page.getByRole("button", { name: "Add whole pack", exact: true }).click();
+    const err = await errorText(page);
+    assert.ok(err.includes("Daily already holds a skill named code-review"), err);
+    assert.ok(err.includes(`Packdeck could not open ${closed} (EACCES)`), err);
+    assert.ok(!err.includes("is gone from"), err);
+    assert.ok(!err.includes("remove code-review from Daily"), err);
+    await shot(page, "profile-closed-whole-folder-refusal");
+    await click(page, "Dismiss error");
+  } finally {
+    reopen();
+  }
+
+  await rescan(page);
+  await tab(page, "Home");
+  await page.locator('[data-focus-key="profile:Daily"]').click();
+  await page.locator('[data-testid="profile-page"]').waitFor();
+  await settled(page);
+  const reopenedText = await page.locator('[data-testid="profile-page"]').innerText();
+  assert.match(reopenedText, /code-review/);
+  assert.doesNotMatch(reopenedText, /Can't open folder/);
+  assert.doesNotMatch(reopenedText, /name still taken/);
+  await shot(page, "profile-reopened-whole-folder");
+});
+
 const hubTab = (page: Page, id: string) => page.locator(`[data-focus-key="hub-tab:${id}"]`);
 type ClosedKind = "Subagent" | "Hook" | "Command" | "Plugins" | "Profile plugin";
 const closedNotice = (page: Page, kind: ClosedKind) => page.getByRole("region", { name: `${kind} folders Packdeck could not open` });

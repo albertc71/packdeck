@@ -12,7 +12,7 @@ import {
   PackdeckError,
   assertUniqueNames,
   availableMembers,
-  goneHeldNames,
+  missingHeldNames,
   loadHeldNames,
   type HeldNames,
   type NamedSkill,
@@ -897,13 +897,19 @@ function resolvableSkillClashError(
   members: ProfileMember[],
   localPackMap: ReadonlyMap<string, PackRecord>,
   held: HeldNames[],
+  skillRoots?: Homes["skillRoots"],
 ): string | null {
   const packs = [...localPackMap.values()];
-  // A whole folder with no library record keeps its names without calling them gone, since only the record is missing.
+  // A whole folder with no library record keeps its names without calling them gone, since only the record is missing;
+  // an unopened whole folder keeps its names while naming the folder Packdeck could not open.
   const keptByPack = new Map<string, NamedSkill[]>();
-  for (const skill of goneHeldNames({ name: profileName, members, on: false }, packs, held)) {
+  for (const skill of missingHeldNames({ name: profileName, members, on: false }, packs, held, skillRoots)) {
     const list = keptByPack.get(skill.packId) ?? [];
-    list.push(localPackMap.has(skill.packId) ? skill : { name: skill.name, packId: skill.packId });
+    list.push(skill.unopened
+      ? { name: skill.name, packId: skill.packId, unopened: skill.unopened }
+      : localPackMap.has(skill.packId)
+        ? { name: skill.name, packId: skill.packId, folder: skill.folder }
+        : { name: skill.name, packId: skill.packId });
     keptByPack.set(skill.packId, list);
   }
   const skills: NamedSkill[] = [];
@@ -1734,6 +1740,7 @@ function computeImportPreview(
   bundle: PortableProfileBundle,
   mode: ImportMode,
   reading?: ImportReading,
+  skillRoots?: Homes["skillRoots"],
 ): ProfileImportPreview {
   const digest = bundleDigest(bundle);
   const localPacks = loadPacks(home);
@@ -2115,7 +2122,7 @@ function computeImportPreview(
       reading?.kept.set(incoming.name, asked.keep);
       reading?.keys.set(incoming.name, asked.keys);
     }
-    const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap, held) : null;
+    const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap, held, skillRoots) : null;
     const isActiveUpdate = existing.on && action === "update";
     const blockReason: ProfileImportEntryPreview["blockReason"] = isActiveUpdate ? "active" : clash ? "clash" : undefined;
     const blockDetail = isActiveUpdate
@@ -2221,11 +2228,11 @@ function computeImportPreview(
 export function previewPortableProfileImport(
   home: string,
   input: string | unknown,
-  options: { mode?: ImportMode } = {},
+  options: { mode?: ImportMode; skillRoots?: Homes["skillRoots"] } = {},
 ): ProfileImportPreview {
   const mode: ImportMode = options.mode === "replace" ? "replace" : "merge";
   const bundle = parsePortableProfileBundle(input);
-  return computeImportPreview(home, bundle, mode);
+  return computeImportPreview(home, bundle, mode, undefined, options.skillRoots);
 }
 
 // Imports only profile memberships (always off for newly created profiles) and normalized tags.
@@ -2233,12 +2240,12 @@ export function previewPortableProfileImport(
 export function applyPortableProfileImport(
   home: string,
   input: string | unknown,
-  options: { mode?: ImportMode; digest?: string; picks?: Record<string, string> } = {},
+  options: { mode?: ImportMode; digest?: string; picks?: Record<string, string>; skillRoots?: Homes["skillRoots"] } = {},
 ): ImportProfilesResult {
   const mode: ImportMode = options.mode === "replace" ? "replace" : "merge";
   const bundle = parsePortableProfileBundle(input);
   const reading: ImportReading = { kept: new Map(), keys: new Map() };
-  const preview = computeImportPreview(home, bundle, mode, reading);
+  const preview = computeImportPreview(home, bundle, mode, reading, options.skillRoots);
 
   if (options.digest !== undefined && options.digest !== preview.digest) {
     throw new PackdeckError("profile import bundle changed since the preview was shown; preview it again");

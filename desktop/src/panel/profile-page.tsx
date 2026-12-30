@@ -71,9 +71,13 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
   const partFor = (id: string) => parts.find((part) => part.id === id)
   const catalog = getCatalog()
 
+  // Whole installed folders held by this profile that Packdeck could not open.
+  const unopened = (state.data?.unopenedWholeFolders ?? []).filter((item) => item.profile === p.name)
+  const unopenedPacks = new Set(unopened.map((item) => item.packId))
   // Members whose pack, or whose part, is no longer in the library still take a row, so they can be seen and removed.
   const lost = p.members.filter((m) => {
     if (isSkillMember(m)) {
+      if (isWholePackMember(m) && unopenedPacks.has(m.packId)) return false
       const pack = packFor(m.packId)
       return !pack || Boolean(m.skillName && !pack.skills.some((skill) => skill.name === m.skillName))
     }
@@ -83,7 +87,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
   // Skills gone from an installed folder held whole still keep their names taken until released here.
   const gone = (state.data?.goneNames ?? []).filter((item) => item.profile === p.name)
   // A whole pack kept only for its manifest brings nothing to list, so the pack itself takes the row that can remove it.
-  const bare = p.members.filter((m) => isWholePackMember(m) && packFor(m.packId) && ![all.skills, all.hooks, all.servers, all.subagents, all.commands].some((items) => items.some((item) => item.packId === m.packId)))
+  const bare = p.members.filter((m) => isWholePackMember(m) && packFor(m.packId) && !unopenedPacks.has(m.packId) && ![all.skills, all.hooks, all.servers, all.subagents, all.commands].some((items) => items.some((item) => item.packId === m.packId)))
   const empty = !p.members.length
 
   return (
@@ -149,6 +153,21 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
               menu={menuFor(command.packId, "command", named(command.id, command.name))}><Kind>Command</Kind></ItemRow>
           ))}
           {bare.map((m) => <ItemRow key={`bare:${m.packId}`} name={packTitle(packFor(m.packId)!)} detail="Whole pack. It has nothing a profile can turn on." menu={packMenu(m.packId)}><Kind>Pack</Kind></ItemRow>)}
+          {unopened.map((item) => {
+            const pack = packFor(item.packId)
+            const reason = item.code === "EACCES" || item.code === "EPERM" ? `permission denied, ${item.code}` : item.code
+            return (
+              <ItemRow
+                key={`unopened:${item.packId}`}
+                name={pack ? packTitle(pack) : item.packId}
+                wrapDetail
+                detail={<>Packdeck could not open <span className="font-mono">{item.path}</span> ({reason}). Its skills&apos; names stay taken until the folder opens.</>}
+                menu={packMenu(item.packId)}
+              >
+                <Badge variant="warning" className="h-6 px-2.5">Can&apos;t open folder</Badge>
+              </ItemRow>
+            )
+          })}
           {lost.map((m, index) => {
             const label = m.memberName ?? m.skillName ?? m.memberId ?? m.packId
             return <ItemRow key={`lost:${index}`} name={m.kind === "command" ? `/${label}` : label} detail={`From ${packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}, no longer in your library`}
@@ -174,12 +193,12 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
 
 const Kind = ({ children }: { children: string }) => <span className="shrink-0 text-[13px] text-muted-foreground">{children}</span>
 
-function ItemRow({ name, detail, clash, omission, onOpen, focusKey, menu, children }: { name: string; detail?: React.ReactNode; clash?: string; omission?: SkillOmission; onOpen?: () => void; focusKey?: string; menu: RowMenu; children?: React.ReactNode }) {
+function ItemRow({ name, detail, wrapDetail, clash, omission, onOpen, focusKey, menu, children }: { name: string; detail?: React.ReactNode; wrapDetail?: boolean; clash?: string; omission?: SkillOmission; onOpen?: () => void; focusKey?: string; menu: RowMenu; children?: React.ReactNode }) {
   const { state } = usePanel()
   const words = (
     <>
       <span className="flex items-center gap-2"><span className="truncate font-semibold">{name}</span>{clash ? <Badge variant="warning">{clash}</Badge> : null}</span>
-      <span className="block truncate text-[13px] text-muted-foreground">{detail}</span>
+      <span className={`block text-[13px] text-muted-foreground ${wrapDetail ? "whitespace-normal [overflow-wrap:anywhere]" : "truncate"}`}>{detail}</span>
       {omission ? (
         <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           <Badge variant="warning" className="h-auto max-w-full whitespace-normal">{omission.all ? "Left out" : `Left out for ${agentList(omission.missing)}`}</Badge>
