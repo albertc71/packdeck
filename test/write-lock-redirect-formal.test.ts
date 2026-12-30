@@ -553,3 +553,32 @@ test("settings staging under a redirected linked home stays in the acquired libr
   assertUnlockedAndWritable(libA, "libA after beforeRecovery redirect");
   assertLockIntact(libB, foreignB, "libB untouched after beforeRecovery redirect", [path.basename(retiredB)]);
 });
+
+test("changing owner.json permissions or timestamps during a write still releases Packdeck's own lock", async (t) => {
+  for (const mode of ["sync", "yielding"] as const) {
+    const root = scratchFolder(t, `packdeck-lock-touched-owner-${mode}-`);
+    const lib = path.join(root, "lib");
+    fs.mkdirSync(lib, { recursive: true });
+    let warned = false;
+    const touchOwner = () => {
+      const ownerPath = path.join(lib, ".write-lock", "owner.json");
+      const before = fs.lstatSync(ownerPath);
+      if (process.platform !== "win32") {
+        const nextMode = (before.mode & 0o777) === 0o600 ? 0o640 : 0o600;
+        fs.chmodSync(ownerPath, nextMode);
+      }
+      const bumped = new Date(before.mtimeMs + 2_000);
+      fs.utimesSync(ownerPath, bumped, bumped);
+    };
+    const warn = (value: string) => {
+      warned = true;
+      return value;
+    };
+    const result = mode === "sync"
+      ? withWriteLock(lib, () => { touchOwner(); return "done"; }, warn)
+      : await withWriteLockYielding(lib, async () => { await Promise.resolve(); touchOwner(); return "done"; }, warn);
+    assert.equal(result, "done", `${mode}: operation result preserved`);
+    assert.equal(warned, false, `${mode}: touching owner.json metadata must not stop lock release`);
+    assertUnlockedAndWritable(lib, `${mode} after owner.json metadata change`);
+  }
+});
