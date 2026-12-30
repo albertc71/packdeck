@@ -19,6 +19,7 @@ import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { COMMANDS_RECORD } from "../src/plugin-parts.ts";
 import { withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { loadProfiles, loadSettings } from "../src/store.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const commandText = "---\ndescription: Draft release notes\n---\nSummarize changes since the last release.\n";
@@ -237,6 +238,56 @@ for (const action of ["rewrite", "switch", "approve on", "approve off", "change 
   assert.equal(loadSettings(target).singleSkillSwitch, "off");
   assert.equal(loadProfiles(target).find((profile) => profile.name === "Notes")?.on, action !== "approve off");
   assert.ok(fs.existsSync(record));
+});
+
+for (const action of ["deny at plugin rename", "deny at record rename", "package runners", "named hook", "server switch"] as const) test(`${action} keeps withdrawal in the original library after a home redirect`, (t) => {
+  const { root, homes, target, engine, packId, folder, record } = setup(t, "linked home");
+  const other = setup(t, "plain");
+  const sentinel = path.join(other.folder, "commands", "sentinel.md");
+  fs.writeFileSync(sentinel, "sentinel\n");
+  const before = writeDigest(other.target);
+  const pack = path.join(target, "library", packId, "files");
+  const hook = action === "named hook";
+  const config = hook ? path.join("hooks", "hooks.json") : ".mcp.json";
+  if (hook || action === "package runners") {
+    const bin = path.join(root, "bin");
+    writeExecutableStandIn(bin, hook ? "node" : "npx");
+    t.after(scopeExecutableSearch(bin));
+  }
+  if (hook) {
+    fs.mkdirSync(path.join(pack, "hooks"));
+    fs.writeFileSync(path.join(pack, "hooks", "check.mjs"), "process.exit(0);\n");
+    fs.writeFileSync(path.join(pack, config), '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"node ${CLAUDE_PLUGIN_ROOT}/hooks/check.mjs"}]}]}}');
+  } else {
+    if (action === "package runners") engine.setPackageRunners(true);
+    const docs = action === "package runners" ? { command: "npx", args: ["-y", "docs@1.2.3"] } : { type: "http", url: "https://docs.example.com/mcp" };
+    fs.writeFileSync(path.join(pack, config), JSON.stringify({ mcpServers: { docs } }));
+  }
+  const part = engine.parts().find((item) => item.kind === (hook ? "hook" : "server"));
+  assert.ok(part && "id" in part && "hash" in part);
+  engine.allowPart(part.id, part.hash);
+  assert.ok(fs.existsSync(path.join(folder, config)));
+
+  const rename = fs.renameSync;
+  let redirected = false;
+  const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    rename(from, to);
+    if (redirected || to !== (action === "deny at plugin rename" ? folder : record)) return;
+    redirected = true;
+    fs.unlinkSync(homes.packdeck);
+    fs.symlinkSync(other.target, homes.packdeck, "junction");
+  });
+  const report = hook ? engine.switchNamedHooks([part.id], false)
+    : action === "package runners" ? engine.setPackageRunners(false)
+    : action === "server switch" ? engine.toggleMcpServer(part.id, false)
+    : engine.denyPart(part.id);
+  mock.mock.restore();
+  assert.equal(redirected, true);
+  assert.equal(fs.readFileSync(sentinel, "utf8"), "sentinel\n");
+  assert.equal(writeDigest(other.target), before);
+  assert.deepEqual(loadApprovals(target), []);
+  assert.equal(fs.existsSync(path.join(folder, config)), false);
+  assert.match(report.effects.join("\n"), /could not refresh .*moved while Packdeck was writing it/);
 });
 
 test("saved plugin checks reject a redirected generated folder under a linked Packdeck home", (t) => {

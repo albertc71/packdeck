@@ -308,7 +308,7 @@ export function publicationHome(configured: string, base = resolvedPlace(configu
 
 // Saved copies name the configured library. Discover their manifests and read their skills from the same pinned
 // tree, even when rollback starts after the link moved. Installed skills belong to their own roots instead.
-function publicationPacks(home: string, configured: string, packs = loadPacks(home)): PackRecord[] {
+export function publicationPacks(home: string, configured: string, packs = loadPacks(home)): PackRecord[] {
   if (home === configured) return packs;
   return packs.map((pack) => {
     if (pack.manifestHome || packStorage(home, pack) !== "copy") return pack;

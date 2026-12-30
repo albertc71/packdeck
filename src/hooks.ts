@@ -5,6 +5,7 @@ import { loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import {
   activeCopies,
   applyAfterHookSwitch,
+  publicationHome,
   placesOf,
   checkNativeHook,
   grokCustodyOf,
@@ -5832,10 +5833,11 @@ export function switchNamedHooks(
   ids: string[],
   enabled: boolean,
   harness: HarnessId | undefined,
-  refreshCopies: (kept: Approval[], withdrawn: Approval[]) => { effects: string[] },
+  refreshCopies: (kept: Approval[], withdrawn: Approval[], destination: ReturnType<typeof publicationHome>) => { effects: string[] },
 ): { hooks: HookRecord[]; changed: boolean; effects: string[]; notices: string[]; commands?: ApplyReport["commands"] } {
+  const destination = publicationHome(home);
   const hooks = scanHooks(options.homes, home);
-  const approvals = loadApprovals(home);
+  const approvals = loadApprovals(destination.base);
   const { allowRoots } = options;
   const reasons: string[] = [];
   const moves: SwitchStep[] = [];
@@ -6126,8 +6128,8 @@ export function switchNamedHooks(
     ...(withdrawn.size ? [{
       id: [...withdrawn].join(", "),
       run: () => {
-        saveApprovals(home, kept);
-        return () => saveApprovals(home, approvals);
+        saveApprovals(destination.base, kept);
+        return () => saveApprovals(destination.base, approvals);
       },
     }] : []),
     ...(native.length ? [{
@@ -6137,13 +6139,15 @@ export function switchNamedHooks(
       },
     }] : []),
   ]);
-  if (withdrawn.size) for (const line of refreshCopies(kept, approvals.filter(({ id }) => withdrawn.has(id))).effects) effects.add(line);
+  if (withdrawn.size) for (const line of refreshCopies(kept, approvals.filter(({ id }) => withdrawn.has(id)), destination).effects) effects.add(line);
   const own = moved.length + native.length > 0;
+  // A mixed switch must not follow a redirected home for a second profile update after the withdrawal refused it.
+  const redirected = withdrawn.size > 0 && !destination.current();
   return {
-    hooks: scanHooks(options.homes, home).map(publicHookRecord),
+    hooks: scanHooks(options.homes, redirected ? destination.base : home).map(publicHookRecord),
     changed: own || withdrawn.size > 0,
     notices: restored.map(sharedRestoreNotice),
-    ...(own ? withProfiles(home, options, [...effects]) : { effects: [...effects] }),
+    ...(own && !redirected ? withProfiles(home, options, [...effects]) : { effects: [...effects] }),
   };
 }
 

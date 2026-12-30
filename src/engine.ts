@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, publicationHome, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -3266,12 +3266,14 @@ export function openEngine(options: EngineOptions) {
     },
     setPackageRunners(enabled: boolean): (ApplyReport | { effects: string[] }) & { packageRunners: "on" | "off" } {
       const next = enabled === true ? "on" : "off";
-      saveSettings(options.home, { ...loadSettings(options.home), packageRunners: next });
+      const destination = publicationHome(options.home);
+      const { base } = destination;
+      saveSettings(base, { ...loadSettings(base), packageRunners: next });
       if (next === "on") return { packageRunners: next, effects: [] };
-      const approvals = loadApprovals(options.home);
+      const approvals = loadApprovals(base);
       const runnerPartIds = new Set<string>();
-      for (const pack of loadPacks(options.home)) {
-        for (const rootParts of packParts(packFilesRoot(options.home, pack.id), pack, undefined, { allowPackageRunners: false })) {
+      for (const pack of publicationPacks(base, options.home)) {
+        for (const rootParts of packParts(packFilesRoot(base, pack.id), pack, undefined, { allowPackageRunners: false })) {
           for (const part of [...rootParts.hooks, ...rootParts.servers]) {
             if (part.packageRunner !== undefined) runnerPartIds.add(part.id);
           }
@@ -3282,16 +3284,17 @@ export function openEngine(options: EngineOptions) {
       const kept = approvals.filter((approval) => !runnerPartIds.has(approval.id));
       const removedPackIds = new Set(removed.map((approval) => approval.packId));
       const removedIds = new Set(removed.map((approval) => approval.id));
-      const holds = loadProfiles(options.home).some((profile) =>
+      const holds = loadProfiles(base).some((profile) =>
         profile.on &&
         profile.members.some((member) =>
           (removedPackIds.has(member.packId) && isWholePackMember(member)) ||
           ((member.kind === "hook" || member.kind === "mcp") && member.memberId !== undefined && removedIds.has(member.memberId)),
         ),
       );
-      saveApprovals(options.home, kept);
+      saveApprovals(base, kept);
       const refreshed = besideLost(() => refreshWithdrawnApprovals(
         options,
+        destination,
         kept,
         holds,
         `Packdeck turned off package runners and withdrew ${removed.length} approval(s), but could not refresh the agents' copies`,
@@ -3433,8 +3436,8 @@ export function openEngine(options: EngineOptions) {
     },
     // Several hooks a command names: all are switched, or none.
     switchNamedHooks(ids: string[], enabled: boolean, harness?: HarnessId) {
-      return switchNamedHooks(options.home, options, ids, enabled, harness, (kept, withdrawn) =>
-        refreshWithdrawnApprovals(options, kept, holdsParts(options.home, withdrawn), "Packdeck took the yeses back, but could not refresh the agents' copies"));
+      return switchNamedHooks(options.home, options, ids, enabled, harness, (kept, withdrawn, destination) =>
+        refreshWithdrawnApprovals(options, destination, kept, holdsParts(destination.base, withdrawn), "Packdeck took the yeses back, but could not refresh the agents' copies"));
     },
     readPanelAgents(unopened: DiscoverOptions["unopened"]) {
       const records = scanAgents(options.homes, options.home, { unopened });
@@ -3728,17 +3731,18 @@ export function openEngine(options: EngineOptions) {
       return reapply(options, part.packId, approvals);
     },
     denyPart(id: string): ApplyReport | { effects: string[] } {
-      const approvals = loadApprovals(options.home);
+      const destination = publicationHome(options.home);
+      const approvals = loadApprovals(destination.base);
       const found = approvals.find((approval) => approval.id === id);
       if (!found) {
         // A yes an interrupted write took out of the ledger is not there to deny, yet finishing that write would bring it
         // back: deny keeps it from returning, for this one id only.
-        if (releasePluginRecovery(options.home, path.join(options.home, "approvals.json"), [id])) {
+        if (releasePluginRecovery(destination.base, path.join(destination.base, "approvals.json"), [id])) {
           return { effects: [`${id} was taken out of the yes record by a write that was interrupted; Packdeck will not give it back when that write is finished`] };
         }
         throw new PackdeckError(`no yes recorded for ${id}`);
       }
-      return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id));
+      return reapply(options, found.packId, approvals.filter((approval) => approval.id !== id), destination);
     },
     // Returns notices for agent copies that still hold a hook or tool server. Quarantined skill folders go back after
     // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
@@ -4191,22 +4195,25 @@ export function openEngine(options: EngineOptions) {
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.toggleHook(...args));
       if (result.needsConfirmation) return { ...result, effects: [] };
       const [id, on, harness] = args;
       const action = result.notices.length ? "Restore shared hook" : `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`;
-      recordHookSwitchReceipt(options.home, action, result, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(base, action, result, "Toggle the hook back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.toggleHooksMany(...args));
       if (result.needsConfirmation) return { ...result, effects: [] };
-      recordHookSwitchReceipt(options.home, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(base, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     switchNamedHooks: (...args: Parameters<typeof engine.switchNamedHooks>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.switchNamedHooks(...args));
-      recordHookSwitchReceipt(options.home, `Switch ${args[0].length} hooks`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
+      recordHookSwitchReceipt(base, `Switch ${args[0].length} hooks`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
@@ -4222,14 +4229,16 @@ export function openEngine(options: EngineOptions) {
     }),
     applyMcpTranslation: (...args: Parameters<typeof engine.applyMcpTranslation>) => locked(() => engine.applyMcpTranslation(...args)),
     toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.toggleMcpServer(...args));
       const [id, on, harness] = args;
-      recordDirectReceipt(options.home, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (also clears approvals).");
+      recordDirectReceipt(base, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => {
+      const { base } = publicationHome(options.home);
       const result = besideLost(() => engine.toggleMcpServersMany(...args));
-      recordDirectReceipt(options.home, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (also clears approvals).");
+      recordDirectReceipt(base, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => {
@@ -4761,8 +4770,8 @@ function holdsParts(home: string, packs: Array<{ packId: string }>): boolean {
 // agents' copies are first put back without it, and the yes is withdrawn only when no copy still holds the part;
 // otherwise it stays recorded and the copies holding it are named. A yes taken back is withdrawn on record first, so a
 // failure on the way can never bring the part back with a later switch, and the copies still holding it are named.
-function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
-  const { base, current } = publicationHome(options.home);
+function reapply(options: EngineOptions, packId: string, approvals: Approval[], destination = publicationHome(options.home)): ApplyReport | { effects: string[] } {
+  const { base, current } = destination;
   const previous = loadApprovals(base);
   const holds = holdsParts(base, [{ packId }]);
   const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
@@ -4815,36 +4824,40 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       throw error;
     }
   }
-  saveApprovals(options.home, approvals);
-  return refreshWithdrawnApprovals(options, approvals, holds, "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
+  saveApprovals(base, approvals);
+  return refreshWithdrawnApprovals(options, destination, approvals, holds, "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
 }
 
 // Writes the plugins and the agents' copies again after yeses were taken back on record. It never throws: the yeses are
 // gone either way, so a failure is told among the effects.
 function refreshWithdrawnApprovals(
   options: EngineOptions,
+  destination: ReturnType<typeof publicationHome>,
   approvals: Approval[],
   holds: boolean,
   failPrefix: string,
   inventory: Inventory = new Map(),
 ): ApplyReport | { effects: string[] } {
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+  const { base, configured } = destination;
   let effects: string[] = [];
   try {
-    const orphans = removeOrphanPlugins(options.home);
+    const orphans = removeOrphanPlugins(base);
     effects = [...orphans];
     const writtenSlugs = new Set<string>();
     const grokOverrides = new Map<string, GrokPluginOverrides>();
-    effects.push(...writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes, undefined, grokOverrides, writtenSlugs));
+    effects.push(...writeProfilePlugins(configured, approvals, inventory, undefined, undefined, options.homes, { base }, grokOverrides, writtenSlugs));
+    // The last record write may have reported a moved link only as a warning. Never register that new marketplace.
+    destination.check();
     if (holds) {
-      const report = apply(options.home, options, { approvals });
+      const report = apply(configured, options, { approvals, plugins: { base } });
       return { ...report, effects: [...orphans, ...report.effects] };
     }
-    effects.push(...refreshWithdrawnGrokCopies(options.home, options, writtenSlugs, grokOverrides));
+    effects.push(...refreshWithdrawnGrokCopies(base, options, writtenSlugs, grokOverrides));
   } catch (error) {
-    return { effects: [...effects, `${failPrefix}: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
+    return { effects: [...effects, `${failPrefix}: ${message(error)}`, ...stillActive(base, options.homes, approvals)] };
   }
-  return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
+  return { effects: [...effects, ...stillActive(base, options.homes, approvals, inventory)] };
 }
 
 function fileHash(skill: SkillRecord): string {
