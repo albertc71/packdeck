@@ -751,63 +751,102 @@ test("a stepping link onto an empty or nonempty replacement keeps missing and em
     });
   }
 
-  await t.test("two live Pi journals across retargeted stepping destinations stay protected under one nonempty replacement", (st) => {
-    const { home, homes, engine, write, snapshot } = agentFolders(st);
-    const disk = path.join(homes.agents!, "disk");
-    const away = path.join(home, "disconnected");
-    const piHome = homes.pi!;
-    const subPiDir = path.join(disk, "sub", "pi");
-    const rootPiDir = path.join(disk, "pi");
-    fs.mkdirSync(path.join(disk, "sub", "nested", "real-team"), { recursive: true });
-    fs.mkdirSync(path.join(disk, "sub", "real-team"), { recursive: true });
-    fs.renameSync(piHome, subPiDir);
-    fs.mkdirSync(rootPiDir, { recursive: true });
-    write(".agents/disk/sub/pi/extensions/guard-sub.ts", "export default function () {}\n");
-    write(".agents/disk/pi/extensions/guard-root.ts", "export default function () {}\n");
-    const subSettings = path.join(subPiDir, "settings.json");
-    const rootSettings = path.join(rootPiDir, "settings.json");
-    const originalSub = '{"scope":"sub"}\n';
-    const originalRoot = '{"scope":"root"}\n';
-    fs.writeFileSync(subSettings, originalSub);
-    fs.writeFileSync(rootSettings, originalRoot);
-    const teamLink = path.join(disk, "sub", "team");
-    link(teamLink, "nested/real-team");
-    link(piHome, "../.agents/disk/sub/team/../../pi");
+  for (const layout of ["disk-marker", "sub-marker", "sub-empty", "sub-empty-root-intact"] as const) {
+    await t.test(`two live Pi journals across retargeted stepping destinations (${layout})`, (st) => {
+      const { home, homes, engine, write, snapshot } = agentFolders(st);
+      const disk = path.join(homes.agents!, "disk");
+      const away = path.join(home, "disconnected");
+      const piHome = homes.pi!;
+      const subDir = path.join(disk, "sub");
+      const subPiDir = path.join(subDir, "pi");
+      const rootPiDir = path.join(disk, "pi");
+      fs.mkdirSync(path.join(subDir, "nested", "real-team"), { recursive: true });
+      fs.mkdirSync(path.join(subDir, "real-team"), { recursive: true });
+      fs.renameSync(piHome, subPiDir);
+      fs.mkdirSync(rootPiDir, { recursive: true });
+      write(".agents/disk/sub/pi/extensions/guard-sub.ts", "export default function () {}\n");
+      write(".agents/disk/pi/extensions/guard-root.ts", "export default function () {}\n");
+      const subSettings = path.join(subPiDir, "settings.json");
+      const rootSettings = path.join(rootPiDir, "settings.json");
+      const originalSub = '{"scope":"sub"}\n';
+      const originalRoot = '{"scope":"root"}\n';
+      fs.writeFileSync(subSettings, originalSub);
+      fs.writeFileSync(rootSettings, originalRoot);
+      const teamLink = path.join(subDir, "team");
+      link(teamLink, "nested/real-team");
+      link(piHome, "../.agents/disk/sub/team/../../pi");
 
-    const subGuard = snapshot().hooks.find((hook) => hook.rootId === "pi" && hook.name === "guard-sub.ts");
-    assert.ok(subGuard);
-    engine.toggleHook(subGuard.id, false);
-    assert.notEqual(fs.readFileSync(subSettings, "utf8"), originalSub);
+      const subGuard = snapshot().hooks.find((hook) => hook.rootId === "pi" && hook.name === "guard-sub.ts");
+      assert.ok(subGuard);
+      engine.toggleHook(subGuard.id, false);
+      assert.notEqual(fs.readFileSync(subSettings, "utf8"), originalSub);
 
-    fs.unlinkSync(teamLink);
-    link(teamLink, "real-team");
-    const rootGuard = snapshot().hooks.find((hook) => hook.rootId === "pi" && hook.name === "guard-root.ts");
-    assert.ok(rootGuard);
-    engine.toggleHook(rootGuard.id, false);
-    assert.notEqual(fs.readFileSync(rootSettings, "utf8"), originalRoot);
+      fs.unlinkSync(teamLink);
+      link(teamLink, "real-team");
+      const rootGuard = snapshot().hooks.find((hook) => hook.rootId === "pi" && hook.name === "guard-root.ts");
+      assert.ok(rootGuard);
+      engine.toggleHook(rootGuard.id, false);
+      assert.notEqual(fs.readFileSync(rootSettings, "utf8"), originalRoot);
 
-    const statePath = path.join(homes.packdeck, "state.json");
-    const beforeAway = Object.values((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, { path: string }> }).files).map((book) => book.path).sort();
-    assert.deepEqual(beforeAway, [rootSettings, subSettings].sort());
+      const statePath = path.join(homes.packdeck, "state.json");
+      const beforeAway = Object.values((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, { path: string }> }).files).map((book) => book.path).sort();
+      assert.deepEqual(beforeAway, [rootSettings, subSettings].sort());
 
-    fs.renameSync(disk, away);
-    fs.mkdirSync(disk);
-    fs.writeFileSync(path.join(disk, "marker.txt"), "keep\n");
-    const restoreWhileAway = engine.restore();
-    assert.ok(restoreWhileAway.some((line) => line.startsWith(`Packdeck found ${piHome} missing,`)), restoreWhileAway.join("\n"));
-    const whileAway = Object.values((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, { path: string }> }).files).map((book) => book.path).sort();
-    assert.deepEqual(whileAway, [rootSettings, subSettings].sort());
-    assert.equal(fs.readFileSync(path.join(disk, "marker.txt"), "utf8"), "keep\n");
+      if (layout === "sub-empty-root-intact") {
+        fs.renameSync(subDir, away);
+        fs.mkdirSync(subDir);
+        const restorePartial = engine.restore();
+        assert.ok(restorePartial.some((line) => line.startsWith(`Packdeck found ${piHome} empty,`)), restorePartial.join("\n"));
+        assert.equal(fs.readFileSync(rootSettings, "utf8"), originalRoot);
+        const kept = Object.values((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, { path: string }> }).files).map((book) => book.path);
+        assert.deepEqual(kept, [subSettings]);
+        assert.deepEqual(fs.readdirSync(subDir), []);
 
-    fs.unlinkSync(path.join(disk, "marker.txt"));
-    fs.rmdirSync(disk);
-    fs.renameSync(away, disk);
-    const after = engine.restore();
-    assert.equal(after.some((line) => line.startsWith(`Packdeck found ${piHome} missing,`)), false, after.join("\n"));
-    assert.equal(fs.readFileSync(subSettings, "utf8"), originalSub);
-    assert.equal(fs.readFileSync(rootSettings, "utf8"), originalRoot);
-    assert.deepEqual((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, unknown> }).files, {});
-  });
+        fs.rmdirSync(subDir);
+        fs.renameSync(away, subDir);
+        const after = engine.restore();
+        assert.equal(after.some((line) => line.startsWith(`Packdeck found ${piHome} `)), false, after.join("\n"));
+        assert.equal(fs.readFileSync(subSettings, "utf8"), originalSub);
+        assert.deepEqual((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, unknown> }).files, {});
+        return;
+      }
+
+      fs.renameSync(disk, away);
+      if (layout === "disk-marker") {
+        fs.mkdirSync(disk);
+        fs.writeFileSync(path.join(disk, "marker.txt"), "keep\n");
+      } else if (layout === "sub-marker") {
+        fs.mkdirSync(subDir, { recursive: true });
+        fs.writeFileSync(path.join(subDir, "marker.txt"), "keep\n");
+      } else {
+        fs.mkdirSync(subDir, { recursive: true });
+      }
+      const expectedWord = layout === "sub-empty" ? "empty" : "missing";
+      const restoreWhileAway = engine.restore();
+      assert.ok(restoreWhileAway.some((line) => line.startsWith(`Packdeck found ${piHome} ${expectedWord},`)), `${layout}: ${restoreWhileAway.join("\n")}`);
+      const whileAway = Object.values((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, { path: string }> }).files).map((book) => book.path).sort();
+      assert.deepEqual(whileAway, [rootSettings, subSettings].sort(), layout);
+
+      if (layout === "disk-marker") {
+        assert.equal(fs.readFileSync(path.join(disk, "marker.txt"), "utf8"), "keep\n");
+        fs.unlinkSync(path.join(disk, "marker.txt"));
+      } else if (layout === "sub-marker") {
+        assert.equal(fs.readFileSync(path.join(subDir, "marker.txt"), "utf8"), "keep\n");
+        fs.unlinkSync(path.join(subDir, "marker.txt"));
+        fs.rmdirSync(subDir);
+      } else {
+        assert.deepEqual(fs.readdirSync(subDir), []);
+        fs.rmdirSync(subDir);
+      }
+      fs.rmdirSync(disk);
+      fs.renameSync(away, disk);
+      const after = engine.restore();
+      assert.equal(after.some((line) => line.startsWith(`Packdeck found ${piHome} ${expectedWord},`)), false, `${layout}: ${after.join("\n")}`);
+      assert.equal(fs.readFileSync(subSettings, "utf8"), originalSub, layout);
+      assert.equal(fs.readFileSync(rootSettings, "utf8"), originalRoot, layout);
+      assert.deepEqual((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, unknown> }).files, {}, layout);
+    });
+  }
 });
 
 test("a stepping link with an identifiable Codex or Kimi record preserves refusal of an unrecorded broken Grok link", { skip }, (t) => {
