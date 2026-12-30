@@ -69,7 +69,7 @@ import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./appr
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { MOD_LEFT_OUT, modsBesideParts, packMods, type ListedMod } from "./mods.ts";
 import { gateFrontMatter, packParts, shownEntries, SOURCE_LIMITS, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, isGone, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -87,10 +87,9 @@ import {
   availableMembers,
   ensureHome,
   fileStep,
-  goneHeldNames,
   goneSkills,
   unopenedFolderForHeldName,
-  unopenedWholeFolders,
+  wholeFolderStatus,
   inventoryOf,
   loadHeldNames,
   isSkillMember,
@@ -333,9 +332,9 @@ export function openEngine(options: EngineOptions) {
   const baseHomes = initial.homes;
   options = { ...initial };
   const registry = (base = baseHomes, images = false) => configuredAgentRegistry(base, options.home, images);
-  const currentSkillRoots = () => {
-    try { return registry().homes.skillRoots; }
-    catch { return options.homes.skillRoots; }
+  const currentHomes = (): Homes => {
+    try { return registry().homes; }
+    catch { return options.homes; }
   };
   const reservedRoots = () => registry().reserved;
   const effectiveHomes = () => {
@@ -815,7 +814,7 @@ export function openEngine(options: EngineOptions) {
       if (!hasProfileMember(profile, resolved)) appendProfileMember(profile, resolved);
     }
     const packs = loadPacks(options.home);
-    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home), options.homes.skillRoots);
+    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home), options.homes);
     let report: ApplyReport | null = null;
     if (profile.on) report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     else {
@@ -868,7 +867,7 @@ export function openEngine(options: EngineOptions) {
     if (index < 0 && skillName !== undefined && (member?.kind ?? "skill") === "skill" && keepsName(options.home, name, packId, skillName)) {
       const held = loadHeldNames(options.home);
       const packs = loadPacks(options.home);
-      const blocked = unopenedFolderForHeldName(profile, packs, held, skillName, options.homes.skillRoots);
+      const blocked = unopenedFolderForHeldName(profile, packs, held, skillName, options.homes);
       if (blocked) {
         throw new PackdeckError(`${couldNotOpen(blocked)}, so ${name} cannot give up the name ${skillName} until the folder opens`);
       }
@@ -880,12 +879,12 @@ export function openEngine(options: EngineOptions) {
       let metUnopened: ClosedFolder | undefined;
       for (const entry of heldForProfile) {
         const root = options.homes.skillRoots.find((item) => `installed:${item.id}` === entry.packId);
-        if (root) scanRoot(options.home, root, referenced, quarantine, { unopened: (folder, error) => { metUnopened ??= { path: folder, error }; } });
+        if (root) scanRoot(options.home, root, referenced, quarantine, { unopened: (folder, error) => { if (!isGone(error)) metUnopened ??= { path: folder, error }; } });
       }
       if (metUnopened) {
         throw new PackdeckError(`${couldNotOpen(metUnopened)}, so ${name} cannot give up the name ${skillName} until the folder opens`);
       }
-      const folder = releaseHeldName(options.home, profile, packId, skillName, options.homes.skillRoots);
+      const folder = releaseHeldName(options.home, profile, packId, skillName, options.homes);
       if (folder !== null) {
         const effects = [`${name} no longer keeps the name ${skillName}. A skill of that name put back in ${folder} is part of the profile again`];
         return { profile, report: { clashes: [], effects, commands: [] } };
@@ -1495,7 +1494,7 @@ export function openEngine(options: EngineOptions) {
       const { source: chosen, ignoredLinkPart } = sourceOptions
         ? sourceWithVersion(options.home, source, sourceOptions)
         : { source, ignoredLinkPart: undefined };
-      const pack = addPackAtomic(options.home, chosen, skillFolders, sourceOptions, options.homes.skillRoots);
+      const pack = addPackAtomic(options.home, chosen, skillFolders, sourceOptions, options.homes);
       return ignoredLinkPart === undefined ? pack : { ...pack, ignoredLinkPart };
     },
     stageMix(name: string, profiles: string[]) {
@@ -1835,7 +1834,7 @@ export function openEngine(options: EngineOptions) {
     confirmDraft(id: string, confirmation: PersonConfirmation = {}) {
       const kind = draftKind(options.home, id);
       if (kind === "build") return confirmBuild(options.home, id, confirmation);
-      return kind === "import" ? confirmImport(options.home, id, reservedRoots) : confirmMix(options.home, options.homes.skillRoots, id);
+      return kind === "import" ? confirmImport(options.home, id, reservedRoots, currentHomes()) : confirmMix(options.home, options.homes.skillRoots, id);
     },
     // The reader's view of a staged draft: its files as staged, read as text. Only a listed file is read, so a name
     // cannot reach outside the draft; links are never listed or followed.
@@ -2549,10 +2548,10 @@ export function openEngine(options: EngineOptions) {
       });
     },
     previewProfileImport(input: string | unknown, opts?: { mode?: ImportMode }): ProfileImportPreview {
-      return previewPortableProfileImport(options.home, input, { ...opts, skillRoots: currentSkillRoots() });
+      return previewPortableProfileImport(options.home, input, { ...opts, homes: currentHomes() });
     },
     importProfiles(input: string | unknown, opts?: { mode?: ImportMode; digest?: string; picks?: Record<string, string> }): ImportProfilesResult {
-      return applyPortableProfileImport(options.home, input, { ...opts, skillRoots: options.homes.skillRoots });
+      return applyPortableProfileImport(options.home, input, { ...opts, homes: options.homes });
     },
     addToProfile(
       name: string,
@@ -3267,13 +3266,13 @@ export function openEngine(options: EngineOptions) {
       const held = loadHeldNames(options.home);
       const hasWhole = profiles.some((profile) => profile.members.some((member) => isWholePackMember(member) && member.packId.startsWith("installed:")));
       const packs = held.length > 0 || hasWhole ? loadPacks(options.home) : [];
-      const roots = currentSkillRoots();
+      const { goneNames, unopenedWholeFolders } = hasWhole ? wholeFolderStatus(profiles, packs, held, currentHomes()) : { goneNames: [], unopenedWholeFolders: [] };
       return {
         profiles,
         // Skills gone from a folder a profile holds whole, whose names it still keeps.
-        goneNames: profiles.flatMap((profile) => goneHeldNames(profile, packs, held, roots).map(({ packId, name }) => ({ profile: profile.name, packId, name }))),
+        goneNames,
         // Whole installed folders held by a profile that Packdeck could not open, so their kept names stay taken.
-        unopenedWholeFolders: profiles.flatMap((profile) => unopenedWholeFolders(profile, packs, held, roots)),
+        unopenedWholeFolders,
         clashes: clashes(options.home, profiles, switches),
         switches,
         ...(switchesError ? { switchesError } : {}),
@@ -3401,7 +3400,7 @@ export function openEngine(options: EngineOptions) {
       return updatePack(options.home, id, locked, reservedRoots, (source, kind) => {
         if (kind === "link") assertLinkSourceOn(source);
         else assertOn(`link-source:${kind}`, "Links from this kind of source");
-      }, options.network, () => options.homes.skillRoots);
+      }, options.network, () => options.homes);
     },
     setBatchLibrarySwitch(enabled: boolean): { batchLibrarySwitch: "on" | "off" } {
       const before = loadSettings(options.home);

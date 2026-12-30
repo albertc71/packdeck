@@ -10,8 +10,8 @@ import { insideSource, packDir, pathsOverlap, packFilesRoot } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
 import { replacePluginPath, withPluginWrites, writeDigest, treeDigests } from "./plugin-writes.ts";
 import { resolveLinks } from "./resolve-links.ts";
-import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, gitSkillTrees, loadPack, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, removeTree, savePack } from "./store.ts";
-import type { Homes, PackRecord } from "./types.ts";
+import { addPack, assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, ensureHome, gitSkillTrees, loadPack, loadProfiles, loadSettings, packStorage, PackdeckError, parseSource, removeTree, savePack, type WholeFolderRoots } from "./store.ts";
+import type { PackRecord } from "./types.ts";
 
 type CheckSource = (source: string, kind: "github" | "folder" | "link") => void;
 
@@ -116,7 +116,7 @@ function gitContentsChanged(old: ReturnType<typeof current>, beforeRoot: string,
   return treeChanged || pluginFiles(path.join(old.target, "files"), old.pack) !== pluginFiles(afterRoot, next);
 }
 
-export async function updatePack(home: string, id: string, locked: <T>(run: () => T) => T, roots: () => Iterable<string>, check: CheckSource, network?: NetworkOptions, skillRoots?: () => Homes["skillRoots"]) {
+export async function updatePack(home: string, id: string, locked: <T>(run: () => T) => T, roots: () => Iterable<string>, check: CheckSource, network?: NetworkOptions, folderRoots?: () => WholeFolderRoots) {
   const old = locked(() => {
     const state = current(home, id, roots, check);
     const { whole: expected, below: [digest] } = treeDigests(state.target, [["files"]]);
@@ -153,7 +153,7 @@ export async function updatePack(home: string, id: string, locked: <T>(run: () =
       current(home, id, roots, check);
       if (writeDigest(target) !== expected) throw new PackdeckError(`${id} changed during the update; try again`);
       if (changed || !pack.refresh) {
-        assertProfilesCompatibleWithPack(home, next, skillRoots?.());
+        assertProfilesCompatibleWithPack(home, next, folderRoots?.());
         // Old Git metadata was never fingerprinted. Keep it with the original checkout rather than discarding it.
         const retain = !pack.refresh && !old.staged && pack.commit ? path.join(home, "backups", `pack-${randomUUID()}`) : undefined;
         withPluginWrites(home, () => replacePluginPath(target, from, { expected, retain }), [[from, prepared]]);

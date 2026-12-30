@@ -43,17 +43,14 @@ function packdeckCli(home: string, ...args: string[]) {
   return { status, stdout, stderr: stderr.trim() };
 }
 
-// Bounded check of one rule on the real engine: while an installed skills folder that a profile holds whole cannot be
-// opened (via its parent, itself under 000/300/400, or a subfolder inside it), across profile on/off, skill still there
-// or deleted beforehand, and before or after a scan:
-// 1. status() never lists that skill in goneNames and reports the unopened folder in unopenedWholeFolders.
-// 2. addToProfile, addManyToProfile, plugins.check/apply, previewProfileImport/importProfiles, add (re-add lost pack)
-//    and update (when off) all refuse a colliding pack naming the unopened folder rather than calling the skill gone,
-//    while still allowing a non-colliding pack.
-// 3. removeFromProfile refuses to give up the kept name (including letter-case variants) naming the unopened folder and
-//    leaves held-names.json unchanged.
-// 4. Once the folder opens again, a skill that is still there cannot be freed and blocks duplicates, while a skill that
-//    was deleted before closing returns to goneNames and can be freed.
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Exhaustive bounded check over 52 real-engine states: profile on/off × skill present or deleted beforehand ×
+// before/after scan × 8 folder closure modes (.claude 000/400, .claude/skills 000/300/400, skill subfolder 000/400
+// when present, sibling subfolder 000 when deleted). Portable import and pack update are checked only while Daily is
+// off because turning a profile on causes active-profile guards to refuse before skill clash checks run.
 test("bounded check: while a whole installed skills folder cannot be opened, its skills are never called gone or freed across every route", {
   skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
 }, async (t) => {
@@ -89,6 +86,14 @@ test("bounded check: while a whole installed skills folder cannot be opened, its
       close: (_homes, claudeSkills) => {
         const sub = path.join(claudeSkills, "code-review");
         return { expectedPath: sub, reopen: denyRead(sub) };
+      },
+    },
+    {
+      label: ".claude/skills/code-review 400 (denyEntry)",
+      onlyWhenDeleted: false,
+      close: (_homes, claudeSkills) => {
+        const sub = path.join(claudeSkills, "code-review");
+        return { expectedPath: sub, reopen: denyEntry(sub) };
       },
     },
     {
@@ -131,7 +136,6 @@ test("bounded check: while a whole installed skills folder cannot be opened, its
           engine.addToProfile("Daily", "handbook");
           if (on) engine.on("Daily");
 
-          // Export a bundle that merges `notes` into `Daily`.
           engine.createProfile("Incoming");
           engine.addToProfile("Incoming", "notes");
           const bundle = JSON.parse(engine.exportProfiles({ profiles: ["Incoming"] }).json);
@@ -149,26 +153,17 @@ test("bounded check: while a whole installed skills folder cannot be opened, its
             assert.ok(msg.includes("Daily already holds a skill named code-review"), `${label} (${route}): ${msg}`);
             assert.ok(!msg.includes("is gone from"), `${label} (${route}): must not call skill gone: ${msg}`);
             assert.ok(!msg.includes("remove code-review from Daily"), `${label} (${route}): must not advise removing: ${msg}`);
-            // When not scanned and not deleted beforehand, pack.json still lists code-review as present; otherwise it must name expectedPath.
-            if (scannedAfterClose || deletedBeforeClose) {
-              assert.ok(msg.includes(`Packdeck could not open ${expectedPath} (EACCES)`), `${label} (${route}): ${msg}`);
-              assert.ok(msg.includes("so Daily keeps that name until the folder opens"), `${label} (${route}): ${msg}`);
-            }
+            assert.ok(msg.includes(`Packdeck could not open ${expectedPath} (EACCES)`), `${label} (${route}): ${msg}`);
+            assert.ok(msg.includes("so Daily keeps that name until the folder opens"), `${label} (${route}): ${msg}`);
           };
 
           try {
             if (scannedAfterClose) engine.scan();
 
-            // 1. status(): never lists code-review in goneNames, reports expectedPath in unopenedWholeFolders.
-            // Without a scan while a skill subfolder closed, pack.json still lists code-review as present so status()
-            // checks only the root folder itself until a scan drops the unreadable subfolder.
             const st = engine.status();
             assert.deepEqual(st.goneNames, [], `${label}: goneNames`);
-            if (scannedAfterClose || deletedBeforeClose || (!closure.label.includes("/code-review") && !closure.label.includes("/other"))) {
-              assert.deepEqual(st.unopenedWholeFolders, [{ profile: "Daily", packId: "installed:claude", path: expectedPath, code: "EACCES" }], `${label}: unopenedWholeFolders`);
-            }
+            assert.deepEqual(st.unopenedWholeFolders, [{ profile: "Daily", packId: "installed:claude", path: expectedPath, code: "EACCES" }], `${label}: unopenedWholeFolders`);
 
-            // 2. removeFromProfile refuses giving up the name (exact and letter-case variant) and keeps held-names.json intact.
             const heldBefore = readHeld();
             for (const attemptName of ["code-review", "Code-Review"]) {
               assert.throws(
@@ -181,7 +176,6 @@ test("bounded check: while a whole installed skills folder cannot be opened, its
               assert.equal(readHeld(), heldBefore, `${label}: held-names unchanged after remove ${attemptName}`);
             }
 
-            // 3. addToProfile and addManyToProfile refuse with unopened folder message.
             assert.throws(
               () => engine.addToProfile("Daily", "notes"),
               (error: Error) => { mustBeUnopenedNotice(error.message, "addToProfile"); return true; },
@@ -191,7 +185,6 @@ test("bounded check: while a whole installed skills folder cannot be opened, its
               (error: Error) => { mustBeUnopenedNotice(error.message, "addManyToProfile"); return true; },
             );
 
-            // 4. Change set check and apply refuse adding notes.
             const set = { operations: [{ op: "add-member" as const, profile: "profile:Daily", pack: "pack:notes" }] };
             const checked = engine.plugins.check(set);
             assert.equal(checked.ok, false, `${label}: plugins.check`);
@@ -201,7 +194,6 @@ test("bounded check: while a whole installed skills folder cannot be opened, its
               (error: Error) => { mustBeUnopenedNotice(error.message, "plugins.apply"); return true; },
             );
 
-            // 5. Portable profile import refuses merging notes (when profile is off; when on, active blocks first).
             if (!on) {
               const preview = engine.previewProfileImport(bundle, { mode: "merge" });
               assert.equal(preview.canApply, false, `${label}: previewProfileImport`);
@@ -212,19 +204,16 @@ test("bounded check: while a whole installed skills folder cannot be opened, its
               );
             }
 
-            // 6. Re-adding a lost library pack (`handbook`) that now brings `code-review` refuses.
             const handbookCopy = path.join(homes.packdeck, "library", "handbook");
             const addedConflict = path.join(handbook, "skills", "code-review");
             writeSkill(addedConflict, "code-review");
             if (!on) {
-              // 6a. Updating `handbook` while Daily is off refuses and keeps library unchanged.
               await assert.rejects(
                 () => engine.update("handbook"),
                 (error: Error) => { mustBeUnopenedNotice(error.message, "update"); return true; },
               );
               assert.equal(fs.existsSync(path.join(handbookCopy, "files", "skills", "code-review")), false, `${label}: update left library alone`);
             }
-            // 6b. Re-adding lost `handbook` refuses and leaves library slot absent.
             fs.renameSync(handbookCopy, path.join(root, "handbook.bak"));
             assert.throws(
               () => engine.add(handbook),
@@ -234,14 +223,12 @@ test("bounded check: while a whole installed skills folder cannot be opened, its
             fs.rmSync(addedConflict, { recursive: true });
             fs.renameSync(path.join(root, "handbook.bak"), handbookCopy);
 
-            // 7. Non-colliding pack `extra` can still be added.
             engine.addToProfile("Daily", "extra");
             assert.ok(engine.status().profiles.find((p) => p.name === "Daily")!.members.some((m) => m.packId === "extra"), `${label}: extra added`);
           } finally {
             reopen();
           }
 
-          // 8. After reopening, check recovery behavior.
           engine.scan();
           assert.deepEqual(engine.status().unopenedWholeFolders, [], `${label}: reopened unopenedWholeFolders`);
           if (!deletedBeforeClose) {
@@ -259,14 +246,13 @@ test("bounded check: while a whole installed skills folder cannot be opened, its
       }
     }
   }
-  // 2 (on) * 2 (deleted) * 2 (scanned) * 6 (closures valid per deleted state) = 48 cases.
-  assert.equal(cases, 48);
+  assert.equal(cases, 52);
 });
 
-test("custom roots, added Agent roots, symlinked folders, shared names across two whole folders, unrelated closed folders, whole-folder removal, lost library and CLI all uphold the rule", {
+test("custom roots, added Agent roots, symlink boundaries, staged recovery, plain-file replacement, shared names and CLI all uphold the rule", {
   skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
 }, (t) => {
-  // 1. Custom skill root and added Agent skill root (both closed directly and via parent).
+  // Custom root and added Agent root closures.
   {
     const { root, engine } = setup(t);
     const customParent = path.join(root, "team");
@@ -309,8 +295,8 @@ test("custom roots, added Agent roots, symlinked folders, shared names across tw
         engine.scan();
         assert.deepEqual(engine.status().goneNames, [], label);
         assert.deepEqual(engine.status().unopenedWholeFolders, [{ profile: "Daily", packId, path: target, code: "EACCES" }], label);
-        assert.throws(() => engine.addToProfile("Daily", packName), new RegExp(`Packdeck could not open ${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(EACCES\\)`), label);
-        assert.throws(() => engine.removeFromProfile("Daily", packId, skillName), new RegExp(`Packdeck could not open ${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(EACCES\\)`), label);
+        assert.throws(() => engine.addToProfile("Daily", packName), new RegExp(`Packdeck could not open ${escapeRegExp(target)} \\(EACCES\\)`), label);
+        assert.throws(() => engine.removeFromProfile("Daily", packId, skillName), new RegExp(`Packdeck could not open ${escapeRegExp(target)} \\(EACCES\\)`), label);
       } finally {
         reopen();
       }
@@ -318,7 +304,140 @@ test("custom roots, added Agent roots, symlinked folders, shared names across tw
     }
   }
 
-  // 2. Symlinked skills folder behind a closed folder, and symlinked skill inside an open skills folder behind a closed folder.
+  // Added Agent denied parent combined with lost library inventory after reopening the engine:
+  // agentRegistry drops the Agent's root from scannable skillRoots, yet status, clashes, staged recovery and release still protect it.
+  {
+    const { root, homes, engine, readHeld } = setup(t);
+    const agentHome = path.join(root, ".deepseek");
+    const agentSkills = path.join(agentHome, "skills");
+    writeSkill(path.join(agentSkills, "deploy-checks"), "deploy-checks");
+    engine.plugins.apply({
+      operations: [{
+        op: "add",
+        id: "agent:deepseek",
+        manifest: { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }] },
+      }],
+    });
+    const agentPackId = "installed:agent-deepseek-0";
+
+    const clash2 = path.join(root, "clash2");
+    writeSkill(path.join(clash2, "skills", "deploy-checks"), "deploy-checks");
+    const handbook = path.join(root, "handbook");
+    writeSkill(path.join(handbook, "skills", "api-design"), "api-design");
+    engine.add(clash2);
+    engine.add(handbook);
+    engine.scan();
+
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", agentPackId);
+    engine.addToProfile("Daily", "handbook");
+
+    engine.createProfile("Incoming");
+    engine.addToProfile("Incoming", "clash2");
+    const bundle = JSON.parse(engine.exportProfiles({ profiles: ["Incoming"] }).json);
+    bundle.profiles[0].name = "Daily";
+    engine.deleteProfile("Incoming");
+
+    fs.rmSync(path.join(homes.packdeck, "library"), { recursive: true });
+    writeSkill(path.join(handbook, "skills", "deploy-checks"), "deploy-checks");
+    const reopenAgent = denyRead(agentHome);
+    try {
+      const reopened = openEngine({ home: homes.packdeck, homes: defaultHomes(root), allowRoots: [root], registerWithCli: false });
+      assert.deepEqual(reopened.status().goneNames, []);
+      assert.deepEqual(reopened.status().unopenedWholeFolders, [{ profile: "Daily", packId: agentPackId, path: agentHome, code: "EACCES" }]);
+
+      const heldBefore = readHeld();
+      assert.throws(
+        () => reopened.removeFromProfile("Daily", agentPackId, "deploy-checks"),
+        new RegExp(`Packdeck could not open ${escapeRegExp(agentHome)} \\(EACCES\\), so Daily cannot give up the name deploy-checks until the folder opens`),
+      );
+      assert.equal(readHeld(), heldBefore);
+
+      assert.throws(
+        () => reopened.add(handbook),
+        new RegExp(`Packdeck could not open ${escapeRegExp(agentHome)} \\(EACCES\\), so Daily keeps that name until the folder opens`),
+      );
+
+      reopened.add(clash2);
+      assert.throws(() => reopened.addToProfile("Daily", "clash2"), /unknown pack installed:agent-deepseek-0/);
+      const preview = reopened.previewProfileImport(bundle, { mode: "merge" });
+      assert.equal(preview.canApply, false);
+      assert.match(preview.profiles[0].blockDetail!, new RegExp(`Packdeck could not open ${escapeRegExp(agentHome)} \\(EACCES\\)`));
+      assert.throws(
+        () => reopened.importProfiles(bundle, { mode: "merge", digest: preview.digest }),
+        new RegExp(`Packdeck could not open ${escapeRegExp(agentHome)} \\(EACCES\\)`),
+      );
+
+      const staged = reopened.stageFolder(handbook);
+      reopened.validateDraft(staged.id, { selection: staged.choices.map((choice) => choice.code) });
+      assert.throws(
+        () => reopened.confirmDraft(staged.id),
+        new RegExp(`Packdeck could not open ${escapeRegExp(agentHome)} \\(EACCES\\), so Daily keeps that name until the folder opens`),
+      );
+      reopened.cancelDraft(staged.id);
+      assert.equal(readHeld(), heldBefore);
+    } finally {
+      reopenAgent();
+    }
+    fs.rmSync(path.join(handbook, "skills", "deploy-checks"), { recursive: true });
+    const afterOpen = openEngine({ home: homes.packdeck, homes: defaultHomes(root), allowRoots: [root], registerWithCli: false });
+    afterOpen.add(handbook);
+    afterOpen.scan();
+    assert.deepEqual(afterOpen.status().unopenedWholeFolders, []);
+    assert.deepEqual(afterOpen.status().goneNames, []);
+    assert.throws(() => afterOpen.addToProfile("Daily", "clash2"), /Daily already holds a skill named deploy-checks/);
+  }
+
+  // Replacing an added Agent's root or parent with a symlink must never open or list the link target.
+  {
+    const { root, homes, engine } = setup(t);
+    const agentHome = path.join(root, ".deepseek");
+    const agentSkills = path.join(agentHome, "skills");
+    writeSkill(path.join(agentSkills, "deploy-checks"), "deploy-checks");
+    engine.plugins.apply({
+      operations: [{
+        op: "add",
+        id: "agent:deepseek",
+        manifest: { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }] },
+      }],
+    });
+    const agentPackId = "installed:agent-deepseek-0";
+    engine.scan();
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", agentPackId);
+
+    const outside = scratchFolder(t, "packdeck-outside-link-target-");
+    const outsideClosed = path.join(outside, "secret");
+    fs.mkdirSync(outsideClosed, { recursive: true });
+    const clash = path.join(root, "clash");
+    writeSkill(path.join(clash, "skills", "deploy-checks"), "deploy-checks");
+    engine.add(clash);
+
+    const reopenOutside = denyRead(outsideClosed);
+    try {
+      fs.rmSync(agentSkills, { recursive: true });
+      fs.symlinkSync(outside, agentSkills, "dir");
+
+      const st = engine.status();
+      assert.deepEqual(st.unopenedWholeFolders, []);
+      assert.throws(() => engine.addToProfile("Daily", "clash"), (error: Error) => {
+        assert.ok(!error.message.includes(outside), `must not probe link target: ${error.message}`);
+        assert.ok(!error.message.includes("Packdeck could not open"), error.message);
+        return true;
+      });
+
+      // Also check after losing the library and replacing the Agent's parent folder with a symlink.
+      fs.rmSync(path.join(homes.packdeck, "library"), { recursive: true });
+      fs.rmSync(agentHome, { recursive: true });
+      fs.symlinkSync(outside, agentHome, "dir");
+      const reopened = openEngine({ home: homes.packdeck, homes: defaultHomes(root), allowRoots: [root], registerWithCli: false });
+      assert.deepEqual(reopened.status().unopenedWholeFolders, []);
+    } finally {
+      reopenOutside();
+    }
+  }
+
+  // Symlinked built-in skills folder behind a closed folder, and symlinked skill inside an open skills folder.
   {
     const { root, engine, claudeSkills } = setup(t);
     const backing = path.join(root, "dotfiles");
@@ -337,8 +456,8 @@ test("custom roots, added Agent roots, symlinked folders, shared names across tw
       engine.scan();
       assert.deepEqual(engine.status().goneNames, []);
       assert.deepEqual(engine.status().unopenedWholeFolders, [{ profile: "Daily", packId: "installed:claude", path: claudeSkills, code: "EACCES" }]);
-      assert.throws(() => engine.removeFromProfile("Daily", "installed:claude", "code-review"), new RegExp(`Packdeck could not open ${claudeSkills.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(EACCES\\)`));
-      assert.throws(() => engine.addToProfile("Daily", "notes"), new RegExp(`Packdeck could not open ${claudeSkills.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(EACCES\\)`));
+      assert.throws(() => engine.removeFromProfile("Daily", "installed:claude", "code-review"), new RegExp(`Packdeck could not open ${escapeRegExp(claudeSkills)} \\(EACCES\\)`));
+      assert.throws(() => engine.addToProfile("Daily", "notes"), new RegExp(`Packdeck could not open ${escapeRegExp(claudeSkills)} \\(EACCES\\)`));
     } finally {
       reopen();
     }
@@ -352,14 +471,14 @@ test("custom roots, added Agent roots, symlinked folders, shared names across tw
       engine.scan();
       assert.deepEqual(engine.status().goneNames, []);
       assert.deepEqual(engine.status().unopenedWholeFolders, [{ profile: "Daily", packId: "installed:claude", path: linkedSkill, code: "EACCES" }]);
-      assert.throws(() => engine.removeFromProfile("Daily", "installed:claude", "code-review"), new RegExp(`Packdeck could not open ${linkedSkill.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(EACCES\\)`));
+      assert.throws(() => engine.removeFromProfile("Daily", "installed:claude", "code-review"), new RegExp(`Packdeck could not open ${escapeRegExp(linkedSkill)} \\(EACCES\\)`));
     } finally {
       reopen2();
     }
   }
 
-  // 3. Two whole folders sharing a link-equivalent name: closing one blocks freeing through EITHER folder,
-  //    while a deleted skill unique to the open folder stays in goneNames and remains releasable.
+  // Two whole folders sharing a link-equivalent name: closing one blocks freeing through either folder,
+  // while a deleted skill unique to the open folder stays in goneNames and remains releasable.
   {
     const { root, homes, engine, claudeSkills, codexSkills, readHeld } = setup(t);
     writeSkill(path.join(claudeSkills, "code-review"), "code-review");
@@ -369,10 +488,10 @@ test("custom roots, added Agent roots, symlinked folders, shared names across tw
     engine.add(notes);
     engine.scan();
     engine.createProfile("Daily");
-    // Add codex BEFORE claude so open folder appears first in profile.members.
+    // Add codex before claude so the open folder appears first in profile.members.
     engine.addToProfile("Daily", "installed:codex");
     engine.addToProfile("Daily", "installed:claude");
-    // Put link-equivalent skills into both held folders afterwards, as in real use.
+    // Add colliding skills after holding both folders, since addToProfile refuses adding an already-colliding folder.
     writeSkill(path.join(claudeSkills, "release"), "ops:release");
     writeSkill(path.join(codexSkills, "release"), "ops-release");
     engine.scan();
@@ -390,12 +509,11 @@ test("custom roots, added Agent roots, symlinked folders, shared names across tw
       for (const [packId, name] of [["installed:codex", "ops-release"], ["installed:claude", "ops:release"]] as const) {
         assert.throws(
           () => engine.removeFromProfile("Daily", packId, name),
-          new RegExp(`Packdeck could not open ${homes.claude.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(EACCES\\), so Daily cannot give up the name ${name} until the folder opens`),
+          new RegExp(`Packdeck could not open ${escapeRegExp(homes.claude)} \\(EACCES\\), so Daily cannot give up the name ${name} until the folder opens`),
         );
       }
       assert.equal(readHeld(), heldBefore);
-      assert.throws(() => engine.addToProfile("Daily", "notes"), new RegExp(`Packdeck could not open ${homes.claude.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(EACCES\\)`));
-      // Unrelated deleted skill in open codex folder IS still releasable.
+      assert.throws(() => engine.addToProfile("Daily", "notes"), new RegExp(`Packdeck could not open ${escapeRegExp(homes.claude)} \\(EACCES\\)`));
       engine.removeFromProfile("Daily", "installed:codex", "deploy-checks");
       assert.deepEqual(engine.status().goneNames, []);
     } finally {
@@ -403,38 +521,96 @@ test("custom roots, added Agent roots, symlinked folders, shared names across tw
     }
   }
 
-  // 4. Unrelated closed folder (.codex) does NOT block releasing a truly gone skill in open .claude;
-  //    removing the WHOLE closed folder itself still succeeds; lost library still detects closed folder via skillRoots.
+  // Staged folder recovery (both lost library and lost pack files) with Claude closed names ~/.claude,
+  // unrelated closed folders do not block open gone names, and replacing skills/ with a plain file allows release.
   {
-    const { root, homes, engine, claudeSkills, codexSkills } = setup(t);
+    const { root, homes, engine, claudeSkills, codexSkills, readHeld } = setup(t);
     writeSkill(path.join(claudeSkills, "code-review"), "code-review");
+    writeSkill(path.join(claudeSkills, "sql-tuning"), "sql-tuning");
     writeSkill(path.join(codexSkills, "deploy-checks"), "deploy-checks");
-    const notes = path.join(root, "notes");
-    writeSkill(path.join(notes, "skills", "code-review"), "code-review");
-    engine.add(notes);
+    const handbook = path.join(root, "handbook");
+    writeSkill(path.join(handbook, "skills", "api-design"), "api-design");
+    const sqlPack = path.join(root, "sql-pack");
+    writeSkill(path.join(sqlPack, "skills", "sql-tuning"), "sql-tuning");
+    const reviewPack = path.join(root, "review-pack");
+    writeSkill(path.join(reviewPack, "skills", "code-review"), "code-review");
+
+    engine.add(handbook);
+    engine.add(sqlPack);
+    engine.add(reviewPack);
     engine.scan();
     engine.createProfile("Daily");
     engine.addToProfile("Daily", "installed:claude");
+    engine.addToProfile("Daily", "handbook");
 
-    // Lost library + closed .claude still blocks and names .claude.
-    fs.rmSync(path.join(homes.packdeck, "library"), { recursive: true });
+    // Alphabetically earlier closed subfolder beside closed code-review and open sql-tuning before scan:
+    // code-review names its own closed folder while open sql-tuning keeps a plain present-skill clash.
+    const alpha = path.join(claudeSkills, "alpha");
+    fs.mkdirSync(alpha, { recursive: true });
+    const reopenAlpha = denyRead(alpha);
+    const reopenReview = denyRead(path.join(claudeSkills, "code-review"));
+    try {
+      assert.throws(
+        () => engine.addToProfile("Daily", "review-pack"),
+        new RegExp(`Packdeck could not open ${escapeRegExp(path.join(claudeSkills, "code-review"))} \\(EACCES\\)`),
+      );
+      assert.throws(() => engine.addToProfile("Daily", "sql-pack"), (error: Error) => {
+        assert.match(error.message, /Daily already holds a skill named sql-tuning/);
+        assert.ok(!error.message.includes("Packdeck could not open"), error.message);
+        return true;
+      });
+    } finally {
+      reopenReview();
+      reopenAlpha();
+      fs.rmSync(alpha, { recursive: true });
+    }
+
+    // Staged recovery path 1: lost handbook/files while pack.json remains (restoreBinding branch).
+    writeSkill(path.join(handbook, "skills", "code-review"), "code-review");
+    const handbookCopy = path.join(homes.packdeck, "library", "handbook");
+    fs.rmSync(path.join(handbookCopy, "files"), { recursive: true });
     const reopenClaude = denyRead(homes.claude);
     try {
+      const heldBefore = readHeld();
+      const draft1 = engine.stageFolder(handbook);
+      engine.validateDraft(draft1.id, { selection: draft1.choices.map((choice) => choice.code) });
+      assert.throws(
+        () => engine.confirmDraft(draft1.id),
+        new RegExp(`Packdeck could not open ${escapeRegExp(homes.claude)} \\(EACCES\\), so Daily keeps that name until the folder opens`),
+      );
+      engine.cancelDraft(draft1.id);
+      assert.equal(fs.existsSync(path.join(handbookCopy, "files")), false);
+      assert.equal(readHeld(), heldBefore);
+
+      // Staged recovery path 2: entire library lost (fresh publish branch).
+      fs.rmSync(path.join(homes.packdeck, "library"), { recursive: true });
       assert.deepEqual(engine.status().goneNames, []);
       assert.deepEqual(engine.status().unopenedWholeFolders, [{ profile: "Daily", packId: "installed:claude", path: homes.claude, code: "EACCES" }]);
       assert.throws(
         () => engine.removeFromProfile("Daily", "installed:claude", "code-review"),
-        new RegExp(`Packdeck could not open ${homes.claude.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(EACCES\\)`),
+        new RegExp(`Packdeck could not open ${escapeRegExp(homes.claude)} \\(EACCES\\)`),
       );
-      // Stopping holding the WHOLE folder itself still succeeds while .claude is closed.
+      const draft2 = engine.stageFolder(handbook);
+      engine.validateDraft(draft2.id, { selection: draft2.choices.map((choice) => choice.code) });
+      assert.throws(
+        () => engine.confirmDraft(draft2.id),
+        new RegExp(`Packdeck could not open ${escapeRegExp(homes.claude)} \\(EACCES\\), so Daily keeps that name until the folder opens`),
+      );
+      engine.cancelDraft(draft2.id);
+      assert.equal(fs.existsSync(handbookCopy), false);
+      assert.equal(readHeld(), heldBefore);
+
+      // Stopping holding the whole folder itself still succeeds while ~/.claude is closed.
       engine.removeFromProfile("Daily", "installed:claude");
-      assert.deepEqual(engine.status().profiles.find((p) => p.name === "Daily")!.members, []);
+      assert.deepEqual(engine.status().profiles.find((p) => p.name === "Daily")!.members.map((m) => m.packId), ["handbook"]);
       assert.deepEqual(engine.status().unopenedWholeFolders, []);
     } finally {
       reopenClaude();
     }
 
-    // Re-add, delete code-review genuinely, close unrelated .codex -> release succeeds.
+    // Reopen, re-hold claude, verify unrelated closed .codex does not block releasing a genuinely gone skill.
+    fs.rmSync(path.join(handbook, "skills", "code-review"), { recursive: true });
+    engine.add(handbook);
     engine.scan();
     engine.addToProfile("Daily", "installed:claude");
     fs.rmSync(path.join(claudeSkills, "code-review"), { recursive: true });
@@ -448,9 +624,18 @@ test("custom roots, added Agent roots, symlinked folders, shared names across tw
     } finally {
       reopenCodex();
     }
+
+    // Replacing ~/.claude/skills with a plain file (ENOTDIR) agrees between status() and removeFromProfile().
+    fs.rmSync(claudeSkills, { recursive: true });
+    fs.writeFileSync(claudeSkills, "plain file instead of skills folder\n");
+    engine.scan();
+    assert.deepEqual(engine.status().unopenedWholeFolders, []);
+    assert.deepEqual(engine.status().goneNames, [{ profile: "Daily", packId: "installed:claude", name: "sql-tuning" }]);
+    engine.removeFromProfile("Daily", "installed:claude", "sql-tuning");
+    assert.deepEqual(engine.status().goneNames, []);
   }
 
-  // 5. Real packdeck CLI subprocess check with fileOnlyEnv.
+  // Real packdeck CLI subprocess check with fileOnlyEnv.
   {
     const { root, homes, engine, claudeSkills, readHeld } = setup(t);
     writeSkill(path.join(claudeSkills, "code-review"), "code-review");

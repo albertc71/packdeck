@@ -71,7 +71,6 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
   const partFor = (id: string) => parts.find((part) => part.id === id)
   const catalog = getCatalog()
 
-  // Whole installed folders held by this profile that Packdeck could not open.
   const unopened = (state.data?.unopenedWholeFolders ?? []).filter((item) => item.profile === p.name)
   const unopenedPacks = new Set(unopened.map((item) => item.packId))
   // Members whose pack, or whose part, is no longer in the library still take a row, so they can be seen and removed.

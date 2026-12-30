@@ -73,7 +73,6 @@ test("A profile's page says Packdeck could not open a closed whole folder instea
     await openProfile(doc, 'Daily');
   };
 
-  // 1. Closing ~/.claude itself: Daily's page names ~/.claude with "Can't open folder", not "Gone" or "Whole pack".
   const reopenHome = denyRead(claudeHome);
   try {
     await refreshAndOpenDaily();
@@ -89,8 +88,6 @@ test("A profile's page says Packdeck could not open a closed whole folder instea
     reopenHome();
   }
 
-  // 2. Closing a subfolder (~/.claude/skills/code-review): sql-tuning stays listed, code-review is not called gone,
-  //    and the profile page names the closed subfolder.
   const reopenSub = denyRead(codeReviewDir);
   try {
     await refreshAndOpenDaily();
@@ -105,7 +102,6 @@ test("A profile's page says Packdeck could not open a closed whole folder instea
     reopenSub();
   }
 
-  // 3. Reopening restores both skills normally with no unopened-folder badge.
   await refreshAndOpenDaily();
   await until('code-review returns on Daily', () => doc.querySelector('#content')?.textContent?.includes('code-review') && !doc.querySelector('#content')?.textContent?.includes("Can't open folder"));
   assert.deepEqual(service.status().goneNames, []);

@@ -1,5 +1,6 @@
+import type { ClosedFolder } from "./closed-folders.ts";
 import { HARNESSES, type HarnessSpec } from "./harnesses.ts";
-import { manifestParents, manifestRootId, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
+import { manifestParents, manifestRootId, manifestUnopenedRoots, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { checkedLogo, fetchLogo, logoHash, readLogo } from "./agent-logo.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import type { ChangeSet, Plugin } from "./plugins.ts";
@@ -37,6 +38,7 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
   const roots = new Map(base.skillRoots.map((root) => [root.id, root]));
   const unavailable = new Map<string, string[]>();
   const unresolvedParents: string[] = [];
+  const unopenedAgentRoots = new Map<string, ClosedFolder>();
   const specs = HARNESSES.filter((spec) => spec.id !== "custom" && !records.get(spec.id)?.removed);
   for (const [id, plugin] of records) {
     if (!plugin.manifest) continue;
@@ -52,6 +54,7 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
       // Keep names for collision checks and removal, never paths for scanning or Restore.
       unavailable.set(plugin.id, plugin.manifest.skills.map((_, index) => manifestRootId(id, index)));
       unresolvedParents.push(...manifestParents(plugin.manifest, base));
+      for (const [rootId, closed] of manifestUnopenedRoots(plugin.manifest, base)) unopenedAgentRoots.set(rootId, closed);
       plugin.detail = error instanceof Error ? error.message : String(error);
     }
   }
@@ -63,7 +66,7 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
     return harnesses.length ? [{ ...root, harnesses, configHarnesses: root.configHarnesses?.filter(active) }] : [];
   });
   const agentNames = new Map(specs.map((spec) => [spec.id, spec.short]));
-  const homes = { ...base, skillRoots, inactiveAgents: [...inactive], agentNames, unresolvedParents };
+  const homes = { ...base, skillRoots, inactiveAgents: [...inactive], agentNames, unresolvedParents, ...(unopenedAgentRoots.size ? { unopenedAgentRoots } : {}) };
   const reserved = new Set([...roots.keys(), ...[...unavailable.values()].flat()]);
   return { homes, all, unavailable, reserved, resolved: cache, specs: images ? specs.map((spec) => agentSpec(base.packdeck, spec, records.get(spec.id))) : specs };
 }

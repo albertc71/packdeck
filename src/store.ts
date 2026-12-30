@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { couldNotOpen, insideClosed, isLeftOut, leftOutAt, unopenedFolder, unopenedInSkillsFolder, type ClosedFolder } from "./closed-folders.ts";
+import { couldNotOpen, insideClosed, isLeftOut, leftOutAt, unopenedInSkillsFolder, type ClosedFolder } from "./closed-folders.ts";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { matchGithubSource, splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
@@ -379,6 +379,9 @@ function followHeldNames(home: string, packId: string, found: SkillRecord[]): vo
   if (JSON.stringify(next) !== JSON.stringify(saved)) saveHeldNames(home, next);
 }
 
+export type WholeFolderRoots = Pick<Homes, "skillRoots" | "unopenedAgentRoots">;
+export type WholeFolderCache = Map<string, ClosedFolder | undefined>;
+
 export interface HeldNameEntry {
   packId: string;
   name: string;
@@ -386,35 +389,126 @@ export interface HeldNameEntry {
   unopened?: ClosedFolder;
 }
 
-function wholeFolderPlace(packId: string, packs: PackRecord[], roots?: Homes["skillRoots"]): { folder?: string; followLinks: boolean } {
+function wholeFolderPlace(
+  packId: string,
+  packs: PackRecord[],
+  roots?: WholeFolderRoots,
+): { folder?: string; followLinks: boolean; manifestHome?: string; prechecked?: ClosedFolder } {
   const pack = packs.find((item) => item.id === packId);
-  const root = roots?.find((item) => `installed:${item.id}` === packId);
-  return { folder: pack?.source ?? root?.path, followLinks: !(pack?.manifestHome || root?.manifest) };
+  const rootId = packId.startsWith("installed:") ? packId.slice("installed:".length) : undefined;
+  const root = rootId === undefined ? undefined : roots?.skillRoots.find((item) => item.id === rootId);
+  const folder = pack?.source ?? root?.path;
+  const manifestHome = pack?.manifestHome ?? root?.manifestHome;
+  if (folder !== undefined) {
+    return { folder, followLinks: !(manifestHome || root?.manifest), manifestHome };
+  }
+  const prechecked = rootId === undefined ? undefined : roots?.unopenedAgentRoots?.get(rootId);
+  return { followLinks: false, prechecked };
+}
+
+function checkWholeFolder(
+  packId: string,
+  packs: PackRecord[],
+  roots?: WholeFolderRoots,
+  cache?: WholeFolderCache,
+): ClosedFolder | undefined {
+  const place = wholeFolderPlace(packId, packs, roots);
+  if (place.prechecked) return place.prechecked;
+  if (!place.folder) return undefined;
+  const key = `${place.followLinks ? "1" : "0"}\0${place.manifestHome ?? ""}\0${place.folder}`;
+  if (cache?.has(key)) return cache.get(key);
+  const found = unopenedInSkillsFolder(place.folder, place.followLinks, place.manifestHome);
+  cache?.set(key, found);
+  return found;
+}
+
+function takenInstalledKeys(profile: Profile, packs: PackRecord[]): Set<string> {
+  return new Set(profile.members.flatMap((member) => {
+    if (!isSkillMember(member) || !member.packId.startsWith("installed:")) return [];
+    const names = member.skillName === undefined ? (packs.find((pack) => pack.id === member.packId)?.skills.map((skill) => skill.name) ?? []) : [member.skillName];
+    return names.map(skillNameKey);
+  }));
+}
+
+// Per-pack unopened folder for every whole installed folder held by profile, checked independently of missing keys
+// so a cached or unreadable skill inside a closed folder still reports the folder.
+export function wholeFolderUnopenedMap(
+  profile: Profile,
+  packs: PackRecord[],
+  roots?: WholeFolderRoots,
+  cache?: WholeFolderCache,
+): Map<string, ClosedFolder> {
+  const found = new Map<string, ClosedFolder>();
+  for (const packId of wholeFolders(profile)) {
+    if (found.has(packId)) continue;
+    const unopened = checkWholeFolder(packId, packs, roots, cache);
+    if (unopened) found.set(packId, unopened);
+  }
+  return found;
+}
+
+function unopenedForPresentSkill(
+  skill: SkillRecord,
+  pack: PackRecord | undefined,
+  wholeUnopened: ClosedFolder,
+  followLinks: boolean,
+  manifestHome?: string,
+): ClosedFolder | undefined {
+  if (
+    skill.unreadable !== undefined
+    || insideSource(skill.directory, wholeUnopened.path)
+    || insideSource(wholeUnopened.path, skill.directory)
+    || (pack && insideSource(pack.source, wholeUnopened.path))
+  ) {
+    return wholeUnopened;
+  }
+  // Another closed subfolder came first in directory order: inspect this skill's own folder, and if its cached copy
+  // is already gone from disk, wholeUnopened is what prevents confirming whether the skill moved there.
+  const own = unopenedInSkillsFolder(skill.directory, followLinks, manifestHome);
+  if (own) return own;
+  try {
+    fs.lstatSync(path.join(skill.directory, "SKILL.md"));
+    return undefined;
+  } catch (error) {
+    return isGone(error) ? wholeUnopened : { path: skill.directory, error: error as NodeJS.ErrnoException };
+  }
+}
+
+export function tagWholeFolderSkills(
+  skills: SkillRecord[],
+  packs: PackRecord[],
+  unopenedWhole: ReadonlyMap<string, ClosedFolder>,
+  roots?: WholeFolderRoots,
+): NamedSkill[] {
+  if (unopenedWhole.size === 0) return skills;
+  return skills.map((skill) => {
+    const wholeUnopened = unopenedWhole.get(skill.packId);
+    if (!wholeUnopened) return skill;
+    const place = wholeFolderPlace(skill.packId, packs, roots);
+    const pack = packs.find((item) => item.id === skill.packId);
+    const unopened = unopenedForPresentSkill(skill, pack, wholeUnopened, place.followLinks, place.manifestHome);
+    return unopened ? { ...skill, unopened } : skill;
+  });
 }
 
 // Names a profile keeps for its whole installed folders that no installed skill it currently holds has.
 // When any whole folder keeping a skill key cannot be opened (or holds an unopened folder inside it), that entry carries
 // unopened and wins over an open folder keeping the same key so the name cannot be freed while the folder stays closed.
-export function missingHeldNames(profile: Profile, packs: PackRecord[], held: HeldNames[], roots?: Homes["skillRoots"]): HeldNameEntry[] {
-  const taken = new Set(profile.members.flatMap((member) => {
-    if (!isSkillMember(member) || !member.packId.startsWith("installed:")) return [];
-    const names = member.skillName === undefined ? (packs.find((pack) => pack.id === member.packId)?.skills.map((skill) => skill.name) ?? []) : [member.skillName];
-    return names.map(skillNameKey);
-  }));
-  const checked = new Map<string, ClosedFolder | undefined>();
-  const closedOf = (folder: string | undefined, followLinks: boolean) => {
-    if (!folder) return undefined;
-    const key = `${followLinks ? "1" : "0"}\0${folder}`;
-    if (!checked.has(key)) checked.set(key, unopenedInSkillsFolder(folder, followLinks));
-    return checked.get(key);
-  };
+export function missingHeldNames(
+  profile: Profile,
+  packs: PackRecord[],
+  held: HeldNames[],
+  roots?: WholeFolderRoots,
+  cache: WholeFolderCache = new Map(),
+  taken: ReadonlySet<string> = takenInstalledKeys(profile, packs),
+): HeldNameEntry[] {
   const candidates = wholeFolders(profile).flatMap((packId) => {
     const names = (held.find((entry) => entry.profile === profile.name && entry.packId === packId)?.names ?? [])
       .filter((name) => !taken.has(skillNameKey(name)));
     if (names.length === 0) return [];
-    const { folder, followLinks } = wholeFolderPlace(packId, packs, roots);
-    const unopened = closedOf(folder, followLinks);
-    return names.map((name) => ({ packId, name, folder: folder ?? packId, ...(unopened ? { unopened } : {}) }));
+    const place = wholeFolderPlace(packId, packs, roots);
+    const unopened = checkWholeFolder(packId, packs, roots, cache);
+    return names.map((name) => ({ packId, name, folder: place.folder ?? packId, ...(unopened ? { unopened } : {}) }));
   });
   const ordered = [...candidates.filter((item) => item.unopened), ...candidates.filter((item) => !item.unopened)];
   const seen = new Set<string>();
@@ -428,38 +522,47 @@ export function missingHeldNames(profile: Profile, packs: PackRecord[], held: He
 
 // The names a profile holds from its whole folders that no skill it holds from an installed folder has now,
 // leaving out names whose whole folder cannot be opened.
-export function goneHeldNames(profile: Profile, packs: PackRecord[], held: HeldNames[], roots?: Homes["skillRoots"]): { packId: string; name: string; folder: string }[] {
-  return missingHeldNames(profile, packs, held, roots)
+export function goneHeldNames(
+  profile: Profile,
+  packs: PackRecord[],
+  held: HeldNames[],
+  roots?: WholeFolderRoots,
+  cache?: WholeFolderCache,
+  taken?: ReadonlySet<string>,
+): { packId: string; name: string; folder: string }[] {
+  return missingHeldNames(profile, packs, held, roots, cache, taken)
     .filter((item) => !item.unopened)
     .map(({ packId, name, folder }) => ({ packId, name, folder }));
 }
 
-// Whole installed folders held by profile that Packdeck cannot open now, or that hold an unopened subfolder while a
-// kept name is missing from the folder's listing.
-export function unopenedWholeFolders(
-  profile: Profile,
+// Derives both status lists from one per-request assessment of each distinct whole folder root and one taken set per profile.
+export function wholeFolderStatus(
+  profiles: Profile[],
   packs: PackRecord[],
   held: HeldNames[],
-  roots?: Homes["skillRoots"],
-): Array<{ profile: string; packId: string; path: string; code: string }> {
-  const taken = new Set(profile.members.flatMap((member) => {
-    if (!isSkillMember(member) || !member.packId.startsWith("installed:")) return [];
-    const names = member.skillName === undefined ? (packs.find((pack) => pack.id === member.packId)?.skills.map((skill) => skill.name) ?? []) : [member.skillName];
-    return names.map(skillNameKey);
-  }));
-  const out: Array<{ profile: string; packId: string; path: string; code: string }> = [];
-  const seen = new Set<string>();
-  for (const packId of wholeFolders(profile)) {
-    if (seen.has(packId)) continue;
-    seen.add(packId);
-    const { folder, followLinks } = wholeFolderPlace(packId, packs, roots);
-    if (!folder) continue;
-    const hasMissing = (held.find((entry) => entry.profile === profile.name && entry.packId === packId)?.names ?? [])
-      .some((name) => !taken.has(skillNameKey(name)));
-    const unopened = hasMissing ? unopenedInSkillsFolder(folder, followLinks) : unopenedFolder(folder);
-    if (unopened) out.push({ profile: profile.name, packId, path: unopened.path, code: unopened.error.code ?? "error" });
+  roots?: WholeFolderRoots,
+): {
+  goneNames: Array<{ profile: string; packId: string; name: string }>;
+  unopenedWholeFolders: Array<{ profile: string; packId: string; path: string; code: string }>;
+} {
+  const cache: WholeFolderCache = new Map();
+  const goneNames: Array<{ profile: string; packId: string; name: string }> = [];
+  const unopenedWholeFolders: Array<{ profile: string; packId: string; path: string; code: string }> = [];
+  for (const profile of profiles) {
+    const whole = [...new Set(wholeFolders(profile))];
+    if (whole.length === 0) continue;
+    const taken = takenInstalledKeys(profile, packs);
+    for (const packId of whole) {
+      const unopened = checkWholeFolder(packId, packs, roots, cache);
+      if (unopened) {
+        unopenedWholeFolders.push({ profile: profile.name, packId, path: unopened.path, code: unopened.error.code ?? "error" });
+      }
+    }
+    for (const item of missingHeldNames(profile, packs, held, roots, cache, taken)) {
+      if (!item.unopened) goneNames.push({ profile: profile.name, packId: item.packId, name: item.name });
+    }
   }
-  return out;
+  return { goneNames, unopenedWholeFolders };
 }
 
 // Two spellings with one key take one name, so they are one name to keep and to let go.
@@ -474,14 +577,14 @@ export function unopenedFolderForHeldName(
   packs: PackRecord[],
   held: HeldNames[],
   name: string,
-  roots?: Homes["skillRoots"],
+  roots?: WholeFolderRoots,
+  cache?: WholeFolderCache,
 ): ClosedFolder | undefined {
   const key = skillNameKey(name);
   for (const id of wholeFolders(profile)) {
     const entry = held.find((item) => item.profile === profile.name && item.packId === id);
     if (!entry?.names.some((item) => skillNameKey(item) === key)) continue;
-    const { folder, followLinks } = wholeFolderPlace(id, packs, roots);
-    const unopened = folder ? unopenedInSkillsFolder(folder, followLinks) : undefined;
+    const unopened = checkWholeFolder(id, packs, roots, cache);
     if (unopened) return unopened;
   }
   return undefined;
@@ -489,18 +592,19 @@ export function unopenedFolderForHeldName(
 
 // Lets a gone name of a whole folder go and returns that folder, or null where the profile keeps no such name or the
 // folder still holds it. Refuses while any whole folder of the profile keeping that name cannot be opened.
-export function releaseHeldName(home: string, profile: Profile, packId: string, name: string, roots?: Homes["skillRoots"]): string | null {
+export function releaseHeldName(home: string, profile: Profile, packId: string, name: string, roots?: WholeFolderRoots): string | null {
   if (!keepsName(home, profile.name, packId, name)) return null;
   const held = loadHeldNames(home);
   const packs = loadPacks(home);
-  const blocked = unopenedFolderForHeldName(profile, packs, held, name, roots);
+  const cache: WholeFolderCache = new Map();
+  const blocked = unopenedFolderForHeldName(profile, packs, held, name, roots, cache);
   if (blocked) {
     throw new PackdeckError(`${couldNotOpen(blocked)}, so ${profile.name} cannot give up the name ${name} until the folder opens`);
   }
   const key = skillNameKey(name);
-  if (!goneHeldNames(profile, packs, held, roots).some((item) => skillNameKey(item.name) === key)) return null;
+  if (!goneHeldNames(profile, packs, held, roots, cache).some((item) => skillNameKey(item.name) === key)) return null;
   saveHeldNames(home, held.map((entry) => (entry.profile === profile.name ? { ...entry, names: entry.names.filter((item) => skillNameKey(item) !== key) } : entry)));
-  return packs.find((pack) => pack.id === packId)?.source ?? roots?.find((item) => `installed:${item.id}` === packId)?.path ?? packId;
+  return packs.find((pack) => pack.id === packId)?.source ?? roots?.skillRoots.find((item) => `installed:${item.id}` === packId)?.path ?? packId;
 }
 
 export const SWITCHES_FILE = "switches.json";
@@ -1326,7 +1430,7 @@ function restorePackFiles(
   locatedSource: LocatedSource,
   skillFolders: string[],
   binding: PackSlotBinding,
-  roots?: Homes["skillRoots"],
+  roots?: WholeFolderRoots,
 ): PackRecord {
   assertCanRecoverPack(
     existing,
@@ -1414,7 +1518,7 @@ function existingPack(
   skillFolders: string[],
   matchedBySource = false,
   options?: ParseSourceOptions,
-  roots?: Homes["skillRoots"],
+  roots?: WholeFolderRoots,
 ): PackRecord {
   const reopenPresent = () => {
     if (!matchedBySource && resolved?.git && !sameVersion(existing, source, parsed, resolved, options)) {
@@ -1445,7 +1549,7 @@ function stagePackCopyWithRefs(
   parsed: ReturnType<typeof parseSource>,
   locatedSource: LocatedSource,
   skillFolders: string[],
-  roots?: Homes["skillRoots"],
+  roots?: WholeFolderRoots,
 ): { pack: PackRecord; refAmbiguous: boolean } {
   checkPackSlot(home, id);
   const directory = path.join(packDir(home, id), "files");
@@ -1489,7 +1593,7 @@ function stagePackCopy(
   parsed: ReturnType<typeof parseSource>,
   locatedSource: LocatedSource,
   skillFolders: string[],
-  roots?: Homes["skillRoots"],
+  roots?: WholeFolderRoots,
 ): PackRecord {
   return stagePackCopyWithRefs(home, id, source, parsed, locatedSource, skillFolders, roots).pack;
 }
@@ -1508,7 +1612,7 @@ export function addPack(
   skillFolders: string[] = [],
   resolved?: LocatedSource,
   options?: ParseSourceOptions,
-  roots?: Homes["skillRoots"],
+  roots?: WholeFolderRoots,
 ): PackRecord {
   ensureHome(home);
   const parsed = parseSource(source, options);
@@ -1542,7 +1646,7 @@ export function addPackAtomic(
   source: string,
   skillFolders: string[] = [],
   options?: ParseSourceOptions,
-  roots?: Homes["skillRoots"],
+  roots?: WholeFolderRoots,
 ): PackRecord {
   // The library can be deleted while Packdeck is open, and the rename into it needs it there.
   ensureHome(home);
@@ -1797,23 +1901,26 @@ function heldSkills(
   held: HeldNames[],
   skipMissing = false,
   all = profile,
-  roots?: Homes["skillRoots"],
-): { present: SkillRecord[]; gone: NamedSkill[] } {
+  roots?: WholeFolderRoots,
+): { present: NamedSkill[]; gone: NamedSkill[] } {
   const usable = presentSkills(profile, packs);
   const here = skipMissing ? availableMembers(usable.profile, usable.packs, true) : usable.profile;
+  const cache: WholeFolderCache = new Map();
+  const unopenedWhole = wholeFolderUnopenedMap(all, usable.packs, roots, cache);
   const gone: NamedSkill[] = profile.members.flatMap((member) =>
     isSkillMember(member) && member.skillName !== undefined && member.packId.startsWith("installed:") && !here.members.includes(member) ? [{ packId: member.packId, name: member.skillName }] : []);
-  const kept: NamedSkill[] = missingHeldNames(all, usable.packs, held, roots).map((skill) =>
+  const kept: NamedSkill[] = missingHeldNames(all, usable.packs, held, roots, cache).map((skill) =>
     skill.unopened
       ? { packId: skill.packId, name: skill.name, unopened: skill.unopened }
       : usable.packs.some((pack) => pack.id === skill.packId)
         ? { packId: skill.packId, name: skill.name, folder: skill.folder }
         : { packId: skill.packId, name: skill.name });
-  return { present: profileSkills(here, usable.packs), gone: [...gone, ...kept] };
+  const present = tagWholeFolderSkills(profileSkills(here, usable.packs), usable.packs, unopenedWhole, roots);
+  return { present, gone: [...gone, ...kept] };
 }
 
 // What is added has to be there.
-export function assertCanAdd(profile: Profile, added: ProfileMember[], packs: PackRecord[], held: HeldNames[], roots?: Homes["skillRoots"]): void {
+export function assertCanAdd(profile: Profile, added: ProfileMember[], packs: PackRecord[], held: HeldNames[], roots?: WholeFolderRoots): void {
   const { present, gone } = heldSkills(profile, packs, held, false, profile, roots);
   const whole = new Set(added.filter(isWholePackMember).map((member) => member.packId));
   assertUniqueNames([
@@ -1839,7 +1946,7 @@ export function goneSkills(profile: Profile, packs: PackRecord[]): string[] {
   return lines;
 }
 
-export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord, roots?: Homes["skillRoots"]): void {
+export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord, roots?: WholeFolderRoots): void {
   const packs = [...loadPacks(home).filter((item) => item.id !== pack.id), pack];
   const held = loadHeldNames(home);
   for (const profile of loadProfiles(home)) {
