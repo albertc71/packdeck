@@ -2,7 +2,7 @@ import { agentName } from "./harness-registry.ts";
 import type { AgentId } from "./types.ts";
 
 // Bump when a rule below changes, so a stored draft says which rules it was judged by.
-export const COMPATIBILITY_VERSION = 9;
+export const COMPATIBILITY_VERSION = 10;
 
 export type PartKind = "skills" | "commands" | "agents" | "hooks" | "mcpServers" | "lspServers";
 export type Support = "loads" | "as-skill" | "no";
@@ -17,13 +17,14 @@ export const PART_KINDS: PartKind[] = ["skills", "commands", "agents", "hooks", 
 
 export const AGENTS: { id: AgentId; label: string; manifest: string }[] = [
   { id: "claude", label: "Claude Code", manifest: "Reads .claude-plugin/plugin.json." },
-  { id: "codex", label: "Codex", manifest: "Reads .codex-plugin/plugin.json before a root plugin.json." },
-  { id: "antigravity", label: "Antigravity", manifest: "Reads a root plugin.json, agents/, hooks.json and mcp_config.json." },
+  { id: "codex", label: "Codex", manifest: "Uses the first manifest it finds: a root plugin.json with an Agent Plugins $schema, then .codex-plugin/plugin.json, then .claude-plugin/plugin.json, then .cursor-plugin/plugin.json. Ignores any other root plugin.json." },
+  { id: "antigravity", label: "Antigravity", manifest: "Uses the first manifest it finds: .antigravity-plugin/plugin.json, then .gemini-plugin/plugin.json, then root plugin.json. Reads agents/, hooks.json and mcp_config.json from the plugin's top folder." },
   { id: "grok", label: agentName("grok"), manifest: "Uses the first manifest it finds: root plugin.json, then .grok-plugin/plugin.json, then .claude-plugin/plugin.json. Loads the Claude Code-compatible plugin Packdeck publishes to Grok Build's plugins folder." },
 ];
 
 // Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04; Antigravity's rows
-// and Codex's manifest order as agy plugin validate 1.5 and codex 0.174 read a plugin.
+// as agy plugin validate 1.5 reads a plugin. Codex's and Antigravity's manifest orders as codex-cli 0.180.0 and agy 1.6.4
+// pick them.
 // Grok Build's manifest order follows MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build), and
 // its commands row the plugin parts listed in that repository's user guide (09-plugins.md), which grok 2.0.15 loads as
 // slash commands; xAI's documentation site leaves commands out of its own list.
