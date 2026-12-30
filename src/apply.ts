@@ -5373,6 +5373,55 @@ export function safeUndoGrokSettings(
   return { text: result, held: true, extraClosed, journal };
 }
 
+// Like stillActive for Undo, collapsing unverified audit rows under a closed Grok Build plugin folder (or closed
+// ~/.grok/plugins) into one explicit warning per unopened path instead of advising deletion on unreadable guesses.
+export function undoStillActive(
+  home: string,
+  homes: Homes,
+  approvals: Approval[],
+  closedGrok: ReadonlyArray<{ dest: string; closed: ClosedFolder }> = [],
+): string[] {
+  if (closedGrok.length === 0) return stillActive(home, homes, approvals);
+  try {
+    const items = activeCopies(home, homes, approvals);
+    const lines: string[] = [];
+    const warned = new Set<string>();
+    const under = (target: string, base: string) =>
+      insideRoot(target, [base]) || insideRoot(placeKey(target), [placeKey(base)]);
+    const closedPathFor = (item: (typeof items)[number]): string | undefined => {
+      if (!item.unverified) return undefined;
+      for (const { dest, closed } of closedGrok) {
+        if (under(item.where, closed.path)) return closed.path;
+        const partsFile = path.join(dest, PARTS_RECORD);
+        if (item.id === "unreadable list of hooks and tool servers" && sameFile(item.where, dest)) {
+          if (under(partsFile, closed.path)) return closed.path;
+          const part = unopenedTree(partsFile, 0) ?? unopenedParent(partsFile);
+          if (["EACCES", "EPERM"].includes(part?.error.code ?? "")) return part!.path;
+        }
+        if (under(item.where, dest)) {
+          const part = unopenedTree(item.where, 0) ?? unopenedParent(item.where);
+          if (["EACCES", "EPERM"].includes(part?.error.code ?? "")) return part!.path;
+        }
+      }
+      return undefined;
+    };
+    for (const item of items) {
+      const unopened = closedPathFor(item);
+      if (unopened !== undefined) {
+        if (!warned.has(unopened)) {
+          warned.add(unopened);
+          lines.push(`Packdeck could not check ${unopened}, since it cannot open it; it may still hold hooks or tool servers`);
+        }
+        continue;
+      }
+      lines.push(activeLine(item));
+    }
+    return lines;
+  } catch (error) {
+    return [`the agents' copies could not be checked: ${errorMessage(error)}`];
+  }
+}
+
 // What the writer put in a staged plugin: each file's digest and length, and every folder those files and the skills folder
 // sit in.
 type Staged = { files: Map<string, { sum: string; len: number }>; dirs: Set<string> };
@@ -6361,6 +6410,18 @@ export function grokUndoUnopened(home: string, dest: string, afterAbsent = false
   }
   closed = unopenedTree(dest, SOURCE_LIMITS.files);
   return closed ? { key, closed } : undefined;
+}
+
+// Recorded Grok Build plugin folders that still match Packdeck's ownership record but cannot be opened (including
+// folders that deny listing). Folders already left out with ~/.grok are skipped.
+export function grokClosedRecorded(home: string): Array<{ dest: string; key: string; closed: ClosedFolder }> {
+  const found: Array<{ dest: string; key: string; closed: ClosedFolder }> = [];
+  for (const dest of Object.keys(loadState(home).grokPlugins ?? {}).sort()) {
+    if (isLeftOut(dest)) continue;
+    const unopened = grokUndoUnopened(home, dest, false);
+    if (unopened) found.push({ dest, ...unopened });
+  }
+  return found;
 }
 
 // The Grok Build plugin folders a profile change can publish or take away: one per profile, and every one Packdeck

@@ -1617,17 +1617,21 @@ journey("Undo in Plugins handles a closed Grok Build plugin folder cleanly insid
 
   const { page } = await launch(root, env);
   await tab(page, "Plugins");
+  await page.locator('[data-testid="plugin-history"] [data-set]').first().waitFor();
   assert.equal(await page.locator('[data-testid="plugin-history"] [data-set]').count(), 1, "applied set appears in History");
 
   const reopen = denyRead(dailyPlugin);
   try {
     await click(page, "Undo");
     await settled(page);
-    await shot(page, "closed-grok-plugin-undo");
     const said = await page.locator("#messages").innerText();
     assert.equal(await page.locator("#messages .error").count(), 0, `Undo shows no error: ${said}`);
     assert.ok(said.includes(`Packdeck could not open ${dailyPlugin} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, your next profile switch brings it up to date.`), `Undo names closed pd-daily: ${said}`);
-    assert.doesNotMatch(said, /scandir|permission denied|did not publish|not one Packdeck published/i);
+    assert.ok(said.includes(`Packdeck could not check ${dailyPlugin}, since it cannot open it; it may still hold hooks or tool servers`), `Undo shows one explicit audit warning: ${said}`);
+    assert.doesNotMatch(said, /scandir|permission denied|did not publish|not one Packdeck published|remove that copy or reinstall the plugin/i);
+    await page.locator('[data-testid="plugin-history"]').getByText("No set applied yet.").waitFor();
+    await settled(page);
+    await shot(page, "closed-grok-plugin-undo");
     assert.equal(await page.locator('[data-testid="plugin-history"] [data-set]').count(), 0, "Undo removes set from History");
     assert.equal(fs.readFileSync(claudeSettings, "utf8"), original[0], "Claude Code settings reverted");
     assert.equal(fs.readFileSync(codexSettings, "utf8"), original[1], "Codex settings reverted");
