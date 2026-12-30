@@ -4,7 +4,9 @@
 // to Packdeck's record, Packdeck leaves it alone and says so." A later finding: a closed folder of subagents inside an
 // agent's own, such as ~/.claude/agents/reviewer, made all of them and packdeck dedupe --fix refuse in the same way.
 // A third: with an agent's folder empty, as a drive that drops out leaves it, a switch or Restore dropped the record of
-// what was in it, so once the files were back Restore left Packdeck's entries there and reported success.
+// what was in it, so once the files were back Restore left Packdeck's entries there and reported success. A fourth:
+// because Grok Build also reads ~/.cursor/hooks.json as a compatibility hook file, Restore leaves a stashed Cursor hook
+// off and names ~/.grok/disabled-hooks (EACCES) while ~/.grok cannot be opened, then puts it back once ~/.grok opens.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -113,13 +115,14 @@ const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, s
 ];
 
 // Bounded check of one rule on the real engine: whichever of the folders a test below tries cannot be opened, each switch,
-// All off, the duplicate fix and Restore changes every file outside them exactly as with every folder open, says nothing
-// more than it says then but for one line on each closed folder, and changes nothing inside those; once they open, a later
-// switch leaves every file as if they had never been closed, and Restore puts each back as it was before Packdeck. Two
-// switches have to be asked for again. A library skill switched on stays recorded as off for the agents whose own folders
-// were closed, since their settings still hold that, and selected skills kept in a closed folder stay as they were. No
-// profile here holds a skill or subagent that an agent already has. Separate tests cover omissions based on recorded
-// copies and the fallback when only one subagent's directory is closed.
+// All off, the duplicate fix and Restore changes every file outside them exactly as with every folder open (except leaving
+// ~/.cursor/hooks.json stashed during Restore while ~/.grok cannot be opened, with a notice naming ~/.grok/disabled-hooks),
+// says nothing more than it says then but for one line on each closed folder and that refusal, and changes nothing inside
+// those; once they open, a later switch leaves every file as if they had never been closed, and Restore puts each back as
+// it was before Packdeck. Two switches have to be asked for again. A library skill switched on stays recorded as off for
+// the agents whose own folders were closed, since their settings still hold that, and selected skills kept in a closed
+// folder stay as they were. No profile here holds a skill or subagent that an agent already has. Separate tests cover
+// omissions based on recorded copies and the fallback when only one subagent's directory is closed.
 type Closed = { shut: string[]; linked?: string[]; hidden?: string[]; deny?: typeof denyRead };
 
 // Leaves the empty folder a drive was mounted on. Putting the files back fails if anything was written there meanwhile.
@@ -178,12 +181,17 @@ function goesOnBeside(t: TestContext, cases: Closed[]): void {
     engine.on("Release");
     assert.deepEqual(filesOf(home), later.files, `a later switch, opened again: ${label}`);
 
+    const cursorHookRefusal = "Packdeck could not restore stashed hook afterFileEdit:*:npm run format in ~/.cursor/hooks.json: ~/.grok/disabled-hooks could not be read (EACCES), so Packdeck cannot check whether editing ~/.cursor/hooks.json would shift a disabled hook";
+    const grokBlocksCursorHook = !emptied && inside(".grok", shut) && !inside(".cursor", shut);
     const on = kept();
     closed(at, () => {
       const more = engine.restore().map((line) => line.replaceAll(home, "~")).filter((line) => !restored.said.includes(line));
       assert.deepEqual(more.filter((line) => line.includes("run Restore again.")).sort(), lines(LEFT.Restore, LEFT.subagents).sort(), `Restore names, ${label}`);
       assert.deepEqual(more.filter((line) => !shut.some((folder) => line.includes(folder) && (emptied ? /found \S+ empty/ : /EACCES|cannot be read/).test(line))), [], `Restore gives the reason for what it did not put back, ${label}`);
-      assert.deepEqual(agentFiles(home, hidden), new Map([...original].filter(([file]) => !inside(file, hidden))), `Restore, ${label}`);
+      assert.deepEqual(more.filter((line) => line === cursorHookRefusal), grokBlocksCursorHook ? [cursorHookRefusal] : [], `Restore Grok disabled-hooks guard on Cursor hook, ${label}`);
+      const restoredFiles = new Map([...original].filter(([file]) => !inside(file, hidden)));
+      if (grokBlocksCursorHook) restoredFiles.set(".cursor/hooks.json", '{\n  "version": 1,\n  "hooks": {}\n}\n');
+      assert.deepEqual(agentFiles(home, hidden), restoredFiles, `Restore, ${label}`);
     }, deny);
     assert.deepEqual(kept(), on, `inside the closed folders after Restore, ${label}`);
     engine.restore();
