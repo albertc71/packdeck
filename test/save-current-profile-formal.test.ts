@@ -195,27 +195,41 @@ test("bounded check: save-current-profile works beside closed agent folders, lin
     return { ...world, homes };
   };
 
-  // Baseline with every folder open: map each included item to its root folder so closed expectations are derived cleanly.
   const openControl = (() => {
     const { home, engine } = buildWorld();
     const preview = engine.previewCurrentStateProfile();
     return { home, preview };
   })();
 
-  const packFolder: Record<string, string> = {
-    "installed:claude": ".claude",
-    "installed:agents": ".agents",
-    "installed:codex": ".codex",
-    "installed:grok": ".grok",
-    "installed:gemini": ".gemini/config",
-    "installed:cursor": ".cursor",
-    "installed:pi": ".pi/agent",
-    "installed:copilot": ".copilot",
-    "installed:kimi": ".kimi",
-    "installed:kimi-code": ".kimi-code",
-    "installed:config-agents": ".config/agents",
-    "installed:opencode": ".config/opencode",
-  };
+  // Anchored independently to every active fixture created in agentFolders() and buildWorld() so a drop in both open and
+  // closed runs cannot pass unnoticed.
+  const fixtureItems: Array<{ folder: string; memberKey: string; subpath?: string }> = [
+    { folder: "team", memberKey: "skill:team:sprint-notes:skills/sprint-notes" },
+    { folder: ".agents", memberKey: "skill:installed:agents:house-style:house-style" },
+    { folder: ".claude", memberKey: "skill:installed:claude:code-review:code-review" },
+    { folder: ".claude", memberKey: "skill:installed:claude:inner:secret/inner", subpath: "secret/inner" },
+    { folder: ".codex", memberKey: "skill:installed:codex:deploy-checks:deploy-checks" },
+    { folder: ".config/agents", memberKey: "skill:installed:config-agents:onboarding:onboarding" },
+    { folder: ".copilot", memberKey: "skill:installed:copilot:issue-triage:issue-triage" },
+    { folder: ".cursor", memberKey: "skill:installed:cursor:refactor:refactor" },
+    { folder: ".gemini/config", memberKey: "skill:installed:gemini:screenshots:screenshots" },
+    { folder: ".grok", memberKey: "skill:installed:grok:release-notes:release-notes" },
+    { folder: ".kimi", memberKey: "skill:installed:kimi:translate:translate" },
+    { folder: ".kimi-code", memberKey: "skill:installed:kimi-code:benchmarks:benchmarks" },
+    { folder: ".config/opencode", memberKey: "skill:installed:opencode:migrations:migrations" },
+    { folder: ".pi/agent", memberKey: "skill:installed:pi:changelog:changelog" },
+    { folder: ".agents", memberKey: "agent:installed:agents:researcher:agents:agent:agents/researcher.md" },
+    { folder: ".claude", memberKey: "agent:installed:claude:reviewer:claude:agent:agents/reviewer.md" },
+    { folder: ".cursor", memberKey: "agent:installed:cursor:planner:cursor:agent:agents/planner.md" },
+    { folder: ".cursor", memberKey: "command:installed:cursor:ship:cursor:command:ship.md", subpath: "ship.md" },
+  ];
+  const describeItem = (item: ReturnType<ReturnType<typeof openEngine>["previewCurrentStateProfile"]>["included"][number]) =>
+    `${item.kind}:${item.packId}:${item.name}:${item.member.memberId ?? item.member.relativePath ?? ""}`;
+  assert.deepEqual(
+    openControl.preview.included.map(describeItem).sort(),
+    fixtureItems.map((item) => item.memberKey).sort(),
+    "open capture matches every active fixture item",
+  );
 
   const cases: Array<{ label: string; shut: string; hidden?: string; linked?: string; emptied?: true; excludedSubpath?: string }> = [
     ...ALL_AGENT_FOLDERS.map((folder) => ({ label: `closed agent ${folder}`, shut: folder })),
@@ -261,19 +275,17 @@ test("bounded check: save-current-profile works beside closed agent folders, lin
         `${c.label}: detail ${folderOmissions[0].detail}`,
       );
 
-      const expectedMembers = openControl.preview.members.filter((member) => {
-        const folder = packFolder[member.packId];
-        if (!folder) return true;
-        if (inside(folder, [c.shut])) return false;
-        if (c.excludedSubpath) {
-          if (member.relativePath === c.excludedSubpath) return false;
-          if (member.memberId?.endsWith(`:${c.excludedSubpath}`)) return false;
-        }
-        return true;
-      });
-      assert.deepEqual(closedPreview.members, expectedMembers, `${c.label}: included members`);
+      const expectedKeys = fixtureItems
+        .filter((item) => !inside(item.folder, [c.shut]) && (!c.excludedSubpath || item.subpath !== c.excludedSubpath))
+        .map((item) => item.memberKey)
+        .sort();
+      assert.deepEqual(closedPreview.included.map(describeItem).sort(), expectedKeys, `${c.label}: anchored fixture items`);
 
-      assert.throws(() => engine.saveCurrentStateProfile("Stale Open", openPreviewBefore.digest), /changed since this preview/, `${c.label}: open digest refused`);
+      assert.throws(
+        () => engine.saveCurrentStateProfile("Stale Open", openPreviewBefore.digest),
+        (err: Error) => err.message.includes("changed since this preview") && err.message.includes(namedPath) && (c.emptied ? err.message.includes("empty") : err.message.includes("EACCES")),
+        `${c.label}: stale open digest refused naming unavailable folder`,
+      );
 
       const saved = engine.saveCurrentStateProfile("Saved Beside Closed", closedPreview.digest);
       assert.equal(saved.profile.on, false, c.label);
@@ -332,4 +344,70 @@ test("save-current-profile refuses naming the unavailable folder when nothing el
   closed([homes.codex], () => {
     assert.throws(() => engine.previewCurrentStateProfile(), /settings\.json/);
   });
+});
+
+// Intent: when an agent folder was replaced while a stopped write still waits to put back the original folder's settings,
+// previewCurrentStateProfile and saveCurrentStateProfile must exclude plain skills (even those another open agent reads),
+// subagents, hooks, MCP servers and slash commands placed in the replacement folder and name that folder.
+test("save-current-profile excludes plain files in a replacement folder waiting on a stopped write, including skills read by another agent", (t) => {
+  const home = scratchFolder(t, "packdeck-capture-replaced-");
+  const homes = defaultHomes(home);
+  for (const dir of [homes.claude, homes.codex, homes.grok, homes.cursor!]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
+  fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+  writeSkill(path.join(homes.codex, "skills/deploy-checks"), "deploy-checks");
+  fs.mkdirSync(path.join(homes.cursor!, "commands"), { recursive: true });
+  fs.writeFileSync(path.join(homes.cursor!, "commands/release.md"), "---\ndescription: Release\n---\n\nRelease.\n");
+  writeSkill(path.join(home, "team/skills/sprint-notes"), "sprint-notes");
+
+  const realClaude = path.join(home, ".claude-original");
+  let replaced = false;
+  const engine = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [home],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (!replaced && file.startsWith(homes.codex)) {
+        replaced = true;
+        fs.renameSync(homes.claude, realClaude);
+        fs.mkdirSync(homes.claude, { recursive: true });
+        throw new Error("disk full");
+      }
+    },
+  });
+  const { id } = engine.add(path.join(home, "team"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", id);
+  const set = { operations: [{ op: "switch" as const, id: "profile:Daily", enabled: true }] };
+  const checked = engine.plugins.check(set);
+  assert.throws(() => engine.plugins.apply(set, checked.digest), /disk full/);
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-waiting.json")), true);
+
+  writeSkill(path.join(homes.claude, "skills/replacement-skill"), "replacement-skill");
+  fs.mkdirSync(path.join(homes.claude, "agents"), { recursive: true });
+  fs.writeFileSync(path.join(homes.claude, "agents/replacement-agent.md"), "---\nname: replacement-agent\ndescription: Replaced\n---\n\nNo.\n");
+  fs.mkdirSync(path.join(homes.claude, "commands"), { recursive: true });
+  fs.writeFileSync(path.join(homes.claude, "commands/ship.md"), "---\ndescription: Ship\n---\n\nNo.\n");
+  fs.writeFileSync(path.join(homes.claude, "settings.local.json"), JSON.stringify({
+    hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "echo replaced" }] }] },
+  }));
+
+  const preview = engine.previewCurrentStateProfile();
+  assert.deepEqual(
+    preview.included.map((item) => `${item.kind}:${item.name}`).sort(),
+    ["command:release", "skill:deploy-checks"],
+    `replacement folder files leaked into preview: ${JSON.stringify(preview.included)}`,
+  );
+  assert.equal(preview.omitted.some((item) => item.detail.includes("echo replaced")), false);
+  const folderOmissions = preview.omitted.filter((item) => item.kind === "folder");
+  assert.equal(folderOmissions.length, 1);
+  assert.equal(folderOmissions[0].name, homes.claude);
+  assert.match(folderOmissions[0].detail, /stopped change/);
+
+  const saved = engine.saveCurrentStateProfile("Saved Beside Replaced", preview.digest);
+  assert.equal(saved.profile.on, false);
+  assert.deepEqual(saved.profile.members, preview.members);
+  assert.deepEqual(saved.effects, [folderOmissions[0].detail]);
 });
