@@ -6,7 +6,7 @@ import { blockedSettingsAgents } from "./harnesses.ts";
 import { pluginSlug, readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { loadQuarantine, readingLibrary, readSwitches, settingsRead, settingsText, unreadInLibrary, unreadSetting } from "./store.ts";
+import { loadQuarantine, PackdeckError, readingLibrary, readSwitches, settingsRead, settingsText, unreadInLibrary, unreadSetting } from "./store.ts";
 import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   HarnessId,
