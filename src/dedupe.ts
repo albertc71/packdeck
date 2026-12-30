@@ -1478,6 +1478,7 @@ function extractHooksFromObject(
   pluginRoot?: string,
   fromPlugin = pluginRoot !== undefined,
   anyLauncher = false,
+  readScript?: ScriptReader,
 ): void {
   const hooksVal = obj.hooks;
   if (!hooksVal || typeof hooksVal !== "object" || Array.isArray(hooksVal)) return;
@@ -1508,7 +1509,7 @@ function extractHooksFromObject(
       : null;
     const within = fromPlugin ? pluginRoot : undefined;
     const plain = group !== undefined && alwaysRuns(Object.entries(group), Object.entries(record));
-    const identityWith = (home?: HomeReading) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, anyLauncher, home, plain });
+    const identityWith = (home?: HomeReading) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, anyLauncher, home, plain, readScript });
     const reading = hookHome?.({ command, sourceFile: filePath, env: record.env, shell: record.shell, explicitArgv: explicitArgv !== null });
     const everywhere = reading?.everywhere, claude = rootId === "claude" ? reading?.claude : null;
     const identity = identityWith(everywhere);
@@ -1589,12 +1590,12 @@ export function antigravityCopyHooks(declared: Record<string, unknown>, manifest
 
 // Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
 export function pluginHooks(
-  declared: Record<string, unknown>, manifest: Record<string, unknown> | null, file: string, pluginRoot: string, harness: CopyHarness, slug: string, anyLauncher = false,
+  declared: Record<string, unknown>, manifest: Record<string, unknown> | null, file: string, pluginRoot: string, harness: CopyHarness, slug: string, anyLauncher = false, readScript?: ScriptReader,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
   const groups = harness === "antigravity" ? antigravityCopyHooks(declared, manifest) : [{ enabled: true, events: declared.hooks }];
   for (const { enabled, events } of groups) {
-    if (enabled) extractHooksFromObject({ hooks: events }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
+    if (enabled) extractHooksFromObject({ hooks: events }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher, readScript);
   }
   return items;
 }
@@ -1742,10 +1743,10 @@ function readSkillHooksFile(file: string): Buffer | null {
   }
 }
 
-function skillHookDeclarations(bytes: Buffer, file: string, pluginDir: string, slug: string, anyLauncher = false): DedupeItem[] {
+function skillHookDeclarations(bytes: Buffer, file: string, pluginDir: string, slug: string, anyLauncher = false, readScript?: ScriptReader): DedupeItem[] {
   const items: DedupeItem[] = [];
   const hooks = gateFrontMatter(bytes)?.values.get("hooks");
-  extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginDir, true, anyLauncher);
+  extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginDir, true, anyLauncher, readScript);
   return items;
 }
 
@@ -1792,17 +1793,24 @@ export function localScriptPlace(
   return within !== undefined && !insideRoot(file, [within]) ? null : { file, scriptIndex };
 }
 
+type ScriptReader = (file: string) => Buffer | undefined;
+
+function localScriptBytes(file: string): Buffer | undefined {
+  const stat = fs.statSync(file);
+  return stat.isFile() && stat.size <= MAX_FILE_BYTES ? fs.readFileSync(file) : undefined;
+}
+
 export function resolveLocalScriptBytesFromTokens(
   tokens: readonly string[],
   baseDir: string | null,
   within?: string,
+  readScript: ScriptReader = localScriptBytes,
 ): LocalScript | null {
   const place = localScriptPlace(tokens, baseDir, within);
   if (!place) return null;
   try {
-    const stat = fs.statSync(place.file);
-    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
-    const bytes = fs.readFileSync(place.file);
+    const bytes = readScript(place.file);
+    if (!bytes || bytes.length > MAX_FILE_BYTES) return null;
     const argv = tokens.slice(place.scriptIndex + 1);
     const launcher = place.scriptIndex === 1 ? normalizeLauncher([tokens[0]]) : [];
     const name = path.basename(place.file);
@@ -1819,11 +1827,11 @@ export function resolveLocalScriptBytesFromTokens(
 export function resolveLocalScriptBytes(
   command: string,
   baseDir: string | null,
-  options?: { posixBlanks?: boolean; within?: string; posix?: boolean; bash?: boolean },
+  options?: { posixBlanks?: boolean; within?: string; posix?: boolean; bash?: boolean; readScript?: ScriptReader },
 ): LocalScript | null {
   // In POSIX mode, avoid .trim() so leading or trailing non-blank spaces such as U+00A0 stay part of their argument.
   const written = quotedShellWords(options?.posixBlanks ? command : command.trim(), options);
-  const script = resolveLocalScriptBytesFromTokens(written.map(unquoteShellWord), baseDir, options?.within);
+  const script = resolveLocalScriptBytesFromTokens(written.map(unquoteShellWord), baseDir, options?.within, options?.readScript);
   return script && options?.posix ? { ...script, argv: written.slice(written.length - script.argv.length).map((word) => markedShellWord(word, options.bash)) } : script;
 }
 
@@ -1874,7 +1882,7 @@ export function firstLineGives(program: string, bytes: Buffer | undefined): bool
 export function writtenHookIdentity(
   hook: { event: string; matcher: string; hookType: string; target: string; argv: readonly string[] | null },
   baseDir: string | null,
-  options?: { within?: string; pinnedProgram?: string | null; anyLauncher?: boolean; home?: HomeReading; plain?: boolean },
+  options?: { within?: string; pinnedProgram?: string | null; anyLauncher?: boolean; home?: HomeReading; plain?: boolean; readScript?: ScriptReader },
 ): CanonicalIdentity {
   if (hook.hookType === "command" && !hook.argv?.length && process.platform !== "win32" && hasUnclosedPosixQuote(hook.target)) {
     // Give an unclosed POSIX quote its own hook type so it never matches a valid hook and skips normalizeHookTarget's word split.
@@ -1886,8 +1894,8 @@ export function writtenHookIdentity(
   const script = hook.hookType !== "command" || options?.home === "unknown"
     ? null
     : hook.argv
-      ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
-      : resolveLocalScriptBytes(target, baseDir, { posixBlanks, within: options?.within, posix, bash: reader?.bash });
+      ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within, options?.readScript)
+      : resolveLocalScriptBytes(target, baseDir, { posixBlanks, within: options?.within, posix, bash: reader?.bash, readScript: options?.readScript });
   const identity = comparableHookIdentity(
     hook.event,
     hook.matcher,
@@ -1911,7 +1919,7 @@ export function writtenHookIdentity(
     // theirs in hooks/ and run from the folder the agent works in, so a relative path there leads to no known file.
     const from = baseDir === options.within ? baseDir : null;
     if (program && file && path.isAbsolute(program) && (from !== null || path.isAbsolute(file))) {
-      const bytes = script?.bytes ?? resolveLocalScriptBytesFromTokens([file], from, options.within)?.bytes;
+      const bytes = script?.bytes ?? resolveLocalScriptBytesFromTokens([file], from, options.within, options.readScript)?.bytes;
       if (firstLineGives(program, bytes)) {
         const direct = comparableHookIdentity(hook.event, hook.matcher, hook.hookType, target, null, bytes, argv.join(" "), argv, null, options.anyLauncher ? null : []);
         if (options.anyLauncher) return direct;
@@ -1921,7 +1929,7 @@ export function writtenHookIdentity(
   }
   // A relative path is read from whatever folder the agent works in, not from the settings' own, and words the shell
   // still changes may start another script or give it other arguments.
-  const starts = options?.plain && script?.launcher.length === 0 && path.isAbsolute(script.file) && process.platform !== "win32" && posixComparisonWords(target) !== null && canStart(script.file);
+  const starts = options?.plain && !options.readScript && script?.launcher.length === 0 && path.isAbsolute(script.file) && process.platform !== "win32" && posixComparisonWords(target) !== null && canStart(script.file);
   return {
     ...identity,
     ...(script?.fileName === undefined ? {} : { fileName: script.fileName }),
@@ -3663,6 +3671,13 @@ export function loadedPlugins(
   return { plugins, grokFallbacks };
 }
 
+function pluginHooksFile(pluginDir: string, harness: CopyHarness, manifest: Record<string, unknown> | null, manifestUnread = false): string {
+  const relative = harness === "antigravity" ? "hooks.json"
+    : harness === "codex" && manifestUnread ? "hooks/codex-hooks.json"
+    : harness === "codex" && typeof manifest?.hooks === "string" ? manifest.hooks : "hooks/hooks.json";
+  return path.resolve(pluginDir, relative);
+}
+
 function publishedHooks(
   file: string, manifest: Record<string, unknown> | null, pluginDir: string, harness: CopyHarness, slug: string, warnings: DedupeWarning[], profile?: Profile,
 ): DedupeItem[] {
@@ -3673,9 +3688,10 @@ function publishedHooks(
 // Compare the actual output slot, not the source: the publisher renders subagent tools, filters skill text and
 // turns commands into skills. A file kept for another agent alone does not keep this duplicate.
 function keepsPublishedFile(
-  { files, helpers, readHelper }: RenderedCopy, copy: LoadedPlugin, item: DedupeItem, published: DedupeItem[], writtenAgain: boolean,
+  { files, helpers, readHelper }: RenderedCopy, copy: LoadedPlugin, item: DedupeItem, published: DedupeItem[], projectedHooks: Map<string, DedupeItem[]>,
 ): boolean {
-  const relative = path.relative(copy.folder, item.path).split(path.sep).join("/");
+  const inCopy = (file: string) => path.relative(copy.folder, file).split(path.sep).join("/");
+  const relative = inCopy(item.path);
   const manifestFile = copy.harness === "codex" ? ".codex-plugin/plugin.json" : copy.harness === "claude" ? ".claude-plugin/plugin.json" : "plugin.json";
   const manifest = JSON.parse(files.get(manifestFile)!.toString("utf8"));
   if (item.kind === "agent") {
@@ -3683,17 +3699,31 @@ function keepsPublishedFile(
     const bytes = files.get(relative);
     return !!bytes && fileDigest(bytes) === item.identity.sha256;
   }
-  if (!publishedSkillRoots(manifest).some((root) => relative.startsWith(path.posix.join(root, "/")))) return false;
-  // Discovery descends into a selected skill. A nested SKILL.md and its siblings are helpers of the parent,
-  // not entries in the standalone skill or hook plan.
-  if (item.declaredBySkill !== undefined) {
-    if (files.has(relative)) return writtenAgain;
-    const child = helpers.get(relative);
-    if (!child || !files.has(`${child.folder}/SKILL.md`)) return false;
-    const hooks = skillHookDeclarations(readHelper(child.from, MAX_DIR_BYTES), item.path, copy.folder, copy.slug);
-    const matches = (hook: DedupeItem) => hook.path === item.path && hook.identity.sha256 === item.identity.sha256;
+  const pluginHook = item.kind === "hook" && item.declaredBySkill === undefined;
+  if (pluginHook) {
+    if (pluginHooksFile(copy.folder, copy.harness, manifest) !== item.path) return false;
+  } else if (!publishedSkillRoots(manifest).some((root) => relative.startsWith(path.posix.join(root, "/")))) return false;
+  if (item.kind === "hook") {
+    // Expand the agent's own spelling at this copy's path, but never consult the old copy for a proposed script.
+    let hooks = projectedHooks.get(item.path);
+    if (!hooks) {
+      const read = (file: string, limit: number) => {
+        const helper = helpers.get(file);
+        return helper && files.has(`${helper.folder}/SKILL.md`) ? readHelper(helper.from, limit) : files.get(file);
+      };
+      const bytes = read(relative, MAX_DIR_BYTES);
+      if (!bytes) return false;
+      const script = (file: string) => read(inCopy(file), MAX_FILE_BYTES);
+      hooks = pluginHook
+        ? pluginHooks(JSON.parse(bytes.toString("utf8")), manifest, item.path, copy.folder, copy.harness, copy.slug, false, script)
+        : skillHookDeclarations(bytes, item.path, copy.folder, copy.slug, false, script);
+      projectedHooks.set(item.path, hooks);
+    }
+    const matches = (hook: DedupeItem) => hook.root === item.root && hook.path === item.path &&
+      hook.asksFirst === item.asksFirst && hook.name === item.name && hook.identity.sha256 === item.identity.sha256;
     return hooks.filter(matches).length >= published.filter(matches).length;
   }
+  // Discovery descends into a selected skill. A nested SKILL.md and its siblings are helpers of the parent.
   const prefix = `${relative}/`;
   const parts: { rel: string; source: Buffer | string }[] = [];
   for (const [file, bytes] of files) {
@@ -3796,10 +3826,7 @@ function scanPublishedPluginForHarness(
 
   // 2. Published hooks keep the bounded root manifest so hooks.ts and dedupe agree on hook eligibility.
   if (readHookMeta) {
-    const hooksRel = harness === "antigravity" ? "hooks.json"
-      : harness === "codex" && manifestUnread ? "hooks/codex-hooks.json"
-      : harness === "codex" && typeof rootManifest?.hooks === "string" ? rootManifest.hooks : "hooks/hooks.json";
-    const hooksFile = path.resolve(pluginDir, hooksRel);
+    const hooksFile = pluginHooksFile(pluginDir, harness, rootManifest, manifestUnread);
     const hooksInside = !boundary || resolveWithinPlugin(hooksFile, boundary.root, boundary.realRoot).status === "inside";
     if (hooksInside) {
       items.push(...publishedHooks(hooksFile, rootManifest, pluginDir, harness, slug, warnings, profile));
@@ -4121,6 +4148,7 @@ export function runDedupeCheck(
       const publishedItems = filterAgySkills ? rawPublishedItems.filter((item) => !excludedSkill(item)) : rawPublishedItems;
       selection.publishedSkills = (filterAgySkills ? publishedSkillItems.filter((item) => !excludedSkill(item)) : publishedSkillItems).map((item) => item.name);
       const loadedHooks: DedupeItem[] = [];
+      const projectedHooks = new Map<string, DedupeItem[]>();
       const startsSame = (hook: DedupeItem, item: DedupeItem) => sameContentIn(copyHarness, item, hook) ||
         (hook.identity.startedDirectly !== undefined && !hook.asksFirst && identityIn(copyHarness, item).sha256 === hook.identity.startedDirectly);
       // A pack file that a program is given has one path in the library and another in the plugin, so there only the words agree.
@@ -4181,27 +4209,11 @@ export function runDedupeCheck(
           const change = changeFor({ kind: "copy", harness: copyHarness, slug: copy.slug, profile: copy.profile, installedInCodex: copy.installedInCodex });
           if (change === "disable") return true;
           if (!change || change === "settings") return false;
-          if (item.kind !== "hook" || item.declaredBySkill !== undefined) {
-            try {
-              return collectingSettingsErrors(undefined, () => !keepsPublishedFile(change.preview(), copy, item, publishedItems, writtenAgain));
-            } catch {
-              return false;
-            }
+          try {
+            return collectingSettingsErrors(undefined, () => !keepsPublishedFile(change.preview(), copy, item, publishedItems, projectedHooks));
+          } catch {
+            return false;
           }
-          if (rootMatch && standby) return true;
-          if (rootMatch && writtenAgain) return false;
-          const next = selection.emittedProfileItems.filter(({ slug }) => slug === copy.slug);
-          const other = item === pub ? twin : pub;
-          const matching = next.filter((part) => part.kind === item.kind && (
-            sameRealPath(part.identity.realPath, other.identity.realPath) ||
-            sameContentIn(copyHarness, part, other) ||
-            (loadedMatch === twin && (sameContent(part.identity, other.identity) || part.name === other.name)) ||
-            (rootMatch === other && part.identity.startedDirectly !== undefined &&
-              identityIn(copyHarness, other).sha256 === part.identity.startedDirectly &&
-              !selection.standbys.some(({ slug, partId }) => slug === part.slug && partId === part.partId))
-          ));
-          // Skill hooks live in skillHooks rather than emittedProfileItems, so a retained plugin-plus-skill pair has only 1 entry in next.
-          return matching.length < (item.slug === other.slug && !pub.declaredBySkill ? 2 : 1);
         };
         const pubFixes = options?.copyChange ? copyWouldChange(pub) : false;
         const twinFixes = options?.copyChange && !rootMatch && !pubFixes ? copyWouldChange(twin) : false;
@@ -4216,7 +4228,7 @@ export function runDedupeCheck(
           ...(fixable ? { fixable: true } : {}),
           sameContent: matches(twin),
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
-          detail: publishedTwinDetail(copyHarness, twin, pub, installed, writtenAgain, fixable, fixableSlug),
+          detail: publishedTwinDetail(copyHarness, twin, pub, installed, writtenAgain && !fixable, fixable, fixableSlug),
         });
       }
     }

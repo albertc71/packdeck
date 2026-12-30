@@ -770,14 +770,39 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     assert.equal(fs.readFileSync(personal, "utf8"), rendered);
   }
 
-  for (const kind of ["skill", "hook"]) {
+  const pair = makeSandbox(t);
+  const guard = pair.engine.add(hookPack(pair.root, "guard", 'echo "${CLAUDE_PLUGIN_ROOT}/guard.mjs"'));
+  pair.allowAllHooks();
+  for (const name of ["One", "Two"]) {
+    pair.engine.createProfile(name);
+    pair.engine.addToProfile(name, guard.id);
+    pair.engine.on(name);
+  }
+  const codexPair = (report: HomeReport) => report.activeDuplicates.find((row) => row.harness === "codex" && row.kind === "hook" &&
+    row.items.every((item) => item.sourceKind === "profile" && path.basename(item.path) === "codex-hooks.json"));
+  const retained = codexPair(check(pair, "codex-hook-pair-retained", false));
+  assert.ok(retained);
+  assert.match(retained.name, /\$PLUGIN_ROOT/);
+  assert.deepEqual(retained.items.map(({ slug }) => slug).sort(), ["pd-one", "pd-two"]);
+  // Stale only in Codex: both copies still match each other, and the repair changes the listed command, not the count.
+  for (const item of retained.items) write(item.path, declared);
+  const stale = codexPair(check(pair, "codex-hook-pair-stale", true));
+  assert.ok(stale?.fixable);
+  assert.notEqual(stale.name, retained.name);
+  assert.equal(codexPair(pair.homeDedupe())?.name, retained.name);
+
+  for (const kind of ["skill", "hook", "script"]) {
     const box = makeSandbox(t);
     const { root, homes, engine } = box;
     const source = path.join(root, "manual");
     const nested = "skills/guide/chapter";
     write(path.join(source, ".claude-plugin/plugin.json"), JSON.stringify({ name: "manual" }));
     writeSkill(path.join(source, "skills"), "guide");
-    const chapter = `---\nname: chapter\ndescription: Read a chapter.\n${kind === "hook" ? `hooks: ${JSON.stringify(hooks)}\n` : ""}---\nRead it.\n`;
+    const script = "process.exit(0);\n";
+    const command = 'node "${CLAUDE_PLUGIN_ROOT}/skills/guide/chapter/check.mjs"';
+    const chapterHooks = kind === "script" ? { PreToolUse: [{ hooks: [{ type: "command", command }] }] } : hooks;
+    const chapter = `---\nname: chapter\ndescription: Read a chapter.\n${kind === "skill" ? "" : `hooks: ${JSON.stringify(chapterHooks)}\n`}---\nRead it.\n`;
+    if (kind === "script") write(path.join(source, nested, "check.mjs"), script);
     write(path.join(source, nested, "SKILL.md"), chapter);
     write(path.join(source, nested, "notes.txt"), "Notes.\n");
     const pack = engine.add(source);
@@ -789,17 +814,25 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     const library = path.join(homes.packdeck, "library", pack.id, "files", nested);
     if (kind === "skill") fs.cpSync(child, path.join(homes.codex, "skills/chapter"), { recursive: true });
     else {
-      write(path.join(homes.claude, "settings.json"), declared);
+      const own = path.join(root, "check.mjs");
+      if (kind === "script") write(own, script);
+      const personal = kind === "script" ? { PreToolUse: [{ hooks: [{ type: "command", command: `node ${JSON.stringify(own)}` }] }] } : hooks;
+      write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: personal }));
       // Editing only the body republishes a different file but leaves the listed declaration intact.
       fs.appendFileSync(path.join(library, "SKILL.md"), "Extra notes.\n");
     }
-    const listed = (report: HomeReport) => report.activeDuplicates.some((row) => row.kind === kind &&
+    const listed = (report: HomeReport) => report.activeDuplicates.some((row) => row.kind === (kind === "skill" ? "skill" : "hook") &&
       row.harness === (kind === "skill" ? "codex" : "claude") && row.items.some(({ path: file }) => file === child || file === path.join(child, "SKILL.md")));
     assert.ok(listed(check(box, `nested-${kind}-retained`, false)));
     if (kind === "skill") write(path.join(library, "notes.txt"), "Revised.\n");
+    else if (kind === "script") write(path.join(library, "check.mjs"), "process.exit(1);\n");
     else writeSkill(path.dirname(library), "chapter");
     assert.ok(listed(check(box, `nested-${kind}-stale`, true)));
     assert.equal(listed(box.homeDedupe()), false);
+    if (kind === "script") {
+      assert.equal(fs.readFileSync(path.join(child, "check.mjs"), "utf8"), "process.exit(1);\n");
+      assert.equal(fs.readFileSync(path.join(root, "check.mjs"), "utf8"), script);
+    }
   }
 
   const malformed = makeSandbox(t);
