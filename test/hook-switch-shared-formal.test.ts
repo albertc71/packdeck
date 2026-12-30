@@ -61,7 +61,7 @@ interface Layout {
   // Each link and what it leads to, made in place of anything there.
   links?: Record<string, string>;
   grokReadsOnlyItsOwn?: true;
-  // ~/.grok is emptied after Packdeck has written to it on record, so hook switches leave it out.
+  // An empty ~/.grok with writes on record may be a missing drive, so hook switches must leave it alone.
   grokEmptied?: true;
   // What comes only once every hook is off, so no saved record knows of it: Grok Build and the links, or its settings.
   later?: "Grok Build" | "its settings";
