@@ -241,6 +241,8 @@ export interface HookRecord {
   host?: string | null;
   timeout?: number;
   failClosed?: boolean;
+  async?: boolean;
+  asyncRewake?: boolean;
   env?: Record<string, string>;
   groupName?: string;
   grokHookName?: string;
@@ -302,6 +304,8 @@ export interface StashedHookEntry {
     url?: string;
     timeout?: number;
     failClosed?: boolean;
+    async?: boolean;
+    asyncRewake?: boolean;
     env?: Record<string, string>;
     groupConditions?: string[];
   };

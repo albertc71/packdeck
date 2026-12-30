@@ -1872,6 +1872,8 @@ function resolvePreviewInternal(
     approvalHash: hook.approvalHash ?? null,
     scriptSha256,
     failClosed,
+    ...(hook.async ? { async: true } : {}),
+    ...(hook.asyncRewake ? { asyncRewake: true } : {}),
     hookEnvHash: sha256Text(JSON.stringify(Object.entries(hookEnv ?? {}).sort(([a], [b]) => a.localeCompare(b)))),
     runnable,
     refusedReason,
@@ -2420,6 +2422,9 @@ export interface HookOutcome {
   stdout: string;
   stderr: string;
   failClosed?: boolean;
+  prompt?: true;
+  async?: boolean;
+  asyncRewake?: boolean;
   timedOut?: boolean;
   cancelled?: boolean;
   outputLimitExceeded?: boolean;
@@ -4061,6 +4066,9 @@ export async function runHookTest(
   const verdict = parseHookVerdict({
     dialect: preview.dialect,
     event: preview.event,
+    ...(preview.hook.prompt ? { prompt: true } : {}),
+    ...(preview.hook.async ? { async: true } : {}),
+    ...(preview.hook.asyncRewake ? { asyncRewake: true } : {}),
     exitCode: rawResult.exitCode,
     stdout: rawResult.stdout,
     stderr: rawResult.stderr,
