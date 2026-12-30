@@ -224,10 +224,7 @@ function makeFixture(t: test.TestContext) {
   engine.createProfile("HookOnly");
   engine.addToProfile("HookOnly", addedAlpha.id, undefined, undefined, { kind: "hook", memberId: alphaHook.id, memberName: alphaHook.label });
 
-  const profilesPath = path.join(packdeck, "profiles.json");
-  const profiles = JSON.parse(fs.readFileSync(profilesPath, "utf8")) as Array<{ name: string; on: boolean }>;
-  for (const p of profiles) p.on = p.name === "Alpha" || p.name === "Beta" || p.name === "SingleOnly";
-  fs.writeFileSync(profilesPath, JSON.stringify(profiles, null, 2) + "\n", "utf8");
+  for (const name of ["Alpha", "Beta", "SingleOnly"]) engine.on(name);
 
   return { tmp, packdeck, homes, workspace, engine, addedAlpha, alphaHook };
 }

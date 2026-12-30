@@ -60,7 +60,7 @@ function makeEntry(rand: () => number, idx: number, idPrefix = "e"): RawLoadoutE
   const eligible = rand() > 0.25;
   const descBytes = Math.floor(rand() * 400);
   const fileBytes = descBytes + Math.floor(rand() * 800);
-  const ineligibleChoices = ["disabled", "needs-approval", "refused"] as const;
+  const ineligibleChoices = ["disabled", "needs-approval", "refused", "left-out"] as const;
   return {
     id: `${idPrefix}-${idx}`,
     identityKey: `${kind}:${name}`,
@@ -413,10 +413,15 @@ function openLoadoutFixture(t: TestContext) {
     panel,
     write,
     declared,
-    add(name: string, hooks: FixtureHook[]) {
+    add(name: string, hooks: FixtureHook[], files: Record<string, string> = {}) {
       const pack = path.join(root, name);
       write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name, version: "1.0.0" }));
       write(path.join(pack, "hooks", "hooks.json"), declared(hooks));
+      for (const [file, text] of Object.entries(files)) {
+        const script = path.join(pack, file);
+        write(script, text);
+        fs.chmodSync(script, 0o755);
+      }
       panel["packdeck.add"]({ source: pack, folders: [] });
     },
     allowAll(skip?: (hook: { command?: string }) => boolean) {
@@ -434,6 +439,180 @@ function openLoadoutFixture(t: TestContext) {
     },
   };
 }
+
+const APPLIED_HARNESSES = ["claude", "codex", "grok"] as const;
+type AppliedHarness = typeof APPLIED_HARNESSES[number];
+
+function writtenCommands(folder: string, harness: AppliedHarness): string[] {
+  const file = path.join(folder, "hooks", harness === "codex" ? "codex-hooks.json" : "hooks.json");
+  if (!fs.existsSync(file)) return [];
+  const { hooks } = JSON.parse(fs.readFileSync(file, "utf8")) as { hooks?: Record<string, { hooks: { command: string }[] }[]> };
+  return Object.values(hooks ?? {}).flatMap((groups) => groups.flatMap((group) => group.hooks.map(({ command }) => command))).sort();
+}
+
+function writtenEchoes(folder: string, harness: AppliedHarness): string[] {
+  return writtenCommands(folder, harness).map((command) => command.replace(/^.*[/]echo(?:\.exe)?'? /i, "echo "));
+}
+
+// Loadout reports repeats only for matching hooks supplied together, and marks a known omission from an applied profile as Left out.
+test("bounded check: Loadout counts written hooks, not every approved profile hook", (t) => {
+  const { homes, panel, write, declared, add, allowAll } = openLoadoutFixture(t);
+  add("alpha", [{ matcher: "Bash", command: "echo guard" }, { matcher: "Edit", command: "echo format" }]);
+  add("beta", [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  panel["packdeck.profile.create"]({ name: "Daily" });
+  panel["packdeck.profile.add"]({ name: "Daily", pack: "alpha" });
+  panel["packdeck.profile.add"]({ name: "Daily", pack: "beta" });
+  panel["packdeck.profile.create"]({ name: "Review" });
+  panel["packdeck.profile.add"]({ name: "Review", pack: "beta" });
+
+  const claude = path.join(homes.claude, "settings.json");
+  const codex = path.join(homes.codex, "hooks.json");
+  const grok = path.join(homes.grok, "config.toml");
+  write(grok, "[compat.claude]\nhooks = false\n");
+  const rootSettings = (bash: boolean) => {
+    const hooks = [{ matcher: "Edit", command: "echo format" }, ...(bash ? [{ matcher: "Bash", command: "echo guard" }] : [])];
+    const settings = JSON.parse(fs.readFileSync(claude, "utf8"));
+    write(claude, JSON.stringify({ ...settings, ...JSON.parse(declared(hooks)) }));
+    write(codex, declared(hooks));
+    const text = fs.readFileSync(grok, "utf8").replace(/\n# Fixture hooks\n[\s\S]*?\n# End fixture hooks\n/, "");
+    const rows = hooks.map(({ matcher, command }) => `[[hooks.PreToolUse]]\nmatcher = "${matcher}"\ncommand = "${command}"`).join("\n");
+    write(grok, `${text.trimEnd()}\n\n# Fixture hooks\n${rows}\n# End fixture hooks\n`);
+  };
+  write(claude, "{}");
+  rootSettings(false);
+  panel["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const copy = (harness: AppliedHarness, slug: string) => path.join(harness === "grok" ? homes.grok : path.join(homes.packdeck, "generated", "marketplace"), "plugins", slug);
+  const assertLoadout = (where: string, daily: string[], review: string[] | null, own: string[], leftOut: number, preview: number) => {
+    const report = computeLoadout(homes, homes.packdeck);
+    for (const harness of APPLIED_HARNESSES) {
+      const agent = report.agents.find((item) => item.harness === harness)!;
+      const description = `${harness}, ${where}`;
+      const rows = agent.entries.filter((entry) => entry.kind === "hook");
+      const totals = agent.totals.byKind.hook;
+      const text = formatLoadoutText(report, harness);
+      const dailyWritten = writtenEchoes(copy(harness, "pd-daily"), harness);
+      const reviewWritten = review === null ? [] : writtenEchoes(copy(harness, "pd-review"), harness);
+      assert.deepEqual(dailyWritten, daily, `${description}: Daily on disk`);
+      assert.deepEqual(reviewWritten, review ?? [], `${description}: Review on disk`);
+      const received = [...dailyWritten, ...reviewWritten, ...own];
+      const repeats = received.length - new Set(received).size;
+      assert.deepEqual([totals.loaded, totals.leftOut, totals.duplicate], [received.length, leftOut, repeats], description);
+      assert.equal(totals.configOnlyBytes, rows.filter((row) => row.activeOnSession).reduce((bytes, row) => bytes + row.descriptionBytes, 0), description);
+      assert.equal(rows.filter((row) => row.resolution === "left-out" && !row.activeOnSession).length, leftOut, description);
+      assert.equal(rows.filter((row) => row.winnerReason?.includes("runs twice")).length, repeats, description);
+      assert.equal(rows.find((row) => row.profileName === "Daily" && row.packId === "beta")?.resolution, "left-out", description);
+      assert.equal(text.match(/\[LEFT OUT\]/g)?.length ?? 0, leftOut, description);
+      assert.equal(text.match(/\(runs twice\)/g)?.length ?? 0, repeats, description);
+      assert.equal(agent.profileImpacts.find((row) => row.name === "Review")?.projectedLoadedCount, preview, description);
+    }
+  };
+  const guard = ["echo guard"], format = ["echo format"], both = [...format, ...guard];
+  assertLoadout("one profile", guard, null, format, 2, 3);
+  panel["packdeck.profile.switch"]({ name: "Review", enabled: true });
+  assertLoadout("two profiles holding beta", guard, guard, format, 2, 2);
+  panel["packdeck.profile.switch"]({ name: "Review", enabled: false });
+  rootSettings(true);
+  assertLoadout("settings hook added without Apply", guard, null, both, 2, 2);
+  panel["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  assertLoadout("settings hook added, after Apply", [], null, both, 3, 2);
+  rootSettings(false);
+  assertLoadout("settings hook removed without Apply", [], null, format, 3, 3);
+  panel["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  assertLoadout("settings hook removed, after Apply", guard, null, format, 2, 3);
+
+  panel["packdeck.profile.create"]({ name: "Empty" });
+  const pausedClaude = { ...homes, inactiveAgents: ["claude" as const] };
+  const missingGrok = { ...homes, grok: path.join(homes.grok, "missing") };
+  for (const [setup, harness] of [[pausedClaude, "claude"], [missingGrok, "grok"]] as const) {
+    const view = computeLoadout(setup, homes.packdeck).agents.find((row) => row.harness === harness)!;
+    assert.equal(view.profileImpacts.find((row) => row.name === "Empty")?.projectedLoadedCount, view.totals.loaded, `${harness} unavailable: flipping an empty profile does not add hooks from Daily`);
+  }
+});
+
+test("bounded check: Loadout follows the stale profile copy installed in Codex and distinguishes unknown copies", (t) => {
+  const { homes, plugin, panel, write, add, allowAll, profileOn } = openLoadoutFixture(t);
+  add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  profileOn("Second");
+  const offered = path.join(path.dirname(plugin), "pd-second");
+  const installed = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-second", "local");
+  fs.mkdirSync(path.dirname(installed), { recursive: true });
+  fs.cpSync(offered, installed, { recursive: true });
+  const record = path.join(installed, ".packdeck-parts.json");
+  const applied = JSON.parse(fs.readFileSync(record, "utf8")) as { parts: { id: string; hash: string }[] };
+  assert.equal(applied.parts.length, 1);
+  applied.parts[0].hash = createHash("sha256").update("prior approval of the same command").digest("hex");
+  write(record, JSON.stringify(applied));
+  const hookFile = path.join(installed, "hooks", "codex-hooks.json");
+  fs.rmSync(path.join(offered, "hooks", "codex-hooks.json"));
+  assert.deepEqual([writtenEchoes(plugin, "codex"), writtenEchoes(offered, "codex"), writtenEchoes(installed, "codex")], [["echo guard"], [], ["echo guard"]]);
+  const read = () => computeLoadout(homes, homes.packdeck).agents.find((row) => row.harness === "codex")!;
+  const stale = read();
+  assert.deepEqual([stale.totals.loaded, stale.totals.leftOut, stale.totals.duplicate], [2, 0, 1], "both profiles supply the hook even though the offer no longer does");
+  const second = () => read().entries.find((row) => row.kind === "hook" && row.profileName === "Second")!;
+  assert.equal(second().activeOnSession, true);
+
+  write(hookFile, "{ malformed");
+  assert.throws(() => writtenCommands(installed, "codex"), SyntaxError);
+  const assertUnconfirmed = () => {
+    const row = second();
+    assert.equal(row.activeOnSession, false);
+    assert.notEqual(row.resolution, "left-out");
+    assert.equal(row.statusDetail, "No loaded profile copy confirmed");
+    const totals = read().totals.byKind.hook;
+    assert.deepEqual([totals.loaded, totals.leftOut, totals.duplicate], [1, 0, 0]);
+  };
+  assertUnconfirmed();
+  fs.rmSync(installed, { recursive: true });
+  fs.rmSync(offered, { recursive: true });
+  assert.equal(fs.existsSync(installed) || fs.existsSync(offered), false);
+  assertUnconfirmed();
+});
+
+test("bounded check: Loadout does not count a standby hook as an unconditional repeat when Grok inherits Claude's settings", {
+  skip: process.platform === "win32" && "uses an env shebang to put the pack hook on standby",
+}, (t) => {
+  const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
+  const script = "#!/usr/bin/env node\n";
+  const settings = path.join(homes.claude, "settings.json");
+  const config = path.join(homes.grok, "config.toml");
+  const own = path.join(homes.userHome!, "check.mjs");
+  write(own, script);
+  fs.chmodSync(own, 0o755);
+  add("guard", [{ matcher: "Bash", command: '"${CLAUDE_PLUGIN_ROOT}/check.mjs"' }], { "check.mjs": script });
+  write(settings, declared([{ matcher: "Bash", command: `"${own}"` }]));
+  write(config, "");
+  allowAll();
+  profileOn();
+  const grokCopy = path.join(homes.grok, "plugins", "pd-work");
+  const standby = (folder: string, harness: "claude" | "grok") => {
+    const list = writtenCommands(folder, harness);
+    assert.equal(list.length, 1);
+    return list[0].includes("/node\" ] && exit;");
+  };
+  const assertReport = (harness: "claude" | "grok", settingsHooks: number, standsBy: boolean) => {
+    const report = computeLoadout(homes, homes.packdeck).agents.find((row) => row.harness === harness)!;
+    assert.equal(report.entries.filter((row) => row.kind === "hook" && row.scope === "installed").length, settingsHooks);
+    assert.deepEqual([report.totals.byKind.hook.leftOut, report.totals.byKind.hook.duplicate], [0, 0]);
+    const packed = report.entries.find((row) => row.kind === "hook" && row.scope === "profile")!;
+    assert.equal(packed.activeOnSession, true);
+    assert.equal(packed.statusDetail?.includes("only if the agent cannot find node") ?? false, standsBy);
+  };
+  assert.equal(standby(plugin, "claude"), true);
+  assert.equal(standby(grokCopy, "grok"), true);
+  assertReport("claude", 1, true);
+  assertReport("grok", 1, true);
+  const kept = fs.readFileSync(config, "utf8");
+  assert.doesNotMatch(kept, /\[compat\.claude\]/);
+  write(config, `${kept.trimEnd()}\n\n[compat.claude]\nhooks = false\n`);
+  assert.equal(standby(grokCopy, "grok"), true);
+  assertReport("grok", 0, true);
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  assert.equal(standby(grokCopy, "grok"), false);
+  assertReport("grok", 0, false);
+});
 
 test("bounded check: Antigravity Loadout carries the matcher Packdeck writes and compares a pack hook against Antigravity settings without counting another installation (every one or two of 10 tools and both wildcards across 3 settings naming modes)", (t) => {
   const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
@@ -1007,8 +1186,10 @@ test("bounded check: Loadout reports a hook repeat across ~/ and full-path spell
     }
     panel["packdeck.profile.create"]({ name: "Work" });
     panel["packdeck.profile.add"]({ name: "Work", pack: added.id });
-    panel["packdeck.profile.add"]({ name: "Work", pack: addedTwin.id });
     panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+    panel["packdeck.profile.create"]({ name: "Twin" });
+    panel["packdeck.profile.add"]({ name: "Twin", pack: addedTwin.id });
+    panel["packdeck.profile.switch"]({ name: "Twin", enabled: true });
 
     const installedDoc = (translateAgy = false) => ({
       hooks: {
@@ -1142,6 +1323,7 @@ test("Loadout respects Windows shell home rules through homes.windowsEnv", (t) =
 
 // Pack-root arguments resolve per pack. Matching scripts are duplicates on agents that load both hooks,
 // but without an installation matching Antigravity profiles only link to each other.
+// The matrix uses two enabled profiles so the writer does not omit the second hook before Loadout can compare it.
 test("bounded check: Loadout matches two packs' hook scripts by bytes, launcher and arguments (36-pair Cartesian matrix + ruby, shebang, empty-file, pack-root arg, ~/ arg, cross-profile, and Antigravity checks)", (t) => {
   const root = scratchFolder(t, "packdeck-loadout-pack-scripts-");
   const home = path.join(root, "plain");
@@ -1358,8 +1540,10 @@ test("bounded check: Loadout matches two packs' hook scripts by bytes, launcher 
 
   panel["packdeck.profile.create"]({ name: "Work" });
   panel["packdeck.profile.add"]({ name: "Work", pack: a.id });
-  panel["packdeck.profile.add"]({ name: "Work", pack: b.id });
   panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  panel["packdeck.profile.create"]({ name: "WorkTwin" });
+  panel["packdeck.profile.add"]({ name: "WorkTwin", pack: b.id });
+  panel["packdeck.profile.switch"]({ name: "WorkTwin", enabled: true });
 
   panel["packdeck.profile.create"]({ name: "GammaProfile" });
   panel["packdeck.profile.add"]({ name: "GammaProfile", pack: g.id });
@@ -1409,7 +1593,7 @@ test("bounded check: Loadout matches two packs' hook scripts by bytes, launcher 
         ? (exp.event === "PreToolUse" || exp.event === "PostToolUse" ? antigravityMatcher(exp.matcher) ?? exp.matcher : undefined)
         : exp.matcher;
       const rows = agent.entries.filter(
-        (e) => e.kind === "hook" && e.profileName === "Work" && e.event === exp.event && (e.matcher ?? undefined) === expectedMatcher,
+        (e) => e.kind === "hook" && (e.profileName === "Work" || e.profileName === "WorkTwin") && e.event === exp.event && (e.matcher ?? undefined) === expectedMatcher,
       );
       if (harness === "antigravity") {
         assertComparisons(rows, 2, Number(exp.expectedDup), exp.label);
@@ -1435,13 +1619,12 @@ test("bounded check: Loadout matches two packs' hook scripts by bytes, launcher 
   // 36 Cartesian pairs across 3 agents (claude, codex, grok) = 108 checks; 4 of 36 pairs are duplicates = 12 duplicates.
   assert.deepEqual([checkedMatrix, matrixDups], [36 * 3, 4 * 3]);
 
-  // Same-pack duplicate with pack-root data argument + cross-profile checks.
   for (const harness of ["claude", "codex", "grok"] as const) {
     const agent = byHarness.get(harness)!;
     assert.deepEqual(
       agent.entries.filter((e) => e.kind === "hook" && e.matcher === "SamePackData").map((e) => e.resolution).sort(),
-      ["active", "duplicate"],
-      `${harness}: same pack sharing pack-root data arg must still mark Duplicate`,
+      ["active", "left-out"],
+      `${harness}: one profile writes only one copy of the same pack hook`,
     );
     assert.deepEqual(
       agent.entries.filter((e) => e.kind === "hook" && e.event === "PreToolUse" && e.matcher === "Read").map((e) => e.resolution),
@@ -1461,6 +1644,7 @@ test("bounded check: Loadout matches two packs' hook scripts by bytes, launcher 
     // Write across GammaProfile, GammaCopy, DeltaProfile: all 3 start identical bytes -> 1 active, 2 duplicates.
     const writeRows = agent.entries.filter((e) => e.kind === "hook" && e.event === "PreToolUse" && e.matcher === "Write");
     assert.deepEqual(writeRows.map((e) => e.resolution).sort(), ["active", "duplicate", "duplicate"], `${harness}: Write cross-profile same bytes`);
+    for (const row of writeRows.filter((item) => item.resolution === "duplicate")) assert.match(row.winnerReason ?? "", /runs 3 times/);
     // Same pack (pack-gamma) in two enabled profiles with pack-root data arg shares alias -> Duplicate.
     const crossSamePack = agent.entries.filter((e) => e.kind === "hook" && e.matcher === "CrossSamePack");
     assert.deepEqual(crossSamePack.map((e) => e.resolution).sort(), ["active", "duplicate"], `${harness}: same pack across two profiles with pack-root arg`);
