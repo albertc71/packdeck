@@ -417,7 +417,7 @@ export function apply(
     ];
     destination.check();
     settingsTransaction(home, options, (writeOptions) => {
-      state.takeovers = discoverTakeovers(options.homes, packs, readIf, settingsEdit);
+      state.takeovers = keepLeftOutTakeovers(state.takeovers, discoverTakeovers(options.homes, packs, readIf, settingsEdit), options.homes);
       rememberCopies(state, dedupePlan.installed);
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => {
         if (!agent) return editOwned(home, state, file, writeOptions, mutate, confirm);
@@ -438,9 +438,7 @@ export function apply(
           throw new PackdeckError(`${lost}. ${errorMessage(error)}`, { cause: error });
         }
       };
-      if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
-        releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
-      }
+      releasePlugins(edit, writeOptions.homes, state, profiles, state.takeovers, singleSkillSwitch, mayChange);
       ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, storedPacks, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings), pending?.profileSwitch));
       assertCheckedAgents();
       rememberHomes(state, options.homes);
@@ -1839,11 +1837,11 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
       if (!destinations.has(place) || agentSettings) destinations.set(place, agentSettings);
       return place;
     };
-    state.takeovers = discoverTakeovers(options.homes, packs, read, settingsEdit);
+    state.takeovers = keepLeftOutTakeovers(state.takeovers, discoverTakeovers(options.homes, packs, read, settingsEdit), options.homes);
     const single = loadSettings(home).singleSkillSwitch === "on";
     const gemini = placeKey(options.homes.gemini);
     const mayChange = (slug: string) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null;
-    if (previousProfiles) releasePlugins(edit, options.homes, state, previousProfiles, profiles, state.takeovers, single, single, mayChange);
+    releasePlugins(edit, options.homes, state, profiles, state.takeovers, single, mayChange);
     writeAgentSettings(home, edit, options, state, profiles, packs, path.join(home, "generated", "marketplace"), state.takeovers, switches, single, mayChange);
     const grokCopies = !options.homes.inactiveAgents?.includes("grok") && isFolder(options.homes.grok)
       ? grokPluginTargets(options, state, profiles.map((profile) => profile.name))
@@ -5827,22 +5825,30 @@ function contentHash(directory: string): string {
 
 type EditAgentSettings = (file: string, mutate: (text: string, place: string) => string, confirm?: (place: string) => void, agent?: HarnessId) => string;
 
+// Keep takeover records for left-out agents so an unavailable folder does not lose them while open agents update.
+function keepLeftOutTakeovers(previous: StateFile["takeovers"], found: StateFile["takeovers"], homes: Homes): StateFile["takeovers"] {
+  const homeOf = (agent: AgentId) => (agent === "claude" ? homes.claude : agent === "codex" ? homes.codex : homes.gemini);
+  return [
+    ...found,
+    ...previous.filter((item) => isLeftOut(homeOf(item.agent)) && !found.some((other) => other.agent === item.agent && other.pluginId === item.pluginId)),
+  ];
+}
+
+// Releases any journaled installed-plugin takeover that current profiles and single-skill-switch no longer manage,
+// including one left behind in a folder that was unavailable when the setting or profile changed.
 function releasePlugins(
   edit: EditAgentSettings,
   homes: Homes,
   state: StateFile,
-  previousProfiles: Profile[],
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
-  previousSingleSkillSwitch: boolean,
   singleSkillSwitch: boolean,
   mayChange: (slug: string) => boolean,
 ): void {
   for (const taken of takeovers) {
     if (homes.inactiveAgents?.includes(taken.agent)) continue;
-    const before = desiredPlugins(taken.agent, previousProfiles, takeovers, previousSingleSkillSwitch);
     const after = desiredPlugins(taken.agent, profiles, takeovers, singleSkillSwitch);
-    if (!before.has(taken.pluginId) || after.has(taken.pluginId)) continue;
+    if (after.has(taken.pluginId)) continue;
     const file = taken.agent === "claude" ? path.join(homes.claude, "settings.json")
       : taken.agent === "codex" ? path.join(homes.codex, "config.toml")
       : taken.agent === "antigravity" ? path.join(homes.gemini, "config.json") : null;

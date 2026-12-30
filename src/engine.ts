@@ -3417,7 +3417,11 @@ export function openEngine(options: EngineOptions) {
       const next = enabled ? "on" : "off";
       saveSettings(base, { ...before, singleSkillSwitch: next });
       try {
-        return apply(options.home, options, { plugins: { base }, previousSingleSkillSwitch: before.singleSkillSwitch === "on" });
+        return leavingClosed(
+          () => apply(options.home, options, { plugins: { base }, previousSingleSkillSwitch: before.singleSkillSwitch === "on" }),
+          named,
+          (once) => `it saved the setting, changed nothing there and kept its record of what it wrote there. ${once}, your next profile switch brings it up to date.`,
+        );
       } catch (error) {
         saveSettings(base, before);
         throw error;
