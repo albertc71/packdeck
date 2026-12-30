@@ -4742,8 +4742,8 @@ test("restore names the agent home it needs for a settings file outside the home
   assert.equal(fs.readFileSync(path.join(first, "config.json"), "utf8"), original);
 });
 
-// Restore is how every yes is taken back: a settings file it cannot reach, behind a link that leads nowhere, is named
-// and kept for later, while the yeses and generated parts are still taken back.
+// Restore is how every yes is taken back: an agent folder it cannot reach, behind a link that leads nowhere, is named
+// as missing with its record kept for later, while the yeses and generated parts are still taken back.
 test("restore takes every yes back when a settings file sits behind a link that leads nowhere", (t) => {
   const { homes, engine, notes } = withRunner(t, () => {});
   const part = notes();
@@ -4755,7 +4755,8 @@ test("restore takes every yes back when a settings file sits behind a link that 
   fs.renameSync(gone, `${gone}-moved`);
   const notices = engine.restore();
   assert.deepEqual(loadApprovals(homes.packdeck), []);
-  assert.ok(notices.some((line) => line === `${path.join(homes.gemini, "config.json")} is no longer where Packdeck wrote it, so Packdeck restored nothing there; put it back and run restore again`), notices.join("\n"));
+  assert.ok(Object.values(loadState(homes.packdeck).files).some((book) => book.path === path.join(homes.gemini, "config.json")));
+  assert.ok(notices.some((line) => line === `Packdeck found ${homes.gemini} missing, so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once that folder is back, run Restore again. If you removed it yourself, make it again with any file in it first.`), notices.join("\n"));
 });
 
 // Undoing a write checks the Antigravity copy beside the settings file undone, not the copy the home's spelling leads to
