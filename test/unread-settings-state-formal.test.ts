@@ -76,7 +76,7 @@ const CONFIGURED_TEXT = {
   }) + "\n",
   codex: '[plugins."codex-lint@community"]\nenabled = true\n',
   grok: '[plugins]\ndisabled = ["grok-muted"]\n',
-  antigravity: JSON.stringify({ plugins: { "agy-companion": false } }) + "\n",
+  antigravity: JSON.stringify({ plugins: { "agy-companion": { enabled: false } } }) + "\n",
 };
 
 function pluginById(report: NativePluginReport, id: string) {
