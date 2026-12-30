@@ -259,7 +259,10 @@ function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathRe
     }
     cur = next;
   }
-  return { status: "inside", realPath: cur };
+  // The walk diagnoses escapes and closed folders but can drop a trailing slash that made the
+  // lookup fail. Never read a normalized substitute for the path the system refused.
+  return isGone(refusal) ? { status: "gone", code: errorCode(refusal) }
+    : { status: "closed", folder: path.dirname(target), error: refusal };
 }
 
 export function resolveWithinPlugin(target: string, installPath: string, realRoot: string): PluginPathResolution {
@@ -773,8 +776,8 @@ function isValidCodexLegacyManifest(manifest: Record<string, unknown>): boolean 
 
 // The last valid u64 and the first invalid one round to the same Number. Preserve integer tokens for the
 // warning check only, after the depth check: JSON.parse with a reviver traverses the entire tree recursively.
-function codexHookNumber(key: string, value: unknown, context?: { source?: string }): unknown {
-  if (typeof value !== "number" || (key !== "timeout" && key !== "additionalContextLimit")) return value;
+function codexHookNumber(_key: string, value: unknown, context?: { source?: string }): unknown {
+  if (typeof value !== "number") return value;
   const token = context?.source;
   return token && /^\d{1,20}$/.test(token) ? BigInt(token) : value;
 }
@@ -786,10 +789,10 @@ const isOptionalFailurePolicy = (value: unknown): boolean =>
 
 function isValidCodexTomlValue(value: unknown): boolean {
   if (typeof value === "string" || typeof value === "boolean") return true;
-  if (typeof value === "bigint") return value < 2n ** 63n;
-  if (typeof value === "number") {
-    return Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value) || (value >= -9223372036854775808 && value < 9223372036854775808));
-  }
+  // Codex rejects only unsigned integers outside TOML's signed range. serde_json represents
+  // larger-than-u64 tokens and decimal or exponent tokens as floats, not unsigned integers.
+  if (typeof value === "bigint") return value < 2n ** 63n || value >= 2n ** 64n;
+  if (typeof value === "number") return Number.isFinite(value);
   if (Array.isArray(value)) return value.every(isValidCodexTomlValue);
   if (isRecord(value)) return Object.values(value).every(isValidCodexTomlValue);
   return false;

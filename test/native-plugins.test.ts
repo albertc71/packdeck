@@ -2034,6 +2034,10 @@ test("Codex rejects too-deep manifests without losing siblings and falls back on
   add("limit", inline(`{${tool},"additionalContextLimit":1e30}`), [mcp, hooks]);
   add("timeout", inline(`{${command},"timeout":18446744073709551616}`), [mcp, hooks]);
   add("max-timeout", inline(`{${command},"timeout":18446744073709551615}`), [mcp]);
+  add("input-max", inline(`{${tool},"input":{"id":9223372036854775807,"timeout":9223372036854775807}}`), [mcp]);
+  add("input-over", inline(`{${tool},"input":{"id":9223372036854775808}}`), [mcp, hooks]);
+  add("input-float", inline(`{${tool},"input":{"nested":[1e30,9223372036854775808.0]}}`), [mcp]);
+  add("exponent-timeout", inline(`{${tool},"timeout":1e3}`), [mcp, hooks]);
   const report = scanNativePlugins(homes, homes.packdeck);
   assert.equal(report.plugins.length, expected.size);
   for (const plugin of report.plugins) assert.deepEqual(plugin.warnings.sort(), expected.get(plugin.id), plugin.id);
@@ -2056,6 +2060,24 @@ test("Claude still checks its defaults when only foreign metadata is unreadable 
     const expected = defaults.map((rel) => `Could not read ${rel} (not a regular file)`);
     if (plugin.pluginId === "oversized@tools") expected.push("Skipped oversized file (262145 bytes): plugin.json");
     assert.deepEqual(plugin.warnings.sort(), expected, plugin.id);
+  }
+});
+
+test("failed plugin links never substitute a readable file after path normalization", { skip: process.platform === "win32" }, (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const dir = path.join(homes.codex, "plugins", "cache", "tools", "review", "1.0.0");
+  writeJson(path.join(dir, ".codex-plugin", "plugin.json"), { name: "review", mcpServers: "./codex-mcp.json", hooks: "./hooks.json" });
+  writeJson(path.join(dir, "data.json"), {
+    mcpServers: { substitute: { command: "node" } }, hooks: { Stop: [{ hooks: [{ type: "command", command: "echo ok" }] }] },
+  });
+  for (const [target, reason] of [["data.json/", "part of the target path is not a folder, ENOTDIR"], ["missing/../data.json", "target not found, ENOENT"]]) {
+    const files = ["codex-mcp.json", "hooks.json"];
+    for (const rel of files) fs.symlinkSync(target, path.join(dir, rel));
+    const [plugin] = scanNativePlugins(homes, homes.packdeck).plugins;
+    assert.deepEqual(plugin.parts.mcpServers, []);
+    assert.equal(plugin.parts.hooks.count, 0);
+    assert.deepEqual(plugin.warnings.sort(), files.map((rel) => `Could not read ${rel} (${reason})`));
+    for (const rel of files) fs.unlinkSync(path.join(dir, rel));
   }
 });
 
