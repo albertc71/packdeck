@@ -3383,15 +3383,15 @@ function probeAntigravityEntry(
 // The copies Antigravity holds under a name no profile has now. Another plugin's name can start with pd- too, so one of
 // three things must tie the copy to Packdeck. Its own list of parts is often the only one left: removing a pack takes the
 // generated plugin away, and a copy the person installed has no record. A closed copy hides that list, so dedupe warns on any
-// closed pd-* copy it cannot inspect, while a caller watching unopened folders hears of it only when one of the other two ties
-// it to Packdeck.
+// closed pd-* copy it cannot inspect, while a caller watching unopened folders hears of it only when that folder itself is
+// closed and one of the other two ties it to Packdeck.
 export function formerAntigravityCopies(
   home: string,
   gemini: string,
   current: ReadonlySet<string>,
   recorded: readonly string[],
   warnings?: DedupeWarning[],
-  options?: { loads?: (slug: string) => boolean; onClosed?: (slug: string, folder: string, closed: ClosedFolder) => void },
+  onClosed?: (slug: string, folder: string, error: NodeJS.ErrnoException) => void,
 ): { slug: string; folder: string }[] {
   const root = path.join(gemini, "plugins");
   const generated = path.join(home, "generated", "marketplace", "plugins");
@@ -3410,21 +3410,18 @@ export function formerAntigravityCopies(
     const known = new Set(recorded.map(normalizePath));
     const found: { slug: string; folder: string }[] = [];
     for (const slug of slugs) {
-      if (options?.loads && !options.loads(slug)) continue;
       const folder = path.join(root, slug);
       if (!probeAntigravityEntry(folder, "dir", folder, warnings)) continue;
-      if (options?.onClosed) {
-        const closed = outermostClosed(folder);
-        if (closed) {
-          // Nothing Packdeck writes depends on a former profile's copy, so a closed one is only warned of, as Codex's copy is.
-          pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: closed.path, message: `${closed.path} could not be read (${closed.error.code ?? "error"})` });
-          if (closed.path === folder && (known.has(normalizePath(path.join(place, slug))) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings))) {
-            options.onClosed(slug, folder, closed);
+      if (!probeAntigravityEntry(path.join(folder, "hooks.json"), "file", folder, warnings)) {
+        // Reuse the probe's warning above and report only when this folder itself is closed and tied outside it.
+        if (onClosed && !closedBy(root)) {
+          const error = closedBy(folder);
+          if (error && (known.has(normalizePath(path.join(place, slug))) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings))) {
+            onClosed(slug, folder, error);
           }
-          continue;
         }
+        continue;
       }
-      if (!probeAntigravityEntry(path.join(folder, "hooks.json"), "file", folder, warnings)) continue;
       const tied = known.has(normalizePath(path.join(place, slug)))
         || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings)
         || probeAntigravityEntry(path.join(folder, PARTS_RECORD), "file", folder, warnings);
@@ -3481,10 +3478,11 @@ export function loadedPlugins(
     }));
   if (!homes.inactiveAgents?.includes("antigravity")) {
     const current = new Set(profiles.map(({ name }) => pluginSlug(name)));
-    const loads = (slug: string) => places.antigravity.loads(slug, false);
-    const onClosed = unopenedPlugin && ((_slug: string, _folder: string, closed: ClosedFolder) => unopenedPlugin(closed.path, closed.error));
-    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, Object.keys(state.antigravityCopies ?? {}), warnings, { loads, onClosed })) {
-      plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
+    const onClosed = unopenedPlugin && ((slug: string, folder: string, error: NodeJS.ErrnoException) => {
+      if (places.antigravity.loads(slug, false)) unopenedPlugin(folder, error);
+    });
+    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, Object.keys(state.antigravityCopies ?? {}), warnings, onClosed)) {
+      if (places.antigravity.loads(slug, false)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
     }
   }
   return { plugins, grokFallbacks };

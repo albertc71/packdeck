@@ -10,6 +10,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { computeBlindSpots } from "../src/blind-spots.ts";
+import { computeLoadout } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
 import { tree } from "./build-draft-fixture.ts";
@@ -175,37 +176,51 @@ test("beside a closed folder of one profile's plugin every switch still goes thr
 });
 
 // Antigravity keeps a copy under the name of a deleted profile. Nothing Packdeck writes depends on it, so a closed one is
-// named and stops nothing; the duplicate check warns on any closed pd-* copy it cannot inspect, while the app and
-// packdeck hooks name it only when something outside it ties it to Packdeck and Antigravity still loads it.
+// named and stops nothing; the duplicate check warns on any closed pd-* copy it cannot inspect (even when disabled in
+// config.json), while the app and packdeck hooks name it only when something outside it ties it to Packdeck and Antigravity
+// still loads it, and Loadout and blind-spots list the tied copy once.
 test("a closed copy that Antigravity keeps for a deleted profile is named in the app, by the duplicate check and by packdeck hooks, and Deduplicate goes on", { skip }, (t) => {
   const { homes, engine, at, snapshot, requests } = daily(t, false);
   engine.deleteProfile("Daily");
   const other = ".gemini/config/plugins/pd-other";
   fs.cpSync(at(ANTIGRAVITY), at(other), { recursive: true });
+  const geminiWarnings = (warnings: readonly { path?: string; message: string }[]) =>
+    warnings.filter(({ path: folder }) => folder?.startsWith(at(".gemini/config/plugins"))).map(({ message }) => message);
   const named = () => {
     const heard: string[] = [];
     engine.hooks(undefined, undefined, undefined, (folder) => heard.push(folder));
+    const snap = snapshot();
     return {
-      app: snapshot().unopenedFolders,
-      check: engine.dedupe().warnings.filter(({ path: folder }) => folder?.startsWith(at(".gemini/config/plugins"))).map(({ message }) => message),
+      app: snap.unopenedFolders,
+      snapshotWarnings: geminiWarnings(snap.dedupe?.warnings ?? []),
+      check: geminiWarnings(engine.dedupe().warnings),
       hooks: [...new Set(heard)],
     };
   };
-  const nothing = { app: [], check: [], hooks: [] };
+  const nothing = { app: [], snapshotWarnings: [], check: [], hooks: [] };
   const skills = snapshot().installed.length;
   assert.deepEqual(named(), nothing, "with every folder open");
   for (const [how, deny] of Object.entries({ closed: denyRead, "listable only": denyEntry })) closed([at(ANTIGRAVITY), at(other)], () => {
+    const both = [`${at(ANTIGRAVITY)} could not be read (EACCES)`, `${at(other)} could not be read (EACCES)`];
     assert.deepEqual(named(), {
       app: [{ path: at(ANTIGRAVITY), code: "EACCES", profilePlugin: true }],
-      check: [`${at(ANTIGRAVITY)} could not be read (EACCES)`, `${at(other)} could not be read (EACCES)`],
+      snapshotWarnings: both,
+      check: both,
       hooks: [at(ANTIGRAVITY)],
     }, how);
+    assert.equal(computeLoadout(homes, homes.packdeck).warnings.filter((w) => w.path === at(ANTIGRAVITY)).length, 1, `loadout once for pd-daily, ${how}`);
+    assert.equal(computeLoadout(homes, homes.packdeck).warnings.filter((w) => w.path === at(other)).length, 1, `loadout once for pd-other, ${how}`);
+    assert.equal(computeBlindSpots(homes, homes.packdeck).warnings.filter((w) => w.path === at(ANTIGRAVITY)).length, 1, `blind-spots once for pd-daily, ${how}`);
     assert.equal(snapshot().installed.length, skills, how);
     requests["packdeck.dedupe"]({ fix: true });
   }, deny);
   const config = path.join(homes.gemini, "config.json");
   fs.writeFileSync(config, JSON.stringify({ plugins: { "pd-daily": false } }));
-  closed([at(ANTIGRAVITY)], () => assert.deepEqual(named(), nothing, "Antigravity does not load it"));
+  closed([at(ANTIGRAVITY)], () => {
+    const warning = [`${at(ANTIGRAVITY)} could not be read (EACCES)`];
+    assert.deepEqual(named(), { app: [], snapshotWarnings: warning, check: warning, hooks: [] }, "Antigravity does not load it");
+    assert.equal(engine.dedupe().clean, false, "a closed disabled copy keeps dedupe from reporting clean");
+  });
 });
 
 // Listing the hooks takes Claude Code's skills from that manifest, and a hook switch lists them before it writes.
