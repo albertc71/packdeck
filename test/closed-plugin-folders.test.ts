@@ -299,6 +299,10 @@ const enabledInGrok = (home: string) => tomlStringArrayItems(fs.readFileSync(pat
 const custody = (home: string) => (JSON.parse(fs.readFileSync(path.join(home, ".packdeck/state.json"), "utf8")) as { grokPlugins?: Record<string, unknown> }).grokPlugins?.[path.join(home, GROK)];
 const NOT_PACKDECKS = /did not publish|no longer exactly|is not one Packdeck published|is not a plain folder Packdeck made/;
 const leftClosed = (place: string, retry: "switch" | "run Restore") => `Packdeck could not open ${place} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, ${retry} again.`;
+const unchecked = (place: string) => `Packdeck could not check ${place}, since it cannot open it; it may still hold hooks or tool servers`;
+const ADVICE = /remove that copy|reinstall the plugin/;
+// The folders of a plugin whose files the check for hooks and tool servers opens by name, so it needs no listing of them.
+const READ_BY_NAME = [GROK, `${GROK}/.claude-plugin`, `${GROK}/.codex-plugin`, `${GROK}/hooks`];
 
 // Intent: a report that beside a closed ~/.grok/plugins/pd-daily, which Packdeck had published itself, a switch, All off and
 // Restore said that Packdeck did not publish it or that it had changed. Bounded check of one rule on the real engine:
@@ -306,6 +310,9 @@ const leftClosed = (place: string, retry: "switch" | "run Restore") => `Packdeck
 // once, say that Packdeck left the plugin, and leave its files, Packdeck's record of it and Grok's setting for it as they
 // were. With the plugin's own folder closed, every kind of switch is tried; elsewhere in it, one that would take the
 // plugin away and one that would write it.
+// Also a report that each of them then ended with 17 lines, one for each part the check for hooks and tool servers looks for,
+// that told the person to remove the plugin or reinstall it. The closed place is named once instead, unless nothing in it
+// went unchecked. Restore took every yes back, so it still names each hook it can read.
 test("a switch, All off and Restore name the closed part of a profile's plugin in Grok Build and leave the plugin, and finish once it opens", { skip }, (t) => {
   const world = daily(t, true, release);
   const { home, engine, at, snapshot } = world;
@@ -347,6 +354,9 @@ test("a switch, All off and Restore name the closed part of a profile's plugin i
         const label = `${name} beside ${place}, ${deny.name}`;
         const { effects } = step();
         assert.deepEqual(effects.filter((line) => line.includes("could not open") || NOT_PACKDECKS.test(line) || /permission denied/.test(line)), [leftClosed(at(place), name === "Restore" ? "run Restore" : "switch")], label);
+        const about = effects.filter((line) => line.includes(at(GROK)) && (name !== "Restore" || !line.includes(" is still in ")));
+        const readAll = deny === denyList && READ_BY_NAME.includes(place);
+        assert.deepEqual(about.slice(1), readAll ? [] : [unchecked(at(place))], label);
         assert.deepEqual(custody(home), published.custody, label);
         assert.ok(enabledInGrok(home).includes("pd-daily"), label);
       }
@@ -356,6 +366,90 @@ test("a switch, All off and Restore name the closed part of a profile's plugin i
   engine.restore();
   assert.ok(!fs.existsSync(at(GROK)), "Restore takes the plugin away once it opens");
   assert.equal(custody(home), undefined);
+});
+
+// Intent: the same report for Grok Build's plugins folder itself, where a switch gave that advice once for each profile, one
+// that was never on included.
+test("beside Grok Build's closed plugins folder a switch, All off and Restore name that folder once as unchecked, and the list of parts names it for each profile", { skip }, (t) => {
+  for (const deny of [denyRead, denyEntry]) {
+    const { engine, at } = daily(t, true, release);
+    const folder = at(".grok/plugins");
+    closed([folder], () => {
+      for (const profile of [undefined, "Daily", "Release"]) {
+        const unknown = engine.parts(profile).filter((part) => part.kind === "unknown");
+        assert.deepEqual(unknown, [{ id: "a file or folder Packdeck cannot open", kind: "unknown", status: "still-active", activeIn: [folder] }], `the parts of ${profile ?? "every pack"}`);
+      }
+      const steps = { "the profile off": () => engine.off("Daily").effects, "All off": () => engine.allProfilesOff().effects, Restore: () => engine.restore() };
+      for (const [name, step] of Object.entries(steps)) {
+        const effects = step();
+        assert.deepEqual(effects.filter((line) => line.includes("could not check") || line.includes("cannot check") || ADVICE.test(line)), [unchecked(folder)], `${name}, ${deny.name}`);
+      }
+    }, deny);
+  }
+});
+
+// The one line stands only for what is closed: a file somebody broke, and one whose name is longer than a disk holds, are
+// still named with what to do about them.
+test("beside a closed folder in Grok Build's copy of a plugin, a broken file in that copy and one its manifest names that cannot exist are still named on their own", { skip }, (t) => {
+  const { engine, at } = daily(t, true);
+  const broken = at(`${GROK}/.mcp.json`);
+  fs.writeFileSync(broken, "{");
+  const manifest = at(`${GROK}/.claude-plugin/plugin.json`);
+  const missing = `${"changed-files-".repeat(25)}.json`;
+  fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), mcpServers: `./${missing}` }));
+  closed([at(`${GROK}/skills`)], () => {
+    const { effects } = engine.off("Daily");
+    assert.deepEqual(effects.filter((line) => line.includes("could not check") || ADVICE.test(line)), [
+      ...[broken, at(`${GROK}/${missing}`)].map((file) => `hooks or tool servers Packdeck cannot read is still in ${file}; remove that copy or reinstall the plugin there to take it out`),
+      unchecked(at(`${GROK}/skills`)),
+      `a plugin manifest that points an agent elsewhere than Packdeck writes is still in ${manifest}; remove that copy or reinstall the plugin there to take it out`,
+    ]);
+  });
+});
+
+// Intent: "A copy is read without following links: a copy that is a link, or a file or folder in it reached through one, is
+// named rather than read" (docs/plugin-parts.md). What a link in the copy leads to may be somebody else's, so when that is
+// closed, or the link leads back to itself, the parts behind the link are named as behind any other link.
+test("in Grok Build's copy of a plugin, a hooks folder that is a link is named the same whether the link leads to an open folder, a closed one or itself", { skip }, (t) => {
+  const { engine, at } = daily(t, true);
+  const hooks = at(`${GROK}/hooks`);
+  const elsewhere = at("elsewhere/hooks");
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.rmSync(hooks, { recursive: true });
+  for (const [what, to, shut] of [["an open folder", elsewhere, []], ["a closed folder", elsewhere, [elsewhere]], ["itself", hooks, []]] as const) {
+    fs.symlinkSync(to, hooks);
+    closed([...shut], () => {
+      const { effects } = engine.off("Daily");
+      assert.deepEqual(effects.filter((line) => line.includes("could not check") || ADVICE.test(line)), ["hooks.json", "codex-hooks.json"].map((file) =>
+        `hooks or tool servers Packdeck cannot read is still in ${path.join(hooks, file)}; remove that copy or reinstall the plugin there to take it out`), what);
+    });
+    fs.unlinkSync(hooks);
+  }
+});
+
+// Intent: a yes stays on record while a copy that Packdeck cannot check may still hold its hook. The one line for a closed
+// copy must count as such a copy. Once the same failed save meets an open folder, the yes is taken back.
+test("when a yes cannot be put in place beside a closed plugin of Grok Build, it stays on record and that folder is named once", { skip }, (t) => {
+  let full = false;
+  const { engine, homes, at } = daily(t, true, undefined, { beforeWrite: (file) => {
+    if (!full || !file.endsWith(path.join(".claude", "settings.json"))) return;
+    full = false;
+    throw new Error("no space left on device");
+  } });
+  for (const copy of [ANTIGRAVITY, CODEX]) fs.rmSync(at(copy), { recursive: true });
+  const hook = engine.parts().find((part) => part.kind === "hook") as { id: string; hash: string };
+  const recorded = () => fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8").includes(hook.id);
+  const allow = () => {
+    full = true;
+    let said = "";
+    assert.throws(() => engine.allowPart(hook.id, hook.hash), (error: Error) => { said = error.message; return true; });
+    return said;
+  };
+  engine.denyPart(hook.id);
+  assert.equal(allow(), "no space left on device");
+  assert.equal(recorded(), false);
+  closed([at(GROK)], () => assert.equal(allow(), `no space left on device; the yes stays recorded while these copies hold it: ${unchecked(at(GROK))}`));
+  assert.equal(recorded(), true);
 });
 
 test("a previewed switch made beside a closed plugin of Grok Build can be undone, and the next switch takes that plugin away", { skip }, (t) => {
@@ -411,7 +505,8 @@ test("of two closed parts of a Grok Build plugin a switch names the first by nam
 
 // A closed folder is named only while Packdeck's record is of that very folder. Every other one stays foreign, and so does
 // Packdeck's own once it was edited. No step changes the folder or the record, so one home serves them all. A previewed
-// switch goes through beside each, since it needs no copy for Undo of what it leaves alone.
+// switch goes through beside each, since it needs no copy for Undo of what it leaves alone. A closed one may hold hooks all
+// the same, so it is named once as unchecked, and nobody is told to remove a folder that may be their own.
 test("a closed folder that is not Packdeck's, a link in its plugin's place, and an open one that was edited, are still left as not Packdeck's", { skip }, (t) => {
   const mine = (at: (file: string) => string) => {
     fs.rmSync(at(GROK), { recursive: true, force: true });
@@ -447,6 +542,7 @@ test("a closed folder that is not Packdeck's, a link in its plugin's place, and 
         const { effects } = step();
         assert.ok(effects.some((line) => line.includes(at(GROK)) && NOT_PACKDECKS.test(line)), `${name}, ${what}: ${effects.join("\n")}`);
         assert.deepEqual(effects.filter((line) => line.includes("could not open")), [], `${name}, ${what}`);
+        if (closes) assert.deepEqual(effects.filter((line) => line.includes("could not check") || ADVICE.test(line)), [unchecked(at(GROK))], `${name}, ${what}`);
       });
       assert.deepEqual(found(), before, `${name}, ${what}`);
     }

@@ -1734,6 +1734,7 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
 // Intent: a report that beside the closed folder of a profile's plugin, which Packdeck had published for Grok Build itself,
 // All off and Restore said that Packdeck did not publish it or that it had changed, and Home's switch dialog stopped on a raw
 // permission error. Each must go through, name the folder, say that Packdeck left the plugin, and finish once it opens.
+// Also a report that each of them then listed 17 parts it could not check there, telling the person to remove the plugin.
 journey("beside the closed folder of a profile's plugin in Grok Build, a switch from Home, All off and Restore go through and say Packdeck could not open it, and Restore takes the plugin away once it opens", {
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
 }, async (t) => {
@@ -1760,6 +1761,8 @@ journey("beside the closed folder of a profile's plugin in Grok Build, a switch 
       assert.equal(await page.locator("#messages .error").count(), 0, `${what}: ${said}`);
       assert.ok(said.includes(`Packdeck could not open ${plugin} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, ${retry} again.`), `${what} names the folder: ${said}`);
       assert.doesNotMatch(said, untrue, what);
+      assert.deepEqual(said.match(/Packdeck could not check .+?, since it cannot open it/g), [`Packdeck could not check ${plugin}, since it cannot open it`], `${what} names once what it could not check: ${said}`);
+      assert.doesNotMatch(said, /remove that copy|reinstall the plugin|could not be checked/, `${what} tells nobody to remove the plugin`);
       await shot(page, `closed-profile-plugin-${name}`);
       await click(page, "Dismiss notice");
     };
