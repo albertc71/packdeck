@@ -23,6 +23,7 @@ export class RestoreRun {
   private readonly leftoverEntries: RestoreLeftoverEntry[] = [];
   private readonly coveredNotices = new Set<string>();
   private readonly caches = new Set<string>();
+  readonly copyAliases = new Map<string, string>();
   private auditFailed = false;
 
   constructor(dry: boolean) {
@@ -39,6 +40,10 @@ export class RestoreRun {
   // A skills-only version has no part findings but is still a copy in a cache Restore reported.
   cacheEntry(cache: string, entry: RestoreLeftoverEntry): void {
     if (this.caches.has(cache)) this.leftover(entry);
+  }
+
+  copyName(folder: string): string {
+    return this.copyAliases.get(folder) ?? folder;
   }
 
   coverNotice(notice: string): void {
@@ -62,7 +67,8 @@ export class RestoreRun {
     const other = details.filter((line) => !this.coveredNotices.has(line) && !ignoreOther?.has(line));
     if (this.leftoverEntries.length === 0 && other.length === 0) return undefined;
     return summarizeRestoreLeftovers({
-      entries: this.leftoverEntries,
+      // Inventory and custody refusals can predate the second probe. Keep notices in their original spelling.
+      entries: this.copyAliases.size ? this.leftoverEntries.map((entry) => ({ ...entry, folder: this.copyName(entry.folder) })) : this.leftoverEntries,
       other,
       details,
       baseHeadline,

@@ -462,6 +462,47 @@ test("Restore retains readable Claude and Codex copy findings beside the two fai
   }
 });
 
+// A second spelling supplied by Codex can reach the same copy through Claude's fallback and the other agents' probes.
+test("Restore gives confirmed aliases one conservative row and keeps the hook notices under both spellings", (t) => {
+  const scratch = openLeftoverScratch(t, { blockedSkill: false });
+  const { engine, homes, cacheDir, dailyCopy, root } = scratch;
+  const codex = path.dirname(replaceCodexCopy(scratch));
+  const mixed = (file: string) => file.replace("pd-daily", "PD-Daily");
+  fs.renameSync(codex, path.join(root, "moving"));
+  fs.renameSync(path.join(root, "moving"), mixed(codex));
+  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  fs.writeFileSync(path.join(generated, "my-notes.txt"), "Keep my changes.\n");
+  const others = [homes.gemini, homes.grok].map((home) => path.join(home, "plugins", "pd-daily"));
+  for (const copy of others) fs.cpSync(path.join(dailyCopy, "hooks"), path.join(copy, "hooks"), { recursive: true });
+
+  // On case-sensitive disks, direct both spellings to the same real folders for the audit's reads.
+  const aliases = [path.dirname(dailyCopy), generated, ...others].map(mixed).filter((dir) => !fs.existsSync(dir));
+  const lookup = <T extends fs.PathOrFileDescriptor>(file: T) => typeof file === "string" && aliases.some((dir) => file === dir || file.startsWith(dir + path.sep))
+    ? file.replace("PD-Daily", "pd-daily") : file;
+  const { lstatSync, readFileSync, opendirSync } = fs;
+  t.mock.method(fs, "lstatSync", (...[file, ...rest]: Parameters<typeof lstatSync>) => lstatSync(lookup(file), ...rest));
+  t.mock.method(fs, "readFileSync", (...[file, ...rest]: Parameters<typeof readFileSync>) => readFileSync(lookup(file), ...rest));
+  t.mock.method(fs, "opendirSync", (...[file, ...rest]: Parameters<typeof opendirSync>) => {
+    if (file === cacheDir) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    return opendirSync(lookup(file), ...rest);
+  });
+  const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+  t.mock.restoreAll();
+  assert.ok(leftovers);
+  assert.ok(leftovers.details.some((line) => line.includes(`copies Packdeck cannot list at ${cacheDir}`)));
+  for (const copy of [dailyCopy, generated, ...others]) {
+    const names = [copy, mixed(copy)];
+    const rows = leftovers.folders.filter((row) => names.includes(row.folder));
+    assert.equal(rows.length, 1, copy);
+    assert.equal(rows[0].removable, false, copy);
+    for (const name of names) {
+      const lines = leftovers.details.filter((line) => line.includes(path.join(name, "hooks", "hooks.json")));
+      assert.ok(lines.length, name);
+      assert.doesNotMatch(lines.join("\n"), /\b(?:remove|delete|reinstall)\b/i);
+    }
+  }
+});
+
 test("Restore names each listed Claude cache version once using the spelling on disk, including distinct case-sensitive siblings", (t) => {
   const { engine, cacheDir, dailyCopy, root } = openLeftoverScratch(t, { blockedSkill: false });
   const lower = path.dirname(dailyCopy);
