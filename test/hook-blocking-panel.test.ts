@@ -430,7 +430,7 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   assert.match(rCursor.overviewText, /Fail policy & timeoutFail-open, invalid output blocks/);
 });
 
-test("Test Run refuses Codex JSON answers with bad fields, names the field once on denials, non-denials, and Interrupt, honors onFailure: block, and shows refusal notes under saved guardrails", async (t) => {
+test("Test Run refuses Codex JSON answers with bad fields, names the field once on denials, non-denials, running async commands, and Interrupt, honors onFailure: block, and shows refusal notes under saved guardrails", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   const writeHook = (name: string, source: string, extra: Record<string, unknown> = {}) => {
@@ -460,6 +460,9 @@ console.log(JSON.stringify(cmd.includes("typo")
         { matcher: "Bash", ...jsonHook("wrong-type.mjs", { decision: "block", reason: "Deploys are frozen.", systemMessage: 123 }) },
         { matcher: "Bash", ...jsonHook("fail-open-ask.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }) },
         { matcher: "Bash", ...jsonHook("fail-closed-wrong-type.mjs", { systemMessage: 123 }, { onFailure: "block" }) },
+        { matcher: "Bash", ...jsonHook("async-unknown-deny.mjs", { decision: "block", reason: "Deploys are frozen.", extra: true }, { async: true }) },
+        { matcher: "Bash", ...jsonHook("async-wrong-type.mjs", { systemMessage: 123 }, { async: true }) },
+        { matcher: "Bash", ...jsonHook("async-skipped-extra.mjs", { decision: "block", reason: "Deploys are frozen.", extra: true }, { async: true, onFailure: "block" }) },
         { matcher: "Bash", ...guardByCmd },
       ],
       PermissionRequest: [
@@ -520,6 +523,20 @@ console.log(JSON.stringify(cmd.includes("typo")
   assert.equal(interruptBad.badge, "Invalid JSON · does not block");
   assert.match(interruptBad.text, /A hook cannot block Interrupt in Codex\. Codex refuses this answer: extra is not an accepted field\./);
   assert.doesNotMatch(interruptBad.text, /Reason:|Parse error:/);
+
+  const asyncDeny = await runCard("async-unknown-deny.mjs");
+  assert.equal(asyncDeny.badge, "Deny · does not block");
+  assert.match(asyncDeny.text, /A background command hook cannot block PreToolUse in Codex\. Codex refuses this answer: extra is not an accepted field\./);
+
+  const asyncWrongType = await runCard("async-wrong-type.mjs");
+  assert.equal(asyncWrongType.badge, "Invalid JSON · does not block");
+  assert.match(asyncWrongType.text, /A background command hook cannot block PreToolUse in Codex\. Codex refuses this answer: systemMessage must be a string or null\./);
+  assert.doesNotMatch(asyncWrongType.text, /Reason:|Parse error:/);
+
+  const asyncSkipped = await runCard("async-skipped-extra.mjs");
+  assert.equal(asyncSkipped.badge, "Deny · does not block");
+  assert.match(asyncSkipped.text, /Codex skips async command hooks configured with onFailure: "block"\./);
+  assert.doesNotMatch(asyncSkipped.text, /extra is not an accepted field/);
 
   const guardrails = () => doc.querySelector('section[aria-label="Saved guardrails"]');
   const guardrailButton = (text: string) => () => [...(guardrails()?.querySelectorAll("button") ?? [])].find((button) => button.textContent === text);

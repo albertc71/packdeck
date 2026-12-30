@@ -718,6 +718,32 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
   return null;
 }
 
+// Fallback safeguard for Codex events without a modeled output schema (SessionEnd, PreModelRequest,
+// PostModelRequest, or unknown events): rejects unsupported control fields so they cannot surface as
+// ask/rewrite verdicts or forward deeply nested updatedInput.
+export function codexUnmodeledControlRefusal(event: string, json: Record<string, unknown>): string | null {
+  if (Object.hasOwn(CODEX_OUTPUT_SCHEMA, event)) return null;
+  const nested = isRecord(json.hookSpecificOutput) ? json.hookSpecificOutput : {};
+  const refused = json.permissionDecision != null
+    ? "permissionDecision"
+    : nested.permissionDecision != null
+      ? "permissionDecision"
+      : nested.decision != null
+        ? "hookSpecificOutput.decision"
+        : json.permission != null
+          ? "permission"
+          : json.terminationBehavior != null
+            ? "terminationBehavior"
+            : isRecord(json.hookSpecificOutput) && nested.hookEventName !== event
+              ? "hookEventName"
+              : json.decision != null
+                ? (typeof json.decision === "string" ? `decision: "${json.decision}"` : "decision")
+                : nested.updatedInput != null || json.updatedInput != null || json.updated_input != null
+                  ? "updatedInput"
+                  : null;
+  return refused ? `Codex ${event} does not support ${refused}` : null;
+}
+
 // Every answer in the JSON a hook printed, matched exactly as the agents spell them.
 function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: Record<string, unknown>): BlockingAnswer[] {
   const answers: BlockingAnswer[] = [];
@@ -845,33 +871,44 @@ function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parse
 // would mislead: an unblockable, background command, or post-action event, a non-blocking denial, a refused Codex
 // answer, or a fail-closed hook that blocks only because the agent cannot use its answer.
 export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string; dropParsed?: boolean } {
+  const codexExitZero = Boolean(
+    outcome.dialect === "codex" && outcome.exitCode === 0 && !outcome.timedOut
+      && !outcome.outputLimitExceeded && !outcome.startError && verdict.parsedJson,
+  );
+  const dropParsed = codexExitZero && exceedsJsonDepth(verdict.parsedJson!, CODEX_MAX_JSON_DEPTH);
+  const result = documentedBlockingResult(outcome, verdict, codexExitZero);
+  return dropParsed ? { ...result, dropParsed: true } : result;
+}
+
+function documentedBlockingResult(
+  outcome: HookOutcome,
+  verdict: HookVerdict,
+  codexExitZero: boolean,
+): { blocks: boolean; note?: string } {
   const { dialect, event } = outcome;
   const agent = agentName(dialect);
   const cannot = `A hook cannot block ${event} in ${agent}`;
   const rule = BLOCKING[dialect].get(normalizeHookEvent(event))?.rule;
   const documented = documentedEvent(dialect, event);
-  const codexExitZero = dialect === "codex" && outcome.exitCode === 0 && !outcome.timedOut
-    && !outcome.outputLimitExceeded && !outcome.startError && verdict.parsedJson;
   if (rule?.length === 0) {
     if (codexExitZero) {
       const detail = codexJsonRefusal(documented, event, verdict.parsedJson!);
-      if (detail) {
-        const dropParsed = exceedsJsonDepth(verdict.parsedJson!, CODEX_MAX_JSON_DEPTH);
-        return { blocks: false, note: `${cannot}. ${agent} refuses this answer: ${detail}.`, ...(dropParsed ? { dropParsed } : {}) };
-      }
+      if (detail) return { blocks: false, note: `${cannot}. ${agent} refuses this answer: ${detail}.` };
     }
     return { blocks: false, note: `${cannot}.` };
   }
   const kind: HookKind = outcome.httpStatus !== undefined ? "http" : "command";
   if (isBackgroundCommand(dialect, outcome, kind)) {
-    const drop = codexExitZero && exceedsJsonDepth(verdict.parsedJson!, CODEX_MAX_JSON_DEPTH) ? { dropParsed: true as const } : {};
     if (dialect === "codex" && outcome.onFailure === "block") {
-      return { blocks: false, ...drop, note: 'Codex skips async command hooks configured with onFailure: "block".' };
+      return { blocks: false, note: 'Codex skips async command hooks configured with onFailure: "block".' };
     }
     const note = `A background command hook cannot block ${event} in ${agent}`;
+    if (codexExitZero) {
+      const detail = codexJsonRefusal(documented, event, verdict.parsedJson!);
+      if (detail) return { blocks: false, note: `${note}. ${agent} refuses this answer: ${detail}.` };
+    }
     return {
       blocks: false,
-      ...drop,
       note: dialect === "claude" && outcome.asyncRewake && outcome.exitCode === 2
         ? `${note}; exit code 2 still wakes Claude.`
         : `${note}.`,
@@ -882,15 +919,13 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
     const detail = codexJsonRefusal(documented, event, verdict.parsedJson!);
     if (detail) {
       const failBlocks = configuredFailClosed(dialect, outcome, kind) && rule.includes("unusable output");
-      const dropParsed = exceedsJsonDepth(verdict.parsedJson!, CODEX_MAX_JSON_DEPTH);
-      const drop = dropParsed ? { dropParsed } : {};
       if (afterwards) {
-        if (failBlocks) return { blocks: false, ...drop, note: `${cannot}, ${afterwards}, as ${agent} does here because it refuses this answer: ${detail}.` };
-        if (verdict.blocksAction) return { blocks: false, ...drop, note: `${cannot}, ${afterwards}, but ${agent} refuses this answer: ${detail}.` };
-        return { blocks: false, ...drop, note: `${cannot}, ${afterwards}. ${agent} refuses this answer: ${detail}.` };
+        if (failBlocks) return { blocks: false, note: `${cannot}, ${afterwards}, as ${agent} does here because it refuses this answer: ${detail}.` };
+        if (verdict.blocksAction) return { blocks: false, note: `${cannot}, ${afterwards}, but ${agent} refuses this answer: ${detail}.` };
+        return { blocks: false, note: `${cannot}, ${afterwards}. ${agent} refuses this answer: ${detail}.` };
       }
-      if (failBlocks) return { blocks: true, ...drop, note: `${agent} blocks ${event} because it refuses this answer: ${detail}.` };
-      return { blocks: false, ...drop, note: `${agent} refuses this ${event} answer: ${detail}.` };
+      if (failBlocks) return { blocks: true, note: `${agent} blocks ${event} because it refuses this answer: ${detail}.` };
+      return { blocks: false, note: `${agent} refuses this ${event} answer: ${detail}.` };
     }
   }
   const answers = verdict.blocksAction ? blockingAnswers({ ...outcome, event: documented }, rule ?? [], verdict) : [];

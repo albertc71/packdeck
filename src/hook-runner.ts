@@ -14,6 +14,7 @@ import {
   canonicalEventForDialect,
   codexJsonRefusal,
   codexPreToolUseUsesNested,
+  codexUnmodeledControlRefusal,
   configuredFailClosed,
   defaultFailPolicy,
   documentedBlocking,
@@ -3034,6 +3035,17 @@ function parseClaudeFamilyJson(
   }
   const codexRefused = codexInvalid();
   if (codexRefused) return codexRefused;
+  if (base.dialect === "codex") {
+    const unmodeledRefusal = codexUnmodeledControlRefusal(docEvent, obj);
+    if (unmodeledRefusal) {
+      return {
+        ...invalid,
+        parsedJson: obj,
+        parseError: unmodeledRefusal,
+        reason: `${unmodeledRefusal}.`,
+      };
+    }
+  }
   if (rawPerm === "ask" || rawPerm === "force_ask" || rawPerm === "defer") {
     return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Hook requested confirmation.", parsedJson: obj };
   }
