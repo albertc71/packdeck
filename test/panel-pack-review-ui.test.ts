@@ -6,23 +6,23 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { loadApprovals } from "../src/approvals.ts";
-import { openEngine } from "../src/engine.ts";
+import { openEngine, type EngineOptions } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { installStandIns } from "./agent-env.ts";
-import { fixtures, itemPanel, panelWindow, waitForDom } from "./panel-setup.ts";
+import { installStandIns, stripAgentEnv } from "./agent-env.ts";
+import { fixtures, itemPanel, panelWindow, root, waitForDom } from "./panel-setup.ts";
 
 installStandIns("sh", "node", "npx", "echo");
 
 // `answer` stands between the engine and the page, so a case can hold an answer back as a slow read would.
-async function withGuardKit(t: TestContext, answer: (name: string, result: unknown) => unknown = (_name, result) => result) {
+async function withGuardKit(t: TestContext, answer: (name: string, result: unknown) => unknown = (_name, result) => result, options: (dir: string) => Partial<EngineOptions> = () => ({})) {
   const { dir, dom, mount } = panelWindow(t);
   const doc = dom.window.document;
   let tell = (_event: { paths: string[]; at: number }) => {};
   Object.assign(dom.window, { packdeckWatch: { onChange: (listener: typeof tell) => { tell = listener; return () => {}; } } });
   const homes = defaultHomes(dir);
   for (const folder of [homes.claude, homes.codex]) fs.mkdirSync(folder, { recursive: true });
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false, ...options(dir) });
   const add = (from: string) => engine.add(from).id;
   const origin = path.join(dir, "guard-kit");
   fs.cpSync(path.join(fixtures, "guard-kit"), origin, { recursive: true });
@@ -50,7 +50,7 @@ async function withGuardKit(t: TestContext, answer: (name: string, result: unkno
   const short = (hash: string) => `${hash.slice(0, 4)}…${hash.slice(-4)}`;
   // What the app's file watcher says once something it watches is written.
   const written = (file: string) => tell({ paths: [file], at: Date.now() });
-  return { dir, doc, engine, add, approvals, need, rows, titles, press, allow, open, row, tickOf, hashes, short, written, source };
+  return { dir, doc, engine, requests, add, approvals, need, rows, titles, press, allow, open, row, tickOf, hashes, short, written, source };
 }
 
 test("Review opens the pack's whole list, and one press allows exactly the ticked rows", async (t) => {
@@ -176,4 +176,44 @@ test("a pack removed while its list is open leaves Home, not an empty list", asy
   engine.removePack("guard-kit");
   written(path.join(dir, ".packdeck", "packs.json"));
   await waitForDom(doc, "Home", () => !doc.querySelector('[data-testid="pack-review"]') && !need() && doc.querySelector("#content h1"));
+});
+
+// The page a person opened stays theirs. A window that could not list the running Sends finds them on its next action,
+// which here is a press on this page.
+test("a Send found still running leaves the pack's list on screen", async (t) => {
+  let listed = false;
+  let found = 0;
+  const { doc, requests, open, row, tickOf, titles, allow } = await withGuardKit(t, (name, result) => {
+    if (name !== "packdeck.send.list") return result;
+    if (listed) {
+      found = (result as unknown[]).length;
+      return result;
+    }
+    listed = true;
+    throw new Error("The Packdeck engine stopped (exit code 1).");
+  }, (dir) => ({
+    accountsHome: path.join(dir, "accounts"),
+    claude: {
+      command: [process.execPath, "--experimental-strip-types", "--no-warnings", path.join(root, "test", "claude-stand-in.ts")],
+      env: { ...stripAgentEnv(), CLAUDE_STAND_IN: "hang", CLAUDE_STAND_IN_RECORD: path.join(dir, "claude-run.json") },
+    },
+  }));
+  const question = { text: "How do I tag a skill?", library: false };
+  const shown = await requests["packdeck.ask.request"](question);
+  const running = requests["packdeck.ask.send"]({ ...question, send: "still-running", agent: "claude", request: shown.sha256 }).catch(() => undefined);
+  t.after(async () => { requests["packdeck.send.cancel"]({ send: "still-running" }); await running; });
+  // The engine's list changes with no change to the page, so it is asked until it says so.
+  for (const end = Date.now() + 30_000; requests["packdeck.send.list"]()[0]?.stage !== "waiting";) {
+    assert.ok(Date.now() < end, "Claude Code is waiting");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await open();
+
+  tickOf("Hook, when a session starts").click();
+  await waitForDom(doc, "the count without it", () => allow().textContent === "Allow these 2");
+  row("Hook, when a session starts").querySelector<HTMLElement>('[aria-label^="Refuse "]')!.click();
+  await waitForDom(doc, "the running Send to be taken up", () => found && doc.querySelector("#app[aria-busy=false]"));
+  assert.equal(found, 1);
+  assert.equal(doc.querySelector("#content h1")?.textContent, "guard-kit wants to run code");
+  assert.deepEqual(titles(), ["Hook, after each use of Edit or Write", "Tool server, guard", "Tool server, reviewsRefused"]);
 });

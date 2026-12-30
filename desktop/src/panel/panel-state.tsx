@@ -620,7 +620,7 @@ function usePanelState() {
         const nextData = done.data ?? s.data
         const nextDrafts = done.drafts ?? s.drafts
         const sending = attached ? { ...s.sending, ...attached } : s.sending
-        const nav = restored.length && deferredTrayCommands.current.length === 0 && s.view === "profiles" && !s.profileOpen && !s.confirmOff && !s.sharedSwitch && !s.profileImpact && !s.reader
+        const nav = restored.length && deferredTrayCommands.current.length === 0 && s.view === "profiles" && !s.profileOpen && !s.packReview && !s.confirmOff && !s.sharedSwitch && !s.profileImpact && !s.reader
           ? initialSendViewPatch(restored, nextData, nextDrafts, s)
           : {}
         return applySnapshotPatch(s, {

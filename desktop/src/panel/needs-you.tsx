@@ -9,7 +9,7 @@ import { HealthDetails } from "./health-details"
 import { clashChoice, nameList, type ClashNeed, type Need } from "./home-model"
 import { MEDIUM, ReloadSteps, Refusal, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
 import { isWholePackMember, packTitle } from "./model"
-import { acting, applyChecked, useDescription, usePanel } from "./panel-state"
+import { acting, applyChecked, useDescription, usePanel, viewOn } from "./panel-state"
 
 const ICONS = { clash: TriangleAlertIcon, approval: ShieldCheckIcon, staged: BotIcon, duplicates: GitCompareIcon, reload: RefreshCwIcon, unseen: TriangleAlertIcon, secret: ShieldCheckIcon, clipped: TriangleAlertIcon, unread: TriangleAlertIcon, unchecked: TriangleAlertIcon }
 type Row = Exclude<Need, { kind: "smaller" }>
