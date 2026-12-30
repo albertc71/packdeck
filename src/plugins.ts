@@ -504,20 +504,24 @@ function inspectChangeSet(
   const checkedRemovals: Record<string, { paths: string[]; stamp: string }[]> = {};
   const memberKey = (op: Extract<Operation, { op: "add-member" | "remove-member" }>) => JSON.stringify([op.pack, op.skill ?? null, op.op === "add-member" ? (op.relativePath ?? null) : null]);
   const skillPaths = (skill: SkillRecord): string[] => [skill.directory, ...linkedTargets(skill.directory, skillTextFile(skill), skill.symlinkTarget)];
-  // When every checked entry lies in a closed folder, closing alone explains the refusal; when an open sibling was also
-  // deleted and retired the inventory, keep both the closed folder and the fallback reason.
-  const closedReasonFor = (matched: string[][] | undefined, fallback: string): string | undefined => {
+  // When every checked entry lies in a closed folder, closing alone explains the refusal; when an open entry is also
+  // gone, keep the closed folder and let the caller scope the open loss (a retired pack vs. one open copy of a skill).
+  const closedReasonFor = (
+    matched: string[][] | undefined,
+    fallback: string | ((openPaths: string[]) => string),
+  ): string | undefined => {
     if (!matched?.length) return undefined;
     const unique = new Map<string, ClosedFolder>();
-    let allClosed = true;
+    const openPaths: string[] = [];
     for (const paths of matched) {
       const folder = paths.map(leftOutAt).find(Boolean);
       if (folder) unique.set(folder.path, folder);
-      else allClosed = false;
+      else openPaths.push(paths[0]);
     }
     if (!unique.size) return undefined;
     const closedText = [...unique.values()].map(couldNotOpen).join("; ");
-    return allClosed ? closedText : `${closedText}; ${fallback}`;
+    if (!openPaths.length) return closedText;
+    return `${closedText}; ${typeof fallback === "function" ? fallback(openPaths) : fallback}`;
   };
   const closedInstalledPack = (pack: string): ClosedFolder | undefined => {
     if (!pack.startsWith("installed:")) return undefined;
@@ -579,7 +583,9 @@ function inspectChangeSet(
         const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()], heldNames));
         if (trouble) {
           const missing = op.skill !== undefined && !packRecord.skills.some((skill) => skill.name === op.skill && (!op.relativePath || skill.relativePath === op.relativePath));
-          const reason = missing ? closedReasonFor(own(prior?.members, memberKey(op)), trouble) : undefined;
+          const reason = missing
+            ? closedReasonFor(own(prior?.members, memberKey(op)), (openPaths) => `${openPaths.join(", ")} is no longer there`)
+            : undefined;
           return refuse(n, `${op.profile} cannot take ${what}: ${reason ?? trouble}`);
         }
         if (packRecord.origin === "installed") {
