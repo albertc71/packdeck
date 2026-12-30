@@ -5497,7 +5497,7 @@ export function toggleHooksMany(
     if (mode?.askShared) {
       const { shared, needsAsk } = collectShared(hooks);
       if (needsAsk && shared.length > 0) {
-        return { hooks, changed: false, effects: [], notices: [], needsConfirmation: shared };
+        return { hooks: hooks.map(publicHookRecord), changed: false, effects: [], notices: [], needsConfirmation: shared };
       }
     }
   }
@@ -5571,7 +5571,7 @@ export function toggleHooksMany(
         const nextShared = [...new Set(items.flatMap((batchItem) => (batchItem.harness !== undefined ? [keyOf(batchItem.id, batchItem.harness)] : [])))]
           .map((key) => nextByKey.get(key))
           .filter((entry): entry is HookSharedReaders => entry !== undefined);
-        return { hooks: restored, changed: false, effects: [], notices: [], needsConfirmation: nextShared };
+        return { hooks: restored.map(publicHookRecord), changed: false, effects: [], notices: [], needsConfirmation: nextShared };
       }
       done.push(res);
       switched.push({ result: res, undo: stepUndo });

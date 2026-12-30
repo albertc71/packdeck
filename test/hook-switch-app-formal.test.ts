@@ -32,10 +32,10 @@ const FILES = {
   ".grok/hooks/lint.json": bash("lint"),
   ".grok/hooks/tidy.sh": script("tidy"),
   ".gemini/config/hooks.json": `${JSON.stringify({ style: { PreToolUse: [{ matcher: "*", hooks: [command("style")] }] } }, null, 2)}\n`,
-  ".gemini/config/hooks/fmt.sh": script("fmt"),
   ".copilot/hooks.json": bash("copilot"),
   ".copilot/hooks/scan.sh": script("scan"),
   ".kimi/config.toml": '[[hooks]]\nevent = "PreToolUse"\ncommand = "echo kimi"\n',
+  ".kimi/hooks/fmt.sh": script("fmt"),
   ".config/opencode/opencode.json": bash("opencode"),
   ".config/opencode/plugins/notify.ts": plugin,
   ".pi/agent/extensions/status.ts": plugin,
@@ -49,7 +49,7 @@ const OPENS: Record<string, string[]> = {
   claude: [".claude/settings.json", ".claude/settings.local.json"],
   codex: [".codex/hooks.json", ".codex/hooks"],
   grok: [".grok/requirements.toml", ".grok/hooks", ".grok/disabled-hooks"],
-  antigravity: [".gemini/config/hooks.json", ".gemini/config/hooks"],
+  antigravity: [".gemini/config/hooks.json"],
   copilot: [".copilot/hooks.json", ".copilot/hooks"],
   kimi: [".kimi/config.toml", ".kimi/hooks"],
   opencode: [".config/opencode/opencode.json", ".config/opencode/plugins"],
@@ -117,14 +117,14 @@ const LAYOUTS: Record<string, Layout> = {
     links: {
       ".copilot/hooks.json": ".codex/hooks.json",
       ".copilot/hooks/borrowed.sh": ".codex/hooks/check.sh",
-      ".grok/hooks/extra.sh": ".gemini/config/hooks/fmt.sh",
+      ".grok/hooks/extra.sh": ".kimi/hooks/fmt.sh",
       ".codex/hooks/bundle.js": ".config/opencode/plugins/bundle/index.ts",
     },
     readers: {
       ...GROK_TOO,
       ...CODEX_FOLDER,
       "copilot codex": / is a link, and Packdeck writes no agent settings through a link/,
-      "gemini fmt.sh": ["grok", "antigravity"],
+      "kimi fmt.sh": ["grok", "kimi"],
       "opencode bundle": ["codex", "opencode"],
     },
     cases: { prompted: 28, direct: 19, linkRefused: 1 },
@@ -484,8 +484,18 @@ test("TOCTOU: a new symlink reader added before confirmation blocks the switch a
   assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8").includes("echo guard"), false);
 });
 
+// The hook-summary privacy rule on main also applies to the records returned with a batch confirmation.
+const auditEnv = { API_TOKEN: "claude-hook-token-fixture", HOOK_MODE: "audit-only" };
+const maskedAuditEnv = { API_TOKEN: "[redacted: hook-config env]", HOOK_MODE: auditEnv.HOOK_MODE };
+const settingsWithAuditEnv = json({ PreToolUse: [{ matcher: "Bash", hooks: [
+  { ...command("guard"), env: auditEnv }, command("log"),
+] }] });
+
 test("packdeck.hooks.toggleMany returns all affected shared hooks on unconfirmed and partial batch confirmation without mutating", (t) => {
-  const { app, listHooks, seen, receiptCount } = setup(t, { readers: {} });
+  const { app, listHooks, seen, receiptCount } = setup(t, {
+    files: { ".claude/settings.json": settingsWithAuditEnv },
+    readers: {},
+  });
   const guard = listHooks().find((h) => h.command === "echo guard")!;
   const log = listHooks().find((h) => h.command === "echo log")!;
   const start = seen();
@@ -500,6 +510,7 @@ test("packdeck.hooks.toggleMany returns all affected shared hooks on unconfirmed
   });
   assert.equal(bothUnconfirmed.changed, false);
   assert.deepEqual(bothUnconfirmed.needsConfirmation?.map((item) => item.id).sort(), [guard.id, log.id].sort());
+  assert.deepEqual(bothUnconfirmed.hooks.find(({ id }) => id === guard.id)?.env, maskedAuditEnv);
   assert.deepEqual(seen(), start);
   assert.equal(receiptCount(), startReceipts);
 
@@ -520,6 +531,7 @@ test("batch execution re-checks readers per item, preserves relative link on che
   if (!canLinkFiles(t, scratchFolder(t, "packdeck-fallback-probe-"))) return;
   const { at, packdeckHome, app, listHooks, seen, receiptCount } = setup(t, {
     files: {
+      ".claude/settings.json": settingsWithAuditEnv,
       ".config/opencode/shared/a.ts": "export default function a() {}\n",
       ".config/opencode/plugins/b.ts": "export default function b() {}\n",
     },
@@ -570,6 +582,7 @@ test("batch execution re-checks readers per item, preserves relative link on che
   assert.equal(midBatch.changed, false);
   assert.deepEqual(midBatch.effects, []);
   assert.deepEqual(midBatch.needsConfirmation?.map((item) => item.id).sort(), [aHook.id, bHook.id].sort());
+  assert.deepEqual(midBatch.hooks.find(({ command }) => command === "echo guard")?.env, maskedAuditEnv);
   const aPrompt = midBatch.needsConfirmation?.find((item) => item.id === aHook.id);
   const bPrompt = midBatch.needsConfirmation?.find((item) => item.id === bHook.id);
   assert.deepEqual(sorted(aPrompt?.readers ?? []), ["opencode", "pi"]);
