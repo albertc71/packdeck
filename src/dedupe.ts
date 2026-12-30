@@ -21,7 +21,7 @@ import { profileOwnFile } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import type { FolderView } from "./returned-skills.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
-import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, settingsText, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 
@@ -1622,19 +1622,25 @@ function publishedSkillDirs(
       })
     : undefined;
   for (const relRoot of skillRoots) {
-    const absRoot = path.resolve(pluginDir, relRoot);
-    if (!insideRoot(absRoot, [pluginDir])) {
-      if (boundary) pushWarningOnce(boundary.warnings, { code: "unreadable-path", harness: boundary.harness, path: absRoot, message: `${relRoot} points outside ${pluginDir}` });
-      continue;
-    }
+    let absRoot = path.resolve(pluginDir, relRoot);
     if (boundary) {
-      const checked = resolveWithinPlugin(absRoot, boundary.root, boundary.realRoot);
+      const checked = resolveManifestSubpath(pluginDir, relRoot, boundary.realRoot);
       if (checked.status !== "inside") {
-        if (checked.status === "outside" || checked.status === "closed") {
-          pushWarningOnce(boundary.warnings, { code: "unreadable-path", harness: boundary.harness, path: absRoot, message: checked.status === "outside" ? `${absRoot} links outside ${pluginDir}` : `${absRoot} could not be opened (${checked.error.code ?? "error"})` });
+        if (checked.status === "outside" || checked.status === "invalid" || checked.status === "closed") {
+          pushWarningOnce(boundary.warnings, {
+            code: "unreadable-path",
+            harness: boundary.harness,
+            path: absRoot,
+            message: checked.status === "closed"
+              ? `${absRoot} could not be opened (${checked.error.code ?? "error"})`
+              : `${relRoot} points outside ${pluginDir}`,
+          });
         }
         continue;
       }
+      absRoot = checked.full;
+    } else if (!insideRoot(absRoot, [pluginDir])) {
+      continue;
     }
     try {
       if (!fs.existsSync(absRoot)) continue;
@@ -3802,14 +3808,19 @@ export function runDedupeCheck(
           const agyLoad = isFormerAgy ? agyLoadResult?.loads.get(slug) : undefined;
           if (isFormerAgy) {
             for (const message of agyLoad?.warnings ?? []) {
-              pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message });
+              pushWarningOnce(warnings, {
+                code: "unreadable-path",
+                harness: "antigravity",
+                path: folder,
+                message: message.includes(slug) ? message : `${slug}: ${message}`,
+              });
             }
             if (!agyLoad || (agyLoad.state === "unknown" && agyLoad.warnings.length === 0)) {
               pushWarningOnce(warnings, {
                 code: "unreadable-path",
                 harness: "antigravity",
                 path: folder,
-                message: agyLoad?.stateDetail ?? `${folder} could not be checked`,
+                message: `${slug}: ${agyLoad?.stateDetail ?? `${folder} could not be checked`}`,
               });
             }
           }
@@ -3852,7 +3863,7 @@ export function runDedupeCheck(
       });
       let agyExcludesUnread = false;
       const agyExcludes = copyHarness === "antigravity" && rawPublishedItems.some((item) => item.kind === "skill")
-        ? antigravityExcludes(homes, settingsText, (message) => {
+        ? antigravityExcludes(homes, entrySettingsText, (message) => {
             agyExcludesUnread = true;
             pushWarningOnce(warnings, {
               code: "unreadable-path",

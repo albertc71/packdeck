@@ -121,7 +121,7 @@ test("bounded check: Antigravity copy of a renamed or deleted profile reports du
             if (change === "renamed") engine.renameProfile("Work", "Daily");
             else engine.deleteProfile("Work");
 
-            write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": pluginOn } }));
+            write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: pluginOn } } }));
             writeCopy(copyDir, { hooksFile });
             if (personalSkill) write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
             if (personalAgent) write(personalAgentFile, markdown("subagent", AGENT));
@@ -184,7 +184,7 @@ test("deleted profile copy without hooks.json or parts record counts via generat
 
   engine.createProfile("Work");
   engine.deleteProfile("Work");
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true, "pd-lookalike": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true }, "pd-lookalike": { enabled: true } } }));
   write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
   write(personalAgentFile, markdown("subagent", AGENT));
   writeCopy(copyDir, { hooksFile: false, partsRecord: false });
@@ -248,7 +248,7 @@ test("former copy in Packdeck's antigravity-skills layout lists real skills, ski
   const { homes, engine, snapshot, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
   engine.createProfile("Work");
   engine.renameProfile("Work", "Daily");
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
   writeCopy(copyDir, {
     skillsDir: "antigravity-skills",
     hooksFile: false,
@@ -268,6 +268,16 @@ test("former copy in Packdeck's antigravity-skills layout lists real skills, ski
   fs.rmSync(personalSkillDir, { recursive: true, force: true });
   write(path.join(homes.gemini, "skills.json"), JSON.stringify({ exclude: [SKILL] }));
   assert.equal(snapshot().skillsLoaded.antigravity?.includes(SKILL), false);
+
+  if (process.platform !== "win32") {
+    // Backslash-separated skill roots in plugin.json must resolve through resolveManifestSubpath just like agent routes.
+    write(path.join(homes.gemini, "skills.json"), "{}");
+    write(path.join(copyDir, "plugin.json"), JSON.stringify({
+      name: "pd-work",
+      skills: [".\\antigravity-skills\\"],
+    }));
+    assert.equal(snapshot().skillsLoaded.antigravity?.includes(SKILL), true);
+  }
 });
 
 test("markAgentPluginDuplicates upgrades shadowed agents, merges active duplicates in sorted order, and ignores non-former, non-Antigravity, realpath-only, off, or library agents", () => {
@@ -360,7 +370,7 @@ test("CLI packdeck dedupe --check reports renamed and deleted former copies with
     if (id === "renamed") engine.renameProfile("Work", "Daily");
     else engine.deleteProfile("Work");
 
-    write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": id !== "disabled" } }));
+    write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: id !== "disabled" } } }));
     write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
     write(personalAgentFile, markdown("subagent", AGENT));
     writeCopy(copyDir, { hooksFile: id === "renamed" });
@@ -389,7 +399,7 @@ test("looping pd-* symlink does not discard sibling former Antigravity copies", 
   const { homes, engine, snapshot, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
   engine.createProfile("Work");
   engine.deleteProfile("Work");
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
   write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
   write(personalAgentFile, markdown("subagent", AGENT));
   writeCopy(copyDir, { hooksFile: false });
@@ -415,7 +425,7 @@ test("former copy scan enforces the plugin boundary and skips bad manifest route
   const outsideSecret = write(path.join(outsideDir, "outside-secret.txt"), "do not hash");
   const backslashLink = path.join(copyDir, "agents\\escape.md");
 
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
   write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
   write(path.join(homes.gemini, "skills", "outside-skill", "SKILL.md"), markdown("skill", "outside-skill", "outside body"));
   write(personalAgentFile, markdown("subagent", AGENT));
@@ -553,7 +563,7 @@ test("skills.json excludes a former copy skill by its plugin folder name even wh
   const personalDir = path.join(homes.gemini, "skills", "mine");
   write(path.join(personalDir, "SKILL.md"), markdown("skill", "release"));
   writeCopy(copyDir, { skillsDir: "skills", skillName: "release", hooksFile: false });
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
   write(path.join(homes.gemini, "skills.json"), JSON.stringify({ exclude: ["release"] }));
 
   const snap = snapshot();
@@ -574,7 +584,7 @@ test("skills.json excludes a former copy skill by its plugin folder name even wh
   const otherCopy = path.join(homes.gemini, "plugins", "pd-other");
   writeCopy(otherCopy, { skillsDir: "skills", skillName: "mine", hooksFile: false });
   write(path.join(otherCopy, "skills", "mine", "SKILL.md"), markdown("skill", "release"));
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true, "pd-other": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true }, "pd-other": { enabled: true } } }));
   assert.equal(snapshot().skillsLoaded.antigravity?.includes("release"), true);
 });
 
@@ -586,7 +596,7 @@ test("tied former-copy symlink outside plugins/ is not scanned even when config.
   writeCopy(outsideCopy, { hooksFile: false });
   fs.mkdirSync(path.dirname(copyDir), { recursive: true });
   fs.symlinkSync(outsideCopy, copyDir, "junction");
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
   write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
   write(personalAgentFile, markdown("subagent", AGENT));
 
@@ -628,7 +638,7 @@ test("unreadable skills.json warns outside whileShowing without aborting unrelat
   const { homes, engine, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
   engine.createProfile("Work");
   engine.deleteProfile("Work");
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
   writeCopy(copyDir, { hooksFile: false });
   write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
   write(personalAgentFile, markdown("subagent", AGENT));
@@ -647,6 +657,14 @@ test("unreadable skills.json warns outside whileShowing without aborting unrelat
   assert.ok(warning);
   assert.equal(warning.message.includes("MYSECRET"), false);
   assert.match(warning.message, /invalid JSON/);
+
+  const skillsFile = path.join(homes.gemini, "skills.json");
+  fs.unlinkSync(skillsFile);
+  fs.symlinkSync(path.join(homes.gemini, "missing-skills.json"), skillsFile);
+  const danglingReport = engine.dedupe({});
+  assert.deepEqual(danglingReport.activeDuplicates.map((item) => item.kind), ["agent"]);
+  assert.equal(danglingReport.clean, false);
+  assert.ok(danglingReport.warnings.some((entry) => entry.path === skillsFile));
 });
 
 test("command record paths stay local to each former copy and reject escaping or symlinked records", (t) => {
@@ -676,7 +694,7 @@ test("command record paths stay local to each former copy and reject escaping or
   write(path.join(linkedCopy, COMMANDS_RECORD), JSON.stringify({
     commands: [{ skillFile: "antigravity-skills/gamma/SKILL.md" }],
   }));
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true, "pd-other": true, "pd-linked": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true }, "pd-other": { enabled: true }, "pd-linked": { enabled: true } } }));
 
   const snap = snapshot();
   const loaded = snap.skillsLoaded.antigravity ?? [];
@@ -688,10 +706,10 @@ test("command record paths stay local to each former copy and reject escaping or
 });
 
 test("incomplete former copy scan warns and marks dedupe not clean while keeping readable siblings", (t) => {
-  const { homes, engine, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
+  const { root, homes, engine, personalSkillDir, personalAgentFile, copyDir } = fixture(t);
   engine.createProfile("Work");
   engine.deleteProfile("Work");
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
   writeCopy(copyDir, { hooksFile: false });
   write(path.join(personalSkillDir, "SKILL.md"), markdown("skill", SKILL));
   write(personalAgentFile, markdown("subagent", AGENT));
@@ -708,19 +726,51 @@ test("incomplete former copy scan warns and marks dedupe not clean while keeping
       assert.deepEqual(report.activeDuplicates.map((item) => item.kind).sort(), ["agent", "skill"]);
       assert.ok(report.warnings.some((warning) => warning.path === badSkill));
       assert.ok(report.warnings.some((warning) => warning.path === closedSub));
+
+      // Remove personal copies so activeDuplicates is empty and only the incomplete-scan warnings can keep clean false.
+      fs.rmSync(personalSkillDir, { recursive: true, force: true });
+      fs.rmSync(path.dirname(personalAgentFile), { recursive: true, force: true });
+      const warningOnly = engine.dedupe({});
+      assert.deepEqual(warningOnly.activeDuplicates, []);
+      assert.equal(warningOnly.zeroActiveDuplicates, true);
+      assert.equal(warningOnly.clean, false);
+      assert.ok(warningOnly.warnings.some((warning) => warning.path === badSkill));
+      assert.ok(warningOnly.warnings.some((warning) => warning.path === closedSub));
     } finally {
       fs.chmodSync(badSkill, 0o644);
       fs.chmodSync(closedSub, 0o755);
     }
+  } else {
+    fs.rmSync(personalSkillDir, { recursive: true, force: true });
+    fs.rmSync(path.dirname(personalAgentFile), { recursive: true, force: true });
   }
 
   const badCopy = path.join(homes.gemini, "plugins", "pd-broken");
   write(path.join(badCopy, "plugin.json"), "{broken");
   write(path.join(badCopy, PARTS_RECORD), '{"parts":[]}\n');
   const invalidReport = engine.dedupe({});
+  assert.deepEqual(invalidReport.activeDuplicates, []);
+  assert.equal(invalidReport.zeroActiveDuplicates, true);
   assert.equal(invalidReport.clean, false);
-  assert.deepEqual(invalidReport.activeDuplicates.map((item) => item.kind).sort(), ["agent", "skill"]);
-  assert.ok(invalidReport.warnings.some((warning) => warning.path === badCopy));
+  const brokenWarning = invalidReport.warnings.find((warning) => warning.path === badCopy);
+  assert.ok(brokenWarning);
+  assert.match(brokenWarning.message, /pd-broken.*Invalid JSON in plugin\.json/);
+
+  const cli = path.resolve(import.meta.dirname, "..", "src", "cli.ts");
+  const env = fileOnlyEnv(root);
+  env.PACKDECK_HOME = homes.packdeck;
+  const run = spawnSync(process.execPath, [cli, "dedupe", "--check"], { env, encoding: "utf8", timeout: 15000 });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, `${run.stdout}${run.stderr}`);
+  assert.match(run.stdout, /warning\s+\[unreadable-path\]: .*pd-broken.*Invalid JSON in plugin\.json/);
+
+  fs.rmSync(badCopy, { recursive: true, force: true });
+  fs.rmSync(path.join(copyDir, "skills", "unreadable-skill"), { recursive: true, force: true });
+  fs.rmSync(path.join(copyDir, "skills", "closed-sub"), { recursive: true, force: true });
+  const repaired = engine.dedupe({});
+  assert.deepEqual(repaired.activeDuplicates, []);
+  assert.deepEqual(repaired.warnings, []);
+  assert.equal(repaired.clean, true);
 });
 
 test("root plugin.json keeps driving hooks.json 1.1.0 when .gemini-plugin/plugin.json lacks $schema", (t) => {
@@ -744,7 +794,7 @@ test("root plugin.json keeps driving hooks.json 1.1.0 when .gemini-plugin/plugin
     },
   }));
   write(path.join(copyDir, PARTS_RECORD), '{"parts":[]}\n');
-  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": true } }));
+  write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
   write(path.join(homes.gemini, "hooks.json"), JSON.stringify({
     mine: { enabled: true, Stop: [{ hooks: [{ type: "command", command: script }] }] },
   }));
