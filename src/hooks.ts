@@ -4512,10 +4512,19 @@ function loadedPackHooks(
         continue;
       }
       const holds = (asks = false) => {
-        // Antigravity's file names each hook by its id. Antigravity takes the event under it in any letter case, but no other spelling.
         if (form === "antigravity") {
-          const group = configJson[hook.part.id];
-          return enabledAntigravityGroup(group) && Object.keys(group).some((event) => event.toLowerCase() === hook.part.event?.toLowerCase());
+          // Antigravity's native file names each hook by its id and accepts the event in any letter case.
+          // A file with $schema is read only as Agent Plugins format through pluginItems against the selected manifest.
+          if (configJson.$schema === undefined) {
+            const group = configJson[hook.part.id];
+            return enabledAntigravityGroup(group) && Object.keys(group).some((event) => event.toLowerCase() === hook.part.event?.toLowerCase());
+          }
+          const entry = declared.get(hook.part.id);
+          const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
+          if (!expected) return false;
+          return asks
+            ? pluginItems.some((item) => item.asksFirst && sameContent(item.identity, expected))
+            : remaining.some(({ identity }) => sameContent(identity, expected));
         }
         const entry = targetEntry(hook.part, form, asks);
         if ("reason" in entry) return false;
@@ -4532,7 +4541,7 @@ function loadedPackHooks(
       const plain = holds();
       if (plain || (program && holds(true))) {
         if (loadKnown) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, ...(plain ? {} : { standsBy: program! }) }]);
-        if (plain && form !== "antigravity") {
+        if (plain && (form !== "antigravity" || configJson.$schema !== undefined)) {
           const entry = declared.get(hook.part.id);
           const expected = entry ? libraryHookIdentity(entry.record, entry.part, harness) : null;
           const at = expected ? remaining.findIndex(({ identity }) => sameContent(identity, expected)) : -1;
@@ -4549,8 +4558,8 @@ function loadedPackHooks(
       const entry = declared.get(id)!;
       const expected = libraryHookIdentity(entry.record, entry.part, harness);
       if (!expected) continue;
-      if (form === "antigravity") {
-        if (enabledAntigravityGroup(configJson[id]) && pluginHooks({ [id]: configJson[id] }, null, hooksFile, folder, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
+      if (form === "antigravity" && configJson.$schema === undefined) {
+        if (enabledAntigravityGroup(configJson[id]) && pluginHooks({ [id]: configJson[id] }, manifest, hooksFile, folder, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
           loaded.set(id, [...(loaded.get(id) ?? []), { harness, slug }]);
         }
         continue;
@@ -4688,16 +4697,11 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
   const antigravityState = (agentHome: string, slug: string) => {
     let states = antigravityHomes.get(agentHome);
     if (!states) {
-      if (readingLibrary()) {
-        const config = path.join(agentHome, "config.json");
-        const parsed = auditedJson(config, readJsonSettings);
-        const badPlugins = parsed.plugins !== undefined && !isRecord(parsed.plugins);
-        const unread = unreadInLibrary(config) || badPlugins;
-        const plugins = !unread && isRecord(parsed.plugins) ? parsed.plugins : {};
-        states = antigravityPluginStates(agentHome, userHome, { plugins, unread }).states;
-      } else {
-        states = antigravityPluginStates(agentHome, userHome).states;
-      }
+      const config = path.join(agentHome, "config.json");
+      if (readingLibrary()) auditedJson(config, readJsonSettings);
+      states = antigravityPluginStates(agentHome, userHome, {
+        extraConfigUnread: readingLibrary() && unreadInLibrary(config),
+      }).states;
       antigravityHomes.set(agentHome, states);
     }
     return states.get(slug);
@@ -4711,10 +4715,12 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     if (copyState?.state !== "on") continue;
     const hooksFile = path.join(where, "hooks.json");
     const groups = auditedJson(hooksFile);
-    if (!enabledAntigravityGroup(groups[id])) continue;
+    const nativeFile = groups.$schema === undefined;
+    if (nativeFile && !enabledAntigravityGroup(groups[id])) continue;
+    const declaredHooks = nativeFile ? { [id]: groups[id] } : groups;
     const entry = declaredEntries.get(id)!;
     const expected = libraryHookIdentity(entry.record, entry.part, "antigravity");
-    if (expected && pluginHooks({ [id]: groups[id] }, copyState.manifest, hooksFile, where, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
+    if (expected && pluginHooks(declaredHooks, copyState.manifest, hooksFile, where, "antigravity", slug, true).some(({ identity, asksFirst }) => !asksFirst && sameContent(identity, expected))) {
       loaded.set(id, [...(loaded.get(id) ?? []), { harness: "antigravity", slug }]);
     }
   }

@@ -1733,16 +1733,27 @@ test("bounded check: Antigravity counts installed hooks, not profile comparisons
   const installed = "gemini/plugins/pd-work/hooks.json";
   const settings = "gemini/hooks.json";
   const changed = { [id]: { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "true old-argument" }] }] } };
-  const cases = [
+  const cases: Array<{
+    label: string;
+    hooks: Record<string, unknown> | null;
+    setting?: unknown;
+    plugins?: Record<string, unknown>;
+    loaded: boolean;
+    different?: boolean;
+    warned?: string;
+    recorded?: boolean;
+  }> = [
     { label: "missing hooks file", hooks: null, loaded: false },
     { label: "empty copy", hooks: {}, loaded: false },
     { label: "default on", hooks: original, loaded: true },
+    { label: "null enabled", hooks: original, setting: { enabled: null }, loaded: true },
     { label: "recorded on", hooks: original, setting: { enabled: true }, loaded: true, recorded: true },
     { label: "recorded off", hooks: original, setting: { enabled: false }, loaded: false, recorded: true },
-    { label: "explicitly on", hooks: original, setting: true, loaded: true },
-    { label: "off", hooks: original, setting: false, loaded: false },
+    { label: "bare true (refused entry ignored)", hooks: original, setting: true, loaded: true, warned: "pd-work" },
+    { label: "bare false (refused entry ignored)", hooks: original, setting: false, loaded: true, warned: "pd-work" },
     { label: "nested off", hooks: original, setting: { enabled: false }, loaded: false },
-    { label: "unknown switch", hooks: original, setting: { enabled: "false" }, loaded: false, unknown: true },
+    { label: "unknown switch (refused entry ignored)", hooks: original, setting: { enabled: "false" }, loaded: true, warned: "pd-work" },
+    { label: "sibling refused entry ignores disable", hooks: original, plugins: { "pd-work": { enabled: false }, "team-lint": false }, loaded: true, warned: "team-lint" },
     { label: "group off", hooks: { [id]: { ...original[id], enabled: false } }, loaded: false },
     { label: "same id, different command", hooks: changed, loaded: true, different: true },
     { label: "recorded then changed", hooks: changed, loaded: true, different: true, recorded: true },
@@ -1752,16 +1763,17 @@ test("bounded check: Antigravity counts installed hooks, not profile comparisons
     for (const settingsCommand of [null, "echo guard", command]) {
       const withSettings = settingsCommand !== null;
       write(path.join(homes.gemini, "hooks.json"), declared(withSettings ? [{ matcher: "run_command", command: settingsCommand }] : []));
-      for (const { label, hooks, setting, loaded, different, unknown, recorded } of cases) {
+      for (const { label, hooks, setting, plugins, loaded, different, warned, recorded } of cases) {
         const where = `${label}, profile on: ${on}, settings hook: ${settingsCommand}`;
         saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: recorded ? { [key]: custody } : {} });
         if (hooks === null) fs.rmSync(file, { force: true });
         else write(file, hooks === original ? originalBytes : JSON.stringify(hooks));
         const config = path.join(homes.gemini, "config.json");
-        if (setting === undefined) fs.rmSync(config, { force: true });
+        if (plugins !== undefined) write(config, JSON.stringify({ plugins }));
+        else if (setting === undefined) fs.rmSync(config, { force: true });
         else write(config, JSON.stringify({ plugins: { "pd-work": setting } }));
         const report = computeLoadout(recorded ? linkedHomes : homes, homes.packdeck);
-        if (unknown) assert.ok(report.warnings.some((warning) => warning.path === config && warning.message.includes("pd-work")), where);
+        if (warned) assert.ok(report.warnings.some((warning) => warning.path === config && warning.message.includes(warned)), where);
         const agy = report.agents.find((a) => a.harness === "antigravity")!;
         const active = agy.entries.filter((entry) => entry.kind === "hook" && entry.activeOnSession);
         const sources = [...(withSettings ? [settings] : []), ...(loaded ? [installed] : [])];

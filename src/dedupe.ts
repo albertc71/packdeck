@@ -3518,14 +3518,6 @@ export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarn
   }
 }
 
-// An installed plugin defaults to on. Keep an unrecognized value distinct from an explicit disable.
-export function antigravityPluginSetting(setting: unknown): boolean | undefined {
-  const enabled = setting && typeof setting === "object" && !Array.isArray(setting)
-    ? (setting as { enabled?: unknown }).enabled
-    : setting;
-  return enabled === undefined ? true : typeof enabled === "boolean" ? enabled : undefined;
-}
-
 interface LoadedPlugin {
   harness: CopyHarness;
   // Missing for a copy Antigravity keeps under the name of a profile since renamed or deleted.
@@ -3705,9 +3697,10 @@ function hiddenAntigravitySlug(
 // The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it
 // installed, which falls behind Packdeck's own when an install fails, so its copy counts wherever it holds one. Grok Build
 // loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
-// it writes for Antigravity runs nowhere: only a copy installed there earlier counts, whose setting Packdeck may have to
-// leave as it is, so Antigravity's config and not the profile's switch says whether that copy runs. Such a copy stays
-// under its old name when its profile is renamed or deleted, and still runs.
+// it writes for Antigravity runs nowhere: only a copy installed there earlier counts, and only while Antigravity accepts
+// its manifest, no earlier loaded plugin shares its name and Antigravity's config allows it (needing { enabled: true }
+// when the manifest sets disabled: true), not the profile's switch. Such a copy stays under its old name when its
+// profile is renamed or deleted, and still counts while those same rules load it.
 export function loadedPlugins(
   home: string,
   homes: Homes,
@@ -3728,24 +3721,24 @@ export function loadedPlugins(
       .map((dest) => path.basename(dest));
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings, unopened);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
-  const agyStates: Map<string, AntigravityPluginState> = (() => {
-    if (homes.inactiveAgents?.includes("antigravity")) return new Map();
+  const agy: AntigravityPluginInspection | null = (() => {
+    if (homes.inactiveAgents?.includes("antigravity")) return null;
     const userHome = resolveHarnessHomes(homes).userHome;
-    if (readingLibrary()) {
-      const config = path.join(homes.gemini, "config.json");
-      const parsed = readJsonSettings(config);
-      const badPlugins = parsed.plugins !== undefined && (!parsed.plugins || typeof parsed.plugins !== "object" || Array.isArray(parsed.plugins));
-      const unread = unreadInLibrary(config) || badPlugins;
-      const plugins = !unread && parsed.plugins && typeof parsed.plugins === "object" && !Array.isArray(parsed.plugins)
-        ? (parsed.plugins as Record<string, unknown>)
-        : {};
-      return antigravityPluginStates(homes.gemini, userHome, { plugins, unread }).states;
-    }
-    return antigravityPluginStates(homes.gemini, userHome).states;
+    const config = path.join(homes.gemini, "config.json");
+    // Retain Library's settingsError notice while keeping the native 256 KiB, boundary and JSON rules authoritative.
+    if (readingLibrary()) readJsonSettings(config);
+    return antigravityPluginStates(homes.gemini, userHome, {
+      extraConfigUnread: readingLibrary() && unreadInLibrary(config),
+    });
   })();
-  const noteAntigravityUnknown = (entry: AntigravityPluginState | undefined, folder: string) => {
+  const noteAntigravityUnknown = (entry: AntigravityPluginState | undefined, folder: string, slug: string) => {
     if (entry?.state === "unknown") {
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${entry.stateDetail}` });
+      return;
+    }
+    const skipped = agy?.skippedPlugins.get(slug);
+    if (skipped) {
+      pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${skipped}` });
     }
   };
   const generated = path.join(home, "generated", "marketplace", "plugins");
@@ -3759,12 +3752,14 @@ export function loadedPlugins(
     .flatMap((harness) => profiles.flatMap((profile): LoadedPlugin[] => {
       const slug = pluginSlug(profile.name);
       if (harness === "antigravity") {
-        const entry = agyStates.get(slug);
-        if (entry?.state !== "on") {
-          noteAntigravityUnknown(entry, entry?.folder ?? path.join(homes.gemini, "plugins", slug));
-          return [];
+        const entry = agy?.states.get(slug);
+        const folder = entry?.folder ?? path.join(homes.gemini, "plugins", slug);
+        // Keep a closed current-profile copy visible so dedupe, hooks and blind-spots report or stop on the closed folder.
+        if (entry?.state === "on" || (entry?.state === "unknown" && closedBy(folder))) {
+          return [{ harness, profile, slug, folder, installedInCodex: false, manifest: entry.state === "on" ? entry.manifest : null }];
         }
-        return [{ harness, profile, slug, folder: entry.folder ?? path.join(homes.gemini, "plugins", slug), installedInCodex: false, manifest: entry.manifest }];
+        noteAntigravityUnknown(entry, folder, slug);
+        return [];
       }
       if (!places[harness].loads(slug, profile.on)) return [];
       const installed = harness === "codex" ? codexCopy(homes.codex, slug, warnings, unopenedPlugin) : undefined;
@@ -3773,7 +3768,7 @@ export function loadedPlugins(
     }));
   if (!homes.inactiveAgents?.includes("antigravity")) {
     const current = new Set(profiles.map(({ name }) => pluginSlug(name)));
-    const enabled = (slug: string) => agyStates.get(slug)?.state !== "off";
+    const enabled = (slug: string) => agy?.states.get(slug)?.state !== "off";
     const root = path.join(homes.gemini, "plugins");
     const denied = closedBy(root);
     const recorded = Object.keys(state.antigravityCopies ?? {});
@@ -3787,12 +3782,18 @@ export function loadedPlugins(
       if (enabled(slug)) unopenedPlugin(folder, error);
     });
     for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed, formerParts)) {
-      const entry = agyStates.get(slug);
+      const entry = agy?.states.get(slug);
       for (const message of entry?.warnings ?? []) {
         pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: message.includes(slug) ? message : `${slug}: ${message}` });
       }
       if (entry?.state === "on") plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false, manifest: entry.manifest });
-      else noteAntigravityUnknown(entry, folder);
+      else noteAntigravityUnknown(entry, folder, slug);
+    }
+    if (agy?.pluginsDirWarning && !closedBy(homes.gemini)) {
+      const pluginsDir = path.join(homes.gemini, "plugins");
+      if (!warnings?.some((warning) => warning.path === pluginsDir)) {
+        pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: pluginsDir, message: `${pluginsDir}: ${agy.pluginsDirWarning}` });
+      }
     }
   }
   return { plugins, grokFallbacks };
