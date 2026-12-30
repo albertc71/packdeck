@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { grokCustodyOf } from "../src/apply.ts";
+import { loadState, saveState } from "../src/store.ts";
 import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { grokCustodyOf } from "../src/apply.ts";
@@ -655,4 +657,99 @@ test("Loadout view marks ignored Codex settings events Disabled with written spe
   filterButton("Shadow / Dup (1)")!.click();
   await waitForDom(doc, "Shadow / Dup filter shows 1 duplicate Stop hook", () => hookRows().length === 1);
   assert.equal(hookRows()[0].getAttribute("data-resolution"), "duplicate");
+});
+
+test("Loadout view Antigravity tab excludes undelivered profile parts and shows installed copy parts and verified switch delta", async (t) => {
+  const { dir, doc, nav, requests } = await setup(t);
+  const packDir = path.join(dir, "team");
+  const write = (file: string, content: string | object) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content, null, 2) + "\n", "utf8");
+  };
+  const skillDoc = (name: string, desc: string) => `---\nname: ${name}\ndescription: ${desc}\n---\n\n${desc}.\n`;
+  write(path.join(packDir, ".claude-plugin", "plugin.json"), { name: "team", version: "1.0.0" });
+  write(path.join(packDir, "skills", "checklist", "SKILL.md"), skillDoc("checklist", "Prepare a release"));
+  write(path.join(packDir, "commands", "ship.md"), "---\ndescription: Check the version\n---\nReview notes.\n");
+  write(path.join(packDir, "agents", "editor.md"), skillDoc("editor", "Review the draft"));
+  write(path.join(packDir, ".mcp.json"), {
+    mcpServers: {
+      issues: { type: "http", url: "https://issues.example.test/api" },
+      pending: { type: "http", url: "https://pending.example.test/api" },
+    },
+  });
+
+  const added = requests["packdeck.add"]({ source: packDir, folders: [] }) as { id: string };
+  const issues = requests["packdeck.mcp.list"]({ sourceKind: "library" }).find((s) => s.name === "issues")!;
+  requests["packdeck.part.allow"]({ id: issues.id, hash: issues.approvalHash! });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: added.id });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+  nav("settings");
+  await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
+  doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
+  await waitForDom(doc, "Loadout nav appears", () => Boolean(doc.querySelector('[data-focus-key="nav:loadout"]')));
+  nav("loadout");
+  await waitForDom(doc, "Antigravity tab appears", () => doc.querySelector('[data-testid="loadout-agent-tab:antigravity"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:antigravity"]')!.click();
+  await waitForDom(doc, "Antigravity panel renders", () => doc.querySelector('[data-testid="loadout-agent-panel:antigravity"]'));
+
+  const entries = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:"]')];
+  const impact = () => doc.querySelector('[data-testid="loadout-impact:Work"]')?.textContent ?? "";
+  const reload = () => doc.querySelector<HTMLButtonElement>('[aria-label="Reload loadout preview"]')!.click();
+
+  // Absent installed copy: 0 loaded, 0 tokens, 0 blocked, 0 toggle delta.
+  assert.equal(entries().length, 0);
+  assert.equal(doc.querySelector('[data-testid="loadout-agent-tokens"]')?.textContent, "~0 tok");
+  assert.match(impact(), /0 items/);
+  assert.match(impact(), /No net change/);
+  assert.match(doc.querySelector('[data-testid="loadout-agent-panel:antigravity"]')!.textContent!, /All \(0\)/);
+
+  // Independent installed copy with its own 4 parts and redacted server credentials.
+  const copyDir = path.join(dir, "gemini", "plugins", "pd-work");
+  const configPath = path.join(dir, "gemini", "config.json");
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work", version: "0.0.0", skills: ["./skills/", "./command-skills/"] });
+  write(path.join(copyDir, "skills", "archive", "SKILL.md"), skillDoc("archive", "Find archived specifications"));
+  write(path.join(copyDir, "command-skills", "audit", "SKILL.md"), skillDoc("audit", "Check a report"));
+  write(path.join(copyDir, "agents", "scribe.md"), skillDoc("scribe", "Summarise a meeting"));
+  write(path.join(copyDir, "mcp_config.json"), {
+    mcpServers: { notes: { url: "https://notes.example.test/PRIVATE", headers: { Authorization: "PRIVATE" } } },
+  });
+  write(configPath, { plugins: { "pd-work": { enabled: true } } });
+
+  reload();
+  await waitForDom(doc, "Installed copy renders 4 active rows", () => entries().length === 4);
+  assert.deepEqual(
+    entries().map((row) => [row.getAttribute("data-testid"), row.getAttribute("data-resolution")]),
+    [
+      ["loadout-entry:skill:archive", "active"],
+      ["loadout-entry:skill:audit", "active"],
+      ["loadout-entry:agent:scribe", "active"],
+      ["loadout-entry:mcp:notes", "active"],
+    ],
+  );
+  assert.ok(!doc.body.textContent!.includes("PRIVATE"));
+  assert.match(impact(), /0 items/);
+  assert.match(impact(), /No net change/);
+
+  // Disabled installed copy: 0 loaded, 4 disabled rows in All, 0 in Loaded.
+  write(configPath, { plugins: { "pd-work": { enabled: false } } });
+  reload();
+  await waitForDom(doc, "Disabled copy updates rows to disabled", () =>
+    entries().length === 4 && entries().every((row) => row.getAttribute("data-resolution") === "disabled"),
+  );
+  assert.equal(doc.querySelector('[data-testid="loadout-agent-tokens"]')?.textContent, "~0 tok");
+  const loadedBtn = [...doc.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Loaded (0)")!;
+  loadedBtn.click();
+  await waitForDom(doc, "Loaded filter hides disabled copy rows", () => entries().length === 0);
+
+  // Verifiable Packdeck-owned copy enabled: toggle preview projects -4 items.
+  write(configPath, { plugins: { "pd-work": { enabled: true } } });
+  const packdeckHome = path.join(dir, "packdeck");
+  const { key, custody } = grokCustodyOf(packdeckHome, copyDir);
+  assert.ok(custody);
+  saveState(packdeckHome, { ...loadState(packdeckHome), antigravityCopies: { [key]: custody } });
+  reload();
+  await waitForDom(doc, "Recorded copy previews -4 items", () => impact().includes("-4 items"));
+  assert.match(impact(), /-4 removed/);
 });

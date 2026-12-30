@@ -5,9 +5,11 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { grokCustodyOf } from "../src/apply.ts";
+import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
 import { shellVariables } from "../src/hook-home.ts";
 import { loadState, saveState } from "../src/store.ts";
+import { computeTriggerTest } from "../src/trigger-test.ts";
 import {
   computeLoadout,
   computeProfileImpact,
@@ -1787,7 +1789,6 @@ test("bounded check: Antigravity counts installed hooks, not profile comparisons
     }
   }
 });
-
 // docs/plugin-parts.md: after a profile is renamed or deleted, Loadout and packdeck loadout still list and count
 // enabled hooks in its old Antigravity copy via the same three Packdeck ties as packdeck hooks and dedupe.
 test("bounded check: Loadout lists and counts hooks in a renamed or deleted profile's Antigravity copy across every Packdeck tie", (t) => {
@@ -2280,4 +2281,464 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   assert.equal(impact.deltaLoadedCount, -92);
   assert.equal(impact.projectedLoadedCount, 14);
   assert.equal(impact.removedItems, 92);
+});
+
+// Rule: for every combination of profile state, installed Antigravity copy state, plugin setting, skill exclusion,
+// server switch, manifest filter, ownership record and personal skill overlap, Antigravity Loadout counts zero
+// undelivered profile skills, commands, subagents or tool servers, counts only enabled parts read from the installed
+// copy with secrets redacted, and previews a switch delta only for a verified Packdeck-owned copy.
+test("bounded check: Antigravity Loadout excludes undelivered profile skills, commands, subagents and servers and counts only enabled installed copy parts (44 combinations + real switches, blind-spots and trigger-test)", (t) => {
+  const root = scratchFolder(t, "packdeck-loadout-agy-parts-");
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  for (const name of ["node", "echo"]) writeExecutableStandIn(bin, name);
+  restoreLoadoutPath();
+  const restore = scopeExecutableSearch(bin);
+  restoreLoadoutPath = () => {
+    restore();
+    restoreLoadoutPath = () => {};
+  };
+  t.after(() => restoreLoadoutPath());
+
+  const homes = defaultHomes(home);
+  for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok, homes.agents]) fs.mkdirSync(dir, { recursive: true });
+  const write = (file: string, content: string | object) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, typeof content === "string" ? content : JSON.stringify(content, null, 2) + "\n", "utf8");
+  };
+  const skillDoc = (name: string, desc: string) => `---\nname: ${name}\ndescription: ${desc}\n---\n\n${desc}.\n`;
+
+  const packDir = path.join(root, "team");
+  write(path.join(packDir, ".claude-plugin", "plugin.json"), { name: "team", version: "1.0.0" });
+  write(path.join(packDir, "skills", "checklist", "SKILL.md"), skillDoc("checklist", "Prepare a release"));
+  write(path.join(packDir, "commands", "ship.md"), "---\ndescription: Check the version\n---\nReview the release notes.\n");
+  write(path.join(packDir, "agents", "editor.md"), skillDoc("editor", "Review the draft"));
+  write(path.join(packDir, ".mcp.json"), {
+    mcpServers: {
+      issues: { type: "http", url: "https://issues.example.test/api" },
+      "pending-srv": { type: "http", url: "https://pending.example.test/v1" },
+      "refused-srv": { command: "npx", args: ["-y", "@example/unpinned"] },
+    },
+  });
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+  const added = engine.add(packDir, []);
+  const issuesPart = engine.parts().find((p) => p.kind === "server" && p.label === "tool server issues")!;
+  assert.equal(issuesPart.status, "needs-yes");
+  engine.allowPart(issuesPart.id, issuesPart.hash);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", added.id);
+  engine.on("Work");
+
+  // Confirm the generated plugin holds all four Antigravity-compatible outputs while no copy is installed.
+  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  for (const rel of ["skills/checklist/SKILL.md", "command-skills/ship/SKILL.md", "agents/editor.md", "mcp_config.json"]) {
+    assert.ok(fs.existsSync(path.join(generated, rel)), `generated ${rel}`);
+  }
+
+  const linked = path.join(root, "linked-gemini");
+  fs.symlinkSync(homes.gemini, linked, "junction");
+  const linkedHomes = { ...homes, gemini: linked };
+
+  const copyDir = path.join(homes.gemini, "plugins", "pd-work");
+  const configPath = path.join(homes.gemini, "config.json");
+  const skillsConfigPath = path.join(homes.gemini, "skills.json");
+  const personalArchiveDir = path.join(homes.agents, "skills", "archive");
+  const outsideSkillDir = path.join(homes.gemini, "plugins", "outside-escape");
+  write(path.join(outsideSkillDir, "SKILL.md"), skillDoc("escaped", "Must never load outside copy"));
+
+  const archiveText = skillDoc("archive", "Find archived specifications");
+  const auditText = skillDoc("audit", "Check a report");
+  const scribeText = skillDoc("scribe", "Summarise a meeting");
+  const personalArchiveText = skillDoc("archive", "Personal archive overrides copy");
+  const customText = skillDoc("custom", "Custom manifest skill");
+  const keptAgentText = skillDoc("kept", "Manifest listed agent");
+
+  const promptMetrics = (name: string, desc: string, fullText: string) => {
+    const descBytes = Buffer.byteLength(`${name}: ${desc}`, "utf8");
+    const fileBytes = Buffer.byteLength(fullText, "utf8");
+    return { descBytes, descTokens: Math.ceil(descBytes / 4), fileBytes };
+  };
+  const mcpMetrics = (safeObj: Record<string, unknown>) => {
+    const bytes = Buffer.byteLength(JSON.stringify(safeObj), "utf8");
+    return { bytes };
+  };
+
+  const archiveCost = promptMetrics("archive", "Find archived specifications", archiveText);
+  const auditCost = promptMetrics("audit", "Check a report", auditText);
+  const scribeCost = promptMetrics("scribe", "Summarise a meeting", scribeText);
+  const personalCost = promptMetrics("archive", "Personal archive overrides copy", personalArchiveText);
+  const customCost = promptMetrics("custom", "Custom manifest skill", customText);
+  const keptCost = promptMetrics("kept", "Manifest listed agent", keptAgentText);
+  const notesCost = mcpMetrics({ name: "notes", transport: "http", origin: "https://notes.example.test", headers: 1 });
+  const runnerCost = mcpMetrics({ name: "runner", transport: "stdio", command: "node", argCount: 1, envVars: 1 });
+  const portableCost = mcpMetrics({ name: "portable-srv", transport: "http", origin: "https://portable.example.test" });
+
+  const writeStandardCopy = (opts: { runnerDisabled?: boolean; modifiedArchive?: boolean } = {}) => {
+    fs.rmSync(copyDir, { recursive: true, force: true });
+    write(path.join(copyDir, "plugin.json"), { name: "pd-work", version: "0.0.0", skills: ["./skills/", "./command-skills/"] });
+    write(path.join(copyDir, "skills", "archive", "SKILL.md"), opts.modifiedArchive ? skillDoc("archive", "Edited copy skill") : archiveText);
+    write(path.join(copyDir, "command-skills", "audit", "SKILL.md"), auditText);
+    write(path.join(copyDir, "commands", "ignored-cmd.md"), "---\ndescription: Claude-only command\n---\nIgnored by Antigravity.\n");
+    write(path.join(copyDir, "agents", "scribe.md"), scribeText);
+    write(path.join(copyDir, "mcp_config.json"), {
+      mcpServers: {
+        notes: {
+          url: "https://notes.example.test/SECRET_PATH?token=SECRET_QUERY",
+          headers: { Authorization: "Bearer SECRET_HEADER" },
+        },
+        runner: {
+          command: path.join(bin, "node"),
+          args: ["SECRET_ARG"],
+          env: { API_KEY: "SECRET_ENV" },
+          ...(opts.runnerDisabled ? { disabled: true } : {}),
+        },
+      },
+    });
+  };
+
+  const SECRETS = ["SECRET_PATH", "SECRET_QUERY", "SECRET_HEADER", "SECRET_ARG", "SECRET_ENV"];
+  const UNDELIVERED = new Set(["checklist", "ship", "editor", "issues", "pending-srv", "refused-srv", "ignored-cmd", "escaped", "dropped"]);
+
+  type CopyCase = {
+    label: string;
+    setup: () => { recorded: boolean; useLinked?: boolean };
+    enabledCopy: boolean;
+    unknown?: true;
+    recordedValid: boolean;
+    copyParts: Array<{
+      name: string;
+      kind: "skill" | "agent" | "mcp";
+      promptBytes: number;
+      promptTokens: number;
+      configBytes: number;
+      fileBytes: number;
+      disabled?: boolean;
+      shadowedByPersonal?: boolean;
+    }>;
+  };
+
+  const stdParts = (opts: { auditOff?: boolean; runnerOff?: boolean; archiveModified?: boolean } = {}): CopyCase["copyParts"] => {
+    const aCost = opts.archiveModified ? promptMetrics("archive", "Edited copy skill", skillDoc("archive", "Edited copy skill")) : archiveCost;
+    return [
+      { name: "archive", kind: "skill", promptBytes: aCost.descBytes, promptTokens: aCost.descTokens, configBytes: 0, fileBytes: aCost.fileBytes, shadowedByPersonal: true },
+      { name: "audit", kind: "skill", promptBytes: auditCost.descBytes, promptTokens: auditCost.descTokens, configBytes: 0, fileBytes: auditCost.fileBytes, disabled: opts.auditOff },
+      { name: "scribe", kind: "agent", promptBytes: scribeCost.descBytes, promptTokens: scribeCost.descTokens, configBytes: 0, fileBytes: scribeCost.fileBytes },
+      { name: "notes", kind: "mcp", promptBytes: 0, promptTokens: 0, configBytes: notesCost.bytes, fileBytes: notesCost.bytes },
+      { name: "runner", kind: "mcp", promptBytes: 0, promptTokens: 0, configBytes: runnerCost.bytes, fileBytes: runnerCost.bytes, disabled: opts.runnerOff },
+    ];
+  };
+
+  const copyCases: CopyCase[] = [
+    {
+      label: "absent",
+      setup: () => {
+        fs.rmSync(copyDir, { recursive: true, force: true });
+        fs.rmSync(configPath, { force: true });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: false };
+      },
+      enabledCopy: false,
+      recordedValid: false,
+      copyParts: [],
+    },
+    {
+      label: "empty",
+      setup: () => {
+        fs.rmSync(copyDir, { recursive: true, force: true });
+        fs.mkdirSync(copyDir, { recursive: true });
+        fs.rmSync(configPath, { force: true });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: false };
+      },
+      enabledCopy: true,
+      recordedValid: false,
+      copyParts: [],
+    },
+    {
+      label: "default-on",
+      setup: () => {
+        writeStandardCopy();
+        fs.rmSync(configPath, { force: true });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: false };
+      },
+      enabledCopy: true,
+      recordedValid: false,
+      copyParts: stdParts(),
+    },
+    {
+      label: "independent-on",
+      setup: () => {
+        writeStandardCopy();
+        write(configPath, { plugins: { "pd-work": { enabled: true } } });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: false };
+      },
+      enabledCopy: true,
+      recordedValid: false,
+      copyParts: stdParts(),
+    },
+    {
+      label: "independent-off",
+      setup: () => {
+        writeStandardCopy();
+        write(configPath, { plugins: { "pd-work": false } });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: false };
+      },
+      enabledCopy: false,
+      recordedValid: false,
+      copyParts: stdParts(),
+    },
+    {
+      label: "recorded-on",
+      setup: () => {
+        writeStandardCopy();
+        write(configPath, { plugins: { "pd-work": { enabled: true } } });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: true, useLinked: true };
+      },
+      enabledCopy: true,
+      recordedValid: true,
+      copyParts: stdParts(),
+    },
+    {
+      label: "recorded-off",
+      setup: () => {
+        writeStandardCopy();
+        write(configPath, { plugins: { "pd-work": { enabled: false } } });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: true, useLinked: true };
+      },
+      enabledCopy: false,
+      recordedValid: true,
+      copyParts: stdParts(),
+    },
+    {
+      label: "recorded-modified",
+      setup: () => {
+        writeStandardCopy();
+        const { key, custody } = grokCustodyOf(homes.packdeck, copyDir);
+        assert.ok(custody);
+        saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+        write(path.join(copyDir, "skills", "archive", "SKILL.md"), skillDoc("archive", "Edited copy skill"));
+        write(configPath, { plugins: { "pd-work": { enabled: true } } });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: false };
+      },
+      enabledCopy: true,
+      recordedValid: false,
+      copyParts: stdParts({ archiveModified: true }),
+    },
+    {
+      label: "unknown-setting",
+      setup: () => {
+        writeStandardCopy();
+        write(configPath, { plugins: { "pd-work": { enabled: "false" } } });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: false };
+      },
+      enabledCopy: false,
+      unknown: true,
+      recordedValid: false,
+      copyParts: [],
+    },
+    {
+      label: "partial-disabled",
+      setup: () => {
+        writeStandardCopy({ runnerDisabled: true });
+        write(configPath, { plugins: { "pd-work": { enabled: true } } });
+        write(skillsConfigPath, { exclude: ["audit"] });
+        return { recorded: true };
+      },
+      enabledCopy: true,
+      recordedValid: true,
+      copyParts: stdParts({ auditOff: true, runnerOff: true }),
+    },
+    {
+      label: "manifest-filtered-and-portable",
+      setup: () => {
+        fs.rmSync(copyDir, { recursive: true, force: true });
+        const schema = "https://agent-plugins.org/schemas/1.1.0/";
+        write(path.join(copyDir, ".antigravity-plugin", "plugin.json"), {
+          name: "pd-work",
+          $schema: `${schema}plugin.schema.json`,
+          skills: ["./custom-skills/", "../outside-escape"],
+          agents: ["./agents/kept.md"],
+        });
+        write(path.join(copyDir, "custom-skills", "custom", "SKILL.md"), customText);
+        fs.symlinkSync(outsideSkillDir, path.join(copyDir, "custom-skills", "escape-link"), "junction");
+        write(path.join(copyDir, "skills", "ignored-default", "SKILL.md"), skillDoc("ignored-default", "Not in manifest.skills"));
+        write(path.join(copyDir, "agents", "kept.md"), keptAgentText);
+        write(path.join(copyDir, "agents", "dropped.md"), skillDoc("dropped", "Not listed in manifest.agents"));
+        write(path.join(copyDir, "mcp.json"), {
+          $schema: `${schema}mcp.schema.json`,
+          mcpServers: { "portable-srv": { type: "http", url: "https://portable.example.test/SECRET_PATH" } },
+        });
+        write(configPath, { plugins: { "pd-work": { enabled: true } } });
+        fs.rmSync(skillsConfigPath, { force: true });
+        return { recorded: false };
+      },
+      enabledCopy: true,
+      recordedValid: false,
+      copyParts: [
+        { name: "custom", kind: "skill", promptBytes: customCost.descBytes, promptTokens: customCost.descTokens, configBytes: 0, fileBytes: customCost.fileBytes },
+        { name: "kept", kind: "agent", promptBytes: keptCost.descBytes, promptTokens: keptCost.descTokens, configBytes: 0, fileBytes: keptCost.fileBytes },
+        { name: "portable-srv", kind: "mcp", promptBytes: 0, promptTokens: 0, configBytes: portableCost.bytes, fileBytes: portableCost.bytes },
+      ],
+    },
+  ];
+
+  let checked = 0;
+  for (const on of [true, false]) {
+    if (on) engine.on("Work");
+    else engine.off("Work");
+
+    for (const personalOverlap of [false, true]) {
+      if (personalOverlap) write(path.join(personalArchiveDir, "SKILL.md"), personalArchiveText);
+      else fs.rmSync(personalArchiveDir, { recursive: true, force: true });
+
+      for (const tc of copyCases) {
+        const where = `on=${on}, personal=${personalOverlap}, case=${tc.label}`;
+        saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: {} });
+        const { recorded, useLinked } = tc.setup();
+        if (recorded) {
+          const { key, custody } = grokCustodyOf(homes.packdeck, copyDir);
+          assert.ok(custody, where);
+          saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+        }
+
+        const report = computeLoadout(useLinked ? linkedHomes : homes, homes.packdeck);
+        const serialized = JSON.stringify(report) + formatLoadoutText(report);
+        for (const secret of SECRETS) assert.ok(!serialized.includes(secret), `${where}: leaked ${secret}`);
+
+        if (tc.unknown) {
+          assert.ok(report.warnings.some((w) => w.path === configPath && w.message.includes("pd-work")), where);
+        }
+
+        const agy = report.agents.find((a) => a.harness === "antigravity")!;
+        assert.ok(agy.entries.every((e) => !UNDELIVERED.has(e.name)), `${where}: undelivered entry in ${JSON.stringify(agy.entries.map((e) => e.name))}`);
+        assert.ok(agy.entries.every((e) => e.scope !== "profile"), `${where}: no profile entries without hooks`);
+
+        const activeCopy = tc.enabledCopy
+          ? tc.copyParts.filter((p) => !p.disabled && !(personalOverlap && p.shadowedByPersonal))
+          : [];
+        const expectedNames = [
+          ...(personalOverlap ? ["archive"] : []),
+          ...activeCopy.map((p) => p.name),
+        ].sort();
+        const actualActive = agy.entries.filter((e) => e.activeOnSession);
+        assert.deepEqual(actualActive.map((e) => e.name).sort(), expectedNames, where);
+        assert.equal(agy.totals.loaded, expectedNames.length, where);
+        assert.equal(agy.totals.duplicate, 0, where);
+
+        const expectedPromptBytes = (personalOverlap ? personalCost.descBytes : 0) + activeCopy.reduce((s, p) => s + p.promptBytes, 0);
+        const expectedPromptTokens = (personalOverlap ? personalCost.descTokens : 0) + activeCopy.reduce((s, p) => s + p.promptTokens, 0);
+        const expectedConfigBytes = activeCopy.reduce((s, p) => s + p.configBytes, 0);
+        const expectedFileBytes = (personalOverlap ? personalCost.fileBytes : 0) + activeCopy.reduce((s, p) => s + p.fileBytes, 0);
+        assert.equal(agy.totals.descriptionBytes, expectedPromptBytes, `${where}: prompt bytes`);
+        assert.equal(agy.totals.descriptionTokens, expectedPromptTokens, `${where}: prompt tokens`);
+        assert.equal(agy.totals.configOnlyBytes, expectedConfigBytes, `${where}: config bytes`);
+        assert.equal(agy.totals.totalFileBytes, expectedFileBytes, `${where}: total file bytes`);
+
+        const switchableCopy = tc.copyParts.filter((p) => !p.disabled && !(personalOverlap && p.shadowedByPersonal));
+        const flipTo = tc.recordedValid ? !on : tc.enabledCopy;
+        const projCopy = flipTo ? switchableCopy : [];
+        const [impact] = agy.profileImpacts;
+        assert.equal(impact.deltaLoadedCount, projCopy.length - activeCopy.length, `${where}: deltaLoadedCount`);
+        assert.equal(
+          impact.deltaDescriptionBytes,
+          projCopy.reduce((s, p) => s + p.promptBytes, 0) - activeCopy.reduce((s, p) => s + p.promptBytes, 0),
+          `${where}: deltaDescriptionBytes`,
+        );
+        assert.equal(
+          impact.deltaDescriptionTokens,
+          projCopy.reduce((s, p) => s + p.promptTokens, 0) - activeCopy.reduce((s, p) => s + p.promptTokens, 0),
+          `${where}: deltaDescriptionTokens`,
+        );
+        assert.equal(
+          impact.deltaTotalFileBytes,
+          projCopy.reduce((s, p) => s + p.fileBytes, 0) - activeCopy.reduce((s, p) => s + p.fileBytes, 0),
+          `${where}: deltaTotalFileBytes`,
+        );
+
+        // Other agents keep their exact profile accounting regardless of Antigravity copy state.
+        const claude = report.agents.find((a) => a.harness === "claude")!;
+        const codex = report.agents.find((a) => a.harness === "codex")!;
+        const grok = report.agents.find((a) => a.harness === "grok")!;
+        assert.equal(claude.entries.filter((e) => e.scope === "profile" && e.activeOnSession).length, on ? 4 : 0, `${where}: claude`);
+        assert.equal(codex.entries.filter((e) => e.scope === "profile" && e.activeOnSession).length, on ? 3 : 0, `${where}: codex`);
+        assert.equal(grok.entries.filter((e) => e.scope === "profile" && e.activeOnSession).length, on ? 2 : 0, `${where}: grok`);
+        checked++;
+      }
+    }
+  }
+  assert.equal(checked, 44);
+
+  // Real switch round-trip (off then on) for a verified copy whose parts differ from the generated plugin.
+  fs.rmSync(personalArchiveDir, { recursive: true, force: true });
+  fs.rmSync(skillsConfigPath, { force: true });
+  engine.on("Work");
+  writeStandardCopy();
+  write(configPath, { plugins: { "pd-work": { enabled: true } } });
+  const { key, custody } = grokCustodyOf(homes.packdeck, copyDir);
+  assert.ok(custody);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+
+  let prev = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(prev.totals.loaded, 5);
+  for (const nextOn of [false, true]) {
+    if (nextOn) engine.on("Work");
+    else engine.off("Work");
+    assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).plugins["pd-work"].enabled, nextOn);
+    const next = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+    const [imp] = prev.profileImpacts;
+    assert.equal(prev.totals.loaded + imp.deltaLoadedCount, next.totals.loaded);
+    assert.equal(prev.totals.descriptionBytes + imp.deltaDescriptionBytes, next.totals.descriptionBytes);
+    assert.equal(prev.totals.descriptionTokens + imp.deltaDescriptionTokens, next.totals.descriptionTokens);
+    assert.equal(prev.totals.totalFileBytes + imp.deltaTotalFileBytes, next.totals.totalFileBytes);
+    prev = next;
+  }
+
+  // Blind-spots must not report an Antigravity plugin copy skill as a skipped skill folder for other agents.
+  const audit = computeBlindSpots(homes, homes.packdeck);
+  assert.equal(audit.skippedFolders.some((f) => f.skills.includes("archive") || f.skills.includes("audit")), false);
+
+  // Trigger test routes to installed copy skills and never to undelivered profile skills.
+  const routedInstalled = computeTriggerTest(homes, homes.packdeck, "Find archived specifications", { agent: "antigravity" });
+  assert.deepEqual(routedInstalled.agents[0]?.skills, ["archive"]);
+
+  fs.rmSync(copyDir, { recursive: true, force: true });
+  const routedAbsent = computeTriggerTest(homes, homes.packdeck, "Prepare a release", { agent: "antigravity" });
+  assert.deepEqual(routedAbsent.agents, []);
+
+  // Wrong Agent Plugins mcp.json schema is not counted, and malformed plugin.json warns and counts zero parts.
+  const schema = "https://agent-plugins.org/schemas/1.1.0/";
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work", $schema: `${schema}plugin.schema.json` });
+  write(path.join(copyDir, "mcp.json"), {
+    $schema: `${schema}plugin.schema.json`,
+    mcpServers: { wrong: { type: "http", url: "https://wrong.example.test" } },
+  });
+  const wrongSchema = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(wrongSchema.totals.loaded, 0);
+
+  write(path.join(copyDir, "plugin.json"), "{ invalid");
+  write(path.join(copyDir, "skills", "archive", "SKILL.md"), archiveText);
+  const badManifestReport = computeLoadout(homes, homes.packdeck);
+  const badManifestAgy = badManifestReport.agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(badManifestAgy.totals.loaded, 0);
+  assert.ok(badManifestReport.warnings.some((w) => w.path === path.join(copyDir, "plugin.json")));
+
+  // Two enabled installed copies holding the same skill name report active + duplicate.
+  engine.createProfile("Extra");
+  const extraCopyDir = path.join(homes.gemini, "plugins", "pd-extra");
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work", version: "0.0.0", skills: ["./skills/"] });
+  write(path.join(extraCopyDir, "plugin.json"), { name: "pd-extra", version: "0.0.0", skills: ["./skills/"] });
+  write(path.join(extraCopyDir, "skills", "archive", "SKILL.md"), skillDoc("archive", "Second copy of archive"));
+  write(configPath, { plugins: { "pd-work": { enabled: true }, "pd-extra": { enabled: true } } });
+  const dupAgy = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  const dupRows = dupAgy.entries.filter((e) => e.kind === "skill" && e.name === "archive");
+  assert.deepEqual(dupRows.map((e) => e.resolution).sort(), ["active", "duplicate"]);
+  assert.equal(dupAgy.totals.duplicate, 1);
 });
