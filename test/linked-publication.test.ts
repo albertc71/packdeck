@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { rememberInstall } from "../src/agent-installs.ts";
+import { loadApprovals } from "../src/approvals.ts";
 import {
   activeCopies,
   profileOmissions,
@@ -16,8 +17,8 @@ import {
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { COMMANDS_RECORD } from "../src/plugin-parts.ts";
-import { withPluginWrites } from "../src/plugin-writes.ts";
-import { loadProfiles } from "../src/store.ts";
+import { withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
+import { loadProfiles, loadSettings } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const commandText = "---\ndescription: Draft release notes\n---\nSummarize changes since the last release.\n";
@@ -153,34 +154,60 @@ test("saved plugin checks and undo refresh work through a linked Packdeck home a
   assert.ok(refreshUndoPlugins(dangling, dangling, true, new Map(), homes)[0]?.includes("Packdeck left"));
 });
 
-test("a publication refuses a Packdeck home link retargeted after staging without mutating the second home", (t) => {
-  const { root, homes, target } = setup(t, "linked home");
-  const other = path.join(root, "other-packdeck");
-  const sentinel = path.join(other, "generated", "marketplace", "plugins", "pd-notes", "commands", "sentinel.md");
-  fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+for (const action of ["rewrite", "switch", "approve on", "approve off", "change setting"] as const) test(`${action} refuses a home redirect after staging and leaves the other library intact`, (t) => {
+  const { homes, target, engine, packId, folder, record } = setup(t, "linked home");
+  const server = path.join(folder, ".mcp.json");
+  const other = setup(t, "plain");
+  if (action === "rewrite") fs.rmSync(other.record);
+  const sentinel = path.join(other.folder, "commands", "sentinel.md");
   fs.writeFileSync(sentinel, "sentinel\n");
+  fs.appendFileSync(path.join(other.target, "generated", "marketplace", ".claude-plugin", "marketplace.json"), "\n");
+  const before = writeDigest(other.target);
+  const granting = action === "approve on" || action === "approve off";
+  if (action === "approve off") engine.off("Notes");
+  if (granting) {
+    // Interrupt the second publication so reconciliation has to remove the grant from the first.
+    engine.createProfile("Later");
+    engine.addToProfile("Later", packId);
+    engine.off("Later");
+  }
+  const pack = path.join(target, "library", packId, "files");
+  fs.writeFileSync(path.join(pack, "commands", "draft-notes.md"), `${commandText}\nUpdated.\n`);
+  const approve = () => {
+    fs.writeFileSync(path.join(pack, ".mcp.json"), '{"mcpServers":{"docs":{"type":"http","url":"https://docs.example.com/mcp"}}}');
+    const part = engine.parts().find((item) => item.kind === "server");
+    assert.ok(part && "id" in part && "hash" in part);
+    engine.allowPart(part.id, part.hash);
+  };
 
   const realMkdir = fs.mkdirSync;
   let switched = false;
   const mock = t.mock.method(fs, "mkdirSync", ((file: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
     const made = realMkdir(file, options);
-    if (!switched && String(file).endsWith(path.join("marketplace", "plugins", "pd-notes.next"))) {
+    if (!switched && String(file).endsWith(path.join("marketplace", "plugins", granting ? "pd-later.next" : "pd-notes.next"))) {
+      if (granting) assert.ok(fs.existsSync(server));
       switched = true;
       fs.unlinkSync(homes.packdeck);
-      fs.symlinkSync(other, homes.packdeck, "junction");
+      fs.symlinkSync(other.target, homes.packdeck, "junction");
     }
     return made;
   }) as typeof fs.mkdirSync);
 
-  assert.throws(
-    () => writeProfilePlugins(homes.packdeck, []),
-    /moved while Packdeck was writing it/,
-  );
+  assert.throws(() => {
+    if (action === "rewrite") writeProfilePlugins(homes.packdeck, []);
+    else if (action === "switch") engine.off("Notes");
+    else if (action === "change setting") engine.setSingleSkillSwitch(true);
+    else approve();
+  }, /moved while Packdeck was writing it/);
   mock.mock.restore();
   assert.equal(switched, true);
   assert.equal(fs.readFileSync(sentinel, "utf8"), "sentinel\n");
-  assert.equal(fs.existsSync(path.join(other, "generated", "published", "pd-notes.json")), false);
-  assert.ok(fs.existsSync(path.join(target, "generated", "published", "pd-notes.json")));
+  assert.equal(writeDigest(other.target), before);
+  assert.deepEqual(loadApprovals(target), []);
+  assert.equal(fs.existsSync(server), false);
+  assert.equal(loadSettings(target).singleSkillSwitch, "off");
+  assert.equal(loadProfiles(target).find((profile) => profile.name === "Notes")?.on, action !== "approve off");
+  assert.ok(fs.existsSync(record));
 });
 
 test("saved plugin checks reject a redirected generated folder under a linked Packdeck home", (t) => {
@@ -207,7 +234,6 @@ test("recovery writes and refreshAfterWithdrawal use the resolved base under a l
   rememberInstall(homes.packdeck, claudeSettings, "pd-notes@packdeck");
   assert.match(fs.readFileSync(installsFile, "utf8"), /pd-notes@packdeck/);
 
-  // Rebuilding a changed plugin during recorded recovery uses the checked resolved base and clears stale installs.
   fs.writeFileSync(path.join(target, "library", packId, "files", "commands", "draft-notes.md"), `${commandText}\nUpdated.\n`);
   fs.writeFileSync(path.join(folder, ".mcp.json"), '{"mcpServers":{"x":{"command":"echo"}}}\n');
   const rebuilt = withPluginWrites(homes.packdeck, () => refreshUndoPlugins(homes.packdeck, homes.packdeck, false, new Map(), homes));
@@ -215,7 +241,6 @@ test("recovery writes and refreshAfterWithdrawal use the resolved base under a l
   assert.equal(fs.existsSync(path.join(folder, ".mcp.json")), false);
   assert.doesNotMatch(fs.readFileSync(installsFile, "utf8"), /pd-notes@packdeck/);
 
-  // Recreating a withheld slot under a linked home succeeds inside recorded recovery.
   fs.rmSync(folder, { recursive: true, force: true });
   const withheld = withPluginWrites(homes.packdeck, () => refreshAfterWithdrawal(
     homes.packdeck,
@@ -226,7 +251,7 @@ test("recovery writes and refreshAfterWithdrawal use the resolved base under a l
   assert.ok(fs.lstatSync(path.join(folder, "commands", "draft-notes.md")).isFile());
   assert.ok(fs.lstatSync(record).isFile());
 
-  // Deleting a profile removes both its folder and its publishing record through the resolved base during recovery.
+  // Undo rejects a saved plugin with unverified executable content. Without a profile it cannot rebuild a safe copy.
   engine.off("Notes");
   engine.deleteProfile("Notes");
   fs.writeFileSync(path.join(folder, ".mcp.json"), '{"mcpServers":{"x":{"command":"echo"}}}\n');

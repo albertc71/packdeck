@@ -293,13 +293,26 @@ type SwitchedOffAgent = { id: string; name: string };
 // For a change that may have to be put back: changed receives the name of each generated plugin the change makes different.
 // Putting it back is then given those as only, so every other plugin keeps a skill whose folder is away by then, and
 // leftOut receives a line for each thing a plugin that is written goes without.
-export type PluginWrites = { changed?: Set<string>; only?: ReadonlySet<string>; leftOut?: string[] };
+export type PluginWrites = { base?: string; changed?: Set<string>; only?: ReadonlySet<string>; leftOut?: string[] };
+
+// Agent settings name the configured marketplace. All writes, including rollback of earlier profiles, belong to
+// the same physical library even if that name is redirected between two writes.
+export function publicationHome(configured: string, base = resolvedPlace(configured)) {
+  if (base === null) throw new PackdeckError(`${configured} is reached through a link or could not be checked`);
+  const current = () => resolvedPlace(configured) === base;
+  const check = () => {
+    if (!current()) throw new PackdeckError(`${configured} is reached through a link or moved while Packdeck was writing it`);
+  };
+  return { base, configured, current, check };
+}
 
 export function apply(
-  home: string,
+  configured: string,
   rawOptions: ApplyOptions,
   pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean },
 ): ApplyReport {
+  const destination = publicationHome(configured, pending?.plugins?.base);
+  const home = destination.base;
   assertCommandsStopped(home);
   const assertCheckedAgents = () => {
     if (!pending?.checkedHomes) return;
@@ -343,7 +356,7 @@ export function apply(
   const { changed: changedPlugins = new Set<string>(), only, leftOut } = pending?.plugins ?? {};
   let codexPlace = "";
   let claudePlace = "";
-  let marketplace: string;
+  const marketplace = path.join(configured, "generated", "marketplace");
   let notices: string[];
   // A foreign copy protects its settings; once found foreign, it stays protected throughout this switch.
   const foreignNotices: string[] = [];
@@ -362,21 +375,25 @@ export function apply(
     return refusal === null;
   };
   if (!options.homes.inactiveAgents?.includes("antigravity")) for (const profile of profiles) mayChange(pluginSlug(profile.name));
+  destination.check();
+  // A recorded change set tracks the configured paths, not aliases of them.
+  if (pluginWriteActive()) checkWriteRoute(path.join(marketplace, ".claude-plugin", "marketplace.json"));
   if (!pluginWriteActive()) {
     assertPlainGeneratedMarketplace(home, profiles.filter((profile) => only?.has(pluginSlug(profile.name)) !== false));
   }
   try {
     // Inside the rollback: when one plugin or the settings cannot be written, each plugin already changed is written again
     // from the saved profiles and yeses.
-    marketplace = writeMarketplace(home, profiles, packs);
+    writeMarketplace(home, profiles, packs);
     notices = [
       ...profiles.flatMap((profile) => {
         const slug = pluginSlug(profile.name);
         const dry = only?.has(slug) === false;
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, dry ? new Map() : undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots, leftOut && !dry ? { notices: leftOut, places: [] } : undefined, true, subagents);
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, dry ? new Map() : undefined, undefined, undefined, destination, undefined, switches, changedPlugins, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots, leftOut && !dry ? { notices: leftOut, places: [] } : undefined, true, subagents);
       }),
       ...dedupePlan.notices,
     ];
+    destination.check();
     settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs, readIf, settingsEdit);
       rememberCopies(state, dedupePlan.installed);
@@ -406,6 +423,7 @@ export function apply(
       assertCheckedAgents();
       rememberHomes(state, options.homes);
       saveState(home, state);
+      destination.check();
       if (pending?.keepSwitches) saveSwitches(home, pending.keepSwitches);
       for (const line of settingsReloads(options.homes, writeOptions[writes]!.map(({ file }) => file))) reloads.add(line);
     });
@@ -424,6 +442,7 @@ export function apply(
     const retained = [...grok.stages, ...grok.notices.slice(noticesBefore)];
     if (pluginWriteActive()) throw error;
     try {
+      plainLibrary(home);
       // The settings rollback put back the record from before the switch, which knows nothing of a folder left as it is.
       const record = loadState(home);
       if (!isDeepStrictEqual(record.grokPlugins ?? {}, state.grokPlugins ?? {})) saveState(home, { ...record, grokPlugins: state.grokPlugins });
@@ -433,12 +452,12 @@ export function apply(
       const closed = foldersToLeaveOut(home, options.homes).filter((folder) => !isLeftOut(folder.path));
       leavingOut(closed, () => {
         const savedDedupe = buildApplyDedupePlan(home, options.homes, saved, packs, savedApprovals, new Map(), savedSwitches, loadSettings(home).grokDedupeMode ?? "smart-omission");
-        const { base, check } = plainHome(home, path.join(home, "generated", "marketplace"));
+        const check = plainLibrary(home);
         const rebuild = saved.filter((profile) => {
           const slug = pluginSlug(profile.name);
           // Written while a folder is away, a plugin loses the skills kept there, so one the switch never changed stays as
           // it is. A write that failed between taking the old plugin away and placing the new one leaves none.
-          const place = path.join(base, "generated", "marketplace", "plugins", slug);
+          const place = path.join(home, "generated", "marketplace", "plugins", slug);
           check(place);
           return changedPlugins.has(slug) || !pathExists(place);
         });
@@ -521,6 +540,7 @@ export function apply(
         ? isFolder(path.dirname(codexPlace)) && placeIf(codexPlace, options.allowRoots) === codexPlace
         : !withPresentAgents(rawOptions.homes).inactiveAgents?.includes("codex") && isFolder(rawOptions.homes.codex));
     const register = () => {
+      destination.check();
       if (deferred) guard();
       const written = new Set(profiles.map((profile) => JSON.stringify(profile)));
       const ready = deferred ? loadProfiles(home).filter((profile) => written.has(JSON.stringify(profile))) : profiles;
@@ -1985,11 +2005,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// Resolves Packdeck's own home so a link at or above it still switches while every segment below it uses plainUnder.
-function plainHome(home: string, display: string): { base: string; check: (place: string) => void } {
-  const base = resolvedPlace(home);
-  if (base === null) throw new PackdeckError(`${display} is reached through a link or could not be checked`);
-  return { base, check: plainUnder(base) };
+// Every writer already holds the resolved library, so a link at or above the configured home still switches. A library
+// that no longer resolves to itself is refused here, never followed.
+function plainLibrary(base: string): (place: string) => void {
+  publicationHome(base, base).check();
+  return plainUnder(base);
 }
 
 function ensurePlainDirectory(base: string, check: (place: string) => void, segments: readonly string[]): void {
@@ -2021,8 +2041,8 @@ function writePlainMarketplaceFile(base: string, check: (place: string) => void,
   atomicWrite(file, text, confirm, checkFolder);
 }
 
-function assertPlainGeneratedMarketplace(home: string, profiles: readonly Profile[]): void {
-  const { base, check } = plainHome(home, path.join(home, "generated", "marketplace"));
+function assertPlainGeneratedMarketplace(base: string, profiles: readonly Profile[]): void {
+  const check = plainLibrary(base);
   check(path.join(base, "generated", "marketplace", ".claude-plugin", "marketplace.json"));
   check(path.join(base, "generated", "marketplace", ".agents", "plugins", "marketplace.json"));
   check(path.join(base, "generated", "marketplace", "plugins"));
@@ -2033,7 +2053,7 @@ function assertPlainGeneratedMarketplace(home: string, profiles: readonly Profil
   }
 }
 
-function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]): string {
+function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]): void {
   const directory = path.join(home, "generated", "marketplace");
   const claudeDir = path.join(directory, ".claude-plugin");
   const codexDir = path.join(directory, ".agents", "plugins");
@@ -2071,18 +2091,17 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
     ensurePluginDirectory(codexDir);
     atomicWrite(claudeManifest, claudeText);
     atomicWrite(codexManifest, codexText);
-    return directory;
+    return;
   }
-  const { base, check } = plainHome(home, directory);
+  const check = plainLibrary(home);
   const claudeDirSegments = ["generated", "marketplace", ".claude-plugin"] as const;
   const codexDirSegments = ["generated", "marketplace", ".agents", "plugins"] as const;
   const claudeManifestSegments = [...claudeDirSegments, "marketplace.json"] as const;
   const codexManifestSegments = [...codexDirSegments, "marketplace.json"] as const;
-  ensurePlainDirectory(base, check, claudeDirSegments);
-  ensurePlainDirectory(base, check, codexDirSegments);
-  writePlainMarketplaceFile(base, check, claudeManifestSegments, claudeText);
-  writePlainMarketplaceFile(base, check, codexManifestSegments, codexText);
-  return directory;
+  ensurePlainDirectory(home, check, claudeDirSegments);
+  ensurePlainDirectory(home, check, codexDirSegments);
+  writePlainMarketplaceFile(home, check, claudeManifestSegments, claudeText);
+  writePlainMarketplaceFile(home, check, codexManifestSegments, codexText);
 }
 
 // Codex's own hook and tool server files in a generated plugin, which its manifest names so Codex never reads
@@ -2206,7 +2225,7 @@ export function publishedCommandName(subRel: string): string {
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: WriteDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff?: Map<string, string>; helpers?: Map<string, RestoreHelper>; nestedSkills?: Map<string, RestoreNestedSkill> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, destination: string | ReturnType<typeof publicationHome> = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: WriteDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff?: Map<string, string>; helpers?: Map<string, RestoreHelper>; nestedSkills?: Map<string, RestoreNestedSkill> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
   const notices: string[] = [];
   const leaveOut = (what: string, from: string | null, why: string, inRestore = true) => {
     const line = `${profile.name}: left out ${what}${from === null ? "" : ` from ${from}`}; ${why}`;
@@ -2218,15 +2237,10 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   ({ profile, packs } = writable(profile, packs, (what, pack, them, folder) =>
     leaveOut(what, pack.id, `Packdeck could not find or open ${them} in ${folder}. The first switch after Packdeck finds ${them} there again adds ${them} back`)));
   const name = pluginSlug(profile.name);
+  const { base: targetRoot, configured: output, check: checkOutput } = typeof destination === "string"
+    ? publicationHome(destination, destination) : destination;
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
-  const outputBase = dry ? null : resolvedPlace(output);
-  const targetRoot = dry ? output : (outputBase ?? output);
   const targetDirectory = path.join(targetRoot, "generated", "marketplace", "plugins", name);
-  const checkOutput = () => {
-    if (!dry && (outputBase === null || resolvedPlace(output) !== outputBase)) {
-      throw new PackdeckError(`${directory} is reached through a link or moved while Packdeck was writing it`);
-    }
-  };
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
   // leaves the earlier plugin as it was.
   let staging = `${targetDirectory}.next`;
@@ -2947,7 +2961,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       return notices;
     }
     const leftOut = [...omissions.values()];
-    if (keepUnchanged && outputBase !== null && alreadyPublished(output, outputBase, name, entries, leftOut, (hash) => Buffer.from(codexManifest(hash)))) {
+    if (keepUnchanged && alreadyPublished(output, targetRoot, name, entries, leftOut, (hash) => Buffer.from(codexManifest(hash)))) {
       leaveOutUnreadFiles();
       return notices;
     }
@@ -4069,21 +4083,23 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
 // whose route is not plain, or that Packdeck cannot verify as the one it published, is skipped and its name put in
 // skipped, and the others are still changed. With notices given there, each plugin's notices go into it as that plugin is
 // done, so a later plugin's failure does not lose them. writes is for a change that may be put back, never beside a route.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[]; rehearse?: boolean }, homes?: Homes, writes?: PluginWrites, grokOverridesOut?: Map<string, GrokPluginOverrides>, writtenSlugs?: Set<string>): string[] {
+export function writeProfilePlugins(configured: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[]; rehearse?: boolean }, homes?: Homes, writes?: PluginWrites, grokOverridesOut?: Map<string, GrokPluginOverrides>, writtenSlugs?: Set<string>): string[] {
+  const destination = publicationHome(configured, route ? configured : writes?.base);
+  const home = destination.base;
   const packs = loadPacks(home);
   const { switches, error }: ReturnType<typeof readSwitches> = route ? { switches: loadSwitches(home) } : readSwitches(home);
   const profileList = route?.profiles ?? loadProfiles(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
   const dedupePlan = homes ? buildApplyDedupePlan(home, homes, profileList, packs, approvals, inventory, switches, grokMode) : null;
   const plugins = path.join(home, "generated", "marketplace", "plugins");
-  // Withdrawals and hook switches (no writes argument) still rewrite every plain plugin and leave each linked one named;
-  // grants and rollbacks (writes given) refuse immediately before writing any plugin.
-  const keepGoing = !route && !pluginWriteActive() && writes === undefined;
-  let plain: { base: string; check: (place: string) => void } | null = null;
+  // Withdrawals and hook switches (no change to put back) still rewrite every plain plugin and leave each linked one
+  // named; grants and rollbacks (changed or only given) refuse immediately before writing any plugin.
+  const keepGoing = !route && !pluginWriteActive() && writes?.changed === undefined && writes?.only === undefined;
+  let plain: ((place: string) => void) | null = null;
   if (!route && !pluginWriteActive()) {
     try {
-      plain = plainHome(home, plugins);
-      plain.check(path.join(plain.base, "generated", "marketplace", "plugins"));
+      plain = plainLibrary(home);
+      plain(plugins);
     } catch (routeError) {
       if (!keepGoing) throw routeError;
       return [`Packdeck left ${plugins} as it is: ${errorMessage(routeError)}`];
@@ -4098,11 +4114,11 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
     if (!route) {
       if (writes?.only?.has(slug) === false) return false;
       if (plain !== null) {
-        const place = path.join(plain.base, "generated", "marketplace", "plugins", slug);
+        const place = path.join(plugins, slug);
         try {
-          plain.check(place);
+          plain(place);
           if (!pathExists(place)) return false;
-          plain.check(path.join(plain.base, "generated", "marketplace", "plugins", `${slug}.next`));
+          plain(`${place}.next`);
           return true;
         } catch (routeError) {
           if (!keepGoing) throw routeError;
@@ -4135,7 +4151,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
           route.notices.push(...said);
           return [];
         }
-        const said = writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, writes?.changed, dedupe, grokOverridesOut, homes, undefined, writes?.leftOut && { notices: writes.leftOut, places: [] });
+        const said = writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, destination, undefined, switches, writes?.changed, dedupe, grokOverridesOut, homes, undefined, writes?.leftOut && { notices: writes.leftOut, places: [] });
         writtenSlugs?.add(slug);
         return said;
       } catch (error) {
