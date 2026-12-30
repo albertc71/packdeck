@@ -31,6 +31,7 @@ import { listedModWords, MOD_WARNING, modWords } from "./mods.ts";
 import { packChoiceOption, previewPartNames, unchangedButPicked } from "./preview-part-names.ts";
 import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
+import { couldNotOpen } from "./closed-folders.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
 
 let args: string[] = [];
@@ -661,6 +662,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const harness = flag(rest, "--harness") as HarnessId | undefined;
       const sourceKind = flag(rest, "--source") as "installed" | "library" | "policy" | undefined;
       const event = flag(rest, "--event");
+      const closed = new Map<string, NodeJS.ErrnoException>();
       let rejection = "";
       const list = engine.hooks({
         ...(harness ? { harness } : {}),
@@ -670,7 +672,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         if ((!harness || harness === "antigravity") && (!sourceKind || sourceKind === "installed")) {
           rejection = `Antigravity did not load any hooks from ${file}: ${reason}`;
         }
-      });
+      }, (folder, error) => closed.set(folder, error));
       const unread = engine.unreadPackFiles({
         kind: "hook",
         ...(harness ? { harness } : {}),
@@ -706,6 +708,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         console.log(MOD_WARNING);
       }
       for (const line of unseen) console.error(visible(`warning: ${line}`));
+      for (const [folder, error] of closed) console.error(visible(`${couldNotOpen({ path: folder, error })}, so this list may not show which agents load a pack's hook from there.`));
       return;
     }
     if (action === "on" || action === "off") {

@@ -390,8 +390,10 @@ export function* codexCommandSkills(homes: Homes, home: string, unread: LoadoutW
     }
     const warnings: DedupeWarning[] = [];
     const copy = codexCopy(homes.codex, slug, warnings);
-    // The message opens with the path, which whoever prints a warning puts before it.
-    unread.push(...warnings.map(({ path: at, message }) => ({ path: at, scope: "user" as const, message: message.replace(`${at} `, "") })));
+    // The message opens with the path, which whoever prints a warning puts before it. A closed copy may be named already,
+    // for the hooks Codex loads from it.
+    unread.push(...warnings.filter(({ path: at }) => !unread.some((warning) => warning.path === at))
+      .map(({ path: at, message }) => ({ path: at, scope: "user" as const, message: message.replace(`${at} `, "") })));
     if (copy === undefined) continue;
     const made = path.join(copy, ".codex-plugin", "migrated-command-skills");
     const unopened = (folder: string, error: NodeJS.ErrnoException) => {
