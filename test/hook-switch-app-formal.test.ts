@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
-import { loadStashedHooks, restoreAllStashedHooks, saveStashedHooks } from "../src/hooks.ts";
+import { loadStashedHooks, restoreAllStashedHooks, saveStashedHooks, unstashInlineHook } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadSwitchReceipts } from "../src/store.ts";
@@ -940,16 +940,21 @@ test("enable undo preserves stash order for byte-exact restore across switchName
   app["packdeck.hooks.toggle"]({ id: grokOk.id, enabled: false, harness: "grok", singleAgent: true });
   assert.deepEqual(loadStashedHooks(packdeckHome).map((entry) => entry.id), [guard.id, log.id, grokOk.id]);
 
+  const grokOff = fs.readFileSync(at(".grok/config.toml"), "utf8");
   stage = "named-fail";
   assert.throws(() => service.switchNamedHooks([guard.id, log.id, grokOk.id], true), /config\.toml changed/i);
   assert.deepEqual(loadStashedHooks(packdeckHome).map((entry) => entry.id), [guard.id, log.id, grokOk.id]);
-  fs.writeFileSync(at(".grok/config.toml"), fs.readFileSync(at(".grok/config.toml"), "utf8").replace('["manual"]', "[]"), "utf8");
+  // The hand edit put the hook back as well as changing the skill list. Restore must not insert it twice.
+  assert.throws(() => unstashInlineHook(packdeckHome, grokOk.id, [home], undefined, homes), /already contains.*refusing to insert a duplicate copy/);
+  assert.equal(fs.readFileSync(at(".grok/config.toml"), "utf8"), handEditGrok);
+  fs.writeFileSync(at(".grok/config.toml"), grokOff, "utf8");
   const afterNamedRestore = restoreAllStashedHooks(packdeckHome, homes, [home]);
-  assert.equal(afterNamedRestore.notices.length, 0);
+  assert.deepEqual(afterNamedRestore.notices, []);
+  assert.equal(afterNamedRestore.restored, 3);
+  assert.equal(fs.readFileSync(at(".grok/config.toml"), "utf8"), origGrok);
   assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), origClaude, "Restore rebuilt original byte-exact single matcher group after switchNamedHooks undo");
 
   // App enable undo of only the earlier entry (guard) while log stays stashed must put guard back before log.
-  fs.writeFileSync(at(".grok/config.toml"), origGrok, "utf8");
   app["packdeck.hooks.toggle"]({ id: guard.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] });
   app["packdeck.hooks.toggle"]({ id: log.id, enabled: false, harness: "grok", singleAgent: true, confirmedReaders: ["claude", "grok"] });
   app["packdeck.hooks.toggle"]({ id: tidy.id, enabled: false, harness: "grok", singleAgent: true });
