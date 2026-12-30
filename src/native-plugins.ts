@@ -716,14 +716,125 @@ type ManifestReading = {
   manifest: Record<string, unknown> | null;
   status?: ManifestStatus;
   relativePath?: string;
+  portableHooks?: unknown;
 };
+
+const isOptionalText = (value: unknown): boolean => value === undefined || value === null || typeof value === "string";
+const isOptionalStringArray = (value: unknown): boolean =>
+  value === undefined || (Array.isArray(value) && value.every((item) => typeof item === "string"));
+
+const CODEX_LEGACY_INTERFACE_TEXT_FIELDS = [
+  "displayName", "shortDescription", "longDescription", "developerName", "category",
+  "websiteUrl", "websiteURL", "privacyPolicyUrl", "privacyPolicyURL", "termsOfServiceUrl", "termsOfServiceURL",
+  "brandColor", "composerIcon", "logo", "logoDark",
+] as const;
+
+const CODEX_AGENT_AUTHOR_FIELDS = new Set(["name", "email", "url"]);
+
+function isValidCodexAgentPluginName(name: string): boolean {
+  return name.length > 0 && name.length <= 64 && !name.includes("--") && !name.includes("..")
+    && /^[a-z0-9][a-z0-9.-]*[a-z0-9]$|^[a-z0-9]$/.test(name);
+}
+
+// Mirrors RawAgentPluginManifest and parse_agent_plugin_manifest_uri in Codex 0.180.0.
+function isValidCodexAgentPluginManifest(manifest: Record<string, unknown>): boolean {
+  if (typeof manifest.name !== "string" || !isValidCodexAgentPluginName(manifest.name)) return false;
+  for (const field of ["version", "description", "homepage", "repository", "license"] as const) {
+    if (manifest[field] !== undefined && typeof manifest[field] !== "string") return false;
+  }
+  if (!isOptionalStringArray(manifest.keywords)) return false;
+  if (manifest.author !== undefined) {
+    if (!isRecord(manifest.author)) return false;
+    for (const [key, value] of Object.entries(manifest.author)) {
+      if (!CODEX_AGENT_AUTHOR_FIELDS.has(key) || typeof value !== "string") return false;
+    }
+  }
+  return true;
+}
+
+// Mirrors RawPluginManifest in Codex 0.180.0 (serde default/Option rules; unknown fields allowed).
+function isValidCodexLegacyManifest(manifest: Record<string, unknown>): boolean {
+  if (manifest.name !== undefined && typeof manifest.name !== "string") return false;
+  if (!isOptionalText(manifest.version) || !isOptionalText(manifest.description) || !isOptionalText(manifest.apps)) return false;
+  if (!isOptionalStringArray(manifest.keywords)) return false;
+  if (manifest.interface !== undefined && manifest.interface !== null) {
+    if (!isRecord(manifest.interface)) return false;
+    for (const field of CODEX_LEGACY_INTERFACE_TEXT_FIELDS) {
+      if (!isOptionalText(manifest.interface[field])) return false;
+    }
+    if (!isOptionalStringArray(manifest.interface.capabilities) || !isOptionalStringArray(manifest.interface.screenshots)) return false;
+  }
+  return true;
+}
+
+const isOptionalU64 = (value: unknown): boolean =>
+  value === undefined || value === null || (typeof value === "number" && Number.isInteger(value) && value >= 0);
+const isOptionalFailurePolicy = (value: unknown): boolean =>
+  value === undefined || value === null || value === "continue" || value === "block";
+
+function isValidCodexTomlValue(value: unknown): boolean {
+  if (typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") {
+    return Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value) || (value >= -9223372036854775808 && value < 9223372036854775808));
+  }
+  if (Array.isArray(value)) return value.every(isValidCodexTomlValue);
+  if (isRecord(value)) return Object.values(value).every(isValidCodexTomlValue);
+  return false;
+}
+
+function isValidCodexHookHandler(value: unknown): boolean {
+  if (!isRecord(value) || typeof value.type !== "string") return false;
+  if (value.type === "prompt" || value.type === "agent") return true;
+  if (value.type === "command") {
+    if (typeof value.command !== "string") return false;
+    if (!isOptionalText(value.commandWindows) || !isOptionalText(value.command_windows)) return false;
+    if (!isOptionalU64(value.timeout) || !isOptionalU64(value.additionalContextLimit)) return false;
+    if (value.async !== undefined && typeof value.async !== "boolean") return false;
+    if (value.includeWorkspaceRoots !== undefined && typeof value.includeWorkspaceRoots !== "boolean") return false;
+    return isOptionalText(value.statusMessage) && isOptionalFailurePolicy(value.onFailure);
+  }
+  if (value.type === "mcp_tool") {
+    if (typeof value.server !== "string" || typeof value.tool !== "string") return false;
+    if (value.input !== undefined && (!isRecord(value.input) || !Object.values(value.input).every(isValidCodexTomlValue))) return false;
+    if (!isOptionalU64(value.timeout) || !isOptionalU64(value.additionalContextLimit)) return false;
+    if (value.includeWorkspaceRoots !== undefined && typeof value.includeWorkspaceRoots !== "boolean") return false;
+    return isOptionalText(value.statusMessage) && isOptionalFailurePolicy(value.onFailure);
+  }
+  return false;
+}
+
+const CODEX_HOOK_EVENT_KEYS = [
+  "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact",
+  "SessionStart", "SessionEnd", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt",
+] as const;
+
+// Mirrors HooksFile (deny_unknown_fields) and HookEventsToml in Codex 0.180.0.
+function isValidCodexHooksFile(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (key !== "description" && key !== "hooks") return false;
+  }
+  if (!isOptionalText(value.description)) return false;
+  if (value.hooks === undefined) return true;
+  if (!isRecord(value.hooks)) return false;
+  for (const event of CODEX_HOOK_EVENT_KEYS) {
+    const groups = value.hooks[event];
+    if (groups === undefined) continue;
+    if (!Array.isArray(groups)) return false;
+    for (const group of groups) {
+      if (!isRecord(group) || !isOptionalText(group.matcher)) return false;
+      if (group.hooks !== undefined && (!Array.isArray(group.hooks) || !group.hooks.every(isValidCodexHookHandler))) return false;
+    }
+  }
+  return true;
+}
 
 function inspectCodexManifest(
   root: string,
   realRoot: string,
   warnings: string[],
   recordUnopened: UnopenedRecorder,
-): Record<string, unknown> | null {
+): ManifestReading {
   const checkEntry = (
     target: string,
     parent: string,
@@ -747,7 +858,7 @@ function inspectCodexManifest(
 
   const rootFile = path.join(root, "plugin.json");
   const rootStatus = checkEntry(rootFile, root, "file", "Skipped symlink outside boundary: plugin.json");
-  if (rootStatus === "stop") return null;
+  if (rootStatus === "stop") return { manifest: null, status: "rejected" };
   if (rootStatus === "found") {
     const text = safeReadText(rootFile, realRoot, MAX_JSON_BYTES, warnings, "plugin.json");
     if (text !== null) {
@@ -755,17 +866,27 @@ function inspectCodexManifest(
         const parsed: unknown = JSON.parse(text);
         if (isRecord(parsed) && typeof parsed.$schema === "string") {
           if (CODEX_SUPPORTED_AGENT_PLUGIN_SCHEMAS.has(parsed.$schema)) {
-            // Codex drops skills, hooks and mcpServers from Agent Plugins root plugin.json (AGENT_PLUGIN_FIELDS).
+            const codexExtension = isRecord(parsed.extensions) && isRecord(parsed.extensions["com.openai"])
+              ? parsed.extensions["com.openai"]
+              : undefined;
+            const accepted = isValidCodexAgentPluginManifest(parsed)
+              && (!codexExtension || isValidCodexLegacyManifest(codexExtension));
+            // Codex drops skills, hooks and mcpServers from Agent Plugins root plugin.json (AGENT_PLUGIN_FIELDS);
+            // retain extensions["com.openai"].hooks solely to warn on unreadable declared hook files.
             return {
-              $schema: parsed.$schema,
-              ...(parsed.name !== undefined ? { name: parsed.name } : {}),
-              ...(parsed.version !== undefined ? { version: parsed.version } : {}),
-              ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+              manifest: {
+                $schema: parsed.$schema,
+                ...(parsed.name !== undefined ? { name: parsed.name } : {}),
+                ...(parsed.version !== undefined ? { version: parsed.version } : {}),
+                ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+              },
+              status: accepted ? "checked" : "rejected",
+              ...(accepted && codexExtension ? { portableHooks: codexExtension.hooks } : {}),
             };
           }
           if (parsed.$schema.startsWith(AGENT_PLUGIN_SCHEMA_PREFIX)) {
             warnings.push(`Unsupported Agent Plugins schema in plugin.json: ${parsed.$schema}`);
-            return null;
+            return { manifest: null, status: "rejected" };
           }
         }
       } catch {
@@ -779,18 +900,21 @@ function inspectCodexManifest(
     const dirPath = path.join(root, dir);
     const dirStatus = checkEntry(dirPath, root, "dir", `Skipped ${dir}/ symlink outside plugin root`);
     if (dirStatus === "absent") continue;
-    if (dirStatus === "stop") return null;
+    if (dirStatus === "stop") return { manifest: null, status: "rejected" };
 
     const filePath = path.join(dirPath, fileName);
     const fileStatus = checkEntry(filePath, dirPath, "file", `Skipped symlink outside boundary: ${rel}`);
     if (fileStatus === "absent") continue;
-    if (fileStatus === "stop") return null;
+    if (fileStatus === "stop") return { manifest: null, status: "rejected" };
     const legacy = safeReadJson(filePath, realRoot, warnings, rel);
     // Codex loads the Agent Plugins format from a root plugin.json alone, so a $schema here must not bring in mcp.json.
     if (legacy) delete legacy.$schema;
-    return legacy;
+    return {
+      manifest: legacy,
+      status: legacy && isValidCodexLegacyManifest(legacy) ? "checked" : "rejected",
+    };
   }
-  return null;
+  return { manifest: null, status: "checked" };
 }
 
 function inspectManifestAt(
@@ -999,7 +1123,7 @@ function inspectPluginDirectory(
   }
 
   const reading: ManifestReading = options.preloadedManifest ?? (agent === "codex"
-    ? { manifest: inspectCodexManifest(installPath, realRoot, warnings, tracker.record) }
+    ? inspectCodexManifest(installPath, realRoot, warnings, tracker.record)
     : inspectManifestAt(installPath, realRoot, warnings, tracker.record,
       agent === "antigravity" ? ANTIGRAVITY_MANIFEST_ORDER : agent === "grok" ? GROK_MANIFEST_ORDER : MANIFEST_ORDER));
   const { manifest, status } = reading;
@@ -1028,7 +1152,7 @@ function inspectPluginParts(
   installPath: string,
   realRoot: string,
   agent: NativePluginAgent,
-  { manifest, status, relativePath }: ManifestReading,
+  { manifest, status, relativePath, portableHooks }: ManifestReading,
   warnings: string[],
   tracker: ReturnType<typeof createUnopenedTracker>,
   declaredMods: number,
@@ -1040,7 +1164,10 @@ function inspectPluginParts(
   const watched = new Set<string>();
   const watch = (entry: string) => {
     const rel = path.normalize(entry).split(path.sep).join("/");
-    if (MONITORED_CONFIGS.has(rel)) watched.add(rel);
+    if (agent === "codex" && status !== "checked") return;
+    if (agent === "claude" && status === "unknown") return;
+    const key = process.platform === "win32" || process.platform === "darwin" ? rel.toLowerCase() : rel;
+    if (MONITORED_CONFIGS.has(key)) watched.add(key);
   };
   const probes = new Map<string, LstatProbe>();
   const probeConfig = (file: string) => {
@@ -1287,6 +1414,14 @@ function inspectPluginParts(
   const acceptedAntigravity = agent === "antigravity" && manifest !== null && status === "checked" && !antigravityManifestFault(manifest);
   const portableSchema = manifest && (agent === "codex" || acceptedAntigravity) ? agentPluginMcpSchema(manifest) : null;
   if (acceptedAntigravity) watch("hooks.json");
+  if (agent === "codex" && manifest && status === "checked") {
+    // Portable plugins must opt into hooks via the OpenAI extension; only legacy plugins have a default file.
+    const hooks = portableSchema ? portableHooks : manifest.hooks;
+    const paths = Array.isArray(hooks) ? hooks : [hooks];
+    const declaredHooks = paths.every((item) => typeof item === "string") ? paths.filter(isDotRelativeMcpPath) : [];
+    if (declaredHooks.length) declaredHooks.forEach(watch);
+    else if (!portableSchema && (!paths.length || !paths.every(isValidCodexHooksFile))) watch("hooks/hooks.json");
+  }
   if (portableSchema) {
     // agy validates the declared format even when its session feature flag would select the legacy one. Packdeck cannot
     // see that flag, so follow the validator rather than combining files that do not load together.
@@ -1309,11 +1444,6 @@ function inspectPluginParts(
   } else if (acceptedAntigravity) {
     readDefaultMcp("mcp_config.json", antigravityJson);
   } else if (agent === "codex" && manifest) {
-    const hooks = manifest.hooks;
-    const paths = Array.isArray(hooks) ? hooks : [hooks];
-    const declaredHooks = paths.every((item) => typeof item === "string") ? paths.filter(isDotRelativeMcpPath) : [];
-    if (declaredHooks.length) declaredHooks.forEach(watch);
-    else if (!paths.length || !paths.every(isRecord)) watch("hooks/hooks.json");
     // An invalid legacy declaration falls back to .mcp.json; a valid path overrides it even if the file is missing.
     const declared = manifest.mcpServers;
     if (isRecord(declared) || (typeof declared === "string" && isDotRelativeMcpPath(declared))) readDeclaredMcp(declared);
@@ -1332,9 +1462,12 @@ function inspectPluginParts(
       watch("hooks/hooks.json");
       watch(".lsp.json");
     }
-    const hooks = manifest?.hooks;
-    for (const entry of Array.isArray(hooks) ? hooks : [hooks]) {
-      if (typeof entry === "string" && isDotRelativeMcpPath(entry)) watch(entry);
+    if (relativePath === ".claude-plugin/plugin.json" && status === "checked" && manifest) {
+      for (const field of [manifest.hooks, manifest.lspServers]) {
+        for (const entry of Array.isArray(field) ? field : [field]) {
+          if (typeof entry === "string" && isDotRelativeMcpPath(entry)) watch(entry);
+        }
+      }
     }
     // A root plugin.json can supply display metadata, but Claude only loads declarations from its own manifest.
     if (relativePath !== "plugin.json") {

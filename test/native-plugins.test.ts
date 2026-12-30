@@ -1868,30 +1868,46 @@ test("bounded check: unusable plugin config files warn only when the plugin's ag
     name: string;
     setup: (plugin: string, id: string) => void;
     watched: readonly ConfigFile[];
+    baseWarnings?: readonly string[];
   };
   const layoutsByAgent: Record<"claude" | "codex" | "grok" | "antigravity", LayoutSpec[]> = {
     claude: [
       { name: "no-manifest", setup: () => {}, watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"] },
       { name: "plain", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n }), watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"] },
+      { name: "root-plugin-only", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n, mcpServers: "./codex-mcp.json", hooks: "./hooks.json", lspServers: "./mcp_config.json" }), watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"] },
+      { name: "root-plugin-malformed", setup: (p) => writeText(path.join(p, "plugin.json"), "{ bad"), watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"], baseWarnings: ["Invalid JSON in plugin.json"] },
+      { name: "malformed-manifest", setup: (p) => writeText(path.join(p, ".claude-plugin", "plugin.json"), "{ bad"), watched: [], baseWarnings: ["Invalid JSON in .claude-plugin/plugin.json"] },
       { name: "explicit-codex-mcp", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, mcpServers: "./codex-mcp.json" }), watched: [".mcp.json", "codex-mcp.json", "hooks/hooks.json", ".lsp.json"] },
       { name: "explicit-mcp-config-mixed", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, mcpServers: ["./mcp_config.json", { inline: { command: "node" } }] }), watched: [".mcp.json", "mcp_config.json", "hooks/hooks.json", ".lsp.json"] },
       { name: "explicit-root-hooks", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, hooks: "./hooks.json" }), watched: [".mcp.json", "hooks/hooks.json", "hooks.json", ".lsp.json"] },
       { name: "explicit-hooks-mixed", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, hooks: ["./hooks.json", { hooks: {} }] }), watched: [".mcp.json", "hooks/hooks.json", "hooks.json", ".lsp.json"] },
+      { name: "explicit-lsp-mcp-config", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, lspServers: "./mcp_config.json" }), watched: [".mcp.json", "mcp_config.json", "hooks/hooks.json", ".lsp.json"] },
+      { name: "explicit-lsp-mixed-codex-mcp", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, lspServers: ["./codex-mcp.json", { rust: { command: "rust-analyzer" } }] }), watched: [".mcp.json", "codex-mcp.json", "hooks/hooks.json", ".lsp.json"] },
       { name: "no-dotslash-mcp", setup: (p, n) => writeJson(path.join(p, ".claude-plugin", "plugin.json"), { name: n, mcpServers: "codex-mcp.json" }), watched: [".mcp.json", "hooks/hooks.json", ".lsp.json"] },
     ],
     codex: [
       { name: "no-manifest", setup: () => {}, watched: [] },
       { name: "legacy-plain", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n }), watched: [".mcp.json", "hooks/hooks.json"] },
+      { name: "legacy-rejected-version", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, version: 5 }), watched: [] },
       { name: "legacy-codex-mcp", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./codex-mcp.json" }), watched: ["codex-mcp.json", "hooks/hooks.json"] },
       { name: "legacy-mcp-config", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./mcp_config.json" }), watched: ["mcp_config.json", "hooks/hooks.json"] },
       { name: "legacy-inline-mcp", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: { inline: { command: "node" } } }), watched: ["hooks/hooks.json"] },
       { name: "legacy-root-hooks", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: "./hooks.json" }), watched: [".mcp.json", "hooks.json"] },
       { name: "legacy-hooks-array", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: ["./hooks.json"] }), watched: [".mcp.json", "hooks.json"] },
-      { name: "legacy-inline-hooks", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: { PreToolUse: [] } }), watched: [".mcp.json"] },
+      { name: "legacy-inline-hooks-valid", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: { hooks: { PreToolUse: [] } } }), watched: [".mcp.json"] },
+      { name: "legacy-inline-hooks-invalid", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: { PreToolUse: [] } }), watched: [".mcp.json", "hooks/hooks.json"] },
+      { name: "legacy-inline-hooks-list-valid", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: [{ description: "ok", hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo ok" }] }] } }] }), watched: [".mcp.json"] },
+      { name: "legacy-inline-hooks-list-invalid", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: [{ hooks: { PreToolUse: [{ hooks: [{ type: "command" }] }] } }] }), watched: [".mcp.json", "hooks/hooks.json"] },
       { name: "legacy-no-dotslash", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "codex-mcp.json", hooks: "hooks.json" }), watched: [".mcp.json", "hooks/hooks.json"] },
+      { name: "legacy-double-slash", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: ".//codex-mcp.json" }), watched: [".mcp.json", "hooks/hooks.json"] },
+      { name: "legacy-backslash-hooks", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: "./hooks\\hooks.json" }), watched: process.platform === "win32" ? [".mcp.json", "hooks/hooks.json"] : [".mcp.json"] },
+      { name: "legacy-uppercase-mcp", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./CODEX-MCP.JSON" }), watched: process.platform === "win32" || process.platform === "darwin" ? ["codex-mcp.json", "hooks/hooks.json"] : ["hooks/hooks.json"] },
       { name: "legacy-dotdot-and-bad-array", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./sub/../codex-mcp.json", hooks: ["bad-no-dotslash", "./../escape"] }), watched: [".mcp.json", "hooks/hooks.json"] },
       { name: "legacy-other-hooks-array", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: ["./other-hooks.json"] }), watched: [".mcp.json"] },
       { name: "agent-plugins-1-0", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n }), watched: [] },
+      { name: "agent-plugins-1-0-openai-hooks", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n, extensions: { "com.openai": { hooks: "./hooks.json" } } }), watched: ["hooks.json"] },
+      { name: "agent-plugins-1-0-openai-hooks-array", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n, extensions: { "com.openai": { hooks: ["./hooks/hooks.json"] } } }), watched: ["hooks/hooks.json"] },
+      { name: "agent-plugins-1-0-bad-openai-ext", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n, extensions: { "com.openai": { version: 5, hooks: "./hooks.json" } } }), watched: [] },
     ],
     grok: [
       { name: "no-manifest-empty", setup: () => {}, watched: [] },
@@ -1901,6 +1917,7 @@ test("bounded check: unusable plugin config files warn only when the plugin's ag
       { name: "inline-all", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n, mcpServers: { inline: { command: "node" } }, hooks: {}, lspServers: {} }), watched: [".mcp.json"] },
       { name: "explicit-paths", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n, mcpServers: "codex-mcp.json", hooks: "hooks.json", lspServers: "other.json" }), watched: ["codex-mcp.json", "hooks.json"] },
       { name: "explicit-other-mcp-hooks", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n, mcpServers: "./other.json", hooks: "./other-hooks.json", lspServers: "./.lsp.json" }), watched: [".lsp.json"] },
+      { name: "backslash-hooks", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { name: n, hooks: "hooks\\hooks.json" }), watched: process.platform === "win32" ? [".mcp.json", "hooks/hooks.json", ".lsp.json"] : [".mcp.json", ".lsp.json"] },
     ],
     antigravity: [
       { name: "no-manifest", setup: () => {}, watched: [] },
@@ -1953,7 +1970,7 @@ test("bounded check: unusable plugin config files warn only when the plugin's ag
           const shouldWarn = Boolean(reason) && layout.watched.includes(file);
           cases.push({
             id: `${agent}:${pluginId}`,
-            warnings: shouldWarn ? [`Could not read ${file} (${reason})`] : [],
+            warnings: [...(layout.baseWarnings ?? []), ...(shouldWarn ? [`Could not read ${file} (${reason})`] : [])],
             label: `${agent}:${layout.name}:${file}:${state}`,
           });
         });
@@ -2017,8 +2034,17 @@ test("multiple unusable configs warn independently, preserve readable parts, and
     writeJson(path.join(claudeDir, ".claude-plugin", "plugin.json"), manifest);
   }
 
+  const badSkillsPlugin = path.join(homes.claude, "skills", "bad-manifest");
+  writeText(path.join(badSkillsPlugin, ".claude-plugin", "plugin.json"), "{ bad");
+  fs.mkdirSync(path.join(badSkillsPlugin, ".mcp.json"), { recursive: true });
+  const expectedNotDirReason = process.platform === "win32"
+    ? "target not found, ENOENT"
+    : "part of the target path is not a folder, ENOTDIR";
+
   const report = scanNativePlugins(homes, homes.packdeck);
   assert.equal(JSON.stringify(report).includes(SECRET), false);
+  const badSkills = report.plugins.find((p) => p.id === "claude:bad-manifest@skills-dir")!;
+  assert.deepEqual(badSkills.warnings, ["Invalid JSON in skills/bad-manifest/.claude-plugin/plugin.json"]);
   const allBad = report.plugins.find((p) => p.id === "claude:all-bad@tools")!;
   assert.deepEqual(allBad.parts.skills, ["summarize"]);
   assert.deepEqual(
@@ -2029,7 +2055,7 @@ test("multiple unusable configs warn independently, preserve readable parts, and
       "Could not read codex-mcp.json (not a regular file)",
       "Could not read hooks.json (not a regular file)",
       "Could not read hooks/hooks.json (not a regular file)",
-      ...(linksReady ? ["Could not read mcp_config.json (part of the target path is not a folder, ENOTDIR)"] : []),
+      ...(linksReady ? [`Could not read mcp_config.json (${expectedNotDirReason})`] : []),
     ].sort(),
   );
   if (linksReady) {
