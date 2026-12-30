@@ -711,13 +711,14 @@ test("Loadout view Antigravity tab excludes undelivered profile parts and shows 
   write(path.join(copyDir, "mcp_config.json"), {
     mcpServers: {
       notes: { url: "https://notes.example.test/PRIVATE", headers: { Authorization: "PRIVATE" } },
-      cli: { command: "node --token INLINE_PRIVATE" },
+      cli: { command: "node credentials/INLINE_PRIVATE" },
+      flag: { command: "--token=tenant/FLAG_PRIVATE" },
     },
   });
   write(configPath, { plugins: { "pd-work": { enabled: true } } });
 
   reload();
-  await waitForDom(doc, "Installed copy renders 5 active rows", () => entries().length === 5);
+  await waitForDom(doc, "Installed copy renders 6 active rows", () => entries().length === 6);
   assert.deepEqual(
     entries().map((row) => [row.getAttribute("data-testid"), row.getAttribute("data-resolution")]),
     [
@@ -725,18 +726,20 @@ test("Loadout view Antigravity tab excludes undelivered profile parts and shows 
       ["loadout-entry:skill:audit", "active"],
       ["loadout-entry:agent:scribe", "active"],
       ["loadout-entry:mcp:cli", "active"],
+      ["loadout-entry:mcp:flag", "active"],
       ["loadout-entry:mcp:notes", "active"],
     ],
   );
   assert.ok(!doc.body.textContent!.includes("PRIVATE"));
   assert.ok(!doc.body.textContent!.includes("INLINE_PRIVATE"));
+  assert.ok(!doc.body.textContent!.includes("FLAG_PRIVATE"));
   assert.match(impact(), /0 items/);
   assert.match(impact(), /No net change/);
 
   write(configPath, { plugins: { "pd-work": { enabled: false } } });
   reload();
   await waitForDom(doc, "Disabled copy updates rows to disabled", () =>
-    entries().length === 5 && entries().every((row) => row.getAttribute("data-resolution") === "disabled"),
+    entries().length === 6 && entries().every((row) => row.getAttribute("data-resolution") === "disabled"),
   );
   assert.equal(doc.querySelector('[data-testid="loadout-agent-tokens"]')?.textContent, "~0 tok");
   const loadedBtn = [...doc.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Loaded (0)")!;
@@ -749,6 +752,6 @@ test("Loadout view Antigravity tab excludes undelivered profile parts and shows 
   assert.ok(custody);
   saveState(packdeckHome, { ...loadState(packdeckHome), antigravityCopies: { [key]: custody } });
   reload();
-  await waitForDom(doc, "Recorded copy previews -5 items", () => impact().includes("-5 items"));
-  assert.match(impact(), /-5 removed/);
+  await waitForDom(doc, "Recorded copy previews -6 items", () => impact().includes("-6 items"));
+  assert.match(impact(), /-6 removed/);
 });

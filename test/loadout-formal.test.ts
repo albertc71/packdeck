@@ -2405,7 +2405,7 @@ test("bounded check: Antigravity Loadout excludes undelivered profile parts and 
     label: string;
     setup: () => { recorded: boolean; useLinked?: boolean };
     enabledCopy: boolean;
-    unknown?: true;
+    warningIncludes?: string;
     recordedValid: boolean;
     copyParts: Array<{
       name: string;
@@ -2484,7 +2484,7 @@ test("bounded check: Antigravity Loadout excludes undelivered profile parts and 
       label: "independent-off",
       setup: () => {
         writeStandardCopy();
-        write(configPath, { plugins: { "pd-work": false } });
+        write(configPath, { plugins: { "pd-work": { enabled: false } } });
         fs.rmSync(skillsConfigPath, { force: true });
         return { recorded: false };
       },
@@ -2533,17 +2533,17 @@ test("bounded check: Antigravity Loadout excludes undelivered profile parts and 
       copyParts: stdParts({ archiveModified: true }),
     },
     {
-      label: "unknown-setting",
+      label: "invalid-setting-refuses-map",
       setup: () => {
         writeStandardCopy();
-        write(configPath, { plugins: { "pd-work": { enabled: "false" } } });
+        write(configPath, { plugins: { "pd-work": { enabled: false }, "other-bad": false } });
         fs.rmSync(skillsConfigPath, { force: true });
-        return { recorded: false };
+        return { recorded: true };
       },
-      enabledCopy: false,
-      unknown: true,
+      enabledCopy: true,
+      warningIncludes: "other-bad",
       recordedValid: false,
-      copyParts: [],
+      copyParts: stdParts(),
     },
     {
       label: "partial-disabled",
@@ -2614,8 +2614,8 @@ test("bounded check: Antigravity Loadout excludes undelivered profile parts and 
         const serialized = JSON.stringify(report) + formatLoadoutText(report);
         for (const secret of SECRETS) assert.ok(!serialized.includes(secret), `${where}: leaked ${secret}`);
 
-        if (tc.unknown) {
-          assert.ok(report.warnings.some((w) => w.path === configPath && w.message.includes("pd-work")), where);
+        if (tc.warningIncludes) {
+          assert.ok(report.warnings.some((w) => w.path === configPath && w.message.includes(tc.warningIncludes!)), where);
         }
 
         const agy = report.agents.find((a) => a.harness === "antigravity")!;
@@ -2670,7 +2670,7 @@ test("bounded check: Antigravity Loadout excludes undelivered profile parts and 
         const grok = report.agents.find((a) => a.harness === "grok")!;
         assert.equal(claude.entries.filter((e) => e.scope === "profile" && e.activeOnSession).length, on ? 4 : 0, `${where}: claude`);
         assert.equal(codex.entries.filter((e) => e.scope === "profile" && e.activeOnSession).length, on ? 3 : 0, `${where}: codex`);
-        assert.equal(grok.entries.filter((e) => e.scope === "profile" && e.activeOnSession).length, on ? 2 : 0, `${where}: grok`);
+        assert.equal(grok.entries.filter((e) => e.scope === "profile" && e.activeOnSession).length, on ? 3 : 0, `${where}: grok`);
         checked++;
       }
     }
@@ -2792,48 +2792,129 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
   write(path.join(workspaceDir, ".mcp.json"), {
     mcpServers: {
       wsInline: { command: "node --token WS_INLINE_SECRET" },
+      wsPathArg: { command: "node credentials/WS_PATH_SECRET" },
       wsFlag: { command: "--secret=WS_FLAG_SECRET" },
+      wsFlagPath: { command: "--token=tenant/WS_FLAG_PATH_SECRET" },
     },
   });
-  write(path.join(copyDir, "plugin.json"), { name: "pd-work", $schema: `${schema}plugin.schema.json` });
+
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work" });
   write(path.join(copyDir, "mcp_config.json"), {
     mcpServers: {
       inlineCmd: { command: "node --token COPY_INLINE_SECRET" },
-      posCmd: { command: "/usr/bin/my-tool POS_ARG_SECRET" },
-      flagOnly: { command: "--token=FLAG_ONLY_SECRET" },
+      interpPathArg: { command: "node credentials/INTERP_PATH_SECRET" },
+      flagPathArg: { command: "/usr/bin/my-tool --token=tenant/FLAG_PATH_SECRET" },
+      ambigPathArg: { command: "/usr/bin/my-tool credentials/AMBIG_PATH_SECRET" },
+      ambigPosArg: { command: "/usr/bin/my-tool POS_ARG_SECRET" },
+      ambigSpaces: { command: "C:\\Program Files\\nodejs\\node.exe" },
+      quotedSpaces: { command: "\"C:\\Program Files\\nodejs\\node.exe\" credentials/QUOTED_SECRET" },
+      flagOnly: { command: "--token=tenant/FLAG_ONLY_SECRET" },
+      envCmd: { type: "stdio", command: "API_KEY=ENV_INLINE_SECRET /usr/bin/node server.js" },
       emptyObj: {},
       sseOnly: { type: "sse", url: "https://sse.example.test/events" },
       badUrl: { url: "ftp://files.example.test/share" },
-      fallbackName: {},
-      sseBlocked: { type: "sse", url: "https://sse2.example.test/events" },
+    },
+  });
+  write(path.join(copyDir, "mcp.json"), {
+    $schema: `${schema}mcp.schema.json`,
+    mcpServers: { portableIgnored: { type: "http", url: "https://portable.example.test/mcp" } },
+  });
+  const legacyMcpReport = computeLoadout(linkedHomes, homes.packdeck, { workspaceDir });
+  const legacyDump = JSON.stringify(legacyMcpReport) + formatLoadoutText(legacyMcpReport);
+  for (const secret of [
+    "WS_INLINE_SECRET", "WS_PATH_SECRET", "WS_FLAG_SECRET", "WS_FLAG_PATH_SECRET",
+    "COPY_INLINE_SECRET", "INTERP_PATH_SECRET", "FLAG_PATH_SECRET", "AMBIG_PATH_SECRET",
+    "POS_ARG_SECRET", "QUOTED_SECRET", "FLAG_ONLY_SECRET", "ENV_INLINE_SECRET",
+  ]) {
+    assert.ok(!legacyDump.includes(secret), `leaked ${secret}`);
+  }
+  const legacyAgyMcp = legacyMcpReport.agents.find((a) => a.harness === "antigravity")!.entries.filter((e) => e.kind === "mcp" && e.activeOnSession);
+  assert.deepEqual(
+    legacyAgyMcp.map((e) => [e.name, e.commandSummary, e.sourceLabel]),
+    [
+      ["ambigPathArg", "command", "gemini/plugins/pd-work/mcp_config.json"],
+      ["ambigPosArg", "command", "gemini/plugins/pd-work/mcp_config.json"],
+      ["ambigSpaces", "command", "gemini/plugins/pd-work/mcp_config.json"],
+      ["envCmd", "node", "gemini/plugins/pd-work/mcp_config.json"],
+      ["flagOnly", "command", "gemini/plugins/pd-work/mcp_config.json"],
+      ["flagPathArg", "my-tool", "gemini/plugins/pd-work/mcp_config.json"],
+      ["inlineCmd", "node", "gemini/plugins/pd-work/mcp_config.json"],
+      ["interpPathArg", "node", "gemini/plugins/pd-work/mcp_config.json"],
+      ["quotedSpaces", "node.exe", "gemini/plugins/pd-work/mcp_config.json"],
+    ],
+  );
+  const claudeWs = legacyMcpReport.agents.find((a) => a.harness === "claude")!.entries.filter((e) => e.scope === "workspace" && e.kind === "mcp");
+  assert.equal(claudeWs.find((e) => e.name === "wsInline")?.commandSummary, "node");
+  assert.equal(claudeWs.find((e) => e.name === "wsPathArg")?.commandSummary, "node");
+  assert.equal(claudeWs.find((e) => e.name === "wsFlag")?.commandSummary, "command");
+  assert.equal(claudeWs.find((e) => e.name === "wsFlagPath")?.commandSummary, "command");
+
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work", $schema: `${schema}plugin.schema.json` });
+  write(path.join(copyDir, "mcp_config.json"), {
+    mcpServers: {
+      legacyOnly: { type: "http", url: "https://legacy.example.test/mcp" },
+      sharedSrv: { type: "http", url: "https://legacy-mask.example.test/mcp" },
     },
   });
   write(path.join(copyDir, "mcp.json"), {
     $schema: `${schema}mcp.schema.json`,
     mcpServers: {
-      envCmd: { type: "stdio", command: "API_KEY=ENV_INLINE_SECRET /usr/bin/node server.js" },
-      fallbackName: { type: "streamable-http", url: "https://fallback.example.test/SECRET_URL_PATH" },
-      sseBlocked: { type: "http", url: "https://http-wins.example.test/mcp" },
+      sharedSrv: { type: "streamable-http", url: "https://portable.example.test/SECRET_URL_PATH" },
       portableEmpty: {},
       portableSse: { type: "sse", url: "https://sse3.example.test/events" },
     },
   });
-  const mcpReport = computeLoadout(linkedHomes, homes.packdeck, { workspaceDir });
-  const mcpDump = JSON.stringify(mcpReport) + formatLoadoutText(mcpReport);
-  for (const secret of ["WS_INLINE_SECRET", "WS_FLAG_SECRET", "COPY_INLINE_SECRET", "POS_ARG_SECRET", "FLAG_ONLY_SECRET", "ENV_INLINE_SECRET", "SECRET_URL_PATH"]) {
-    assert.ok(!mcpDump.includes(secret), `leaked ${secret}`);
-  }
-  const agyMcp = mcpReport.agents.find((a) => a.harness === "antigravity")!.entries.filter((e) => e.kind === "mcp" && e.activeOnSession);
-  assert.deepEqual(agyMcp.map((e) => e.name).sort(), ["envCmd", "fallbackName", "flagOnly", "inlineCmd", "posCmd", "sseBlocked"]);
-  assert.equal(agyMcp.find((e) => e.name === "inlineCmd")?.commandSummary, "node");
-  assert.equal(agyMcp.find((e) => e.name === "posCmd")?.commandSummary, "my-tool");
-  assert.equal(agyMcp.find((e) => e.name === "flagOnly")?.commandSummary, "command");
-  assert.equal(agyMcp.find((e) => e.name === "envCmd")?.commandSummary, "node");
-  assert.equal(agyMcp.find((e) => e.name === "fallbackName")?.sourceLabel, "gemini/plugins/pd-work/mcp.json");
-  assert.equal(agyMcp.find((e) => e.name === "sseBlocked")?.sourceLabel, "gemini/plugins/pd-work/mcp.json");
-  const claudeWs = mcpReport.agents.find((a) => a.harness === "claude")!.entries.filter((e) => e.scope === "workspace" && e.kind === "mcp");
-  assert.equal(claudeWs.find((e) => e.name === "wsInline")?.commandSummary, "node");
-  assert.equal(claudeWs.find((e) => e.name === "wsFlag")?.commandSummary, "command");
+  const portableMcpReport = computeLoadout(linkedHomes, homes.packdeck);
+  assert.ok(!(JSON.stringify(portableMcpReport) + formatLoadoutText(portableMcpReport)).includes("SECRET_URL_PATH"));
+  const portableAgyMcp = portableMcpReport.agents.find((a) => a.harness === "antigravity")!.entries.filter((e) => e.kind === "mcp" && e.activeOnSession);
+  assert.deepEqual(portableAgyMcp.map((e) => [e.name, e.sourceLabel, e.commandSummary]), [
+    ["sharedSrv", "gemini/plugins/pd-work/mcp.json", "https://portable.example.test"],
+  ]);
+
+  fs.rmSync(path.join(copyDir, "mcp.json"), { force: true });
+  const portableMissing = computeLoadout(linkedHomes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(portableMissing.totals.loaded, 0);
+
+  write(path.join(copyDir, "mcp.json"), "{ invalid");
+  const portableMalformed = computeLoadout(linkedHomes, homes.packdeck);
+  assert.equal(portableMalformed.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(portableMalformed.warnings.some((w) => w.path === path.join(linkedGemini, "plugins", "pd-work", "mcp.json")));
+
+  write(path.join(copyDir, "mcp.json"), `/* ok */ { "$schema": "${schema}mcp.schema.json", "mcpServers": { "loosePortable": { "url": "https://p.example.test/mcp", }, }, } // closed\n`);
+  assert.deepEqual(
+    computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.entries.map((e) => e.name),
+    ["loosePortable"],
+  );
+  write(path.join(copyDir, "mcp.json"), `/* empty */ null`);
+  const portableNull = computeLoadout(homes, homes.packdeck);
+  assert.equal(portableNull.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(!portableNull.warnings.some((w) => w.path === path.join(copyDir, "mcp.json")));
+
+  write(path.join(copyDir, "mcp.json"), `\uFEFF{ "$schema": "${schema}mcp.schema.json", "mcpServers": { "bomPortable": { "url": "https://p.example.test/mcp" } } }`);
+  const portableBom = computeLoadout(homes, homes.packdeck);
+  assert.equal(portableBom.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(portableBom.warnings.some((w) => w.path === path.join(copyDir, "mcp.json")));
+
+  write(path.join(copyDir, "mcp.json"), `{ "$schema": "${schema}mcp.schema.json", "mcpServers": { "unclosedPortable": { "url": "https://p.example.test/mcp" } } } // eof`);
+  const portableUnclosed = computeLoadout(homes, homes.packdeck);
+  assert.equal(portableUnclosed.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(portableUnclosed.warnings.some((w) => w.path === path.join(copyDir, "mcp.json")));
+
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work" });
+  write(path.join(copyDir, "mcp_config.json"), `\uFEFF/* ok */ { "mcpServers": { "bomLegacy": { "url": "https://l.example.test/mcp", }, }, } // closed\n`);
+  assert.deepEqual(
+    computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.entries.map((e) => e.name),
+    ["bomLegacy"],
+  );
+  write(path.join(copyDir, "mcp_config.json"), `/* empty */ null`);
+  const legacyNull = computeLoadout(homes, homes.packdeck);
+  assert.equal(legacyNull.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(!legacyNull.warnings.some((w) => w.path === path.join(copyDir, "mcp_config.json")));
+
+  write(path.join(copyDir, "mcp_config.json"), `{ "mcpServers": { "unclosedLegacy": { "url": "https://l.example.test/mcp" } } } // eof`);
+  const legacyUnclosed = computeLoadout(homes, homes.packdeck);
+  assert.equal(legacyUnclosed.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(legacyUnclosed.warnings.some((w) => w.path === path.join(copyDir, "mcp_config.json")));
 
   fs.rmSync(copyDir, { recursive: true, force: true });
   write(path.join(copyDir, "plugin.json"), { name: "pd-work" });
@@ -2893,6 +2974,44 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
 
   write(configPath, { plugins: { "pd-work": { enabled: true } } });
   assert.equal(computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
+
+  write(configPath, { plugins: { "pd-work": { enabled: null } } });
+  const nullOnDisabledManifest = computeLoadout(homes, homes.packdeck);
+  assert.equal(nullOnDisabledManifest.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(!nullOnDisabledManifest.warnings.some((w) => w.path === configPath));
+
+  write(configPath, { plugins: { "other-bad": { enabled: "bad" }, "pd-work": { enabled: true } } });
+  const badSiblingKeepsManifestOff = computeLoadout(homes, homes.packdeck);
+  assert.equal(badSiblingKeepsManifestOff.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(badSiblingKeepsManifestOff.warnings.some((w) => w.path === configPath && w.message.includes("other-bad")));
+
+  fs.rmSync(path.join(copyDir, "Plugin.json"), { force: true });
+  write(path.join(copyDir, "plugin.json"), { name: "pd-work" });
+  write(configPath, { plugins: { "pd-work": { enabled: null } } });
+  const nullOnDefaultManifest = computeLoadout(homes, homes.packdeck);
+  assert.equal(nullOnDefaultManifest.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
+  assert.ok(!nullOnDefaultManifest.warnings.some((w) => w.path === configPath));
+
+  engine.on("Work");
+  const { key: bareKey, custody: bareCustody } = grokCustodyOf(homes.packdeck, copyDir);
+  assert.ok(bareCustody);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [bareKey]: bareCustody } });
+  write(configPath, { plugins: { "pd-work": false } });
+  const bareFalseReport = computeLoadout(homes, homes.packdeck);
+  assert.ok(bareFalseReport.warnings.some((w) => w.path === configPath && w.message.includes("pd-work")));
+  const bareFalseAgy = bareFalseReport.agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(bareFalseAgy.totals.loaded, 1);
+  assert.equal(bareFalseAgy.profileImpacts[0].deltaLoadedCount, -1);
+  engine.off("Work");
+  assert.equal(computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+
+  engine.on("Work");
+  write(configPath, { plugins: { "other-bad": false, "pd-work": { enabled: false } } });
+  const badSiblingRefusesDisable = computeLoadout(homes, homes.packdeck);
+  assert.ok(badSiblingRefusesDisable.warnings.some((w) => w.path === configPath && w.message.includes("other-bad")));
+  const badSiblingAgy = badSiblingRefusesDisable.agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(badSiblingAgy.totals.loaded, 1);
+  assert.equal(badSiblingAgy.profileImpacts[0].deltaLoadedCount, 0);
   saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: {} });
 
   fs.rmSync(pluginsDir, { recursive: true, force: true });
@@ -2989,4 +3108,122 @@ test("Antigravity copy reader anchors routes below gemini home, bounds traversal
   const budgetReport = computeLoadout(homes, homes.packdeck);
   assert.ok(budgetReport.warnings.some((w) => w.path === budgetDir && /10,000-file/.test(w.message)));
   assert.ok(!budgetReport.agents.find((a) => a.harness === "antigravity")!.entries.some((e) => e.name === "late"));
+
+  fs.rmSync(pluginsDir, { recursive: true, force: true });
+  fs.rmSync(configPath, { force: true });
+  write(path.join(budgetDir, "plugin.json"), {
+    name: "pd-budget",
+    agents: Array.from({ length: 20000 }, () => "./agents/"),
+  });
+  write(path.join(budgetDir, "agents", "single.md"), skillDoc("single", "Only once"));
+  const repeatedAgentsReport = computeLoadout(homes, homes.packdeck);
+  assert.ok(!repeatedAgentsReport.warnings.some((w) => w.path === budgetDir));
+  assert.deepEqual(
+    repeatedAgentsReport.agents.find((a) => a.harness === "antigravity")!.entries.filter((e) => e.kind === "agent").map((e) => e.name),
+    ["single"],
+  );
+
+  fs.rmSync(pluginsDir, { recursive: true, force: true });
+  const strangerDir = path.join(pluginsDir, "pd-stranger");
+  const externalMarker = path.join(root, "external-parts.json");
+  write(externalMarker, { parts: [] });
+  write(path.join(strangerDir, "plugin.json"), { name: "pd-stranger" });
+  write(path.join(strangerDir, "skills", "stranger-skill", "SKILL.md"), skillDoc("stranger-skill", "Unrelated"));
+  fs.symlinkSync(externalMarker, path.join(strangerDir, PARTS_RECORD));
+  const linkedMarkerReport = computeLoadout(homes, homes.packdeck);
+  assert.equal(linkedMarkerReport.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(linkedMarkerReport.warnings.some((w) => w.path === path.join(strangerDir, PARTS_RECORD) && /link/i.test(w.message)));
+
+  fs.rmSync(pluginsDir, { recursive: true, force: true });
+  fs.rmSync(configPath, { force: true });
+  const takeoverPackDir = path.join(root, "aaa-team");
+  write(path.join(takeoverPackDir, ".claude-plugin", "plugin.json"), { name: "aaa-team", version: "1.0.0" });
+  write(path.join(takeoverPackDir, "skills", "lead", "SKILL.md"), skillDoc("lead", "Takeover pack skill"));
+  const takeoverPack = engine.add(takeoverPackDir, []);
+  engine.createProfile("Takeover");
+  engine.addToProfile("Takeover", takeoverPack.id);
+  const nativeWinnerDir = path.join(pluginsDir, "aaa-team");
+  const laterCopyDir = path.join(pluginsDir, "pd-budget");
+  write(path.join(nativeWinnerDir, "plugin.json"), { name: "shared-takeover" });
+  write(path.join(laterCopyDir, "plugin.json"), { name: "shared-takeover" });
+  write(path.join(laterCopyDir, "skills", "revealed", "SKILL.md"), skillDoc("revealed", "Shown once takeover turns off"));
+  write(configPath, { plugins: { "aaa-team": { enabled: true }, "pd-budget": { enabled: true } } });
+  engine.on("Takeover");
+
+  const takeoverOn = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(takeoverOn.totals.loaded, 0);
+  assert.equal(takeoverOn.entries[0]?.statusDetail, "Antigravity uses an earlier copy of this plugin");
+  const takeoverOffPreview = takeoverOn.profileImpacts.find((p) => p.name === "Takeover")!;
+  assert.equal(takeoverOffPreview.deltaLoadedCount, 1);
+  assert.equal(takeoverOffPreview.addedItems, 1);
+
+  engine.off("Takeover");
+  const takeoverOff = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
+  assert.deepEqual(takeoverOff.entries.filter((e) => e.activeOnSession).map((e) => e.name), ["revealed"]);
+  const takeoverOnPreview = takeoverOff.profileImpacts.find((p) => p.name === "Takeover")!;
+  assert.equal(takeoverOnPreview.deltaLoadedCount, -1);
+  assert.equal(takeoverOnPreview.removedItems, 1);
+
+  engine.on("Takeover");
+  assert.equal(computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+
+  fs.rmSync(pluginsDir, { recursive: true, force: true });
+  fs.rmSync(configPath, { force: true });
+  const extDir = path.join(root, "ext-unreadable-dir");
+  const extAgent = path.join(root, "ext-agent.md");
+  fs.mkdirSync(extDir, { recursive: true });
+  write(extAgent, skillDoc("ext-agent", "External"));
+  write(path.join(laterCopyDir, "plugin.json"), {
+    name: "pd-budget",
+    skills: ["./skills/", "./linked-skills/"],
+    agents: ["./agents/", "./linked-agents/"],
+  });
+  write(path.join(laterCopyDir, "skills", "good-skill", "SKILL.md"), skillDoc("good-skill", "Readable skill"));
+  fs.symlinkSync(extDir, path.join(laterCopyDir, "linked-skills"), "junction");
+  write(path.join(laterCopyDir, "agents", "good-agent.md"), skillDoc("good-agent", "Readable agent"));
+  fs.symlinkSync(extAgent, path.join(laterCopyDir, "agents", "linked-agent.md"));
+  fs.symlinkSync(extDir, path.join(laterCopyDir, "linked-agents"), "junction");
+  const unreadableLinks = computeLoadout(homes, homes.packdeck);
+  assert.deepEqual(
+    unreadableLinks.agents.find((a) => a.harness === "antigravity")!.entries.filter((e) => e.activeOnSession).map((e) => e.name).sort(),
+    ["good-agent", "good-skill"],
+  );
+  assert.ok(unreadableLinks.warnings.some((w) => w.path === path.join(laterCopyDir, "linked-skills")));
+  assert.ok(unreadableLinks.warnings.some((w) => w.path === path.join(laterCopyDir, "linked-agents")));
+  assert.ok(unreadableLinks.warnings.some((w) => w.path === path.join(laterCopyDir, "agents", "linked-agent.md")));
+
+  fs.symlinkSync(extDir, path.join(laterCopyDir, ".antigravity-plugin"), "junction");
+  const unreadableManifestDir = computeLoadout(homes, homes.packdeck);
+  assert.equal(unreadableManifestDir.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(unreadableManifestDir.warnings.some((w) => w.path === path.join(laterCopyDir, ".antigravity-plugin")));
+  fs.rmSync(path.join(laterCopyDir, ".antigravity-plugin"), { force: true });
+
+  if (process.platform !== "win32" && !readsEverything) {
+    const blockedSkillDir = path.join(laterCopyDir, "skills", "blocked-skill");
+    const blockedAgentDir = path.join(laterCopyDir, "agents", "blocked-agent");
+    const blockedAgentFile = path.join(laterCopyDir, "agents", "blocked.md");
+    write(path.join(blockedSkillDir, "SKILL.md"), skillDoc("blocked-skill", "Hidden"));
+    write(path.join(blockedAgentDir, "agent.md"), skillDoc("blocked-agent", "Hidden"));
+    write(blockedAgentFile, skillDoc("blocked", "Hidden"));
+    const restores = [denyRead(blockedSkillDir), denyRead(blockedAgentDir), denyRead(blockedAgentFile)];
+    try {
+      const permReport = computeLoadout(homes, homes.packdeck);
+      assert.deepEqual(
+        permReport.agents.find((a) => a.harness === "antigravity")!.entries.filter((e) => e.activeOnSession).map((e) => e.name).sort(),
+        ["good-agent", "good-skill"],
+      );
+      assert.ok(permReport.warnings.some((w) => w.path === blockedSkillDir));
+      assert.ok(permReport.warnings.some((w) => w.path === path.join(blockedAgentDir, "agent.md")));
+      assert.ok(permReport.warnings.some((w) => w.path === blockedAgentFile));
+    } finally {
+      for (const restore of restores) restore();
+    }
+  }
+
+  fs.rmSync(pluginsDir, { recursive: true, force: true });
+  write(path.join(pluginsDir, "third-party-only", "plugin.json"), { name: "third-party-only" });
+  write(configPath, { plugins: { "third-party-only": false } });
+  const unrelatedOnly = computeLoadout(homes, homes.packdeck);
+  assert.equal(unrelatedOnly.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(!unrelatedOnly.warnings.some((w) => w.path === configPath));
 });

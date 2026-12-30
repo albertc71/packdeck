@@ -3471,9 +3471,36 @@ export function formerAntigravityCopies(
         }
         if (error || parts === "hooks") continue;
       }
+      const hasPlainPartsRecord = (marker: string): boolean => {
+        try {
+          const stat = fs.lstatSync(marker);
+          if (stat.isSymbolicLink()) {
+            pushWarningOnce(warnings, {
+              code: "unreadable-path",
+              harness: "antigravity",
+              path: marker,
+              message: `${marker} skipped because it is a symbolic link`,
+            });
+            return false;
+          }
+          return stat.isFile();
+        } catch (error) {
+          if (!isGone(error)) {
+            pushWarningOnce(warnings, {
+              code: "unreadable-path",
+              harness: "antigravity",
+              path: folder,
+              message: `${folder} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})`,
+            });
+          }
+          return false;
+        }
+      };
       const tied = known.has(normalizePath(path.join(place, slug)))
         || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings)
-        || probeAntigravityEntry(path.join(folder, PARTS_RECORD), "file", folder, warnings);
+        || (parts !== "plain"
+          ? probeAntigravityEntry(path.join(folder, PARTS_RECORD), "file", folder, warnings)
+          : hasPlainPartsRecord(path.join(folder, PARTS_RECORD)));
       if (tied) found.push({ slug, folder });
     }
     return found;

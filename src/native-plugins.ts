@@ -692,9 +692,9 @@ export function antigravityJson(text: string, allowBom = true): string {
   return /^[ \t\r\n]*null[ \t\r\n]*$/.test(json) ? "{}" : json;
 }
 
-export function parseAntigravityManifestText(text: string): Record<string, unknown> | null {
+export function parseAntigravityJsonText(text: string, allowBom = true): Record<string, unknown> | null {
   try {
-    const parsed: unknown = JSON.parse(antigravityJson(text));
+    const parsed: unknown = JSON.parse(antigravityJson(text, allowBom));
     return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
@@ -856,20 +856,43 @@ function isValidCodexHooksFile(value: unknown): boolean {
   return true;
 }
 
+export function antigravityPluginsRefusalMessage(
+  refused: readonly string[],
+  repeated?: NonNullable<ReturnType<typeof parseAntigravityConfig>>["repeated"],
+): string {
+  const ignoredParts: string[] = [];
+  if (refused.length > 0) {
+    const more = refused.length > 1 ? ` and ${refused.length - 1} more` : "";
+    ignoredParts.push(`an invalid value for "${safeString(refused[0], 100) ?? ""}"${more}`);
+  }
+  if (repeated) {
+    const labels = antigravityRepeatedKeyLabels(repeated, (id) => `"${safeString(id, 100) ?? ""}"`);
+    const more = labels.length > 1 ? ` and ${labels.length - 1} more` : "";
+    ignoredParts.push(`a repeated key (${labels[0]}${more})`);
+  }
+  return `Antigravity ignores every entry in config.json plugins because of ${ignoredParts.join(" and ")}`;
+}
+
 export function antigravityPluginState(opts: {
   pluginId: string;
   hasFolder: boolean;
   manifest: Record<string, unknown> | null;
   manifestStatus: ManifestStatus | undefined;
-  rawSetting: unknown;
+  entry: unknown;
+  ignored?: string;
   configUnread?: boolean;
   configHasJson?: boolean;
+  pluginsDirUnchecked?: boolean;
+  installationUnknown?: boolean;
   loadedNames: Set<string>;
-}): { state: NativePluginState; detail: string; warning?: string } {
-  const { pluginId, hasFolder, manifest, manifestStatus, rawSetting, configUnread, configHasJson, loadedNames } = opts;
+}): { state: NativePluginState; detail: string } {
+  const {
+    pluginId, hasFolder, manifest, manifestStatus, entry, ignored, configUnread, configHasJson,
+    pluginsDirUnchecked, installationUnknown, loadedNames,
+  } = opts;
+  const enabled = !ignored && isRecord(entry) ? entry.enabled : undefined;
   let stateKind: NativePluginState = "unknown";
-  let stateDetail = "Present in Antigravity plugins folder";
-  let warning: string | undefined;
+  let stateDetail: string;
   const fault = manifest && manifestStatus === "checked" ? antigravityManifestFault(manifest) : null;
   if (manifestStatus === "checked" && !manifest) {
     stateKind = "off";
@@ -879,27 +902,31 @@ export function antigravityPluginState(opts: {
     stateDetail = `Antigravity rejects this plugin manifest${fault ? ` (${fault})` : ""}`;
   } else if (configUnread) {
     stateDetail = configHasJson ? "Could not read config.json plugins" : "Could not read config.json";
-  } else if (rawSetting === true || (isRecord(rawSetting) && rawSetting.enabled === true)) {
-    stateKind = "on";
-    stateDetail = "Enabled in config.json plugins";
-  } else if (rawSetting === false || (isRecord(rawSetting) && rawSetting.enabled === false)) {
+  } else if (enabled === false) {
     stateKind = "off";
     stateDetail = "Disabled in config.json plugins";
-  } else if (rawSetting !== undefined && !isRecord(rawSetting)) {
-    warning = "Unrecognized value in config.json plugins";
-    stateDetail = "Unrecognized config.json plugins entry";
-  } else if (hasFolder) {
+  } else if (!hasFolder) {
+    if (installationUnknown) {
+      stateDetail = ignored ?? (pluginsDirUnchecked ? "Could not check plugins folder" : "Could not check this plugin folder");
+    } else {
+      stateKind = "off";
+      stateDetail = "No matching folder in plugins/";
+    }
+  } else if (enabled === true) {
     stateKind = "on";
-    stateDetail = "Present in plugins folder (no explicit disable in config.json)";
+    stateDetail = "Enabled in config.json plugins";
+  } else {
+    stateKind = "on";
+    stateDetail = ignored ? `On by default. ${ignored}` : "Present in plugins folder (no explicit disable in config.json)";
   }
   if (hasFolder && stateKind === "on") {
     const loadedName = typeof manifest?.name === "string" && manifest.name ? manifest.name : pluginId;
     if (manifestStatus !== "checked") {
       stateKind = "unknown";
       stateDetail = "Could not verify the plugin manifest or folder";
-    } else if (manifest?.disabled === true && !(isRecord(rawSetting) && rawSetting.enabled === true)) {
+    } else if (manifest?.disabled === true && enabled !== true) {
       stateKind = "off";
-      stateDetail = "Disabled in the plugin's own manifest";
+      stateDetail = `Disabled in the plugin's own manifest${ignored ? `. ${ignored}` : ""}`;
     } else if (loadedNames.has(loadedName)) {
       stateKind = "off";
       stateDetail = "Antigravity uses an earlier copy of this plugin";
@@ -907,7 +934,7 @@ export function antigravityPluginState(opts: {
       loadedNames.add(loadedName);
     }
   }
-  return { state: stateKind, detail: stateDetail, ...(warning ? { warning } : {}) };
+  return { state: stateKind, detail: stateDetail };
 }
 
 function inspectCodexManifest(
@@ -2426,17 +2453,7 @@ function evaluateAntigravityPlugins(
   for (const key of repeated?.fields ?? []) {
     scan.warnings.push(`Antigravity: config.json repeats "${key}". Antigravity ignores every entry in config.json plugins until it is corrected`);
   }
-  const ignoredParts: string[] = [];
-  if (refused.length > 0) {
-    const more = refused.length > 1 ? ` and ${refused.length - 1} more` : "";
-    ignoredParts.push(`an invalid value for "${safeString(refused[0], 100) ?? ""}"${more}`);
-  }
-  if (repeated) {
-    const labels = antigravityRepeatedKeyLabels(repeated, (id) => `"${safeString(id, 100) ?? ""}"`);
-    const more = labels.length > 1 ? ` and ${labels.length - 1} more` : "";
-    ignoredParts.push(`a repeated key (${labels[0]}${more})`);
-  }
-  const ignored = `Antigravity ignores every entry in config.json plugins because of ${ignoredParts.join(" and ")}`;
+  const ignored = antigravityPluginsRefusalMessage(refused, repeated);
 
   const pluginsDir = path.join(geminiHome, "plugins");
   const skippedPlugins = new Set<string>();
@@ -2454,7 +2471,6 @@ function evaluateAntigravityPlugins(
     const installationUnknown = pluginsDirUnchecked || skippedPlugins.has(pluginId);
     const entry = Object.hasOwn(configPlugins, pluginId) ? configPlugins[pluginId] : undefined;
     const entryIgnored = hasIgnored && (entry !== undefined || mapRepeated);
-    const enabled = !entryIgnored && isRecord(entry) ? entry.enabled : undefined;
     let manifest: Record<string, unknown> | null = null;
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
@@ -2475,49 +2491,19 @@ function evaluateAntigravityPlugins(
       warnings.push('Repeated "enabled" key in config.json plugins. Antigravity ignores every entry there until it is corrected');
     }
 
-    let stateKind: NativePluginState = "unknown";
-    let stateDetail: string;
-    const fault = manifest && manifestStatus === "checked" ? antigravityManifestFault(manifest) : null;
-    if (manifestStatus === "checked" && !manifest) {
-      stateKind = "off";
-      stateDetail = "No Antigravity plugin manifest in this folder";
-    } else if (manifestStatus === "rejected" || fault) {
-      stateKind = "off";
-      stateDetail = `Antigravity rejects this plugin manifest${fault ? ` (${fault})` : ""}`;
-    } else if (configUnread) {
-      stateDetail = configJson ? "Could not read config.json plugins" : "Could not read config.json";
-    } else if (enabled === false) {
-      stateKind = "off";
-      stateDetail = "Disabled in config.json plugins";
-    } else if (!folder) {
-      if (installationUnknown) {
-        stateDetail = entryIgnored ? ignored : pluginsDirUnchecked ? "Could not check plugins folder" : "Could not check this plugin folder";
-      } else {
-        stateKind = "off";
-        stateDetail = "No matching folder in plugins/";
-      }
-    } else if (enabled === true) {
-      stateKind = "on";
-      stateDetail = "Enabled in config.json plugins";
-    } else {
-      stateKind = "on";
-      stateDetail = entryIgnored ? `On by default. ${ignored}` : "Present in plugins folder (no explicit disable in config.json)";
-    }
-    if (folder && stateKind === "on") {
-      const loadedName = typeof manifest?.name === "string" && manifest.name ? manifest.name : pluginId;
-      if (manifestStatus !== "checked") {
-        stateKind = "unknown";
-        stateDetail = "Could not verify the plugin manifest or folder";
-      } else if (manifest?.disabled === true && enabled !== true) {
-        stateKind = "off";
-        stateDetail = `Disabled in the plugin's own manifest${entryIgnored ? `. ${ignored}` : ""}`;
-      } else if (loadedNames.has(loadedName)) {
-        stateKind = "off";
-        stateDetail = "Antigravity uses an earlier copy of this plugin";
-      } else {
-        loadedNames.add(loadedName);
-      }
-    }
+    const { state: stateKind, detail: stateDetail } = antigravityPluginState({
+      pluginId,
+      hasFolder: Boolean(folder),
+      manifest,
+      manifestStatus,
+      entry,
+      ignored: entryIgnored ? ignored : undefined,
+      configUnread,
+      configHasJson: Boolean(configJson),
+      pluginsDirUnchecked,
+      installationUnknown,
+      loadedNames,
+    });
 
     evaluated.push({
       pluginId,
