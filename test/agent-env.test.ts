@@ -152,6 +152,15 @@ test("stripAgentEnv removes every agent, Packdeck folder/skill, and OS override 
   assert.deepEqual(Object.keys(fileOnlyEnv(scratch)).sort(), ["HOME", "PACKDECK_REGISTER_CLI", "PATH", "SystemRoot", "USERPROFILE"]);
 });
 
+// Intent: default-timeout tests must not pick up a user's harness timeout overrides from the launch environment.
+test("stripAgentEnv leaves hook budgets for each test to supply", () => {
+  assert.deepEqual(stripAgentEnv({
+    CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "7000",
+    grok_session_end_hooks_timeout_ms: "3500",
+    PACKDECK_TEST_CONCURRENCY: "2",
+  }), { PACKDECK_TEST_CONCURRENCY: "2" });
+});
+
 test("demo-library createDemoHome drops inherited agent and OS overrides and disables grokSystem", (t) => {
   const root = scratchFolder(t, "packdeck-demo-env-");
   const canary = path.join(root, "canary");
