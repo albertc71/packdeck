@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import {
+  activeCopies,
+  profileOmissions,
+  publishedPluginReader,
+  refreshUndoPlugins,
+  savedPluginPublished,
+  savedPluginUnsafe,
+} from "../src/apply.ts";
+import { openEngine } from "../src/engine.ts";
+import { defaultHomes } from "../src/paths.ts";
+import { COMMANDS_RECORD } from "../src/plugin-parts.ts";
+import { loadProfiles } from "../src/store.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+const commandText = "---\ndescription: Draft release notes\n---\nSummarize changes since the last release.\n";
+const homesToTry = ["plain", "linked home", "linked parent"] as const;
+
+function setup(t: TestContext, shape: typeof homesToTry[number]) {
+  const root = scratchFolder(t, "packdeck-publication-");
+  const homes = defaultHomes(root);
+  const target = shape === "plain" ? homes.packdeck : path.join(root, "packdeck-data");
+  fs.mkdirSync(target);
+  if (shape === "linked home") fs.symlinkSync(target, homes.packdeck, "junction");
+  if (shape === "linked parent") {
+    const parent = path.join(root, "linked");
+    fs.symlinkSync(root, parent, "junction");
+    homes.packdeck = path.join(parent, path.basename(target));
+  }
+  for (const folder of [homes.claude, homes.codex]) fs.mkdirSync(folder);
+  const settings = [path.join(homes.claude, "settings.json"), path.join(homes.codex, "config.toml")];
+  const original = ['{"model":"fixture"}\n', 'model = "fixture"\n'];
+  settings.forEach((file, i) => fs.writeFileSync(file, original[i]));
+  const pack = path.join(root, "notes");
+  fs.mkdirSync(path.join(pack, "commands"), { recursive: true });
+  fs.mkdirSync(path.join(pack, ".claude-plugin"));
+  fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), '{"name":"notes"}');
+  fs.writeFileSync(path.join(pack, "commands", "draft-notes.md"), commandText);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const { id } = engine.add(pack);
+  engine.createProfile("Notes");
+  engine.addToProfile("Notes", id);
+  const report = engine.on("Notes");
+  assert.deepEqual(
+    report.effects.filter((line) => /could not keep its record|reached through a link/.test(line)),
+    [],
+    `${shape}:\n${report.effects.join("\n")}`,
+  );
+  const folder = path.join(target, "generated", "marketplace", "plugins", "pd-notes");
+  const record = path.join(target, "generated", "published", "pd-notes.json");
+  const command = path.join(folder, "commands", "draft-notes.md");
+  assert.equal(fs.readFileSync(command, "utf8"), commandText, shape);
+  assert.ok(fs.lstatSync(record).isFile(), shape);
+  return { root, homes, target, engine, folder, record, command, settings, original, packId: id };
+}
+
+for (const shape of homesToTry) test(`the publishing record under a ${shape} governs command reporting and Restore`, (t) => {
+  const { root, engine, folder, record, command, settings, original } = setup(t, shape);
+  const library = () => engine.commands().find((item) => item.sourceKind === "library")!;
+  const loadout = () => engine.loadout().agents.flatMap(({ harness, entries }) => entries
+    .filter((entry) => entry.scope === "profile" && entry.kind === "command" && entry.activeOnSession)
+    .map(() => harness)).sort();
+  const active = (agents: string[]) => {
+    assert.deepEqual(library().activeHarnesses ?? [], agents);
+    assert.deepEqual(engine.readCommand(library().id).command.activeHarnesses ?? [], agents);
+    assert.deepEqual(loadout(), agents);
+  };
+  active(["claude", "codex"]);
+
+  fs.writeFileSync(command, `${commandText}\nEdited.\n`);
+  active(["codex"]);
+  fs.writeFileSync(command, commandText);
+  active(["claude", "codex"]);
+
+  const commandDir = path.dirname(command);
+  const moved = path.join(root, "moved");
+  fs.renameSync(commandDir, moved);
+  fs.symlinkSync(moved, commandDir, "junction");
+  active(["codex"]);
+  fs.unlinkSync(commandDir);
+  fs.renameSync(moved, commandDir);
+  active(["claude", "codex"]);
+
+  const recordDir = path.dirname(record);
+  fs.renameSync(recordDir, moved);
+  fs.symlinkSync(moved, recordDir, "junction");
+  active([]);
+  const keptRecord = fs.readFileSync(record);
+  const refused = engine.restore().join("\n");
+  assert.match(refused, /did not finish rewriting its generated plugins pd-notes/);
+  assert.equal(fs.readFileSync(command, "utf8"), commandText);
+  assert.deepEqual(fs.readFileSync(record), keptRecord);
+  fs.unlinkSync(recordDir);
+  fs.renameSync(moved, recordDir);
+  assert.deepEqual(settings.map((file) => fs.readFileSync(file, "utf8")), original);
+
+  engine.deleteProfile("Notes");
+  const restored = engine.restore();
+  assert.ok(restored.some((line) => /Packdeck removed .*pd-notes/.test(line)), restored.join("\n"));
+  assert.deepEqual(
+    restored.filter((line) => /reached through a link/.test(line)),
+    [],
+    restored.join("\n"),
+  );
+  assert.equal(fs.existsSync(folder), false);
+  assert.equal(fs.existsSync(record), false);
+});
+
+test("a publication reader refuses a different destination of the Packdeck home link", (t) => {
+  const { root, homes, target } = setup(t, "linked home");
+  const read = publishedPluginReader(homes.packdeck, "pd-notes");
+  assert.ok(read(COMMANDS_RECORD)?.byteLength);
+  fs.unlinkSync(homes.packdeck);
+  const moved = path.join(root, "relocated");
+  fs.renameSync(target, moved);
+  fs.symlinkSync(moved, homes.packdeck, "junction");
+  assert.throws(() => read(COMMANDS_RECORD), /is reached through a link or could not be checked/);
+  assert.ok(publishedPluginReader(homes.packdeck, "pd-notes")(COMMANDS_RECORD)?.byteLength);
+});
+
+test("saved plugin checks and undo refresh work through a linked Packdeck home and still refuse links below it", (t) => {
+  const { root, homes, target, folder } = setup(t, "linked home");
+  const saved = path.join(homes.packdeck, "generated");
+  const savedFolder = path.join(saved, "marketplace", "plugins", "pd-notes");
+
+  assert.equal(savedPluginPublished(homes.packdeck, saved, "pd-notes", savedFolder), true);
+  assert.equal(savedPluginUnsafe(homes.packdeck, saved, "pd-notes", savedFolder), false);
+  assert.equal(savedPluginPublished(homes.packdeck, saved, "pd-notes", path.join(root, "outside")), false);
+  assert.deepEqual(refreshUndoPlugins(homes.packdeck, homes.packdeck, true, new Map(), homes), []);
+
+  const moved = path.join(root, "moved-plugin");
+  fs.renameSync(folder, moved);
+  fs.symlinkSync(moved, folder, "junction");
+  assert.equal(savedPluginPublished(homes.packdeck, saved, "pd-notes", savedFolder), false);
+  const left = refreshUndoPlugins(homes.packdeck, homes.packdeck, true, new Map(), homes);
+  assert.ok(left.some((line) => line.includes("Packdeck left") && line.includes("pd-notes")), left.join("\n"));
+
+  const dangling = path.join(root, "dangling-home");
+  fs.symlinkSync(path.join(root, "missing"), dangling, "junction");
+  const danglingSaved = path.join(dangling, "generated");
+  const danglingFolder = path.join(danglingSaved, "marketplace", "plugins", "pd-notes");
+  assert.throws(() => publishedPluginReader(dangling, "pd-notes"), /is reached through a link or could not be checked/);
+  assert.equal(savedPluginPublished(dangling, danglingSaved, "pd-notes", danglingFolder), false);
+  assert.equal(savedPluginUnsafe(dangling, danglingSaved, "pd-notes", danglingFolder), true);
+  assert.equal(profileOmissions(dangling, loadProfiles(homes.packdeck)[0], new Set(["claude"])).length, 0);
+  assert.ok(refreshUndoPlugins(dangling, dangling, true, new Map(), homes)[0]?.includes("Packdeck left"));
+});
+
+test("profileOmissions and unreadable switches read the record under a linked Packdeck home", (t) => {
+  const root = scratchFolder(t, "packdeck-linked-omissions-");
+  const homes = defaultHomes(root);
+  const target = path.join(root, "packdeck-data");
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, homes.packdeck, "junction");
+  for (const folder of [homes.claude, homes.codex]) fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), '{"model":"fixture"}\n');
+  fs.writeFileSync(path.join(homes.codex, "config.toml"), 'model = "fixture"\n');
+  const pack = path.join(root, "dup");
+  const skillDir = path.join(pack, "skills", "broken");
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: broken\ndescription: Broken\n---\nBody.\n");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const { id } = engine.add(pack);
+  fs.writeFileSync(path.join(target, "library", id, "files", "skills", "broken", "SKILL.md"), "---\nname: broken\ndescription: [unclosed\n");
+  engine.createProfile("Dup");
+  engine.addToProfile("Dup", id);
+  engine.on("Dup");
+
+  const profile = loadProfiles(homes.packdeck).find((item) => item.name === "Dup")!;
+  const omissions = profileOmissions(homes.packdeck, profile, new Set(["claude", "codex"]));
+  assert.equal(omissions.length, 1);
+  assert.equal(omissions[0].name, "broken");
+  assert.equal(omissions[0].reason, "front-matter");
+
+  // With switches.json damaged, activeCopies consults withoutSwitches, which reads the recorded publication.
+  fs.writeFileSync(path.join(target, "switches.json"), "{");
+  const items = activeCopies(homes.packdeck, homes, [], new Map(), [profile]);
+  assert.deepEqual(items, [], JSON.stringify(items));
+
+  const recordDir = path.join(target, "generated", "published");
+  const moved = path.join(root, "moved-published");
+  fs.renameSync(recordDir, moved);
+  fs.symlinkSync(moved, recordDir, "junction");
+  assert.deepEqual(profileOmissions(homes.packdeck, profile, new Set(["claude", "codex"])), []);
+  const unverified = activeCopies(homes.packdeck, homes, [], new Map(), [profile]);
+  assert.ok(unverified.some((item) => item.unverified), JSON.stringify(unverified));
+});

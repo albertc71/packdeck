@@ -15,7 +15,7 @@ After writing the settings, Packdeck reads each agent's own records from disk an
 
 Anything missing or different runs the install, and so does an unreadable `agent-installs.json`. So the next switch of any kind repeats an install that failed, and the first switch after an Undo that put settings back installs every profile's plugin again. Several changes applied as one set are decided once, after the last of them.
 
-When the Packdeck home is reached through a link, Packdeck keeps no record of the plugin files it wrote, so it cannot compare them and every switch runs the installs.
+When the Packdeck home is a link or sits under one, Packdeck resolves that folder when it keeps and checks the publishing record, while still refusing links below it. If the home link cannot be resolved, moves during a write, or the record cannot be checked, Packdeck keeps no record of the plugin files it wrote, so it cannot compare them and every switch runs the installs.
 
 Two of Claude Code's own files need mending by hand when they are not valid JSON. With such an `installed_plugins.json` the switch stops with an error that names the file. With such a `known_marketplaces.json` Claude Code refuses the commands, so every switch sends them again and reports that they failed until the file is mended or removed.
 
