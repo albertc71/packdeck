@@ -11,7 +11,7 @@ import test from "node:test";
 import { saveApprovals, type Approval } from "../src/approvals.ts";
 import { writtenHookIdentity } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
-import { readHookHome } from "../src/hook-home.ts";
+import { readHookHome, type HomeReading } from "../src/hook-home.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { packParts, targetEntry, type ExecPart, type Target } from "../src/plugin-parts.ts";
 import type { PackRecord } from "../src/types.ts";
@@ -136,8 +136,9 @@ test("bounded check: a settings hook with backslashes and quotes is a plugin's h
   assert.equal(all.length, 1_365 + 1_555 - 341 + 259);
   const texts = [...all, String.raw`"\$a"`, String.raw`"\$HOME/a"`, 'a"\\`\\\\"'].filter((text) => !/(?<!\\)(?:\\\\)*\\$/.test(text));
   const given = wordsFromSh(texts, home);
-  const reader = readHookHome(homes).everywhere;
-  const compared = (hook: { target: string; argv?: string[] }) => writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, ...hook }, root, { home: reader }).sha256;
+  const reader = readHookHome(homes), sourceFile = path.join(homes.claude, "settings.json");
+  const compared = (hook: { target: string; argv?: string[] }, home: HomeReading = null) =>
+    writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, ...hook }, root, { home }).sha256;
   for (const program of [script, "/bin/echo"]) {
     // The lines a plugin holds for every list of words sh gives here, as packdeck dedupe reads them and as the Hooks list does.
     const inPlugin = new Map<string, string[]>();
@@ -146,7 +147,8 @@ test("bounded check: a settings hook with backslashes and quotes is a plugin's h
       for (const hook of [{ target: `${"entry" in written && written.entry.command}` }, { target: "", argv: [program, ...words] }]) inPlugin.set(compared(hook), words);
     }
     for (const [index, text] of texts.entries()) {
-      const words = given[index], same = inPlugin.get(compared({ target: `${program} ${text}` }));
+      const words = given[index], target = `${program} ${text}`;
+      const same = inPlugin.get(compared({ target }, reader({ command: target, sourceFile }).everywhere));
       if (!words) continue;
       // Packdeck leaves a line that starts an installed program unread when it holds a line end.
       if (same || program === script || !text.includes("\n")) assert.deepEqual(same, words, `${path.basename(program)} ${JSON.stringify(text)}`);
@@ -183,11 +185,14 @@ test("bounded check: hooks that differ in the quotes round a pattern are one hoo
     "out=a:~root", "a;b", "a&&b", "a|b", "a>b", "a<b", "(a)", "a #b", "$HOME", "${HOME}a", 'a"$HOME"', "$'HOME'", '"$NONE"', '"$(a)"', '"`a`"',
   ];
   const texts = [...all, ...plain, ...read], inEmpty = wordsFromSh(texts, homes.userHome, empty), inFull = wordsFromSh(texts, homes.userHome, full);
-  const reader = readHookHome(homes).everywhere;
+  const reader = readHookHome(homes), sourceFile = path.join(homes.claude, "settings.json");
   const quoted = (words: string[]) => words.map((word) => `'${word.replaceAll("'", `'"'"'`)}'`).join(" ");
   // The last is a plugin's own script, started with the program its first line names, as the Hooks list compares it.
   for (const [program, options] of [[script, {}], ['"$CHECKS/check.sh"', {}], [`/bin/sh "${script}"`, { within: root, anyLauncher: true }]] as const) {
-    const compared = (text: string) => writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, target: `${program} ${text}` }, root, { home: reader, ...options });
+    const compared = (text: string) => {
+      const target = `${program} ${text}`;
+      return writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, target }, root, { home: reader({ command: target, sourceFile }).everywhere, ...options });
+    };
     const first = new Map<string, number>();
     for (const [index, text] of texts.entries()) {
       const words = inEmpty[index], { sha256, asWritten = sha256 } = compared(text);
@@ -208,8 +213,11 @@ test("a settings hook that Git Bash starts is told apart by the quotes round a p
   const root = scratchFolder(t, "packdeck-git-bash-"), home = path.join(root, "home"), script = path.join(home, "check.sh");
   write(script, "#!/bin/sh\n");
   const homes = { ...defaultHomes(home), windowsEnv: { PATH: path.join(root, "Git", "cmd"), USERPROFILE: home } };
-  const same = (shell: string | undefined, one: string, other: string) => new Set([one, other].map((words) =>
-    writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, target: `sh "${script}" ${words}` }, root, { home: readHookHome(homes, () => true).claude(shell) }).sha256)).size === 1;
+  const reader = readHookHome(homes, () => true), sourceFile = path.join(homes.claude, "settings.json");
+  const same = (shell: string | undefined, one: string, other: string) => new Set([one, other].map((words) => {
+    const target = `sh "${script}" ${words}`;
+    return writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, target }, root, { home: reader({ command: target, sourceFile, shell }).claude }).sha256;
+  })).size === 1;
   for (const [one, other, inBash] of [
     ["'*.ts'", "*.ts", false], ["'*.ts'", '"*.ts"', true], ["'~lee/a'", "~lee/a", false], ["'{}'", "{}", true],
     // bash puts a folder in place of a ~ after name= and after a : later in that word, and nowhere else inside a word.

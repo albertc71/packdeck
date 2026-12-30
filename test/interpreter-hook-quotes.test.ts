@@ -90,7 +90,11 @@ test("bounded check: every interpreter command rejected by sh for an unclosed qu
   const script = path.join(home, "check.mjs");
   write(script, SCRIPT);
   const scriptBytes = fs.readFileSync(script);
-  const hookHome = readHookHome(homes).everywhere;
+  const read = readHookHome(homes), sourceFile = path.join(homes.claude, "settings.json");
+  const identityOf = (target: string, anyLauncher = false) => writtenHookIdentity(
+    { event: "PreToolUse", matcher: "Bash", hookType: "command", target, argv: null }, home,
+    { anyLauncher, home: read({ command: target, sourceFile }).everywhere },
+  );
 
   const chars = ["'", '"', "\\", "a", " "];
   const suffixes = [""];
@@ -149,8 +153,8 @@ test("bounded check: every interpreter command rejected by sh for an unclosed qu
   for (let i = 0; i < commands.length; i += 1) {
     const command = commands[i];
     const suffix = suffixes[i];
-    const emitId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: command, argv: null }, home, { home: hookHome });
-    const listId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: command, argv: null }, home, { anyLauncher: true, home: hookHome });
+    const emitId = identityOf(command);
+    const listId = identityOf(command, true);
     if (syntaxCodes[i] !== 0) {
       rejectedBySh += 1;
       for (const pack of emitPack) assert.equal(sameContent(emitId, pack), false, `emission matched unclosed command ${JSON.stringify(command)}`);
@@ -228,14 +232,14 @@ test("bounded check: every interpreter command rejected by sh for an unclosed qu
   for (let i = 0; i < unclosedCases.length; i += 1) {
     assert.notEqual(extraCodes[i], 0, `expected sh -nc to reject ${JSON.stringify(unclosedCases[i])}`);
     const cmd = unclosedCases[i];
-    const emitId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: cmd, argv: null }, home, { home: hookHome });
-    const listId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: cmd, argv: null }, home, { anyLauncher: true, home: hookHome });
+    const emitId = identityOf(cmd);
+    const listId = identityOf(cmd, true);
     for (const pack of emitControls) assert.equal(sameContent(emitId, pack), false, `emission matched ${JSON.stringify(cmd)}`);
     for (const pack of listControls) assert.equal(sameContent(listId, pack), false, `list matched ${JSON.stringify(cmd)}`);
   }
   // Two different broken quote forms must not collide with each other either.
-  const dqId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: `node ~/plain.mjs "hi`, argv: null }, home, { home: hookHome });
-  const sqId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: `node ~/plain.mjs 'hi`, argv: null }, home, { home: hookHome });
+  const dqId = identityOf(`node ~/plain.mjs "hi`);
+  const sqId = identityOf(`node ~/plain.mjs 'hi`);
   assert.equal(sameContent(dqId, sqId), false, "different unclosed quote forms must not share a digest");
 
   // Valid closed-quote controls with ~ and $HOME still match, including single-quoted trailing backslash.
@@ -244,7 +248,7 @@ test("bounded check: every interpreter command rejected by sh for an unclosed qu
     [`node "$HOME/plain.mjs" 'hi'`, packFor(["hi"], false)],
     [`node ~/plain.mjs 'hi\\'`, packFor(["hi\\"], false)],
   ] as const) {
-    const emitId = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: cmd, argv: null }, home, { home: hookHome });
+    const emitId = identityOf(cmd);
     assert.equal(sameContent(emitId, expected), true, `valid control ${JSON.stringify(cmd)} must still match`);
   }
 
@@ -255,8 +259,8 @@ test("bounded check: every interpreter command rejected by sh for an unclosed qu
     assert.equal(spawnSync("/bin/sh", ["-nc", cmd], { env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8" }).status, 0, `expected sh -nc to accept ${JSON.stringify(cmd)}`);
   }
   for (const anyLauncher of [false, true]) {
-    const left = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: tildeComment, argv: null }, home, { anyLauncher, home: hookHome });
-    const right = writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", target: fullComment, argv: null }, home, { anyLauncher, home: hookHome });
+    const left = identityOf(tildeComment, anyLauncher);
+    const right = identityOf(fullComment, anyLauncher);
     assert.equal(sameContent(left, right), true, `comment apostrophe spellings must still match (anyLauncher=${anyLauncher})`);
   }
 });
