@@ -342,7 +342,7 @@ const switchSet = ({ engine }: Pick<ReturnType<typeof daily>, "engine">, name: s
 const enabledInGrok = (home: string) => tomlStringArrayItems(fs.readFileSync(path.join(home, ".grok/config.toml"), "utf8"), "plugins", "enabled").map((item) => item.value);
 const custody = (home: string) => (JSON.parse(fs.readFileSync(path.join(home, ".packdeck/state.json"), "utf8")) as { grokPlugins?: Record<string, unknown> }).grokPlugins?.[path.join(home, GROK)];
 const NOT_PACKDECKS = /did not publish|no longer exactly|is not one Packdeck published|is not a plain folder Packdeck made/;
-const leftClosed = (place: string, retry: "switch" | "run Restore") => `Packdeck could not open ${place} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, ${retry} again.`;
+const leftClosed = (place: string, retry: "switch" | "run Restore", slug = "pd-daily") => `Packdeck could not open ${place} (EACCES), so it left ${slug} in Grok Build terminal as it is. Once you can open it, ${retry} again.`;
 const unchecked = (place: string) => `Packdeck could not check ${place}, since it cannot open it; it may still hold hooks or tool servers`;
 const ADVICE = /remove that copy|reinstall the plugin/;
 // The folders of a plugin whose files the check for hooks and tool servers opens by name, so it needs no listing of them.
@@ -615,4 +615,94 @@ test("with its one profile off and no pack hook allowed, packdeck hooks names a 
   says(ABOVE_CODEX[0], "", "Codex runs no plugin of a profile that is off");
   write(".gemini/config/config.json", JSON.stringify({ plugins: { "pd-daily": { enabled: false } } }));
   for (const folder of [ABOVE_ANTIGRAVITY, ANTIGRAVITY]) says(folder, "", "Antigravity has the plugin off");
+});
+
+// Intent: a report that with ~/.grok/plugins itself closed, turning a profile off and All off said that Grok Build has a plugin
+// there which Packdeck did not publish, for a profile that was never on. Bounded check of one rule on the real engine: whatever
+// lies in that folder, a direct switch that leaves no profile on names the closed folder once and nothing in it, Restore and its
+// list name it for each plugin whose setting is left, and Packdeck's record, Grok's settings and the folder stay as they were.
+// Tried with and without Packdeck's own plugin, a person's plugin under a profile's name and a plugin only Claude Code lists.
+test("with Grok Build's plugins folder closed, a profile off, All off and Restore say Packdeck could not open it, whatever lies in it, and finish once it opens", { skip }, (t) => {
+  const folder = ".grok/plugins";
+  const person = `${folder}/pd-release`;
+  for (const own of [true, false]) for (const persons of [true, false]) for (const listed of [true, false]) {
+    const world = daily(t, own, release);
+    const { home, engine, at } = world;
+    if (listed) {
+      const settings = JSON.parse(fs.readFileSync(at(".claude/settings.json"), "utf8")) as Record<string, unknown>;
+      fs.writeFileSync(at(".claude/settings.json"), JSON.stringify({ ...settings, enabledPlugins: { "pd-retired@packdeck": true } }));
+      if (own) engine.on("Daily");
+      else engine.off("Daily");
+    }
+    if (persons) {
+      fs.mkdirSync(at(person));
+      fs.writeFileSync(at(`${person}/mine.txt`), "mine");
+    }
+    const lists = () => {
+      const config = fs.readFileSync(at(".grok/config.toml"), "utf8");
+      return ["enabled", "disabled"].map((key) => tomlStringArrayItems(config, "plugins", key).map((item) => item.value));
+    };
+    const skill = (enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "deploy-checks", enabled });
+    const steps: Record<string, () => { effects: string[] }> = {
+      "the profile off": () => engine.off("Daily"),
+      "a profile that was never on off": () => engine.off("Release"),
+      "a skill off": () => skill(false),
+      "a skill on": () => skill(true),
+      "All off": () => engine.allProfilesOff(),
+    };
+    const restore = {
+      "Restore's list": () => ({ effects: [...new Set(engine.restorePlan().changes.flatMap(({ reason }) => reason ?? []))] }),
+      Restore: () => ({ effects: engine.restore() }),
+    };
+    const found = () => ({ files: tree(at(folder)), custody: custody(home), lists: lists() });
+    const before = found();
+    assert.equal(before.custody !== undefined, own);
+    assert.equal(before.lists.flat().includes("pd-retired"), listed);
+    const once = `Packdeck could not open ${at(folder)} (EACCES), so it left Grok Build terminal's plugins and their settings as they are. Once you can open it, switch again.`;
+    for (const asked of [steps, restore]) for (const deny of [denyRead, denyEntry]) for (const [name, step] of Object.entries(asked)) {
+      const label = `${name}, ${deny.name}, own ${own}, a person's ${persons}, listed ${listed}`;
+      closed([at(folder)], () => {
+        const { effects } = step();
+        const said = effects.filter((line) => line.includes("could not open") || NOT_PACKDECKS.test(line) || /permission denied/.test(line));
+        assert.deepEqual(said.sort(), name in restore ? ["pd-daily", ...(listed ? ["pd-retired"] : [])].map((slug) => leftClosed(at(folder), "run Restore", slug)) : [once], label);
+      }, deny);
+      assert.deepEqual(found(), before, label);
+    }
+    const { effects } = engine.allProfilesOff();
+    assert.equal(effects.some((line) => line.includes(at(person)) && NOT_PACKDECKS.test(line)), persons, "with the folder open Packdeck names a person's plugin again");
+    engine.restore();
+    assert.deepEqual([...tree(at(folder)).keys()], persons ? ["pd-release", "pd-release/mine.txt"] : [], "only a person's plugin is left");
+    assert.ok(!fs.existsSync(at(".grok/config.toml")), "Restore takes back the settings file Packdeck made");
+  }
+});
+
+// Intent: the same report, of being sent to look for a plugin nobody made. With no profile Packdeck looks for none there, so a
+// line about the folder would send the person to it for nothing.
+test("with no profile, a skill switch beside Grok Build's closed plugins folder says nothing about it", { skip }, (t) => {
+  const { home, engine, snapshot } = agentFolders(t);
+  const plugins = path.join(home, ".grok/plugins");
+  fs.mkdirSync(plugins);
+  snapshot();
+  closed([plugins], () => {
+    const { effects } = engine.toggleInstalledSkill({ packId: "installed:codex", relativePath: "deploy-checks", enabled: false });
+    assert.deepEqual(effects.filter((line) => line.includes(plugins)), []);
+  });
+});
+
+// The look before a switch cannot see a folder that closes while the switch runs. A profile that is on has to be written there,
+// so the switch must still stop, as it does when the folder was closed before.
+test("Grok Build's plugins folder that closes while a profile is switched on stops the switch, and nothing changes", { skip }, (t) => {
+  let onWrite = () => {};
+  const { home, engine, at, snapshot } = daily(t, false, release, { beforeWrite: () => onWrite() });
+  const state = () => ({ agents: tree(home, ".packdeck"), on: snapshot().profiles.map((profile) => [profile.name, profile.on]) });
+  const before = state();
+  let reopen: (() => void) | undefined;
+  onWrite = () => { reopen ??= denyRead(at(".grok/plugins")); };
+  try {
+    assert.throws(() => engine.on("Release"), { message: cannotCheck(at(".grok/plugins"), "Grok Build terminal") });
+    assert.ok(reopen, "it closed during the switch");
+  } finally {
+    reopen?.();
+  }
+  assert.deepEqual(state(), before);
 });

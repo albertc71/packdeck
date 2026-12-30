@@ -5218,11 +5218,11 @@ function closedPart(copy: string, file: string): ClosedFolder | undefined {
 
 // The part of a folder Packdeck published for Grok Build that cannot be opened, so that a message can name it. Only the
 // words depend on this, since a folder that cannot be read whole never passes sameCustody. A folder seen to be another one
-// than Packdeck recorded is not Packdeck's, closed or not; with the plugins folder closed, nothing tells which one it is.
+// than Packdeck recorded is not Packdeck's, closed or not; with the plugins folder closed, nothing tells which one it is, or
+// that one is there at all.
 function unopenedGrokCopy(dest: string, recorded: Custody | undefined): ClosedFolder | undefined {
-  if (!recorded) return undefined;
   try {
-    if (antigravityIdentity(fs.lstatSync(dest, { bigint: true })) !== recorded.identity) return undefined;
+    if (antigravityIdentity(fs.lstatSync(dest, { bigint: true })) !== recorded?.identity) return undefined;
   } catch { /* unopenedIn names what keeps it from being looked at. */ }
   return unopenedIn(dest);
 }
@@ -5619,6 +5619,13 @@ function syncGrokPlugins(
   // Read before this switch moves anything, so a copy it sets aside below is not taken for one an earlier switch left.
   const recordedBefore = Object.keys(state.grokPlugins ?? {}).filter((recorded) => path.dirname(recorded) === folder);
   const recordedSlugs = recordedBefore.map((recorded) => path.basename(recorded));
+
+  // Nothing tells which plugins lie in a closed folder, so it is named once instead of each name looked for there. A profile
+  // that is on has to be written there, which stops the switch in publishGrokPlugin.
+  const closed = outermostClosed(folder);
+  if (closed && slugs.size + recordedSlugs.length + claudePdSlugs.size > 0 && !profiles.some((profile) => profile.on)) {
+    return { enabled: new Map(), notices: [`${couldNotOpen(closed)}, so it left ${GROK_NAME}'s plugins and their settings as they are. Once you can open it, switch again.`] };
+  }
 
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
