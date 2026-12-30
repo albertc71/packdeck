@@ -6,9 +6,11 @@ import test from "node:test";
 import { loadApprovals } from "../src/approvals.ts";
 import { scanRootItems } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
-import { loadStashedHooks } from "../src/hooks.ts";
+import { loadStashedHooks, stashInlineHook } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { quarantineEntity } from "../src/quarantine.ts";
+import { loadEntityQuarantine } from "../src/store.ts";
 import { parseTomlHooks, readTomlTableBooleans } from "../src/toml-edit.ts";
 import type { Homes } from "../src/types.ts";
 import { installStandIns } from "./agent-env.ts";
@@ -117,7 +119,7 @@ function createLibraryHookPack(root: string, name = "hook-pack"): string {
   return dir;
 }
 
-test("scans hooks across all supported harnesses, shared roots, policies, and library packs", () => {
+test("scans hooks across supported harnesses, policies and library packs, but not loose shared hooks", () => {
   const { root, homes, cleanup } = makeTempEnv();
   try {
     // 1. Claude settings.json + settings.local.json
@@ -216,11 +218,12 @@ test("scans hooks across all supported harnesses, shared roots, policies, and li
       JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Shell", hooks: [{ type: "command", command: "echo cursor-hook" }] }] } }, null, 2),
     );
 
-    // 10. Shared ~/.agents/hooks.json
     fs.writeFileSync(
       path.join(homes.agents!, "hooks.json"),
       JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "echo shared-agent-hook" }] }] } }, null, 2),
     );
+    fs.mkdirSync(path.join(homes.agents!, "hooks"));
+    fs.writeFileSync(path.join(homes.agents!, "hooks", "guard.sh"), "#!/bin/sh\nexit 0\n");
 
     const engine = openTestEngine(homes);
     const packDir = createLibraryHookPack(root);
@@ -240,10 +243,10 @@ test("scans hooks across all supported harnesses, shared roots, policies, and li
       "kimi-code",
       "opencode",
       "cursor",
-      "agents",
     ]) {
       assert.ok(roots.has(expected), `expected hooks from rootId=${expected}, got ${[...roots].join(", ")}`);
     }
+    assert.ok(!roots.has("agents"));
     assert.ok(hooks.some((h) => h.sourceKind === "library" && h.approvalStatus === "needs-yes"));
     assert.ok(hooks.some((h) => h.sourceKind === "policy" && h.enforced === true));
     assert.ok(hooks.some((h) => h.rootId === "pi" && h.kind === "extension" && h.name === "guard.ts"));
@@ -739,9 +742,8 @@ test("multi-harness hooks retain all harnesses when stashed or quarantined and d
     ].join("\n");
     fs.writeFileSync(kimiFile, kimiOriginal);
 
-    // Shared ~/.agents/hooks standalone script
-    fs.mkdirSync(path.join(homes.agents!, "hooks"), { recursive: true });
-    const sharedScript = path.join(homes.agents!, "hooks", "shared-guard.sh");
+    fs.mkdirSync(path.join(homes.cursor!, "hooks"), { recursive: true });
+    const sharedScript = path.join(homes.cursor!, "hooks", "shared-guard.sh");
     fs.writeFileSync(sharedScript, "#!/bin/sh\necho shared\n");
 
     const engine = openTestEngine(homes);
@@ -778,13 +780,83 @@ test("multi-harness hooks retain all harnesses when stashed or quarantined and d
 
     // Shared quarantined script retains multiple harnesses across filters and restore reloads
     const sharedHook = engine.hooks().find((h) => h.sourceFile === sharedScript)!;
-    assert.ok(sharedHook.harnesses.includes("codex") && sharedHook.harnesses.includes("claude"));
+    assert.deepEqual(sharedHook.harnesses, ["cursor", "grok"]);
     engine.toggleHook(sharedHook.id, false);
-    const quarantinedForCodex = engine.hooks({ harness: "codex" }).find((h) => h.id === sharedHook.id);
-    assert.equal(quarantinedForCodex?.quarantined, true);
+    const quarantinedForGrok = engine.hooks({ harness: "grok" }).find((h) => h.id === sharedHook.id);
+    assert.equal(quarantinedForGrok?.quarantined, true);
     const notices = engine.restore(true);
-    assert.equal(fs.existsSync(sharedScript), true);
-    assert.ok(notices.some((line) => /Codex/i.test(line)));
+    assert.equal(fs.readFileSync(sharedScript, "utf8"), "#!/bin/sh\necho shared\n");
+    assert.ok(notices.includes("Grok Build terminal: start a new session"));
+    assert.ok(notices.includes("Grok Build desktop: start a new session"));
+  } finally {
+    cleanup();
+  }
+});
+
+test("restoring legacy shared hooks reports restored files, not active switches or saved backups", () => {
+  const { homes, cleanup } = makeTempEnv();
+  try {
+    const engine = openTestEngine(homes);
+    const settings = path.join(homes.claude, "settings.json");
+    const json = path.join(homes.agents!, "hooks.json");
+    const privateText = "private-hook-text";
+    const control = "\u001b";
+    const bidi = "\u202e";
+    const scriptName = `guard${bidi}.sh`;
+    const script = path.join(homes.agents!, "hooks", scriptName);
+    const content = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: `echo ${privateText}${control}[31m` }] }] } }, null, 2) + "\n";
+    const scriptContent = "#!/bin/sh\nexit 0\n";
+    const inlineId = "agents:json:Stop:0:0";
+    const scriptId = `agents:file:hooks/${scriptName}`;
+    const label = (text: string) => JSON.stringify(text).replaceAll(bidi, "\\u202e");
+    const allowRoots = entityAllowRoots(homes);
+    fs.mkdirSync(path.dirname(script), { recursive: true });
+    fs.writeFileSync(settings, content);
+    const hook = engine.hooks({ harness: "claude" }).find(({ sourceFile }) => sourceFile === settings)!;
+    fs.rmSync(settings);
+
+    for (const route of ["single", "panel batch", "named batch"]) {
+      fs.writeFileSync(json, content);
+      fs.writeFileSync(script, scriptContent);
+      stashInlineHook(homes.packdeck, { ...hook, id: inlineId, rootId: "agents", sourceFile: json }, allowRoots);
+      quarantineEntity(homes.packdeck, {
+        entityKind: "hook", id: scriptId, rootId: "agents", packId: "installed:agents",
+        relativePath: `hooks/${scriptName}`, name: scriptName, targetPath: script, harness: "claude", harnesses: ["claude", "grok"],
+      }, allowRoots);
+      const ids = [inlineId, scriptId];
+      const previousCount = engine.switchReceipts().receipts.length;
+      const results = route === "single" ? ids.map((id) => engine.toggleHook(id, true))
+        : route === "panel batch" ? [engine.toggleHooksMany(ids.map((id) => ({ id, enabled: true })))]
+        : [engine.switchNamedHooks(ids, true)];
+      for (const result of results) {
+        assert.equal(result.changed, true, route);
+        assert.ok(result.effects.every((line) => !line.startsWith("Claude Code:") && !line.startsWith("Grok Build terminal:")), route);
+        if ("hook" in result) {
+          assert.deepEqual([result.hook.stashed, result.hook.quarantined, result.hook.harnesses, result.hook.states], [undefined, undefined, [], []], route);
+        } else {
+          assert.ok(result.hooks.every(({ id }) => !ids.includes(id)), route);
+        }
+      }
+      const notices = results.flatMap((result) => result.notices);
+      const { receipts } = engine.switchReceipts();
+      assert.equal(receipts.length, previousCount + results.length, `fresh receipts: ${route}`);
+      const fresh = receipts.slice(0, results.length);
+      const summaries = fresh.flatMap(({ summary }) => summary);
+      for (const line of [...notices, ...summaries, ...fresh.map(({ action }) => action)]) {
+        assert.ok(![privateText, control, bidi].some((text) => line.includes(text)), `private or invisible text in ${route}`);
+      }
+      for (const [id, file] of [[inlineId, json], [scriptId, script]]) {
+        const notice = notices.find((line) => line.startsWith(`Restored hook ${label(id)} to ${label(file)}.`));
+        assert.ok(notice, route);
+        assert.ok(summaries.includes(notice), route);
+      }
+      for (const { recovery } of fresh) assert.match(recovery, /restored shared hook is no longer listed/i, route);
+      assert.equal(fs.readFileSync(json, "utf8"), content, route);
+      assert.equal(fs.readFileSync(script, "utf8"), scriptContent, route);
+      assert.deepEqual(loadStashedHooks(homes.packdeck), [], route);
+      assert.deepEqual(loadEntityQuarantine(homes.packdeck), [], route);
+      assert.ok(engine.hooks().every(({ id }) => !ids.includes(id)), route);
+    }
   } finally {
     cleanup();
   }

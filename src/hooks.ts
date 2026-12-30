@@ -47,7 +47,7 @@ import {
 } from "./dedupe.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-state.ts";
-import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
+import { isOpenFolder } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
@@ -55,7 +55,7 @@ import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedPr
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
 import { parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -2639,7 +2639,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   // Grok policy files during scanHooks.
   const grokLeftOut = forReaders && isLeftOut(homes.grok);
   const grokExists = grokLeftOut || isOpenFolder(homes.grok);
-  // The live watcher needs neither the plugins nor who reads the shared folder.
+  // The live watcher doesn't need plugin records.
   const wantsReaders = Array.isArray(records) || records.readBy !== undefined;
 
   const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && allowManagedOnly === false
@@ -2875,33 +2875,6 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
-  // agy 1.6.4 takes ~/.agents/hooks.json only as a project's own file, where the home folder is the workspace, one added with
-  // --add-dir or the root of its git repository, and never reads ~/.agents/hooks. Packdeck lists no project's hooks, so
-  // neither counts for Antigravity.
-  const sharedHarnesses = wantsReaders ? sharedFolderAgents(homes).filter((id) => id !== "antigravity") : [];
-  scanStandardJsonHookFile(path.join(resolved.agents, "hooks.json"), {
-    rootId: "agents",
-    packId: "installed:agents",
-    harnesses: sharedHarnesses,
-    storage: "inline-json",
-    state,
-    relativeBase: resolved.agents,
-    seenIds,
-    reservedIds,
-    records,
-  });
-  scanStandaloneHookDirectory(path.join(resolved.agents, "hooks"), {
-    rootId: "agents",
-    packId: "installed:agents",
-    harnesses: sharedHarnesses,
-    relativeBase: resolved.agents,
-    state,
-    seenIds,
-    reservedIds,
-    records,
-    unopened,
-  });
-
   if (unopened) {
     // Neither folder lists a hook here. The first usually holds the scripts that Claude Code's settings start, which are
     // only opened by name, and the duplicate check lists the second.
@@ -2935,6 +2908,10 @@ export function toggleHook(...args: Parameters<typeof switchHook>): HookToggleRe
 
 // A pack's hook is switched by its yes, which writes the profiles itself.
 const ownHookSwitched = ({ changed, hook }: HookToggleResult) => changed && hook.sourceKind !== "library";
+
+const legacySharedRestore = (hook: HookRecord, enabled: boolean) => enabled && hook.rootId === "agents" && (hook.stashed || hook.quarantined);
+const sharedRestoreNotice = ({ id, sourceFile }: HookRecord) =>
+  `Restored hook ${visible(JSON.stringify(id))} to ${visible(JSON.stringify(sourceFile))}. It is not listed as an active hook.`;
 
 function withProfiles(home: string, options: ApplyOptions, effects: string[]): Pick<HookToggleResult, "effects" | "commands"> {
   const after = applyAfterHookSwitch(home, options);
@@ -3100,8 +3077,17 @@ function switchHook(
     }
   }
 
-  const refreshed = scanHooks(options.homes, home).find((item) => item.id === id) ?? hook;
-  return { hook: refreshed, changed, effects, notices };
+  const refreshed = scanHooks(options.homes, home).find((item) => item.id === id);
+  if (!refreshed && changed && legacySharedRestore(hook, enabled)) {
+    const { stashed, quarantined, ...restored } = hook;
+    return {
+      hook: { ...restored, harnesses: [], states: [] },
+      changed,
+      effects: [],
+      notices: [sharedRestoreNotice(hook)],
+    };
+  }
+  return { hook: refreshed ?? hook, changed, effects, notices };
 }
 
 export function toggleHooksMany(
@@ -3288,7 +3274,8 @@ export function switchNamedHooks(
   const stash = [...inline].map(([place, { text, hooks }]) => stashSwitchOf(home, place, text, hooks, enabled, refuse, options.homes));
   if (reasons.length) throw new PackdeckError(nothingSwitched(reasons));
 
-  const effects = new Set(moved.flatMap((hook) => hook.harnesses.map(harnessReloadLine)).filter((line) => line !== null));
+  const restored = moved.filter((hook) => legacySharedRestore(hook, enabled));
+  const effects = new Set(moved.filter((hook) => !legacySharedRestore(hook, enabled)).flatMap((hook) => hook.harnesses.map(harnessReloadLine)).filter((line) => line !== null));
   const kept = approvals.filter((approval) => !withdrawn.has(approval.id));
   // The agents' own settings go last, since their own write undoes itself.
   runAllOrNone([
@@ -3313,7 +3300,7 @@ export function switchNamedHooks(
   return {
     hooks: scanHooks(options.homes, home).map(publicHookRecord),
     changed: own || withdrawn.size > 0,
-    notices: [],
+    notices: restored.map(sharedRestoreNotice),
     ...(own ? withProfiles(home, options, [...effects]) : { effects: [...effects] }),
   };
 }

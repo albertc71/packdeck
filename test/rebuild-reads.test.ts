@@ -60,7 +60,7 @@ const HOMES: Record<string, string> = {
 const HOOKS_JSON: Array<[home: string, file: string]> = [
   ["PACKDECK_CLAUDE_HOME", "settings.json"], ["PACKDECK_CLAUDE_HOME", "settings.local.json"], ["PACKDECK_CODEX_HOME", "hooks.json"],
   ["PACKDECK_GEMINI_HOME", "hooks.json"], ["PACKDECK_COPILOT_HOME", "hooks.json"], ["PACKDECK_CURSOR_HOME", "hooks.json"],
-  ["PACKDECK_AGENTS_HOME", "hooks.json"], ["PACKDECK_OPENCODE_HOME", "opencode.json"], ["PACKDECK_GROK_HOME", "hooks/guard.json"],
+  ["PACKDECK_OPENCODE_HOME", "opencode.json"], ["PACKDECK_GROK_HOME", "hooks/guard.json"],
 ];
 const HOOKS_TOML: Array<[home: string, file: string]> = [
   ["PACKDECK_GROK_HOME", "config.toml"], ["PACKDECK_GROK_HOME", "managed_config.toml"], ["PACKDECK_GROK_HOME", "requirements.toml"],
@@ -81,7 +81,9 @@ function putHooks(home: string, homeOf: (name: string) => string) {
   };
   // In one file only: each also makes the watcher follow a folder called ~ or $HOME beside the settings.
   for (const script of ["checks/tilde.mjs", "my scripts/variable.mjs", "it's mine/written.mjs"]) put(path.join(home, script), "process.exit(0);\n");
-  const homeNamed = ["node ~/checks/tilde.mjs", 'node "$HOME/my scripts/variable.mjs" --strict', "~/own-tools/node --check", `node '${path.join(home, "it's mine", "written.mjs").replaceAll("'", "'\\''")}'`]
+  const sharedScript = path.join(homeOf("PACKDECK_AGENTS_HOME"), "hooks", "called-by-settings.mjs");
+  put(sharedScript, "process.exit(0);\n");
+  const homeNamed = ["node ~/checks/tilde.mjs", 'node "$HOME/my scripts/variable.mjs" --strict', "~/own-tools/node --check", `node '${path.join(home, "it's mine", "written.mjs").replaceAll("'", "'\\''")}'`, `node "${sharedScript}"`]
     .map((command) => ({ type: "command", command }));
   for (const [at, file] of HOOKS_JSON) {
     const folder = homeOf(at);
@@ -239,6 +241,9 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
     let list!: RebuildReads;
     const setup = traced(() => { list = readsForWatchEnv(env); });
     assert.deepEqual(list.scripts.filter((script) => setup.opened.has(script)), [], "finding the scripts reads none of them; the refresh does");
+    const shared = env.PACKDECK_AGENTS_HOME ?? path.join(home, ".agents");
+    assert.ok(!list.files.includes(path.join(shared, "hooks.json")) && !list.folders.includes(path.join(shared, "hooks")), layout);
+    assert.equal(list.scripts.includes(path.join(shared, "hooks", "called-by-settings.mjs")), options.settings, layout);
 
     const refreshed = (list: RebuildReads, label: string) => {
       const trace = traced(() => { for (const name of REFRESH) requests[name]({} as never); requests["packdeck.doctor"]({ folders: false }); });

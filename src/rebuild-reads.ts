@@ -59,7 +59,7 @@ export function rebuildReads(
     ...inHome(at.kimiCode, "config.toml"),
     ...inHome(at.opencode, "AGENTS.md", "opencode.json", "opencode.jsonc"),
     ...inHome(at.cursor, "hooks.json", "mcp.json"),
-    ...inHome(at.agents, "AGENTS.md", "hooks.json"),
+    ...inHome(at.agents, "AGENTS.md"),
     // Grok Build also checks the original user settings before Claude import, even with a relocated Claude home.
     path.join(at.userHome, ".claude", "settings.json"),
     ...(crew ? inHome(path.join(at.userHome, ".claude"), path.join("plugins", "installed_plugins.json")) : []),
@@ -69,7 +69,7 @@ export function rebuildReads(
     path.join(homes.packdeck, "drafts"),
     path.join(homes.packdeck, "staged-sets"),
     ...homes.skillRoots.map((root) => root.path),
-    ...[at.codex, at.grok, at.copilot, at.kimi, at.kimiCode, at.cursor, at.agents, at.opencode].map((home) => path.join(home, "hooks")),
+    ...[at.codex, at.grok, at.copilot, at.kimi, at.kimiCode, at.cursor, at.opencode].map((home) => path.join(home, "hooks")),
     ...[at.claude, at.codex, at.gemini, at.grok, at.pi, at.copilot, at.kimi, at.kimiCode, at.cursor, at.agents, at.opencode].map((home) => path.join(home, "agents")),
     path.join(at.opencode, "agent"),
     path.join(at.grok, "personas"),
