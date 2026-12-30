@@ -243,9 +243,10 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   if (!current) {
     options.confirmStaging?.();
     const preparedPub = options.stage && prepareSettingsPublication(options.stage, file);
-    options.confirm?.();
+    const confirm = () => options.confirm?.(preparedPub ? { stat: preparedPub.stat } : undefined);
+    confirm();
     if (source === undefined) removeTree(file, true);
-    else if (preparedPub) publishFile(preparedPub.publish, options.settingsAccess ? () => options.confirm?.({ stat: preparedPub.stat }) : undefined);
+    else if (preparedPub) publishFile(preparedPub.publish, options.settingsAccess ? confirm : undefined);
     else publishFile(() => fs.renameSync(source, file), options.settingsAccess ? () => options.confirm?.({}) : undefined);
     return;
   }
@@ -296,7 +297,8 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   const backupChanged = () => `the recovery copy for ${file} changed while Packdeck prepared it: ${stagedBackup ? settingsStagePath(stagedBackup.stage) : backup}`;
   if (old !== ABSENT && !parked) {
     if (settingsAccess) {
-      // Lock private access on an empty recovery copy before writing bytes, then apply and verify the original access rules.
+      // Lock private access on an empty recovery copy; Windows verifies saved access rules before writing bytes,
+      // and POSIX restores them afterward.
       const before = fs.readFileSync(file);
       stagedBackup = createSettingsStage(file, backup, before, "fd", file, settingsAccess, preparePluginSettingsCopy);
       try {
@@ -379,6 +381,13 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     assertStagedSettings(stagedBackup, backupChanged(), backupStat);
     if (writeDigest(settingsStagingPath(stagedBackup.stage)) !== old) throw new ChangedOutside(backupChanged());
   };
+  const confirmDetached = () => {
+    checkWriteRoute(file);
+    if (preparedPub) checkWriteRoute(preparedPub.source);
+    options.confirm?.(preparedPub ? { stat: preparedPub.stat } : undefined);
+    verifyBackup();
+    if (writeDigest(file) !== old || node(file) !== oldNode || sourceChanged()) throw checkChanged();
+  };
   try {
     if (options.stage) {
       checkWriteRoute(file);
@@ -387,18 +396,10 @@ export function replacePluginPath(file: string, source?: string, options: { expe
       if (sourceChanged()) throw checkChanged();
       preparedPub = prepareSettingsPublication(options.stage, file);
     }
-    checkWriteRoute(file);
-    options.confirm?.();
-    if (writeDigest(file) !== old || node(file) !== oldNode || (!options.stage && sourceChanged())) throw checkChanged();
+    confirmDetached();
   } catch (error) { abortStep(error); }
   const recheck = () => {
-    try {
-      checkWriteRoute(file);
-      if (preparedPub) checkWriteRoute(preparedPub.source);
-      verifyBackup();
-      options.confirm?.(preparedPub ? { stat: preparedPub.stat } : {});
-      if (writeDigest(file) !== old || node(file) !== oldNode || sourceChanged()) throw checkChanged();
-    } catch (error) { abortStep(error); }
+    try { confirmDetached(); } catch (error) { abortStep(error); }
   };
   if (parked) {
     fs.renameSync(file, backup);
@@ -991,7 +992,7 @@ function restore(step: Step, record: () => void): void {
   const checked = verifySettingsRecovery();
   step.phase = "restoring";
   record();
-  if (step.settingsAccess && old !== ABSENT) verifySettingsRecovery(checked?.curLive, checked?.curBackup);
+  if (step.settingsAccess && old !== ABSENT && !step.backupStage) verifySettingsRecovery(checked?.curLive, checked?.curBackup);
   // Retire a new directory whole before restoring its predecessor. A recursive removal may fail part way through.
   if (now !== ABSENT && (parked || old === ABSENT)) {
     const retired = step.returnTo ?? `${backup}.discard`;
@@ -1007,14 +1008,15 @@ function restore(step: Step, record: () => void): void {
         if (error instanceof ChangedOutside) throw backupChanged(settingsConflictPath(error, settingsStagePath(step.backupStage) || recoverySource));
         throw error;
       }
-      checkWriteRoute(file);
-      verifyLiveSettings(checked?.curLive);
-      publishFile(preparedPub.publish, step.settingsAccess && !parked ? () => {
+      const confirmRecovery = () => {
         checkWriteRoute(file);
         checkWriteRoute(preparedPub.source);
         if (step.folderNode && node(path.dirname(file)) !== step.folderNode) throw new ChangedOutside(`the folder containing ${file} changed during recovery`);
-        verifySettingsRecovery(checked?.curLive, preparedPub.stat, preparedPub.source);
-      } : undefined);
+        if (step.settingsAccess) verifySettingsRecovery(checked?.curLive, preparedPub.stat, preparedPub.source);
+        else verifyLiveSettings(checked?.curLive);
+      };
+      confirmRecovery();
+      publishFile(preparedPub.publish, step.settingsAccess && !parked ? confirmRecovery : undefined);
     } else {
       publishFile(() => fs.renameSync(backup, file), step.settingsAccess && !parked ? () => {
         checkWriteRoute(file);

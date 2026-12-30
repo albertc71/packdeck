@@ -9,6 +9,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { recoverPluginWrites, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import {
   applyWindowsAcl,
+  captureSettingsAccess,
   encodeWindowsSecurityRequest,
   ensureWindowsPrivateStaging,
   isWindowsOwnerOnlyProtectedSddl,
@@ -256,7 +257,11 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
       if (req.op === "read") {
         if (st.mode === "record") saveState({ ...st, argv: [...process.execArgv, ...process.argv.slice(1)], line });
         const out = req.targets.map((t) => {
-          const entry = st.map[t];
+          let entry = st.map[t];
+          if (!entry && st.inodes) {
+            const info = fs.lstatSync(t, { bigint: true });
+            entry = st.inodes[info.dev + ":" + info.ino];
+          }
           if (!entry) throw new Error("missing " + t);
           return "O:" + entry.owner + "G:S-1-5-21-1-513" + entry.dacl;
         });
@@ -264,9 +269,27 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
         return;
       }
       if (req.op === "set") {
+        if (kind === "ffi") {
+          const expectedLinks = req.links === undefined ? 1 : Number(req.links);
+          if (expectedLinks !== 1 && expectedLinks !== 2) {
+            process.stdout.write("ERR " + req.id + " invalid expected link count\\n");
+            return;
+          }
+          const nlink = fs.lstatSync(req.target).nlink;
+          if (nlink !== expectedLinks) {
+            process.stdout.write("ERR " + req.id + " " + (nlink > expectedLinks ? "target has multiple hard links" : "target link count does not match expected staging links") + "\\n");
+            return;
+          }
+        }
         const copy = require("node:path").basename(req.target).startsWith(".plugin-backup-") ? "backup" : "replacement";
-        if (st.mode === "backup" || st.mode === "replacement") {
-          st.map[req.target] ??= { owner: Object.values(st.map)[0].owner };
+        if (st.mode === "backup" || st.mode === "replacement" || st.mode === "detach-acl") {
+          const owner = Object.values(st.map)[0].owner;
+          const info = fs.lstatSync(req.target, { bigint: true });
+          const inodeKey = info.dev + ":" + info.ino;
+          st.inodes ??= {};
+          const shared = st.map[req.target] ?? st.inodes[inodeKey] ?? { owner };
+          st.map[req.target] = shared;
+          st.inodes[inodeKey] = shared;
           if (req.mode === "unprotected") (st.observed ??= []).push([copy, fs.statSync(req.target).size]);
         }
         const entry = st.map[req.target];
@@ -361,6 +384,31 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
   writeState({ [target]: { owner: USER_SID, dacl: `D:PAI(A;;FA;;;${USER_SID})` } }, "stay-protected");
   assert.throws(() => resetWindowsNewFileAcl(targetWithUnicode, target), /default inherited access rules/);
 
+  // The bundled FFI helper enforces the exact link count: one by default, two for a staged witness, never an extra link.
+  const ffiWitness = path.join(dir, "ffi-witness");
+  const ffiExtra = path.join(dir, "ffi-extra");
+  writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } });
+  assert.throws(() => ensureWindowsPrivateStaging(targetWithUnicode, target, 2n), /link count does not match/);
+  fs.linkSync(target, ffiWitness);
+  try {
+    assert.throws(() => ensureWindowsPrivateStaging(targetWithUnicode, target), /multiple hard links/);
+    assert.throws(() => applyWindowsAcl(targetWithUnicode, target, { acl: `D:PAI(A;;FA;;;${USER_SID})`, winOwner: USER_SID }), /multiple hard links/);
+    assert.throws(() => resetWindowsNewFileAcl(targetWithUnicode, target), /multiple hard links/);
+    ensureWindowsPrivateStaging(targetWithUnicode, target, 2n);
+    applyWindowsAcl(targetWithUnicode, target, { acl: `D:${parentInherited}`, winOwner: USER_SID }, 2n);
+    resetWindowsNewFileAcl(targetWithUnicode, target, 2n);
+    fs.linkSync(target, ffiExtra);
+    try {
+      assert.throws(() => ensureWindowsPrivateStaging(targetWithUnicode, target, 2n), /multiple hard links/);
+      assert.throws(() => applyWindowsAcl(targetWithUnicode, target, { acl: `D:PAI(A;;FA;;;${USER_SID})`, winOwner: USER_SID }, 2n), /multiple hard links/);
+      assert.throws(() => resetWindowsNewFileAcl(targetWithUnicode, target, 2n), /multiple hard links/);
+    } finally {
+      fs.unlinkSync(ffiExtra);
+    }
+  } finally {
+    fs.unlinkSync(ffiWitness);
+  }
+
   writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "leak-sy-ba");
   assert.throws(() => ensureWindowsPrivateStaging(targetWithUnicode, target), /verify private staging access/);
   writeState({ [target]: { owner: USER_SID, dacl: `D:PAI(A;;FA;;;${USER_SID})` } });
@@ -404,6 +452,69 @@ test("bounded check: Windows security helper bridge handles both backends, CLM r
     assert.deepEqual(observed, copy === "backup" ? [["replacement", 0], ["backup", 0]] : [["replacement", 0]]);
     assert.equal(fs.readFileSync(source, "utf8"), original);
     assert.deepEqual(fs.readdirSync(dir).filter((name) => name !== path.basename(target) && (name.endsWith(".tmp") || name.startsWith(".plugin-backup-") || name.startsWith(".packdeck-settings-"))), []);
+  }
+
+  // First publication (without any sharing retry) must verify the detached source's ACL on direct, journaled and rollback routes.
+  const detachDriver = `
+    import fs from "node:fs";
+    import path from "node:path";
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const { settingsAclOps } = await import(${JSON.stringify(new URL("../src/settings-access.ts", import.meta.url).href)});
+    const { atomicWriteSettings, withWriteLock } = await import(${JSON.stringify(new URL("../src/transaction.ts", import.meta.url).href)});
+    const { withPluginWrites, writeDigest } = await import(${JSON.stringify(new URL("../src/plugin-writes.ts", import.meta.url).href)});
+    Object.defineProperty(process, "platform", { value: platform });
+    const [home, file, helper, state, sid, route] = process.argv.slice(1);
+    settingsAclOps.timeoutMs = 60_000;
+    settingsAclOps.currentWindowsSid = () => sid;
+    settingsAclOps.windowsHelper = () => ({ kind: "ffi", file: process.execPath, args: [helper, state, "ffi"], env: { SystemRoot: process.env.SystemRoot } });
+    const origUnlink = fs.unlinkSync;
+    let tampered = false;
+    fs.unlinkSync = (p) => {
+      const name = path.basename(String(p));
+      const hit = !tampered && path.dirname(String(p)) === path.dirname(file) && (route === "rollback" ? name.startsWith(".plugin-backup-") : name.endsWith(".tmp"));
+      let inodeKey;
+      if (hit) {
+        const info = fs.lstatSync(p, { bigint: true });
+        inodeKey = info.dev + ":" + info.ino;
+      }
+      origUnlink(p);
+      if (hit && inodeKey) {
+        tampered = true;
+        const st = JSON.parse(fs.readFileSync(state, "utf8"));
+        st.inodes[inodeKey].dacl = "D:PAI(A;;FA;;;" + sid + ")(A;;FR;;;WD)";
+        fs.writeFileSync(state, JSON.stringify(st));
+      }
+    };
+    const next = '{"theme":"light"}\\n';
+    try {
+      withWriteLock(home, () => {
+        if (route === "direct") atomicWriteSettings(file, next);
+        else withPluginWrites(home, () => {
+          atomicWriteSettings(file, next);
+          if (route === "rollback") throw new Error("abort for rollback");
+        }, [[file, writeDigest(file)]]);
+      });
+      console.log("UNEXPECTED_PASS");
+    } catch (error) {
+      console.log((tampered ? "TAMPERED:" : "UNTAMPERED:") + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      fs.unlinkSync = origUnlink;
+      settingsAclOps.closeWindowsHelper();
+    }
+  `;
+  for (const route of ["direct", "journal", "rollback"] as const) {
+    const rdir = scratchFolder(t, `packdeck-detach-${route}-`);
+    const rfile = path.join(rdir, "settings.json");
+    fs.writeFileSync(rfile, original);
+    writeState({ [rfile]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "detach-acl");
+    const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", detachDriver, rdir, rfile, helperScript, stateFile, USER_SID, route], {
+      encoding: "utf8", windowsHide: true, env: { HOME: rdir, USERPROFILE: rdir, SystemRoot: process.env.SystemRoot },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^TAMPERED:/, `${route}: ${result.stdout}`);
+    assert.match(result.stdout, /changed permissions, owner, or access rules|recovery copy.+missing or changed/, `${route}: ${result.stdout}`);
+    assert.equal(fs.readFileSync(rfile, "utf8"), route === "rollback" ? '{"theme":"light"}\n' : original, `${route}: tampered copy must not be published`);
   }
 
   // A failed probe selects PowerShell, but a crash after selection must not replay a request on another backend.
@@ -645,6 +756,104 @@ test("bounded check: Windows sharing waits recheck settings on direct writes, jo
       }
     }
   }
+
+  // First publication without any sharing retry must still catch an edit to the detached anchor during final confirmation.
+  for (const route of ["direct", "journal"] as const) {
+    const dir = scratchFolder(t, `packdeck-first-edit-${route}-`);
+    const file = path.join(dir, "settings.json");
+    fs.writeFileSync(file, before);
+    let anchor = "";
+    const run = () => {
+      const write = () => atomicWriteSettings(file, after, {
+        confirm: () => {
+          if (fs.readdirSync(dir).some((name) => name.endsWith(".tmp"))) return;
+          const owned = fs.readdirSync(dir)
+            .filter((name) => name.startsWith(".packdeck-settings-"))
+            .map((name) => path.join(dir, name, "owned"))
+            .find((candidate) => fs.existsSync(candidate) && fs.lstatSync(candidate, { bigint: true }).nlink === 1n);
+          if (owned) {
+            anchor = owned;
+            fs.writeFileSync(owned, edit);
+          }
+        },
+      });
+      return route === "direct" ? withWriteLock(dir, write) : withPluginWrites(dir, write);
+    };
+    let refusal = "";
+    assert.throws(run, (error: unknown) => {
+      refusal = String(error);
+      return /changed|cannot show/.test(refusal);
+    }, `${route}: first rename must refuse detached edit`);
+    assert.ok(anchor && refusal.includes(anchor), `${route}: refusal must name kept anchor (${refusal})`);
+    assert.equal(fs.readFileSync(file, "utf8"), before, `${route}: live settings must stay untouched`);
+    assert.equal(fs.readFileSync(anchor, "utf8"), edit, `${route}: edited detached anchor must be kept`);
+  }
+  // Journaled first publication must also recheck the staged backup after options.confirm runs.
+  {
+    const dir = scratchFolder(t, "packdeck-first-edit-backup-");
+    const file = path.join(dir, "settings.json");
+    fs.writeFileSync(file, before);
+    let backupCopy = "";
+    let refusal = "";
+    assert.throws(() => withPluginWrites(dir, () => {
+      atomicWriteSettings(file, after, {
+        confirm: () => {
+          if (fs.readdirSync(dir).some((name) => name.endsWith(".tmp"))) return;
+          const found = fs.readdirSync(dir).find((name) => name.startsWith(".plugin-backup-"));
+          if (found) {
+            backupCopy = path.join(dir, found);
+            fs.writeFileSync(backupCopy, edit);
+          }
+        },
+      });
+    }), (error: unknown) => {
+      refusal = String(error);
+      return /recovery copy.+changed/.test(refusal);
+    }, "journal: first rename must refuse backup edit during final confirmation");
+    assert.ok(backupCopy && refusal.includes(backupCopy), `journal backup: refusal must name kept copy (${refusal})`);
+    assert.equal(fs.readFileSync(file, "utf8"), before, "journal backup: live settings must stay untouched");
+    assert.equal(fs.readFileSync(backupCopy, "utf8"), edit, "journal backup: edited backup must be kept");
+  }
+  // Rollback first publication without any sharing retry must also catch an edit to the detached backup anchor.
+  {
+    const dir = scratchFolder(t, "packdeck-first-edit-rollback-");
+    const file = path.join(dir, "settings.json");
+    fs.writeFileSync(file, before);
+    let rollingBack = false;
+    let anchor = "";
+    const tamperIfDetached = (target: string) => {
+      if (rollingBack && !anchor && path.basename(target) === "owned" && fs.existsSync(target) && fs.lstatSync(target, { bigint: true }).nlink === 1n) {
+        anchor = target;
+        fs.writeFileSync(target, edit);
+      }
+    };
+    const origReadAcl = settingsAclOps.readAcl;
+    t.mock.method(settingsAclOps, "readAcl", (target: string) => {
+      tamperIfDetached(target);
+      return origReadAcl(target);
+    });
+    const origReadWin = settingsAclOps.readWindowsSecurity;
+    t.mock.method(settingsAclOps, "readWindowsSecurity", (targets: string[]) => {
+      for (const target of targets) tamperIfDetached(target);
+      return origReadWin(targets);
+    });
+    let refusal = "";
+    try {
+      assert.throws(() => withPluginWrites(dir, () => {
+        atomicWriteSettings(file, after);
+        rollingBack = true;
+        throw new Error("abort for rollback");
+      }), (error: unknown) => {
+        refusal = String(error);
+        return /recovery copy.+missing or changed|changed/.test(refusal);
+      }, "rollback: first rename must refuse detached backup edit");
+    } finally {
+      t.mock.restoreAll();
+    }
+    assert.ok(anchor && refusal.includes(anchor), `rollback: refusal must name kept anchor (${refusal})`);
+    assert.equal(fs.readFileSync(file, "utf8"), after, "rollback: live settings must stay untouched");
+    assert.equal(fs.readFileSync(anchor, "utf8"), edit, "rollback: edited detached backup must be kept");
+  }
 });
 
 // Read the two files independently of Packdeck's reader, parser and equality checks. Use Windows' own
@@ -802,5 +1011,33 @@ test("real Windows NTFS ACLs stay intact across switches, restore, rollback, dur
     const freshFile = path.join(homes.claude, "fresh-settings.json");
     atomicWriteSettings(freshFile, '{"fresh":true}\n');
     assert.equal(windowsAccess([freshFile])[0].protected, false);
+
+    // On real Windows FFI, set operations must accept a two-link witness only when requested and reject an extra link.
+    if (backend === "ffi") {
+      const linkTarget = path.join(homes.claude, "link-check.json");
+      const linkWitness = path.join(homes.claude, "link-witness.json");
+      const linkExtra = path.join(homes.claude, "link-extra.json");
+      fs.writeFileSync(linkTarget, '{"link":true}\n');
+      assert.throws(() => ensureWindowsPrivateStaging(linkTarget, linkTarget, 2n), /link count does not match/);
+      fs.linkSync(linkTarget, linkWitness);
+      try {
+        assert.throws(() => ensureWindowsPrivateStaging(linkTarget, linkTarget), /multiple hard links/);
+        assert.throws(() => resetWindowsNewFileAcl(linkTarget, linkTarget), /multiple hard links/);
+        ensureWindowsPrivateStaging(linkTarget, linkTarget, 2n);
+        assert.equal(windowsAccess([linkTarget])[0].protected, true);
+        applyWindowsAcl(linkTarget, linkTarget, { acl: captureSettingsAccess(freshFile).acl, winOwner: sid }, 2n);
+        assert.equal(windowsAccess([linkTarget])[0].protected, false);
+        resetWindowsNewFileAcl(linkTarget, linkTarget, 2n);
+        fs.linkSync(linkTarget, linkExtra);
+        try {
+          assert.throws(() => ensureWindowsPrivateStaging(linkTarget, linkTarget, 2n), /multiple hard links/);
+          assert.throws(() => resetWindowsNewFileAcl(linkTarget, linkTarget, 2n), /multiple hard links/);
+        } finally {
+          fs.unlinkSync(linkExtra);
+        }
+      } finally {
+        fs.unlinkSync(linkWitness);
+      }
+    }
   }
 });

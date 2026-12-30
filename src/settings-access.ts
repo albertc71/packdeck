@@ -83,7 +83,8 @@ export const settingsCopyOwners = (creator = process.getuid?.(), preserved?: num
   [creator, preserved].filter((uid): uid is number => uid !== undefined);
 
 export function settingsOwnersForFingerprint(owners: number[], exact: boolean, size: number): number[] | undefined {
-  // Only the creating owner can have a pre-write blank; access is restored after the bytes are written.
+  // On POSIX, only the creating owner can have a pre-write blank because ownership is restored after bytes land;
+  // Windows verifies saved access rules while empty without changing file ownership.
   return exact ? owners : size === 0 ? owners.slice(0, 1) : undefined;
 }
 
@@ -380,7 +381,7 @@ const winErr = (what, code = k.GetLastError()) => {
   const len = k.FormatMessageW(0x1200, null, code, 0, buf, 512, null);
   return new Error((len ? buf.toString("utf16le", 0, len * 2).trim() : what + " failed") + " (Windows error " + code + ")");
 };
-const openPlainFile = (target, access, requireSingleLink) => {
+const openPlainFile = (target, access, expectedLinks) => {
   // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE (7), OPEN_EXISTING (3), FILE_FLAG_OPEN_REPARSE_POINT (0x200000).
   const h = k.CreateFileW(wide(winPath(target)), access, 7, null, 3, 0x200000, null);
   if (badHandle(h)) throw winErr("CreateFileW");
@@ -391,7 +392,9 @@ const openPlainFile = (target, access, requireSingleLink) => {
     const nlink = info.readUInt32LE(40);
     if ((attrs & 0x400) !== 0) throw new Error("target is a symbolic link or reparse point");
     if ((attrs & 0x10) !== 0) throw new Error("target is a directory");
-    if (requireSingleLink && nlink !== 1) throw new Error("target has multiple hard links");
+    if (expectedLinks !== undefined && nlink !== expectedLinks) {
+      throw new Error(nlink > expectedLinks ? "target has multiple hard links" : "target link count does not match expected staging links");
+    }
     return h;
   } catch (err) {
     k.CloseHandle(h);
@@ -466,12 +469,14 @@ rl.on("line", (line) => {
     if (req.op === "read") {
       const out = [];
       for (const target of req.targets) {
-        const h = openPlainFile(String(target), 0x20000, false);
+        const h = openPlainFile(String(target), 0x20000);
         try { out.push(readHandleSddl(h)); } finally { k.CloseHandle(h); }
       }
       process.stdout.write("OK " + id + " " + out.join("\\t") + "\\n");
     } else if (req.op === "set") {
-      const h = openPlainFile(String(req.target), 0x60000, true);
+      const expectedLinks = req.links === undefined ? 1 : Number(req.links);
+      if (expectedLinks !== 1 && expectedLinks !== 2) throw new Error("invalid expected link count");
+      const h = openPlainFile(String(req.target), 0x60000, expectedLinks);
       try {
         setHandleDacl(h, String(req.sddl), String(req.mode));
         process.stdout.write("OK " + id + " " + readHandleSddl(h) + "\\n");
@@ -933,9 +938,10 @@ function setWindowsDacl(
   sddl: string,
   mode: WindowsApplyDaclPlan["mode"],
   action: string,
+  links: 1n | 2n = 1n,
   clmFallback?: () => { owner: string; dacl: string },
 ): { owner: string; dacl: string } {
-  const reply = invokeWindowsSecurity({ op: "set", target, sddl, mode }, action, file);
+  const reply = invokeWindowsSecurity({ op: "set", target, sddl, mode, links: Number(links) }, action, file);
   if (reply.clm) {
     if (clmFallback) return clmFallback();
     throw new Error(`${file} has custom access rules that Packdeck cannot restore while ${powershellLimitedNote()}`);
@@ -951,7 +957,7 @@ function setWindowsDacl(
 
 export function ensureWindowsPrivateStaging(sourceFile: string, target: string, links: 1n | 2n = 1n): void {
   const sid = settingsAclOps.currentWindowsSid();
-  const result = setWindowsDacl(sourceFile, target, windowsPrivateLockDacl(sid), "protected", "locking private staging access", () => {
+  const result = setWindowsDacl(sourceFile, target, windowsPrivateLockDacl(sid), "protected", "locking private staging access", links, () => {
     assertPlainNonSymlinkBeforeIcacls(target, sourceFile, links);
     execTool("icacls", winTool("icacls.exe"), windowsPrivateLockArgs(target, sid), "locking private staging access", sourceFile);
     assertPlainNonSymlinkBeforeIcacls(target, sourceFile, links);
@@ -963,7 +969,7 @@ export function ensureWindowsPrivateStaging(sourceFile: string, target: string, 
 }
 
 export function resetWindowsNewFileAcl(file: string, target: string, links: 1n | 2n = 1n): void {
-  const result = setWindowsDacl(file, target, "D:", "unprotected", "restoring default access rules", () => {
+  const result = setWindowsDacl(file, target, "D:", "unprotected", "restoring default access rules", links, () => {
     assertPlainNonSymlinkBeforeIcacls(target, file, links);
     execTool("icacls", winTool("icacls.exe"), windowsResetAclArgs(target), "restoring default access rules", file);
     assertPlainNonSymlinkBeforeIcacls(target, file, links);
@@ -992,6 +998,7 @@ export function applyWindowsAcl(file: string, target: string, access: SettingsAc
     plan.sddl,
     plan.mode,
     "preserving custom access rules",
+    links,
     plan.pureInherited
       ? () => {
           assertPlainNonSymlinkBeforeIcacls(target, file, links);

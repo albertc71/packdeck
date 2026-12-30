@@ -15,6 +15,7 @@ import { atomicWriteSettings, withWriteLock } from "../src/transaction.ts";
 import { stripAgentEnv } from "./agent-env.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder, scratchFolder } from "./scratch-folder.ts";
+import { writtenPath } from "./written-path.ts";
 
 const original = '{"theme":"dark"}\n';
 const pending = '{"theme":"dark","skillOverrides":{"tdd":"off"}}\n';
@@ -187,7 +188,8 @@ for (const [route, points] of Object.entries(interruptionPoints)) for (const ste
         if (putBack) return;
         copies = fs.readdirSync(folder).map((entry) => path.join(folder, entry)).filter((place) => place !== other && (place.endsWith(".tmp") || isBackup(place) || isStageCell(path.basename(place))));
         assert.ok(copies.includes(staging) || copies.includes(path.dirname(staging)), label);
-        assert.equal(fs.readFileSync(staging).length === 0, step.endsWith("empty"), label);
+        const expectEmpty = step.endsWith("empty") || (process.platform === "win32" && step.endsWith("access"));
+        assert.equal(fs.readFileSync(staging).length === 0, expectEmpty, label);
         putBack = emptyFolder();
       };
       const { ensurePrivateStaging, applyAcl } = settingsAclOps;
@@ -1065,8 +1067,10 @@ test("private-stage notices name the actual private anchor or staging cell on re
     let anchor2 = "";
     const { writeFileSync } = fs;
     const failWrite = t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-      if (typeof target === "string" && path.basename(target) === "owned" && path.dirname(path.dirname(target)) === world2.folder) {
-        anchor2 = target;
+      const cells = fs.readdirSync(world2.folder).filter(isStageCell).map((name) => path.resolve(world2.folder, name));
+      const matched = writtenPath(target, cells);
+      if (matched && path.basename(matched) === "owned" && cells.includes(path.dirname(matched))) {
+        anchor2 = matched;
         writeFileSync(target, '{"theme":"partial"}\n', options);
         throw new Error("write failed on rename-only anchor");
       }

@@ -439,13 +439,21 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       if (priorStat && now && priorAccess) verifySettingsFastStat(file, priorAccess, priorStat, now);
     };
     const checkAcl = () => {
+      const currentStaging = stage ? settingsStagingPath(stage.stage) : temporary;
+      const errorMessage = `${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`;
       if (priorStat && priorAccess) {
         assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
-        if (POSIX) verifySettingsAclExternal(file, priorAccess);
-        else {
-          const currentStaging = stage ? settingsStagingPath(stage.stage) : temporary;
-          const errorMessage = `${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`;
+        if (POSIX) {
+          verifySettingsAclExternal(file, priorAccess);
+          if (stage && priorAccess.acl !== null) verifySettingsAclExternal(currentStaging, priorAccess);
+        } else {
           verifySettingsAclExternalMany([{ file, expected: priorAccess, errorMessage }, { file: currentStaging, expected: priorAccess, errorMessage }]);
+        }
+      } else if (!priorStat && options.restoreAccess) {
+        if (POSIX) {
+          if (stage && options.restoreAccess.acl !== null) verifySettingsAclExternal(currentStaging, options.restoreAccess);
+        } else {
+          verifySettingsAclExternalMany([{ file: currentStaging, expected: options.restoreAccess, errorMessage }]);
         }
       }
     };
@@ -458,17 +466,16 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
         throw new Error(changed);
       }
     };
-    // Slow ACL probes precede detachment, but the configured route and bytes are checked after it.
+    // Check staged metadata before detaching the exposed link, then verify access, live target and detached copy before publication.
     const ownedStage = stage;
     const confirmStaging = ownedStage && (() => {
-      checkAcl();
       confirmCopy(stagedStat);
     });
-    const finalConfirm = (retry?: { stat?: fs.BigIntStats }) => {
-      if (!stage || retry) checkAcl();
+    const finalConfirm = (detached?: { stat?: fs.BigIntStats }) => {
+      checkAcl();
       options.confirm?.();
       confirmLive();
-      if (!stage || retry) confirmCopy(retry?.stat ?? stagedStat, Boolean(retry) || !POSIX);
+      confirmCopy(detached?.stat ?? stagedStat, Boolean(detached) || !POSIX);
     };
     if (inPluginWrite) {
       options.confirm?.();
