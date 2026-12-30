@@ -2055,9 +2055,9 @@ test("Antigravity former-copy lookup skips plain files and warns on malformed st
 // ~/.agents/hooks.json, Loadout counts it as loaded for Codex — and marks an identical coexisting pair a
 // duplicate — if and only if its event name as written is one of the 14 events Codex runs, while leaving
 // other agents' counts unchanged.
-// Rule 2: beside an otherwise eligible grouped inline-JSON Codex settings hook with the same matcher and
-// command, Loadout marks a coexisting approved profile hook for Codex as a duplicate if and only if Codex
-// runs the settings hook's event name as written, and active otherwise.
+// Rule 2: beside an otherwise eligible grouped inline-JSON Codex settings hook written under a spelling of the same
+// event with the same matcher and command, Loadout marks a coexisting, otherwise active approved profile hook for
+// Codex as a duplicate if and only if Codex runs that settings event name as written, and active otherwise.
 test("bounded check: Loadout counts an eligible grouped Codex settings hook as loaded or a duplicate only on the 14 event names Codex takes, keeps other agents unchanged, and pairs coexisting profile hooks only with active Codex events (145 names in hooks.json and ~/.agents/hooks.json, 92 profile pairings)", (t) => {
   const CODEX_TAKEN = new Set([
     "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse",
@@ -2070,15 +2070,21 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
     "TeammateIdle", "TaskCompleted", "BeforeTool", "AfterTool",
   ].flatMap((event) => {
     const snake = event.replace(/(?<!^)([A-Z])/g, "_$1").toLowerCase();
-    const names = [event, event.toLowerCase(), event.toUpperCase(), event[0].toLowerCase() + event.slice(1), snake, snake.replaceAll("_", "-"), ` ${event} `];
-    return [...new Set(names)].map((spelling) => ({ event, spelling }));
+    const candidates: Array<[spelling: string, detailName: string]> = [
+      [event, event],
+      [event.toLowerCase(), event.toLowerCase()],
+      [event.toUpperCase(), event.toUpperCase()],
+      [event[0].toLowerCase() + event.slice(1), event[0].toLowerCase() + event.slice(1)],
+      [snake, snake],
+      [snake.replaceAll("_", "-"), snake.replaceAll("_", "-")],
+      [` ${event} `, `" ${event} "`],
+    ];
+    const seen = new Set<string>();
+    return candidates
+      .filter(([spelling]) => !seen.has(spelling) && Boolean(seen.add(spelling)))
+      .map(([spelling, detailName]) => ({ event, spelling, ignoredDetail: `Codex ignores ${detailName} in settings` }));
   }).map((item, idx) => ({ ...item, matcher: `Case${idx}`, command: `echo case-${idx}.` }));
   assert.equal(spellings.length, 145);
-
-  const expectedDetail = (spelling: string) => {
-    const shown = spelling === "" || /^\s|\s$|\s{2,}|[^\S ]/.test(spelling) ? JSON.stringify(spelling) : spelling;
-    return `Codex ignores ${shown} in settings`;
-  };
 
   const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
   const digest = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
@@ -2095,7 +2101,7 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   assert.equal(digest(codexFile), beforeHash, "computeLoadout must not modify ~/.codex/hooks.json");
   const codexTwice = twiceReport.agents.find((a) => a.harness === "codex")!;
   let expectedConfigBytes = 0;
-  for (const { spelling, matcher } of spellings) {
+  for (const { spelling, matcher, ignoredDetail } of spellings) {
     const rows = codexTwice.entries.filter((e) => e.kind === "hook" && e.matcher === matcher);
     assert.equal(rows.length, 2, `2 rows for ${JSON.stringify(spelling)}`);
     if (CODEX_TAKEN.has(spelling)) {
@@ -2108,7 +2114,7 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
         assert.equal(r.activeOnSession, false, JSON.stringify(spelling));
         assert.equal(r.event, spelling, `keeps written event ${JSON.stringify(spelling)}`);
         assert.equal(r.name, `${spelling} (${matcher}) · echo`, `keeps written name ${JSON.stringify(spelling)}`);
-        assert.equal(r.statusDetail, expectedDetail(spelling), JSON.stringify(spelling));
+        assert.equal(r.statusDetail, ignoredDetail, JSON.stringify(spelling));
       }
     }
   }
@@ -2135,7 +2141,7 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
   ];
   write(codexFile, declared(spelledAndExact));
   const mixedCodex = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "codex")!;
-  for (const { event, spelling, matcher } of spellings) {
+  for (const { event, spelling, matcher, ignoredDetail } of spellings) {
     const rows = mixedCodex.entries.filter((e) => e.kind === "hook" && e.matcher === matcher);
     assert.equal(rows.length, 2, `mixed 2 rows for ${JSON.stringify(spelling)}`);
     if (CODEX_TAKEN.has(spelling)) {
@@ -2145,7 +2151,7 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
       const ignoredRow = rows.find((r) => r.event === spelling);
       assert.equal(exactRow?.resolution, "active", `exact stays active beside ${JSON.stringify(spelling)}`);
       assert.equal(ignoredRow?.resolution, "disabled", `misspelled disabled ${JSON.stringify(spelling)}`);
-      assert.equal(ignoredRow?.statusDetail, expectedDetail(spelling));
+      assert.equal(ignoredRow?.statusDetail, ignoredDetail);
     } else {
       assert.deepEqual(rows.map((r) => r.resolution), ["disabled", "disabled"], `unsupported pair ${JSON.stringify(spelling)}`);
     }
@@ -2253,7 +2259,7 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
 
   const profReport = computeLoadout(homes, homes.packdeck);
   const profCodex = profReport.agents.find((a) => a.harness === "codex")!;
-  for (const { event, spelling, matcher } of profileItems) {
+  for (const { event, spelling, matcher, ignoredDetail } of profileItems) {
     const rows = profCodex.entries.filter((e) => e.kind === "hook" && e.matcher === matcher);
     const settingsRow = rows.find((r) => r.scope === "installed");
     const profileRow = rows.find((r) => r.scope === "profile");
@@ -2264,7 +2270,7 @@ test("bounded check: Loadout counts an eligible grouped Codex settings hook as l
     } else {
       assert.equal(settingsRow.resolution, "disabled", `misspelled settings disabled: ${JSON.stringify(spelling)}`);
       assert.equal(settingsRow.event, spelling, `misspelled settings keeps written event: ${JSON.stringify(spelling)}`);
-      assert.equal(settingsRow.statusDetail, expectedDetail(spelling));
+      assert.equal(settingsRow.statusDetail, ignoredDetail);
       assert.equal(profileRow.resolution, "active", `profile stays active beside ${JSON.stringify(spelling)}`);
     }
   }
