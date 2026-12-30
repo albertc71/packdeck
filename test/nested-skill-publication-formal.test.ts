@@ -1,26 +1,27 @@
-// Intent: PACK-1814 ("No skill published inside another skill may carry a hook or tool server without the same
-// approval and filtering required of a top-level skill, including after withdrawal and restore"), VISION.md ("Code
-// runs only on a yes for its exact bytes") and docs/plugin-parts.md.
+// Intent: No skill published inside another skill may carry a hook or tool server without the same approval and
+// filtering required of a top-level skill, including after withdrawal and restore (VISION.md, docs/plugin-parts.md).
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { activeCopies, OWNERSHIP_LIMITS, refreshUndoPlugins } from "../src/apply.ts";
+import { activeCopies, grokCustodyOf, OWNERSHIP_LIMITS, refreshUndoPlugins, savedPluginUnsafe } from "../src/apply.ts";
 import { loadApprovals } from "../src/approvals.ts";
 import { pluginSkillHooks } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, packFilesRoot } from "../src/paths.ts";
-import { folderSource, readPayload } from "../src/plugin-parts.ts";
+import { folderSource, readPayload, SOURCE_LIMITS } from "../src/plugin-parts.ts";
+import { loadState, saveState } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const NOTIFY_SCRIPT = "process.stdout.write('ok\\n');\n";
 
-function writeFile(file: string, content: string | Buffer): void {
+function writeFile(file: string, content: string | Buffer, mode?: number): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, content);
+  if (mode !== undefined) fs.chmodSync(file, mode);
 }
 
 function sha256(bytes: Buffer | string): string {
@@ -114,6 +115,27 @@ function seedLegacyPublishedFile(home: string, slug: string, relFile: string, co
   fs.writeFileSync(recordPath, JSON.stringify(record) + "\n");
 }
 
+function seedLegacyGrokFile(home: string, grokDir: string, relFile: string, content: string, owned: boolean): void {
+  const full = path.join(grokDir, ...relFile.split("/"));
+  writeFile(full, content);
+  if (!owned) return;
+  const { key, custody } = grokCustodyOf(home, grokDir);
+  assert.ok(custody, `expected readable Grok folder at ${grokDir}`);
+  const state = loadState(home);
+  state.grokPlugins = { ...(state.grokPlugins ?? {}), [key]: custody };
+  saveState(home, state);
+}
+
+function assertRestoreSucceeded(notices: string[], slug: string, label: string): void {
+  const refused = notices.filter((line) =>
+    line.includes("did not finish rewriting") ||
+    line.includes("could not be checked") ||
+    line.includes("does not match") ||
+    line.includes(`left ${slug}`),
+  );
+  assert.deepEqual(refused, [], `${label}: restore refused ${slug}: ${notices.join("\n")}`);
+}
+
 function assertCleanCopy(pluginDir: string, slug: string, expectedHookFiles: string[], label: string): void {
   const payload = readPayload(folderSource(pluginDir));
   assert.deepEqual(payload.unreadable, [], `${label}: unreadable payload entries`);
@@ -151,12 +173,14 @@ test("bounded check: nested skill files carry no unapproved hooks, tool servers 
         const grokParentRoots = mode === "installed-single" ? ["grok-skills"] : ["skills"];
         const pluginNestedPaths = pluginParentRoots.map((dir) => path.join(pluginDir, dir, "parent", ...placement.split("/")));
         const grokNestedPaths = grokParentRoots.map((dir) => path.join(grokDir, dir, "parent", ...placement.split("/")));
+        let sourceNotesPath: string;
 
         if (mode === "installed-single") {
           const parentDir = path.join(homes.codex, "skills", "parent");
           writeFile(path.join(parentDir, "SKILL.md"), parentSkillContent());
           writeFile(path.join(parentDir, "notes.md"), "Keep checks green.\n");
           writeFile(path.join(parentDir, ...placement.split("/")), nestedRaw);
+          sourceNotesPath = path.join(parentDir, "notes.md");
           engine.scan();
           engine.createProfile("Work");
           engine.addToProfile("Work", "installed:codex", "parent");
@@ -168,6 +192,7 @@ test("bounded check: nested skill files carry no unapproved hooks, tool servers 
           writeFile(path.join(packSrc, "skills", "parent", "notes.md"), "Keep checks green.\n");
           writeFile(path.join(packSrc, "skills", "parent", ...placement.split("/")), nestedRaw);
           const pack = engine.add(packSrc);
+          sourceNotesPath = path.join(packFilesRoot(homes.packdeck, pack.id), "skills", "parent", "notes.md");
           engine.createProfile("Work");
           if (mode === "library-whole") engine.addToProfile("Work", pack.id);
           else engine.addToProfile("Work", pack.id, "parent");
@@ -184,6 +209,17 @@ test("bounded check: nested skill files carry no unapproved hooks, tool servers 
         } else {
           for (const file of pluginNestedPaths) assert.equal(fs.readFileSync(file, "utf8"), stripped, `${label}: nested file must match stripped text`);
           for (const file of grokNestedPaths) assert.equal(fs.readFileSync(file, "utf8"), stripped, `${label}: Grok nested file must match stripped text`);
+          if (shape !== "plain") {
+            assert.ok(
+              onReport.effects.some((line) => line.includes(`${placement} of the skill parent`) && line.includes("nested skill files do not carry hooks or tool servers")),
+              `${label}: missing unified nested notice: ${onReport.effects.join("\n")}`,
+            );
+            assert.equal(
+              onReport.effects.some((line) => line.includes("they come only with the whole pack")),
+              false,
+              `${label}: misleading whole-pack notice: ${onReport.effects.join("\n")}`,
+            );
+          }
         }
         assertCleanCopy(pluginDir, "pd-work", [], `${label} (initial)`);
         assertCleanCopy(grokDir, "pd-work", [], `${label} (initial grok)`);
@@ -211,7 +247,7 @@ test("bounded check: nested skill files carry no unapproved hooks, tool servers 
         }
 
         const firstRestore = engine.restore();
-        assert.equal(firstRestore.some((line) => line.includes("could not be checked") || line.includes("left pd-work as it is")), false, `${label}: restore refused plugin: ${firstRestore.join("\n")}`);
+        assertRestoreSucceeded(firstRestore, "pd-work", `${label} (first restore)`);
         if (stripped === null) {
           for (const file of pluginNestedPaths) assert.equal(fs.existsSync(file), false, `${label}: malformed nested file stayed absent after restore`);
         } else {
@@ -220,8 +256,17 @@ test("bounded check: nested skill files carry no unapproved hooks, tool servers 
         assertCleanCopy(pluginDir, "pd-work", [], `${label} (restored)`);
         assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), [], `${label} (restored activeCopies)`);
 
+        // Mutate a safe helper so the second Restore proves the published record stayed valid rather than skipping clean files.
+        writeFile(sourceNotesPath, "Updated after first restore.\n");
         const secondRestore = engine.restore();
-        assert.equal(secondRestore.some((line) => line.includes("could not be checked") || line.includes("left pd-work as it is")), false, `${label}: second restore must keep valid published record`);
+        assertRestoreSucceeded(secondRestore, "pd-work", `${label} (second restore)`);
+        for (const dir of pluginParentRoots) {
+          assert.equal(
+            fs.readFileSync(path.join(pluginDir, dir, "parent", "notes.md"), "utf8"),
+            "Updated after first restore.\n",
+            `${label}: second restore must update helper in ${dir}`,
+          );
+        }
         cases += 1;
       }
     }
@@ -248,14 +293,12 @@ test("whole-pack nested hook respects per-skill switches, same-name shadowing an
   const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   assertCleanCopy(pluginDir, "pd-work", ["skills/child/SKILL.md"], "before child switch-off");
 
-  // Switching child off for Claude must leave no hook in skills/parent/child/SKILL.md either.
   engine.skillSwitch("child", false, b.id, { harness: "claude" });
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "child", "SKILL.md")), false);
   assert.equal(fs.existsSync(path.join(pluginDir, "claude-skills", "child", "SKILL.md")), false);
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "child", "SKILL.md"), "utf8"), nestedSkillContent("hook").stripped);
   assert.deepEqual(pluginSkillHooks(pluginDir, "pd-work"), []);
 
-  // Switching parent off for Codex scopes parent to claude-skills/ and grok-skills/, still filtering child/SKILL.md.
   engine.skillSwitch("parent", false, b.id, { harness: "codex" });
   for (const scoped of ["claude-skills", "grok-skills"]) {
     assert.equal(
@@ -266,8 +309,6 @@ test("whole-pack nested hook respects per-skill switches, same-name shadowing an
   }
   assert.deepEqual(pluginSkillHooks(pluginDir, "pd-work"), []);
 
-  // When an earlier Codex folder in the same profile gains a skill named child, it claims child for Claude and
-  // pack-b's shadowed child must not leak its approved hook through parent.
   engine.skillSwitch("child", true, b.id, { harness: "claude" });
   engine.createProfile("Shadowed");
   writeFile(path.join(homes.codex, "skills", "other", "SKILL.md"), "---\nname: other\ndescription: Initial installed skill.\n---\n\nOther body.\n");
@@ -313,7 +354,6 @@ test("legacy published nested skill files are caught by audit, cleaned by Restor
     seedLegacyPublishedFile(homes.packdeck, "pd-work", "skills/parent/gone/SKILL.md", nestedSkillContent("hook").source);
   };
 
-  // 1. Copy audit catches unfiltered SKILL.md, case-variant skill.md, malformed front matter, and deleted-source hooked SKILL.md.
   seedLegacy();
   const audited = activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck));
   const flagged = audited.map((item) => path.relative(pluginDir, item.where).replaceAll("\\", "/"));
@@ -322,9 +362,8 @@ test("legacy published nested skill files are caught by audit, cleaned by Restor
   assert.ok(flagged.includes("skills/parent/broken/SKILL.md"), flagged.join("\n"));
   assert.ok(flagged.includes("skills/parent/gone/SKILL.md"), flagged.join("\n"));
 
-  // 2. Normal Restore cleans hooks/servers, removes malformed/gone files and their empty dirs, keeps only-nested/SKILL.md.
   const restored = engine.restore();
-  assert.equal(restored.some((line) => line.includes("left pd-work as it is")), false, restored.join("\n"));
+  assertRestoreSucceeded(restored, "pd-work", "legacy restore");
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "hooked", "SKILL.md"), "utf8"), nestedSkillContent("hook").stripped);
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "servered", "skill.md"), "utf8"), nestedSkillContent("server").stripped);
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "broken", "SKILL.md")), false);
@@ -334,7 +373,6 @@ test("legacy published nested skill files are caught by audit, cleaned by Restor
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "only-nested", "SKILL.md"), "utf8"), nestedSkillContent("plain").stripped);
   assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
 
-  // 3. Restore still cleans nested SKILL.md files (including deleted-source hooked ones) when helper updates exceed OWNERSHIP_LIMITS.
   engine.on("Work");
   seedLegacy();
   const savedLimits = { ...OWNERSHIP_LIMITS };
@@ -353,33 +391,43 @@ test("legacy published nested skill files are caught by audit, cleaned by Restor
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "gone", "SKILL.md")), false);
   assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
 
-  // 4. Restore cleans nested SKILL.md files BEFORE helper writes, even if a helper write fails with ENOSPC.
   engine.on("Work");
   seedLegacy();
   writeFile(path.join(libParent, "helper.md"), "v2 helper\n");
   const originalOpen = fs.openSync;
   const helperTarget = path.join(pluginDir, "skills", "parent", "helper.md");
+  // Capture pre-write disk state rather than asserting inside the mock, because Restore catches errors thrown during helper writes.
+  let seenBeforeHelperWrite: { hooked: string; broken: boolean; gone: boolean } | null = null;
   fs.openSync = ((file: fs.PathLike, ...args: unknown[]) => {
     if (String(file).startsWith(`${helperTarget}.`) && String(file).endsWith(".restore")) {
-      assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "hooked", "SKILL.md"), "utf8"), nestedSkillContent("hook").stripped);
-      assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "broken", "SKILL.md")), false);
-      assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "gone", "SKILL.md")), false);
+      seenBeforeHelperWrite = {
+        hooked: fs.readFileSync(path.join(pluginDir, "skills", "parent", "hooked", "SKILL.md"), "utf8"),
+        broken: fs.existsSync(path.join(pluginDir, "skills", "parent", "broken", "SKILL.md")),
+        gone: fs.existsSync(path.join(pluginDir, "skills", "parent", "gone", "SKILL.md")),
+      };
       throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
     }
     return (originalOpen as (...args: unknown[]) => number)(file, ...args);
   }) as typeof fs.openSync;
+  let enospcNotices: string[];
   try {
-    const enospcNotices = engine.restore();
-    assert.ok(enospcNotices.some((line) => line.includes("could not finish updating the skill helper files")), enospcNotices.join("\n"));
+    enospcNotices = engine.restore();
   } finally {
     fs.openSync = originalOpen;
   }
+  assert.ok(seenBeforeHelperWrite, "mocked helper open did not run");
+  assert.equal(seenBeforeHelperWrite.hooked, nestedSkillContent("hook").stripped);
+  assert.equal(seenBeforeHelperWrite.broken, false);
+  assert.equal(seenBeforeHelperWrite.gone, false);
+  assert.ok(
+    enospcNotices.some((line) => line.includes("could not finish updating the skill helper files") && line.includes("no space left on device")),
+    enospcNotices.join("\n"),
+  );
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "hooked", "SKILL.md"), "utf8"), nestedSkillContent("hook").stripped);
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "broken", "SKILL.md")), false);
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "gone", "SKILL.md")), false);
   assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
 
-  // 5. Switch with keepUnchanged (alreadyPublished) detects legacy unfiltered bytes and rebuilds clean.
   engine.on("Work");
   seedLegacy();
   engine.on("Work");
@@ -387,12 +435,242 @@ test("legacy published nested skill files are caught by audit, cleaned by Restor
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "servered", "skill.md"), "utf8"), nestedSkillContent("server").stripped);
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "broken", "SKILL.md")), false);
 
-  // 6. refreshUndoPlugins detects legacy unfiltered nested SKILL.md in a saved plugin tree and rebuilds clean.
   seedLegacy();
   const undoEffects = refreshUndoPlugins(homes.packdeck, homes.packdeck, false, undefined, homes);
   assert.ok(undoEffects.some((line) => line.includes("Rebuilt Work's plugin")), undoEffects.join("\n"));
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "hooked", "SKILL.md"), "utf8"), nestedSkillContent("hook").stripped);
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "broken", "SKILL.md")), false);
+});
+
+test("Grok-only saved tree under grok-skills is caught by readPayload, activeCopies, savedPluginUnsafe and refreshUndoPlugins", (t) => {
+  const { root, homes, engine } = setupHomes(t, "packdeck-nested-grok-root-");
+  const packSrc = path.join(root, "grok-kit");
+  writeFile(path.join(packSrc, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "grok-kit" }));
+  writeFile(path.join(packSrc, "scripts", "notify.js"), NOTIFY_SCRIPT);
+  writeFile(path.join(packSrc, "skills", "parent", "SKILL.md"), parentSkillContent());
+  writeFile(path.join(packSrc, "skills", "parent", "child", "SKILL.md"), nestedSkillContent("hook").source);
+  const pack = engine.add(packSrc);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id, "parent");
+  // Scope parent exclusively to grok-skills/ in the marketplace plugin (whose manifests omit ./grok-skills/).
+  engine.skillSwitch("parent", false, pack.id, { harness: "claude" });
+  engine.skillSwitch("parent", false, pack.id, { harness: "codex" });
+  engine.skillSwitch("parent", false, pack.id, { harness: "antigravity" });
+  engine.on("Work");
+
+  const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const grokNestedRel = "grok-skills/parent/child/SKILL.md";
+  const grokNestedPath = path.join(pluginDir, ...grokNestedRel.split("/"));
+  assert.equal(fs.readFileSync(grokNestedPath, "utf8"), nestedSkillContent("hook").stripped);
+  assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent")), false);
+
+  // Seed an unfiltered hook ONLY under grok-skills/ in the marketplace tree and in an unvouched saved tree.
+  seedLegacyPublishedFile(homes.packdeck, "pd-work", grokNestedRel, nestedSkillContent("hook").source);
+
+  const payload = readPayload(folderSource(pluginDir));
+  assert.ok(payload.declarations.some((item) => item.file === grokNestedRel), JSON.stringify(payload.declarations));
+
+  const audited = activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck));
+  assert.ok(audited.some((item) => item.where === grokNestedPath), audited.map((item) => item.where).join("\n"));
+
+  const savedRoot = path.join(root, "saved-tree");
+  const savedPlugin = path.join(savedRoot, "marketplace", "plugins", "pd-work");
+  fs.cpSync(pluginDir, savedPlugin, { recursive: true });
+  assert.equal(savedPluginUnsafe(homes.packdeck, savedRoot, "pd-work", savedPlugin), true);
+
+  const undoEffects = refreshUndoPlugins(homes.packdeck, homes.packdeck, false, undefined, homes);
+  assert.ok(undoEffects.some((line) => line.includes("Rebuilt Work's plugin")), undoEffects.join("\n"));
+  assert.equal(fs.readFileSync(grokNestedPath, "utf8"), nestedSkillContent("hook").stripped);
+
+  const cleanSavedRoot = path.join(root, "clean-saved-tree");
+  const cleanSavedPlugin = path.join(cleanSavedRoot, "marketplace", "plugins", "pd-work");
+  fs.cpSync(pluginDir, cleanSavedPlugin, { recursive: true });
+  assert.equal(savedPluginUnsafe(homes.packdeck, cleanSavedRoot, "pd-work", cleanSavedPlugin), false);
+});
+
+test("parent-only approval withdrawal refreshes owned legacy Grok copies across deny, named-hook switch and package-runner off while leaving unowned copies alone", (t) => {
+  const { root, homes, engine } = setupHomes(t, "packdeck-nested-withdraw-");
+  const packSrc = path.join(root, "runner-kit");
+  const runnerHookSkill = [
+    "---",
+    "name: child",
+    "description: Runs a check hook.",
+    "hooks:",
+    "  PostToolUse:",
+    "    - matcher: Edit|Write",
+    "      hooks:",
+    "        - type: command",
+    "          command: npx -y demo-nested-hook@1.0.0",
+    "---",
+    "",
+    "Run the check.",
+    "",
+  ].join("\n");
+  const strippedRunnerSkill = "---\nname: child\ndescription: Runs a check hook.\n---\n\nRun the check.\n";
+
+  writeFile(path.join(packSrc, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "runner-kit" }));
+  writeFile(path.join(packSrc, "skills", "parent", "SKILL.md"), parentSkillContent());
+  writeFile(path.join(packSrc, "skills", "parent", "child", "SKILL.md"), runnerHookSkill);
+  engine.setPackageRunners(true);
+  const pack = engine.add(packSrc);
+  engine.createProfile("Work");
+  // Selecting parent alone leaves holdsParts() false when child's hook approval is withdrawn.
+  engine.addToProfile("Work", pack.id, "parent");
+  engine.on("Work");
+
+  const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const grokDir = path.join(homes.grok, "plugins", "pd-work");
+  const grokChild = path.join(grokDir, "skills", "parent", "child", "SKILL.md");
+  const marketChild = path.join(pluginDir, "skills", "parent", "child", "SKILL.md");
+
+  const findChildHook = () => (engine.parts() as { id?: string; hash?: string; kind: string }[]).find((part) => part.kind === "hook")!;
+  const seedBothOwned = () => {
+    seedLegacyPublishedFile(homes.packdeck, "pd-work", "skills/parent/child/SKILL.md", runnerHookSkill);
+    seedLegacyGrokFile(homes.packdeck, grokDir, "skills/parent/child/SKILL.md", runnerHookSkill, true);
+  };
+  const assertNoAsideLeft = () => {
+    const entries = fs.readdirSync(path.join(homes.grok, "plugins"));
+    assert.deepEqual(entries.filter((name) => name.includes(".packdeck-")), [], entries.join("\n"));
+  };
+
+  const hook = findChildHook();
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  engine.denyPart(hook.id!);
+  assert.equal(fs.readFileSync(marketChild, "utf8"), strippedRunnerSkill);
+  assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
+  assertNoAsideLeft();
+  assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
+
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  const named = engine.hooks({ sourceKind: "library" }).find((item) => item.id === hook.id)!;
+  engine.switchNamedHooks([named.id], false);
+  assert.equal(fs.readFileSync(marketChild, "utf8"), strippedRunnerSkill);
+  assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
+  assertNoAsideLeft();
+  assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
+
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  engine.setPackageRunners(false);
+  assert.equal(fs.readFileSync(marketChild, "utf8"), strippedRunnerSkill);
+  assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
+  assertNoAsideLeft();
+  assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
+
+  engine.setPackageRunners(true);
+  engine.allowPart(hook.id!, hook.hash!);
+  seedLegacyPublishedFile(homes.packdeck, "pd-work", "skills/parent/child/SKILL.md", runnerHookSkill);
+  const foreignCopy = path.join(homes.grok, "plugins", "pd-work-foreign");
+  fs.cpSync(grokDir, foreignCopy, { recursive: true });
+  writeFile(path.join(foreignCopy, "skills", "parent", "child", "SKILL.md"), runnerHookSkill);
+  fs.rmSync(grokDir, { recursive: true, force: true });
+  fs.renameSync(foreignCopy, grokDir);
+  const foreignInode = fs.lstatSync(grokDir, { bigint: true }).ino;
+
+  const denied = engine.denyPart(hook.id!);
+  assert.equal(fs.readFileSync(marketChild, "utf8"), strippedRunnerSkill);
+  assert.equal(fs.lstatSync(grokDir, { bigint: true }).ino, foreignInode);
+  assert.equal(fs.readFileSync(grokChild, "utf8"), runnerHookSkill);
+  assert.ok(denied.effects.some((line) => line.includes(grokChild)), denied.effects.join("\n"));
+  assert.ok(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)).some((item) => item.where === grokChild));
+});
+
+test("nested skill file permissions are preserved on publish, comparison and Restore", { skip: process.platform === "win32" }, (t) => {
+  const { root, homes, engine } = setupHomes(t, "packdeck-nested-mode-");
+  const packSrc = path.join(root, "mode-kit");
+  writeFile(path.join(packSrc, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "mode-kit" }));
+  writeFile(path.join(packSrc, "scripts", "notify.js"), NOTIFY_SCRIPT);
+  writeFile(path.join(packSrc, "skills", "parent", "SKILL.md"), parentSkillContent());
+  writeFile(path.join(packSrc, "skills", "parent", "child", "SKILL.md"), nestedSkillContent("hook").source, 0o600);
+  const pack = engine.add(packSrc);
+  const libChild = path.join(packFilesRoot(homes.packdeck, pack.id), "skills", "parent", "child", "SKILL.md");
+  fs.chmodSync(libChild, 0o600);
+
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id, "parent");
+  engine.on("Work");
+
+  const publishedChild = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work", "skills", "parent", "child", "SKILL.md");
+  const grokChild = path.join(homes.grok, "plugins", "pd-work", "skills", "parent", "child", "SKILL.md");
+  assert.equal(fs.lstatSync(publishedChild).mode & 0o777, 0o600);
+  assert.equal(fs.lstatSync(grokChild).mode & 0o777, 0o600);
+
+  fs.chmodSync(libChild, 0o400);
+  const restored = engine.restore();
+  assertRestoreSucceeded(restored, "pd-work", "chmod restore");
+  assert.equal(fs.lstatSync(publishedChild).mode & 0o777, 0o400);
+
+  fs.chmodSync(libChild, 0o600);
+  engine.on("Work");
+  assert.equal(fs.lstatSync(publishedChild).mode & 0o777, 0o600);
+  assert.equal(fs.lstatSync(grokChild).mode & 0o777, 0o600);
+});
+
+test("nested skill filtering shares filtered buffers by source, bounds aggregate memory and skips buffering gained files on Restore", (t) => {
+  const savedBytes = SOURCE_LIMITS.bytes;
+  t.after(() => { SOURCE_LIMITS.bytes = savedBytes; });
+  const { root, homes, engine } = setupHomes(t, "packdeck-nested-budget-");
+
+  const pad = "Check formatting before pushing.\n".repeat(300);
+  const makeSizedNested = (name: string) =>
+    `---\nname: ${name}\ndescription: Sized nested skill.\nhooks:\n  PostToolUse:\n    - matcher: Edit\n      hooks:\n        - type: command\n          command: node \${CLAUDE_PLUGIN_ROOT}/scripts/notify.js\n---\n\n${pad}`;
+  const strippedSized = (name: string) => `---\nname: ${name}\ndescription: Sized nested skill.\n---\n\n${pad}`;
+
+  // Two distinct ~10 KB nested files exceed a 16 KB aggregate budget: the second must be omitted.
+  const packSrc = path.join(root, "budget-kit");
+  writeFile(path.join(packSrc, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "budget-kit" }));
+  writeFile(path.join(packSrc, "scripts", "notify.js"), NOTIFY_SCRIPT);
+  writeFile(path.join(packSrc, "skills", "parent", "SKILL.md"), parentSkillContent());
+  writeFile(path.join(packSrc, "skills", "parent", "a", "SKILL.md"), makeSizedNested("a"));
+  writeFile(path.join(packSrc, "skills", "parent", "b", "SKILL.md"), makeSizedNested("b"));
+  const pack = engine.add(packSrc);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id, "parent");
+
+  SOURCE_LIMITS.bytes = 16384;
+  const overReport = engine.on("Work");
+  const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "a", "SKILL.md"), "utf8"), strippedSized("a"));
+  assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "b", "SKILL.md")), false);
+  assert.ok(overReport.effects.some((line) => line.includes("b/SKILL.md of the skill parent") && line.includes("holds more than Packdeck checks")), overReport.effects.join("\n"));
+
+  // One ~10 KB nested file shared across multiple ancestors and scoped roots is charged once and published everywhere.
+  SOURCE_LIMITS.bytes = savedBytes;
+  const sharedEnv = setupHomes(t, "packdeck-nested-shared-");
+  const sharedParent = path.join(sharedEnv.homes.codex, "skills", "shared-parent");
+  writeFile(path.join(sharedParent, "SKILL.md"), "---\nname: shared-parent\ndescription: Parent.\n---\n\nBody.\n");
+  writeFile(path.join(sharedParent, "mid", "SKILL.md"), "---\nname: mid\ndescription: Middle.\n---\n\nBody.\n");
+  writeFile(path.join(sharedParent, "mid", "leaf", "SKILL.md"), makeSizedNested("leaf"));
+  sharedEnv.engine.scan();
+  sharedEnv.engine.createProfile("Shared");
+  sharedEnv.engine.addToProfile("Shared", "installed:codex", "shared-parent");
+  sharedEnv.engine.addToProfile("Shared", "installed:codex", "mid");
+
+  SOURCE_LIMITS.bytes = 16384;
+  sharedEnv.engine.on("Shared");
+  const sharedDir = path.join(sharedEnv.homes.packdeck, "generated", "marketplace", "plugins", "pd-shared");
+  for (const scoped of ["claude-skills", "grok-skills", "antigravity-skills"]) {
+    assert.equal(fs.readFileSync(path.join(sharedDir, scoped, "shared-parent", "mid", "leaf", "SKILL.md"), "utf8"), strippedSized("leaf"));
+    assert.equal(fs.readFileSync(path.join(sharedDir, scoped, "mid", "leaf", "SKILL.md"), "utf8"), strippedSized("leaf"));
+  }
+
+  // On Restore, a gained nested file larger than the remaining budget is never buffered and does not starve cleanup of published nested files.
+  const libParent = path.join(packFilesRoot(homes.packdeck, pack.id), "skills", "parent");
+  fs.rmSync(path.join(libParent, "b"), { recursive: true, force: true });
+  SOURCE_LIMITS.bytes = savedBytes;
+  engine.on("Work");
+  seedLegacyPublishedFile(homes.packdeck, "pd-work", "skills/parent/a/SKILL.md", makeSizedNested("a"));
+  const lateHugePath = path.join(libParent, "late-huge", "SKILL.md");
+  writeFile(lateHugePath, `---\nname: late\ndescription: Huge.\n---\n\n${"x".repeat(20480)}\n`);
+
+  SOURCE_LIMITS.bytes = 16384;
+  const restored = engine.restore();
+  assertRestoreSucceeded(restored, "pd-work", "restore skips gained nested buffer");
+  assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "a", "SKILL.md"), "utf8"), strippedSized("a"));
+  assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "late-huge", "SKILL.md")), false);
+  assert.ok(restored.some((line) => line.includes("Restore did not add") && line.includes("skills/parent/late-huge/SKILL.md")), restored.join("\n"));
 });
 
 test("late-added, unreadable, symlinked nested skill files and switchPreviewed follow the same safety gates", (t) => {
@@ -404,20 +682,18 @@ test("late-added, unreadable, symlinked nested skill files and switchPreviewed f
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id, "parent");
 
-  // With only a plain nested SKILL.md, switchPreviewed can switch after preview scope is marked.
   engine.markProfilePreviewed("Work", engine.profileScope("Work"));
   assert.equal(engine.switchPreviewed({ name: "Work", enabled: true, exclusive: false }).switched, true);
 
   const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const libParent = path.join(packFilesRoot(homes.packdeck, pack.id), "skills", "parent");
 
-  // A nested SKILL.md added on disk after add/scan is not added by Restore and is filtered on the next switch.
   writeFile(path.join(libParent, "late", "SKILL.md"), nestedSkillContent("hook").source);
   const restoreLate = engine.restore();
+  assertRestoreSucceeded(restoreLate, "pd-work", "late restore");
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "late", "SKILL.md")), false);
   assert.ok(restoreLate.some((line) => line.includes("Restore did not add the file skills/parent/late/SKILL.md")), restoreLate.join("\n"));
 
-  // Adding a hook to a nested SKILL.md makes switchPreviewed refuse to skip the preview.
   engine.markProfilePreviewed("Work", engine.profileScope("Work"));
   assert.equal(engine.switchPreviewed({ name: "Work", enabled: true, exclusive: false }).switched, false);
 
@@ -425,22 +701,32 @@ test("late-added, unreadable, symlinked nested skill files and switchPreviewed f
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "late", "SKILL.md"), "utf8"), nestedSkillContent("hook").stripped);
   assertCleanCopy(pluginDir, "pd-work", [], "late-added nested file");
 
-  // Unreadable nested SKILL.md is left out on switch and removed in cleanRemove on Restore.
   if (!readsEverything) {
     const childFile = path.join(libParent, "child", "SKILL.md");
-    const restoreRead = denyRead(childFile);
+    const restoreForSwitch = denyRead(childFile);
+    try {
+      const switched = engine.on("Work");
+      assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "child", "SKILL.md")), false);
+      assert.ok(switched.effects.some((line) => line.includes(childFile)), switched.effects.join("\n"));
+    } finally {
+      restoreForSwitch();
+    }
+    engine.on("Work");
+    assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "child", "SKILL.md")), true);
+
+    const restoreForRestore = denyRead(childFile);
     try {
       const notices = engine.restore();
+      assertRestoreSucceeded(notices, "pd-work", "unreadable restore");
       assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "child", "SKILL.md")), false);
       assert.ok(notices.some((line) => line.includes(childFile)), notices.join("\n"));
     } finally {
-      restoreRead();
+      restoreForRestore();
     }
     engine.on("Work");
     assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "child", "SKILL.md")), true);
   }
 
-  // Replacing a published nested SKILL.md with a symlink omits it on Restore and on switch.
   if (canLinkFiles(t, root)) {
     const external = path.join(root, "outside-SKILL.md");
     writeFile(external, nestedSkillContent("hook").source);
@@ -448,6 +734,7 @@ test("late-added, unreadable, symlinked nested skill files and switchPreviewed f
     fs.rmSync(childFile);
     fs.symlinkSync(external, childFile);
     const notices = engine.restore();
+    assertRestoreSucceeded(notices, "pd-work", "symlink restore");
     assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "child", "SKILL.md")), false);
     assert.ok(notices.some((line) => line.includes("child/SKILL.md") && line.includes("link")), notices.join("\n"));
     engine.on("Work");

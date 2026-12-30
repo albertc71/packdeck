@@ -1870,8 +1870,9 @@ export const DECLARATION_FILES: { file: string; form: Target; kind: ExecPart["ki
   { file: "mcp_config.json", form: "antigravity", kind: "server" },
 ];
 // Folders whose Markdown files an agent reads as commands, subagents or skills, whose front matter can declare hooks
-// and tool servers.
-const TEXT_FOLDERS = ["commands", "agents", "skills", "command-skills"];
+// and tool servers. Marketplace manifests omit grok-skills/, which Grok Build's projection routes as skills, so it is
+// audited here too before any saved copy is reused.
+const TEXT_FOLDERS = ["commands", "agents", "skills", "command-skills", "grok-skills"];
 const ROUTE_KEYS = ["hooks", "mcpServers", "commands", "agents", "skills"];
 
 // unverified is what the audit says of a declaration, or of a place where one would be, that it could not read, such as
@@ -2262,7 +2263,10 @@ export function readPayload(source: PayloadSource): Payload {
       if (gated.values.has("mcpServers")) add(readDeclarations("claude", "server", gated.values.get("mcpServers"), true), file, true);
   };
   const walkAs = (place: string, top: string) => walk(spell(place), top, readText(top));
-  for (const top of TEXT_FOLDERS) walk(conventional.get(top)!, top, readText(top));
+  for (const top of TEXT_FOLDERS) {
+    const kind = top === "grok-skills" ? "skills" : top;
+    walk(conventional.get(top)!, kind, readText(kind));
+  }
   // A place a manifest names is a folder of such files, or one file read whatever its name.
   for (const { key, place } of textPlaces) {
     // A place already walked as this kind of file, or a file already read, is not asked about again.

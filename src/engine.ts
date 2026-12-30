@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -4736,11 +4736,14 @@ function refreshWithdrawnApprovals(
   try {
     const orphans = removeOrphanPlugins(options.home);
     effects = [...orphans];
-    effects.push(...writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes));
+    const writtenSlugs = new Set<string>();
+    const grokOverrides = new Map<string, GrokPluginOverrides>();
+    effects.push(...writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes, undefined, grokOverrides, writtenSlugs));
     if (holds) {
       const report = apply(options.home, options, { approvals });
       return { ...report, effects: [...orphans, ...report.effects] };
     }
+    effects.push(...refreshWithdrawnGrokCopies(options.home, options, writtenSlugs, grokOverrides));
   } catch (error) {
     return { effects: [...effects, `${failPrefix}: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
   }

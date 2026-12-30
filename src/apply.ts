@@ -1956,7 +1956,7 @@ function isSkillMdFile(relative: string): boolean {
   return path.posix.basename(relative.replaceAll("\\", "/")).toLowerCase() === "skill.md";
 }
 
-type GrokPluginOverrides = {
+export type GrokPluginOverrides = {
   hooksJson?: Buffer | null;
   omitFiles?: Set<string>;
   extraFiles?: Map<string, Buffer>;
@@ -1971,6 +1971,53 @@ type SubagentReaders = Map<string, string[]>;
 type WriteDedupe = ProfilePluginDedupe & { previousOmissions?: Map<string, SkillOmission> };
 
 type RestoreHelper = { folder: string; from: string; skill: SkillRecord };
+type RestoreNestedSkill = { folder: string; from: string; file: string; skill: SkillRecord };
+type NestedSkillRead =
+  | { kind: "ok"; bytes: Buffer; mode: number; removed: string[] }
+  | { kind: "malformed" }
+  | { kind: "over-budget" }
+  | { kind: "unread"; cause: unknown };
+
+// Reads and front-matter-filters a nested SKILL.md at most once per resolved source path across a write, sharing its
+// filtered Buffer and bounding aggregate buffered bytes across distinct nested files.
+function readNestedSkillFile(
+  source: string,
+  budget: { remaining: number },
+  cache: Map<string, NestedSkillRead>,
+): NestedSkillRead {
+  const key = path.resolve(source);
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  let loaded: PackFile;
+  try {
+    loaded = readPackFile(source, { remaining: budget.remaining })!;
+  } catch (error) {
+    if (error instanceof OverBudget) {
+      const result: NestedSkillRead = { kind: "over-budget" };
+      cache.set(key, result);
+      return result;
+    }
+    if (error instanceof SourceUnread) {
+      const result: NestedSkillRead = { kind: "unread", cause: error.cause };
+      cache.set(key, result);
+      return result;
+    }
+    throw error;
+  }
+  const gated = gateFrontMatter(loaded.bytes);
+  if (!gated) {
+    const result: NestedSkillRead = { kind: "malformed" };
+    cache.set(key, result);
+    return result;
+  }
+  budget.remaining = Math.max(0, budget.remaining - gated.bytes.length);
+  const result: NestedSkillRead = { kind: "ok", bytes: gated.bytes, mode: loaded.mode, removed: gated.removed };
+  cache.set(key, result);
+  return result;
+}
+
+const NESTED_DECLARATIONS_NOTICE = "nested skill files do not carry hooks or tool servers";
+const NESTED_MALFORMED_REASON = "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see";
 function unreadReason(failed: Map<string, unknown>, off = ""): string {
   const files = [...failed].map(([file, error]) => `${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`);
   return `${off}Packdeck could not read ${files.join(", ")}. The next skill or profile switch tries ${files.length === 1 ? "it" : "them"} again`;
@@ -1996,12 +2043,13 @@ export function publishedCommandName(subRel: string): string {
 // linked command or subagent folder that could not be read or used, and of each of the person's own subagents and
 // commands left out while it is switched off; in places, the place
 // in the plugin of each unreadable file or folder of a skill it still holds; in helpers, by its place in the plugin, each
-// readable plain helper file of a skill it still holds; and in switchedOff, by its place in the plugin, each file made
-// from a switched-off subagent or command, with its name. Only Restore gives helpers and switchedOff.
+// readable plain helper file of a skill it still holds; in nestedSkills, each nested SKILL.md for Restore to inspect only
+// when published; and in switchedOff, by its place in the plugin, each file made from a switched-off subagent or command,
+// with its name. Only Restore gives helpers, nestedSkills and switchedOff.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: WriteDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff?: Map<string, string>; helpers?: Map<string, RestoreHelper> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: WriteDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff?: Map<string, string>; helpers?: Map<string, RestoreHelper>; nestedSkills?: Map<string, RestoreNestedSkill> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
   const notices: string[] = [];
   const leaveOut = (what: string, from: string | null, why: string, inRestore = true) => {
     const line = `${profile.name}: left out ${what}${from === null ? "" : ` from ${from}`}; ${why}`;
@@ -2069,7 +2117,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         recordStaged(staged, entry.name, exact);
         return;
       }
-      const fd = createFile(entry.name, target, entry.mode ?? 0o666);
+      const openMode = entry.mode === null ? 0o666 : (entry.mode & 0o777) | 0o200;
+      const fd = createFile(entry.name, target, openMode);
       try {
         writeAll(fd, entry.bytes);
         if (entry.mode !== null) fs.fchmodSync(fd, entry.mode);
@@ -2256,26 +2305,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       }
       return result;
     };
-    // A nested SKILL.md inside another skill never receives approved hooks here: when the profile holds the whole pack,
-    // the nested skill gets its own top-level folder subject to its own switches, dedupe and name claims.
-    const nestedSkillText = (bytes: Buffer, what: string, from: string, isWhole: boolean): Buffer | null => {
-      const gated = gateFrontMatter(bytes);
-      if (!gated) {
-        leaveOut(what, from, "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see");
-        return null;
-      }
-      if (gated.removed.length > 0) {
-        notices.push(`${profile.name}: left out the ${gated.removed.join(" and ")} that ${what} from ${from} declares in its front matter; ${isWhole ? "nested skill files do not carry hooks or tool servers" : "they come only with the whole pack"}`);
-      }
-      return gated.bytes;
-    };
     // Every skill or profile switch and Restore works through every profile, so refusing a file that cannot be read would
     // block them all.
     const leaveOutUnread = (what: string, from: string, failed: Map<string, unknown>, off = "") => {
       leaveOut(what, from, unreadReason(failed, off));
     };
-    // Each skill's files that could not be read, by full path. A write that is not dry finds them only once it compares or
-    // copies the files.
+    // Each skill's files that could not be read, by full path. A real write finds unread nested SKILL.md files while
+    // filtering them, and other helper read failures once it compares or copies the files.
     const unreadFiles: { skill: SkillRecord; failed: Map<string, unknown>; closed: Map<string, unknown> }[] = [];
     const leaveOutUnreadFiles = () => {
       for (const { skill, failed, closed } of unreadFiles) {
@@ -2333,6 +2369,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       return `${harness}-skills`;
     };
     const skillNames = new Map(COPY_HARNESSES.map((harness) => [harness, new Map<string, SkillRecord>()]));
+    const nestedBudget = { remaining: SOURCE_LIMITS.bytes };
+    const nestedCache = new Map<string, NestedSkillRead>();
     for (const { skill, text, harnesses: offered } of skills) {
       // A profile gives an agent one skill of a name, the first it holds. Adding refuses a second, but one that appears
       // in a folder the profile holds whole is first met here, and every switch writes every profile, so throwing would
@@ -2370,32 +2408,37 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       if (leftOut.length > 0) leaveOut(`${leftOut.join(", ")} of the skill ${skill.name}`, skill.packId, `${leftOut.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`);
       const failed = new Map<string, unknown>();
       unreadFiles.push({ skill, failed, closed });
-      // Nested SKILL.md files are read once and filtered like top-level skill files; non-skill helpers are checked for
-      // readability during Restore so unreadable ones are left out and recorded.
-      const nestedTexts = new Map<string, Buffer>();
+      // Nested SKILL.md files are filtered like top-level skill files and never receive approved hooks here: when the
+      // profile holds the whole pack, the nested skill gets its own top-level folder subject to its own switches, dedupe
+      // and name claims. Restore defers reading nested SKILL.md files until it knows which ones exist on disk.
+      const nestedFiles = new Map<string, { bytes: Buffer; mode: number }>();
+      const deferredNested: string[] = [];
       const omittedNested = new Set<string>();
       const readableHelpers: string[] = [];
       for (const file of files) {
         if (file === "SKILL.md") continue;
         const source = path.join(skill.directory, file);
         if (isSkillMdFile(file)) {
-          let raw: Buffer;
-          try {
-            raw = readPackFile(source, { remaining: SOURCE_LIMITS.bytes })!.bytes;
-          } catch (error) {
-            omittedNested.add(file);
-            if (error instanceof OverBudget) {
-              leaveOut(`${file} of the skill ${skill.name}`, skill.packId, "it holds more than Packdeck checks");
-            } else if (error instanceof SourceUnread) {
-              failed.set(source, error.cause);
-            } else {
-              throw error;
-            }
+          if (dry && unread?.nestedSkills) {
+            deferredNested.push(file);
             continue;
           }
-          const filtered = nestedSkillText(raw, `${file} of the skill ${skill.name}`, skill.packId, wholePackIds.has(skill.packId));
-          if (!filtered) omittedNested.add(file);
-          else nestedTexts.set(file, filtered);
+          const read = readNestedSkillFile(source, nestedBudget, nestedCache);
+          if (read.kind === "over-budget") {
+            omittedNested.add(file);
+            leaveOut(`${file} of the skill ${skill.name}`, skill.packId, "it holds more than Packdeck checks");
+          } else if (read.kind === "unread") {
+            omittedNested.add(file);
+            failed.set(source, read.cause);
+          } else if (read.kind === "malformed") {
+            omittedNested.add(file);
+            leaveOut(`${file} of the skill ${skill.name}`, skill.packId, NESTED_MALFORMED_REASON);
+          } else {
+            if (read.removed.length > 0) {
+              notices.push(`${profile.name}: left out the ${read.removed.join(" and ")} that ${file} of the skill ${skill.name} from ${skill.packId} declares in its front matter; ${NESTED_DECLARATIONS_NOTICE}`);
+            }
+            nestedFiles.set(file, { bytes: read.bytes, mode: read.mode });
+          }
           continue;
         }
         if (dry) {
@@ -2411,8 +2454,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         const folder = `${root}/${skillLinkName(skill.name)}`;
         if (dry) {
           dry.set(`${folder}/SKILL.md`, text);
-          for (const [file, nestedText] of nestedTexts) {
-            dry.set(`${folder}/${file.split(path.sep).join("/")}`, nestedText);
+          for (const [file, nested] of nestedFiles) {
+            dry.set(`${folder}/${file.split(path.sep).join("/")}`, nested.bytes);
+          }
+          if (unread?.nestedSkills) {
+            for (const file of deferredNested) {
+              const rel = file.split(path.sep).join("/");
+              unread.nestedSkills.set(`${folder}/${rel}`, { folder, from: path.join(skill.directory, file), file: rel, skill });
+            }
           }
           skillFolders?.add(folder);
           if (unread?.helpers) {
@@ -2424,14 +2473,18 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           continue;
         }
         kept?.set(`${folder}/SKILL.md`, text);
-        for (const [file, nestedText] of nestedTexts) {
-          kept?.set(`${folder}/${file.split(path.sep).join("/")}`, nestedText);
+        for (const [file, nested] of nestedFiles) {
+          kept?.set(`${folder}/${file.split(path.sep).join("/")}`, nested.bytes);
         }
         for (const file of files) {
           if (omittedNested.has(file)) continue;
           const relativeName = `${folder}/${file.split(path.sep).join("/")}`;
-          const rendered = file === "SKILL.md" ? text : nestedTexts.get(file);
-          entries.push(rendered !== undefined ? { name: relativeName, bytes: rendered, mode: null } : { name: relativeName, from: path.join(skill.directory, file), unread: failed });
+          if (file === "SKILL.md") {
+            entries.push({ name: relativeName, bytes: text, mode: null });
+          } else {
+            const nested = nestedFiles.get(file);
+            entries.push(nested !== undefined ? { name: relativeName, bytes: nested.bytes, mode: nested.mode } : { name: relativeName, from: path.join(skill.directory, file), unread: failed });
+          }
         }
       }
       for (const source of [...failed.keys(), ...closed.keys()]) {
@@ -2958,7 +3011,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   const skillFolders = new Set<string>();
   const notices: string[] = [];
   const helpers = new Map<string, RestoreHelper>();
-  const unread = { notices, places: [] as string[], switchedOff: new Map<string, string>(), helpers };
+  const nestedSkills = new Map<string, RestoreNestedSkill>();
+  const unread = { notices, places: [] as string[], switchedOff: new Map<string, string>(), helpers, nestedSkills };
   writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe, undefined, homes, undefined, unread);
   const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
   const seenFolder = folderOf(sight);
@@ -3063,11 +3117,63 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     for (const [skill, failed] of unreadHelpers) {
       notices.push(`${profile.name}: left out ${unreadSkillFilesWhat(skill, failed.size)} from ${skill.packId}; ${unreadReason(failed)}`);
     }
+    // Read and filter only nested SKILL.md files already published on disk; gained ones are never added by Restore, so
+    // they are only checked for readability without buffering their bytes.
+    const nestedBudget = { remaining: SOURCE_LIMITS.bytes };
+    const nestedCache = new Map<string, NestedSkillRead>();
+    const nestedModes = new Map<string, number>();
+    const gainedNested: string[] = [];
+    const unreadNested = new Map<SkillRecord, Map<string, unknown>>();
+    const notedNested = new Set<string>();
+    const noteNestedOnce = (entry: RestoreNestedSkill, line: string) => {
+      const key = `${entry.skill.directory}\0${entry.file}`;
+      if (notedNested.has(key)) return;
+      notedNested.add(key);
+      notices.push(line);
+    };
+    for (const [file, entry] of nestedSkills) {
+      if (!actual.has(file)) {
+        try {
+          fs.closeSync(fs.openSync(entry.from, OPEN_PLAIN));
+          gainedNested.push(file);
+        } catch (error) {
+          const failed = unreadNested.get(entry.skill) ?? new Map<string, unknown>();
+          failed.set(entry.from, error);
+          unreadNested.set(entry.skill, failed);
+        }
+        continue;
+      }
+      const read = readNestedSkillFile(entry.from, nestedBudget, nestedCache);
+      if (read.kind === "over-budget") {
+        noteNestedOnce(entry, `${profile.name}: left out ${entry.file} of the skill ${entry.skill.name} from ${entry.skill.packId}; it holds more than Packdeck checks`);
+        unread.places.push(file);
+      } else if (read.kind === "unread") {
+        const failed = unreadNested.get(entry.skill) ?? new Map<string, unknown>();
+        failed.set(entry.from, read.cause);
+        unreadNested.set(entry.skill, failed);
+        unread.places.push(file);
+      } else if (read.kind === "malformed") {
+        noteNestedOnce(entry, `${profile.name}: left out ${entry.file} of the skill ${entry.skill.name} from ${entry.skill.packId}; ${NESTED_MALFORMED_REASON}`);
+        unread.places.push(file);
+      } else {
+        if (read.removed.length > 0) {
+          noteNestedOnce(entry, `${profile.name}: left out the ${read.removed.join(" and ")} that ${entry.file} of the skill ${entry.skill.name} from ${entry.skill.packId} declares in its front matter; ${NESTED_DECLARATIONS_NOTICE}`);
+        }
+        target.set(file, read.bytes);
+        nestedModes.set(file, read.mode);
+      }
+    }
+    for (const [skill, failed] of unreadNested) {
+      notices.push(`${profile.name}: left out ${unreadSkillFilesWhat(skill, failed.size)} from ${skill.packId}; ${unreadReason(failed)}`);
+    }
     for (const [file, wrote] of actual) {
       if (file === CODEX_MANIFEST) continue;
       const want = target.get(file);
       if (want !== undefined) {
-        if (want.length !== wrote.len || digest(want) !== wrote.sum) cleanReplace.set(file, { bytes: want });
+        const wantMode = nestedModes.get(file);
+        if (want.length !== wrote.len || digest(want) !== wrote.sum || (wantMode !== undefined && permissionsOf(wantMode) !== fileModes.get(file))) {
+          cleanReplace.set(file, wantMode !== undefined ? { bytes: want, mode: wantMode } : { bytes: want });
+        }
       } else if (!isSkillHelper(file) || unread.places.some((place) => file === place || file.startsWith(`${place}/`))) {
         // Unreadable files must go even if the helper update cannot fit.
         cleanRemove.push(file);
@@ -3075,7 +3181,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         helperRemove.push(file);
       }
     }
-    const added = [...target.keys()].filter((file) => file !== CODEX_MANIFEST && !actual.has(file));
+    const added = [...[...target.keys()].filter((file) => file !== CODEX_MANIFEST && !actual.has(file)), ...gainedNested];
     // From here the record says what is there: each name with the file found there alone, and each file left by a stopped
     // Restore still as one Packdeck may have made.
     // Each folder present on disk with the very folder the full check found there.
@@ -3758,7 +3864,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
 // whose route is not plain, or that Packdeck cannot verify as the one it published, is skipped and its name put in
 // skipped, and the others are still changed. With notices given there, each plugin's notices go into it as that plugin is
 // done, so a later plugin's failure does not lose them. writes is for a change that may be put back, never beside a route.
-export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[]; rehearse?: boolean }, homes?: Homes, writes?: PluginWrites): string[] {
+export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[]; rehearse?: boolean }, homes?: Homes, writes?: PluginWrites, grokOverridesOut?: Map<string, GrokPluginOverrides>, writtenSlugs?: Set<string>): string[] {
   const packs = loadPacks(home);
   const { switches, error }: ReturnType<typeof readSwitches> = route ? { switches: loadSwitches(home) } : readSwitches(home);
   const profileList = route?.profiles ?? loadProfiles(home);
@@ -3792,7 +3898,9 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
           route.notices.push(...said);
           return [];
         }
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, writes?.changed, dedupe, undefined, homes, undefined, writes?.leftOut && { notices: writes.leftOut, places: [] });
+        const said = writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, writes?.changed, dedupe, grokOverridesOut, homes, undefined, writes?.leftOut && { notices: writes.leftOut, places: [] });
+        writtenSlugs?.add(slug);
+        return said;
       } catch (error) {
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
@@ -4135,6 +4243,60 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     }
   }
   return effects;
+}
+
+// Refreshes verified, Packdeck-owned Grok Build copies for active profiles after an approval withdrawal that did not
+// run apply() (for example, when an active profile selects only a parent skill). Leaves unowned, closed or absent
+// Grok copies alone, and copies only from a generated plugin written and verified in this pass.
+export function refreshWithdrawnGrokCopies(
+  home: string,
+  options: ApplyOptions,
+  writtenSlugs: ReadonlySet<string>,
+  grokOverrides: ReadonlyMap<string, GrokPluginOverrides>,
+): string[] {
+  if (writtenSlugs.size === 0 || options.homes.inactiveAgents?.includes("grok") || isLeftOut(options.homes.grok) || !isFolder(options.homes.grok)) return [];
+  const state = loadState(home);
+  if (!state.grokPlugins || Object.keys(state.grokPlugins).length === 0) return [];
+  const checked = grokPluginsFolder(options);
+  if ("refusal" in checked || isLeftOut(checked.folder)) return [];
+  const profiles = loadProfiles(home);
+  const check = plainUnder(home);
+  const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
+  const effects: string[] = [];
+  try {
+    for (const profile of profiles) {
+      if (!profile.on) continue;
+      const slug = pluginSlug(profile.name);
+      if (!writtenSlugs.has(slug)) continue;
+      const dest = path.join(checked.folder, slug);
+      if (isLeftOut(dest)) continue;
+      const recorded = state.grokPlugins[copyKey(dest)];
+      if (!recorded || !pathExists(dest) || !isPlainGrokFolder(options, dest)) continue;
+      if (!sameCustody(antigravityCopy(dest), recorded)) continue;
+      const source = path.join(home, "generated", "marketplace", "plugins", slug);
+      if (!publishedAsWritten(home, slug, source, check)) continue;
+      const hash = wholeCopyHash(source);
+      if (hash === null || !publishedAsWritten(home, slug, source, check)) continue;
+      const refused = publishGrokPlugin(home, options, state, slug, changes, hash, grokOverrides.get(slug));
+      if (refused) effects.push(refused);
+    }
+  } catch (error) {
+    const extra = [...changes.stages, ...changes.notices];
+    if (extra.length > 0) throw new PackdeckError(`${errorMessage(error)}. ${extra.join(". ")}`);
+    throw error;
+  } finally {
+    if (changes.changed || changes.stages.length > 0) saveState(home, state);
+    for (const settle of changes.settle) {
+      try {
+        const left = settle();
+        if (left) changes.notices.push(left);
+      } catch (settleError) {
+        changes.notices.push(`Packdeck could not remove a ${GROK_NAME} plugin folder it set aside: ${errorMessage(settleError)}`);
+      }
+    }
+    if (changes.settle.length > 0) saveState(home, state);
+  }
+  return [...effects, ...changes.notices, ...changes.stages];
 }
 
 // Each copy of a generated plugin an agent may load that holds a hook or tool server beyond what Packdeck writes for
