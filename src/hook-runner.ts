@@ -340,6 +340,12 @@ export function inferHookDialect(hook: HookRecord): HookDialect {
   return "claude";
 }
 
+const CURSOR_POST_TOOL_MAP = new Map<string, string>([
+  ["Bash", "Shell"],
+  ["Edit", "Write"],
+  ["MultiEdit", "Write"],
+]);
+
 const COPILOT_RUNTIME_TO_CLAUDE_TOOL = new Map<string, string>([
   ["bash", "Bash"],
   ["powershell", "Bash"],
@@ -418,16 +424,27 @@ function isPascalCaseEvent(event: string): boolean {
   return /^[A-Z][a-z]/.test(event);
 }
 
-function firstMatcherToken(matcher: string): string | undefined {
+function firstMatcherToken(matcher: string, allowMcpPrefix = false): string | undefined {
+  // Cursor matches MCP tools as MCP:<tool_name>.
+  const pattern = allowMcpPrefix ? /^(?:MCP:)?[A-Za-z0-9_.-]+$/ : /^[A-Za-z0-9_.-]+$/;
   return matcher
     .trim()
     .split("|")
     .map((part) => part.trim())
-    .find((part) => part && part !== "*" && /^[A-Za-z0-9_.-]+$/.test(part));
+    .find((part) => part && part !== "*" && pattern.test(part));
 }
 
-function inferToolFromMatcher(matcher: string, dialect: HookDialect, copilotPascal = false): { toolName: string; argsTool: string } {
-  const firstToken = firstMatcherToken(matcher);
+function inferToolFromMatcher(
+  matcher: string,
+  dialect: HookDialect,
+  copilotPascal = false,
+  cursorPostToolUse = false,
+): { toolName: string; argsTool: string } {
+  const firstToken = firstMatcherToken(matcher, cursorPostToolUse);
+  if (cursorPostToolUse) {
+    const toolName = firstToken ? (CURSOR_POST_TOOL_MAP.get(firstToken) ?? firstToken) : "Shell";
+    return { toolName, argsTool: toolName };
+  }
   if (dialect === "antigravity") {
     const toolName = firstToken ? (ANTIGRAVITY_TOOL_MAP.get(firstToken) ?? firstToken) : "run_command";
     return { toolName, argsTool: toolName };
@@ -489,12 +506,14 @@ function canonicalEventForDialect(dialect: HookDialect, rawEvent: string | undef
   const norm = normalizeHookEvent(rawEvent ?? "");
   if (dialect === "cursor") {
     if (!norm || norm === "pretooluse" || norm === "beforeshellexecution" || norm === "hookscript") return "beforeShellExecution";
-    if (norm === "posttooluse" || norm === "aftershellexecution") return "afterShellExecution";
+    if (norm === "posttooluse") return "postToolUse";
+    if (norm === "aftershellexecution") return "afterShellExecution";
     if (norm === "beforereadfile") return "beforeReadFile";
     if (norm === "afterfileedit") return "afterFileEdit";
     if (norm === "beforemcpexecution") return "beforeMCPExecution";
     if (norm === "userpromptsubmit" || norm === "beforesubmitprompt") return "beforeSubmitPrompt";
-    if (norm === "stop" || norm === "sessionend") return "stop";
+    if (norm === "stop") return "stop";
+    if (norm === "sessionend") return "sessionEnd";
     return rawEvent?.trim() || "beforeShellExecution";
   }
   if (dialect === "copilot") {
@@ -555,7 +574,9 @@ export function buildHookStdinPreset(
 ): HookEventPreset {
   const canonicalEvent = canonicalEventForDialect(dialect, event);
   const copilotPascal = dialect === "copilot" && isPascalCaseEvent(canonicalEvent);
-  const { toolName, argsTool } = inferToolFromMatcher(matcher, dialect, copilotPascal);
+  // Scope Cursor's MCP:<tool_name> matching and tool renames to postToolUse so beforeMCPExecution keeps literal names.
+  const cursorPostToolUse = dialect === "cursor" && canonicalEvent === "postToolUse";
+  const { toolName, argsTool } = inferToolFromMatcher(matcher, dialect, copilotPascal, cursorPostToolUse);
   const toolInput = toolInputFor(argsTool, cwd, dialect);
 
   if (dialect === "antigravity") {
@@ -638,6 +659,23 @@ export function buildHookStdinPreset(
       workspace_roots: [cwd],
       cwd,
     };
+    if (canonicalEvent === "postToolUse") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${DESKTOP} postToolUse`,
+        description: `After a ${DESKTOP} tool call completes`,
+        payload: {
+          ...common,
+          tool_name: toolName,
+          tool_input: toolInput,
+          // Cursor documents tool_output as a JSON-stringified result string rather than an object.
+          tool_output: JSON.stringify({ exitCode: 0, stdout: "hello\n" }),
+          tool_use_id: "toolu_packdeck_01",
+          duration: 12,
+        },
+      };
+    }
     if (canonicalEvent === "afterShellExecution") {
       return {
         dialect,
@@ -685,6 +723,22 @@ export function buildHookStdinPreset(
         label: `${DESKTOP} beforeSubmitPrompt`,
         description: `Before submitting a prompt in ${DESKTOP}`,
         payload: { ...common, prompt: "Inspect the workspace." },
+      };
+    }
+    if (canonicalEvent === "sessionEnd") {
+      return {
+        dialect,
+        event: canonicalEvent,
+        label: `${DESKTOP} sessionEnd`,
+        description: `When a ${DESKTOP} session ends`,
+        payload: {
+          ...common,
+          session_id: "packdeck-test-session",
+          reason: "completed",
+          duration_ms: 1200,
+          is_background_agent: false,
+          final_status: "completed",
+        },
       };
     }
     if (canonicalEvent === "stop") {
@@ -1070,11 +1124,13 @@ const DIALECT_PRESET_EVENTS: Record<HookDialect, string[]> = {
   cursor: [
     "beforeShellExecution",
     "afterShellExecution",
+    "postToolUse",
     "beforeReadFile",
     "afterFileEdit",
     "beforeMCPExecution",
     "beforeSubmitPrompt",
     "stop",
+    "sessionEnd",
   ],
   copilot: [
     "preToolUse",
