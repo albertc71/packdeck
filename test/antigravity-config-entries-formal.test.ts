@@ -9,6 +9,7 @@ import { loadedPlugins } from "../src/dedupe.ts";
 import { scanNativePlugins } from "../src/native-plugins.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { Profile } from "../src/types.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // The text of an entry, what it asks for, and "refused" for each value that makes agy ignore every entry.
@@ -56,8 +57,8 @@ test("bounded check: one entry agy refuses in config.json makes the plugin list 
 
     assert.equal(plugins.get("pd-daily")!.state, ignored || ENTRIES[daily] !== false ? "on" : "off", text);
     assert.equal(plugins.get("pd-weekly")!.state, !ignored && ENTRIES[weekly] === true ? "on" : "off", text);
+    assert.equal(plugins.get("team-lint")?.state, gone === "absent" ? undefined : "off", text);
     if (ignored) {
-      if (gone !== "absent") assert.equal(plugins.get("team-lint")!.state, "off", text);
       // Each ignored entry names the one to correct, which carries the warning.
       const because = `Antigravity ignores every entry in config.json plugins because of an invalid value for "${refused[0]}"${refused.length > 1 ? ` and ${refused.length - 1} more` : ""}`;
       for (const [id, entry] of Object.entries(written)) {
@@ -73,3 +74,75 @@ test("bounded check: one entry agy refuses in config.json makes the plugin list 
   }
   assert.equal(checked, 4913);
 });
+
+const folderCases = ["absent", "readable", "closed", "outside link", "unresolvable link", "dangling link"] as const;
+const cannotDenyTraversal = readsEverything || (process.platform === "win32" && "Windows permits lookup through a folder that denies listing");
+for (const folder of folderCases) {
+  test(`bounded check: folderless Antigravity entries when plugin lookup is ${folder}`, {
+    skip: (folder === "closed" && readsEverything) || (folder === "unresolvable link" && cannotDenyTraversal),
+  }, (t) => {
+    const root = scratchFolder(t, "packdeck-agy-folderless-");
+    const homes = defaultHomes(root);
+    const pluginsDir = path.join(homes.gemini, "plugins");
+    const settings = path.join(homes.gemini, "config.json");
+    fs.mkdirSync(homes.gemini, { recursive: true });
+    if (folder !== "absent") fs.mkdirSync(pluginsDir);
+    let reopen: (() => void) | undefined;
+    if (folder === "outside link" || folder === "dangling link") {
+      const outside = path.join(root, "not-in-plugins");
+      if (folder === "outside link") {
+        fs.mkdirSync(outside);
+        fs.writeFileSync(path.join(outside, "plugin.json"), '{ "version": "1.0.0" }');
+      }
+      fs.symlinkSync(outside, path.join(pluginsDir, "team-lint"), process.platform === "win32" ? "junction" : "dir");
+    } else if (folder === "unresolvable link") {
+      const locked = path.join(root, "locked");
+      const target = path.join(locked, "team-lint");
+      fs.mkdirSync(target, { recursive: true });
+      fs.writeFileSync(path.join(target, "plugin.json"), '{ "version": "1.0.0" }');
+      fs.symlinkSync(target, path.join(pluginsDir, "team-lint"), "dir");
+      reopen = denyRead(locked);
+    } else if (folder === "closed") {
+      reopen = denyRead(pluginsDir);
+    }
+    const kinds = Object.keys(ENTRIES) as Entry[];
+    const otherEntries = ['{ "enabled": true }', "false"] as const;
+    const unchecked = folder === "closed" || folder === "outside link" || folder === "unresolvable link";
+    try {
+      for (const entry of kinds) for (const otherEntry of otherEntries) {
+        const otherRefused = otherEntry === "false";
+        const text = `{ "plugins": { ${entry === "absent" ? "" : `"team-lint": ${entry}, `}"team-other": ${otherEntry} } }`;
+        fs.writeFileSync(settings, text);
+        const report = scanNativePlugins(homes, homes.packdeck);
+        const found = report.plugins.find(({ pluginId }) => pluginId === "team-lint");
+        const other = report.plugins.find(({ pluginId }) => pluginId === "team-other");
+        const label = `${folder}: ${text}`;
+        assert.equal(report.summary.on, 0, label);
+        assert.equal(other?.state, folder === "closed" ? "unknown" : "off", label);
+        if (folder === "outside link") assert.ok(report.warnings.includes("Antigravity: skipped plugin symlink outside plugins/: team-lint"), label);
+        if (folder === "unresolvable link") assert.ok(report.warnings.includes("Antigravity: could not resolve plugin folder: team-lint"), label);
+        if (folder === "dangling link") assert.deepEqual(report.warnings, [], label);
+        if (entry === "absent") {
+          assert.equal(found, undefined, label);
+          continue;
+        }
+
+        assert.ok(found, label);
+        const setting = ENTRIES[entry];
+        const ignored = setting === "refused" || otherRefused;
+        const effectiveSetting = ignored ? undefined : setting;
+        const culprit = setting === "refused" ? "team-lint" : "team-other";
+        assert.equal(found.state, unchecked && effectiveSetting !== false ? "unknown" : "off", label);
+        assert.equal(found.installationUnknown, unchecked ? true : undefined, label);
+        assert.equal(found.installPath, null, label);
+        assert.equal(found.warnings.includes("Listed in config.json plugins without a folder in plugins/"), !unchecked, label);
+        if (effectiveSetting === false) assert.equal(found.stateDetail, "Disabled in config.json plugins", label);
+        else if (!unchecked) assert.equal(found.stateDetail, "No matching folder in plugins/", label);
+        else if (ignored) assert.match(found.stateDetail, new RegExp(`ignores every entry.*"${culprit}"`), label);
+        else assert.equal(found.stateDetail, folder === "closed" ? "Could not check plugins folder" : "Could not check this plugin folder", label);
+      }
+    } finally {
+      reopen?.();
+    }
+  });
+}
