@@ -5,7 +5,6 @@ import { loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import {
   activeCopies,
   applyAfterHookSwitch,
-  PARTS_RECORD,
   placesOf,
   checkNativeHook,
   piExtensionMatches,
@@ -16,7 +15,8 @@ import {
   type NativeHook,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
-import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { publicHookRecord } from "./hook-env.ts";
+import { closedBy, folderEntries, isLeftOut, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
   antigravityPluginEnabled,
   antigravityRuns,
@@ -50,7 +50,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, PARTS_RECORD, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
@@ -288,9 +288,10 @@ function readPiExtensionExclusions(piHome: string): string[] {
   }
 }
 
-function readAllowManagedHooksOnly(homes: Homes): boolean | null {
+function readAllowManagedHooksOnly(homes: Homes, { skipLeftOut = false } = {}): boolean | null {
   let unknown = false;
   for (const file of grokPolicyFiles(homes)) {
+    if (skipLeftOut && isLeftOut(file)) continue;
     const text = safeReadText(file, true);
     if (text && settingsRead(file, () => managedHooksOnly(text), () => false)) return true;
     if (unreadInLibrary(file)) unknown = true;
@@ -467,7 +468,22 @@ function collectHandlerHookConditions(
   return out;
 }
 
-function extractHookDetails(record: Record<string, unknown>): {
+function extractHookTimeout(record: Record<string, unknown>, copilot = false): number | undefined {
+  // Copilot documents timeoutSec as primary and timeout as an alias used only when timeoutSec is absent.
+  if (copilot && Object.hasOwn(record, "timeoutSec") && record.timeoutSec !== undefined) {
+    return typeof record.timeoutSec === "number" && Number.isFinite(record.timeoutSec) && record.timeoutSec > 0
+      ? record.timeoutSec
+      : undefined;
+  }
+  return typeof record.timeout === "number" && Number.isFinite(record.timeout) && record.timeout > 0
+    ? record.timeout
+    : undefined;
+}
+
+function extractHookDetails(
+  record: Record<string, unknown>,
+  options: { copilot?: boolean } = {},
+): {
   kind: HookKind;
   command?: string;
   argv?: string[];
@@ -498,7 +514,7 @@ function extractHookDetails(record: Record<string, unknown>): {
   const fullCommand = command && explicitArgs && explicitArgs.length > 0
     ? [command, ...explicitArgs].join(" ")
     : command;
-  const timeout = typeof record.timeout === "number" && Number.isFinite(record.timeout) ? record.timeout : undefined;
+  const timeout = extractHookTimeout(record, options.copilot === true);
   const failClosed = typeof record.failClosed === "boolean"
     ? record.failClosed
     : typeof record.fail_closed === "boolean"
@@ -1115,7 +1131,7 @@ function scanStandardJsonHookFile(
         : [{ rec: group, hookIndex: 0, flatEntry: true }];
 
       for (const { rec, hookIndex, flatEntry } of innerList) {
-        const details = extractHookDetails(rec);
+        const details = extractHookDetails(rec, { copilot: opts.rootId === "copilot" });
         if (!details) continue;
         if (!Array.isArray(opts.records)) {
           opts.records.inSettings.push({ ...details, sourceFile: filePath });
@@ -1232,6 +1248,30 @@ function scanStandardJsonHookFile(
   }
 }
 
+// An installed plugin uses the same event groups as settings. Loadout needs the actual handlers, not the
+// group names or the list of parts that an older version recorded when it generated the plugin.
+export function* antigravityGroupHooks(groupVal: Record<string, unknown>) {
+  for (const [rawEvent, eventVal] of Object.entries(groupVal)) {
+    if (rawEvent === "enabled" || !Array.isArray(eventVal)) continue;
+    const normEvent = displayHookEvent(rawEvent);
+    for (let groupIndex = 0; groupIndex < eventVal.length; groupIndex += 1) {
+      const item = eventVal[groupIndex];
+      if (!isRecord(item)) continue;
+      const matcher = typeof item.matcher === "string" ? item.matcher : "";
+      const innerList: Array<{ rec: Record<string, unknown>; hookIndex: number; flatEntry: boolean }> = Array.isArray(item.hooks)
+        ? item.hooks
+            .map((rec, hookIndex) => (isRecord(rec) ? { rec, hookIndex, flatEntry: false } : null))
+            .filter((x): x is { rec: Record<string, unknown>; hookIndex: number; flatEntry: boolean } => x !== null)
+        : [{ rec: item, hookIndex: 0, flatEntry: true }];
+      for (const { rec, hookIndex, flatEntry } of innerList) {
+        const details = extractHookDetails(rec);
+        if (!details) continue;
+        yield { rawEvent, normEvent, matcher, groupIndex, hookIndex, flatEntry, details };
+      }
+    }
+  }
+}
+
 function scanAntigravityHooksJson(
   filePath: string,
   geminiHome: string,
@@ -1269,75 +1309,59 @@ function scanAntigravityHooksJson(
     const enabled = groupVal.enabled !== false;
     const byPackdeck = !enabled && journalHasPointer(state, filePath, `jsonu:${encodeURIComponent(groupName)}/enabled`);
     const status: EntityStateStatus = enabled ? "on" : byPackdeck ? "off-packdeck" : "off-external";
-    for (const [rawEvent, eventVal] of Object.entries(groupVal)) {
-      if (rawEvent === "enabled" || !Array.isArray(eventVal)) continue;
-      const normEvent = displayHookEvent(rawEvent);
-      for (let groupIndex = 0; groupIndex < eventVal.length; groupIndex += 1) {
-        const item = eventVal[groupIndex];
-        if (!isRecord(item)) continue;
-        const matcher = typeof item.matcher === "string" ? item.matcher : "";
-        const innerList: Array<{ rec: Record<string, unknown>; hookIndex: number; flatEntry: boolean }> = Array.isArray(item.hooks)
-          ? item.hooks
-              .map((rec, hookIndex) => (isRecord(rec) ? { rec, hookIndex, flatEntry: false } : null))
-              .filter((x): x is { rec: Record<string, unknown>; hookIndex: number; flatEntry: boolean } => x !== null)
-          : [{ rec: item, hookIndex: 0, flatEntry: true }];
-        for (const { rec, hookIndex, flatEntry } of innerList) {
-          const details = extractHookDetails(rec);
-          if (!details) continue;
-          if (!Array.isArray(records)) {
-            records.inSettings.push({ ...details, sourceFile: filePath });
-            continue;
-          }
-          const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir, details.explicitArgv ? details.argv : undefined);
-          const id = makeStableInlineId(
-            "antigravity",
-            groupName,
-            rawEvent,
-            identity.idHash.slice(0, 8),
-            seenIds,
-          );
-          const name = `${groupName} (${normEvent}:${matcher || "*"})`;
-          records.push({
-            id,
-            name,
-            kind: details.kind,
-            storage: "inline-json",
-            sourceKind: "installed",
-            rootId: "gemini",
-            packId: "installed:gemini",
-            event: normEvent,
-            rawEvent,
-            matcher,
-            ...(details.command !== undefined ? { command: details.command } : {}),
-            ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
-            ...(details.explicitArgv ? { explicitArgv: true } : {}),
-            ...(details.prompt ? { prompt: true } : {}),
-            ...(details.shell !== undefined ? { shell: details.shell } : {}),
-            ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
-            ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
-            ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
-            ...(details.env ? { env: details.env } : {}),
-            groupName,
-            groupIndex,
-            hookIndex,
-            ...(flatEntry ? { flatEntry: true } : {}),
-            sourceFile: filePath,
-            relativePath: relPath,
-            harnesses: ["antigravity"],
-            states: [
-              {
-                harness: "antigravity",
-                status,
-                ...(parsed.hasComments
-                  ? { detail: "JSONC file has comments; edit by hand to preserve them", canToggle: false, mode: "read-only" as const }
-                  : { canToggle: true, mode: "config" as const }),
-              },
-            ],
-            sha256: identity.sha256,
-            duplicateStatus: { status: "unique" },
-          });
-        }
+    for (const { rawEvent, normEvent, matcher, groupIndex, hookIndex, flatEntry, details } of antigravityGroupHooks(groupVal)) {
+      if (!Array.isArray(records)) {
+        records.inSettings.push({ ...details, sourceFile: filePath });
+        continue;
       }
+      const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir, details.explicitArgv ? details.argv : undefined);
+      const id = makeStableInlineId(
+        "antigravity",
+        groupName,
+        rawEvent,
+        identity.idHash.slice(0, 8),
+        seenIds,
+      );
+      const name = `${groupName} (${normEvent}:${matcher || "*"})`;
+      records.push({
+        id,
+        name,
+        kind: details.kind,
+        storage: "inline-json",
+        sourceKind: "installed",
+        rootId: "gemini",
+        packId: "installed:gemini",
+        event: normEvent,
+        rawEvent,
+        matcher,
+        ...(details.command !== undefined ? { command: details.command } : {}),
+        ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
+        ...(details.explicitArgv ? { explicitArgv: true } : {}),
+        ...(details.prompt ? { prompt: true } : {}),
+        ...(details.shell !== undefined ? { shell: details.shell } : {}),
+        ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
+        ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
+        ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
+        ...(details.env ? { env: details.env } : {}),
+        groupName,
+        groupIndex,
+        hookIndex,
+        ...(flatEntry ? { flatEntry: true } : {}),
+        sourceFile: filePath,
+        relativePath: relPath,
+        harnesses: ["antigravity"],
+        states: [
+          {
+            harness: "antigravity",
+            status,
+            ...(parsed.hasComments
+              ? { detail: "JSONC file has comments; edit by hand to preserve them", canToggle: false, mode: "read-only" as const }
+              : { canToggle: true, mode: "config" as const }),
+          },
+        ],
+        sha256: identity.sha256,
+        duplicateStatus: { status: "unique" },
+      });
     }
   }
 }
@@ -1785,10 +1809,10 @@ function loadedPackHooks(
   homes: Homes,
   hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>,
   declared: ReadonlyMap<string, { part: ExecPart; record: HookRecord }>,
+  unopenedPlugins: DiscoverOptions["unopened"],
 ): LoadedPackHooks {
   const loaded: LoadedPackHooks["loaded"] = new Map();
   const held: LoadedPackHooks["held"] = new Map();
-  const profiles = loadProfiles(home);
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   const readPlainJson = (file: string): { state: "missing" } | { state: "invalid" } | { state: "ok"; value: Record<string, unknown> } => {
     try {
@@ -1823,9 +1847,8 @@ function loadedPackHooks(
     if (!isRecord(declared.value.hooks)) return undefined;
     return { file: hooksFile, config: declared.value };
   };
-  // Antigravity can load an installed copy even when every profile is off.
-  if (profiles.length === 0) return { loaded, held };
-  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
+  // Antigravity can load an installed copy even when every profile is off or deleted.
+  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home), undefined, unopenedPlugins).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const installed = installedInCodex ? codexHooks(folder, slug) : undefined;
@@ -1928,7 +1951,7 @@ function loadedPackHooks(
 export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", "antigravity", "grok"];
 
 // Returns each hook as its pack declares it and what the agents load of them.
-function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader): LoadedPackHooks & { parts: Map<string, ExecPart> } {
+function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader, unopenedPlugins?: DiscoverOptions["unopened"]): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
   const declaredEntries = new Map<string, { part: ExecPart; record: HookRecord }>();
   const approved = new Map<string, { part: ExecPart; skill?: string }>();
@@ -2024,7 +2047,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       }
     }
   }
-  const { loaded, held } = loadedPackHooks(home, homes, approved, declaredEntries);
+  const { loaded, held } = loadedPackHooks(home, homes, approved, declaredEntries, unopenedPlugins);
   // The audit can find an older hash or a profile's former name. Check the switches and script at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
   const auditedJson = (file: string, read = pluginJson) => {
@@ -2110,6 +2133,10 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
           ...(entry.entryJson ? collectHandlerHookConditions(entry.entryJson, Boolean(entry.flatEntry), false) : []),
         ])]
       : [];
+    // Older stashed Copilot entries saved only timeout in hookSnapshot, so re-read timeoutSec from entryJson when present.
+    const stashedTimeout = entry.entryJson && entry.rootId === "copilot"
+      ? extractHookTimeout(entry.entryJson, true)
+      : entry.hookSnapshot.timeout;
     records.push({
       id: entry.id,
       name: entry.hookSnapshot.name,
@@ -2126,7 +2153,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       ...(entry.hookSnapshot.explicitArgv ? { explicitArgv: true } : {}),
       ...(typeof entry.entryJson?.shell === "string" ? { shell: entry.entryJson.shell } : {}),
       ...(entry.hookSnapshot.url !== undefined ? { url: entry.hookSnapshot.url, host: parseHost(entry.hookSnapshot.url) } : {}),
-      ...(entry.hookSnapshot.timeout !== undefined ? { timeout: entry.hookSnapshot.timeout } : {}),
+      ...(stashedTimeout !== undefined ? { timeout: stashedTimeout } : {}),
       ...(entry.hookSnapshot.failClosed !== undefined ? { failClosed: entry.hookSnapshot.failClosed } : {}),
       ...(entry.hookSnapshot.env !== undefined ? { env: entry.hookSnapshot.env } : {}),
       ...(entry.groupIndex !== undefined ? { groupIndex: entry.groupIndex } : {}),
@@ -2317,9 +2344,11 @@ function assignSettingsTagKeys(records: HookRecord[]): void {
 }
 
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
-export function scanHooks(homes: Homes, home: string, { unopened, readSettings }: Pick<DiscoverOptions, "unopened"> & { readSettings?: SettingsReader } = {}): HookRecord[] {
+// unopenedPlugins hears of an agent's plugins folder that could not be checked for the profiles' plugins. The duplicate
+// check asks about the same folder, so whoever shows that check too names the folder from there.
+export function scanHooks(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings }: Pick<DiscoverOptions, "unopened"> & { unopenedPlugins?: DiscoverOptions["unopened"]; readSettings?: SettingsReader } = {}): HookRecord[] {
   const records = scanInstalledHooks(homes, home, [], unopened);
-  const library = scanLibraryHooks(homes, home, records, readSettings);
+  const library = scanLibraryHooks(homes, home, records, readSettings, unopenedPlugins);
   appendQuarantinedAndStashedHooks(home, records);
   assignSettingsTagKeys(records);
   annotateHookDuplicates(records, library, homes);
@@ -2441,8 +2470,13 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const homeScope = homes.userHome ?? "";
   const grokDisabledState = readGrokDisabledHooksState(homes.grok, homeScope);
   const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), undefined, homeScope);
-  const allowManagedOnly = readAllowManagedHooksOnly(homes);
-  const grokExists = isOpenFolder(homes.grok);
+  const forReaders = !Array.isArray(records) && records.readBy !== undefined;
+  const allowManagedOnly = readAllowManagedHooksOnly(homes, { skipLeftOut: forReaders });
+  // Count a left-out ~/.grok (emptied, lost or closed) as a reader of Claude Code and Cursor hooks in
+  // hookReaders alone so its returning files keep those hooks, without adding Grok states or skipping
+  // Grok policy files during scanHooks.
+  const grokLeftOut = forReaders && isLeftOut(homes.grok);
+  const grokExists = grokLeftOut || isOpenFolder(homes.grok);
   // The live watcher needs neither the plugins nor who reads the shared folder.
   const wantsReaders = Array.isArray(records) || records.readBy !== undefined;
 
@@ -2583,18 +2617,8 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     unopened,
   });
 
+  // Antigravity does not discover hooks in the sibling hooks/ directory.
   scanAntigravityHooksJson(path.join(homes.gemini, "hooks.json"), homes.gemini, state, seenIds, reservedIds, records);
-  scanStandaloneHookDirectory(path.join(homes.gemini, "hooks"), {
-    rootId: "gemini",
-    packId: "installed:gemini",
-    harnesses: ["antigravity"],
-    relativeBase: homes.gemini,
-    state,
-    seenIds,
-    reservedIds,
-    records,
-    unopened,
-  });
 
   if (wantsReaders) scanPiExtensions(resolved.pi, state, records, unopened);
 
@@ -2740,8 +2764,11 @@ export interface HookToggleResult {
 export function toggleHook(...args: Parameters<typeof switchHook>): HookToggleResult {
   const [home, options] = args;
   const result = switchHook(...args);
-  if (!ownHookSwitched(result)) return result;
-  return { ...result, ...withProfiles(home, options, result.effects) };
+  return {
+    ...result,
+    hook: publicHookRecord(result.hook),
+    ...(ownHookSwitched(result) ? withProfiles(home, options, result.effects) : {}),
+  };
 }
 
 // A pack's hook is switched by its yes, which writes the profiles itself.
@@ -2958,7 +2985,7 @@ export function toggleHooksMany(
     throw error;
   }
   const settled = settle();
-  return { hooks: scanHooks(options.homes, home), changed: done.some((item) => item.changed), ...settled };
+  return { hooks: scanHooks(options.homes, home).map(publicHookRecord), changed: done.some((item) => item.changed), ...settled };
 }
 
 // Takes these hooks out of one settings file or puts them back, in an order that keeps the place each of the others is
@@ -3119,7 +3146,7 @@ export function switchNamedHooks(
   if (withdrawn.size) for (const line of refreshCopies(kept, approvals.filter(({ id }) => withdrawn.has(id))).effects) effects.add(line);
   const own = moved.length + native.length > 0;
   return {
-    hooks: scanHooks(options.homes, home),
+    hooks: scanHooks(options.homes, home).map(publicHookRecord),
     changed: own || withdrawn.size > 0,
     notices: [],
     ...(own ? withProfiles(home, options, [...effects]) : { effects: [...effects] }),

@@ -5,7 +5,7 @@ import { attachReview, describeBlockers } from "./checks.ts";
 import { AGENTS } from "./compatibility.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
 import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, filesText, findingsText, finishRequest, restoreCleanedLines, safePathLabel, shareFiles, type DraftRequest, type SharedFile } from "./draft-requests.ts";
-import { describeTree, directory, keptPartKinds, listTree, studioOwnership, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
+import { describeTree, directory, keptPartKinds, listTree, studioOwnership, partFilesOf, runChecks, skillFileOf, treeHash, withMods, type ImportDraft } from "./import-draft.ts";
 import { lineDiff, type DiffRow } from "./line-diff.ts";
 import { packDir, routeLeaf, sameEntry } from "./paths.ts";
 import { MANIFESTS } from "./plugin-parts.ts";
@@ -484,6 +484,7 @@ export function validateBuild(home: string, id: string, raw: unknown, send?: unk
     preview.selection = preview.choices.map((choice) => choice.code);
     preview.prompts = prompts;
     preview.checks = runChecks(home, preview);
+    withMods(home, preview);
     // A skill file the reply adds must not become a plugin part, such as a hooks file the kept manifest names.
     if (reply.fix) {
       const keptPaths = new Set(kept.map((file) => file.path));

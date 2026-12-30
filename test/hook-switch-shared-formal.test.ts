@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { leavingOut } from "../src/closed-folders.ts";
+import { openEngine } from "../src/engine.ts";
+import { loadStashedHooks } from "../src/hooks.ts";
+import { homesFromEnv } from "../src/paths.ts";
 import { commandHome } from "./command-home.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -15,6 +19,7 @@ const bash = (...names: string[]) => json({ PreToolUse: [{ matcher: "Bash", hook
 const script = (name: string) => `#!/bin/sh\necho ${name}\n`;
 const plugin = "export default function () {}\n";
 const piPackage = (file: string) => `${JSON.stringify({ pi: { extensions: [file] } }, null, 2)}\n`;
+const subagent = (name: string) => `---\nname: ${name}\ndescription: Subagent ${name}.\n---\nDo ${name}.\n`;
 
 // A hook in every settings file and folder Packdeck can switch one in, one neighbor included.
 const FILES = {
@@ -25,10 +30,10 @@ const FILES = {
   ".grok/hooks/lint.json": bash("lint"),
   ".grok/hooks/tidy.sh": script("tidy"),
   ".gemini/config/hooks.json": `${JSON.stringify({ style: { PreToolUse: [{ matcher: "*", hooks: [command("style")] }] } }, null, 2)}\n`,
-  ".gemini/config/hooks/fmt.sh": script("fmt"),
   ".copilot/hooks.json": bash("copilot"),
   ".copilot/hooks/scan.sh": script("scan"),
   ".kimi/config.toml": '[[hooks]]\nevent = "PreToolUse"\ncommand = "echo kimi"\n',
+  ".kimi/hooks/fmt.sh": script("fmt"),
   ".config/opencode/opencode.json": bash("opencode"),
   ".config/opencode/plugins/notify.ts": plugin,
   ".pi/agent/extensions/status.ts": plugin,
@@ -42,7 +47,7 @@ const OPENS: Record<string, string[]> = {
   claude: [".claude/settings.json", ".claude/settings.local.json"],
   codex: [".codex/hooks.json", ".codex/hooks"],
   grok: [".grok/requirements.toml", ".grok/hooks", ".grok/disabled-hooks"],
-  antigravity: [".gemini/config/hooks.json", ".gemini/config/hooks"],
+  antigravity: [".gemini/config/hooks.json"],
   copilot: [".copilot/hooks.json", ".copilot/hooks"],
   kimi: [".kimi/config.toml", ".kimi/hooks"],
   opencode: [".config/opencode/opencode.json", ".config/opencode/plugins"],
@@ -57,6 +62,8 @@ interface Layout {
   // Each link and what it leads to, made in place of anything there.
   links?: Record<string, string>;
   grokReadsOnlyItsOwn?: true;
+  // ~/.grok is emptied after Packdeck has written to it on record, so besideLost leaves it out during switches.
+  grokEmptied?: true;
   // What comes only once every hook is off, so no saved record knows of it: Grok Build and the links, or its settings.
   later?: "Grok Build" | "its settings";
   // Runs under macOS's rules for file names, which Windows shares.
@@ -76,6 +83,17 @@ const LAYOUTS: Record<string, Layout> = {
     readers: { "agents shared": EVERY, "agents every.sh": EVERY, ...GROK_TOO },
     cases: { refused: 96, switched: 48, notListed: 38 },
   },
+  "Grok Build's folder is empty while Packdeck has it on record": {
+    files: {
+      ".grok/agents/helper.md": subagent("helper"),
+      ".cursor/hooks/extra.json": bash("extra"),
+      ".agents/hooks.json": bash("shared"),
+      ".agents/hooks/every.sh": script("every"),
+    },
+    grokEmptied: true,
+    readers: { "agents shared": EVERY, "agents every.sh": EVERY, ...GROK_TOO, "cursor extra": "cursor and grok" },
+    cases: { refused: 80, switched: 40, notListed: 48 },
+  },
   "Grok Build is set to read only its own": {
     files: { ".grok/config.toml": "[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n" },
     grokReadsOnlyItsOwn: true,
@@ -89,8 +107,8 @@ const LAYOUTS: Record<string, Layout> = {
   },
   "one file is a link to another agent's": {
     files: { ".config/opencode/plugins/bundle/index.ts": plugin },
-    links: { ".copilot/hooks.json": ".codex/hooks.json", ".copilot/hooks/borrowed.sh": ".codex/hooks/check.sh", ".grok/hooks/extra.sh": ".gemini/config/hooks/fmt.sh", ".codex/hooks/bundle.js": ".config/opencode/plugins/bundle/index.ts" },
-    readers: { ...GROK_TOO, ...CODEX_FOLDER, "copilot codex": / is a link, and Packdeck writes no agent settings through a link/, "gemini fmt.sh": "grok and antigravity", "opencode bundle": "codex and opencode" },
+    links: { ".copilot/hooks.json": ".codex/hooks.json", ".copilot/hooks/borrowed.sh": ".codex/hooks/check.sh", ".grok/hooks/extra.sh": ".kimi/hooks/fmt.sh", ".codex/hooks/bundle.js": ".config/opencode/plugins/bundle/index.ts" },
+    readers: { ...GROK_TOO, ...CODEX_FOLDER, "copilot codex": / is a link, and Packdeck writes no agent settings through a link/, "kimi fmt.sh": "grok and kimi", "opencode bundle": "codex and opencode" },
     cases: { refused: 58, switched: 38, notListed: 38 },
   },
   "a link further in leads to another agent's hook": {
@@ -142,7 +160,7 @@ interface Listed { id: string; command?: string; sourceFile: string; states: Arr
 // "claude guard" for Claude Code's hook that echoes guard, "codex check.sh" for a script in Codex's folder.
 const nameOf = ({ id, command: line, sourceFile }: Listed) => `${id.split(":")[0]} ${/^echo (\w+)$/.exec(line ?? "")?.[1] ?? path.basename(sourceFile)}`;
 
-function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, later, ignoresCase }: Layout) {
+function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, later, ignoresCase }: Partial<Layout>) {
   if (ignoresCase && process.platform === "linux") {
     const real = Object.getOwnPropertyDescriptor(process, "platform")!;
     t.after(() => { Object.defineProperty(process, "platform", real); });
@@ -166,6 +184,11 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
     for (const [file, text] of all.filter(isGrok)) write(file, text);
     link();
   };
+  const emptyGrok = async () => {
+    const { status, stderr } = await packdeck("agents", "off", "grok:agent:agents/helper.md", "--harness", "grok");
+    assert.equal(status, 0, stderr);
+    for (const entry of fs.readdirSync(at(".grok"))) fs.rmSync(path.join(at(".grok"), entry), { recursive: true, force: true });
+  };
   // What an agent finds where it looks, through every link. An empty list of hooks left out is as good as none.
   const look = (file: string): unknown => {
     const info = fs.statSync(file, { throwIfNoEntry: false });
@@ -181,7 +204,7 @@ function setup(t: TestContext, { files = {}, links = {}, grokReadsOnlyItsOwn, la
     const { status, stderr } = await packdeck("hooks", ...words);
     assert.equal(status, 0, `${words.join(" ")}: ${stderr}`);
   };
-  return { packdeck, hooks, ok, arrive, seen };
+  return { home, at, write, packdeck, hooks, ok, arrive, emptyGrok, seen };
 }
 
 // Bounded check of the rule: every hook of each layout, for each agent it is listed for and one it is not, off and on, as
@@ -190,8 +213,9 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
   const linksFiles = Object.keys(layout.links ?? {}).some((link) => path.extname(link));
   test(`--harness never switches a hook for an agent it does not name: ${title}`, async (t) => {
     if (linksFiles && !canLinkFiles(t, scratchFolder(t, "packdeck-link-probe-"))) return;
-    const { packdeck, hooks, ok, arrive, seen } = setup(t, layout);
+    const { at, packdeck, hooks, ok, arrive, emptyGrok, seen } = setup(t, layout);
     const counts = { refused: 0, switched: 0, notListed: 0 };
+    if (layout.grokEmptied) await emptyGrok();
     if (layout.later) {
       await ok("off", ...(await hooks()).map(({ id }) => id));
       arrive();
@@ -217,6 +241,12 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
             const nothing = ids.length > 1 ? "nothing was switched" : "nothing was changed";
             if (!agents.includes(agent)) {
               assert.equal(stderr, `hook ${hook.id} does not apply to harness ${agent}`, context);
+              counts.notListed += 1;
+            } else if (layout.grokEmptied && agent === "grok" && !hook.id.startsWith("agents:")) {
+              const expected = ids.length > 1
+                ? `${[...new Set(ids)].map((id) => `${id} is not loaded by grok`).join("; ")}; nothing was switched`
+                : `hook ${hook.id} does not apply to harness grok`;
+              assert.equal(stderr, expected, context);
               counts.notListed += 1;
             } else if (typeof readers === "string" && readers !== agent) {
               assert.equal(stderr, `hook ${hook.id} comes from ${hook.sourceFile}, which ${readers} ${readers.includes(" ") ? "read" : "reads"}, so it cannot be switched for ${agent} alone; ${nothing}`, context);
@@ -245,6 +275,92 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
         await ok("off", on.id);
       }
     }
+    if (layout.grokEmptied) assert.deepEqual(fs.readdirSync(at(".grok")), []);
     assert.deepEqual(counts, layout.cases);
   });
 }
+
+test("hooks switched off before ~/.grok is emptied still refuse --harness on for Claude Code, Cursor and Grok Build", async (t) => {
+  const { at, packdeck, hooks, ok, emptyGrok, seen } = setup(t, {
+    files: { ".grok/agents/helper.md": subagent("helper"), ".cursor/hooks/extra.json": bash("extra") },
+  });
+  const targets = (await hooks()).filter((hook) => hook.id.startsWith("claude:") || hook.id.startsWith("cursor:"));
+  assert.equal(targets.length, 6);
+  for (const hook of targets) await ok("off", hook.id);
+  await emptyGrok();
+  const start = seen();
+  for (const hook of targets) {
+    const owner = hook.id.startsWith("claude:") ? "claude" : "cursor";
+    const readers = `${owner} and grok`;
+    for (const agent of [owner, "grok"]) {
+      for (const ids of [[hook.id], [hook.id, hook.id]]) {
+        const { status, stdout, stderr } = await packdeck("hooks", "on", ...ids, "--harness", agent);
+        const nothing = ids.length > 1 ? "nothing was switched" : "nothing was changed";
+        assert.equal(stderr, `hook ${hook.id} comes from ${hook.sourceFile}, which ${readers} read, so it cannot be switched for ${agent} alone; ${nothing}`);
+        assert.deepEqual([status, stdout, seen()], [1, "", start]);
+      }
+    }
+  }
+  assert.deepEqual(fs.readdirSync(at(".grok")), []);
+});
+
+test("system allow_managed_hooks_only still applies beside emptied ~/.grok, while a left-out stand-in ~/.grok cannot hide Grok Build", async (t) => {
+  const { home, at, write, hooks, ok, emptyGrok, seen } = setup(t, {
+    files: { ".grok/agents/helper.md": subagent("helper"), ".cursor/hooks/extra.json": bash("extra") },
+  });
+  process.env.PACKDECK_GROK_SYSTEM_DIR = at("etc-grok");
+  write("etc-grok/requirements.toml", "allow_managed_hooks_only = true\n");
+  await emptyGrok();
+  const start = seen();
+  const targets = (await hooks()).filter((item) => item.id.startsWith("claude:") || item.id.startsWith("cursor:"));
+  assert.equal(targets.length, 6);
+  for (const hook of targets) {
+    const owner = hook.id.startsWith("claude:") ? "claude" : "cursor";
+    await ok("off", hook.id, "--harness", owner);
+    assert.notDeepEqual(seen()[owner], start[owner]);
+    await ok("on", hook.id, "--harness", owner);
+  }
+  assert.deepEqual(seen(), start);
+  assert.deepEqual(fs.readdirSync(at(".grok")), []);
+
+  // Without system policy, a left-out ~/.grok (e.g. replaced or closed) whose stand-in config disables compat or sets
+  // allow_managed_hooks_only still counts as a reader of Claude Code and Cursor hooks, while scanHooks keeps
+  // allow_managed_hooks_only in force for the replacement folder's own config.toml and hooks/*.json hooks.
+  fs.rmSync(at("etc-grok"), { recursive: true, force: true });
+  const standInConfig = '[compat.claude]\nhooks = false\n\n[compat.cursor]\nhooks = false\n\n[[hooks]]\nevent = "PreToolUse"\ncommand = "echo own-toml"\n';
+  const standInJson = bash("own-json");
+  write(".grok/managed_config.toml", "allow_managed_hooks_only = true\n");
+  write(".grok/config.toml", standInConfig);
+  write(".grok/hooks/own.json", standInJson);
+  const homes = homesFromEnv(process.env, home);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  const leftOut = [{ path: homes.grok, error: Object.assign(new Error("replaced"), { code: "ENOENT" }), record: "waiting" }];
+  const allHooks = engine.hooks();
+  const claudeHook = allHooks.find((item) => item.id.startsWith("claude:"))!;
+  const cursorHook = allHooks.find((item) => item.id.startsWith("cursor:"))!;
+  const suppressedOwn = allHooks.filter((item) => item.id.startsWith("grok:") && (item.command === "echo own-toml" || item.command === "echo own-json"));
+  assert.equal(suppressedOwn.length, 2);
+  const beforeStandIn = seen();
+  for (const [hook, owner] of [[claudeHook, "claude"], [cursorHook, "cursor"]] as const) {
+    leavingOut(leftOut, () => {
+      assert.throws(
+        () => engine.toggleHook(hook.id, false, owner, undefined, "named"),
+        new RegExp(`which ${owner} and grok read, so it cannot be switched for ${owner} alone; nothing was changed$`),
+      );
+      assert.throws(
+        () => engine.switchNamedHooks([hook.id], false, owner),
+        new RegExp(`which ${owner} and grok read, so it cannot be switched for ${owner} alone; nothing was switched$`),
+      );
+    });
+  }
+  for (const hook of suppressedOwn) {
+    leavingOut(leftOut, () => {
+      assert.throws(() => engine.toggleHook(hook.id, false), /Suppressed by allow_managed_hooks_only/);
+      assert.equal(engine.switchNamedHooks([hook.id], false).changed, false);
+    });
+  }
+  assert.equal(fs.readFileSync(at(".grok/config.toml"), "utf8"), standInConfig);
+  assert.equal(fs.readFileSync(at(".grok/hooks/own.json"), "utf8"), standInJson);
+  assert.deepEqual(loadStashedHooks(homes.packdeck), []);
+  assert.deepEqual(seen(), beforeStandIn);
+});

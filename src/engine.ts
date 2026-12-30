@@ -40,6 +40,7 @@ import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./ha
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
+import { publicHookRecord } from "./hook-env.ts";
 import { LIBRARY_HOOK_HARNESSES, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { LIBRARY_AGENT_HARNESSES, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
@@ -66,6 +67,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
+import { MOD_LEFT_OUT, modsBesideParts, packMods, type ListedMod } from "./mods.ts";
 import { gateFrontMatter, packParts, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
@@ -3119,8 +3121,8 @@ export function openEngine(options: EngineOptions) {
         }
       });
     },
-    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
-      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
+    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"] }): DedupeReport & { applied?: ApplyReport } {
+      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin, unopened: opts?.unopened });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
       // out absent agents, including any whose own folder is closed, while leavingOut skips the closed folders themselves.
@@ -3304,13 +3306,13 @@ export function openEngine(options: EngineOptions) {
     },
     hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }, unopened?: DiscoverOptions["unopened"]): HookRecord[] {
       const all = scanHooks(options.homes, options.home, { unopened });
-      if (!filters) return all;
+      if (!filters) return all.map(publicHookRecord);
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
         if (filters.sourceKind && item.sourceKind !== filters.sourceKind) return false;
         if (filters.event && item.event.toLowerCase() !== filters.event.toLowerCase()) return false;
         return true;
-      });
+      }).map(publicHookRecord);
     },
     readHook(id: string): HookSourceRead {
       return readHookSource(options.homes, options.home, id);
@@ -3503,6 +3505,20 @@ export function openEngine(options: EngineOptions) {
         ...(input.terminalId !== undefined ? { terminalId: input.terminalId } : {}),
       });
     },
+    // The Claude Code mods of one library pack, or with no id those of every library pack and installed plugin.
+    // unseen says where one may be that Packdeck does not look.
+    mods(filters: { packId?: string; harness?: HarnessId; sourceKind?: HookRecord["sourceKind"] } = {}): { mods: ListedMod[]; unseen: string[] } {
+      if (filters.harness && filters.harness !== "claude") return { mods: [], unseen: [] };
+      const { packId, sourceKind } = filters;
+      const library: ListedMod[] = sourceKind && sourceKind !== "library" ? [] : loadPacks(options.home)
+        .filter((pack) => packId === undefined || pack.id === packId)
+        // One pack is asked for after an add or update, whose answer names nothing else that could not be read.
+        .flatMap((pack) => (packId === undefined ? modsBesideParts : packMods)(packFilesRoot(options.home, pack.id), pack));
+      if (packId !== undefined || (sourceKind && sourceKind !== "installed")) return { mods: library, unseen: [] };
+      const report = scanNativePlugins(options.homes, options.home);
+      const installed = report.plugins.flatMap((plugin) => (plugin.mods ?? []).map((mod) => ({ ...mod, pluginId: plugin.pluginId, state: plugin.state })));
+      return { mods: [...installed, ...library], unseen: report.unseenMods ?? [] };
+    },
     // Every plugin part of the library's packs, or of the packs and individual hooks or agents one profile holds, with what each needs to run.
     parts(profileName?: string, opts?: { summary?: boolean }) {
       const packs = loadPacks(options.home);
@@ -3615,7 +3631,13 @@ export function openEngine(options: EngineOptions) {
       // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the
       // profile whose plugin that name is for.
       const kept = audited.filter((item) => item.kept && (slug === null || item.slug === slug));
-      return [...rows, ...unknown, ...kept.map(({ id, where, unchecked }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where], ...(unchecked ? { unchecked: true } : {}) }))];
+      // A skill picked alone brings its pack's mod no more than the whole pack does, so every pack the profile takes from counts.
+      // The app's summary has no rows for mods, matching the part summaries its snapshot carries.
+      const mods = (opts?.summary ? [] : packs)
+        .filter((pack) => !profileFilter || profileFilter.members.some((member) => member.packId === pack.id))
+        .flatMap((pack) => modsBesideParts(packFilesRoot(options.home, pack.id), pack))
+        .map((mod) => ({ kind: "mod" as const, ...mod, leftOut: MOD_LEFT_OUT }));
+      return [...rows, ...mods, ...unknown, ...kept.map(({ id, where, unchecked }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where], ...(unchecked ? { unchecked: true } : {}) }))];
     },
     // Records a person's yes to one hook or tool server, for the exact hash they were shown.
     allowPart(id: string, hash: string): ApplyReport | { effects: string[] } {

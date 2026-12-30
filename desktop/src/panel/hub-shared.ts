@@ -395,7 +395,7 @@ export type HookTestInputState = {
   envOptIn: string[]
   cwdMode: "scratch" | "custom"
   customCwd: string
-  timeoutSec: number
+  timeoutSec?: number
   allowHttp: boolean
 }
 
@@ -410,7 +410,7 @@ export function hookTestInputKey(input: HookTestInputState): string {
     [...new Set(input.envOptIn.map((n) => n.trim()).filter((n) => n && !isAlwaysBlockedHookEnv(n)))].sort(),
     input.cwdMode,
     input.cwdMode === "custom" ? input.customCwd.trim() : "",
-    input.timeoutSec,
+    input.timeoutSec ?? null,
     input.allowHttp,
   ])
 }
@@ -445,7 +445,7 @@ export function buildHookTestRequest(gate: HookTestGateState, runId: string) {
     stdinJson: input.stdinJson ?? preview.stdinJson,
     envOptIn: [...new Set(input.envOptIn.map((n) => n.trim()).filter((n) => n && !isAlwaysBlockedHookEnv(n)))].sort(),
     ...(input.cwdMode === "custom" ? { cwd: input.customCwd.trim() } : {}),
-    timeoutSec: input.timeoutSec,
+    ...(input.timeoutSec !== undefined ? { timeoutSec: input.timeoutSec } : {}),
     allowHttp: input.allowHttp,
   }
 }
@@ -457,6 +457,17 @@ export const DIALECT_LABELS: Record<HookDialect, string> = {
   codex: "Codex",
   cursor: agentName("cursor"),
   copilot: "GitHub Copilot CLI",
+}
+
+export const HOOK_TIMEOUT_PRESETS = [1, 3, 5, 15, 30, 60, 120, 300, 600] as const
+
+export function formatTimeoutLabel(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0s"
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${Number((ms / 1000).toFixed(3))}s`
+}
+
+export function timeoutPresetOptions(maxMs: number): number[] {
+  return HOOK_TIMEOUT_PRESETS.filter((sec) => sec * 1000 <= maxMs)
 }
 
 // A server as one agent has it, or the whole record for "all". A copy one agent loads keeps a library server still active

@@ -13,7 +13,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
-import { antigravityMatcher } from "../src/plugin-parts.ts";
+import { antigravityMatcher, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { closed } from "./agent-folders.ts";
 import { readsEverything } from "./deny-read.ts";
@@ -101,6 +101,57 @@ function open(t: TestContext, name = "First $& Last", windows?: (home: string) =
     reported: () => panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness }) => harness),
   };
 }
+
+test("bounded check: Apply keeps identical scripts given files from different packs, but omits true repeats in the profile", (t) => {
+  const starts = process.platform === "win32" ? ["node "] : ["node ", ""];
+  for (const launcher of starts) {
+    const { homes, plugin, panel, add, allowAll } = open(t);
+    const start = `${launcher}"${ROOT}/check.mjs"`;
+    const script = "#!/usr/bin/env node\nprocess.exit(0);\n";
+    const hooks = [
+      { event: "PreToolUse", matcher: "Bash", command: `${start} "${ROOT}/rules.txt"` },
+      { event: "PostToolUse", matcher: "Bash", command: `${start} --rules="${ROOT}/rules.txt"` },
+      { event: "SessionStart", command: `${start} --literal` },
+    ];
+    add("first", [...hooks, hooks[0]], { "check.mjs": script, "rules.txt": "first rule\n" });
+    add("second", hooks, { "check.mjs": script, "rules.txt": "second rule\n" });
+    allowAll();
+    panel["packdeck.profile.create"]({ name: "Work" });
+    for (const pack of ["first", "second"]) panel["packdeck.profile.add"]({ name: "Work", pack });
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+    const read = (root: string, file: string) => JSON.parse(fs.readFileSync(path.join(root, file), "utf8"));
+    const grok = path.join(homes.grok, "plugins", "pd-work");
+    type Command = { command: string };
+    type Group = Command | { hooks: Command[] };
+    const targets: { root: string; hooks: Record<string, Group[]>; name: string }[] = [
+      { name: "Claude Code", root: plugin, hooks: read(plugin, "hooks/hooks.json").hooks },
+      { name: "Codex", root: plugin, hooks: read(plugin, "hooks/codex-hooks.json").hooks },
+      { name: "Grok Build", root: grok, hooks: read(grok, "hooks/hooks.json").hooks },
+    ];
+    // On Windows the scratch executable path can need quoting, which the Antigravity writer refuses.
+    if (process.platform !== "win32") {
+      const groups: Record<string, Group[]> = {};
+      for (const entries of Object.values(read(plugin, "hooks.json")) as Record<string, Group[]>[]) {
+        for (const [event, hooks] of Object.entries(entries)) (groups[event] ??= []).push(...hooks);
+      }
+      targets.push({ name: "Antigravity", root: plugin, hooks: groups });
+    }
+    for (const target of targets) {
+      const commands = (event: string) => (target.hooks[event] ?? []).flatMap((group) => "hooks" in group ? group.hooks : [group]).map(({ command }) => command);
+      for (const { event } of hooks.slice(0, 2)) {
+        const where = `${launcher || "direct"}, ${target.name}, ${event}`;
+        const data = commands(event).map((command) => {
+          const file = /parts\/[\da-f]+\/rules\.txt/.exec(command)?.[0];
+          assert.ok(file, where);
+          return fs.readFileSync(path.join(target.root, file), "utf8");
+        });
+        assert.deepEqual(data.sort(), ["first rule\n", "second rule\n"], where);
+      }
+      assert.equal(commands("SessionStart").length, 1, `${launcher || "direct"}, ${target.name}, literal repeat`);
+    }
+  }
+});
 
 test("bounded check: a pack's hook is a duplicate exactly when Claude Code's settings run the same script with the same arguments on the same event and matcher, whatever name the copy has (448 pairs)", (t) => {
   const node = { file: "check.mjs", text: "process.exit(0);\n" }, shell = { file: "check.sh", text: "#!/usr/bin/env sh\nexit 0\n" }, bare = { ...shell, file: "check" };
@@ -742,6 +793,73 @@ test("one held hook shared by two packs in a profile counts for one pack only af
   );
 });
 
+// Intent: a renamed or deleted profile hid a hook that ran twice, since its copy was looked for only under the names of
+// saved profiles. Antigravity's plugin setting and each hook's own switch still decide what runs (README, Hooks and duplicate loads).
+for (const change of ["renamed", "deleted"]) {
+  test(`bounded check: Antigravity reports the hook in a ${change} profile's old copy twice exactly while the copy and the matching personal hook both run (16 states)`, (t) => {
+    const { home, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
+    const script = "process.exit(0);\n", own = path.join(home, "guard.mjs");
+    write(own, script);
+    add("guard", [{ matcher: "Bash", command: `node "${ROOT}/guard.mjs"` }], { "guard.mjs": script });
+    allowAll();
+    profileOn();
+    const [part] = list("library");
+    const copy = path.join(homes.gemini, "plugins", "pd-work"), hooksFile = path.join(copy, "hooks.json");
+    fs.cpSync(plugin, copy, { recursive: true });
+    const installed = JSON.parse(fs.readFileSync(hooksFile, "utf8"));
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    if (change === "renamed") panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+    else panel["packdeck.profile.delete"]({ name: "Work" });
+    let checked = 0;
+    for (const pack of ["approved", "removed"]) {
+      if (pack === "removed") {
+        if (change === "renamed") panel["packdeck.profile.remove"]({ name: "Daily", pack: part.packId! });
+        panel["packdeck.pack.remove"]({ pack: part.packId! });
+        assert.equal(fs.existsSync(plugin), false, "nothing outside the copy names the old profile any more");
+      }
+      const both = pack === "approved" ? ["installed antigravity", "library antigravity"] : ["installed antigravity"];
+      for (const pluginOn of [true, false]) for (const hookOn of [true, false]) for (const personalOn of [true, false]) {
+        write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: pluginOn ? {} : { "pd-work": false } }));
+        write(hooksFile, JSON.stringify({ [part.id]: { ...installed[part.id], enabled: hookOn } }));
+        write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ guard: { enabled: personalOn, PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: `node "${own}"` }] }] } }));
+        const marks = panel["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate")
+          .map(({ sourceKind, duplicateStatus }) => `${sourceKind} ${duplicateStatus.harnesses}`).sort();
+        const twice = pluginOn && hookOn && personalOn;
+        assert.deepEqual([marks, reported()], twice ? [both, ["antigravity"]] : [[], []], JSON.stringify({ pack, pluginOn, hookOn, personalOn }));
+        checked++;
+      }
+    }
+    assert.equal(checked, 16);
+  });
+}
+
+// Intent: Packdeck names only what it can match to its own record (VISION.md), so a name that starts with pd- is not enough.
+// The home is reached through a link, as a dotfiles folder makes it, while the record keeps the place it leads to.
+test("a deleted profile's copy without its list of parts counts by the plugin Packdeck generated or by its install record, and another plugin named like one does not", (t) => {
+  const { root, homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
+  const dotfiles = path.join(root, "dotfiles");
+  fs.renameSync(homes.gemini, dotfiles);
+  fs.symlinkSync(dotfiles, homes.gemini, "junction");
+  add("guard", [{ command: "echo checked" }]);
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  fs.rmSync(path.join(copy, PARTS_RECORD));
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+  panel["packdeck.profile.delete"]({ name: "Work" });
+  write(path.join(homes.gemini, "hooks.json"), declared([{ command: "echo checked" }]));
+  const seen = () => [list("installed")[0].duplicateStatus.status, reported()];
+  assert.deepEqual(seen(), ["active-duplicate", ["antigravity"]], "the plugin Packdeck generated is still there");
+  panel["packdeck.pack.remove"]({ pack: "guard" });
+  assert.equal(fs.existsSync(plugin), false);
+  assert.deepEqual(seen(), ["unique", []], "nothing ties pd-work to Packdeck");
+  const { key, custody } = grokCustodyOf(homes.packdeck, copy);
+  assert.ok(custody);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
+  assert.deepEqual(seen(), ["active-duplicate", ["antigravity"]], "Packdeck recorded the copy");
+});
+
 test("a plugin that holds the hook is not counted once its profile or its agent is switched off, nor for Grok Build once its config disables it", (t) => {
   const script = "process.exit(0);\n";
   const both = ["claude", "grok"];
@@ -798,6 +916,7 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     { pack: "echo ~/notes", own: { command: "echo '~/notes'" }, same: false },
     { pack: "echo '~/notes'", own: { command: "echo ~/notes" }, same: false },
     { pack: "echo '~/notes'", own: { command: 'echo "~/notes"' }, same: true },
+    { pack: "echo 'out=a:~/notes'", own: { command: "echo out=a:~/notes" }, same: false },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s'" }, same: true },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s not'" }, same: false },
     // A shell refuses these settings hooks, whose double quote is never closed.
@@ -809,8 +928,17 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     { pack: String.raw`echo "\\.ts"`, own: { command: String.raw`echo '\.ts'` }, same: true },
     // Two installed programs with the same bytes, as the programs of a multi-call package are.
     { pack: `"${installed(bin, "echo")}" hi`, own: { command: `"${installed(bin, "true")}" hi` }, same: false },
+    // sh gives the script the pattern itself from the first line, and the names that match it from the second. \*.ts and
+    // ~"lee"/a are text to sh, and so are braces and a [ that hold nothing to choose from. Some versions of bash, that of
+    // macOS among them, read a ~ after a : in name=a:~/b when they run as sh.
+    ...(process.platform === "win32" ? [] : ([
+      ["'*.ts'", "*.ts", false], ["'*.ts'", '"*.ts"', true], ["'*.ts'", String.raw`\*.ts`, true], ["'a?.ts'", "a?.ts", false],
+      ["'[ab].ts'", "[ab].ts", false], ["'a[1'", "a[1", true], ["'~lee/a'", "~lee/a", false], ["'~lee/a'", '~"lee"/a', true], ["'out=~/b'", "out=~/b", true], ["'out=a:~/b'", "out=a:~/b", false],
+      ["'{a,b}.ts'", "{a,b}.ts", false], ["'{}'", "{}", true], ["'&&' true", "&& true", false], ["'&&' true", "'&&' true", true],
+    ] as const).map(([words, others, same]) => ({ pack: `"${ROOT}/check.sh" ${words}`, own: { command: `~/check.sh ${others}` }, same }))),
   ];
-  add("guard", pairs.map(({ pack }, index) => ({ matcher: `Tool${index}`, command: pack })));
+  write(path.join(home, "check.sh"), "#!/bin/sh\n");
+  add("guard", pairs.map(({ pack }, index) => ({ matcher: `Tool${index}`, command: pack })), { "check.sh": "#!/bin/sh\n" });
   allowAll();
   profileOn();
   write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: pairs.map(({ own }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", ...own }] })) } }));
@@ -862,8 +990,8 @@ test("a pack hook with a backslash a shell keeps is listed, marked and cleared b
 
 // The same intent. Rule: a settings line with double quotes is the same hook as a plugin's line only when sh gives both
 // programs the same words, and always when sh keeps every backslash as written and the quotes hold no dollar sign, backtick,
-// double quote or line break. Packdeck leaves a line with one of those unread, even where sh keeps it. sh itself is asked,
-// not the reader under test.
+// double quote or line break. Packdeck reads one of those after a backslash, as sh does, and otherwise leaves the line
+// unread, even where sh keeps it. sh itself is asked, not the reader under test.
 test("bounded check: a double-quoted argument is compared as the words sh gives, and is read whenever sh keeps each backslash and it holds no dollar sign, backtick, double quote or line break (every argument of up to 3 of 7 characters)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, () => {
   const characters = ["\\", ".", " ", "$", "`", '"', "\n"];
   const args = [""];
@@ -1431,15 +1559,38 @@ test("Antigravity hook deduplication respects enabled: false groups and preserve
   assert.match(enabledOmissions[0].name, /^pretooluse:run_command:/);
 });
 
-// Intent: the Hooks list, the Inspector and packdeck hooks never say a pack's hook is already active in Antigravity
-// when its event is one Packdeck knows Antigravity does not have (docs/plugin-parts.md), and do say so on the events it
-// has, PreInvocation and PostInvocation among them.
-// Rule: beside an active hook in Antigravity's settings with the same event, command and Antigravity matcher, an
-// approved pack hook is marked as a duplicate in Antigravity exactly when its event is one of Antigravity's six events,
-// and never for any event Antigravity lacks; other agents keep matching the pack's event as before. A settings hook
-// under a snake-case name is not active, since Antigravity ignores a name with an underscore: of the 19 names it runs
-// only stop.
-test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity exactly for Antigravity's six events and never for events Antigravity lacks or snake-case names it ignores (19 events, 3 Antigravity settings layouts, with and without a plugin copy and sibling agents)", (t) => {
+test("bounded check: the Antigravity hook list and dedupe count Stop copies only in hooks.json (up to two entries there and two files in hooks/)", (t) => {
+  const { homes, list, reported } = open(t);
+  const settings = path.join(homes.gemini, "hooks.json");
+  const dir = path.join(homes.gemini, "hooks");
+  const stop = { type: "command", command: "echo stop-check" };
+  for (const diskCopies of [0, 1, 2]) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    for (let i = 0; i < diskCopies; i++) {
+      write(path.join(dir, `${i}.json`), JSON.stringify({ hooks: { Stop: [stop] } }));
+    }
+    for (const loadedCopies of [0, 1, 2]) {
+      const where = `${diskCopies} files in hooks/, ${loadedCopies} entries in hooks.json`;
+      fs.rmSync(settings, { force: true });
+      if (loadedCopies > 0) {
+        write(settings, JSON.stringify(Object.fromEntries(
+          Array.from({ length: loadedCopies }, (_, i) => [`check-${i}`, { Stop: [stop] }]),
+        )));
+      }
+      const hooks = list("installed");
+      assert.deepEqual(hooks.map(({ sourceFile }) => sourceFile), Array(loadedCopies).fill(settings), where);
+      for (const hook of hooks) {
+        assert.deepEqual(hook.states.map(({ harness, status }) => [harness, status]), [["antigravity", "on"]], where);
+        assert.equal(hook.duplicateStatus.status, loadedCopies === 2 ? "active-duplicate" : "unique", where);
+      }
+      assert.deepEqual(reported(), loadedCopies === 2 ? ["antigravity"] : [], where);
+    }
+  }
+});
+
+// An approved pack hook can duplicate one of the six events Packdeck writes for Antigravity (docs/plugin-parts.md).
+// Antigravity ignores files in hooks/ and event names with underscores; of the snake-case names below it runs only stop.
+test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity only for events and settings it loads (19 events, two hooks.json layouts and hooks/, with and without a plugin copy and sibling agents)", (t) => {
   const supported = new Set(antigravitySupported);
   const events: { event: string; snake: string; agyEvent?: string; matcher?: string; agyMatcher?: string }[] = [
     { event: "PreToolUse", snake: "pre_tool_use", matcher: "Bash", agyMatcher: "run_command" },
@@ -1525,9 +1676,15 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
       writeAgyLayout(layout);
       const packs = list("library");
       const installed = list("installed");
+      if (layout === "hooks-dir") assert.deepEqual(installed, [], layout);
       for (const { event } of events) {
         const where = `${event}, ${layout}, ${withCopy ? "with" : "without"} Antigravity copy`;
         const packHook = packs.find((item) => item.rawEvent === event)!;
+        if (layout === "hooks-dir") {
+          assert.deepEqual(packHook.duplicateStatus, { status: "unique" }, where);
+          checked++;
+          continue;
+        }
         const ownHook = installed.find((item) => item.command === `echo evt-${event}`)!;
         assert.equal(ownHook.states[0].status, "on", `settings hook state: ${where}`);
         if (layout === "named-group-snake" ? event === "Stop" : supported.has(event)) {

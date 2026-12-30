@@ -448,6 +448,11 @@ export function codexPluginSkillFile(
   return path.join(homes.codex, "plugins", "cache", "packdeck", slug, CODEX_PLUGIN_VERSION, scoped ? "codex-skills" : sharedFolder, skill);
 }
 
+// What Codex calls a profile's skill, both in the list it gives its model and after a typed $.
+export function codexPluginSkillName(profileName: string, skillName: string): string {
+  return `${pluginSlug(profileName)}:${skillName}`;
+}
+
 export interface CodexSkillDescriptionSetting {
   // Codex 0.176.0+ omits skill descriptions from the model's initial list by default, showing only names and
   // locations unless [features] omit_skill_descriptions = false is set in config.toml.

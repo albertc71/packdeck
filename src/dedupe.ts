@@ -13,10 +13,10 @@ import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PARTS_RECORD, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
-import { discoverSkills, isGone, linksBefore } from "./skills.ts";
+import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
 import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHookLayout, readTomlTableBooleans, tomlStatements, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
@@ -448,6 +448,29 @@ function hasUnclosedPosixQuote(command: string): boolean {
   return quote !== null;
 }
 
+// A word as unquoteShellWord gives it, with a \0 before each character that sh may read as more than text, so '*.ts' and
+// *.ts compare as two words. Packdeck cannot tell what sh makes of one: it depends on the folder the hook starts in, the
+// accounts on the computer or a variable. bash also expands {a,b} and {1..3}, and is sh on macOS and some Linux systems.
+// The bash 3.2 of macOS expands ~ after a : in name=a:~/b too, and bash in its own mode, as Git Bash runs, also in name=~/b.
+function markedShellWord(word: string, bash = false): string {
+  const value = /^[A-Za-z_]\w*(?:\[[^]*?\])?\+?=/.exec(word)?.[0].length ?? Infinity;
+  const marked = word.replace(/"([^"]*)"|'([^']*)'|[^"']/gu, (char, double: string | undefined, single: string | undefined, at: number) => {
+    if (double !== undefined) return double.replace(/\$(?=[\w@*#?$!{([-])|`/g, "\0$&");
+    if (single !== undefined) return single;
+    // A $ that names nothing is text, and so is a # or ~ in the middle of a word. A quote before the next / keeps a ~ as
+    // text, except that after name= the quote has to come before the next : too.
+    const opening = at === 0 ? /^(?:#|~[^"'/]*(?:\/|$))/ : (bash && at === value) || (at > value && word[at - 1] === ":") ? /^~[^"'/:]*(?:[/:]|$)/ : null;
+    const text = char === "$" ? !/^\$[\w@*#?$!{(["'-]/.test(word.slice(at)) : "~#".includes(char) && !opening?.test(word.slice(at));
+    return text ? char : `\0${char}`;
+  });
+  // [] and [!] hold nothing to match, and no [ reaches past a slash. {}, {a} and ${a} list nothing.
+  const matches = marked.split("/").some((part) => /\0\[(?:\0[!^]|(?!\0[!^]))\0?[^\0]([^]*)/.exec(part)?.[1].includes("\0]"));
+  const braced = /(?<!\0\$)\0\{(?!\0\})([^]*)\0\}/.exec(marked.slice(0, marked.lastIndexOf("\0}") + 2))?.[1] ?? "";
+  const lists = /\0,|\0[-+\w]\0\.\0\.\0[-+\w]/.test(braced);
+  const syntax = `~#*?;&|<>()$\`${matches ? "[]!^-:.=" : ""}${lists ? "{},." : ""}`;
+  return marked.replace(/\0([^])/gu, (mark, char: string) => (syntax.includes(char) ? mark : char));
+}
+
 const SHELL_KEYWORDS = new Set([
   "if",
   "then",
@@ -489,9 +512,9 @@ function hasShellSyntax(
       if (ch === '"') {
         inDouble = false;
       } else if (ch === "\\") {
-        // splitShellWords does not unescape backslashes inside double quotes. When comparing, posixComparisonWords refuses
-        // the ones a shell removes. Test Hook hands every POSIX line that has one to the shell.
-        if (rawCommand[i + 1] === '"' || (platform !== "win32" && !comparing)) return true;
+        // splitShellWords does not unescape backslashes inside double quotes. Test Hook hands every POSIX line that has one
+        // to the shell, and plainlyQuoted leaves none in a line that is compared.
+        if (rawCommand[i + 1] === '"' || platform !== "win32") return true;
       } else if (ch === "`" || ch === "\n" || ch === "\r") {
         return true;
       } else if (platform === "win32" && ch === "%") {
@@ -592,15 +615,14 @@ function windowsComparisonWords(target: string): string | null {
 function posixComparisonWords(target: string): string | null {
   if (hasShellSyntax(target, "linux", true)) return null;
   const written = target.match(/(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+/g);
-  if (!written) return null;
-  for (const word of written) {
-    if (word.startsWith("~")) return null;
-    for (const [, double, , bare] of word.matchAll(/"([^"]*)"|'([^']*)'|([^"']+)/g)) {
-      if (bare !== undefined && bare.includes("$")) return null;
-      if (double !== undefined && /\$|\\([`"\\\n]|$)/.test(double)) return null;
-    }
-  }
+  if (!written || written.some((word) => markedShellWord(word).includes("\0"))) return null;
   const [first, ...rest] = splitShellWords(target, { posixBlanks: true });
+  return JSON.stringify([normalizeProgramPath(first), ...rest]);
+}
+
+// The words of any other POSIX hook command, with what sh reads in them left marked.
+function posixWrittenWords(target: string): string {
+  const [first = "", ...rest] = quotedShellWords(target, { posixBlanks: true }).map((word) => markedShellWord(word));
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
 }
 
@@ -622,6 +644,12 @@ function normalizeProgramPath(token: string): string {
 export function normalizeLauncher(launcher: readonly string[] | null | undefined): string[] {
   if (!launcher || launcher.length === 0) return [];
   return [normalizeProgramPath(launcher[0]), ...launcher.slice(1)];
+}
+
+// The writer gives each pack root its own parts folder. Keep that distinction in arguments without
+// tying the comparison to the absolute plugin path or any one agent's spelling of the plugin root.
+export function qualifyPackHookWords(words: readonly string[], alias: string): string[] {
+  return words.map((word) => word.replaceAll(ROOT_WORD, `${ROOT_WORD}/parts/${alias}`));
 }
 
 function explicitComparisonWords(argv: readonly string[]): string {
@@ -674,14 +702,16 @@ function hookIdentity(
   const normEvent = normalizeHookEvent(event);
   const normMatcher = comparable ? comparableMatcher(matcher) : matcher.trim();
   const normType = (hookType || "command").trim().toLowerCase();
-  const normTarget = normalizeHookTarget(normType, target);
+  // The readers below follow no backslash. homeWrittenOut has respelled those in most lines, and this leaves such a line as
+  // it is, but Loadout gives a line as it is written when it knows no home folder.
+  const posixTarget = comparable && normType === "command" && process.platform !== "win32" ? plainlyQuoted(target, true) : null;
   const words =
     comparable && normType === "command"
       ? commandArgv && commandArgv.length > 0
         ? explicitComparisonWords(commandArgv)
-        : process.platform === "win32"
+        : posixTarget === null
           ? windowsComparisonWords(target)
-          : posixComparisonWords(target)
+          : posixComparisonWords(posixTarget)
       : null;
   const digest = (bytes: Buffer | null | undefined): string => {
     const hash = createHash("sha256");
@@ -707,7 +737,7 @@ function hookIdentity(
       hashText(hash, words);
     } else {
       hashText(hash, "target");
-      hashText(hash, normTarget);
+      hashText(hash, posixTarget === null ? normalizeHookTarget(normType, target) : posixWrittenWords(posixTarget));
     }
     return hash.digest("hex");
   };
@@ -1648,8 +1678,12 @@ function extractHooksFromObject(
   }
 }
 
+function antigravityGroup(group: unknown): group is Record<string, unknown> {
+  return !!group && typeof group === "object" && !Array.isArray(group);
+}
+
 export function enabledAntigravityGroup(group: unknown): group is Record<string, unknown> {
-  return !!group && typeof group === "object" && !Array.isArray(group) && (group as Record<string, unknown>).enabled !== false;
+  return antigravityGroup(group) && group.enabled !== false;
 }
 
 // The events agy plugin validate 1.6.4 names for hooks.json, in Antigravity's own form and in the Agent Plugins 1.1.0 form.
@@ -1675,9 +1709,15 @@ function runHooks(group: object, runs: (event: string) => boolean): Record<strin
 // agy plugin validate 1.6.4 reads a hooks.json with a $schema only as an Agent Plugins file whose plugin.json declares
 // the same version, and then only its "hooks" map, where "enabled" is an event it ignores and turns nothing off. It skips
 // the file with any other $schema, even Antigravity's own.
-function antigravityCopyHooks(declared: Record<string, unknown>, manifest: Record<string, unknown> | null): Record<string, unknown>[] {
-  if (declared.$schema === undefined) return Object.values(declared).filter(enabledAntigravityGroup).map((group) => runHooks(group, antigravityRuns));
-  return declared.$schema === agentPluginHooksSchema(manifest ?? {}) ? [runHooks(Object(declared.hooks), (event) => AGENT_PLUGIN_RUNS.has(event))] : [];
+export function antigravityCopyHooks(declared: Record<string, unknown>, manifest: Record<string, unknown> | null) {
+  if (declared.$schema === undefined) {
+    return Object.values(declared).filter(antigravityGroup).map((group) => ({
+      enabled: enabledAntigravityGroup(group), events: runHooks(group, antigravityRuns),
+    }));
+  }
+  if (declared.$schema !== agentPluginHooksSchema(manifest ?? {})) return [];
+  const events = runHooks(Object(declared.hooks), (event) => AGENT_PLUGIN_RUNS.has(event));
+  return [{ enabled: true, events }];
 }
 
 // Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
@@ -1685,8 +1725,10 @@ export function pluginHooks(
   declared: Record<string, unknown>, manifest: Record<string, unknown> | null, file: string, pluginRoot: string, harness: CopyHarness, slug: string, anyLauncher = false,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
-  const maps = harness === "antigravity" ? antigravityCopyHooks(declared, manifest) : [declared.hooks];
-  for (const hooks of maps) extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
+  const groups = harness === "antigravity" ? antigravityCopyHooks(declared, manifest) : [{ enabled: true, events: declared.hooks }];
+  for (const { enabled, events } of groups) {
+    if (enabled) extractHooksFromObject({ hooks: events }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
+  }
   return items;
 }
 
@@ -1773,15 +1815,18 @@ export function resolveLocalScriptBytesFromTokens(
 }
 
 // When a hook command directly invokes a readable script file (e.g. "sh /path/to/hook.sh" or "/path/to/hook.sh"),
-// read its bytes and preserve trailing arguments so copied plugin scripts match without conflating different flags.
+// read its bytes and preserve trailing arguments so copied plugin scripts match without conflating different flags. posix
+// says that the shell reads the line as sh does, so its arguments are marked where it reads more than text in them, and
+// bash that it is bash in its own mode.
 export function resolveLocalScriptBytes(
   command: string,
   baseDir: string | null,
-  options?: { posixBlanks?: boolean; within?: string },
+  options?: { posixBlanks?: boolean; within?: string; posix?: boolean; bash?: boolean },
 ): LocalScript | null {
   // In POSIX mode, avoid .trim() so leading or trailing non-blank spaces such as U+00A0 stay part of their argument.
-  const input = options?.posixBlanks ? command : command.trim();
-  return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
+  const written = quotedShellWords(options?.posixBlanks ? command : command.trim(), options);
+  const script = resolveLocalScriptBytesFromTokens(written.map(unquoteShellWord), baseDir, options?.within);
+  return script && options?.posix ? { ...script, argv: written.slice(written.length - script.argv.length).map((word) => markedShellWord(word, options.bash)) } : script;
 }
 
 // The command with its backslashes spelled plainly and each home folder it names written out, so a hook that uses either
@@ -1837,12 +1882,13 @@ export function writtenHookIdentity(
     // Give an unclosed POSIX quote its own hook type so it never matches a valid hook and skips normalizeHookTarget's word split.
     return comparableHookIdentity(hook.event, hook.matcher, "unclosed command", hook.target);
   }
-  const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
+  const posixBlanks = process.platform !== "win32", posix = options?.home?.posix ?? posixBlanks;
+  const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks }) : hook.target;
   const script = hook.hookType !== "command"
     ? null
     : hook.argv
       ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
-      : resolveLocalScriptBytes(target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within });
+      : resolveLocalScriptBytes(target, baseDir, { posixBlanks, within: options?.within, posix, bash: options?.home?.bash });
   const identity = comparableHookIdentity(
     hook.event,
     hook.matcher,
@@ -1856,7 +1902,8 @@ export function writtenHookIdentity(
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
   if (options?.within && hook.hookType === "command" && !hook.argv && script?.launcher.length !== 0 && process.platform !== "win32") {
-    const [program, file, ...argv] = splitShellWords(target, { posixBlanks: true });
+    const written = quotedShellWords(target, { posixBlanks: true }), argv = written.slice(2).map((word) => markedShellWord(word));
+    const [program, file] = written.map(unquoteShellWord);
     // Only Antigravity's copy names its script from the plugin's folder, where its hooks.json stands. The others keep
     // theirs in hooks/ and run from the folder the agent works in, so a relative path there leads to no known file.
     const from = baseDir === options.within ? baseDir : null;
@@ -2678,26 +2725,23 @@ export function buildProfileItems(
           // Direct executables sit in entryPoints at launch[0]; interpreter-launched pack scripts leave
           // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
           let scriptBytes: Buffer | null = null;
-          let scriptArgs = "";
           let scriptArgv: string[] | null = null;
           let scriptLauncher: string[] | null = null;
           if (hook.entryPoints.length === 1) {
             scriptBytes = hook.support.get(hook.entryPoints[0]) ?? null;
-            scriptArgv = hook.launch ? hook.launch.slice(1) : null;
-            scriptArgs = scriptArgv ? scriptArgv.join(" ") : "";
+            scriptArgv = hook.launch ? qualifyPackHookWords(hook.launch.slice(1), hook.alias) : null;
             scriptLauncher = normalizeLauncher(hook.runWith);
           } else if (hook.launch && hook.launch.length >= 2 && isInterpreterName(hook.launch[0]) && hook.named.length > 0) {
             const argPath = hook.launch[1].replace(/^\$\{CLAUDE_PLUGIN_ROOT\}\/?/, "").replaceAll("\\", "/");
             const matched = hook.named.find((rel) => rel === argPath) ?? hook.named[0];
             scriptBytes = hook.support.get(matched) ?? null;
-            scriptArgv = hook.launch.slice(2);
-            scriptArgs = scriptArgv.join(" ");
+            scriptArgv = qualifyPackHookWords(hook.launch.slice(2), hook.alias);
             scriptLauncher = normalizeLauncher([hook.program ?? hook.launch[0]]);
           }
           // The program Packdeck writes before the pack's own script, whether the pack names it or its first line does.
           const [pinned, [file = "", ...argv]] = hook.runWith ? [hook.runWith[0], hook.launch ?? []] : [hook.program, hook.launch?.slice(1) ?? []];
           const startedBytes = file.startsWith(`${ROOT_WORD}/`) ? hook.support.get(path.posix.normalize(file.slice(ROOT_WORD.length).replace(/^\/+/, ""))) : undefined;
-          const startsDirectly = pinned !== null && firstLineGives(pinned, startedBytes);
+          const directArgv = pinned !== null && firstLineGives(pinned, startedBytes) ? qualifyPackHookWords(argv, hook.alias) : null;
           const addHookItem = (
             id: string,
             entry: { entry: Record<string, unknown>; matcher?: string } | null,
@@ -2718,7 +2762,7 @@ export function buildProfileItems(
               homeWrittenOut(target, null),
               null,
               scriptBytes,
-              scriptArgs,
+              "",
               scriptArgv,
               null,
               scriptLauncher,
@@ -2726,7 +2770,7 @@ export function buildProfileItems(
             const normEvent = normalizeHookEvent(hook.event ?? "");
             const normMatcher = matcher.trim();
             const normTarget = target.trim();
-            const startedDirectly = startsDirectly ? comparableHookIdentity(hook.event ?? "", matcher, hookType, target, null, startedBytes, "", argv, null, []).sha256 : undefined;
+            const startedDirectly = directArgv ? comparableHookIdentity(hook.event ?? "", matcher, hookType, target, null, startedBytes, "", directArgv, null, []).sha256 : undefined;
             const program = ask ? askedProgram(hook) : null;
             const inCodex = program ? targetEntry(hook, "codex") : null;
             const codexCommand = inCodex && !("reason" in inCodex) ? String(inCodex.entry.command) : undefined;
@@ -2959,6 +3003,7 @@ export function evaluateGrokFallbacks(
   profiles: readonly Profile[],
   recordedSlugs: readonly string[],
   warnings?: DedupeWarning[],
+  unopened?: DiscoverOptions["unopened"],
 ): GrokFallbackStatus[] {
   const homeScope = homes.userHome ?? "";
   if (!isOpenFolder(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
@@ -2997,17 +3042,31 @@ export function evaluateGrokFallbacks(
   for (const slug of claudePd.installed) addSource(slug, "claude-installed");
 
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
+  // Whether something lies under a plugin's name. While only showing, a folder that keeps Packdeck from telling is named
+  // and the answer is undefined; anywhere else the work stops, because a write has to know whose plugin it would touch.
+  const lookUp = (slug: string): boolean | undefined => {
+    try {
+      return fs.lstatSync(path.join(grokPluginsDir, slug), { throwIfNoEntry: false }) !== undefined;
+    } catch (error) {
+      if (!isShowing()) throw error;
+      unopened?.(path.join(homes.grok, "plugins"), error as NodeJS.ErrnoException);
+      return undefined;
+    }
+  };
   const out: GrokFallbackStatus[] = [];
   for (const [slug, sources] of [...sourcesBySlug].sort(([a], [b]) => a.localeCompare(b))) {
     const desired = activeProfileSlugs.has(slug) ? "enabled" : "disabled";
     const inGrokEnabled = grokEnabled.has(slug);
     const inGrokDisabled = grokDisabled.has(slug);
-    const grokFolder = path.join(grokPluginsDir, slug);
-    const foreign = !recordedSet.has(slug) && fs.lstatSync(grokFolder, { throwIfNoEntry: false }) !== undefined;
+    // A recorded plugin is Packdeck's own, so only showing looks for it, to name a folder that hides it.
+    const recorded = recordedSet.has(slug);
+    const found = recorded && !isShowing() ? true : lookUp(slug);
+    const foreign = !recorded && found === true;
     // An unmanaged folder remains a confirmed finding, independent of the fallback lists.
     if (settingsUnknown && !foreign) continue;
     const claudeCouldLeak = sources.has("claude-enabled") || (!unknownOverrides && sources.has("claude-installed"));
-    const leaked = !foreign && (
+    // One that could not be looked up may be someone else's, so it is not called a leak that the fix would end.
+    const leaked = (recorded || found === false) && (
       (desired === "disabled" && claudeCouldLeak && !inGrokDisabled) ||
       (inGrokEnabled && inGrokDisabled) ||
       (desired === "disabled" && inGrokEnabled)
@@ -3239,7 +3298,7 @@ export function verifyGrokInspect(
 // The copy of a profile's plugin that Codex runs, or undefined when it holds none. Codex 0.179 and 0.180 pick it this
 // way: only a plain folder with a version's name counts, one named local comes first, and otherwise the highest version.
 // Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text.
-function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]): string | undefined {
+export function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]): string | undefined {
   const cache = path.join(codexHome, "plugins", "cache", "packdeck", slug);
   try {
     const versions = fs.readdirSync(cache, { withFileTypes: true }).filter((entry) => entry.isDirectory() && /^[\w.+-]+$/.test(entry.name)).map((entry) => entry.name).sort();
@@ -3254,27 +3313,70 @@ function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]):
   }
 }
 
+// An installed plugin defaults to on. Keep an unrecognized value distinct from an explicit disable.
+export function antigravityPluginSetting(setting: unknown): boolean | undefined {
+  const enabled = setting && typeof setting === "object" && !Array.isArray(setting)
+    ? (setting as { enabled?: unknown }).enabled
+    : setting;
+  return enabled === undefined ? true : typeof enabled === "boolean" ? enabled : undefined;
+}
+
 export function antigravityPluginEnabled(plugins: unknown, slug: string): boolean {
   const setting = (plugins as Record<string, unknown> | undefined)?.[slug];
-  return setting !== false && (setting as { enabled?: unknown } | undefined)?.enabled !== false;
+  return antigravityPluginSetting(setting) !== false;
+}
+
+interface LoadedPlugin {
+  harness: CopyHarness;
+  // Missing for a copy Antigravity keeps under the name of a profile since renamed or deleted.
+  profile?: Profile;
+  slug: string;
+  folder: string;
+  installedInCodex: boolean;
+}
+
+// The copies Antigravity holds under a name no profile has now. Another plugin's name can start with pd- too, so one of
+// three things must tie the copy to Packdeck. Its own list of parts is often the only one left: removing a pack takes the
+// generated plugin away, and a copy the person installed has no record.
+function formerAntigravityCopies(home: string, homes: Homes, current: ReadonlySet<string>, recorded: readonly string[], warnings?: DedupeWarning[]): { slug: string; folder: string }[] {
+  const root = path.join(homes.gemini, "plugins");
+  const generated = path.join(home, "generated", "marketplace", "plugins");
+  try {
+    // The record names each copy by where its folder really is, so a home reached through a link is resolved first.
+    const place = fs.realpathSync.native(root);
+    const known = new Set(recorded.map(normalizePath));
+    return fs.readdirSync(root).filter((slug) => isPluginSlug(slug) && !current.has(slug)).sort()
+      .map((slug) => ({ slug, folder: path.join(root, slug) }))
+      .filter(({ slug, folder }) => fs.existsSync(path.join(folder, "hooks.json")) &&
+        (known.has(normalizePath(path.join(place, slug))) || fs.existsSync(path.join(generated, slug)) || fs.existsSync(path.join(folder, PARTS_RECORD))));
+  } catch (error) {
+    // Whoever shows a closed Antigravity home names that folder itself.
+    if (!isGone(error) && !closedBy(homes.gemini)) {
+      pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: root, message: `${root} could not be listed (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+    }
+    return [];
+  }
 }
 
 // The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it
 // installed, which falls behind Packdeck's own when an install fails, so its copy counts wherever it holds one. Grok Build
 // loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
 // it writes for Antigravity runs nowhere: only a copy installed there earlier counts, whose setting Packdeck may have to
-// leave as it is, so Antigravity's config and not the profile's switch says whether that copy runs.
+// leave as it is, so Antigravity's config and not the profile's switch says whether that copy runs. Such a copy stays
+// under its old name when its profile is renamed or deleted, and still runs.
 export function loadedPlugins(
   home: string,
   homes: Homes,
   profiles: readonly Profile[],
   warnings?: DedupeWarning[],
-): { plugins: { harness: CopyHarness; profile: Profile; slug: string; folder: string; installedInCodex: boolean }[]; grokFallbacks: GrokFallbackStatus[] } {
+  unopened?: DiscoverOptions["unopened"],
+): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
-  const recordedGrokSlugs = Object.keys(loadState(home).grokPlugins ?? {})
+  const state = loadState(home);
+  const recordedGrokSlugs = Object.keys(state.grokPlugins ?? {})
     .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
     .map((dest) => path.basename(dest));
-  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
+  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings, unopened);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
   const config = path.join(homes.gemini, "config.json");
   const agySettings = (readingLibrary() ? readJsonSettings(config) : readJsonSafe(config, [], "antigravity", homes.userHome ?? ""))?.plugins;
@@ -3285,7 +3387,7 @@ export function loadedPlugins(
     antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agySettings, slug) },
     grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
   };
-  const plugins = COPY_HARNESSES
+  const plugins: LoadedPlugin[] = COPY_HARNESSES
     .filter((harness) => !homes.inactiveAgents?.includes(harness))
     .flatMap((harness) => profiles.flatMap((profile) => {
       const slug = pluginSlug(profile.name);
@@ -3294,7 +3396,20 @@ export function loadedPlugins(
       const folder = installed ?? path.join(places[harness].root, slug);
       return fs.existsSync(folder) ? [{ harness, profile, slug, folder, installedInCodex: installed !== undefined }] : [];
     }));
+  if (!homes.inactiveAgents?.includes("antigravity")) {
+    const current = new Set(profiles.map(({ name }) => pluginSlug(name)));
+    for (const { slug, folder } of formerAntigravityCopies(home, homes, current, Object.keys(state.antigravityCopies ?? {}), warnings)) {
+      if (places.antigravity.loads(slug, false)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
+    }
+  }
   return { plugins, grokFallbacks };
+}
+
+function publishedHooks(
+  file: string, manifest: Record<string, unknown> | null, pluginDir: string, harness: CopyHarness, slug: string, warnings: DedupeWarning[], profile?: Profile,
+): DedupeItem[] {
+  const parsed = readJsonSafe(file, warnings, harness);
+  return parsed ? pluginHooks(parsed, manifest, file, pluginDir, harness, slug).map((hook) => ({ ...hook, sourceKind: "profile", profileName: profile?.name, slug, targetHarnesses: [harness] })) : [];
 }
 
 function scanPublishedPluginForHarness(
@@ -3341,13 +3456,7 @@ function scanPublishedPluginForHarness(
   // 2. Published hooks for this harness.
   const hooksRel = harness === "antigravity" ? "hooks.json"
     : harness === "codex" && typeof manifest?.hooks === "string" ? manifest.hooks : "hooks/hooks.json";
-  const hooksFile = path.resolve(pluginDir, hooksRel);
-  const parsed = readJsonSafe(hooksFile, warnings, harness);
-  if (parsed) {
-    for (const hook of pluginHooks(parsed, manifest, hooksFile, pluginDir, harness, slug)) {
-      items.push({ ...hook, sourceKind: "profile", profileName: profile.name, slug, targetHarnesses: [harness] });
-    }
-  }
+  items.push(...publishedHooks(path.resolve(pluginDir, hooksRel), manifest, pluginDir, harness, slug, warnings, profile));
 
   // 3. Published agents for harnesses that read plugin agents.
   if (harness === "claude" || harness === "antigravity" || harness === "grok") {
@@ -3409,7 +3518,7 @@ function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: Dedupe
 export function runDedupeCheck(
   home: string,
   registered: Homes,
-  options?: { verifyGrok?: boolean; grokBin?: string },
+  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"] },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
   // scan below names it, and still stops at an agent's own closed folder unless the caller is showing.
@@ -3430,7 +3539,7 @@ export function runDedupeCheck(
   const skillHooks: DedupeItem[] = [];
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes, pluginSkills, skillHooks);
 
-  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings);
+  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, options?.unopened);
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
@@ -3453,6 +3562,11 @@ export function runDedupeCheck(
       const commandSkills = new Set<string>();
       const publishedItems = mine.flatMap(({ folder, profile, slug, installedInCodex }) => {
         try {
+          // A former profile's copy is compared by its hooks only, not by its skills or subagents.
+          if (!profile) {
+            const manifest = readJsonSafe(path.join(folder, "plugin.json"), warnings, copyHarness);
+            return publishedHooks(path.join(folder, "hooks.json"), manifest, folder, copyHarness, slug, warnings);
+          }
           const items = scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings);
           // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
           // skill. Where one of the two agents has the skill, the command sits among the other's skills.

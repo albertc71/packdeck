@@ -746,11 +746,10 @@ test("what agents write that no rebuild reads is reported as nothing, and an ite
   const { home, list } = rich(t, LAYOUTS[Object.keys(LAYOUTS)[0]]);
   const { watcher, reported, arrive } = watching(t, () => list);
   watcher.start();
-  // What Codex, Claude Code, Gemini, Grok Build, Cursor and a Packdeck conversation write while they work.
   const noise = [
     ".codex/state_5.sqlite-wal", ".codex/history.jsonl", ".codex/sessions/2026/12/23/rollout.jsonl", ".codex/config.toml.tmp",
     ".claude/history.jsonl", ".claude/projects/-work-api/1.jsonl", ".claude/todos/1.json",
-    ".gemini/projects.json", ".grok/sessions/1.json", ".cursor/ide_state.json", ".packdeck/threads/t1/thread.json",
+    ".gemini/projects.json", ".gemini/config/hooks/extra.json", ".grok/sessions/1.json", ".cursor/ide_state.json", ".packdeck/threads/t1/thread.json",
   ].map((file) => path.join(home, file));
   for (const file of noise) { put(file, "1"); put(file, "22"); }
   await delay(300);

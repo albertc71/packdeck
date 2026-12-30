@@ -14,7 +14,8 @@ import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
-import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { modLeftOut, modsBesideParts } from "./mods.ts";
+import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
@@ -1061,11 +1062,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
           if (made !== undefined ? tomlKeyExists(next, "plugins", made) : entry.pointer === "toml-present:[plugins]" && tableExists(next, "[plugins]")) left.unshift(entry);
         }
       }
-      // Another record's entry is still in the file, or goes back into it below, so the file stays, and what it was before
-      // Packdeck stays known for finishRestore.
+      // Another record's entry is still in the file, or goes back into it below, so the file stays a valid JSON object
+      // when it started empty, and what it was before Packdeck stays known for finishRestore.
       const shared = places.some((file) => sameFile(file, journal.path));
       const earlier = withoutPackdeck(journal, next, options);
-      const original = shared ? earlier ?? next : earlier;
+      const original = shared && (earlier === null || (jsonFileEmpty(next) && !earlier.trim())) ? next : earlier;
       if (grokJournal && original !== read) grokTouched = true;
       const grokSlugs = grokJournal
         ? journal.entries.flatMap((entry) => {
@@ -1725,8 +1726,6 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
   return directory;
 }
 
-// Lists each hook and tool server written into a generated plugin, so an agent's copy of it can be checked later.
-export const PARTS_RECORD = ".packdeck-parts.json";
 // Codex's own hook and tool server files in a generated plugin, which its manifest names so Codex never reads
 // hooks/hooks.json or .mcp.json, which hold the Claude Code forms.
 const CODEX_HOOKS = "hooks/codex-hooks.json";
@@ -1927,6 +1926,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const line = `${profile.name}: a plugin or part in ${pack.id} may be left out; Packdeck ${unsearchedFolders(roots.unsearched)}`;
       notices.push(line);
       unread?.notices.push(line);
+    }
+    // A skill or part picked alone brings its pack's mod no more than the whole pack does.
+    for (const pack of packs) {
+      if (!profile.members.some((member) => member.packId === pack.id)) continue;
+      for (const mod of modsBesideParts(packFilesRoot(home, pack.id), pack, inventory)) {
+        const { what, why } = modLeftOut(mod);
+        leaveOut(what, pack.id, why, false);
+      }
     }
     for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {
@@ -5691,6 +5698,30 @@ function desiredPlugins(
   return desired;
 }
 
+function takeoverPack(packs: PackRecord[], pluginId: string): PackRecord | undefined {
+  const name = pluginId.split("@")[0];
+  const matches = packs.filter((item) => !item.id.startsWith("installed:") && pluginMatches(item, pluginId));
+  // A pack whose id is the plugin name wins over a repository that merely contains that plugin.
+  return matches.find((item) => item.id === name || item.id.endsWith(`/${name}`)) ?? matches[0];
+}
+
+// Only a verified copy follows a profile switch. Check its identity and contents once, not once per preview.
+export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], plugins: Record<string, unknown>, installed: Set<string>) {
+  const state = loadState(home);
+  const place = placeKey(gemini);
+  const managed = [...installed].filter((slug) => foreignAntigravityCopy(gemini, place, state, slug) === null);
+  const takeovers: StateFile["takeovers"] = [];
+  for (const pluginId of Object.keys(plugins)) {
+    const pack = takeoverPack(packs, pluginId);
+    if (pack) takeovers.push({ agent: "antigravity", pluginId, packId: pack.id });
+  }
+  const single = loadSettings(home).singleSkillSwitch === "on";
+  return (profiles: Profile[]) => {
+    const desired = desiredPlugins("antigravity", profiles, takeovers, single);
+    return new Map(managed.map((slug) => [slug, desired.get(slug)]));
+  };
+}
+
 export function discoverTakeovers(
   homes: Homes,
   packs: PackRecord[],
@@ -5699,10 +5730,7 @@ export function discoverTakeovers(
 ): StateFile["takeovers"] {
   const found: StateFile["takeovers"] = [];
   const add = (agent: AgentId, pluginId: string) => {
-    const name = pluginId.split("@")[0];
-    const matches = packs.filter((item) => !item.id.startsWith("installed:") && pluginMatches(item, pluginId));
-    // A pack whose id is the plugin name wins over a repository that merely contains that plugin.
-    const pack = matches.find((item) => item.id === name || item.id.endsWith(`/${name}`)) ?? matches[0];
+    const pack = takeoverPack(packs, pluginId);
     if (!pack || found.some((item) => item.agent === agent && item.pluginId === pluginId)) return;
     found.push({ agent, pluginId, packId: pack.id });
   };
