@@ -69,7 +69,7 @@ import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./appr
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { MOD_LEFT_OUT, modsBesideParts, packMods, type ListedMod } from "./mods.ts";
 import { gateFrontMatter, packParts, shownEntries, SOURCE_LIMITS, unlistedFolder, unreadMayBe, unreadMayHold, unreadPackFileReason, type ExecPart, type Inventory, type PartKind, type UnreadPart } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -2061,7 +2061,7 @@ export function openEngine(options: EngineOptions) {
     resolveBinding(directory: string) {
       return resolveBindingReadOnly(options.home, loadProfiles(options.home), directory);
     },
-    previewCurrentStateProfile(resolved = effectiveHomes()): CurrentStateProfilePreview {
+    previewCurrentStateProfile(resolved = effectiveHomes(), skippedDetails?: string[]): CurrentStateProfilePreview {
       const { homes, allowRoots } = resolved;
       const profiles = loadProfiles(options.home);
       const packs = loadPacks(options.home);
@@ -2086,7 +2086,7 @@ export function openEngine(options: EngineOptions) {
           const installedRaw = homes.skillRoots
             .filter((root) => !withheld(root.path))
             .flatMap((root) => rootSkills(root, quarantine, { knownName: recordedName(options.home, root), unopened: onUnopened }))
-            .filter((skill) => !withheld(skill.directory));
+            .filter((skill) => !withheld(skill.directory) && !withheld(skillTextFile(skill)));
           const installedInventory = buildInstalledInventory(homes, options.home, installedRaw, missing);
           const allHooks = scanHooks(homes, options.home, { unopened: onUnopened })
             .filter((hook) => hook.sourceKind === "library" || !withheld(hook.sourceFile));
@@ -2436,12 +2436,21 @@ export function openEngine(options: EngineOptions) {
       }
 
       const leftOutPaths = new Set(leftOut.map((folder) => path.resolve(folder.path)));
-      for (const folder of [...unopened.values()].sort((a, b) => a.path.localeCompare(b.path))) {
+      const sortedUnopened = [...unopened.values()].sort((a, b) => a.path.localeCompare(b.path));
+      const folderDetail = (folder: ClosedFolder) => folder.emptied
+        ? `${couldNotOpen(folder)}, so anything it held is not included in this profile.`
+        : `${couldNotOpen(folder)}, so anything inside it is not included in this profile.`;
+      for (const folder of sortedUnopened) {
+        const detail = folderDetail(folder);
+        skippedDetails?.push(detail);
         // An active profile's missing skill already names its own closed skill folder once via presentSkills.
         if (!leftOutPaths.has(path.resolve(folder.path)) && goneFolders.has(path.resolve(folder.path))) continue;
-        omitted.push(folder.emptied
-          ? { reason: "emptied-folder", kind: "folder", name: folder.path, detail: `${couldNotOpen(folder)}, so anything it held is not included in this profile.` }
-          : { reason: "unopened-folder", kind: "folder", name: folder.path, detail: `${couldNotOpen(folder)}, so anything inside it is not included in this profile.` });
+        omitted.push({
+          reason: folder.emptied ? "emptied-folder" : "unopened-folder",
+          kind: "folder",
+          name: folder.path,
+          detail,
+        });
       }
 
       const members = included.map((item) => item.member);
@@ -2470,16 +2479,16 @@ export function openEngine(options: EngineOptions) {
       const trimmed = validateProfileName(profiles, name);
 
       const resolved = effectiveHomes();
-      const preview = engine.previewCurrentStateProfile(resolved);
-      const skipped = preview.omitted.filter((item) => item.reason === "unopened-folder" || item.reason === "emptied-folder");
+      const skippedDetails: string[] = [];
+      const preview = engine.previewCurrentStateProfile(resolved, skippedDetails);
       if (digest !== preview.digest) {
-        throw new PackdeckError(skipped.length
-          ? `Your current setup changed since this preview was generated; review the updated preview before saving. ${skipped.map((item) => item.detail).join(" ")}`
+        throw new PackdeckError(skippedDetails.length
+          ? `Your current setup changed since this preview was generated; review the updated preview before saving. ${skippedDetails.join(" ")}`
           : "Your current setup changed since this preview was generated; review the updated preview before saving.");
       }
       if (preview.members.length === 0) {
-        throw new PackdeckError(skipped.length
-          ? `No supported active items were found to save in a profile. ${skipped.map((item) => item.detail).join(" ")}`
+        throw new PackdeckError(skippedDetails.length
+          ? `No supported active items were found to save in a profile. ${skippedDetails.join(" ")}`
           : "No supported active items were found to save in a profile.");
       }
       const neededInstalled = new Set(
@@ -2502,7 +2511,7 @@ export function openEngine(options: EngineOptions) {
       assertUniqueNames(profileSkills(profile, loadPacks(options.home)), trimmed);
       profiles.push(profile);
       saveProfiles(options.home, profiles);
-      return { profile, preview, effects: skipped.map((item) => item.detail) };
+      return { profile, preview, effects: skippedDetails };
     },
     exportProfiles(opts?: { profiles?: string[] }): ExportProfilesResult {
       return exportPortableProfiles(options.home, {

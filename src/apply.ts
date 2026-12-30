@@ -417,7 +417,8 @@ export function apply(
     ];
     destination.check();
     settingsTransaction(home, options, (writeOptions) => {
-      state.takeovers = keepLeftOutTakeovers(state.takeovers, discoverTakeovers(options.homes, packs, readIf, settingsEdit), options.homes);
+      const previousTakeovers = state.takeovers;
+      state.takeovers = keepLeftOutTakeovers(previousTakeovers, discoverTakeovers(options.homes, packs, readIf, settingsEdit), options.homes);
       rememberCopies(state, dedupePlan.installed);
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => {
         if (!agent) return editOwned(home, state, file, writeOptions, mutate, confirm);
@@ -438,7 +439,7 @@ export function apply(
           throw new PackdeckError(`${lost}. ${errorMessage(error)}`, { cause: error });
         }
       };
-      releasePlugins(edit, writeOptions.homes, state, profiles, state.takeovers, singleSkillSwitch, mayChange, notices);
+      releasePlugins(edit, writeOptions.homes, state, profiles, state.takeovers, previousTakeovers, singleSkillSwitch, mayChange, notices);
       ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, storedPacks, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings), pending?.profileSwitch));
       assertCheckedAgents();
       rememberHomes(state, options.homes);
@@ -1837,11 +1838,12 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
       if (!destinations.has(place) || agentSettings) destinations.set(place, agentSettings);
       return place;
     };
-    state.takeovers = keepLeftOutTakeovers(state.takeovers, discoverTakeovers(options.homes, packs, read, settingsEdit), options.homes);
+    const previousTakeovers = state.takeovers;
+    state.takeovers = keepLeftOutTakeovers(previousTakeovers, discoverTakeovers(options.homes, packs, read, settingsEdit), options.homes);
     const single = loadSettings(home).singleSkillSwitch === "on";
     const gemini = placeKey(options.homes.gemini);
     const mayChange = (slug: string) => foreignAntigravityCopy(options.homes.gemini, gemini, state, slug) === null;
-    releasePlugins(edit, options.homes, state, profiles, state.takeovers, single, mayChange);
+    releasePlugins(edit, options.homes, state, profiles, state.takeovers, previousTakeovers, single, mayChange);
     writeAgentSettings(home, edit, options, state, profiles, packs, path.join(home, "generated", "marketplace"), state.takeovers, switches, single, mayChange);
     const grokCopies = !options.homes.inactiveAgents?.includes("grok") && isFolder(options.homes.grok)
       ? grokPluginTargets(options, state, profiles.map((profile) => profile.name))
@@ -5842,11 +5844,16 @@ function releasePlugins(
   state: StateFile,
   profiles: Profile[],
   takeovers: StateFile["takeovers"],
+  previousTakeovers: StateFile["takeovers"],
   singleSkillSwitch: boolean,
   mayChange: (slug: string) => boolean,
   notices?: string[],
 ): void {
-  for (const taken of takeovers) {
+  const candidates = [
+    ...takeovers,
+    ...previousTakeovers.filter((item) => !takeovers.some((other) => other.agent === item.agent && other.pluginId === item.pluginId)),
+  ];
+  for (const taken of candidates) {
     if (homes.inactiveAgents?.includes(taken.agent)) continue;
     const after = desiredPlugins(taken.agent, profiles, takeovers, singleSkillSwitch);
     if (after.has(taken.pluginId)) continue;
@@ -5893,6 +5900,11 @@ function releasePlugins(
       return undoEntry(text, entry.pointer, entry.before, entry.wrote);
     }, taken.agent === "antigravity" ? (place) => { if (restored) confirmAntigravity(path.dirname(place), state, [id]); } : undefined, taken.agent);
     if (leftAlone) {
+      // Drop the declined takeover entry from the journal so a later Restore does not overwrite the hand-edited or unverified key.
+      book.entries = book.entries.filter((item) => item !== entry);
+      if (taken.agent === "codex") {
+        book.entries = book.entries.filter((item) => !(item.pointer === `toml-present:[plugins."${id}"]` && item.before === "absent"));
+      }
       notices?.push(
         leftAlone === "unverified"
           ? `Packdeck left ${taken.pluginId} alone in ${targetPlace} because its record does not name the value Packdeck last wrote there.`
