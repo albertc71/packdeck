@@ -252,12 +252,20 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
         }
         return { blocks: true, note: kind === "deny" && blocking === "unusable output" ? `${agent} blocks ${spelled} because it cannot use this answer.` : undefined };
       };
-      const check = (how: string, run: Run, kind: string, answers: string[], expectedFailPolicy?: "fail-open" | "fail-closed", configEntry?: FailureConfigEntry) => {
+      const check = (how: string, run: Run, kind: string, answers: string[], expectedFailPolicy?: "fail-open" | "fail-closed", configEntry?: FailureConfigEntry, codexDetail?: (spelled: string) => string) => {
         for (const spelled of new Set([event, event === "SomeFutureEvent" ? event : snakeCase(event)])) {
           const verdict = parseHookVerdict({ dialect, event: spelled, ...run });
+          const exp = expected(kind, answers, spelled, run, configEntry);
+          const isBg = run.httpStatus === undefined && Boolean(configEntry?.backgroundAgents?.includes(dialect));
+          if (codexDetail && !isBg) {
+            const detail = codexDetail(spelled);
+            exp.note = exp.blocks
+              ? `Codex blocks ${spelled} because it refuses this answer: ${detail}.`
+              : `Codex refuses this ${spelled} answer: ${detail}.`;
+          }
           assert.deepEqual(
             { kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote },
-            { kind, ...expected(kind, answers, spelled, run, configEntry) },
+            { kind, ...exp },
             `${agent} ${spelled}: the hook ${how}`,
           );
           if (expectedFailPolicy) {
@@ -475,14 +483,14 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             policy,
             entry,
           );
-          for (const [label, body] of [
-            ["permissionDecision: ask", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Confirm" } }],
-            ["permissionDecision: allow without updatedInput", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }],
-            ["updatedInput without permissionDecision: allow", { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { command: "ls" } } }],
-            ["lone decision: approve", { decision: "approve" }],
-            ["decision: block with lone nested permissionDecisionReason", { decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecisionReason: "Only a reason" } }],
+          for (const [label, body, detail] of [
+            ["permissionDecision: ask", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Confirm" } }, (s: string) => `hookSpecificOutput.permissionDecision "ask" is not supported on ${s}`],
+            ["permissionDecision: allow without updatedInput", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }, () => 'hookSpecificOutput.permissionDecision "allow" requires hookSpecificOutput.updatedInput'],
+            ["updatedInput without permissionDecision: allow", { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { command: "ls" } } }, () => 'hookSpecificOutput.updatedInput requires hookSpecificOutput.permissionDecision to be "allow"'],
+            ["lone decision: approve", { decision: "approve" }, (s: string) => `decision "approve" is not supported on ${s}`],
+            ["decision: block with lone nested permissionDecisionReason", { decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecisionReason: "Only a reason" } }, () => "hookSpecificOutput.permissionDecisionReason requires hookSpecificOutput.permissionDecision"],
           ] as const) {
-            check(`prints ${label} (${name})`, prints(body, config), "invalid-json", closed ? ["unusable output"] : [], policy, entry);
+            check(`prints ${label} (${name})`, prints(body, config), "invalid-json", closed ? ["unusable output"] : [], policy, entry, detail);
           }
         }
       }
@@ -491,7 +499,7 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
           const { name, config } = entry;
           const closed = configFailsClosed(entry, dialect);
           const policy = closed ? "fail-closed" : "fail-open";
-          check(`prints decision: approve (${name})`, prints({ decision: "approve" }, config), "invalid-json", closed ? ["unusable output"] : [], policy, entry);
+          check(`prints decision: approve (${name})`, prints({ decision: "approve" }, config), "invalid-json", closed ? ["unusable output"] : [], policy, entry, () => 'decision must be "block" or null');
         }
       }
       if (dialect === "codex" && event === "PermissionRequest") {
@@ -506,6 +514,7 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             closed ? ["unusable output"] : [],
             policy,
             entry,
+            () => "hookSpecificOutput.permissionDecision is not an accepted field",
           );
         }
       }
@@ -598,8 +607,6 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     // onFailure: block covers output that "fails schema validation", while failClosed is ignored in Claude Code.
     ["claude", "PreToolUse", prints(deny(), onFailureBlock), "Claude Code blocks PreToolUse because it cannot use this answer."],
     ["claude", "PreToolUse", prints(deny(), ignoredFailClosed), "Claude Code's documentation does not say that permissionDecision: deny without a matching hookEventName blocks PreToolUse."],
-    // Null on nested permissionDecision is only absent for Codex; Claude Code still ignores the fallback legacy decision.
-    ["claude", "PreToolUse", prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null }, decision: "block", reason, ...goes }), "Claude Code's documentation does not say that continue: false blocks PreToolUse."],
     // Grok Build: "a valid decision JSON on stdout wins over the exit code", and continue: false overrides any blocks.
     ["grok", "Stop", prints({ decision: "approve" }, exit2), "Grok Build terminal's documentation does not say that exit code 2 with JSON on stdout blocks Stop."],
     ["grok", "Stop", prints(goes, exit2), "A hook that returns continue: false cannot block Stop in Grok Build terminal."],
@@ -704,6 +711,14 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     const { kind, blocksAction, blockNote } = parseHookVerdict({ dialect, event, ...run });
     const blocks = !note || / blocks \w+ because it (?:cannot use|refuses) this answer/.test(note);
     assert.deepEqual({ kind, blocksAction, blockNote }, { kind: "deny", blocksAction: blocks, blockNote: note }, `${dialect} ${event} exits ${run.exitCode} and prints ${run.stdout}`);
+  }
+  // Null on nested permissionDecision is absent only for Codex; Claude Code and Grok Build treat null as invalid JSON.
+  for (const [dialect, closedExtra] of [["claude", onFailureBlock], ["grok", { failClosed: true }]] as const) {
+    const nullPermPayload = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null }, decision: "block", reason, ...goes };
+    const openNull = parseHookVerdict({ dialect, event: "PreToolUse", ...prints(nullPermPayload) });
+    assert.deepEqual({ kind: openNull.kind, blocksAction: openNull.blocksAction }, { kind: "invalid-json", blocksAction: false }, `${dialect} null permissionDecision open`);
+    const closedNull = parseHookVerdict({ dialect, event: "PreToolUse", ...prints(nullPermPayload, closedExtra) });
+    assert.deepEqual({ kind: closedNull.kind, blocksAction: closedNull.blocksAction }, { kind: "invalid-json", blocksAction: true }, `${dialect} null permissionDecision closed`);
   }
   // Grok Build stop additionalContext keeps the agent working on exit 0 and exit 1 while preserving injectedContext.
   for (const exitCode of [0, 1]) {
@@ -863,7 +878,7 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
   });
   assert.deepEqual(
     { kind: codexBadObjDenyOpen.kind, blocksAction: codexBadObjDenyOpen.blocksAction, blockNote: codexBadObjDenyOpen.blockNote },
-    { kind: "deny", blocksAction: false, blockNote: refused("PreToolUse") },
+    { kind: "deny", blocksAction: false, blockNote: 'Codex refuses this PreToolUse answer: decision must be "approve", "block" or null.' },
   );
   const codexBadObjDenyClosed = parseHookVerdict({
     dialect: "codex",
@@ -872,7 +887,7 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
   });
   assert.deepEqual(
     { kind: codexBadObjDenyClosed.kind, blocksAction: codexBadObjDenyClosed.blocksAction, blockNote: codexBadObjDenyClosed.blockNote },
-    { kind: "deny", blocksAction: true, blockNote: "Codex blocks PreToolUse because it cannot use this answer." },
+    { kind: "deny", blocksAction: true, blockNote: 'Codex blocks PreToolUse because it refuses this answer: decision must be "approve", "block" or null.' },
   );
   // Background command hooks never promise failure blocking in Claude Code (async/asyncRewake) or Codex (async), while
   // synchronous controls block on failure.
@@ -1313,14 +1328,14 @@ test("permission request hooks handle allow, Claude rewrite vs Codex invalid-jso
     assert.equal(closedV.kind, "invalid-json", `${dialect} allow without valid hookEventName onFailure block`);
     assert.equal(closedV.blocksAction, true);
   }
-  for (const failClosed of [false, true]) {
+  for (const extra of [{}, { onFailure: "block" as const }, { failClosed: true }]) {
     const codexCrossEventAllow = parseHookVerdict({
       dialect: "codex",
       event: "PermissionRequest",
       exitCode: 0,
       stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", decision: { behavior: "allow" } } }),
       stderr: "",
-      failClosed,
+      ...extra,
     });
     assert.deepEqual(
       { kind: codexCrossEventAllow.kind, blocksAction: codexCrossEventAllow.blocksAction, blockNote: codexCrossEventAllow.blockNote },
@@ -2167,7 +2182,7 @@ test("packdeck hooks test and engine read each agent's failure settings, default
 // Rule: Test Run and packdeck hooks test read a Codex hook's JSON answer as blocking only when Codex's output schema
 // and rules for that event accept the whole answer (or when a fail-closed hook fails on an event where Codex blocks on
 // failure), and name the offending field whenever a field makes Codex refuse it.
-test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-modeled Codex events in canonical and snake_case under both failure policies varying one field at a time across fixed wrong-value lists per type plus required-key, lone-surrogate, Unicode White_Space, quoted unknown-key, deep-nesting boundary, and output_parser.rs rules; 11-name HookEventNameWire sweep on PreToolUse and PermissionRequest under both policies; 1 canonical invalid example on each of 3 unmodeled unblockable events and 4 unknown or inherited-name events; plus 2 exit-code-2 stderr checks)", (t) => {
+test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-modeled Codex events in canonical and snake_case under default fail-open, ignored failClosed: true, and onFailure: block varying one field at a time across fixed wrong-value lists per type plus required-key, lone-surrogate, Unicode White_Space, quoted unknown-key, deep-nesting boundary, and output_parser.rs rules; 11-name HookEventNameWire sweep on PreToolUse and PermissionRequest under both policies; 1 canonical invalid example on each of 3 unmodeled unblockable events and 4 unknown or inherited-name events; plus 2 exit-code-2 stderr checks)", (t) => {
   let checked = 0;
   const BAD_BOOLS: unknown[] = [null, "true", 1, [], {}];
   const BAD_NULLABLE_STRINGS: unknown[] = [123, true, [], {}];
@@ -2190,7 +2205,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
     "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt",
   ] as const;
 
-  type VerdictKind = "allow" | "deny" | "ask" | "rewrite" | "inject" | "invalid-json";
+  type RefusalKind = "deny" | "invalid-json";
   type CodexSpec = {
     afterwards?: string;
     unblockable?: boolean;
@@ -2391,33 +2406,38 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
     return body === "}" ? `{${JSON.stringify(key)}:${rawVal}}` : `{${JSON.stringify(key)}:${rawVal},${body}`;
   };
 
-  // Every expected kind and wording is derived independently from expectedOpenKind, never from openVerdict.kind.
+  // Every expected kind and wording is derived independently from expectedKind, never from openVerdict.kind.
   const expectRefusal = (
     event: string,
     stdout: string,
     detail: (spelled: string) => string,
-    expectedOpenKind: VerdictKind,
+    expectedKind: RefusalKind,
   ) => {
     const spec = specs[event];
     const after = spec?.afterwards;
     const isUnblockable = Boolean(spec?.unblockable);
-    const openIsDenial = expectedOpenKind === "deny";
-    const promoted = !isUnblockable && expectedOpenKind !== "deny" && expectedOpenKind !== "invalid-json";
+    const isDenial = expectedKind === "deny";
     for (const spelled of new Set([event, snakeCase(event)])) {
       const d = detail(spelled);
-      const openVerdict = parseHookVerdict({ dialect: "codex", event: spelled, ...ran({ stdout, failClosed: false }) });
-      const closedVerdict = parseHookVerdict({ dialect: "codex", event: spelled, ...ran({ stdout, failClosed: true }) });
+      const openVerdict = parseHookVerdict({ dialect: "codex", event: spelled, ...ran({ stdout }) });
+      const ignoredVerdict = parseHookVerdict({ dialect: "codex", event: spelled, ...ran({ stdout, failClosed: true }) });
+      const closedVerdict = parseHookVerdict({ dialect: "codex", event: spelled, ...ran({ stdout, onFailure: "block" }) });
       const expectedOpenNote = isUnblockable
         ? `A hook cannot block ${spelled} in Codex. Codex refuses this answer: ${d}.`
         : after
-          ? openIsDenial
+          ? isDenial
             ? `A hook cannot block ${spelled} in Codex, ${after}, but Codex refuses this answer: ${d}.`
             : `A hook cannot block ${spelled} in Codex, ${after}. Codex refuses this answer: ${d}.`
           : `Codex refuses this ${spelled} answer: ${d}.`;
       assert.deepEqual(
         { kind: openVerdict.kind, blocks: openVerdict.blocksAction, note: openVerdict.blockNote },
-        { kind: expectedOpenKind, blocks: false, note: expectedOpenNote },
+        { kind: expectedKind, blocks: false, note: expectedOpenNote },
         `Codex ${spelled} (fail-open): ${stdout}`,
+      );
+      assert.deepEqual(
+        { kind: ignoredVerdict.kind, blocks: ignoredVerdict.blocksAction, note: ignoredVerdict.blockNote },
+        { kind: expectedKind, blocks: false, note: expectedOpenNote },
+        `Codex ${spelled} (ignored failClosed): ${stdout}`,
       );
 
       const expectedClosedNote = isUnblockable
@@ -2427,39 +2447,38 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
           : `Codex blocks ${spelled} because it refuses this answer: ${d}.`;
       assert.deepEqual(
         { kind: closedVerdict.kind, blocks: closedVerdict.blocksAction, note: closedVerdict.blockNote },
-        { kind: promoted ? "fail-closed" : expectedOpenKind, blocks: !isUnblockable && !after, note: expectedClosedNote },
-        `Codex ${spelled} (fail-closed): ${stdout}`,
+        { kind: expectedKind, blocks: !isUnblockable && !after, note: expectedClosedNote },
+        `Codex ${spelled} (onFailure: block): ${stdout}`,
       );
-      if (promoted) {
-        assert.equal(closedVerdict.reason, expectedClosedNote, `Codex ${spelled} fail-closed reason: ${stdout}`);
+      if (expectedKind === "invalid-json") {
+        assert.equal(openVerdict.reason, undefined, `Codex ${spelled} invalid-json omits conflicting reason: ${stdout}`);
+        assert.equal(closedVerdict.reason, undefined, `Codex ${spelled} invalid-json onFailure:block omits conflicting reason: ${stdout}`);
+        assert.equal(openVerdict.parseError, d, `Codex ${spelled} invalid-json parseError: ${stdout}`);
+        assert.equal(closedVerdict.parseError, d, `Codex ${spelled} invalid-json onFailure:block parseError: ${stdout}`);
+        assert.equal(openVerdict.updatedInput, undefined);
         assert.equal(closedVerdict.updatedInput, undefined);
+        assert.equal(openVerdict.injectedContext, undefined);
         assert.equal(closedVerdict.injectedContext, undefined);
       }
-      if (expectedOpenKind === "invalid-json") {
-        assert.equal(openVerdict.reason, undefined, `Codex ${spelled} invalid-json omits conflicting reason: ${stdout}`);
-        assert.equal(closedVerdict.reason, undefined, `Codex ${spelled} invalid-json fail-closed omits conflicting reason: ${stdout}`);
-        assert.equal(openVerdict.parseError, d, `Codex ${spelled} invalid-json parseError: ${stdout}`);
-        assert.equal(closedVerdict.parseError, d, `Codex ${spelled} invalid-json fail-closed parseError: ${stdout}`);
-      }
-      checked += 2;
+      checked += 3;
     }
   };
 
   for (const [event, spec] of Object.entries(specs)) {
     for (const spelled of new Set([event, snakeCase(event)])) {
-      for (const failClosed of [false, true]) {
+      for (const extra of [{}, { onFailure: "block" as const }, { failClosed: true }]) {
         if (spec.validBlock) {
-          const v = parseHookVerdict({ dialect: "codex", event: spelled, ...prints(spec.validBlock, { failClosed }) });
+          const v = parseHookVerdict({ dialect: "codex", event: spelled, ...prints(spec.validBlock, extra) });
           assert.equal(v.kind, "deny", `${spelled} validBlock`);
-          assert.equal(v.blocksAction, spec.blocksOnValidBlock, `${spelled} validBlock failClosed=${failClosed}`);
+          assert.equal(v.blocksAction, spec.blocksOnValidBlock, `${spelled} validBlock ${JSON.stringify(extra)}`);
           assert.equal(v.blockNote, spec.afterwards ? `A hook cannot block ${spelled} in Codex, ${spec.afterwards}, as this answer does.` : undefined);
           checked += 1;
         }
         const allowNote = spec.unblockable ? `A hook cannot block ${spelled} in Codex.`
           : spec.afterwards ? `A hook cannot block ${spelled} in Codex, ${spec.afterwards}.` : undefined;
         for (const allowObj of [spec.validAllow, spec.allNulls, {}, { systemMessage: `Safe ${VALID_SURROGATE_PAIR}` }]) {
-          const v = parseHookVerdict({ dialect: "codex", event: spelled, ...prints(allowObj, { failClosed }) });
-          assert.equal(v.blocksAction, false, `${spelled} allow ${JSON.stringify(allowObj)} failClosed=${failClosed}`);
+          const v = parseHookVerdict({ dialect: "codex", event: spelled, ...prints(allowObj, extra) });
+          assert.equal(v.blocksAction, false, `${spelled} allow ${JSON.stringify(allowObj)} ${JSON.stringify(extra)}`);
           assert.equal(v.blockNote, allowNote);
           checked += 1;
         }
@@ -2467,7 +2486,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
     }
 
     const base = spec.validBlock ?? (spec.hasUniversal ? { continue: true } : {});
-    const baseKind: VerdictKind = spec.validBlock ? "deny" : "allow";
+    const baseKind: RefusalKind = spec.validBlock ? "deny" : "invalid-json";
     for (const [raw, field] of [
       [JSON.stringify({ ...base, extra: true }), "extra"],
       [JSON.stringify({ ...base, toString: 1 }), "toString"],
@@ -2482,8 +2501,8 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
     }
     if (!spec.hasUniversal) {
       expectRefusal(event, JSON.stringify({ continue: false }), () => "continue is not an accepted field", "deny");
-      expectRefusal(event, JSON.stringify({ stopReason: "x" }), () => "stopReason is not an accepted field", "allow");
-      expectRefusal(event, JSON.stringify({ suppressOutput: true }), () => "suppressOutput is not an accepted field", "allow");
+      expectRefusal(event, JSON.stringify({ stopReason: "x" }), () => "stopReason is not an accepted field", "invalid-json");
+      expectRefusal(event, JSON.stringify({ suppressOutput: true }), () => "suppressOutput is not an accepted field", "invalid-json");
     }
     if (!spec.hasDecision) {
       expectRefusal(event, JSON.stringify({ ...base, decision: null }), () => "decision is not an accepted field", baseKind);
@@ -2497,15 +2516,13 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
       expectRefusal(event, JSON.stringify({ ...base, systemMessage: bad }), () => "systemMessage must be a string or null", baseKind);
     }
     for (const sur of LONE_SURROGATES) {
-      expectRefusal(event, withRawField(base, "systemMessage", `"${sur}"`), () => "systemMessage must be valid Unicode", baseKind === "deny" ? "deny" : "inject");
+      expectRefusal(event, withRawField(base, "systemMessage", `"${sur}"`), () => "systemMessage must be valid Unicode", baseKind);
     }
-    // Non-denial wrong-type JSON names the field on fail-open and becomes fail-closed on blockable/post-action events.
-    expectRefusal(event, JSON.stringify({ systemMessage: 123 }), () => "systemMessage must be a string or null", "allow");
+    // Non-denial wrong-type JSON returns invalid-json, names the field, and blocks only when onFailure is "block".
+    expectRefusal(event, JSON.stringify({ systemMessage: 123 }), () => "systemMessage must be a string or null", "invalid-json");
 
     if (spec.hasUniversal) {
-      const continueBaseKind: VerdictKind = spec.hasDecision || event === "PermissionRequest"
-        ? "deny"
-        : spec.validBlock ? "inject" : "allow";
+      const continueBaseKind: RefusalKind = spec.hasDecision || event === "PermissionRequest" ? "deny" : "invalid-json";
       for (const bad of BAD_BOOLS) {
         expectRefusal(event, JSON.stringify({ ...base, continue: bad }), () => "continue must be true or false", continueBaseKind);
         expectRefusal(event, JSON.stringify({ ...base, suppressOutput: bad }), () => "suppressOutput must be true or false", baseKind);
@@ -2526,8 +2543,8 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
         [123, "invalid-json"],
         [true, "invalid-json"],
         [{}, "invalid-json"],
-        ...(spec.hasDecision === "block" ? [["approve", "allow"]] as const : []),
-      ] as [unknown, VerdictKind][]) {
+        ...(spec.hasDecision === "block" ? [["approve", "invalid-json"]] as const : []),
+      ] as [unknown, RefusalKind][]) {
         expectRefusal(event, JSON.stringify({ decision: bad, reason }), () => decDetail, kind);
       }
       for (const bad of BAD_NULLABLE_STRINGS) {
@@ -2538,13 +2555,13 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
       }
       // Unicode White_Space: U+0085 NEL is blank in Rust str::trim; U+FEFF BOM is non-blank.
       expectRefusal(event, JSON.stringify({ decision: "block", reason: "\u0085" }), () => 'reason must be a non-empty string when decision is "block"', "deny");
-      for (const failClosed of [false, true]) {
-        const bom = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason: "\uFEFF" }, { failClosed }) });
+      for (const extra of [{}, { onFailure: "block" as const }]) {
+        const bom = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason: "\uFEFF" }, extra) });
         assert.deepEqual(
           { kind: bom.kind, blocks: bom.blocksAction, note: bom.blockNote },
           { kind: "deny", blocks: spec.blocksOnValidBlock, note: spec.afterwards ? `A hook cannot block ${event} in Codex, ${spec.afterwards}, as this answer does.` : undefined },
         );
-        const pairReason = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason: `No ${VALID_SURROGATE_PAIR}` }, { failClosed }) });
+        const pairReason = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason: `No ${VALID_SURROGATE_PAIR}` }, extra) });
         assert.equal(pairReason.blocksAction, spec.blocksOnValidBlock);
         checked += 2;
       }
@@ -2552,7 +2569,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
 
     if (spec.hasHso) {
       const hsoBase = event === "PreToolUse" ? { decision: "block", reason } : base;
-      const hsoBaseKind: VerdictKind = event === "PermissionRequest" ? "inject" : baseKind;
+      const hsoBaseKind: RefusalKind = event === "PermissionRequest" ? "invalid-json" : baseKind;
       for (const bad of BAD_OBJECTS) {
         expectRefusal(event, JSON.stringify({ ...hsoBase, hookSpecificOutput: bad }), () => "hookSpecificOutput must be an object or null", hsoBaseKind);
       }
@@ -2570,9 +2587,9 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
       const crossPayload = spec.validBlock
         ? { ...spec.validBlock, hookSpecificOutput: { ...(spec.validBlock.hookSpecificOutput as object ?? {}), hookEventName: otherEvent } }
         : { ...spec.validAllow, hookSpecificOutput: { ...(spec.validAllow.hookSpecificOutput as object ?? {}), hookEventName: otherEvent } };
-      for (const failClosed of [false, true]) {
-        const v = parseHookVerdict({ dialect: "codex", event, ...prints(crossPayload, { failClosed }) });
-        assert.equal(v.blocksAction, spec.validBlock ? spec.blocksOnValidBlock : false, `${event} cross-event hookEventName failClosed=${failClosed}`);
+      for (const extra of [{}, { onFailure: "block" as const }]) {
+        const v = parseHookVerdict({ dialect: "codex", event, ...prints(crossPayload, extra) });
+        assert.equal(v.blocksAction, spec.validBlock ? spec.blocksOnValidBlock : false, `${event} cross-event hookEventName ${JSON.stringify(extra)}`);
         assert.equal(
           v.blockNote,
           spec.afterwards ? `A hook cannot block ${event} in Codex, ${spec.afterwards}${spec.validBlock ? ", as this answer does" : ""}.` : undefined,
@@ -2580,15 +2597,11 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
         checked += 1;
       }
       for (const unknownSub of ["extra", "constructor", ...(spec.hsoExtras!.includes("updatedInput") ? [] : ["updatedInput"]), ...(spec.hsoExtras!.includes("additionalContext") ? [] : ["additionalContext"])]) {
-        const subKind: VerdictKind = hsoBaseKind === "deny" ? "deny"
-          : unknownSub === "updatedInput" ? "rewrite"
-            : unknownSub === "additionalContext" ? "inject"
-              : hsoBaseKind;
         expectRefusal(
           event,
           JSON.stringify({ ...hsoBase, hookSpecificOutput: { hookEventName: event, [unknownSub]: "x" } }),
           () => `hookSpecificOutput.${unknownSub} is not an accepted field`,
-          subKind,
+          hsoBaseKind,
         );
       }
       for (const [rawKey, formatted] of UNUSUAL_KEYS) {
@@ -2613,7 +2626,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
             event,
             withRawField(hsoBase, "hookSpecificOutput", `{"hookEventName":"${event}","additionalContext":"${sur}"}`),
             () => "hookSpecificOutput.additionalContext must be valid Unicode",
-            hsoBaseKind === "deny" ? "deny" : "inject",
+            hsoBaseKind,
           );
         }
       }
@@ -2622,23 +2635,23 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
 
   // Every HookEventNameWire name is accepted on PreToolUse and PermissionRequest under both failure policies.
   for (const wireName of CODEX_WIRE_EVENT_NAMES) {
-    for (const failClosed of [false, true]) {
+    for (const extra of [{}, { onFailure: "block" as const }]) {
       const preLegacy = parseHookVerdict({
         dialect: "codex",
         event: "PreToolUse",
-        ...prints({ hookSpecificOutput: { hookEventName: wireName, additionalContext: "note" }, decision: "block", reason }, { failClosed }),
+        ...prints({ hookSpecificOutput: { hookEventName: wireName, additionalContext: "note" }, decision: "block", reason }, extra),
       });
       assert.deepEqual({ kind: preLegacy.kind, blocks: preLegacy.blocksAction, note: preLegacy.blockNote }, { kind: "deny", blocks: true, note: undefined });
       const preHso = parseHookVerdict({
         dialect: "codex",
         event: "PreToolUse",
-        ...prints({ hookSpecificOutput: { hookEventName: wireName, permissionDecision: "deny", permissionDecisionReason: reason } }, { failClosed }),
+        ...prints({ hookSpecificOutput: { hookEventName: wireName, permissionDecision: "deny", permissionDecisionReason: reason } }, extra),
       });
       assert.deepEqual({ kind: preHso.kind, blocks: preHso.blocksAction, note: preHso.blockNote }, { kind: "deny", blocks: true, note: undefined });
       const permAllow = parseHookVerdict({
         dialect: "codex",
         event: "PermissionRequest",
-        ...prints({ hookSpecificOutput: { hookEventName: wireName, decision: { behavior: "allow" } } }, { failClosed }),
+        ...prints({ hookSpecificOutput: { hookEventName: wireName, decision: { behavior: "allow" } } }, extra),
       });
       assert.deepEqual({ kind: permAllow.kind, blocks: permAllow.blocksAction, note: permAllow.blockNote }, { kind: "allow", blocks: false, note: undefined });
       checked += 3;
@@ -2650,7 +2663,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
   expectRefusal("PreToolUse", JSON.stringify({ decision: "block", reason, stopReason: "" }), (s) => `stopReason is not supported on ${s}`, "deny");
   expectRefusal("PreToolUse", JSON.stringify({ decision: "block", reason, suppressOutput: true }), (s) => `suppressOutput is not supported on ${s}`, "deny");
   for (const bad of BAD_PRE_PERM) {
-    const kind: VerdictKind = bad === "DENY" || bad === "block" ? "deny" : "invalid-json";
+    const kind: RefusalKind = bad === "DENY" || bad === "block" ? "deny" : "invalid-json";
     expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: bad, permissionDecisionReason: reason } }), () => 'hookSpecificOutput.permissionDecision must be "allow", "deny", "ask" or null', kind);
   }
   for (const bad of BAD_NULLABLE_STRINGS) {
@@ -2658,7 +2671,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
   }
   for (const sur of LONE_SURROGATES) {
     expectRefusal("PreToolUse", `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"${sur}"}}`, () => "hookSpecificOutput.permissionDecisionReason must be valid Unicode", "deny");
-    expectRefusal("PreToolUse", `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"${sur}"}}}`, () => "hookSpecificOutput.updatedInput must be valid Unicode", "rewrite");
+    expectRefusal("PreToolUse", `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"${sur}"}}}`, () => "hookSpecificOutput.updatedInput must be valid Unicode", "invalid-json");
   }
   expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "\u0085" } }), () => 'hookSpecificOutput.permissionDecisionReason must be a non-empty string when permissionDecision is "deny"', "deny");
   assert.deepEqual(
@@ -2671,38 +2684,38 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
   checked += 3;
 
   expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason, updatedInput: { command: "ls" } } }), () => 'hookSpecificOutput.updatedInput requires hookSpecificOutput.permissionDecision to be "allow"', "deny");
-  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null, updatedInput: { command: "ls" } }, decision: "block", reason }), () => 'hookSpecificOutput.updatedInput requires hookSpecificOutput.permissionDecision to be "allow"', "deny");
-  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }), () => 'hookSpecificOutput.permissionDecision "allow" requires hookSpecificOutput.updatedInput', "allow");
-  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: null } }), () => 'hookSpecificOutput.permissionDecision "allow" requires hookSpecificOutput.updatedInput', "allow");
-  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }), (s) => `hookSpecificOutput.permissionDecision "ask" is not supported on ${s}`, "ask");
-  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } }, extra: 1 }), () => "extra is not an accepted field", "rewrite");
-  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "note" }, extra: 1 }), () => "extra is not an accepted field", "inject");
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null, updatedInput: { command: "ls" } }, decision: "block", reason }), () => 'hookSpecificOutput.updatedInput requires hookSpecificOutput.permissionDecision to be "allow"', "invalid-json");
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }), () => 'hookSpecificOutput.permissionDecision "allow" requires hookSpecificOutput.updatedInput', "invalid-json");
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: null } }), () => 'hookSpecificOutput.permissionDecision "allow" requires hookSpecificOutput.updatedInput', "invalid-json");
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }), (s) => `hookSpecificOutput.permissionDecision "ask" is not supported on ${s}`, "invalid-json");
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } }, extra: 1 }), () => "extra is not an accepted field", "invalid-json");
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "note" }, extra: 1 }), () => "extra is not an accepted field", "invalid-json");
   expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "  " } }), () => 'hookSpecificOutput.permissionDecisionReason must be a non-empty string when permissionDecision is "deny"', "deny");
-  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecisionReason: "" }, decision: "block", reason }), () => "hookSpecificOutput.permissionDecisionReason requires hookSpecificOutput.permissionDecision", "deny");
-  expectRefusal("PreToolUse", JSON.stringify({ decision: "approve" }), (s) => `decision "approve" is not supported on ${s}`, "allow");
+  expectRefusal("PreToolUse", JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecisionReason: "" }, decision: "block", reason }), () => "hookSpecificOutput.permissionDecisionReason requires hookSpecificOutput.permissionDecision", "invalid-json");
+  expectRefusal("PreToolUse", JSON.stringify({ decision: "approve" }), (s) => `decision "approve" is not supported on ${s}`, "invalid-json");
   expectRefusal("PreToolUse", JSON.stringify({ decision: "block" }), () => 'reason must be a non-empty string when decision is "block"', "deny");
-  expectRefusal("PreToolUse", JSON.stringify({ reason: "" }), () => "reason requires decision", "allow");
+  expectRefusal("PreToolUse", JSON.stringify({ reason: "" }), () => "reason requires decision", "invalid-json");
   expectRefusal("PreToolUse", JSON.stringify({ decision: "bogus" }), () => 'decision must be "approve", "block" or null', "invalid-json");
   // Accepted PreToolUse overrides: nested decision switches off legacy decision/reason checks.
-  for (const failClosed of [false, true]) {
+  for (const extra of [{}, { onFailure: "block" as const }]) {
     const rewriteOverridesLegacy = parseHookVerdict({
       dialect: "codex",
       event: "PreToolUse",
-      ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: `echo ${VALID_SURROGATE_PAIR}` } }, decision: "block", reason }, { failClosed }),
+      ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: `echo ${VALID_SURROGATE_PAIR}` } }, decision: "block", reason }, extra),
     });
     assert.deepEqual({ kind: rewriteOverridesLegacy.kind, blocks: rewriteOverridesLegacy.blocksAction, note: rewriteOverridesLegacy.blockNote }, { kind: "rewrite", blocks: false, note: undefined });
     const denyIgnoresLegacy = parseHookVerdict({
       dialect: "codex",
       event: "PreToolUse",
-      ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason }, decision: "block" }, { failClosed }),
+      ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason }, decision: "block" }, extra),
     });
     assert.deepEqual({ kind: denyIgnoresLegacy.kind, blocks: denyIgnoresLegacy.blocksAction, note: denyIgnoresLegacy.blockNote }, { kind: "deny", blocks: true, note: undefined });
     checked += 2;
   }
 
   expectRefusal("PermissionRequest", JSON.stringify({ continue: false }), (s) => `continue: false is not supported on ${s}`, "deny");
-  expectRefusal("PermissionRequest", JSON.stringify({ stopReason: "" }), (s) => `stopReason is not supported on ${s}`, "allow");
-  expectRefusal("PermissionRequest", JSON.stringify({ suppressOutput: true }), (s) => `suppressOutput is not supported on ${s}`, "allow");
+  expectRefusal("PermissionRequest", JSON.stringify({ stopReason: "" }), (s) => `stopReason is not supported on ${s}`, "invalid-json");
+  expectRefusal("PermissionRequest", JSON.stringify({ suppressOutput: true }), (s) => `suppressOutput is not supported on ${s}`, "invalid-json");
   for (const bad of BAD_OBJECTS) {
     expectRefusal("PermissionRequest", JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: bad } }), () => "hookSpecificOutput.decision must be an object or null", "invalid-json");
   }
@@ -2738,12 +2751,12 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
   expectRefusal("PostToolUse", JSON.stringify({ decision: "block", reason, suppressOutput: true }), (s) => `suppressOutput is not supported on ${s}`, "deny");
   expectRefusal("PostToolUse", JSON.stringify({ decision: "block", reason, hookSpecificOutput: { hookEventName: "PostToolUse", updatedMCPToolOutput: {} } }), (s) => `hookSpecificOutput.updatedMCPToolOutput is not supported on ${s}`, "deny");
   expectRefusal("PostToolUse", JSON.stringify({ decision: "block" }), () => 'reason must be a non-empty string when decision is "block"', "deny");
-  expectRefusal("PostToolUse", JSON.stringify({ reason: "orphan" }), () => "reason requires decision", "allow");
-  for (const failClosed of [false, true]) {
+  expectRefusal("PostToolUse", JSON.stringify({ reason: "orphan" }), () => "reason requires decision", "invalid-json");
+  for (const extra of [{}, { onFailure: "block" as const }]) {
     const postStop = parseHookVerdict({
       dialect: "codex",
       event: "PostToolUse",
-      ...prints({ continue: false, suppressOutput: true, decision: "block", hookSpecificOutput: { hookEventName: "PostToolUse", updatedMCPToolOutput: {} } }, { failClosed }),
+      ...prints({ continue: false, suppressOutput: true, decision: "block", hookSpecificOutput: { hookEventName: "PostToolUse", updatedMCPToolOutput: {} } }, extra),
     });
     assert.deepEqual(
       { kind: postStop.kind, blocks: postStop.blocksAction, note: postStop.blockNote },
@@ -2756,8 +2769,8 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
   for (const event of ["UserPromptSubmit", "Stop", "SubagentStop"] as const) {
     expectRefusal(event, JSON.stringify({ decision: "block" }), () => 'reason must be a non-empty string when decision is "block"', "deny");
     expectRefusal(event, JSON.stringify({ continue: false, extra: 1 }), () => "extra is not an accepted field", "deny");
-    for (const failClosed of [false, true]) {
-      const stopWins = parseHookVerdict({ dialect: "codex", event, ...prints({ continue: false, decision: "block" }, { failClosed }) });
+    for (const extra of [{}, { onFailure: "block" as const }]) {
+      const stopWins = parseHookVerdict({ dialect: "codex", event, ...prints({ continue: false, decision: "block" }, extra) });
       assert.deepEqual(
         { kind: stopWins.kind, blocks: stopWins.blocksAction, note: stopWins.blockNote },
         event === "UserPromptSubmit"
@@ -2769,8 +2782,8 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
   }
 
   // SubagentStart accepts continue: false without failing, but serde still fails on an extra field beside it.
-  for (const failClosed of [false, true]) {
-    const ignored = parseHookVerdict({ dialect: "codex", event: "SubagentStart", ...prints({ continue: false }, { failClosed }) });
+  for (const extra of [{}, { onFailure: "block" as const }]) {
+    const ignored = parseHookVerdict({ dialect: "codex", event: "SubagentStart", ...prints({ continue: false }, extra) });
     assert.deepEqual(
       { kind: ignored.kind, blocks: ignored.blocksAction, note: ignored.blockNote },
       { kind: "deny", blocks: false, note: "Codex's documentation does not say that continue: false blocks SubagentStart." },
@@ -2782,7 +2795,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
   // Deeply nested JSON values (Codex serde_json recursion limit = 127 containers) never overflow the call stack or
   // forward unserializable subtrees through structuredClone.
   const nestedArrays = (depth: number) => `${"[".repeat(depth)}${"]".repeat(depth)}`;
-  for (const failClosed of [false, true]) {
+  for (const [closed, extra] of [[false, {}], [true, { onFailure: "block" as const }]] as const) {
     // PermissionRequest depth boundary: 124 arrays (total depth 127) passes JSON nesting and hits the semantic
     // unsupported-field rule; 125 and 20,000 arrays fail at Codex's nesting limit without forwarding parsedJson.
     const permDepthOk = parseHookVerdict({
@@ -2790,7 +2803,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
       event: "PermissionRequest",
       ...ran({
         stdout: `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","updatedPermissions":${nestedArrays(124)}}}}`,
-        failClosed,
+        ...extra,
       }),
     });
     assert.match(permDepthOk.blockNote ?? "", /hookSpecificOutput\.decision\.updatedPermissions is not supported on PermissionRequest/);
@@ -2802,15 +2815,15 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
         event: "PermissionRequest",
         ...ran({
           stdout: `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","updatedPermissions":${nestedArrays(badDepth)}}}}`,
-          failClosed,
+          ...extra,
         }),
       });
       assert.deepEqual(
         { kind: deepPerm.kind, blocks: deepPerm.blocksAction, note: deepPerm.blockNote, parsedJson: deepPerm.parsedJson },
         {
           kind: "deny",
-          blocks: failClosed,
-          note: failClosed
+          blocks: closed,
+          note: closed
             ? "Codex blocks PermissionRequest because it refuses this answer: hookSpecificOutput.decision.updatedPermissions exceeds Codex's JSON nesting limit."
             : "Codex refuses this PermissionRequest answer: hookSpecificOutput.decision.updatedPermissions exceeds Codex's JSON nesting limit.",
           parsedJson: null,
@@ -2825,14 +2838,14 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
       event: "PermissionRequest",
       ...ran({
         stdout: `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":${nestedArrays(20_000)}}}}`,
-        failClosed,
+        ...extra,
       }),
     });
     assert.deepEqual(
       { kind: deepPermAllow.kind, blocks: deepPermAllow.blocksAction, parseError: deepPermAllow.parseError, reason: deepPermAllow.reason, parsedJson: deepPermAllow.parsedJson },
       {
         kind: "invalid-json",
-        blocks: failClosed,
+        blocks: closed,
         parseError: "hookSpecificOutput.decision.updatedInput exceeds Codex's JSON nesting limit",
         reason: undefined,
         parsedJson: null,
@@ -2847,7 +2860,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
       event: "PreToolUse",
       ...ran({
         stdout: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":${nestedArrays(125)}}}`,
-        failClosed,
+        ...extra,
       }),
     });
     assert.deepEqual({ kind: maxAccepted.kind, blocks: maxAccepted.blocksAction, note: maxAccepted.blockNote }, { kind: "rewrite", blocks: false, note: undefined });
@@ -2859,16 +2872,30 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
         event: "PreToolUse",
         ...ran({
           stdout: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":${nestedArrays(badDepth)}}}`,
-          failClosed,
+          ...extra,
         }),
       });
       assert.deepEqual(
         { kind: deepRewrite.kind, blocks: deepRewrite.blocksAction, updatedInput: deepRewrite.updatedInput, parsedJson: deepRewrite.parsedJson },
-        { kind: failClosed ? "fail-closed" : "rewrite", blocks: failClosed, updatedInput: undefined, parsedJson: null },
+        { kind: "invalid-json", blocks: closed, updatedInput: undefined, parsedJson: null },
       );
       assert.match(deepRewrite.blockNote ?? "", /hookSpecificOutput\.updatedInput exceeds Codex's JSON nesting limit/);
       assert.deepEqual(structuredClone(deepRewrite), deepRewrite);
     }
+
+    // Background async Codex hooks with deeply nested JSON also drop parsedJson safely.
+    const deepAsync = parseHookVerdict({
+      dialect: "codex",
+      event: "PreToolUse",
+      ...ran({
+        stdout: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":${nestedArrays(20_000)}}}`,
+        async: true,
+        ...extra,
+      }),
+    });
+    assert.equal(deepAsync.blocksAction, false);
+    assert.equal(deepAsync.parsedJson, null);
+    assert.deepEqual(structuredClone(deepAsync), deepAsync);
 
     // PostToolUse updatedMCPToolOutput at depth 128 refuses and drops parsedJson; unknown field with 20,000 nested
     // arrays also drops parsedJson so structuredClone succeeds.
@@ -2877,7 +2904,7 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
       event: "PostToolUse",
       ...ran({
         stdout: `{"continue":false,"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedMCPToolOutput":${nestedArrays(126)}}}`,
-        failClosed,
+        ...extra,
       }),
     });
     assert.equal(deepMcp.parsedJson, null);
@@ -2889,33 +2916,33 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
       event: "PreToolUse",
       ...ran({
         stdout: `{"decision":"block","reason":${JSON.stringify(reason)},"extra":${nestedArrays(20_000)}}`,
-        failClosed,
+        ...extra,
       }),
     });
-    assert.equal(deepExtra.blocksAction, failClosed);
+    assert.equal(deepExtra.blocksAction, closed);
     assert.equal(deepExtra.parsedJson, null);
     assert.match(deepExtra.blockNote ?? "", /extra is not an accepted field/);
     assert.deepEqual(structuredClone(deepExtra), deepExtra);
-    checked += 9;
+    checked += 10;
   }
 
   // Unmodeled unblockable Codex events and unknown events (including inherited Object.prototype property names with
-  // malformed decisions) never throw or block even with invalid fields and failClosed: true.
+  // malformed decisions) never throw or block even with invalid fields and onFailure: "block".
   for (const event of ["SessionEnd", "PreModelRequest", "PostModelRequest"]) {
-    for (const failClosed of [false, true]) {
-      const v = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason, extra: 1 }, { failClosed }) });
+    for (const extra of [{}, { onFailure: "block" as const }]) {
+      const v = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason, extra: 1 }, extra) });
       assert.deepEqual({ blocks: v.blocksAction, note: v.blockNote }, { blocks: false, note: `A hook cannot block ${event} in Codex.` });
       checked += 1;
     }
   }
   for (const event of ["SomeFutureEvent", "toString", "__proto__", "constructor"]) {
-    for (const failClosed of [false, true]) {
-      const v = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason, extra: 1 }, { failClosed }) });
+    for (const [closed, extra] of [[false, {}], [true, { onFailure: "block" as const }]] as const) {
+      const v = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: "block", reason, extra: 1 }, extra) });
       assert.deepEqual({ blocks: v.blocksAction, note: v.blockNote }, { blocks: false, note: `Codex's documentation does not say that a hook can block ${event}.` });
-      const malformed = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: 123 }, { failClosed }) });
+      const malformed = parseHookVerdict({ dialect: "codex", event, ...prints({ decision: 123 }, extra) });
       assert.deepEqual(
         { kind: malformed.kind, blocks: malformed.blocksAction, note: malformed.blockNote },
-        { kind: "invalid-json", blocks: false, note: failClosed ? `Codex's documentation does not say that a hook can block ${event}.` : undefined },
+        { kind: "invalid-json", blocks: false, note: closed ? `Codex's documentation does not say that a hook can block ${event}.` : undefined },
       );
       checked += 2;
     }
@@ -2954,17 +2981,18 @@ console.log(JSON.stringify(cmd.includes("typo")
         { matcher: "Bash", ...jsonHook("unknown-nested.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason, note: "bad" } }) },
         { matcher: "Bash", ...jsonHook("wrong-type.mjs", { decision: "block", reason, systemMessage: 123 }) },
         { matcher: "Bash", ...jsonHook("fail-open-ask.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }) },
-        { matcher: "Bash", ...jsonHook("fail-closed-wrong-type.mjs", { systemMessage: 123 }, { failClosed: true }) },
+        { matcher: "Bash", ...jsonHook("fail-closed-wrong-type.mjs", { systemMessage: 123 }, { onFailure: "block" }) },
+        { matcher: "Bash", ...jsonHook("ignored-fail-closed.mjs", { systemMessage: 123 }, { failClosed: true }) },
         { matcher: "Bash", ...jsonHook("weird-key.mjs", { decision: "block", reason, "bad\nkey": 1 }) },
         { matcher: "Bash", ...jsonHook("valid-deny.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }) },
         { matcher: "Bash", ...guardByCmd },
       ],
       PermissionRequest: [
         jsonHook("perm-updated-input.mjs", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: { command: "npm run lint" } } } }),
-        jsonHook("perm-bad-decision.mjs", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: 123 } }, { failClosed: true }),
+        jsonHook("perm-bad-decision.mjs", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: 123 } }, { onFailure: "block" }),
       ],
       Interrupt: [
-        jsonHook("interrupt-bad-field.mjs", { extra: true }, { failClosed: true }),
+        jsonHook("interrupt-bad-field.mjs", { extra: true }, { onFailure: "block" }),
       ],
       SessionStart: [
         jsonHook("session-decision-null.mjs", { decision: null, continue: false, stopReason: "Blocked." }),
@@ -3000,16 +3028,20 @@ console.log(JSON.stringify(cmd.includes("typo")
     "Verdict:  deny (does not block)",
     "Blocking: Codex refuses this PreToolUse answer: systemMessage must be a string or null.",
   ]);
-  assert.deepEqual(lines(run(hook("fail-open-ask.mjs"))).slice(0, 2), [
-    "Verdict:  ask",
+  assert.deepEqual(lines(run(hook("fail-open-ask.mjs"))), [
+    "Verdict:  invalid-json (does not block)",
     'Blocking: Codex refuses this PreToolUse answer: hookSpecificOutput.permissionDecision "ask" is not supported on PreToolUse.',
   ]);
   assert.deepEqual(lines(run(hook("fail-closed-wrong-type.mjs"))), [
-    "Verdict:  fail-closed (blocks action)",
+    "Verdict:  invalid-json (blocks action)",
     "Blocking: Codex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null.",
   ]);
+  assert.deepEqual(lines(run(hook("ignored-fail-closed.mjs"))), [
+    "Verdict:  invalid-json (does not block)",
+    "Blocking: Codex refuses this PreToolUse answer: systemMessage must be a string or null.",
+  ]);
   assert.deepEqual(lines(run(hook("perm-updated-input.mjs"))), [
-    "Verdict:  invalid-json",
+    "Verdict:  invalid-json (does not block)",
     "Blocking: Codex refuses this PermissionRequest answer: hookSpecificOutput.decision.updatedInput is not supported on PermissionRequest.",
   ]);
   assert.deepEqual(lines(run(hook("perm-bad-decision.mjs"))), [
@@ -3017,9 +3049,8 @@ console.log(JSON.stringify(cmd.includes("typo")
     "Blocking: Codex blocks PermissionRequest because it refuses this answer: hookSpecificOutput.decision must be an object or null.",
   ]);
   assert.deepEqual(lines(run(hook("interrupt-bad-field.mjs"))), [
-    "Verdict:  allow",
+    "Verdict:  invalid-json (does not block)",
     "Blocking: A hook cannot block Interrupt in Codex. Codex refuses this answer: extra is not an accepted field.",
-    "Reason:   Allowed by hook.",
   ]);
   assert.deepEqual(lines(run(hook("weird-key.mjs"))).slice(0, 2), [
     "Verdict:  deny (does not block)",
@@ -3044,14 +3075,14 @@ console.log(JSON.stringify(cmd.includes("typo")
     "",
   ].join("\n"));
 
-  // A fail-closed hook whose non-denial Codex refuses fails an Expect allow guardrail instead of passing.
+  // A fail-closed (onFailure: "block") hook whose non-denial Codex refuses fails an Expect allow guardrail.
   const closedAllowId = hook("fail-closed-wrong-type.mjs");
   packdeck("test", closedAllowId, "--save-case", "Allow status", "--expect", "allow");
   const closedVerifyPreview = JSON.parse(packdeck("test", closedAllowId, "--verify", "--json"));
   const closedVerify = packdeckRaw("test", closedAllowId, "--verify", "--run", "--preview-hash", closedVerifyPreview.previewHash);
   assert.equal(closedVerify.status, 1);
   assert.equal(closedVerify.stdout, [
-    "FAIL  Allow status: expected allow, observed fail-closed",
+    "FAIL  Allow status: expected allow, observed invalid-json",
     "      Codex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null.",
     "",
   ].join("\n"));

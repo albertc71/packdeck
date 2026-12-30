@@ -430,7 +430,7 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   assert.match(rCursor.overviewText, /Fail policy & timeoutFail-open, invalid output blocks/);
 });
 
-test("Test Run refuses Codex JSON answers with bad fields, names the field on denials, fail-open non-denials, and Interrupt, marks fail-closed non-denials as fail-closed, and shows fail-closed invalid JSON as blocking once", async (t) => {
+test("Test Run refuses Codex JSON answers with bad fields, names the field once on denials, non-denials, and Interrupt, honors onFailure: block, and shows refusal notes under saved guardrails", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   const writeHook = (name: string, source: string, extra: Record<string, unknown> = {}) => {
@@ -459,14 +459,14 @@ console.log(JSON.stringify(cmd.includes("typo")
         { matcher: "Bash", ...jsonHook("unknown-top.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Deploys are frozen." }, extra: true }) },
         { matcher: "Bash", ...jsonHook("wrong-type.mjs", { decision: "block", reason: "Deploys are frozen.", systemMessage: 123 }) },
         { matcher: "Bash", ...jsonHook("fail-open-ask.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }) },
-        { matcher: "Bash", ...jsonHook("fail-closed-wrong-type.mjs", { systemMessage: 123 }, { failClosed: true }) },
+        { matcher: "Bash", ...jsonHook("fail-closed-wrong-type.mjs", { systemMessage: 123 }, { onFailure: "block" }) },
         { matcher: "Bash", ...guardByCmd },
       ],
       PermissionRequest: [
-        jsonHook("fail-closed-perm-bad-decision.mjs", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: 123 } }, { failClosed: true }),
+        jsonHook("fail-closed-perm-bad-decision.mjs", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: 123 } }, { onFailure: "block" }),
       ],
       Interrupt: [
-        jsonHook("interrupt-bad-field.mjs", { extra: true }, { failClosed: true }),
+        jsonHook("interrupt-bad-field.mjs", { extra: true }, { onFailure: "block" }),
       ],
     },
   }));
@@ -507,8 +507,9 @@ console.log(JSON.stringify(cmd.includes("typo")
   assert.match(wrongType.text, /Codex refuses this PreToolUse answer: systemMessage must be a string or null\./);
 
   const failOpenAsk = await runCard("fail-open-ask.mjs");
-  assert.equal(failOpenAsk.badge, "Ask");
+  assert.equal(failOpenAsk.badge, "Invalid JSON · does not block");
   assert.match(failOpenAsk.text, /Codex refuses this PreToolUse answer: hookSpecificOutput\.permissionDecision "ask" is not supported on PreToolUse\./);
+  assert.doesNotMatch(failOpenAsk.text, /Reason:|Parse error:/);
 
   const failClosedBadDecision = await runCard("fail-closed-perm-bad-decision.mjs");
   assert.equal(failClosedBadDecision.badge, "Invalid JSON · blocks action");
@@ -516,8 +517,9 @@ console.log(JSON.stringify(cmd.includes("typo")
   assert.doesNotMatch(failClosedBadDecision.text, /must be a string|Reason:|Parse error:/);
 
   const interruptBad = await runCard("interrupt-bad-field.mjs");
-  assert.equal(interruptBad.badge, "Allow");
+  assert.equal(interruptBad.badge, "Invalid JSON · does not block");
   assert.match(interruptBad.text, /A hook cannot block Interrupt in Codex\. Codex refuses this answer: extra is not an accepted field\./);
+  assert.doesNotMatch(interruptBad.text, /Reason:|Parse error:/);
 
   const guardrails = () => doc.querySelector('section[aria-label="Saved guardrails"]');
   const guardrailButton = (text: string) => () => [...(guardrails()?.querySelectorAll("button") ?? [])].find((button) => button.textContent === text);
@@ -529,14 +531,14 @@ console.log(JSON.stringify(cmd.includes("typo")
     field.dispatchEvent(new dom.window.Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
   };
 
-  // A fail-closed non-denial Codex refuses renders as Fail closed · blocks action once and fails an Expect allow guardrail.
+  // A fail-closed (onFailure: "block") non-denial Codex refuses renders as Invalid JSON · blocks action once and fails an Expect allow guardrail.
   await openCard("fail-closed-wrong-type.mjs");
   await press("Run", at('[data-focus-key="hook-test-run"]'));
   await waitForDom(doc, "fail-closed-wrong-type.mjs result", () => doc.querySelector('[data-testid="hook-test-result"]'));
-  assert.equal(doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent, "Fail closed · blocks action");
+  assert.equal(doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent, "Invalid JSON · blocks action");
   const failClosedText = doc.querySelector('[data-testid="hook-test-result"]')!.textContent!;
   assert.match(failClosedText, /Codex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null\./);
-  assert.doesNotMatch(failClosedText, /Allowed by hook|Reason:/);
+  assert.doesNotMatch(failClosedText, /Allowed by hook|Reason:|Parse error:/);
   setField(guardrails()!.querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!, "Allow status");
   setField(guardrails()!.querySelector<HTMLSelectElement>('[aria-label="Expected decision"]')!, "allow");
   await press("Save case", guardrailButton("Save case"));
@@ -546,7 +548,7 @@ console.log(JSON.stringify(cmd.includes("typo")
   const closedResults = () => doc.querySelectorAll('ul[aria-label="Guardrail results"] li');
   await waitForDom(doc, "fail-closed guardrail result", () => closedResults().length === 1);
   assert.deepEqual([...closedResults()].map((row) => row.textContent), [
-    "FailAllow status · Expected allow, observed fail-closedCodex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null.",
+    "FailAllow status · Expected allow, observed invalid-jsonCodex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null.",
   ]);
   await press("Close inspector", at('button[aria-label="Close inspector"]'));
 

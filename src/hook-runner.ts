@@ -2374,14 +2374,10 @@ function hookFailureConfig(hook: HookRecord): HookFailureConfig {
 export function parseHookVerdict(params: HookOutcome): HookVerdict {
   const answered = readHookAnswer(params);
   if (answered.kind === "cancelled") return answered;
-  const { blocks, note, failedClosed, dropParsed } = documentedBlocking(params, answered);
+  const { blocks, note, dropParsed } = documentedBlocking(params, answered);
   const clean: HookVerdict = dropParsed
     ? (({ updatedInput: _u, ...rest }) => ({ ...rest, parsedJson: null }))(answered)
     : answered;
-  if (failedClosed && !["deny", "invalid-json", "fail-closed"].includes(clean.kind)) {
-    const { updatedInput: _u, injectedContext: _i, ...rest } = clean;
-    return { ...rest, kind: "fail-closed", blocksAction: blocks, ...(note ? { reason: note, blockNote: note } : {}) };
-  }
   return { ...clean, blocksAction: blocks, ...(note ? { blockNote: note } : {}) };
 }
 

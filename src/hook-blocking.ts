@@ -718,10 +718,6 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
   return null;
 }
 
-export function codexRejectsResponse(event: string, json: Record<string, unknown>): string | null {
-  return codexJsonRefusal(documentedEvent("codex", event), event, json);
-}
-
 // Every answer in the JSON a hook printed, matched exactly as the agents spell them.
 function jsonAnswers({ dialect, event }: HookOutcome, rule: Documented[], json: Record<string, unknown>): BlockingAnswer[] {
   const answers: BlockingAnswer[] = [];
@@ -848,7 +844,7 @@ function blockingAnswers(outcome: HookOutcome, rule: Documented[], { kind, parse
 // Whether the agent documents that this hook's answer blocks the event, and the sentence to show when the badge alone
 // would mislead: an unblockable, background command, or post-action event, a non-blocking denial, a refused Codex
 // answer, or a fail-closed hook that blocks only because the agent cannot use its answer.
-export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string; failedClosed?: boolean; dropParsed?: boolean } {
+export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): { blocks: boolean; note?: string; dropParsed?: boolean } {
   const { dialect, event } = outcome;
   const agent = agentName(dialect);
   const cannot = `A hook cannot block ${event} in ${agent}`;
@@ -868,12 +864,14 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
   }
   const kind: HookKind = outcome.httpStatus !== undefined ? "http" : "command";
   if (isBackgroundCommand(dialect, outcome, kind)) {
+    const drop = codexExitZero && exceedsJsonDepth(verdict.parsedJson!, CODEX_MAX_JSON_DEPTH) ? { dropParsed: true as const } : {};
     if (dialect === "codex" && outcome.onFailure === "block") {
-      return { blocks: false, note: 'Codex skips async command hooks configured with onFailure: "block".' };
+      return { blocks: false, ...drop, note: 'Codex skips async command hooks configured with onFailure: "block".' };
     }
     const note = `A background command hook cannot block ${event} in ${agent}`;
     return {
       blocks: false,
+      ...drop,
       note: dialect === "claude" && outcome.asyncRewake && outcome.exitCode === 2
         ? `${note}; exit code 2 still wakes Claude.`
         : `${note}.`,
@@ -883,15 +881,15 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
   if (codexExitZero && rule) {
     const detail = codexJsonRefusal(documented, event, verdict.parsedJson!);
     if (detail) {
-      const failBlocks = Boolean(outcome.failClosed && rule.includes("unusable output"));
+      const failBlocks = configuredFailClosed(dialect, outcome, kind) && rule.includes("unusable output");
       const dropParsed = exceedsJsonDepth(verdict.parsedJson!, CODEX_MAX_JSON_DEPTH);
       const drop = dropParsed ? { dropParsed } : {};
       if (afterwards) {
-        if (failBlocks) return { blocks: false, failedClosed: true, ...drop, note: `${cannot}, ${afterwards}, as ${agent} does here because it refuses this answer: ${detail}.` };
+        if (failBlocks) return { blocks: false, ...drop, note: `${cannot}, ${afterwards}, as ${agent} does here because it refuses this answer: ${detail}.` };
         if (verdict.blocksAction) return { blocks: false, ...drop, note: `${cannot}, ${afterwards}, but ${agent} refuses this answer: ${detail}.` };
         return { blocks: false, ...drop, note: `${cannot}, ${afterwards}. ${agent} refuses this answer: ${detail}.` };
       }
-      if (failBlocks) return { blocks: true, failedClosed: true, ...drop, note: `${agent} blocks ${event} because it refuses this answer: ${detail}.` };
+      if (failBlocks) return { blocks: true, ...drop, note: `${agent} blocks ${event} because it refuses this answer: ${detail}.` };
       return { blocks: false, ...drop, note: `${agent} refuses this ${event} answer: ${detail}.` };
     }
   }
