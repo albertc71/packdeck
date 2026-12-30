@@ -2465,6 +2465,7 @@ interface AntigravityPluginCatalog {
 
 export interface AntigravityPluginInspection extends AntigravityResolution {
   catalog: AntigravityPluginCatalog;
+  configText?: string;
   configPlugins: Record<string, unknown>;
   configUnread: boolean;
   configWarnings: string[];
@@ -2474,8 +2475,10 @@ function readAntigravityConfig(geminiHome: string, userHome: string | undefined,
   const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
   const configWarnings: string[] = [];
+  let configText: string | undefined;
   const result = readAgentSettings("antigravity", scan, (warnings) => {
-    const parsed = safeReadJson(configFile, settingsBoundary, warnings, "config.json", "agent-settings");
+    configText = safeReadBytes(configFile, settingsBoundary, MAX_JSON_BYTES, warnings, "config.json", "agent-settings")?.toString("utf8");
+    const parsed = configText === undefined ? null : parseJsonRecord(configText, warnings, "config.json");
     if (parsed && parsed.plugins !== undefined && !isRecord(parsed.plugins)) {
       warnings.push("config.json has an unrecognized plugins field");
     }
@@ -2681,13 +2684,14 @@ export function antigravityPluginStates(
       configWarnings: [],
     };
   }
-  const { value: configJson, unread: nativeUnread, configWarnings } = readAntigravityConfig(geminiHome, userHome, scan);
+  const { value: configJson, unread: nativeUnread, configWarnings, configText } = readAntigravityConfig(geminiHome, userHome, scan);
   const configUnread = nativeUnread || Boolean(options?.extraConfigUnread);
   const configPlugins = !configUnread && isRecord(configJson?.plugins) ? configJson.plugins : {};
   const catalog = inspectAntigravityPluginFolders(geminiHome, folders);
   return {
     catalog,
     ...catalog.resolve(configPlugins, configUnread, { configJsonPresent: Boolean(configJson), includeConfigOnly: catalog.blockedPluginsDir }),
+    configText,
     configPlugins,
     configUnread,
     configWarnings,

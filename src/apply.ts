@@ -7673,20 +7673,15 @@ function antigravitySettings(text: string, place: string, state: StateFile, desi
   return next;
 }
 
-// Only a verified copy follows a profile switch. Check its identity and contents once, not once per preview.
-export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], agy: AntigravityPluginInspection, slugs: Set<string>) {
-  const { state, error } = readState(home);
-  if (error) return () => agy.states;
-  const place = placeKey(gemini);
-  const single = loadSettings(home).singleSkillSwitch === "on";
-  const mayChange = (slug: string) => foreignAntigravityCopy(gemini, place, state, slug) === null;
-  // Only Deduplicate's preflight projects unread settings. Apply normalizes blank text and replacing a sibling key
-  // can bring a large file under the native limit. Draft the exact edit, never reading through a settings link.
-  const file = agy.configUnread ? placeIf(path.join(gemini, "config.json"), [gemini]) : null;
-  if (agy.configUnread && !file) return () => agy.states;
-  const text = file ? settingsEdit(file, () => readIf(file)) : "";
+// A sibling edit can move the whole file across the native size limit. Draft every write against the original text:
+// replacing a key leaves surrounding whitespace and any later occurrence of that key intact.
+export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], agy: AntigravityPluginInspection) {
+  const file = placeIf(path.join(gemini, "config.json"), [gemini]);
+  if (!file) return () => agy.states;
+  // Only Deduplicate's preflight projects unread settings, including files too large for the native reader.
+  const text = agy.configText ?? (agy.configUnread ? settingsEdit(file, () => readIf(file)) : "");
   let plugins = agy.configPlugins;
-  if (file && text.trim()) {
+  if (agy.configUnread && text.trim()) {
     const parsed: unknown = settingsEdit(file, () => JSON.parse(text));
     if (!isRecord(parsed) || (parsed.plugins !== undefined && !isRecord(parsed.plugins))) return () => agy.states;
     plugins = parsed.plugins ?? {};
@@ -7696,30 +7691,29 @@ export function antigravitySwitchPreview(home: string, gemini: string, packs: Pa
     const pack = takeoverPack(packs, pluginId);
     if (pack) takeovers.push({ agent: "antigravity", pluginId, packId: pack.id });
   }
-  const desired = (profiles: Profile[]) => desiredPlugins("antigravity", profiles, takeovers, single);
-  if (file) return (profiles: Profile[]) => settingsEdit(file, () => {
-    const next = antigravitySettings(text, file, state, desired(profiles), mayChange);
-    if (Buffer.byteLength(next) > MAX_JSON_BYTES) return agy.states;
+  const { state, error } = readState(home);
+  // Apply refuses every settings write while state.json cannot be read.
+  if (error) return () => agy.states;
+  const place = path.dirname(file);
+  const single = loadSettings(home).singleSkillSwitch === "on";
+  // Loadout tries one flip per profile. Check each destination's identity and contents only once across all flips.
+  const managed = new Map<string, boolean>();
+  const mayChange = (slug: string) => {
+    if (!managed.has(slug)) managed.set(slug, foreignAntigravityCopy(gemini, place, state, slug) === null);
+    return managed.get(slug)!;
+  };
+  return (profiles: Profile[]) => {
+    const desired = desiredPlugins("antigravity", profiles, takeovers, single);
+    let next: string;
+    try {
+      next = antigravitySettings(text, file, { ...state, files: {} }, desired, mayChange);
+    } catch {
+      // A repeated plugins key can parse as an object but refuse the edit at its first occurrence. Apply then rolls back.
+      return agy.states;
+    }
+    if (Buffer.byteLength(next) > MAX_JSON_BYTES) return agy.catalog.resolve({}, true, { configJsonPresent: false }).states;
     const entries = jsonValue(next, [], "plugins");
     return agy.catalog.resolve(isRecord(entries) ? entries : {}, false).states;
-  });
-  // A switch can reveal another copy with the same name, or correct a refused entry even without a folder.
-  const names = new Set([...slugs].map((slug) => agy.states.get(slug)?.loadedName));
-  const relevant = new Set([...slugs, ...agy.refused]);
-  for (const [id, entry] of agy.states) if (names.has(entry.loadedName)) relevant.add(id);
-  // Apply writes the destination name, not the qualified takeover id. Check ownership of exactly that name.
-  const destinations = new Set([...relevant].map((id) => id.split("@")[0]));
-  const managed = new Set([...destinations].filter(mayChange));
-  return (profiles: Profile[]) => {
-    const writes = new Map<string, boolean>();
-    for (const [id, enabled] of desired(profiles)) {
-      const slug = id.split("@")[0];
-      if (managed.has(slug)) writes.set(slug, enabled);
-    }
-    return agy.catalog.resolve({
-      ...plugins,
-      ...Object.fromEntries([...writes].map(([slug, enabled]) => [slug, { enabled }])),
-    }, false).states;
   };
 }
 

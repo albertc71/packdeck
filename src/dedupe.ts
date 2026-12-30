@@ -4143,11 +4143,11 @@ export function assertPluginsOpen(home: string, registered: Homes): void {
   const homes = whileShowing(() => withPresentAgents(registered));
   const profiles = loadProfiles(home);
   const afterApply = (agy: AntigravityPluginInspection) => {
-    const candidates = profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => {
-      const entry = agy.states.get(slug);
+    const mayReveal = profiles.some((profile) => {
+      const entry = agy.states.get(pluginSlug(profile.name));
       return agy.configUnread ? entry?.state === "unknown" && entry.manifestStatus === "checked" : entry?.state === "off";
     });
-    return candidates.length ? preview(home, homes.gemini, loadPacks(home), agy, new Set(candidates))(profiles) : agy.states;
+    return mayReveal ? preview(home, homes.gemini, loadPacks(home), agy)(profiles) : agy.states;
   };
   const outcome = " and changed nothing";
   for (const { harness, folder, profile, slug } of loadedPlugins(home, homes, loadProfiles(home), undefined, stopAt("grok", outcome)).plugins) {

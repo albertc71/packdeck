@@ -448,6 +448,26 @@ for (const kind of ["blank", "oversized"] as const) test(`Deduplicate checks a c
   }
 });
 
+test("Deduplicate refuses before a sibling edit makes a closed Antigravity copy's disable unreadable", { skip }, (t) => {
+  const { at, engine, files } = daily(t, true, release);
+  const config = at(".gemini/config/config.json");
+  const text = JSON.stringify({ plugins: { "pd-daily": { enabled: false } } });
+  const limit = 256 * 1024;
+  fs.writeFileSync(config, text.padEnd(limit));
+  const before = files();
+  closed([at(ANTIGRAVITY)], () => {
+    assert.doesNotThrow(() => engine.dedupe(), "the disable is readable at the limit");
+    assert.throws(() => engine.dedupe({ fix: true }), { message: cannotCheck(at(ANTIGRAVITY), "Antigravity", " and changed nothing") });
+  });
+  assert.deepEqual(files(), before);
+  engine.dedupe({ fix: true });
+  assert.ok(fs.statSync(config).size > limit, "the same edit crosses the limit after reopening");
+
+  fs.writeFileSync(config, text.padEnd(limit - 128));
+  closed([at(ANTIGRAVITY)], () => engine.dedupe({ fix: true }));
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")).plugins, { "pd-daily": { enabled: false }, "pd-release": { enabled: false } });
+});
+
 test("Deduplicate checks a copy that disabling an earlier Antigravity takeover will reveal before changing any file", { skip }, (t) => {
   const { at, engine, files } = daily(t, true);
   const earlier = at(".gemini/config/plugins/alpha");
