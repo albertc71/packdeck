@@ -116,6 +116,10 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
         const unread = [CODEX, `${CODEX}/0.0.0`].filter((copy) => warnings.some(({ message }) => message === `${at(copy)} could not be read (EACCES)`));
         assert.deepEqual(unread, stop?.warns ? [folder.startsWith(`${CODEX}/`) ? `${CODEX}/0.0.0` : CODEX] : [], `the check, ${label}`);
       }
+      if (stop?.warns) {
+        const paths = computeBlindSpots(homes, homes.packdeck).warnings.map((warning) => warning.path);
+        assert.equal(paths.filter((item) => item === at(stop.unnamed ? CODEX : folder)).length, 1, `blind-spots names it once, ${label}`);
+      }
       deduplicates(label, stop?.agent);
     }, (closing) => {
       const open = deny(closing);
