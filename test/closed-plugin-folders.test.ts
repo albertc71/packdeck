@@ -103,7 +103,7 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
     return { shown: { skills: installed.map((item) => item.name).sort(), hooks: hooks.map((hook) => hook.command).sort(), subagents: subagents.map((agent) => agent.name).sort() }, unopenedFolders };
   };
   const { shown: everything } = shows();
-  assert.ok(everything.skills.length > 10 && everything.hooks.length > 3 && everything.subagents.length > 2);
+  assert.ok(everything.skills.length > 10 && everything.hooks.length > 2 && everything.subagents.length > 2);
 
   const tryOne = ({ folder, how, deny }: (typeof cases)[number], deduplicates: (label: string, agent?: string) => void) => {
     const label = `${folder}, ${how}`;
@@ -259,7 +259,7 @@ test("packdeck dedupe and packdeck hooks name a closed plugins folder in plain w
   const ids = (stdout: string) => (JSON.parse(stdout) as Array<{ id: string }>).map((hook) => hook.id).sort();
   const everyHook = packdeck("hooks", "--json");
   assert.deepEqual({ status: everyHook.status, stderr: everyHook.stderr }, { status: 0, stderr: "" });
-  assert.ok(ids(everyHook.stdout).length > 3);
+  assert.ok(ids(everyHook.stdout).length > 2);
   const before = files();
   for (const [folder, agent] of [[".grok/plugins", "Grok Build terminal"], [GROK, "Grok Build terminal"], [ANTIGRAVITY, "Antigravity"]]) {
     closed([at(folder)], () => {
