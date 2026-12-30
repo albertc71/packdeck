@@ -582,9 +582,10 @@ function inspectChangeSet(
         const member: ProfileMember = { packId: pack, ...(op.skill === undefined ? {} : { skillName: op.skill, ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }) };
         const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()], heldNames));
         if (trouble) {
-          const missing = op.skill !== undefined && !packRecord.skills.some((skill) => skill.name === op.skill && (!op.relativePath || skill.relativePath === op.relativePath));
+          const skillName = op.skill;
+          const missing = skillName !== undefined && !packRecord.skills.some((skill) => skill.name === skillName && (!op.relativePath || skill.relativePath === op.relativePath));
           const reason = missing
-            ? closedReasonFor(own(prior?.members, memberKey(op)), (openPaths) => `${openPaths.join(", ")} is no longer there`)
+            ? closedReasonFor(own(prior?.members, memberKey(op)), (openPaths) => `Packdeck no longer finds ${skillName} at ${openPaths.join(", ")}`)
             : undefined;
           return refuse(n, `${op.profile} cannot take ${what}: ${reason ?? trouble}`);
         }

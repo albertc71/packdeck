@@ -940,8 +940,8 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
       });
       e3.scan();
 
-      // Identical linked and plain copies of one skill name: deleting the plain copy while closing the link target
-      // must name the closed folder and scope the deletion to the plain copy without calling the skill gone.
+      // Identical linked and plain copies of one skill name: removing plain-copy/SKILL.md while closing the link target
+      // leaves plain-copy on disk and must name the closed folder and open path without claiming the directory or skill is gone.
       const plainCopy = path.join(h3, ".cursor/skills/plain-copy");
       e3.createProfile("Empty");
       fs.rmSync(path.join(h3, ".cursor/skills/linked-md"), { recursive: true });
@@ -950,13 +950,13 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
       fs.copyFileSync(path.join(h3, ".agents/skills/shared-target/SKILL.md"), path.join(plainCopy, "SKILL.md"));
       e3.scan();
       const shownTwoCopies = e3.plugins.check(addLinked).digest;
-      fs.rmSync(plainCopy, { recursive: true });
+      fs.rmSync(path.join(plainCopy, "SKILL.md"));
       closed([a3], () => {
         e3.scan();
         let msg = "";
         assert.throws(() => e3.plugins.apply(addLinked, shownTwoCopies), (e: Error) => { msg = e.message; return true; });
         assert.ok(msg.includes(`Packdeck could not open ${a3} (EACCES)`), `two-copy add: ${msg}`);
-        assert.ok(msg.includes(`${plainCopy} is no longer there`), `two-copy add: ${msg}`);
+        assert.ok(msg.includes(`Packdeck no longer finds shared-target at ${plainCopy}`), `two-copy add: ${msg}`);
         assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, `two-copy add: ${msg}`);
       });
       e3.scan();
