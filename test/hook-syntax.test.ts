@@ -37,3 +37,16 @@ test("an oversized literal stays whole as plain text", () => {
   const text = '"' + "A".repeat(300000) + '"';
   assert.deepEqual(pieces(text, "guard.mjs"), [{ text }]);
 });
+
+// Intent: a hook's Source shows the file's exact text, however its quotes and comment markers fall.
+test("the pieces of a hook's source read back as that source", () => {
+  const check = (text: string) => {
+    for (const path of ["settings.json", "guard.sh", "guard.py"]) {
+      const read = pieces(text, path).map((piece) => piece.hidden === undefined ? piece.text : String.fromCodePoint(piece.hidden));
+      assert.equal(read.join(""), text);
+    }
+  };
+  const fragments = ["", " ", "\t", "\r\n", '"', "'", "`", "\\", "//", "#", "/*", "*/", ":", "{}", "<script>", "é", "const", "1", "$HOME"];
+  for (const a of fragments) for (const b of fragments) for (const c of fragments) check(a + b + c);
+  check('echo "log"\n'.repeat(10000) + "exit 2\n");
+});
