@@ -3254,6 +3254,7 @@ export function formerAntigravityCopies(
   recorded: readonly string[],
   warnings?: DedupeWarning[],
   onClosed?: (slug: string, folder: string, error: NodeJS.ErrnoException) => void,
+  parts: "hooks" | "all" = "hooks",
 ): { slug: string; folder: string }[] {
   const root = path.join(gemini, "plugins");
   const generated = path.join(home, "generated", "marketplace", "plugins");
@@ -3276,13 +3277,11 @@ export function formerAntigravityCopies(
       if (!probeAntigravityEntry(folder, "dir", folder, warnings)) continue;
       if (!probeAntigravityEntry(path.join(folder, "hooks.json"), "file", folder, warnings)) {
         // Reuse the probe's warning above and report only when this folder itself is closed and tied outside it.
-        if (onClosed && !closedBy(root)) {
-          const error = closedBy(folder);
-          if (error && (known.has(normalizePath(path.join(place, slug))) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings))) {
-            onClosed(slug, folder, error);
-          }
+        const error = closedBy(folder);
+        if (error && onClosed && !closedBy(root) && (known.has(normalizePath(path.join(place, slug))) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings))) {
+          onClosed(slug, folder, error);
         }
-        continue;
+        if (error || parts === "hooks") continue;
       }
       const tied = known.has(normalizePath(path.join(place, slug)))
         || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings)
@@ -3378,7 +3377,7 @@ export function loadedPlugins(
     const onClosed = unopenedPlugin && ((slug: string, folder: string, error: NodeJS.ErrnoException) => {
       if (enabled(slug)) unopenedPlugin(folder, error);
     });
-    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed)) {
+    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed, "all")) {
       if (enabled(slug)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
     }
   }
@@ -3394,7 +3393,7 @@ function publishedHooks(
 
 function scanPublishedPluginForHarness(
   pluginDir: string,
-  profile: Profile,
+  profile: Profile | undefined,
   slug: string,
   harness: CopyHarness,
   warnings: DedupeWarning[],
@@ -3420,7 +3419,7 @@ function scanPublishedPluginForHarness(
       name: skill.name,
       root: `published:${slug}`,
       sourceKind: "profile",
-      profileName: profile.name,
+      profileName: profile?.name,
       slug,
       path: skill.directory,
       identity,
@@ -3429,7 +3428,7 @@ function scanPublishedPluginForHarness(
   }
   if (harness === "claude") {
     for (const hook of pluginSkillHooks(pluginDir, slug, false, manifest)) {
-      items.push({ ...hook, sourceKind: "profile", profileName: profile.name, slug, targetHarnesses: [harness] });
+      items.push({ ...hook, sourceKind: "profile", profileName: profile?.name, slug, targetHarnesses: [harness] });
     }
   }
 
@@ -3457,7 +3456,7 @@ function scanPublishedPluginForHarness(
           name,
           root: `published:${slug}`,
           sourceKind: "profile",
-          profileName: profile.name,
+          profileName: profile?.name,
           slug,
           path: full,
           identity,
@@ -3469,7 +3468,7 @@ function scanPublishedPluginForHarness(
       scanAgentDirectory(path.join(pluginDir, "agents"), `published:${slug}`, items, warnings, harness);
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";
-        items[i].profileName = profile.name;
+        items[i].profileName = profile?.name;
         items[i].slug = slug;
         items[i].targetHarnesses = [harness];
       }
@@ -3570,11 +3569,6 @@ export function runDedupeCheck(
       const commandSkills = new Set<string>();
       const publishedItems = mine.flatMap(({ folder, profile, slug, installedInCodex }) => {
         try {
-          // A former profile's copy is compared by its hooks only, not by its skills or subagents.
-          if (!profile) {
-            const manifest = readJsonSafe(path.join(folder, "plugin.json"), warnings, copyHarness);
-            return publishedHooks(path.join(folder, "hooks.json"), manifest, folder, copyHarness, slug, warnings);
-          }
           const items = scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings);
           // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
           // skill. Where one of the two agents has the skill, the command sits among the other's skills.
