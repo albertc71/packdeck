@@ -37,8 +37,8 @@ export class RestoreRun {
   }
 
   // A skills-only version has no part findings but is still a copy in a cache Restore reported.
-  cacheCopy(cache: string, folder: string): void {
-    if (this.caches.has(cache)) this.leftover({ kind: "removable-copy", folder });
+  cacheEntry(cache: string, entry: RestoreLeftoverEntry): void {
+    if (this.caches.has(cache)) this.leftover(entry);
   }
 
   coverNotice(notice: string): void {

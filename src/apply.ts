@@ -605,7 +605,8 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, unverified:
   const held = new Set(items.filter((item) => !settled(item)).map(groupOf));
   // Reading a part is not proof of custody. Claude also reads the generated tree directly, where
   // even a folder unrelated to any profile may contain hooks or servers of the person's own.
-  const protectedCopies = new Set(items.filter((item) => (item.reader && !item.claude) || item.antigravity).map(groupOf));
+  const protectedCopies = new Set(items.filter((item) => item.antigravity || (item.reader && !item.claude)
+    || (item.claude && (!item.copy || !isClaudeProfileVersion(item.copy)))).map(groupOf));
   const lines = items.map((item) => {
     const folder = groupOf(item);
     const emit = (kind: RestoreLeftoverEntry["kind"], line: string, observed?: RestoreLeftoverObserved) => {
@@ -1404,6 +1405,9 @@ function recordedClaudePlugins(state: StateFile): Map<string, Set<string>> {
 }
 
 const isClaudeProfilePlugin = (id: string) => id.endsWith("@packdeck") && isPluginSlug(id.slice(0, -"@packdeck".length));
+const profileVersion = "0.0.0";
+// A directory in the cache is not necessarily a plugin, even under a valid profile name.
+const isClaudeProfileVersion = (folder: string) => isPluginSlug(path.basename(path.dirname(folder))) && path.basename(folder) === profileVersion;
 
 const withClaudeHome = (options: ApplyOptions, claude: string) =>
   placeKey(path.join(options.homes.userHome ?? os.homedir(), ".claude")) === claude ? "" : ` with CLAUDE_CONFIG_DIR set to ${claude}`;
@@ -2803,7 +2807,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       if (harness !== "claude" && sharedCommandSkills) paths.push("./command-skills/");
       return paths.length === 1 ? paths[0] : paths;
     };
-    const manifest = { name, version: "0.0.0", description: describe(profile, packs) };
+    const manifest = { name, version: profileVersion, description: describe(profile, packs) };
     write(".claude-plugin/plugin.json", JSON.stringify({ ...manifest, skills: skillPaths("claude"), ...(claudeOmittedAnyAgent ? { agents: claudeKeptAgents } : {}) }, null, 2) + "\n");
     // Codex and Antigravity load commands only as skills. Claude Code loads the commands themselves.
     write("plugin.json", JSON.stringify({ ...manifest, skills: skillPaths("antigravity"), ...(antigravityOmittedAnyAgent ? { agents: antigravityKeptAgents } : {}) }, null, 2) + "\n");
@@ -4467,7 +4471,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     }
   };
   // keep, given for the generated folder only, takes those names out of the listing as kept rows.
-  const children = (folder: string, within: string, keep = false) => {
+  const children = (folder: string, within: string, keep = false, claudeCache?: string) => {
     if (linked(folder, within)) return [];
     try {
       const entries: fs.Dirent[] = [];
@@ -4484,7 +4488,17 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         }
         entries.splice(0, entries.length, ...named.filter(({ aside }) => aside === undefined).map(({ entry }) => entry));
       }
-      for (const entry of entries) if (!entry.isDirectory() && !entry.isFile()) found.push({ id: "a copy Packdeck does not follow, since it is a link", where: path.join(folder, entry.name), unverified: true });
+      for (const entry of entries) {
+        const where = path.join(folder, entry.name);
+        if (!entry.isDirectory() && !entry.isFile()) {
+          found.push({ id: "a copy Packdeck does not follow, since it is a link", where, unverified: true });
+        } else if (restore && claudeCache) {
+          if (entry.isDirectory() && folder === claudeCache && isPluginSlug(entry.name)) continue;
+          const copy = entry.isDirectory() && folder !== claudeCache && isClaudeProfileVersion(where);
+          restore.cacheEntry(claudeCache, copy ? { kind: "removable-copy", folder: where }
+            : { kind: "kept", folder: where, isFile: entry.isFile(), reason: "Packdeck could not match this to a profile plugin. Keep it as it is." });
+        }
+      }
       return entries.filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
@@ -4544,16 +4558,19 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const claudeHomes = mark("claude", () => known(homes.claude, state.agentHomes?.claude));
   const caches = [...codexHomes.map((agentHome) => ({ agentHome, claude: false })), ...claudeHomes.map((agentHome) => ({ agentHome, claude: true }))]
     .map((item) => ({ ...item, cache: path.join(item.agentHome, "plugins", "cache", "packdeck") }));
-  const cached = ({ agentHome, claude }: (typeof caches)[number], folder: string) => claude ? mark("claude", () => children(folder, agentHome)) : children(folder, agentHome);
+  const cached = ({ agentHome, claude, cache }: (typeof caches)[number], folder: string) => claude ? mark("claude", () => children(folder, agentHome, false, cache)) : children(folder, agentHome);
   // Only the plain folders the checked listing of the generated plugins gave are read there under a name of the staging
   // form; another place may hold that name, as an agent's cache does, without the generated folder being looked at.
   const listedGenerated = new Set(children(generated, home, true).map((folder) => path.basename(folder)));
+  // The profile and other caches may spell one entry differently on a case-insensitive volume.
+  // Use each cache's own spelling for both the inventory and the findings inside each version.
+  const listedCaches = caches.map((item) => ({ ...item, names: new Set(cached(item, item.cache).map((folder) => path.basename(folder))) }));
   const slugs = new Set([
     ...listedGenerated,
     ...profiles.map((profile) => pluginSlug(profile.name)),
     ...Object.keys(state.antigravityCopies ?? {}).map((copy) => path.basename(copy)),
     ...Object.keys(state.grokPlugins ?? {}).map((copy) => path.basename(copy)).filter(isPluginSlug),
-    ...caches.flatMap((item) => cached(item, item.cache).map((folder) => path.basename(folder))),
+    ...listedCaches.flatMap((item) => [...item.names]),
   ]);
   const packs = loadPacks(home);
   const { switches, error: switchesError } = readSwitches(home);
@@ -4623,9 +4640,11 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     // Claude Code 2.1.354 ran a hook, and 2.1.356 started a tool server, straight from Packdeck's own folder; Codex and
     // Grok Build load copies of their own.
     if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), reader: "claude", moved: false });
-    for (const item of caches) for (const folder of cached(item, path.join(item.cache, slug))) {
-      if (item.claude) restore?.cacheCopy(item.cache, folder);
-      folders.push({ folder, reader: item.claude ? "claude" : "codex", moved: false, claude: item.claude });
+    for (const item of listedCaches) {
+      if (restore && !item.names.has(slug)) continue;
+      for (const folder of cached(item, path.join(item.cache, slug))) {
+        folders.push({ folder, reader: item.claude ? "claude" : "codex", moved: false, claude: item.claude });
+      }
     }
     // Antigravity's install turns a Claude Code plugin's commands into skills of its own, moving their text, so its copy's
     // front matter is matched by text alone.

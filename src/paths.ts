@@ -571,8 +571,9 @@ function plainAlias(alias: string, folder: string): "same" | "unchecked" {
   }
 }
 
-// The same comparison as folderSpelling, for the duration of one read-only audit. A failed look stays
-// uncertain for every part in that audit. Only matching identities need the link check along the alias.
+// For one read-only audit, an exact path counts as contained even if absent, unreadable or not a
+// directory. That lexical match does not verify a plain folder. Only other spellings need the identity
+// and link checks of folderSpelling; a failed look stays uncertain for every part in this audit.
 export function indexFolderSpellings(folders: readonly string[]) {
   const exact = new Set(folders.map((folder) => path.resolve(folder)));
   const byId = new Map<string, string[]>();

@@ -401,6 +401,56 @@ test("Restore counts skills-only Claude cache versions alongside copies with hoo
   assert.doesNotMatch(plain.summary, /hooks|tool servers/);
 });
 
+// A cache name alone proves neither that a folder is a profile plugin nor that its contents can be discarded.
+for (const linked of [false, true]) test(`Restore protects personal cache entries with and without part findings ${linked ? "beside a link" : "on their own"}`, (t) => {
+  const { engine, cacheDir, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false, unverifiedInsideCache: linked });
+  const personal = path.join(cacheDir, "personal");
+  const notes = path.join(personal, "notes");
+  const tools = path.join(personal, "0.0.0");
+  const archive = path.join(path.dirname(dailyCopy), "archive");
+  const checklist = path.join(cacheDir, "checklist.md");
+  fs.writeFileSync(checklist, "Release checklist\n");
+  for (const folder of [notes, tools, archive]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "keep.txt"), "My notes\n");
+  }
+  const config = path.join(tools, ".mcp.json");
+  fs.writeFileSync(config, JSON.stringify({ mcpServers: { notes: { command: "my-notes" } } }));
+  const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+  assert.ok(leftovers);
+  for (const folder of [cacheDir, personal, notes, tools, archive, checklist]) {
+    const rows = leftovers.folders.filter((item) => item.folder === folder);
+    assert.equal(rows.length, 1, folder);
+    assert.equal(rows[0].removable, false, folder);
+    assert.equal(Boolean(rows[0].isFile), folder === checklist, folder);
+    assert.doesNotMatch(rows[0].summary, /\b(?:remove|delete|reinstall)\b/i);
+  }
+  const finding = leftovers.details.find((line) => line.includes(config));
+  assert.ok(finding);
+  assert.doesNotMatch(finding, /\b(?:remove|delete|reinstall)\b/i);
+  const earlier = leftovers.details.find((line) => line.includes(cacheDir) && line.includes("you can delete that folder"));
+  assert.ok(earlier);
+  assert.deepEqual(leftovers.superseded, [earlier]);
+});
+
+test("Restore names each listed Claude cache version once using the spelling on disk, including distinct case-sensitive siblings", (t) => {
+  const { engine, cacheDir, dailyCopy, root } = openLeftoverScratch(t, { blockedSkill: false });
+  const lower = path.dirname(dailyCopy);
+  const mixed = path.join(cacheDir, "PD-Daily");
+  const moved = path.join(root, "moving");
+  fs.renameSync(lower, moved);
+  fs.renameSync(moved, mixed);
+  if (!fs.existsSync(lower)) fs.cpSync(mixed, lower, { recursive: true });
+  const listed = fs.readdirSync(cacheDir).map((name) => path.join(cacheDir, name, "0.0.0")).sort();
+  const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+  assert.ok(leftovers);
+  const versions = leftovers.folders.filter((item) => path.dirname(path.dirname(item.folder)) === cacheDir);
+  assert.deepEqual(versions.map((item) => item.folder).sort(), listed);
+  const hooks = leftovers.details.filter((line) => line.includes(cacheDir) && line.includes("hooks.json"));
+  for (const version of listed) assert.ok(hooks.some((line) => line.includes(version)), version);
+  for (const line of hooks) assert.ok(listed.some((version) => line.includes(version)), line);
+});
+
 test("when Claude Code keeps another plugin installed, Restore names the leftover copy folder once without a cache parent", (t) => {
   const { engine, mineDir, cacheDir, dailyCopy } = openLeftoverScratch(t, { keepExtraPlugin: true });
   let thrown: (Error & { detail?: unknown }) | undefined;
