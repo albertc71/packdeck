@@ -1,7 +1,7 @@
 // A slash command's panel: what it does, whether agents have it and what stands in its way, then its folded parts.
 import * as React from "react"
 
-import { canAddCommandToProfile, commandCanDirectToggle, commandIsOn, commandTagKey, entityStateLabel } from "./hub-shared"
+import { canAddCommandToProfile, commandCanDirectToggle, commandIsOn, commandTagKey, entityStateLabel, verifiedCommandAgents } from "./hub-shared"
 import { wordList, type Profile, type SlashCommandRecord } from "./model"
 import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
@@ -29,23 +29,27 @@ export function CommandInspector({ commandId }: { commandId: string }) {
   const on = commandIsOn(cmd)
   const canToggle = commandCanDirectToggle(cmd)
   const active = cmd.activeInProfiles ?? []
+  const recipients = verifiedCommandAgents(cmd)
+  const verified = recipients ? ` Verified for ${recipients}.` : ""
   const holds = (profile: Profile) => holdsMember(profile, cmd.packId, (m) => m.kind === "command" && (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName === cmd.name))
   const names = `${wordList(active)} ${active.length === 1 ? "profile" : "profiles"}`
   return (
     <PanelShell name={cmd.slashName}>
       {cmd.description ? <Said>{cmd.description}</Said> : null}
       {library ? (
-        <StateBox testId="command-state" title={active.length ? "On" : "Off"} detail={active.length ? `From your ${names}` : howToTurnOn(profiles.filter(holds))} />
+        <StateBox testId="command-state" title={on ? "On" : "Off"} detail={on ? `From your ${names}.${verified}` : howToTurnOn(profiles.filter(holds))} />
       ) : (
         <StateBox testId="command-state" title={on ? "On" : "Off"} tone={cmd.quarantined && active.length ? "warn" : "plain"}
-          detail={cmd.quarantined ? active.length ? `Packdeck moved this file aside, but a copy is still on in your ${names}.` : "Packdeck moved its file aside. Its switch puts it back." : active.length ? `Also on in your ${names}.` : canToggle ? undefined : "Packdeck cannot switch this command."}>
+          detail={cmd.quarantined ? active.length ? `Packdeck moved this file aside, but a copy is still on in your ${names}.${verified}` : "Packdeck moved its file aside. Its switch puts it back." : active.length ? `Also on in your ${names}.${verified}` : canToggle ? undefined : "Packdeck cannot switch this command."}>
           <PanelSwitch size="md" checked={on} focusKey="panel-switch" label={`Switch command ${cmd.slashName}`} disabled={state.busy || !canToggle} onChange={() => actions.toggleCommand(cmd.id, !on)} />
         </StateBox>
       )}
       {warningsOf(cmd).map((text) => <StateBox key={text} tone={text.startsWith("Conflict:") ? "bad" : "warn"} title={text.startsWith("Conflict:") ? "Conflict" : "Check this"} detail={text.replace(/^Conflict:\s*/, "")} />)}
       {cmd.skillCollision ? <StateBox tone="warn" title="Same name as a skill" detail={cmd.skillCollision.detail} /> : null}
-      <DuplicateBox duplicate={cmd.duplicateStatus} />
-      <AgentsPart note={cmd.loadedBy?.length ? `Loaded by ${cmd.loadedBy.join(", ")}` : undefined} lines={cmd.states.map((s) => ({
+      {cmd.duplicateStatus.status === "shadowed"
+        ? <StateBox testId="duplicate-status" title={entityStateLabel("duplicate-name")} detail={cmd.duplicateStatus.detail} />
+        : <DuplicateBox duplicate={cmd.duplicateStatus} />}
+      <AgentsPart note={cmd.loadedBy?.length ? `Native targets: ${cmd.loadedBy.join(", ")}` : undefined} lines={cmd.states.map((s) => ({
         harness: s.harness, on: s.status === "on", text: entityStateLabel(s.status),
         label: `Toggle ${cmd.slashName} for ${labels[s.harness] ?? s.harness}`,
         onToggle: s.canToggle && canToggle && cmd.states.length === 1 ? () => actions.toggleCommand(cmd.id, !on) : null,

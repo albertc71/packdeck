@@ -176,7 +176,9 @@ console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_eve
 
   const xUpd = await runHook(codexAllowUpdated);
   assert.equal(xUpd.badge, "Invalid JSON · does not block");
-  assert.match(xUpd.text, /Codex PermissionRequest does not support updatedInput/);
+  assert.match(xUpd.text, /Codex refuses this PermissionRequest answer: hookSpecificOutput\.decision\.updatedInput is not supported on PermissionRequest\./);
+  assert.doesNotMatch(xUpd.text, /Parse error:/);
+  assert.doesNotMatch(xUpd.text, /Reason:/);
   await closePanel(doc);
 
   const gDeny = await runHook(copilotDeny);
@@ -434,7 +436,7 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   assert.match(rCursor.overviewText, /If it failsFail-open, invalid output blocks/);
 });
 
-test("Test Run refuses Codex JSON answers with bad fields, names the field once on denials, non-denials, running async commands, and Interrupt, honors onFailure: block, and shows refusal notes under saved guardrails", async (t) => {
+test("Try it refuses Codex JSON answers with bad fields, names the field once on denials, non-denials, running async commands, and Interrupt, honors onFailure: block, and shows refusal notes under saved guardrails", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
   const writeHook = (name: string, source: string, extra: Record<string, unknown> = {}) => {
@@ -488,62 +490,66 @@ console.log(JSON.stringify(cmd.includes("typo")
     find()!.click();
   };
   const at = (selector: string) => () => doc.querySelector<HTMLButtonElement>(selector);
-  const openCard = async (scriptName: string) => {
-    await waitForDom(doc, scriptName, () => [...doc.querySelectorAll(".hook-card")].some((card) => card.textContent?.includes(scriptName)));
-    const card = [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes(scriptName))!;
-    card.querySelector<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]')!.click();
+  const hooks = engine.hooks({ sourceKind: "installed" });
+  const openHook = async (scriptName: string) => {
+    const hook = hooks.find((item) => item.command === `"${process.execPath}" "${path.join(dir, scriptName)}"`);
+    assert.ok(hook, scriptName);
+    const row = () => doc.querySelector(`[data-hook-id="${hook.id}"]`);
+    await waitForDom(doc, scriptName, row);
+    await openItem(doc, row());
+    await openPart(doc, "try");
   };
-  const runCard = async (scriptName: string) => {
-    await openCard(scriptName);
+  const runHook = async (scriptName: string) => {
+    await openHook(scriptName);
     await press("Run", at('[data-focus-key="hook-test-run"]'));
     await waitForDom(doc, `${scriptName} result`, () => doc.querySelector('[data-testid="hook-test-result"]'));
     const badge = doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent;
     const text = doc.querySelector('[data-testid="hook-test-result"]')!.textContent!;
-    await press("Close inspector", at('button[aria-label="Close inspector"]'));
+    await closePanel(doc);
     return { badge, text };
   };
 
-  await press("Skills", at('#nav [data-focus-key="nav:skills"]'));
+  await press("Library", at('#nav [data-focus-key="nav:skills"]'));
   await press("Hooks", at('[data-focus-key="hub-tab:hooks"]'));
 
-  const unknownTop = await runCard("unknown-top.mjs");
+  const unknownTop = await runHook("unknown-top.mjs");
   assert.equal(unknownTop.badge, "Deny · does not block");
   assert.match(unknownTop.text, /Codex refuses this PreToolUse answer: extra is not an accepted field\./);
 
-  const wrongType = await runCard("wrong-type.mjs");
+  const wrongType = await runHook("wrong-type.mjs");
   assert.equal(wrongType.badge, "Deny · does not block");
   assert.match(wrongType.text, /Codex refuses this PreToolUse answer: systemMessage must be a string or null\./);
 
-  const failOpenAsk = await runCard("fail-open-ask.mjs");
+  const failOpenAsk = await runHook("fail-open-ask.mjs");
   assert.equal(failOpenAsk.badge, "Invalid JSON · does not block");
   assert.match(failOpenAsk.text, /Codex refuses this PreToolUse answer: hookSpecificOutput\.permissionDecision "ask" is not supported on PreToolUse\./);
   assert.doesNotMatch(failOpenAsk.text, /Reason:|Parse error:/);
 
-  const failClosedBadDecision = await runCard("fail-closed-perm-bad-decision.mjs");
+  const failClosedBadDecision = await runHook("fail-closed-perm-bad-decision.mjs");
   assert.equal(failClosedBadDecision.badge, "Invalid JSON · blocks action");
   assert.match(failClosedBadDecision.text, /Codex blocks PermissionRequest because it refuses this answer: hookSpecificOutput\.decision must be an object or null\./);
   assert.doesNotMatch(failClosedBadDecision.text, /must be a string|Reason:|Parse error:/);
 
-  const interruptBad = await runCard("interrupt-bad-field.mjs");
+  const interruptBad = await runHook("interrupt-bad-field.mjs");
   assert.equal(interruptBad.badge, "Invalid JSON · does not block");
   assert.match(interruptBad.text, /A hook cannot block Interrupt in Codex\. Codex refuses this answer: extra is not an accepted field\./);
   assert.doesNotMatch(interruptBad.text, /Reason:|Parse error:/);
 
-  const interruptSkipped = await runCard("interrupt-skipped-extra.mjs");
+  const interruptSkipped = await runHook("interrupt-skipped-extra.mjs");
   assert.equal(interruptSkipped.badge, "Invalid JSON · does not block");
   assert.match(interruptSkipped.text, /A hook cannot block Interrupt in Codex\. Codex skips async command hooks configured with onFailure: "block"\./);
   assert.doesNotMatch(interruptSkipped.text, /Codex refuses this answer/);
 
-  const asyncDeny = await runCard("async-unknown-deny.mjs");
+  const asyncDeny = await runHook("async-unknown-deny.mjs");
   assert.equal(asyncDeny.badge, "Deny · does not block");
   assert.match(asyncDeny.text, /A background command hook cannot block PreToolUse in Codex\. Codex refuses this answer: extra is not an accepted field\./);
 
-  const asyncWrongType = await runCard("async-wrong-type.mjs");
+  const asyncWrongType = await runHook("async-wrong-type.mjs");
   assert.equal(asyncWrongType.badge, "Invalid JSON · does not block");
   assert.match(asyncWrongType.text, /A background command hook cannot block PreToolUse in Codex\. Codex refuses this answer: systemMessage must be a string or null\./);
   assert.doesNotMatch(asyncWrongType.text, /Reason:|Parse error:/);
 
-  const asyncSkipped = await runCard("async-skipped-extra.mjs");
+  const asyncSkipped = await runHook("async-skipped-extra.mjs");
   assert.equal(asyncSkipped.badge, "Deny · does not block");
   assert.match(asyncSkipped.text, /Codex skips async command hooks configured with onFailure: "block"\./);
   assert.doesNotMatch(asyncSkipped.text, /extra is not an accepted field/);
@@ -559,7 +565,7 @@ console.log(JSON.stringify(cmd.includes("typo")
   };
 
   // A fail-closed (onFailure: "block") non-denial Codex refuses renders as Invalid JSON · blocks action once and fails an Expect allow guardrail.
-  await openCard("fail-closed-wrong-type.mjs");
+  await openHook("fail-closed-wrong-type.mjs");
   await press("Run", at('[data-focus-key="hook-test-run"]'));
   await waitForDom(doc, "fail-closed-wrong-type.mjs result", () => doc.querySelector('[data-testid="hook-test-result"]'));
   assert.equal(doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent, "Invalid JSON · blocks action");
@@ -577,10 +583,10 @@ console.log(JSON.stringify(cmd.includes("typo")
   assert.deepEqual([...closedResults()].map((row) => row.textContent), [
     "FailAllow status · Expected allow, observed invalid-jsonCodex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null.",
   ]);
-  await press("Close inspector", at('button[aria-label="Close inspector"]'));
+  await closePanel(doc);
 
   // Saved guardrails: both cases expect and observe deny, so only the row with the bad field shows the refusal note.
-  await openCard("guard-by-cmd.mjs");
+  await openHook("guard-by-cmd.mjs");
   await waitForDom(doc, "stdin editor", () => doc.querySelector<HTMLTextAreaElement>('[data-testid="hook-stdin-json"]')?.value);
   const stdinEditor = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="hook-stdin-json"]')!;
 

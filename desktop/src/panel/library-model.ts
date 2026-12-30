@@ -3,7 +3,7 @@
 import { oldAgentNames } from "../../../src/harness-registry.ts"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
-  agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, duplicateLabel, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
+  agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandTagKey, duplicateLabel, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
   hookTitle, hubTabShown, keptByLink, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, omissionLabel, omissionReason, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
@@ -198,13 +198,12 @@ export function serverEntry(mcp: McpServerRecord, tags: string[], labels: Record
 
 export function commandEntry(cmd: SlashCommandRecord, tags: string[], labels: Record<string, string>): LibraryEntry {
   const library = cmd.sourceKind === "library"
-  const inUse = Boolean(cmd.activeInProfiles?.length)
-  const on = library ? inUse : !cmd.quarantined
+  const on = commandIsOn(cmd)
   const why = cmd.states.find((s) => s.detail)?.detail
   return {
     kind: "commands", record: cmd, key: cmd.id, name: cmd.slashName, packId: cmd.packId, line: cmd.description || cmd.relativePath,
-    agents: agentsShown(cmd.harnesses, cmd.states, on), on,
-    control: library ? followsProfiles(inUse)
+    agents: library && cmd.activeHarnesses?.length ? cmd.activeHarnesses : cmd.harnesses, on,
+    control: library ? followsProfiles(on)
       : commandCanDirectToggle(cmd) ? { type: "switch", on, locked: false, idle: false }
       : { type: "fixed", text: commandReadOnlyLabel(cmd), ...(why ? { why } : {}) },
     waits: false,
@@ -218,7 +217,7 @@ export function commandEntry(cmd: SlashCommandRecord, tags: string[], labels: Re
 
 const followsProfiles = (inUse: boolean): RowControl => inUse
   ? { type: "fixed", text: "On in a profile", why: "A profile that is on holds it. It goes on and off with that profile." }
-  : { type: "fixed", text: "Not in use", why: "No profile that is on holds it. It goes on and off with a profile that does." }
+  : { type: "fixed", text: "Not in use", why: "It goes on and off with a profile that delivers it." }
 
 export type LibraryFilters = { agent: string; source: string; status: string; tag: string; event: string; transport: string }
 export const NO_FILTERS: LibraryFilters = { agent: "all", source: "all", status: "all", tag: "all", event: "all", transport: "all" }
@@ -236,6 +235,9 @@ const isOffState = (status: string) => status === "off-packdeck" || status === "
 export function hasStatus(entry: LibraryEntry, agent: string, status: string): boolean {
   if (status === "all") return true
   const states = (entry.record.states as Array<{ harness: HarnessId; status: string }>).filter((s) => agent === "all" || s.harness === agent)
+  if (status === "duplicate" && entry.kind === "commands" && agent !== "all" && entry.duplicate?.status === "active-duplicate") {
+    return Boolean(entry.duplicate.harnesses?.includes(agent))
+  }
   if (status === "duplicate") return entry.kind === "skills" ? entry.duplicate?.status === "active-duplicate" : Boolean(entry.duplicate && entry.duplicate.status !== "unique")
   if (entry.kind === "skills") {
     const { quarantined, kept } = entry.record
@@ -259,7 +261,10 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
     if (status === "not-loaded") return entry.kind === "hooks" && states.some((s) => s.status === "not-loaded")
     if (entry.record.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")
   }
-  if (entry.kind === "commands" && status === "collision") return Boolean(entry.record.skillCollision)
+  if (entry.kind === "commands") {
+    if (status === "collision") return Boolean(entry.record.skillCollision)
+    if (status === "on" || status === "off") return commandIsOn(entry.record, agent) === (status === "on")
+  }
   if ((entry.kind === "agents" || entry.kind === "commands") && status === "quarantined") return entry.record.quarantined
   if (status === "on") return entry.on && (agent === "all" || entry.kind === "mcp" || states.some((s) => isOnState(s.status)) || !states.length)
   // An unreadable settings file leaves installed hooks and subagents read-only (unknown), never confirmed off.

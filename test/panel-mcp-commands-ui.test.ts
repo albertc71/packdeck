@@ -9,17 +9,12 @@ import { openEngine } from "../src/engine.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv, pluginSlug } from "../src/paths.ts";
+import { fileOnlyEnv } from "./agent-env.ts";
 import { chooseFilter, chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
 
 function writeFile(filePath: string, content: string) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, content, "utf8");
-}
-
-function prependPath(dir: string): NodeJS.ProcessEnv {
-  const key = Object.keys(process.env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
-  const current = process.env[key];
-  return { ...process.env, [key]: current ? `${dir}${path.delimiter}${current}` : dir };
 }
 
 function seedFullEnv(dir: string) {
@@ -107,7 +102,7 @@ function seedFullEnv(dir: string) {
     PACKDECK_AGENTS_HOME: path.join(dir, ".agents"),
   }, dir);
 
-  return { homes, packdeck, claude, binDir, agyLog, secretVal };
+  return { homes, packdeck, claude, agyLog, secretVal };
 }
 
 test("all 9 MCP sources, supported command folders, profile membership, hand-edit guard, and UI flows", async (t) => {
@@ -129,7 +124,7 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
       env.homes.agents!,
     ],
     registerWithCli: false,
-    crewEnv: prependPath(env.binDir),
+    crewEnv: fileOnlyEnv(dir),
   });
 
   // Verify all 9 installed MCP sources + 2 library MCP servers
@@ -283,7 +278,7 @@ test("batch toggle report surfaces per-item errors in the desktop UI notice", as
     homes: env.homes,
     allowRoots: [env.packdeck, env.claude, env.homes.codex, env.homes.gemini, env.homes.grok, env.homes.pi!, env.homes.copilot!, env.homes.opencode!, env.homes.cursor!, env.homes.agents!],
     registerWithCli: false,
-    crewEnv: prependPath(env.binDir),
+    crewEnv: fileOnlyEnv(dir),
   });
   const handlers = createPanelRequests(engine);
   mount(async (name, input) => {
@@ -322,7 +317,7 @@ test("the batch bar with an agent chosen leaves a picked tool server and command
     homes: env.homes,
     allowRoots: [env.packdeck, env.claude, env.homes.codex, env.homes.gemini, env.homes.grok, env.homes.pi!, env.homes.copilot!, env.homes.opencode!, env.homes.cursor!, env.homes.agents!],
     registerWithCli: false,
-    crewEnv: prependPath(env.binDir),
+    crewEnv: fileOnlyEnv(dir),
   });
   const handlers = createPanelRequests(engine);
   mount(async (name, input) => await (handlers[name as keyof typeof handlers] as ((input: never) => unknown) | undefined)?.(input as never) ?? {});
@@ -356,7 +351,7 @@ test("a command whose backup is unverified says so in the Library, and its panel
     homes: env.homes,
     allowRoots: [env.packdeck, env.claude, env.homes.codex, env.homes.gemini, env.homes.grok, env.homes.pi!, env.homes.copilot!, env.homes.opencode!, env.homes.cursor!, env.homes.agents!],
     registerWithCli: false,
-    crewEnv: prependPath(env.binDir),
+    crewEnv: fileOnlyEnv(dir),
   });
   engine.createProfile("PubCheck");
   engine.addToProfile("PubCheck", "installed:claude", undefined, undefined, {
@@ -411,8 +406,11 @@ test("a command whose backup is unverified says so in the Library, and its panel
   const library = await openItem(doc, row(shipCmd.id));
   await openPart(doc, "agents");
   assert.equal(library.textContent!.match(/Publication status unverified/gi)?.length, 1);
+  // The missing marketplace index does not invalidate Grok's separately published plugin.
+  assert.match(library.querySelector('[data-testid="command-state"]')!.textContent!, /Verified for Grok Build terminal\./);
   const agents = library.querySelector('[data-part="agents"]')!;
-  assert.match(agents.textContent ?? "", new RegExp(`Loaded by ${agentName("claude")}, ${agentName("grok")}`));
+  assert.match(agents.textContent ?? "", new RegExp(`Native targets: ${agentName("claude")}, ${agentName("grok")}`));
+  assert.doesNotMatch(agents.textContent ?? "", /Codex|Antigravity/);
   assert.deepEqual([...agents.querySelectorAll<HTMLElement>("[data-agent-line]")].map((line) => line.dataset.agentLine), ["claude", "grok"]);
 });
 
@@ -461,7 +459,7 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
       env.homes.agents!,
     ],
     registerWithCli: false,
-    crewEnv: { ...process.env, PATH: `${env.binDir}:${process.env.PATH ?? ""}` },
+    crewEnv: fileOnlyEnv(dir),
   });
 
   const handlers = createPanelRequests(engine);

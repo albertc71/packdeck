@@ -41,7 +41,7 @@ export function ClosedAgentFolders() {
   const subagents = unopened.filter((folder) => folder.subagentFolder)
   const hooks = unopened.filter((folder) => folder.hookFolder)
   const commands = unopened.filter((folder) => folder.commandFolder)
-  // The Third-party plugins tab lists what is in these folders and names them itself.
+  // Plugins names these folders in its own warnings.
   const plugins = state.hubTab === "native-plugins" ? [] : unopened.filter((folder) => folder.pluginFolder)
   const goesOn = (it: string, what: string, until = `you can open ${it} again`) => `Switches, profile changes, Undo and Restore still work for ${what} and change nothing in ${it} until ${until}.`
   const profilePlugins = unopened.filter((folder) => folder.profilePlugin)

@@ -672,9 +672,9 @@ function commandRow(cmd: SlashCommandRecord, labels: Record<string, string>): Ma
   if (duplicate) {
     for (const agent of cmd.duplicateStatus.harnesses ?? []) {
       // A profile can deliver to a different agent from the standalone command. Only the original cell has a switch.
-      const cell = cells[agent] ??= { state: "read-only", label: "Duplicate", detail: cmd.duplicateStatus.detail ?? "", canToggle: false }
+      const cell = cells[agent] ??= { state: "read-only", label: "Loads twice", detail: cmd.duplicateStatus.detail ?? "", canToggle: false }
       cell.duplicateKind = "active-duplicate"
-      if (cell.state === "read-only") cell.label = "Duplicate"
+      if (cell.state === "read-only") cell.label = "Loads twice"
     }
   }
   return {
@@ -744,7 +744,8 @@ export function filterMatrixRows(
     if (filters.kind !== "all" && row.kind !== filters.kind) return false
     if (query && !row.searchText.includes(query)) return false
     if (filters.status !== "all") {
-      const shows = (cell: MatrixCell | undefined) => cell !== undefined && matchesStatus(cell, filters.status)
+      const shows = (cell: MatrixCell | undefined) => cell !== undefined && (matchesStatus(cell, filters.status)
+        || (row.kind === "command" && filters.status === "shadowed" && cell.duplicateKind === "active-duplicate"))
       const match = colIds.some((id) => shows(row.cells[id])) || (colIds.length === 0 && Object.values(row.cells).some(shows))
       if (!match) return false
     }

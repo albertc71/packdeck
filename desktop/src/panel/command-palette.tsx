@@ -27,7 +27,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 
 import { agentName, HARNESSES, oldAgentNames } from "../../../src/harness-registry"
-import { agentStatusLabel, agentTagKey, commandStatusLabel, commandTagKey, formerStateWords, furtherStateLabels, hookStatusLabel, hookTagKey, hookTitle, mcpStatusLabel, mcpTagKey, omissionLabel } from "./hub-shared"
+import { agentStatusLabel, agentTagKey, commandStatusLabel, commandTagKey, formerStateWords, furtherStateLabels, hookStatusLabel, hookTagKey, hookTitle, mcpStatusLabel, mcpTagKey, omissionLabel, verifiedCommandAgents } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, installedPackInfo, packTitle, skillSwitchText, type Snapshot } from "./model"
 import { NOT_PICKING, usePanel, viewOn, type Panel } from "./panel-state"
 
@@ -415,7 +415,9 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
 
   for (const cmd of commands) {
     const cmdTags = tags[commandTagKey(cmd.id)] ?? []
-    const harnessNames = cmd.harnesses.map((h) => labels[h] ?? h).join(", ")
+    const native = cmd.harnesses.map((h) => labels[h] ?? h).join(", ")
+    const verified = verifiedCommandAgents(cmd)
+    const harnessNames = cmd.sourceKind === "library" && verified ? `On for ${verified}` : native
     const status = commandStatusLabel(cmd)
     const flags = [status, ...furtherStateLabels(cmd)]
     allItems.push({
@@ -423,7 +425,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "command",
       title: cmd.slashName,
       subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames} · ${flags.join(" · ")}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
-      words: oldAgentNames(cmd.harnesses).join(" "),
+      words: [native, ...oldAgentNames(cmd.harnesses), cmd.duplicateStatus.status !== "unique" ? "duplicate" : ""].join(" "),
       also: formerStateWords(cmd),
       badge: `Cmd · ${status}`,
       icon: <CommandIcon className="size-4 text-muted-foreground" />,

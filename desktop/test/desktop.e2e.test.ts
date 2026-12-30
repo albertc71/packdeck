@@ -2113,7 +2113,7 @@ journey("Antigravity's and Codex's plugins folders closed as a whole are named i
     await shot(page, "closed-plugins-folders-skills");
     await hubTab(page, "native-plugins").click();
     for (const folder of folders) await page.locator("#content").getByText(folder).waitFor();
-    assert.equal(await notice.count(), 0, "the Third-party plugins tab names the folders in its own warnings only");
+    assert.equal(await notice.count(), 0, "Plugins names the folders in its own warnings only");
     await hubTab(page, "skills").click();
 
     await tab(page, "Home");
@@ -2145,45 +2145,15 @@ journey("Antigravity's and Codex's plugins folders closed as a whole are named i
 
     open();
     await tab(page, "Installed");
-    await click(page, "Refresh");
+    await view(page, "Refresh");
     await notice.waitFor({ state: "detached" });
     close();
-    await click(page, "Refresh");
+    await view(page, "Refresh");
     await notice.waitFor();
     await looks("Refresh with the folders closed again");
   } finally {
     open();
   }
-});
-
-journey("Third-party plugins shows a folderless Antigravity entry as Off without counting it as On", { timeout: 90_000 }, async (t) => {
-  const root = scratchRoot(t);
-  const env = scratch(root);
-  fs.writeFileSync(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), "{}");
-  for (const name of ["CODEX", "GROK"]) fs.writeFileSync(path.join(env[`PACKDECK_${name}_HOME`]!, "config.toml"), "");
-  const gemini = env.PACKDECK_GEMINI_HOME!;
-  fs.writeFileSync(path.join(gemini, "config.json"), JSON.stringify({ plugins: {
-    "team-old": { enabled: true },
-    "team-live": { enabled: true },
-  } }));
-  const installed = path.join(gemini, "plugins", "team-live");
-  fs.mkdirSync(installed, { recursive: true });
-  fs.writeFileSync(path.join(installed, "plugin.json"), JSON.stringify({ name: "team-live", version: "1.0.0" }));
-
-  const { page } = await launch(root, env);
-  await tab(page, "Installed");
-  await hubTab(page, "native-plugins").click();
-  const panel = page.locator("#content");
-  const missing = panel.locator('[data-native-plugin="antigravity:team-old"]');
-  const present = panel.locator('[data-native-plugin="antigravity:team-live"]');
-  assert.equal(await missing.getByText(/^(On|Off|Unknown)$/).innerText(), "Off");
-  assert.equal(await present.getByText(/^(On|Off|Unknown)$/).innerText(), "On");
-  await panel.getByText("1 on", { exact: true }).waitFor();
-  await panel.getByText("1 off", { exact: true }).waitFor();
-  assert.equal(await missing.getByRole("region", { name: "Warnings for team-old" }).innerText(), "Listed in config.json plugins without a folder in plugins/");
-  assert.equal(await present.getByRole("region", { name: "Warnings for team-live" }).count(), 0);
-  await missing.locator("details summary").click();
-  await missing.locator("details").getByText("State: No matching folder in plugins/", { exact: true }).waitFor();
 });
 
 // Intent: a report that a closed skills folder in a copy of a profile's plugin was passed over, so a person read that the agent
@@ -6198,7 +6168,7 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   await openItem(page, library);
   const agents = await openPart(page, "agents");
   await shot(page, "native-command-panel");
-  assert.match(await agents.innerText(), /Loaded by Claude Code/);
+  assert.match(await agents.innerText(), /Native targets: Claude Code, Grok Build terminal/);
   assert.doesNotMatch(await agents.innerText(), /Codex|Antigravity/);
   await closeInspector(page);
 

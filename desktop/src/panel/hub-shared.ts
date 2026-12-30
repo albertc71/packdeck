@@ -102,7 +102,7 @@ const ENTITY_STATES = {
   on: "On", "off-packdeck": "Off", "off-external": "Off in the agent's settings", quarantined: "Moved aside", stashed: "Moved aside", enforced: "Always on",
   "needs-yes": "Needs your yes", allowed: "Allowed", changed: "Changed since your yes", refused: "Refused", "still-active": "On without your yes", "not-loaded": "Not loaded",
   "in-profile": "On in a profile", "not-in-use": "Not in use",
-  "active-duplicate": "Loads twice", "standby-duplicate": "Duplicate, on standby", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "symlink-alias": "Same folder as another", collision: "Same name as a skill",
+  "active-duplicate": "Loads twice", "standby-duplicate": "Duplicate, on standby", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "duplicate-name": "Duplicate name", "symlink-alias": "Same folder as another", collision: "Same name as a skill",
 }
 export const entityStateLabel = (status: string): string => (ENTITY_STATES as Record<string, string>)[status] ?? "Read-only"
 
@@ -541,6 +541,10 @@ export function commandIsOn(cmd: SlashCommandRecord, harness = "all"): boolean {
   return !cmd.quarantined
 }
 
+export function verifiedCommandAgents(cmd: SlashCommandRecord): string {
+  return cmd.activeHarnesses?.map((id) => id === "codex" ? "Codex as a skill" : agentName(id)).join(", ") ?? ""
+}
+
 export function commandCanDirectToggle(cmd: SlashCommandRecord): boolean {
   if (cmd.sourceKind !== "installed") return false
   return cmd.states.some((s) => s.canToggle)
@@ -564,7 +568,8 @@ const furtherStates = (part: McpServerRecord | SlashCommandRecord): string[] => 
   "transport" in part
     ? part.sourceKind !== "library" || part.refused || part.approvalStatus !== "allowed" ? "" : part.effectiveActive ? "in-profile" : "not-in-use"
     : part.quarantined && part.activeInProfiles?.length ? "in-profile" : "",
-  part.duplicateStatus.status === "unique" ? "" : part.duplicateStatus.status,
+  part.duplicateStatus.status === "unique" ? ""
+    : !("transport" in part) && part.duplicateStatus.status === "shadowed" ? "duplicate-name" : part.duplicateStatus.status,
   "skillCollision" in part && part.skillCollision ? "collision" : "",
 ].filter(Boolean)
 export const furtherStateLabels = (part: McpServerRecord | SlashCommandRecord): string[] => furtherStates(part).map(entityStateLabel)
