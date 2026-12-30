@@ -871,6 +871,11 @@ function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; 
   return { name, summary };
 }
 
+function formatIgnoredEvent(event: string): string {
+  // HTML collapses leading, trailing, repeated and control whitespace, so quote names where spaces would vanish.
+  return event === "" || /^\s|\s$|\s{2,}|[^\S ]/.test(event) ? JSON.stringify(event) : event;
+}
+
 function installedHookFields(hook: Parameters<typeof safeHookDisplay>[0], sourcePath: string, homeReading: HomeReading | undefined) {
   const display = safeHookDisplay(hook);
   const safeBytes = Buffer.byteLength(display.summary, "utf8");
@@ -2009,13 +2014,12 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
       const eligible = hook.enforced ? true : (!ignored && !hook.quarantined && !hook.stashed && state?.status === "on");
       const statusDetail = hook.enforced
         ? (hook.policyReason ?? "Enforced by policy")
-        : hook.quarantined
-          ? (state?.detail ?? "Quarantined")
-          : hook.stashed
-            ? (state?.detail ?? "Stashed")
-            : ignored
-              ? `${report.display} ignores ${writtenEvent} in settings`
-              : (state?.detail ?? (!eligible ? "Off" : undefined));
+        : (state?.detail ?? (!eligible ? (hook.quarantined ? "Quarantined" : hook.stashed ? "Stashed" : "Off") : undefined));
+      const ignoredDetail = ignored && (harness === "antigravity" || (!hook.quarantined && !hook.stashed))
+        ? harness === "codex"
+          ? `Codex ignores ${formatIgnoredEvent(writtenEvent)} in settings`
+          : `Antigravity ignores ${writtenEvent} in settings`
+        : undefined;
       const { claude, everywhere } = hookHome(hook);
       const reading = harness === "claude" && hook.rootId === "claude" ? claude : everywhere;
       baseRaw.push({
@@ -2031,7 +2035,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
         precedenceRank: rank,
         eligible,
         ...(!eligible ? { ineligibleResolution: "disabled" as const } : {}),
-        ...(statusDetail ? { statusDetail } : {}),
+        ...(ignoredDetail ? { statusDetail: ignoredDetail } : statusDetail ? { statusDetail } : {}),
         packId: hook.packId,
         reloadStatus: reloadDetail,
       });

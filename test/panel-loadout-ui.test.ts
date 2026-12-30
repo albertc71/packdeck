@@ -577,6 +577,9 @@ test("Loadout view marks ignored Codex settings events Disabled with written spe
         pre_tool_use: [
           { matcher: "Bash", hooks: [{ type: "command", command: "echo tool-guard" }] },
         ],
+        " PreToolUse ": [
+          { matcher: "Write", hooks: [{ type: "command", command: "echo padded-guard" }] },
+        ],
       },
     }, null, 2),
     "utf8",
@@ -589,9 +592,9 @@ test("Loadout view marks ignored Codex settings events Disabled with written spe
   nav("loadout");
   await waitForDom(doc, "Codex tab appears", () => doc.querySelector('[data-testid="loadout-agent-tab:codex"]'));
   doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:codex"]')!.click();
-  await waitForDom(doc, "Codex panel renders 3 ignored hook rows", () =>
+  await waitForDom(doc, "Codex panel renders 4 ignored hook rows", () =>
     Boolean(doc.querySelector('[data-testid="loadout-agent-panel:codex"]')) &&
-    doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]').length === 3,
+    doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]').length === 4,
   );
 
   const hookRows = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]')];
@@ -604,8 +607,10 @@ test("Loadout view marks ignored Codex settings events Disabled with written spe
 
   const notifRows = hookRows().filter((r) => r.getAttribute("data-testid") === "loadout-entry:hook:Notification · echo");
   const preRows = hookRows().filter((r) => r.getAttribute("data-testid") === "loadout-entry:hook:pre_tool_use (Bash) · echo");
+  const paddedRows = hookRows().filter((r) => r.getAttribute("data-testid") === "loadout-entry:hook: PreToolUse  (Write) · echo");
   assert.equal(notifRows.length, 2);
   assert.equal(preRows.length, 1);
+  assert.equal(paddedRows.length, 1);
   for (const row of notifRows) {
     assert.equal(row.getAttribute("data-resolution"), "disabled");
     assert.match(row.textContent!, /Codex ignores Notification in settings/);
@@ -614,15 +619,19 @@ test("Loadout view marks ignored Codex settings events Disabled with written spe
   assert.equal(preRows[0].getAttribute("data-resolution"), "disabled");
   assert.match(preRows[0].textContent!, /Codex ignores pre_tool_use in settings/);
   assert.doesNotMatch(preRows[0].textContent!, /PreToolUse|Duplicate|Active/);
+  assert.equal(paddedRows[0].getAttribute("data-resolution"), "disabled");
+  assert.ok(paddedRows[0].textContent!.includes('Codex ignores " PreToolUse " in settings'));
+  assert.doesNotMatch(paddedRows[0].textContent!, /Duplicate|Active/);
 
+  // Alternate empty and non-empty filters so every click triggers an observable row-count change.
   filterButton("Loaded (0)")!.click();
   await waitForDom(doc, "Loaded filter is empty for ignored Codex events", () => hookRows().length === 0);
+  filterButton("Disabled (4)")!.click();
+  await waitForDom(doc, "Disabled filter shows all 4 ignored Codex hooks", () => hookRows().length === 4);
   filterButton("Shadow / Dup (0)")!.click();
   await waitForDom(doc, "Shadow / Dup filter is empty for ignored Codex events", () => hookRows().length === 0);
-  filterButton("Disabled (3)")!.click();
-  await waitForDom(doc, "Disabled filter shows all 3 ignored Codex hooks", () => hookRows().length === 3);
   filterButton("All")!.click();
-  await waitForDom(doc, "All filter shows 3 rows again", () => hookRows().length === 3);
+  await waitForDom(doc, "All filter shows 4 rows again", () => hookRows().length === 4);
 
   // Switch to two Stop hooks (an event Codex runs) and reload Loadout preview.
   fs.writeFileSync(

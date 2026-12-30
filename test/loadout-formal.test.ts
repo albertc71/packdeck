@@ -2051,12 +2051,14 @@ test("Antigravity former-copy lookup skips plain files and warns on malformed st
 
 // Intent: packdeck loadout and the Loadout page do not call a settings hook loaded or a duplicate for Codex
 // when Codex ignores the event name it stands under, as packdeck hooks and packdeck dedupe do (README.md).
-// Rule 1: for any inline-JSON settings hook in Codex's hooks.json or shared ~/.agents/hooks.json, Loadout counts
-// it as loaded or a duplicate for Codex if and only if its event name as written is one of the 14 events Codex runs,
-// while leaving other agents' counts unchanged.
-// Rule 2: beside a Codex settings hook, Loadout marks an approved profile hook for Codex as a duplicate if and only
-// if Codex runs the settings hook's event name as written, and active otherwise.
-test("bounded check: Loadout counts a Codex settings hook as loaded or a duplicate only on the 14 event names Codex takes, keeps other agents unchanged, and pairs profile hooks only with active Codex events (145 names in 3 files, 92 profile pairings)", (t) => {
+// Rule 1: for an otherwise eligible grouped inline-JSON settings hook in Codex's hooks.json or shared
+// ~/.agents/hooks.json, Loadout counts it as loaded for Codex — and marks an identical coexisting pair a
+// duplicate — if and only if its event name as written is one of the 14 events Codex runs, while leaving
+// other agents' counts unchanged.
+// Rule 2: beside an otherwise eligible grouped inline-JSON Codex settings hook with the same matcher and
+// command, Loadout marks a coexisting approved profile hook for Codex as a duplicate if and only if Codex
+// runs the settings hook's event name as written, and active otherwise.
+test("bounded check: Loadout counts an eligible grouped Codex settings hook as loaded or a duplicate only on the 14 event names Codex takes, keeps other agents unchanged, and pairs coexisting profile hooks only with active Codex events (145 names in hooks.json and ~/.agents/hooks.json, 92 profile pairings)", (t) => {
   const CODEX_TAKEN = new Set([
     "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse",
     "PreCompact", "PostCompact", "SessionStart", "SessionEnd", "UserPromptSubmit",
@@ -2073,12 +2075,16 @@ test("bounded check: Loadout counts a Codex settings hook as loaded or a duplica
   }).map((item, idx) => ({ ...item, matcher: `Case${idx}`, command: `echo case-${idx}.` }));
   assert.equal(spellings.length, 145);
 
-  const { homes, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
+  const expectedDetail = (spelling: string) => {
+    const shown = spelling === "" || /^\s|\s$|\s{2,}|[^\S ]/.test(spelling) ? JSON.stringify(spelling) : spelling;
+    return `Codex ignores ${shown} in settings`;
+  };
+
+  const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
   const digest = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
   const codexFile = path.join(homes.codex, "hooks.json");
   const sharedFile = path.join(homes.agents, "hooks.json");
 
-  // 1. Two hooks per spelling in ~/.codex/hooks.json (all 145 names).
   const spelledTwice = spellings.flatMap(({ spelling, matcher, command }) => [
     { event: spelling, matcher, command },
     { event: spelling, matcher, command },
@@ -2102,7 +2108,7 @@ test("bounded check: Loadout counts a Codex settings hook as loaded or a duplica
         assert.equal(r.activeOnSession, false, JSON.stringify(spelling));
         assert.equal(r.event, spelling, `keeps written event ${JSON.stringify(spelling)}`);
         assert.equal(r.name, `${spelling} (${matcher}) · echo`, `keeps written name ${JSON.stringify(spelling)}`);
-        assert.equal(r.statusDetail, `Codex ignores ${spelling} in settings`, JSON.stringify(spelling));
+        assert.equal(r.statusDetail, expectedDetail(spelling), JSON.stringify(spelling));
       }
     }
   }
@@ -2115,7 +2121,7 @@ test("bounded check: Loadout counts a Codex settings hook as loaded or a duplica
   assert.equal(codexTwice.totals.byKind.hook.duplicate, 14);
   assert.equal(codexTwice.totals.byKind.hook.disabled, 131 * 2);
 
-  // 2. Each spelling beside its canonical event (plus BeforeTool beside PreToolUse, which shares displayHookEvent).
+  // BeforeTool maps to PreToolUse in displayHookEvent, so pairing it with PreToolUse checks raw-name separation.
   const spelledAndExact = [
     ...spellings.flatMap(({ event, spelling, matcher, command }) => [
       { event: spelling, matcher, command },
@@ -2123,6 +2129,9 @@ test("bounded check: Loadout counts a Codex settings hook as loaded or a duplica
     ]),
     { event: "BeforeTool", matcher: "AliasCheck", command: "echo alias-check" },
     { event: "PreToolUse", matcher: "AliasCheck", command: "echo alias-check" },
+    { event: "", matcher: "BlankEmpty", command: "echo blank-empty" },
+    { event: "   ", matcher: "BlankSpaces", command: "echo blank-spaces" },
+    { event: "PreToolUse\t", matcher: "TabSuffix", command: "echo tab-suffix" },
   ];
   write(codexFile, declared(spelledAndExact));
   const mixedCodex = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "codex")!;
@@ -2136,7 +2145,7 @@ test("bounded check: Loadout counts a Codex settings hook as loaded or a duplica
       const ignoredRow = rows.find((r) => r.event === spelling);
       assert.equal(exactRow?.resolution, "active", `exact stays active beside ${JSON.stringify(spelling)}`);
       assert.equal(ignoredRow?.resolution, "disabled", `misspelled disabled ${JSON.stringify(spelling)}`);
-      assert.equal(ignoredRow?.statusDetail, `Codex ignores ${spelling} in settings`);
+      assert.equal(ignoredRow?.statusDetail, expectedDetail(spelling));
     } else {
       assert.deepEqual(rows.map((r) => r.resolution), ["disabled", "disabled"], `unsupported pair ${JSON.stringify(spelling)}`);
     }
@@ -2145,9 +2154,16 @@ test("bounded check: Loadout counts a Codex settings hook as loaded or a duplica
   assert.equal(aliasRows.find((r) => r.event === "PreToolUse")?.resolution, "active");
   assert.equal(aliasRows.find((r) => r.event === "BeforeTool")?.resolution, "disabled");
   assert.equal(aliasRows.find((r) => r.event === "BeforeTool")?.statusDetail, "Codex ignores BeforeTool in settings");
+  assert.equal(mixedCodex.entries.find((e) => e.matcher === "BlankEmpty")?.statusDetail, 'Codex ignores "" in settings');
+  assert.equal(mixedCodex.entries.find((e) => e.matcher === "BlankSpaces")?.statusDetail, 'Codex ignores "   " in settings');
+  assert.equal(mixedCodex.entries.find((e) => e.matcher === "TabSuffix")?.statusDetail, 'Codex ignores "PreToolUse\\t" in settings');
+  const paddedPre = spellings.find(({ spelling }) => spelling === " PreToolUse ")!;
+  assert.equal(
+    mixedCodex.entries.find((e) => e.matcher === paddedPre.matcher && e.event === " PreToolUse ")?.statusDetail,
+    'Codex ignores " PreToolUse " in settings',
+  );
   fs.rmSync(codexFile);
 
-  // 3. Shared ~/.agents/hooks.json: Codex counts only its 14 exact names while Claude Code keeps all 145.
   write(sharedFile, declared(spelledTwice));
   const sharedReport = computeLoadout(homes, homes.packdeck);
   const sharedCodex = sharedReport.agents.find((a) => a.harness === "codex")!;
@@ -2160,7 +2176,6 @@ test("bounded check: Loadout counts a Codex settings hook as loaded or a duplica
   assert.equal(sharedClaude.totals.disabled, 0);
   fs.rmSync(sharedFile);
 
-  // 4. Codex hooks directory (extra.json inline-json vs script.sh standalone-file), JSONC comments, stashed ignored hook, and CLI text formatting.
   write(
     path.join(homes.codex, "hooks", "extra.json"),
     declared([
@@ -2199,25 +2214,42 @@ test("bounded check: Loadout counts a Codex settings hook as loaded or a duplica
   assert.doesNotMatch(textOut, /\[(?:ON|DUPLICATE)\] hook Notification/);
   fs.rmSync(path.join(homes.codex, "hooks"), { recursive: true, force: true });
 
-  // Stashed ignored hook keeps written event name and stash detail.
+  // Stashing an ignored Codex hook shows the stash detail, while stashing an ignored Antigravity hook
+  // keeps Antigravity's existing ignored-event explanation unchanged.
   write(codexFile, declared([{ event: "pre_tool_use", command: "echo stashed-pre" }]));
-  const [stashedTarget] = panel["packdeck.hooks.list"]({ sourceKind: "installed" }).filter((h) => h.rootId === "codex");
-  panel["packdeck.hooks.toggle"]({ id: stashedTarget.id, enabled: false });
-  const stashedCodex = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "codex")!;
+  const agyHooksFile = path.join(homes.gemini, "hooks.json");
+  write(agyHooksFile, declared([{ event: "UserPromptSubmit", command: "echo agy-stashed" }]));
+  const [codexStashedTarget] = panel["packdeck.hooks.list"]({ sourceKind: "installed" }).filter((h) => h.rootId === "codex");
+  const [agyStashedTarget] = panel["packdeck.hooks.list"]({ sourceKind: "installed" }).filter((h) => h.rootId === "gemini");
+  panel["packdeck.hooks.toggle"]({ id: codexStashedTarget.id, enabled: false });
+  panel["packdeck.hooks.toggle"]({ id: agyStashedTarget.id, enabled: false });
+  const stashedReport = computeLoadout(homes, homes.packdeck);
+  const stashedCodex = stashedReport.agents.find((a) => a.harness === "codex")!;
   const stashedRow = stashedCodex.entries.find((e) => e.kind === "hook");
   assert.equal(stashedRow?.resolution, "disabled");
   assert.equal(stashedRow?.event, "pre_tool_use");
   assert.equal(stashedRow?.statusDetail, "Disabled in Packdeck reversible stash");
   assert.equal(stashedCodex.totals.loaded, 0);
-  panel["packdeck.hooks.toggle"]({ id: stashedTarget.id, enabled: true });
+  const stashedAgyRow = stashedReport.agents.find((a) => a.harness === "antigravity")!.entries.find((e) => e.kind === "hook");
+  assert.equal(stashedAgyRow?.resolution, "disabled");
+  assert.equal(stashedAgyRow?.statusDetail, "Antigravity ignores UserPromptSubmit in settings");
+  panel["packdeck.hooks.toggle"]({ id: codexStashedTarget.id, enabled: true });
+  panel["packdeck.hooks.toggle"]({ id: agyStashedTarget.id, enabled: true });
+  fs.rmSync(codexFile);
+  fs.rmSync(agyHooksFile);
 
-  // 5. Rule 2: approved profile hooks paired with all 92 spellings of the 14 Codex events in ~/.codex/hooks.json.
+  // Enable the profile before writing ~/.codex/hooks.json so Apply writes all 92 approved hooks to the
+  // Codex plugin and the 14 exact matches truly coexist with the settings hooks afterward.
   const profileItems = spellings.filter(({ event }) => CODEX_TAKEN.has(event));
   assert.equal(profileItems.length, 92);
-  write(codexFile, declared(profileItems.map(({ spelling, matcher, command }) => ({ event: spelling, matcher, command }))));
   add("codex-guard", profileItems.map(({ event, matcher, command }) => ({ event, matcher, command })));
   allowAll();
   profileOn("Work");
+  const writtenCodexPlugin = fs.readFileSync(path.join(plugin, "hooks", "codex-hooks.json"), "utf8");
+  for (const { matcher } of profileItems) {
+    assert.ok(writtenCodexPlugin.includes(`"${matcher}"`), `generated Codex plugin keeps ${matcher}`);
+  }
+  write(codexFile, declared(profileItems.map(({ spelling, matcher, command }) => ({ event: spelling, matcher, command }))));
 
   const profReport = computeLoadout(homes, homes.packdeck);
   const profCodex = profReport.agents.find((a) => a.harness === "codex")!;
@@ -2232,7 +2264,7 @@ test("bounded check: Loadout counts a Codex settings hook as loaded or a duplica
     } else {
       assert.equal(settingsRow.resolution, "disabled", `misspelled settings disabled: ${JSON.stringify(spelling)}`);
       assert.equal(settingsRow.event, spelling, `misspelled settings keeps written event: ${JSON.stringify(spelling)}`);
-      assert.equal(settingsRow.statusDetail, `Codex ignores ${spelling} in settings`);
+      assert.equal(settingsRow.statusDetail, expectedDetail(spelling));
       assert.equal(profileRow.resolution, "active", `profile stays active beside ${JSON.stringify(spelling)}`);
     }
   }
