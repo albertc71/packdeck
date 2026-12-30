@@ -1967,6 +1967,66 @@ journey("a closed skills folder in Grok Build's copy of a profile's plugin is na
   }
 });
 
+// Intent: a report that with closed copies of a generated plugin kept by Codex, Claude Code and Antigravity, turning a
+// profile on or off from Home, All off and Restore printed 17-18 lines per copy and told the person to remove, uninstall
+// or reinstall them. Each must name each closed folder once as what Packdeck could not check, with no removal advice.
+journey("beside closed plugin copies in Codex, Claude Code and Antigravity, switches from Home, All off and Restore name each folder once without removal advice", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const engine = engineFromEnv(env);
+  const { id: pack } = engine.add(path.join(root, "matt")) as { id: string };
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack, "tdd");
+  engine.on("Daily");
+  const own = path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-daily");
+  const codex = path.join(env.PACKDECK_CODEX_HOME!, "plugins", "cache", "packdeck", "pd-daily", "0.0.0");
+  const claude = path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "cache", "packdeck", "pd-daily", "0.0.0");
+  const agy = path.join(env.PACKDECK_GEMINI_HOME!, "plugins", "pd-daily");
+  for (const copy of [codex, claude, agy]) fs.cpSync(own, copy, { recursive: true });
+  fs.mkdirSync(path.join(env.PACKDECK_CLAUDE_HOME!, "plugins"), { recursive: true });
+  fs.writeFileSync(path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "other@community": [{ scope: "user" }] } }));
+
+  const copies = [codex, claude, agy];
+  const reopens = copies.map((copy) => denyRead(copy));
+  try {
+    const { page } = await launch(root, env);
+    const checkNotice = async (what: string, name: string) => {
+      await idle(page);
+      if (what === "Restore") {
+        const summary = await page.getByTestId("restore-leftover-folders").innerText();
+        for (const copy of copies) assert.ok(summary.includes(copy), `Restore summary names ${copy}: ${summary}`);
+        assert.doesNotMatch(summary, /\b(?:remove|delete|uninstall|reinstall)\b/i, `Restore summary gives no removal advice: ${summary}`);
+      }
+      const said = await folderNotice(page, what === "Restore", `closed-agent-copies-${name}`);
+      const named = (said.match(/Packdeck could not check .+?, since it cannot open it/g) ?? []).sort();
+      assert.deepEqual(named, copies.map((copy) => `Packdeck could not check ${copy}, since it cannot open it`).sort(), `${what} names each closed copy once: ${said}`);
+      assert.doesNotMatch(said, /remove that copy|uninstall the plugin|reinstall the plugin|could not be checked, so Packdeck does not know|permission denied/, `${what} gives no removal advice or raw error: ${said}`);
+    };
+    await tab(page, "Home");
+    await profileSwitch(page, "Daily").click();
+    await page.getByTestId("switch-preview").waitFor();
+    await confirmImpactIfOpen(page);
+    await checkNotice("the previewed switch off", "off");
+    assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "false");
+    await profileSwitch(page, "Daily").click();
+    await checkNotice("the switch back on", "on");
+    assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type("Turn off all profiles");
+    await page.getByRole("option", { name: /^Turn off all profiles/ }).click();
+    await click(page, "Turn off profiles");
+    await checkNotice("All off", "all-off");
+    await tab(page, "Settings");
+    await click(page, "Restore settings");
+    await click(page, "Restore");
+    await checkNotice("Restore", "restore");
+  } finally {
+    for (const reopen of reopens) reopen();
+  }
+});
+
 // An unreadable agent plugins folder used to leave the tab claiming the inventory was empty.
 journey("Third-party plugins names a closed agent plugins folder instead of showing the empty state and recovers on Refresh", {
   skip: readsEverything, timeout: 90_000,
