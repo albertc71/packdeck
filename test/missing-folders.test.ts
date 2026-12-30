@@ -368,10 +368,9 @@ test("Grok Build: sibling switches and Undo work while its folder links onto a m
   const applied = agentFiles(drive);
   const putBack = takeAway(t, drive);
 
+  const nextProfileSwitch = `Packdeck found ${grok} missing, so it changed nothing there and kept its record of what it wrote there. Once that folder is back, your next profile switch brings it up to date. If you removed it yourself, make it again with any file in it first.`;
   assert.deepEqual(named(engine.allPacksOff().effects), [switched(grok, "missing")]);
-  assert.deepEqual(named(engine.toggleHook(lintHook, false).effects), [
-    `Packdeck found ${grok} missing, so it changed nothing there and kept its record of what it wrote there. Once that folder is back, switch again or, for a pack's hook or tool server, switch its profile off and on. If you removed it yourself, make it again with any file in it first.`,
-  ]);
+  assert.deepEqual(named(engine.toggleHook(lintHook, false).effects), [nextProfileSwitch]);
   const claudeAfterHook = JSON.parse(fs.readFileSync(inHome(home, ".claude/settings.json"), "utf8"));
   assert.equal(claudeAfterHook.hooks?.PostToolUse, undefined, "Claude Code hook was switched off");
 
@@ -385,7 +384,7 @@ test("Grok Build: sibling switches and Undo work while its folder links onto a m
   const done = engine.plugins.apply(set, check.digest);
   assert.deepEqual(named(done.effects), [switched(grok, "missing")]);
   const undone = engine.plugins.undo(done.id);
-  assert.deepEqual(undone.effects.filter((line) => line.includes(grok) || line.includes("Grok")), []);
+  assert.deepEqual(undone.effects.filter((line) => line.includes(grok) || line.includes("Grok")), [nextProfileSwitch]);
   assert.deepEqual(engine.status().profiles.filter((profile) => profile.on).map((profile) => profile.name), ["Daily"]);
 
   assert.deepEqual(named(engine.restore()), [restored(grok, "missing")]);

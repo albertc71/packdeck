@@ -1079,17 +1079,22 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
     const at = path.join(home, ".grok");
     fs.mkdirSync(path.join(home, ".cursor/hooks"));
     fs.writeFileSync(path.join(home, ".cursor/hooks/audit.sh"), "#!/bin/sh\ngit diff --check\n");
-    const hooks = JSON.parse(packdeck(home, "hooks", "list", "--json").stdout) as Array<{ id: string; command?: string }>;
-    const id = (command: string) => hooks.find((hook) => hook.command === command)!.id;
-    const groups = { claude: [id("npm run lint")], cursor: [id("npm run format"), id(path.join(home, ".cursor/hooks/audit.sh"))] };
+    const hooks = JSON.parse(packdeck(home, "hooks", "list", "--json").stdout) as Array<{ id: string; command?: string; sourceFile: string }>;
+    const hookFor = (command: string) => hooks.find((hook) => hook.command === command)!;
+    const groups = { claude: [hookFor("npm run lint")], cursor: [hookFor("npm run format"), hookFor(path.join(home, ".cursor/hooks/audit.sh"))] };
+    const why = deny === denyRead ? `Packdeck could not open ${at} (EACCES)` : `Packdeck found ${at} empty`;
     closed([at], () => {
-      for (const [harness, ids] of Object.entries(groups)) {
+      for (const [harness, items] of Object.entries(groups)) {
+        const ids = items.map((item) => item.id);
         for (const action of ["off", "on"]) {
           const before = filesOf(home, [".grok"]);
           const named = (what: string) => packdeck(home, "hooks", what, ...ids, "--harness", harness);
           const refusal = named(action);
           assert.equal(refusal.status, 1, refusal.stderr);
-          assert.ok(refusal.stderr.includes(`which ${harness} and grok read, so it cannot be switched for ${harness} alone`) && ids.every((id) => refusal.stderr.includes(id)), refusal.stderr);
+          assert.equal(
+            refusal.stderr,
+            `${items.map((item) => `hook ${item.id} comes from ${item.sourceFile}, which Grok Build terminal may also read (${why}), so it cannot be switched for ${harness} alone`).join("; ")}; ${items.length > 1 ? "nothing was switched" : "nothing was changed"}`,
+          );
           assert.deepEqual(filesOf(home, [".grok"]), before);
           const noop = named(action === "on" ? "off" : "on");
           assert.equal(noop.status, 0, noop.stderr);
