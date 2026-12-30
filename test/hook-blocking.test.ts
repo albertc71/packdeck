@@ -1,5 +1,5 @@
-// The report: a Codex hook that exits 2 on Interrupt, PreModelRequest or SessionEnd was tested as blocking the action,
-// though Codex documents that no hook can block those events, so someone could trust a guard that never guards.
+// A hook test must report an answer or failure as blocking only where its agent documents it, and must read each
+// agent's own failure setting and default instead of assuming failClosed everywhere.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -7,6 +7,11 @@ import http from "node:http";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
+import {
+  hookFailPolicyLabel,
+  ignoredFailureSettingWarning,
+  type HookFailureConfig,
+} from "../src/hook-blocking.ts";
 import { parseHookVerdict, type HookDialect } from "../src/hook-runner.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { parseTomlHooks } from "../src/toml-edit.ts";
@@ -14,13 +19,15 @@ import { fileOnlyEnv, stripAgentEnv } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // Read from each agent's own hook page, answer by answer: the events which that answer blocks or, for a stop event,
-// keeps going, and the events the page says no hook can block. A failed hook is listed where the page lets one block,
-// by its own setting or by default.
+// keeps going, the events the page says no hook can block, which failure setting the agent honors, and which failures
+// block by default even without that setting.
 const failingCommand = (events: string) => ({ "a failed hook": events, "unusable output": events, "a hook timeout": events });
 const failing = (events: string) => ({ ...failingCommand(events), "a failed HTTP hook": events });
 interface Page {
   agent: string;
   blockedBy: Record<string, string>;
+  // Failures the agent documents as blocking even when no fail-closed setting is set on the hook.
+  defaultFailed: Record<string, string>;
   unblockable: string;
   // Where the page says that continue: false ends the turn whatever else the hook answers.
   endsTurn?: string;
@@ -36,8 +43,15 @@ const pages: Record<HookDialect, Page> = {
       "permissionDecision: deny": "PreToolUse PreModelSwitch PreSkillShellCommand",
       "decision.behavior: deny": "PermissionRequest",
       "decision: block": "PreToolUse UserPromptSubmit UserPromptExpansion PreSkillShellCommand Stop SubagentStop TeammateIdle TaskCreated TaskCompleted ConfigChange PostToolBatch PreCompact PreModelSwitch Elicitation ElicitationResult",
+      "additionalContext": "Stop SubagentStop",
       "continue: false": "UserPromptSubmit UserPromptExpansion PreSkillShellCommand PostToolBatch",
       ...failing("PreToolUse PermissionRequest UserPromptSubmit UserPromptExpansion PreSkillShellCommand TaskCreated ConfigChange PostToolBatch PreCompact PreModelSwitch Elicitation ElicitationResult WorktreeCreate WorktreeRemove"),
+    },
+    defaultFailed: {
+      "a failed hook": "WorktreeCreate WorktreeRemove",
+      "a failed HTTP hook": "WorktreeCreate",
+      "unusable output": "WorktreeCreate",
+      "a hook timeout": "WorktreeCreate PreModelSwitch",
     },
     endsTurn: "Stop SubagentStop TeammateIdle",
     unblockable: "StopFailure Interrupt PostToolUse PostToolUseFailure PermissionDenied Notification SubagentStart SessionStart Setup SessionEnd CwdChanged DirectoryAdded FileChanged PostCompact PostModelSwitch InstructionsLoaded MessageDisplay",
@@ -51,8 +65,10 @@ const pages: Record<HookDialect, Page> = {
       "permissionDecision: block": "PreToolUse",
       "decision: deny": "PreToolUse",
       "decision: block": "PreToolUse UserPromptSubmit Stop SubagentStop SubagentEnd",
+      "additionalContext": "Stop SubagentStop SubagentEnd",
       ...failing("PreToolUse UserPromptSubmit"),
     },
+    defaultFailed: {},
     endsTurn: "Stop SubagentStop SubagentEnd",
     unblockable: "SessionStart SessionEnd PostToolUse PostToolUseFailure PermissionDenied StopFailure StopCancelled Notification SubagentStart PreCompact PostCompact",
   },
@@ -65,6 +81,7 @@ const pages: Record<HookDialect, Page> = {
       "terminationBehavior: terminate": "PreInvocation PostInvocation",
       ...failing("PreToolUse"),
     },
+    defaultFailed: {},
     unblockable: "PostToolUse SessionStart",
   },
   // https://learn.chatgpt.com/docs/hooks, and OpenAI's published source for exit code 2 on PermissionRequest and for
@@ -79,6 +96,7 @@ const pages: Record<HookDialect, Page> = {
       "continue: false": "SessionStart UserPromptSubmit PreCompact",
       ...failingCommand("PreToolUse PermissionRequest UserPromptSubmit Stop SubagentStop SessionStart SubagentStart PreCompact"),
     },
+    defaultFailed: {},
     endsTurn: "Stop SubagentStop",
     afterwards: {
       PostToolUse: {
@@ -101,6 +119,9 @@ const pages: Record<HookDialect, Page> = {
       "continue: false": "beforeSubmitPrompt",
       ...failing("preToolUse beforeShellExecution beforeMCPExecution beforeReadFile beforeTabFileRead subagentStart beforeSubmitPrompt"),
     },
+    defaultFailed: {
+      "unusable output": "preToolUse beforeShellExecution beforeMCPExecution beforeReadFile beforeTabFileRead subagentStart",
+    },
     unblockable: "sessionStart sessionEnd postToolUse postToolUseFailure subagentStop afterShellExecution afterMCPExecution afterFileEdit afterTabFileEdit afterAgentResponse afterAgentThought preCompact stop workspaceOpen",
   },
   // https://docs.github.com/en/copilot/reference/hooks-reference
@@ -111,6 +132,9 @@ const pages: Record<HookDialect, Page> = {
       "permissionDecision: deny": "preToolUse PreToolUse",
       "behavior: deny": "permissionRequest PermissionRequest",
       "decision: block": "agentStop Stop subagentStop SubagentStop",
+      "a failed hook": "preToolUse PreToolUse",
+    },
+    defaultFailed: {
       "a failed hook": "preToolUse PreToolUse",
     },
     unblockable: "sessionStart SessionStart sessionEnd SessionEnd userPromptSubmitted UserPromptSubmit userPromptTransformed postToolUse PostToolUse postToolUseFailure PostToolUseFailure errorOccurred ErrorOccurred notification preCompact PreCompact subagentStart",
@@ -125,6 +149,29 @@ const otherEvents = (dialect: HookDialect) => [...Object.keys(pages[dialect].aft
 type Run = Omit<Parameters<typeof parseHookVerdict>[0], "dialect" | "event">;
 const ran = (outcome: Partial<Run>): Run => ({ exitCode: 0, stdout: "", stderr: "", ...outcome });
 const prints = (json: object, outcome: Partial<Run> = {}) => ran({ stdout: JSON.stringify(json), ...outcome });
+
+const failureConfigs: ReadonlyArray<{
+  name: string;
+  config: HookFailureConfig;
+  failClosedAgents: readonly HookDialect[];
+  httpFailClosedAgents?: readonly HookDialect[];
+  backgroundAgents?: readonly HookDialect[];
+  skippedAgents?: readonly HookDialect[];
+}> = [
+  { name: "unset", config: {}, failClosedAgents: [] },
+  { name: "failClosed: false", config: { failClosed: false }, failClosedAgents: [] },
+  { name: "failClosed: true", config: { failClosed: true }, failClosedAgents: ["grok", "cursor"] },
+  { name: "onFailure: continue", config: { onFailure: "continue" }, failClosedAgents: [] },
+  { name: "onFailure: block", config: { onFailure: "block" }, failClosedAgents: ["claude", "grok", "codex"] },
+  { name: "failClosed: false and onFailure: block", config: { failClosed: false, onFailure: "block" }, failClosedAgents: ["claude", "codex"] },
+  { name: "failClosed: true and onFailure: continue", config: { failClosed: true, onFailure: "continue" }, failClosedAgents: ["grok", "cursor"] },
+  { name: "enforced: true", config: { enforced: true }, failClosedAgents: ["antigravity"] },
+  { name: "async: true and onFailure: block", config: { async: true, onFailure: "block" }, failClosedAgents: ["grok"], httpFailClosedAgents: ["claude", "grok", "codex"], backgroundAgents: ["claude", "codex"], skippedAgents: ["codex"] },
+  { name: "asyncRewake: true and onFailure: block", config: { asyncRewake: true, onFailure: "block" }, failClosedAgents: ["grok", "codex"], httpFailClosedAgents: ["claude", "grok", "codex"], backgroundAgents: ["claude"] },
+];
+type FailureConfigEntry = (typeof failureConfigs)[number];
+const configFailsClosed = (entry: FailureConfigEntry, dialect: HookDialect, http = false) =>
+  (http && entry.httpFailClosedAgents ? entry.httpFailClosedAgents : entry.failClosedAgents).includes(dialect);
 
 const reason = "Deploys are frozen until Monday.";
 
@@ -164,19 +211,29 @@ const failures: Record<string, { how: string; run: Run; kind?: string }[]> = {
   "unusable output": [{ how: "prints broken JSON", run: ran({ stdout: '{"decision":}' }), kind: "invalid-json" }],
 };
 
-// Rule: Packdeck says an answer blocks an event only where that agent documents that this answer blocks it, and says so
-// plainly whenever the agent documents that no hook can block the event. The check gives each failed hook its failure
-// policy. It leaves out a failed hook set to fail open on an event where a page lets a failed hook block, since what
-// happens there is the agent's own default.
-test("bounded check: a tested hook blocks only where its agent documents it (every documented event of 6 agents, in its own spelling and in snake case, and one unknown event, each listed answer with and without continue: false and under both failure policies, each listed failure under a given policy)", (t) => {
+// Rule: Packdeck says an answer or failed hook blocks an event only where that agent's documented failure setting,
+// default and event rules say it blocks, and says so plainly whenever the agent documents that no hook can block it.
+test("bounded check: a tested hook blocks only where its agent documents it, reading each agent's documented failure setting and default (every documented event of 6 agents in own and snake case plus one unknown event, 10 failure setting combinations including async/asyncRewake, every listed denial, empty JSON, exit 1 with JSON denial and failure mode)", (t) => {
   let checked = 0;
   for (const dialect of dialects) {
-    const { agent, blockedBy, unblockable, endsTurn, afterwards } = pages[dialect];
+    const { agent, blockedBy, defaultFailed, unblockable, endsTurn, afterwards } = pages[dialect];
     const known = blockableEvents(dialect);
     for (const event of [...known, ...otherEvents(dialect), "SomeFutureEvent"]) {
-      const expected = (kind: string, answers: string[], spelled: string): { blocks: boolean; note?: string } => {
+      const expected = (kind: string, answers: string[], spelled: string, run: Run, configEntry?: FailureConfigEntry): { blocks: boolean; note?: string } => {
         const cannot = `A hook cannot block ${spelled} in ${agent}`;
         if (has(unblockable, event)) return { blocks: false, note: `${cannot}.` };
+        if (run.httpStatus === undefined && configEntry?.backgroundAgents?.includes(dialect)) {
+          if (configEntry.skippedAgents?.includes(dialect)) {
+            return { blocks: false, note: 'Codex skips async command hooks configured with onFailure: "block".' };
+          }
+          const note = `A background command hook cannot block ${spelled} in ${agent}`;
+          return {
+            blocks: false,
+            note: dialect === "claude" && configEntry.config.asyncRewake && run.exitCode === 2
+              ? `${note}; exit code 2 still wakes Claude.`
+              : `${note}.`,
+          };
+        }
         const after = afterwards?.[event];
         if (after) {
           const acting = answers.find((answer) => after.answers.includes(answer));
@@ -190,32 +247,237 @@ test("bounded check: a tested hook blocks only where its agent documents it (eve
         if (has(endsTurn, event) && answers.includes("continue: false")) return { blocks: false, note: `A hook that returns continue: false cannot block ${spelled} in ${agent}.` };
         const blocking = answers.find((answer) => has(blockedBy[answer], event));
         if (!blocking) return { blocks: false, note: `${agent}'s documentation does not say that ${answers[0]} blocks ${spelled}.` };
+        if (dialect === "claude" && event === "WorktreeRemove" && run.httpStatus === undefined && run.exitCode !== null && run.exitCode !== 0) {
+          return { blocks: true, note: `Claude Code fails ${spelled} on a non-zero exit if the directory still exists.` };
+        }
         return { blocks: true, note: kind === "deny" && blocking === "unusable output" ? `${agent} blocks ${spelled} because it cannot use this answer.` : undefined };
       };
-      const check = (how: string, run: Run, kind: string, answers: string[]) => {
+      const check = (how: string, run: Run, kind: string, answers: string[], expectedFailPolicy?: "fail-open" | "fail-closed", configEntry?: FailureConfigEntry) => {
         for (const spelled of new Set([event, event === "SomeFutureEvent" ? event : snakeCase(event)])) {
           const verdict = parseHookVerdict({ dialect, event: spelled, ...run });
-          assert.deepEqual({ kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote }, { kind, ...expected(kind, answers, spelled) }, `${agent} ${spelled}: the hook ${how}`);
+          assert.deepEqual(
+            { kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote },
+            { kind, ...expected(kind, answers, spelled, run, configEntry) },
+            `${agent} ${spelled}: the hook ${how}`,
+          );
+          if (expectedFailPolicy) {
+            assert.equal(verdict.failPolicy, expectedFailPolicy, `${agent} ${spelled}: failPolicy when the hook ${how}`);
+          }
           checked += 1;
         }
       };
       const checkDenial = (how: string, json: object, answers: string[]) => {
-        // "For permission hooks", "a response that doesn't match the hook's schema blocks the action", so one without a
-        // permission does.
-        const unusable = dialect === "cursor" && has(blockedBy["permission: deny"], event) && !("permission" in json);
-        // Codex fails a hook whose answer the event does not take. SubagentStart takes continue: false and ignores it.
-        const unusableClosed = unusable || (dialect === "codex" && (event !== "SubagentStart" || answers[0] !== "continue: false"));
-        check(`${how}, set to fail open`, prints(json), "deny", unusable ? [...answers, "unusable output"] : answers);
-        check(`${how}, set to fail closed`, prints(json, { failClosed: true }), "deny", unusableClosed ? [...answers, "unusable output"] : answers);
+        for (const entry of failureConfigs) {
+          const { name, config } = entry;
+          if (dialect === "claude" && event === "WorktreeCreate") {
+            // Claude Code WorktreeCreate command hooks read stdout as a path, never as a JSON decision.
+            check(`${how} (${name})`, prints(json, config), "allow", [], undefined, entry);
+            continue;
+          }
+          const closed = configFailsClosed(entry, dialect);
+          // "For permission hooks", "a response that doesn't match the hook's schema blocks the action", so one without a
+          // permission does even when failClosed is false.
+          const unusable = dialect === "cursor" && has(blockedBy["permission: deny"], event) && !("permission" in json);
+          // Codex fails a hook whose answer the event does not take when onFailure is block; SubagentStart accepts continue: false.
+          const unusableClosed = unusable || (closed && dialect === "codex" && (event !== "SubagentStart" || answers[0] !== "continue: false"));
+          check(`${how} (${name})`, prints(json, config), "deny", unusableClosed ? [...answers, "unusable output"] : answers, undefined, entry);
+        }
       };
 
-      check("exits 0 in silence", ran({}), "allow", []);
+      for (const entry of failureConfigs) {
+        const { name, config } = entry;
+        const isBg = (entry.backgroundAgents ?? []).includes(dialect);
+        const closed = configFailsClosed(entry, dialect);
+        const emptyBlocks = (!isBg && dialect === "claude" && event === "WorktreeCreate")
+          || (dialect === "cursor" && closed && has(blockedBy["unusable output"], event));
+        const emptyKind = dialect === "claude" && event === "WorktreeCreate"
+          ? (isBg ? "fail-open" : "fail-closed")
+          : emptyBlocks ? "fail-closed" : "allow";
+        check(
+          `exits 0 in silence (${name})`,
+          ran(config),
+          emptyKind,
+          emptyBlocks ? ["unusable output"] : [],
+          undefined,
+          entry,
+        );
+        if (dialect === "claude" && event === "WorktreeCreate") {
+          check(
+            `exits 0 with ANSI reset only (${name})`,
+            ran({ stdout: "\x1b[0m\n", ...config }),
+            isBg ? "fail-open" : "fail-closed",
+            isBg ? [] : ["unusable output"],
+            isBg ? "fail-open" : "fail-closed",
+            entry,
+          );
+          check(`returns HTTP 200 {} (${name})`, prints({}, { httpStatus: 200, ...config }), "invalid-json", ["unusable output"], "fail-closed", entry);
+        }
+        const emptyObjBlocks = dialect === "cursor" && has(blockedBy["permission: deny"], event);
+        check(
+          `exits 0 with {} (${name})`,
+          prints({}, config),
+          emptyObjBlocks ? "invalid-json" : "allow",
+          emptyObjBlocks ? ["unusable output"] : [],
+          emptyObjBlocks ? "fail-closed" : undefined,
+          entry,
+        );
+      }
+      if (dialect === "grok" && has("Stop SubagentStop SubagentEnd", event)) {
+        for (const exitCode of [0, 1]) {
+          for (const entry of failureConfigs) {
+            const { name, config } = entry;
+            check(
+              `exits ${exitCode} with stop additionalContext (${name})`,
+              prints({ hookSpecificOutput: { additionalContext: "Run the tests first." } }, { exitCode, ...config }),
+              "inject",
+              ["additionalContext"],
+              undefined,
+              entry,
+            );
+            check(
+              `exits ${exitCode} with approve and stop additionalContext (${name})`,
+              prints({ decision: "approve", hookSpecificOutput: { additionalContext: "Run the tests first." } }, { exitCode, ...config }),
+              "inject",
+              ["additionalContext"],
+              undefined,
+              entry,
+            );
+            check(
+              `exits ${exitCode} with continue: false and stop additionalContext (${name})`,
+              prints({ continue: false, hookSpecificOutput: { additionalContext: "Run the tests first." } }, { exitCode, ...config }),
+              "deny",
+              ["continue: false", "additionalContext"],
+              undefined,
+              entry,
+            );
+          }
+        }
+      }
+      if (dialect === "claude" && has("Stop SubagentStop", event)) {
+        for (const exitCode of [0, 1]) {
+          for (const entry of failureConfigs) {
+            const { name, config } = entry;
+            check(
+              `exits ${exitCode} with named stop additionalContext (${name})`,
+              prints({ hookSpecificOutput: { hookEventName: event, additionalContext: "Run the tests first." } }, { exitCode, ...config }),
+              "inject",
+              ["additionalContext"],
+              undefined,
+              entry,
+            );
+            check(
+              `exits ${exitCode} with continue: false and named stop additionalContext (${name})`,
+              prints({ continue: false, hookSpecificOutput: { hookEventName: event, additionalContext: "Run the tests first." } }, { exitCode, ...config }),
+              "deny",
+              ["continue: false", "additionalContext"],
+              undefined,
+              entry,
+            );
+          }
+        }
+      }
+      if (dialect === "claude" && event === "PreToolUse") {
+        for (const entry of failureConfigs) {
+          const { name, config } = entry;
+          const closed = configFailsClosed(entry, dialect);
+          const policy = closed ? "fail-closed" : "fail-open";
+          check(
+            `prints nested allow without hookEventName (${name})`,
+            prints({ hookSpecificOutput: { permissionDecision: "allow" } }, config),
+            "invalid-json",
+            closed ? ["unusable output"] : [],
+            policy,
+            entry,
+          );
+          check(
+            `prints continue: false with nested allow without hookEventName (${name})`,
+            prints({ continue: false, hookSpecificOutput: { permissionDecision: "allow" } }, config),
+            "invalid-json",
+            closed ? ["unusable output"] : [],
+            policy,
+            entry,
+          );
+          check(
+            `prints continue: false with named nested allow (${name})`,
+            prints({ continue: false, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }, config),
+            "deny",
+            ["continue: false"],
+            undefined,
+            entry,
+          );
+        }
+      }
+      if (dialect === "codex" && event === "PreToolUse") {
+        for (const entry of failureConfigs) {
+          const { name, config } = entry;
+          const closed = configFailsClosed(entry, dialect);
+          const policy = closed ? "fail-closed" : "fail-open";
+          check(`prints decision: null (${name})`, prints({ decision: null }, config), "allow", [], policy, entry);
+          check(
+            `prints decision: block with nested permissionDecision: null (${name})`,
+            prints({ decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null } }, config),
+            "deny",
+            ["decision: block"],
+            policy,
+            entry,
+          );
+          for (const [label, body] of [
+            ["permissionDecision: ask", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Confirm" } }],
+            ["permissionDecision: allow without updatedInput", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }],
+            ["updatedInput without permissionDecision: allow", { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { command: "ls" } } }],
+            ["lone decision: approve", { decision: "approve" }],
+            ["decision: block with lone nested permissionDecisionReason", { decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecisionReason: "Only a reason" } }],
+          ] as const) {
+            check(`prints ${label} (${name})`, prints(body, config), "invalid-json", closed ? ["unusable output"] : [], policy, entry);
+          }
+        }
+      }
+      if (dialect === "codex" && has("Stop SubagentStop UserPromptSubmit", event)) {
+        for (const entry of failureConfigs) {
+          const { name, config } = entry;
+          const closed = configFailsClosed(entry, dialect);
+          const policy = closed ? "fail-closed" : "fail-open";
+          check(`prints decision: approve (${name})`, prints({ decision: "approve" }, config), "invalid-json", closed ? ["unusable output"] : [], policy, entry);
+        }
+      }
+      if (dialect === "codex" && event === "PermissionRequest") {
+        for (const entry of failureConfigs) {
+          const { name, config } = entry;
+          const closed = configFailsClosed(entry, dialect);
+          const policy = closed ? "fail-closed" : "fail-open";
+          check(
+            `prints named permissionDecision: allow (${name})`,
+            prints({ hookSpecificOutput: { hookEventName: "PermissionRequest", permissionDecision: "allow" } }, config),
+            "invalid-json",
+            closed ? ["unusable output"] : [],
+            policy,
+            entry,
+          );
+        }
+      }
       if (dialect !== "antigravity") {
         check("exits 2 with a reason", ran({ exitCode: 2, stderr: reason }), "deny", ["exit code 2"]);
         checkDenial("prints continue: false", { continue: false }, ["continue: false"]);
       }
       for (const [answer, json] of Object.entries(denials(dialect, event))) {
         checkDenial(`prints ${answer}`, json, [answer]);
+        for (const entry of failureConfigs) {
+          const { name, config } = entry;
+          const isBg = (entry.backgroundAgents ?? []).includes(dialect);
+          const closed = configFailsClosed(entry, dialect);
+          const honorsJson = dialect === "claude"
+            ? !(closed && has(blockedBy["a failed hook"], event)) && event !== "WorktreeCreate" && event !== "WorktreeRemove"
+            : dialect === "grok"
+              ? has("Stop SubagentStop SubagentEnd", event) || (has("PreToolUse UserPromptSubmit", event) && has(blockedBy[answer], event))
+              : false;
+          if (honorsJson) {
+            check(`exits 1 and prints ${answer} (${name})`, prints(json, { exitCode: 1, ...config }), "deny", [answer], undefined, entry);
+          } else {
+            const failsClosed = !isBg && (closed || has(defaultFailed["a failed hook"], event));
+            const policy = failsClosed ? "fail-closed" : "fail-open";
+            check(`exits 1 and prints ${answer} (${name})`, prints(json, { exitCode: 1, ...config }), policy, failsClosed ? ["a failed hook"] : [], policy, entry);
+          }
+        }
         if (dialect === "antigravity") continue;
         // Codex takes no decision beside continue: false but decision: block, and only where the event has a decision.
         checkDenial(`prints ${answer} and continue: false`, { ...json, continue: false }, dialect !== "codex" ? [answer, "continue: false"]
@@ -226,12 +488,26 @@ test("bounded check: a tested hook blocks only where its agent documents it (eve
       }
       for (const [answer, runs] of Object.entries(failures)) {
         for (const { how, run, kind } of runs) {
-          check(`${how}, set to fail closed`, { ...run, failClosed: true }, kind ?? "fail-closed", [answer]);
-          if (!has(blockedBy[answer], event)) check(`${how}, set to fail open`, run, kind ?? "fail-open", []);
+          const effectiveRun = dialect === "claude" && event === "WorktreeCreate" && answer === "unusable output"
+            ? { ...run, httpStatus: 200 }
+            : run;
+          for (const entry of failureConfigs) {
+            const { name, config } = entry;
+            const isHttp = effectiveRun.httpStatus !== undefined;
+            const isBg = !isHttp && (entry.backgroundAgents ?? []).includes(dialect);
+            const failsClosed = !isBg && (configFailsClosed(entry, dialect, isHttp) || has(defaultFailed[answer], event));
+            const policy = failsClosed ? "fail-closed" : "fail-open";
+            check(`${how} (${name})`, { ...effectiveRun, ...config }, kind ?? policy, failsClosed ? [answer] : [], policy, entry);
+          }
         }
       }
       if (dialect === "antigravity") {
-        check("exits 2, set to fail closed", ran({ exitCode: 2, stderr: reason, failClosed: true }), "fail-closed", ["a failed hook"]);
+        for (const entry of failureConfigs) {
+          const { name, config } = entry;
+          const failsClosed = configFailsClosed(entry, dialect);
+          const policy = failsClosed ? "fail-closed" : "fail-open";
+          check(`exits 2 (${name})`, ran({ exitCode: 2, stderr: reason, ...config }), policy, failsClosed ? ["a failed hook"] : [], policy, entry);
+        }
       }
     }
   }
@@ -247,7 +523,8 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     hookSpecificOutput: { ...(hookEventName !== undefined ? { hookEventName } : {}), decision: { behavior: "deny", message: reason, ...extra } },
   });
   const exit2 = { exitCode: 2, stderr: reason };
-  const closed = { failClosed: true };
+  const onFailureBlock = { onFailure: "block" as const };
+  const ignoredFailClosed = { failClosed: true };
   const feedback = { hookSpecificOutput: { additionalContext: "Run the tests first." } };
   const refused = (event: string) => `Codex's documentation does not say that a denial sent with an unsupported decision blocks ${event}.`;
   const codexPermUnsupported = "Codex's documentation does not say that a denial sent with continue: false, stopReason, suppressOutput, updatedInput, updatedPermissions or interrupt blocks PermissionRequest.";
@@ -271,8 +548,9 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     // hookSpecificOutput "requires a hookEventName field set to the event name", or PreToolUse on PreSkillShellCommand.
     ["claude", "PreToolUse", prints(deny()), "Claude Code's documentation does not say that permissionDecision: deny without a matching hookEventName blocks PreToolUse."],
     ["claude", "PreSkillShellCommand", prints(deny("PreToolUse"))],
-    // onFailure: block covers output that "fails schema validation".
-    ["claude", "PreToolUse", prints(deny(), closed), "Claude Code blocks PreToolUse because it cannot use this answer."],
+    // onFailure: block covers output that "fails schema validation", while failClosed is ignored in Claude Code.
+    ["claude", "PreToolUse", prints(deny(), onFailureBlock), "Claude Code blocks PreToolUse because it cannot use this answer."],
+    ["claude", "PreToolUse", prints(deny(), ignoredFailClosed), "Claude Code's documentation does not say that permissionDecision: deny without a matching hookEventName blocks PreToolUse."],
     // Grok Build: "a valid decision JSON on stdout wins over the exit code", and continue: false overrides any blocks.
     ["grok", "Stop", prints({ decision: "approve" }, exit2), "Grok Build terminal's documentation does not say that exit code 2 with JSON on stdout blocks Stop."],
     ["grok", "Stop", prints(goes, exit2), "A hook that returns continue: false cannot block Stop in Grok Build terminal."],
@@ -302,13 +580,15 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["codex", "UserPromptSubmit", prints({ decision: "block", reason, permission: "allow" }), refused("UserPromptSubmit")],
     ["codex", "Stop", prints({ decision: "approve", ...goes }), refused("Stop")],
     ["codex", "SessionStart", prints({ decision: null, ...goes })],
-    // A failed hook blocks when it is set to onFailure: block, and so does an answer that fails the hook.
-    ["codex", "SessionStart", prints({ decision: "block", ...goes }, closed), "Codex blocks SessionStart because it cannot use this answer."],
-    ["codex", "PermissionRequest", ran({ exitCode: 2, ...closed }), "Codex blocks PermissionRequest because it cannot use this answer."],
+    // A failed hook blocks when it is set to onFailure: block, while failClosed is ignored in Codex.
+    ["codex", "SessionStart", prints({ decision: "block", ...goes }, onFailureBlock), "Codex blocks SessionStart because it cannot use this answer."],
+    ["codex", "SessionStart", prints({ decision: "block", ...goes }, ignoredFailClosed), refused("SessionStart")],
+    ["codex", "PermissionRequest", ran({ exitCode: 2, ...onFailureBlock }), "Codex blocks PermissionRequest because it cannot use this answer."],
+    ["codex", "PermissionRequest", ran({ exitCode: 2, ...ignoredFailClosed }), "Codex's documentation does not say that exit code 2 without a reason on stderr blocks PermissionRequest."],
     // Codex "replaces the tool result" with the hook's feedback, unless the answer has a field this event does not support.
     ["codex", "PostToolUse", prints({ decision: "block", reason, suppressOutput: true }), "A hook cannot block PostToolUse in Codex, because the tool already ran. It can still withhold the tool's result from the model, but Codex's documentation does not say that a denial sent with suppressOutput or updatedMCPToolOutput does."],
-    ["codex", "PostToolUse", ran({ exitCode: 2, ...closed }), "A hook cannot block PostToolUse in Codex, because the tool already ran. It can still withhold the tool's result from the model, as Codex does here because it cannot use this answer."],
-    ["codex", "PostCompact", ran({ ...exit2, ...closed }), "A hook cannot block PostCompact in Codex, because the chat is already compacted. It can still make Codex stop there, as Codex does here because it cannot use this answer."],
+    ["codex", "PostToolUse", ran({ exitCode: 2, ...onFailureBlock }), "A hook cannot block PostToolUse in Codex, because the tool already ran. It can still withhold the tool's result from the model, as Codex does here because it cannot use this answer."],
+    ["codex", "PostCompact", ran({ ...exit2, ...onFailureBlock }), "A hook cannot block PostCompact in Codex, because the chat is already compacted. It can still make Codex stop there, as Codex does here because it cannot use this answer."],
     // Copilot: "exit 2 always denies", and an agentStop block needs a nonempty reason.
     ["copilot", "preToolUse", prints({ permissionDecision: "allow" }, exit2)],
     ["copilot", "agentStop", prints({ decision: "block" }), "GitHub Copilot CLI's documentation does not say that decision: block without a reason blocks agentStop."],
@@ -319,7 +599,8 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["claude", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), ...goes })],
     ["claude", "PermissionRequest", prints(permDeny()), "Claude Code's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
     ["claude", "PermissionRequest", prints(permDeny("PreToolUse")), "Claude Code's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
-    ["claude", "PermissionRequest", prints(permDeny(), closed), "Claude Code blocks PermissionRequest because it cannot use this answer."],
+    ["claude", "PermissionRequest", prints(permDeny(), onFailureBlock), "Claude Code blocks PermissionRequest because it cannot use this answer."],
+    ["claude", "PermissionRequest", prints(permDeny(), ignoredFailClosed), "Claude Code's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
     ["claude", "PreToolUse", prints(permDeny("PreToolUse")), "Claude Code's documentation does not say that decision.behavior: deny blocks PreToolUse."],
     ["claude", "PermissionRequest", prints({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "DENY" } } }), "Claude Code's documentation does not say that this decision blocks PermissionRequest."],
     ["codex", "PermissionRequest", prints(permDeny("PermissionRequest"))],
@@ -327,9 +608,11 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: false, updatedInput: null, updatedPermissions: null }))],
     ["codex", "permission_request", prints(permDeny("PermissionRequest"))],
     ["codex", "PermissionRequest", prints(permDeny()), "Codex's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
-    ["codex", "PermissionRequest", prints(permDeny(), closed), "Codex blocks PermissionRequest because it cannot use this answer."],
+    ["codex", "PermissionRequest", prints(permDeny(), onFailureBlock), "Codex blocks PermissionRequest because it cannot use this answer."],
+    ["codex", "PermissionRequest", prints(permDeny(), ignoredFailClosed), "Codex's documentation does not say that decision.behavior: deny without a matching hookEventName blocks PermissionRequest."],
     ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true })), codexPermUnsupported],
-    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true }), closed), "Codex blocks PermissionRequest because it cannot use this answer."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true }), onFailureBlock), "Codex blocks PermissionRequest because it cannot use this answer."],
+    ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { interrupt: true }), ignoredFailClosed), codexPermUnsupported],
     ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { updatedInput: { command: "ls" } })), codexPermUnsupported],
     ["codex", "PermissionRequest", prints(permDeny("PermissionRequest", { updatedPermissions: [] })), codexPermUnsupported],
     ["codex", "PermissionRequest", prints({ ...permDeny("PermissionRequest"), stopReason: "Frozen" }), codexPermUnsupported],
@@ -345,12 +628,280 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["copilot", "permissionRequest", prints({ behavior: "allow" }, exit2)],
     ["copilot", "preToolUse", prints({ behavior: "deny", message: reason }), "GitHub Copilot CLI's documentation does not say that behavior: deny blocks preToolUse."],
     ["copilot", "permissionRequest", prints({ behavior: "DENY" }), "GitHub Copilot CLI's documentation does not say that this decision blocks permissionRequest."],
+    // On exit codes other than 0 or 2, Claude Code still lets valid JSON fields decide (unless the event is
+    // WorktreeCreate/WorktreeRemove or onFailure is block on an event where failures can block), and Grok Build honors
+    // a PreToolUse deny, UserPromptSubmit block or Stop decision on stdout.
+    ["claude", "PreToolUse", prints(deny("PreToolUse"), { exitCode: 1 })],
+    ["claude", "PreToolUse", prints({ decision: "block", reason }, { exitCode: 1 })],
+    ["claude", "UserPromptSubmit", prints({ decision: "block", reason }, { exitCode: 1 })],
+    ["claude", "PermissionRequest", prints(permDeny("PermissionRequest"), { exitCode: 1 })],
+    ["claude", "Stop", prints({ decision: "block", reason }, { exitCode: 1, ...onFailureBlock })],
+    ["claude", "SubagentStop", prints({ decision: "block", reason }, { exitCode: 1, ...onFailureBlock })],
+    ["claude", "TaskCompleted", prints({ decision: "block", reason }, { exitCode: 1, ...onFailureBlock })],
+    ["claude", "TeammateIdle", prints({ decision: "block", reason }, { exitCode: 1, ...onFailureBlock })],
+    ["grok", "PreToolUse", prints({ decision: "deny", reason }, { exitCode: 1 })],
+    ["grok", "PreToolUse", prints({ decision: "deny", reason, updatedInput: { command: "ls" } }, { exitCode: 1 })],
+    ["grok", "PreToolUse", prints(deny("PreToolUse"), { exitCode: 1 })],
+    ["grok", "UserPromptSubmit", prints({ decision: "block", reason }, { exitCode: 1 })],
+    ["grok", "Stop", prints({ decision: "block", reason }, { exitCode: 1 })],
+    ["grok", "SubagentStop", prints({ decision: "block", reason }, { exitCode: 1 })],
+    ["grok", "SubagentEnd", prints({ decision: "block", reason }, { exitCode: 1 })],
+    ["grok", "Stop", prints(goes, { exitCode: 1 }), "A hook that returns continue: false cannot block Stop in Grok Build terminal."],
+    ["grok", "SubagentEnd", prints({ ...feedback, ...goes }, { exitCode: 1 }), "A hook that returns continue: false cannot block SubagentEnd in Grok Build terminal."],
   ];
   for (const [dialect, event, run, note] of rows) {
     const { kind, blocksAction, blockNote } = parseHookVerdict({ dialect, event, ...run });
     const blocks = !note || / blocks \w+ because it cannot use this answer\.$/.test(note);
     assert.deepEqual({ kind, blocksAction, blockNote }, { kind: "deny", blocksAction: blocks, blockNote: note }, `${dialect} ${event} exits ${run.exitCode} and prints ${run.stdout}`);
   }
+  // Grok Build stop additionalContext keeps the agent working on exit 0 and exit 1 while preserving injectedContext.
+  for (const exitCode of [0, 1]) {
+    const stopFb = parseHookVerdict({ dialect: "grok", event: "Stop", ...prints(feedback, { exitCode }) });
+    assert.deepEqual(
+      { kind: stopFb.kind, blocksAction: stopFb.blocksAction, injectedContext: stopFb.injectedContext, blockNote: stopFb.blockNote },
+      { kind: "inject", blocksAction: true, injectedContext: "Run the tests first.", blockNote: undefined },
+      `grok Stop feedback exit ${exitCode}`,
+    );
+    const subApproveFb = parseHookVerdict({ dialect: "grok", event: "SubagentStop", ...prints({ decision: "approve", ...feedback }, { exitCode }) });
+    assert.deepEqual(
+      { kind: subApproveFb.kind, blocksAction: subApproveFb.blocksAction, injectedContext: subApproveFb.injectedContext, blockNote: subApproveFb.blockNote },
+      { kind: "inject", blocksAction: true, injectedContext: "Run the tests first.", blockNote: undefined },
+      `grok SubagentStop approve+feedback exit ${exitCode}`,
+    );
+  }
+  // Claude Code exit 1 with valid allow JSON decides from JSON when fail-open, counts as a failure with onFailure: block
+  // on events where failures block, and always fails on WorktreeCreate and WorktreeRemove (with removal qualified).
+  const claudeExit1Allow = parseHookVerdict({
+    dialect: "claude",
+    event: "PreToolUse",
+    ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }, { exitCode: 1 }),
+  });
+  assert.deepEqual({ kind: claudeExit1Allow.kind, blocksAction: claudeExit1Allow.blocksAction }, { kind: "allow", blocksAction: false });
+  const claudeExit1ClosedAllow = parseHookVerdict({
+    dialect: "claude",
+    event: "PreToolUse",
+    ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }, { exitCode: 1, ...onFailureBlock }),
+  });
+  assert.deepEqual({ kind: claudeExit1ClosedAllow.kind, blocksAction: claudeExit1ClosedAllow.blocksAction }, { kind: "fail-closed", blocksAction: true });
+  const claudeExit1ClosedDeny = parseHookVerdict({
+    dialect: "claude",
+    event: "PreToolUse",
+    ...prints(deny("PreToolUse"), { exitCode: 1, ...onFailureBlock }),
+  });
+  assert.deepEqual({ kind: claudeExit1ClosedDeny.kind, blocksAction: claudeExit1ClosedDeny.blocksAction }, { kind: "fail-closed", blocksAction: true });
+  const claudeStopBareCrash = parseHookVerdict({
+    dialect: "claude",
+    event: "Stop",
+    ...ran({ exitCode: 1, stderr: "crash", ...onFailureBlock }),
+  });
+  assert.deepEqual(
+    { kind: claudeStopBareCrash.kind, blocksAction: claudeStopBareCrash.blocksAction, blockNote: claudeStopBareCrash.blockNote },
+    { kind: "fail-closed", blocksAction: false, blockNote: "Claude Code's documentation does not say that a failed hook blocks Stop." },
+  );
+  const claudeWtCreateExit1 = parseHookVerdict({
+    dialect: "claude",
+    event: "WorktreeCreate",
+    ...prints({ hookSpecificOutput: { hookEventName: "WorktreeCreate", worktreePath: "/tmp/wt" } }, { exitCode: 1 }),
+  });
+  assert.deepEqual({ kind: claudeWtCreateExit1.kind, blocksAction: claudeWtCreateExit1.blocksAction }, { kind: "fail-closed", blocksAction: true });
+  const claudeWtRemoveExit1 = parseHookVerdict({
+    dialect: "claude",
+    event: "WorktreeRemove",
+    ...prints({ decision: "allow" }, { exitCode: 1 }),
+  });
+  assert.deepEqual(
+    { kind: claudeWtRemoveExit1.kind, blocksAction: claudeWtRemoveExit1.blocksAction, blockNote: claudeWtRemoveExit1.blockNote },
+    { kind: "fail-closed", blocksAction: true, blockNote: "Claude Code fails WorktreeRemove on a non-zero exit if the directory still exists." },
+  );
+
+  // Claude Code Stop and SubagentStop named additionalContext keeps Claude working on exit 0 and exit 1 while
+  // preserving injectedContext and continue: false precedence; unnamed hookSpecificOutput fails schema validation.
+  for (const event of ["Stop", "SubagentStop"] as const) {
+    for (const exitCode of [0, 1]) {
+      for (const extra of [{}, onFailureBlock]) {
+        const fb = parseHookVerdict({
+          dialect: "claude",
+          event,
+          ...prints({ hookSpecificOutput: { hookEventName: event, additionalContext: "Run the tests first." } }, { exitCode, ...extra }),
+        });
+        assert.deepEqual(
+          { kind: fb.kind, blocksAction: fb.blocksAction, injectedContext: fb.injectedContext, blockNote: fb.blockNote },
+          { kind: "inject", blocksAction: true, injectedContext: "Run the tests first.", blockNote: undefined },
+          `claude ${event} feedback exit ${exitCode} ${JSON.stringify(extra)}`,
+        );
+        const override = parseHookVerdict({
+          dialect: "claude",
+          event,
+          ...prints({ continue: false, hookSpecificOutput: { hookEventName: event, additionalContext: "Run the tests first." } }, { exitCode, ...extra }),
+        });
+        assert.deepEqual(
+          { kind: override.kind, blocksAction: override.blocksAction, blockNote: override.blockNote },
+          { kind: "deny", blocksAction: false, blockNote: `A hook that returns continue: false cannot block ${event} in Claude Code.` },
+          `claude ${event} continue:false override exit ${exitCode}`,
+        );
+      }
+    }
+    const unnamed = parseHookVerdict({ dialect: "claude", event, ...prints({ hookSpecificOutput: { additionalContext: "Run the tests first." } }) });
+    assert.deepEqual({ kind: unnamed.kind, blocksAction: unnamed.blocksAction }, { kind: "invalid-json", blocksAction: false }, `claude ${event} unnamed additionalContext`);
+  }
+  // Claude Code and Codex reject malformed non-denial responses under the hook's failure policy while honoring valid rewrites.
+  for (const [label, dialect, event, payload] of [
+    ["claude allow missing hookEventName", "claude", "PreToolUse", { hookSpecificOutput: { permissionDecision: "allow" } }],
+    ["claude allow wrong hookEventName", "claude", "PreToolUse", { hookSpecificOutput: { hookEventName: "PostToolUse", permissionDecision: "allow" } }],
+    ["claude continue:false with nested allow missing hookEventName", "claude", "PreToolUse", { continue: false, hookSpecificOutput: { permissionDecision: "allow" } }],
+    ["claude continue:false with unrecognized decision", "claude", "PreToolUse", { continue: false, decision: "bogus" }],
+    ["claude ask missing hookEventName", "claude", "PreToolUse", { hookSpecificOutput: { permissionDecision: "ask" } }],
+    ["codex ask", "codex", "PreToolUse", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Confirm" } }],
+    ["codex allow without updatedInput", "codex", "PreToolUse", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }],
+    ["codex updatedInput without allow", "codex", "PreToolUse", { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { command: "ls" } } }],
+    ["codex lone decision approve", "codex", "PreToolUse", { decision: "approve" }],
+    ["codex PreToolUse block with lone nested permissionDecisionReason", "codex", "PreToolUse", { decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecisionReason: "Only a reason" } }],
+    ["codex PreToolUse block with lone nested updatedInput", "codex", "PreToolUse", { decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { command: "ls" } } }],
+    ["codex PreToolUse rewrite with non-callable decision.toString", "codex", "PreToolUse", { decision: { toString: null }, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } } }],
+    ["codex Stop decision approve", "codex", "Stop", { decision: "approve" }],
+    ["codex SubagentStop decision approve", "codex", "SubagentStop", { decision: "approve" }],
+    ["codex UserPromptSubmit decision approve", "codex", "UserPromptSubmit", { decision: "approve" }],
+    ["codex PermissionRequest permissionDecision allow", "codex", "PermissionRequest", { hookSpecificOutput: { hookEventName: "PermissionRequest", permissionDecision: "allow" } }],
+    ["codex rewrite missing hookEventName", "codex", "PreToolUse", { hookSpecificOutput: { permissionDecision: "allow", updatedInput: { command: "ls" } } }],
+  ] as const) {
+    const openV = parseHookVerdict({ dialect, event, ...prints(payload) });
+    assert.deepEqual({ kind: openV.kind, blocksAction: openV.blocksAction }, { kind: "invalid-json", blocksAction: false }, `${label} default`);
+    const closedV = parseHookVerdict({ dialect, event, ...prints(payload, onFailureBlock) });
+    assert.deepEqual({ kind: closedV.kind, failPolicy: closedV.failPolicy, blocksAction: closedV.blocksAction }, { kind: "invalid-json", failPolicy: "fail-closed", blocksAction: true }, `${label} onFailure: block`);
+  }
+  // With the required hookEventName, continue: false beside nested allow still does not block Claude Code PreToolUse.
+  const claudeContinueNamedAllow = parseHookVerdict({
+    dialect: "claude",
+    event: "PreToolUse",
+    ...prints({ continue: false, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }, onFailureBlock),
+  });
+  assert.deepEqual(
+    { kind: claudeContinueNamedAllow.kind, blocksAction: claudeContinueNamedAllow.blocksAction, blockNote: claudeContinueNamedAllow.blockNote },
+    { kind: "deny", blocksAction: false, blockNote: "Claude Code's documentation does not say that continue: false blocks PreToolUse." },
+  );
+  // Codex optional null decision and nested permissionDecision: null allow top-level decision: block; nested PreToolUse
+  // rewrite wins over top-level decision: approve; non-callable decision.toString beside a nested denial does not throw.
+  for (const extra of [{}, onFailureBlock]) {
+    const codexNullDecision = parseHookVerdict({ dialect: "codex", event: "PreToolUse", ...prints({ decision: null }, extra) });
+    assert.deepEqual({ kind: codexNullDecision.kind, blocksAction: codexNullDecision.blocksAction }, { kind: "allow", blocksAction: false }, `codex PreToolUse decision:null ${JSON.stringify(extra)}`);
+    const codexNullNestedBlock = parseHookVerdict({
+      dialect: "codex",
+      event: "PreToolUse",
+      ...prints({ decision: "block", reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: null } }, extra),
+    });
+    assert.deepEqual(
+      { kind: codexNullNestedBlock.kind, blocksAction: codexNullNestedBlock.blocksAction, blockNote: codexNullNestedBlock.blockNote },
+      { kind: "deny", blocksAction: true, blockNote: undefined },
+      `codex PreToolUse decision:block with nested permissionDecision:null ${JSON.stringify(extra)}`,
+    );
+    const codexNestedPrecedence = parseHookVerdict({
+      dialect: "codex",
+      event: "PreToolUse",
+      ...prints({ decision: "approve", hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } } }, extra),
+    });
+    assert.deepEqual(
+      { kind: codexNestedPrecedence.kind, blocksAction: codexNestedPrecedence.blocksAction, updatedInput: codexNestedPrecedence.updatedInput },
+      { kind: "rewrite", blocksAction: false, updatedInput: { command: "ls" } },
+      `codex PreToolUse nested precedence ${JSON.stringify(extra)}`,
+    );
+  }
+  const codexBadObjDenyOpen = parseHookVerdict({
+    dialect: "codex",
+    event: "PreToolUse",
+    ...prints({ decision: { toString: null }, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }),
+  });
+  assert.deepEqual(
+    { kind: codexBadObjDenyOpen.kind, blocksAction: codexBadObjDenyOpen.blocksAction, blockNote: codexBadObjDenyOpen.blockNote },
+    { kind: "deny", blocksAction: false, blockNote: refused("PreToolUse") },
+  );
+  const codexBadObjDenyClosed = parseHookVerdict({
+    dialect: "codex",
+    event: "PreToolUse",
+    ...prints({ decision: { toString: null }, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }, onFailureBlock),
+  });
+  assert.deepEqual(
+    { kind: codexBadObjDenyClosed.kind, blocksAction: codexBadObjDenyClosed.blocksAction, blockNote: codexBadObjDenyClosed.blockNote },
+    { kind: "deny", blocksAction: true, blockNote: "Codex blocks PreToolUse because it cannot use this answer." },
+  );
+  // Background command hooks never promise failure blocking in Claude Code (async/asyncRewake) or Codex (async), while
+  // synchronous controls block on failure.
+  for (const bg of [{ async: true }, { asyncRewake: true }] as const) {
+    const claudeBg = parseHookVerdict({ dialect: "claude", event: "PreToolUse", ...ran({ exitCode: 1, stderr: "boom", ...onFailureBlock, ...bg }) });
+    assert.deepEqual(
+      { kind: claudeBg.kind, failPolicy: claudeBg.failPolicy, blocksAction: claudeBg.blocksAction, blockNote: claudeBg.blockNote },
+      { kind: "fail-open", failPolicy: "fail-open", blocksAction: false, blockNote: "A background command hook cannot block PreToolUse in Claude Code." },
+      `claude ${JSON.stringify(bg)}`,
+    );
+  }
+  const claudeSync = parseHookVerdict({ dialect: "claude", event: "PreToolUse", ...ran({ exitCode: 1, stderr: "boom", ...onFailureBlock }) });
+  assert.deepEqual({ kind: claudeSync.kind, blocksAction: claudeSync.blocksAction }, { kind: "fail-closed", blocksAction: true });
+  const codexBg = parseHookVerdict({ dialect: "codex", event: "PreToolUse", ...ran({ exitCode: 1, stderr: "boom", ...onFailureBlock, async: true }) });
+  assert.deepEqual(
+    { kind: codexBg.kind, failPolicy: codexBg.failPolicy, blocksAction: codexBg.blocksAction, blockNote: codexBg.blockNote },
+    { kind: "fail-open", failPolicy: "fail-open", blocksAction: false, blockNote: 'Codex skips async command hooks configured with onFailure: "block".' },
+  );
+  const codexSync = parseHookVerdict({ dialect: "codex", event: "PreToolUse", ...ran({ exitCode: 1, stderr: "boom", ...onFailureBlock }) });
+  assert.deepEqual({ kind: codexSync.kind, blocksAction: codexSync.blocksAction }, { kind: "fail-closed", blocksAction: true });
+  for (const dialect of ["claude", "codex"] as const) {
+    const validRewrite = parseHookVerdict({
+      dialect,
+      event: "PreToolUse",
+      ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } } }, onFailureBlock),
+    });
+    assert.deepEqual(
+      { kind: validRewrite.kind, blocksAction: validRewrite.blocksAction, updatedInput: validRewrite.updatedInput },
+      { kind: "rewrite", blocksAction: false, updatedInput: { command: "ls" } },
+      `${dialect} valid PreToolUse rewrite`,
+    );
+  }
+  const claudePreSkillAllow = parseHookVerdict({
+    dialect: "claude",
+    event: "PreSkillShellCommand",
+    ...prints({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }, onFailureBlock),
+  });
+  assert.deepEqual({ kind: claudePreSkillAllow.kind, blocksAction: claudePreSkillAllow.blocksAction }, { kind: "allow", blocksAction: false });
+
+  // Grok Build terminal exit 1 drops non-deny rewrites, honors Stop approve JSON, and fails on PreToolUse allow when failClosed.
+  const grokExit1Rewrite = parseHookVerdict({
+    dialect: "grok",
+    event: "PreToolUse",
+    ...prints({ decision: "allow", updatedInput: { command: "ls" } }, { exitCode: 1 }),
+  });
+  assert.deepEqual({ kind: grokExit1Rewrite.kind, blocksAction: grokExit1Rewrite.blocksAction, updatedInput: grokExit1Rewrite.updatedInput }, { kind: "fail-open", blocksAction: false, updatedInput: undefined });
+  const grokExit1ClosedAllow = parseHookVerdict({
+    dialect: "grok",
+    event: "PreToolUse",
+    ...prints({ decision: "allow" }, { exitCode: 1, failClosed: true }),
+  });
+  assert.deepEqual({ kind: grokExit1ClosedAllow.kind, blocksAction: grokExit1ClosedAllow.blocksAction }, { kind: "fail-closed", blocksAction: true });
+  const grokExit1DenyDropsRewrite = parseHookVerdict({
+    dialect: "grok",
+    event: "PreToolUse",
+    ...prints({ decision: "deny", reason, updatedInput: { command: "ls" } }, { exitCode: 1 }),
+  });
+  assert.deepEqual({ kind: grokExit1DenyDropsRewrite.kind, blocksAction: grokExit1DenyDropsRewrite.blocksAction, updatedInput: grokExit1DenyDropsRewrite.updatedInput }, { kind: "deny", blocksAction: true, updatedInput: undefined });
+  const grokExit1StopApprove = parseHookVerdict({
+    dialect: "grok",
+    event: "Stop",
+    ...prints({ decision: "approve" }, { exitCode: 1 }),
+  });
+  assert.deepEqual({ kind: grokExit1StopApprove.kind, blocksAction: grokExit1StopApprove.blocksAction }, { kind: "allow", blocksAction: false });
+  // Codex does not honor JSON on exit 1.
+  const codexExit1Deny = parseHookVerdict({
+    dialect: "codex",
+    event: "PreToolUse",
+    ...prints({ decision: "block", reason }, { exitCode: 1 }),
+  });
+  assert.deepEqual({ kind: codexExit1Deny.kind, blocksAction: codexExit1Deny.blocksAction }, { kind: "fail-open", blocksAction: false });
+
+  // Copilot preToolUse non-zero exit other than 2 fails closed even when stdout prints permissionDecision: allow.
+  const copilotErr = parseHookVerdict({
+    dialect: "copilot",
+    event: "preToolUse",
+    ...prints({ permissionDecision: "allow" }, { exitCode: 1, stderr: "boom" }),
+  });
+  assert.deepEqual({ kind: copilotErr.kind, blocksAction: copilotErr.blocksAction, blockNote: copilotErr.blockNote }, { kind: "fail-closed", blocksAction: true, blockNote: undefined });
+
   // "Plain-text stdout from a command hook isn't a failure" in Claude Code, and Codex wants JSON only from a stop hook.
   const chatty: [HookDialect, string, Partial<Run>, string?][] = [
     ["claude", "PreToolUse", {}, "Claude Code's documentation does not say that plain text on stdout blocks PreToolUse."],
@@ -359,9 +910,133 @@ test("an answer blocks only in the form its agent accepts, and with whatever els
     ["codex", "Stop", {}],
   ];
   for (const [dialect, event, how, note] of chatty) {
-    const { blocksAction, blockNote } = parseHookVerdict({ dialect, event, ...ran({ stdout: "Checked 3 files.", ...closed, ...how }) });
+    const { blocksAction, blockNote } = parseHookVerdict({ dialect, event, ...ran({ stdout: "Checked 3 files.", ...onFailureBlock, ...how }) });
     assert.deepEqual({ blocksAction, blockNote }, { blocksAction: !note, blockNote: note }, `${dialect} ${event} prints plain text`);
   }
+  // Claude Code WorktreeCreate command hooks read the last non-empty ANSI-stripped stdout line as the worktree path;
+  // empty or ANSI-only stdout and HTTP 200 without worktreePath fail closed, while a path or HTTP worktreePath allows.
+  const wtPlain = parseHookVerdict({ dialect: "claude", event: "WorktreeCreate", ...ran({ stdout: "/tmp/worktree-1\n" }) });
+  assert.deepEqual(
+    { kind: wtPlain.kind, blocksAction: wtPlain.blocksAction, reason: wtPlain.reason, blockNote: wtPlain.blockNote },
+    { kind: "allow", blocksAction: false, reason: "WorktreeCreate returned path /tmp/worktree-1.", blockNote: undefined },
+  );
+  const wtBannerAnsi = parseHookVerdict({ dialect: "claude", event: "WorktreeCreate", ...ran({ stdout: "\x1b[32mbanner\x1b[0m\n\x1b[36m/tmp/worktree-2\x1b[0m\n" }) });
+  assert.deepEqual(
+    { kind: wtBannerAnsi.kind, blocksAction: wtBannerAnsi.blocksAction, reason: wtBannerAnsi.reason },
+    { kind: "allow", blocksAction: false, reason: "WorktreeCreate returned path /tmp/worktree-2." },
+  );
+  const wtAnsiOnly = parseHookVerdict({ dialect: "claude", event: "WorktreeCreate", ...ran({ stdout: "\x1b[0m\n" }) });
+  assert.deepEqual({ kind: wtAnsiOnly.kind, blocksAction: wtAnsiOnly.blocksAction, blockNote: wtAnsiOnly.blockNote }, { kind: "fail-closed", blocksAction: true, blockNote: undefined });
+  const wtEmpty = parseHookVerdict({ dialect: "claude", event: "WorktreeCreate", ...ran({ stdout: "  \n" }) });
+  assert.deepEqual({ kind: wtEmpty.kind, blocksAction: wtEmpty.blocksAction, blockNote: wtEmpty.blockNote }, { kind: "fail-closed", blocksAction: true, blockNote: undefined });
+  const wtHttpEmpty = parseHookVerdict({ dialect: "claude", event: "WorktreeCreate", ...ran({ stdout: "", httpStatus: 200 }) });
+  assert.deepEqual({ kind: wtHttpEmpty.kind, blocksAction: wtHttpEmpty.blocksAction, blockNote: wtHttpEmpty.blockNote }, { kind: "fail-closed", blocksAction: true, blockNote: undefined });
+  for (const badBody of [
+    {},
+    { hookSpecificOutput: { hookEventName: "WorktreeCreate" } },
+    { hookSpecificOutput: { hookEventName: "WorktreeCreate", worktreePath: "  " } },
+    { hookSpecificOutput: { hookEventName: "PreToolUse", worktreePath: "/tmp/wt" } },
+  ]) {
+    const v = parseHookVerdict({ dialect: "claude", event: "WorktreeCreate", ...prints(badBody, { httpStatus: 200 }) });
+    assert.deepEqual({ kind: v.kind, failPolicy: v.failPolicy, blocksAction: v.blocksAction, blockNote: v.blockNote }, { kind: "invalid-json", failPolicy: "fail-closed", blocksAction: true, blockNote: undefined }, JSON.stringify(badBody));
+  }
+  const wtHttpOk = parseHookVerdict({
+    dialect: "claude",
+    event: "WorktreeCreate",
+    ...prints({ hookSpecificOutput: { hookEventName: "WorktreeCreate", worktreePath: "/tmp/wt" } }, { httpStatus: 200 }),
+  });
+  assert.deepEqual({ kind: wtHttpOk.kind, blocksAction: wtHttpOk.blocksAction, blockNote: wtHttpOk.blockNote }, { kind: "allow", blocksAction: false, blockNote: undefined });
+
+  // Grok Build desktop permission hooks block on any response missing a valid permission field, even with failClosed unset,
+  // while leaving recognized denials as deny and non-permission events unaffected.
+  for (const event of ["preToolUse", "beforeShellExecution", "beforeMCPExecution", "beforeReadFile", "beforeTabFileRead", "subagentStart"]) {
+    for (const badPerm of [
+      {},
+      { decision: "allow" },
+      { decision: "ask" },
+      { user_message: "Looks fine" },
+      { updated_input: { command: "ls" } },
+      { additional_context: "Extra note" },
+      { permission: "ALLOW" },
+    ]) {
+      const v = parseHookVerdict({ dialect: "cursor", event, ...prints(badPerm) });
+      assert.deepEqual(
+        { kind: v.kind, failPolicy: v.failPolicy, blocksAction: v.blocksAction, blockNote: v.blockNote },
+        { kind: "invalid-json", failPolicy: "fail-closed", blocksAction: true, blockNote: undefined },
+        `cursor ${event} ${JSON.stringify(badPerm)}`,
+      );
+    }
+    const okAllow = parseHookVerdict({ dialect: "cursor", event, ...prints({ permission: "allow" }) });
+    assert.deepEqual({ kind: okAllow.kind, blocksAction: okAllow.blocksAction }, { kind: "allow", blocksAction: false }, `cursor ${event} allow`);
+    const okRewrite = parseHookVerdict({ dialect: "cursor", event, ...prints({ permission: "allow", updated_input: { command: "ls" } }) });
+    assert.deepEqual({ kind: okRewrite.kind, blocksAction: okRewrite.blocksAction, updatedInput: okRewrite.updatedInput }, { kind: "rewrite", blocksAction: false, updatedInput: { command: "ls" } }, `cursor ${event} rewrite`);
+    const okAsk = parseHookVerdict({ dialect: "cursor", event, ...prints({ permission: "ask", user_message: "Confirm?" }) });
+    assert.deepEqual({ kind: okAsk.kind, blocksAction: okAsk.blocksAction }, { kind: "ask", blocksAction: false }, `cursor ${event} ask`);
+    const denyNoPerm = parseHookVerdict({ dialect: "cursor", event, ...prints({ decision: "deny", reason }) });
+    assert.deepEqual(
+      { kind: denyNoPerm.kind, blocksAction: denyNoPerm.blocksAction, blockNote: denyNoPerm.blockNote },
+      { kind: "deny", blocksAction: true, blockNote: `Grok Build desktop blocks ${event} because it cannot use this answer.` },
+      `cursor ${event} decision deny`,
+    );
+  }
+  for (const event of ["beforeSubmitPrompt", "postToolUse", "stop"]) {
+    assert.equal(parseHookVerdict({ dialect: "cursor", event, ...prints({}) }).kind, "allow", `cursor ${event} empty object`);
+    assert.equal(parseHookVerdict({ dialect: "cursor", event, ...prints({ additional_context: "Note" }) }).kind, "inject", `cursor ${event} inject`);
+  }
+});
+
+test("hookFailPolicyLabel and ignoredFailureSettingWarning reflect each agent's documented setting and defaults", () => {
+  const base = { harnesses: [], kind: "command" as const };
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "PreToolUse", onFailure: "block" }), "Fail-closed");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "PreToolUse", onFailure: "block", async: true }), "Fail-open (background)");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "PreToolUse", onFailure: "block", asyncRewake: true }), "Fail-open (background)");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "WorktreeCreate", async: true }), "Fail-open (background)");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "PreToolUse", failClosed: true }), "Fail-open");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "Stop", onFailure: "block" }), "Fail-closed (does not block)");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "WorktreeCreate" }), "Fail-closed");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "WorktreeRemove" }), "Fail-closed on errors");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "WorktreeRemove", kind: "http" }), "Fail-open");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "claude", event: "PreModelSwitch" }), "Fail-open, timeouts block");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "grok", event: "PreToolUse", onFailure: "block" }), "Fail-closed");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "grok", event: "PreToolUse", failClosed: false, onFailure: "block" }), "Fail-open");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "grok-system", event: "PreToolUse", enforced: true }), "Fail-open");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "codex", event: "PreToolUse", onFailure: "block" }), "Fail-closed");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "codex", event: "PreToolUse", onFailure: "block", async: true }), "Fail-open (async, skipped)");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "codex", event: "PreToolUse", async: true }), "Fail-open (background)");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "codex", event: "PostToolUse", onFailure: "block" }), "Fail-closed (does not block)");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "codex", event: "PreToolUse", failClosed: true }), "Fail-open");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "cursor", event: "beforeShellExecution" }), "Fail-open, invalid output blocks");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "cursor", event: "beforeSubmitPrompt" }), "Fail-open");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "cursor", event: "beforeShellExecution", failClosed: true }), "Fail-closed");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "cursor", event: "HookScript" }), "Fail-open, invalid output blocks");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "copilot", event: "preToolUse" }), "Fail-closed on errors");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "copilot", event: "HookScript" }), "Fail-closed on errors");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "copilot", event: "preToolUse", kind: "http" }), "Fail-open");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "gemini", event: "PreToolUse", failClosed: true }), "Fail-open");
+  assert.equal(hookFailPolicyLabel({ ...base, rootId: "gemini", event: "PreToolUse", enforced: true }), "Fail-closed");
+
+  assert.equal(ignoredFailureSettingWarning("claude", { failClosed: true }), 'Claude Code ignores failClosed; set onFailure to "block" to block when this hook fails.');
+  assert.equal(ignoredFailureSettingWarning("claude", { failClosed: true }, "PreToolUse"), 'Claude Code ignores failClosed; set onFailure to "block" to block when this hook fails.');
+  assert.equal(ignoredFailureSettingWarning("claude", { failClosed: true }, "Stop"), "Claude Code ignores failClosed.");
+  assert.equal(ignoredFailureSettingWarning("claude", { onFailure: "block" }), null);
+  assert.equal(ignoredFailureSettingWarning("claude", { failClosed: true, onFailure: "block" }), null);
+  assert.equal(ignoredFailureSettingWarning("claude", { onFailure: "block", async: true }, "PreToolUse"), 'Claude Code ignores onFailure: "block" on background (async/asyncRewake) command hooks.');
+  assert.equal(ignoredFailureSettingWarning("claude", { onFailure: "block", asyncRewake: true }, "PreToolUse"), 'Claude Code ignores onFailure: "block" on background (async/asyncRewake) command hooks.');
+  assert.equal(ignoredFailureSettingWarning("claude", { failClosed: true, async: true }, "PreToolUse"), "Claude Code ignores failClosed; background command hooks cannot block on failure.");
+  assert.equal(ignoredFailureSettingWarning("codex", { failClosed: true }), 'Codex ignores failClosed; set onFailure to "block" to block when this hook fails.');
+  assert.equal(ignoredFailureSettingWarning("codex", { failClosed: true }, "Interrupt"), "Codex ignores failClosed.");
+  assert.equal(ignoredFailureSettingWarning("codex", { failClosed: true }, "PreToolUse", "http"), "Codex ignores failClosed.");
+  assert.equal(ignoredFailureSettingWarning("codex", { onFailure: "block", async: true }, "PreToolUse"), 'Codex skips async command hooks configured with onFailure: "block".');
+  assert.equal(ignoredFailureSettingWarning("codex", { failClosed: true, async: true }, "PreToolUse"), 'Codex ignores failClosed; async command hooks cannot use onFailure: "block".');
+  assert.equal(ignoredFailureSettingWarning("grok", { onFailure: "block" }), null);
+  assert.equal(ignoredFailureSettingWarning("grok", { failClosed: true }), null);
+  assert.equal(ignoredFailureSettingWarning("cursor", { onFailure: "block" }), "Grok Build desktop ignores onFailure; set failClosed to true to block when this hook fails.");
+  assert.equal(ignoredFailureSettingWarning("cursor", { onFailure: "block" }, "postToolUse"), "Grok Build desktop ignores onFailure.");
+  assert.equal(ignoredFailureSettingWarning("cursor", { failClosed: true }), null);
+  assert.equal(ignoredFailureSettingWarning("copilot", { failClosed: true }), "GitHub Copilot CLI ignores failClosed; preToolUse command errors block by default and timeouts always fail open.");
+  assert.equal(ignoredFailureSettingWarning("copilot", { failClosed: true, onFailure: "block" }), "GitHub Copilot CLI ignores failClosed and onFailure; preToolUse command errors block by default and timeouts always fail open.");
+  assert.equal(ignoredFailureSettingWarning("antigravity", { failClosed: true }), "Antigravity ignores failClosed on user and workspace hooks; execution failures fail open.");
+  assert.equal(ignoredFailureSettingWarning("antigravity", { failClosed: true, enforced: true }), null);
 });
 
 function openHome(t: TestContext) {
@@ -509,7 +1184,7 @@ test("permission request hooks handle allow, Claude rewrite vs Codex invalid-jso
   assert.equal(copilotDeny.reason, reason);
 
   // Codex marks reserved PermissionRequest fields and unsupported universal/decision fields as a failed hook,
-  // blocking only when fail-closed, rather than rewriting or allowing.
+  // blocking only when onFailure is "block" (ignoring failClosed), rather than rewriting or allowing.
   for (const [label, payload, expectedField] of [
     ["updatedInput", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: { command: "npm run lint" } } } }, "updatedInput"],
     ["updatedPermissions", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedPermissions: [{ type: "addRules" }] } } }, "updatedPermissions"],
@@ -526,9 +1201,13 @@ test("permission request hooks handle allow, Claude rewrite vs Codex invalid-jso
       assert.equal(openV.updatedInput, undefined);
       assert.match(openV.parseError ?? "", new RegExp(expectedField.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 
-      const closedV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout: JSON.stringify(payload), stderr: "", failClosed: true });
-      assert.equal(closedV.kind, "invalid-json", `codex ${event} ${label} fail-closed`);
-      assert.equal(closedV.blocksAction, true, `codex ${event} ${label} fail-closed`);
+      const ignoredV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout: JSON.stringify(payload), stderr: "", failClosed: true });
+      assert.equal(ignoredV.kind, "invalid-json", `codex ${event} ${label} failClosed ignored`);
+      assert.equal(ignoredV.blocksAction, false, `codex ${event} ${label} failClosed ignored`);
+
+      const closedV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout: JSON.stringify(payload), stderr: "", onFailure: "block" });
+      assert.equal(closedV.kind, "invalid-json", `codex ${event} ${label} onFailure block`);
+      assert.equal(closedV.blocksAction, true, `codex ${event} ${label} onFailure block`);
     }
   }
 
@@ -546,16 +1225,19 @@ test("permission request hooks handle allow, Claude rewrite vs Codex invalid-jso
     assert.equal(v.kind, "invalid-json", `${dialect} ${event} ${JSON.stringify(payload)}`);
   }
 
-  // Codex rejects hookSpecificOutput.decision on events other than PermissionRequest (deny_unknown_fields), blocking when fail-closed.
+  // Codex rejects hookSpecificOutput.decision on events other than PermissionRequest (deny_unknown_fields), blocking when onFailure is "block".
   for (const event of ["PreToolUse", "Stop", "UserPromptSubmit"] as const) {
     for (const hookEventName of [event, "PermissionRequest"]) {
       const stdout = JSON.stringify({ hookSpecificOutput: { hookEventName, decision: { behavior: "allow" } } });
       const openV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout, stderr: "" });
       assert.equal(openV.kind, "invalid-json", `codex ${event} (${hookEventName}) decision allow fail-open`);
       assert.equal(openV.blocksAction, false, `codex ${event} (${hookEventName}) decision allow fail-open`);
-      const closedV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout, stderr: "", failClosed: true });
-      assert.equal(closedV.kind, "invalid-json", `codex ${event} (${hookEventName}) decision allow fail-closed`);
-      assert.equal(closedV.blocksAction, true, `codex ${event} (${hookEventName}) decision allow fail-closed`);
+      const ignoredV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout, stderr: "", failClosed: true });
+      assert.equal(ignoredV.kind, "invalid-json", `codex ${event} (${hookEventName}) decision allow failClosed ignored`);
+      assert.equal(ignoredV.blocksAction, false, `codex ${event} (${hookEventName}) decision allow failClosed ignored`);
+      const closedV = parseHookVerdict({ dialect: "codex", event, exitCode: 0, stdout, stderr: "", onFailure: "block" });
+      assert.equal(closedV.kind, "invalid-json", `codex ${event} (${hookEventName}) decision allow onFailure block`);
+      assert.equal(closedV.blocksAction, true, `codex ${event} (${hookEventName}) decision allow onFailure block`);
     }
   }
 
@@ -572,8 +1254,11 @@ test("permission request hooks handle allow, Claude rewrite vs Codex invalid-jso
     assert.equal(openV.kind, "invalid-json", `${dialect} allow without hookEventName fail-open`);
     assert.equal(openV.blocksAction, false);
     assert.match(openV.parseError ?? "", /hookEventName/);
-    const closedV = parseHookVerdict({ dialect, event: "PermissionRequest", exitCode: 0, stdout, stderr: "", failClosed: true });
-    assert.equal(closedV.kind, "invalid-json", `${dialect} allow without hookEventName fail-closed`);
+    const ignoredV = parseHookVerdict({ dialect, event: "PermissionRequest", exitCode: 0, stdout, stderr: "", failClosed: true });
+    assert.equal(ignoredV.kind, "invalid-json", `${dialect} allow without hookEventName failClosed ignored`);
+    assert.equal(ignoredV.blocksAction, false);
+    const closedV = parseHookVerdict({ dialect, event: "PermissionRequest", exitCode: 0, stdout, stderr: "", onFailure: "block" });
+    assert.equal(closedV.kind, "invalid-json", `${dialect} allow without hookEventName onFailure block`);
     assert.equal(closedV.blocksAction, true);
   }
 
@@ -944,7 +1629,7 @@ test("packdeck hooks test reports Claude Code and Codex background command hooks
   assert.deepEqual(lines(await run(claudeRewake.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code; exit code 2 still wakes Claude."]);
   assert.deepEqual(lines(await run(claudeRewakeJson.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
   assert.deepEqual(lines(await run(claudeAllow.id)), ["Verdict:  allow", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
-  assert.deepEqual(lines(await run(claudeCrash.id)), ["Verdict:  fail-closed (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
+  assert.deepEqual(lines(await run(claudeCrash.id)), ["Verdict:  fail-open", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
   assert.deepEqual(lines(await run(claudeSync.id)), ["Verdict:  deny (blocks action)"]);
   assert.deepEqual(lines(await run(claudeHttp.id, "--allow-http")), ["Verdict:  deny (blocks action)"]);
 
@@ -957,7 +1642,7 @@ test("packdeck hooks test reports Claude Code and Codex background command hooks
 
   assert.deepEqual(lines(await run(codexAsync.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
   assert.deepEqual(lines(await run(codexAllow.id)), ["Verdict:  allow", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
-  assert.deepEqual(lines(await run(codexCrash.id)), ["Verdict:  fail-closed (does not block)", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
+  assert.deepEqual(lines(await run(codexCrash.id)), ["Verdict:  fail-open", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
   assert.deepEqual(lines(await run(codexRewakeOnly.id)), ["Verdict:  deny (blocks action)"]);
   assert.deepEqual(lines(await run(codexSync.id)), ["Verdict:  deny (blocks action)"]);
   assert.deepEqual(lines(await run(codexPostAsync.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PostToolUse in Codex."]);
@@ -1000,4 +1685,410 @@ test("packdeck hooks test reports Claude Code and Codex background command hooks
   const staleRun = await cli("test", claudeAsync.id, "--run", "--preview-hash", beforeHash);
   assert.notEqual(staleRun.status, 0);
   assert.match(staleRun.stderr, /preview changed/i);
+});
+
+test("packdeck hooks test and engine read each agent's failure settings, defaults, ignored-setting warnings, library hooks and stashed hooks", async (t) => {
+  const { default: http } = await import("node:http");
+  const root = scratchFolder(t, "packdeck-hook-failure-");
+  const homes = { ...defaultHomes(root), grokSystem: path.join(root, "etc-grok") };
+  for (const dir of [homes.packdeck, homes.claude, homes.codex, homes.grok, homes.grokSystem, homes.cursor!, homes.copilot!, homes.gemini]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const writeScript = (name: string, source: string) => {
+    const file = path.join(root, name);
+    fs.writeFileSync(file, source);
+    return `"${process.execPath}" "${file}"`;
+  };
+  const crash = writeScript("crash.mjs", 'process.stderr.write("Module missing");\nprocess.exit(1);\n');
+  const exit1ClaudeDeny = writeScript("exit1-claude-deny.mjs", `console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: ${JSON.stringify(reason)} } }));\nprocess.exit(1);\n`);
+  const exit1StopBlock = writeScript("exit1-stop-block.mjs", `console.log(JSON.stringify({ decision: "block", reason: ${JSON.stringify(reason)} }));\nprocess.exit(1);\n`);
+  const exit1ClaudeStopFb = writeScript("exit1-claude-stop-fb.mjs", 'console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "Stop", additionalContext: "Run the tests first." } }));\nprocess.exit(1);\n');
+  const exit1GrokDeny = writeScript("exit1-grok-deny.mjs", `console.log(JSON.stringify({ decision: "deny", reason: ${JSON.stringify(reason)} }));\nprocess.exit(1);\n`);
+  const exit1GrokStopFb = writeScript("exit1-grok-stop-fb.mjs", 'console.log(JSON.stringify({ hookSpecificOutput: { additionalContext: "Run the tests first." } }));\nprocess.exit(1);\n');
+  const badJson = writeScript("bad-json.mjs", 'process.stdout.write("{broken json\\n");\n');
+  const emptyObj = writeScript("empty-obj.mjs", 'console.log("{}");\n');
+  const ansiEmpty = writeScript("ansi-empty.mjs", 'process.stdout.write("\\x1b[0m\\n");\n');
+  const ansiPath = writeScript("ansi-path.mjs", 'process.stdout.write("\\x1b[32mbanner\\x1b[0m\\n/tmp/wt-path\\n");\n');
+  const empty = writeScript("empty.mjs", "process.exit(0);\n");
+  const slow = writeScript("slow.mjs", "setInterval(() => {}, 1000);\n");
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/wt-missing") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    if (req.url === "/wt-ok") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ hookSpecificOutput: { hookEventName: "WorktreeCreate", worktreePath: "/tmp/wt-ok" } }));
+      return;
+    }
+    res.writeHead(500, { "Content-Type": "text/plain" });
+    res.end("boom");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+
+  try {
+    fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: crash, onFailure: "block" }] },
+          { matcher: "AsyncBash", hooks: [{ type: "command", command: crash, onFailure: "block", async: true }] },
+          { matcher: "RewakeBash", hooks: [{ type: "command", command: crash, onFailure: "block", asyncRewake: true }] },
+          { matcher: "Write", hooks: [{ type: "command", command: crash, failClosed: true }] },
+          { matcher: "Edit", hooks: [{ type: "command", command: exit1ClaudeDeny }] },
+        ],
+        Stop: [{
+          hooks: [
+            { type: "command", command: crash, onFailure: "block" },
+            { type: "command", command: crash, failClosed: true },
+            { type: "command", command: exit1StopBlock, onFailure: "block" },
+            { type: "command", command: exit1ClaudeStopFb, onFailure: "block" },
+          ],
+        }],
+        WorktreeCreate: [{
+          hooks: [
+            { type: "command", command: crash },
+            { type: "command", command: empty },
+            { type: "command", command: ansiEmpty },
+            { type: "command", command: ansiPath },
+            { type: "http", url: `http://127.0.0.1:${port}/wt-missing` },
+            { type: "http", url: `http://127.0.0.1:${port}/wt-ok` },
+          ],
+        }],
+        WorktreeRemove: [{ hooks: [{ type: "command", command: crash }] }],
+        PreModelSwitch: [
+          { matcher: "slow", hooks: [{ type: "command", command: slow }] },
+          { matcher: "crash", hooks: [{ type: "command", command: crash }] },
+        ],
+      },
+    }));
+    fs.writeFileSync(path.join(homes.grok, "config.toml"), [
+      "[[hooks.PreToolUse]]",
+      'matcher = "Bash"',
+      `hooks = [{ type = "command", command = ${JSON.stringify(crash)}, onFailure = "block" }, { type = "command", command = ${JSON.stringify(exit1GrokDeny)} }]`,
+      "",
+      "[hooks]",
+      `UserPromptSubmit = [{ hooks = [{ type = "command", command = ${JSON.stringify(crash)}, onFailure = "block" }] }]`,
+      `Stop = [{ hooks = [{ type = "command", command = ${JSON.stringify(exit1GrokStopFb)} }] }]`,
+      "",
+    ].join("\n"));
+    fs.writeFileSync(path.join(homes.grokSystem, "requirements.toml"), [
+      "[[hooks.PreToolUse]]",
+      'matcher = "Bash"',
+      `hooks = [{ type = "command", command = ${JSON.stringify(crash)} }]`,
+      "",
+    ].join("\n"));
+    fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: crash, onFailure: "block" }] },
+          { matcher: "AsyncBash", hooks: [{ type: "command", command: crash, onFailure: "block", async: true }] },
+          { matcher: "Write", hooks: [{ type: "command", command: crash, failClosed: true }] },
+        ],
+      },
+    }));
+    fs.writeFileSync(path.join(homes.cursor!, "hooks.json"), JSON.stringify({
+      version: 1,
+      hooks: {
+        beforeShellExecution: [
+          { type: "command", command: badJson },
+          { type: "command", command: emptyObj },
+          { type: "command", command: empty, failClosed: true },
+        ],
+        beforeSubmitPrompt: [{ type: "command", command: badJson }],
+      },
+    }));
+    fs.writeFileSync(path.join(homes.copilot!, "hooks.json"), JSON.stringify({
+      version: 1,
+      hooks: {
+        preToolUse: [
+          { type: "command", command: crash },
+          { type: "command", command: slow },
+          { type: "command", command: badJson },
+          { type: "http", url: `http://127.0.0.1:${port}/copilot` },
+        ],
+      },
+    }));
+    fs.writeFileSync(path.join(homes.gemini, "hooks.json"), JSON.stringify({
+      "user-group": {
+        enabled: true,
+        PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: crash, failClosed: true }] }],
+      },
+    }));
+
+    const env = { ...fileOnlyEnv(root), PACKDECK_GROK_SYSTEM_DIR: homes.grokSystem };
+    const packdeck = (...args: string[]) => {
+      const exec = spawnSync(process.execPath, [path.resolve("src/bin.js"), "hooks", ...args], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+      assert.ifError(exec.error);
+      assert.equal(exec.status, 0, exec.stderr || exec.stdout);
+      return exec.stdout;
+    };
+    const installed: Array<{
+      id: string;
+      rootId: string;
+      event: string;
+      rawEvent?: string;
+      matcher?: string;
+      kind: string;
+      command?: string;
+      url?: string;
+      failClosed?: boolean;
+      onFailure?: string;
+      async?: boolean;
+      asyncRewake?: boolean;
+      enforced?: boolean;
+    }> = JSON.parse(packdeck("list", "--json"));
+    const find = (pred: (h: (typeof installed)[number]) => boolean) => {
+      const hit = installed.find(pred);
+      assert.ok(hit, "expected hook in list");
+      return hit;
+    };
+    const runCliTest = (id: string, ...args: string[]) => {
+      const preview = JSON.parse(packdeck("test", id, ...args, "--json"));
+      const output = packdeck("test", id, ...args, "--run", "--preview-hash", preview.previewHash);
+      return { preview, output, lines: output.split("\n").filter((line) => /^(Verdict|Blocking):/.test(line)) };
+    };
+
+    // Claude Code: synchronous onFailure: "block" blocks while background async/asyncRewake commands do not, failClosed
+    // is ignored with warning, exit 1 JSON denial blocks, a bare Stop crash does not block while exit 1 decision: "block"
+    // and named additionalContext feedback keep Stop working, WorktreeCreate blocks on crash and empty stdout, and
+    // WorktreeRemove blocks on crash if the directory still exists.
+    const claudeBlock = find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.matcher === "Bash");
+    const claudeAsync = find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.matcher === "AsyncBash");
+    const claudeRewake = find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.matcher === "RewakeBash");
+    const claudeIgnored = find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.failClosed === true);
+    const claudeExit1Deny = find((h) => h.rootId === "claude" && h.event === "PreToolUse" && h.command?.includes("exit1-claude-deny.mjs"));
+    const claudeStop = find((h) => h.rootId === "claude" && h.event === "Stop" && h.onFailure === "block" && h.command?.includes("crash.mjs"));
+    const claudeStopIgnored = find((h) => h.rootId === "claude" && h.event === "Stop" && h.failClosed === true);
+    const claudeStopExit1Block = find((h) => h.rootId === "claude" && h.event === "Stop" && h.command?.includes("exit1-stop-block.mjs"));
+    const claudeStopExit1Fb = find((h) => h.rootId === "claude" && h.event === "Stop" && h.command?.includes("exit1-claude-stop-fb.mjs"));
+    const claudeWtCreate = find((h) => h.rootId === "claude" && h.event === "WorktreeCreate" && h.command?.includes("crash.mjs"));
+    const claudeWtCreateEmpty = find((h) => h.rootId === "claude" && h.event === "WorktreeCreate" && h.command?.includes("empty.mjs"));
+    const claudeWtCreateAnsiEmpty = find((h) => h.rootId === "claude" && h.event === "WorktreeCreate" && h.command?.includes("ansi-empty.mjs"));
+    const claudeWtCreateAnsiPath = find((h) => h.rootId === "claude" && h.event === "WorktreeCreate" && h.command?.includes("ansi-path.mjs"));
+    const claudeWtCreateHttpMissing = find((h) => h.rootId === "claude" && h.event === "WorktreeCreate" && h.kind === "http" && h.url?.includes("/wt-missing"));
+    const claudeWtCreateHttpOk = find((h) => h.rootId === "claude" && h.event === "WorktreeCreate" && h.kind === "http" && h.url?.includes("/wt-ok"));
+    const claudeWtRemove = find((h) => h.rootId === "claude" && h.event === "WorktreeRemove");
+    const claudePreSwitchCrash = find((h) => h.rootId === "claude" && h.event === "PreModelSwitch" && h.matcher === "crash");
+    const claudePreSwitchSlow = find((h) => h.rootId === "claude" && h.event === "PreModelSwitch" && h.matcher === "slow");
+
+    assert.deepEqual(runCliTest(claudeBlock.id).lines, ["Verdict:  fail-closed (blocks action)"]);
+    for (const bgHook of [claudeAsync, claudeRewake]) {
+      const bgRes = runCliTest(bgHook.id);
+      assert.deepEqual(bgRes.lines, [
+        "Verdict:  fail-open",
+        "Blocking: A background command hook cannot block PreToolUse in Claude Code.",
+      ]);
+      assert.ok(bgRes.preview.warnings.some((w: string) => /Claude Code ignores onFailure: "block" on background/.test(w)));
+    }
+    const claudeIgnoredRes = runCliTest(claudeIgnored.id);
+    assert.deepEqual(claudeIgnoredRes.lines, ["Verdict:  fail-open"]);
+    assert.ok(claudeIgnoredRes.preview.warnings.some((w: string) => /Claude Code ignores failClosed; set onFailure to "block"/.test(w)));
+    assert.deepEqual(runCliTest(claudeExit1Deny.id).lines, ["Verdict:  deny (blocks action)"]);
+    assert.deepEqual(runCliTest(claudeStop.id).lines, [
+      "Verdict:  fail-closed (does not block)",
+      "Blocking: Claude Code's documentation does not say that a failed hook blocks Stop.",
+    ]);
+    const claudeStopIgnoredRes = runCliTest(claudeStopIgnored.id);
+    assert.deepEqual(claudeStopIgnoredRes.lines, ["Verdict:  fail-open"]);
+    assert.ok(claudeStopIgnoredRes.preview.warnings.includes("Claude Code ignores failClosed."));
+    assert.deepEqual(runCliTest(claudeStopExit1Block.id).lines, ["Verdict:  deny (blocks action)"]);
+    const claudeStopFbRes = runCliTest(claudeStopExit1Fb.id);
+    assert.deepEqual(claudeStopFbRes.lines, ["Verdict:  inject (blocks action)"]);
+    assert.match(claudeStopFbRes.output, /Injected:\s+Run the tests first\./);
+    assert.deepEqual(runCliTest(claudeWtCreate.id).lines, ["Verdict:  fail-closed (blocks action)"]);
+    assert.deepEqual(runCliTest(claudeWtCreateEmpty.id).lines, ["Verdict:  fail-closed (blocks action)"]);
+    assert.deepEqual(runCliTest(claudeWtCreateAnsiEmpty.id).lines, ["Verdict:  fail-closed (blocks action)"]);
+    assert.deepEqual(runCliTest(claudeWtCreateAnsiPath.id).lines, ["Verdict:  allow"]);
+    assert.deepEqual(runCliTest(claudeWtRemove.id).lines, [
+      "Verdict:  fail-closed (blocks action)",
+      "Blocking: Claude Code fails WorktreeRemove on a non-zero exit if the directory still exists.",
+    ]);
+    assert.deepEqual(runCliTest(claudePreSwitchCrash.id).lines, ["Verdict:  fail-open"]);
+
+    // Grok Build: TOML onFailure = "block" fails closed (both [[hooks.<Event>]] and [hooks] table-array); exit 1 JSON
+    // deny and Stop additionalContext feedback block; enforced without failClosed/onFailure fails open.
+    const grokOnFailure = find((h) => h.rootId === "grok" && h.event === "PreToolUse" && h.onFailure === "block");
+    const grokExit1Deny = find((h) => h.rootId === "grok" && h.event === "PreToolUse" && h.command?.includes("exit1-grok-deny.mjs"));
+    const grokTableArray = find((h) => h.rootId === "grok" && h.event === "UserPromptSubmit" && h.onFailure === "block");
+    const grokStopFb = find((h) => h.rootId === "grok" && h.event === "Stop" && h.command?.includes("exit1-grok-stop-fb.mjs"));
+    const grokPolicy = find((h) => h.rootId === "grok-system" && h.enforced === true);
+    assert.deepEqual(runCliTest(grokOnFailure.id).lines, ["Verdict:  fail-closed (blocks action)"]);
+    assert.deepEqual(runCliTest(grokExit1Deny.id).lines, ["Verdict:  deny (blocks action)"]);
+    assert.deepEqual(runCliTest(grokTableArray.id).lines, ["Verdict:  fail-closed (blocks action)"]);
+    assert.deepEqual(runCliTest(grokStopFb.id).lines, ["Verdict:  inject (blocks action)"]);
+    assert.deepEqual(runCliTest(grokPolicy.id).lines, ["Verdict:  fail-open"]);
+
+    // Codex: synchronous onFailure: "block" blocks, async + onFailure: "block" is skipped with warning, failClosed is ignored with warning.
+    const codexBlock = find((h) => h.rootId === "codex" && h.matcher === "Bash");
+    const codexAsync = find((h) => h.rootId === "codex" && h.matcher === "AsyncBash");
+    const codexIgnored = find((h) => h.rootId === "codex" && h.failClosed === true);
+    assert.deepEqual(runCliTest(codexBlock.id).lines, ["Verdict:  fail-closed (blocks action)"]);
+    const codexAsyncRes = runCliTest(codexAsync.id);
+    assert.deepEqual(codexAsyncRes.lines, [
+      "Verdict:  fail-open",
+      'Blocking: Codex skips async command hooks configured with onFailure: "block".',
+    ]);
+    assert.ok(codexAsyncRes.preview.warnings.some((w: string) => /Codex skips async command hooks configured with onFailure: "block"/.test(w)));
+    const codexIgnoredRes = runCliTest(codexIgnored.id);
+    assert.deepEqual(codexIgnoredRes.lines, ["Verdict:  fail-open"]);
+    assert.ok(codexIgnoredRes.preview.warnings.some((w: string) => /Codex ignores failClosed/.test(w)));
+
+    // Cursor (Grok Build desktop): permission hook broken JSON or {} without permission blocks by default, beforeSubmitPrompt
+    // does not, failClosed empty stdout fails closed.
+    const cursorBadJson = find((h) => h.rootId === "cursor" && h.rawEvent === "beforeShellExecution" && h.command?.includes("bad-json.mjs"));
+    const cursorEmptyObj = find((h) => h.rootId === "cursor" && h.rawEvent === "beforeShellExecution" && h.command?.includes("empty-obj.mjs"));
+    const cursorEmptyClosed = find((h) => h.rootId === "cursor" && h.rawEvent === "beforeShellExecution" && h.failClosed === true);
+    const cursorPromptBad = find((h) => h.rootId === "cursor" && h.rawEvent === "beforeSubmitPrompt");
+    assert.deepEqual(runCliTest(cursorBadJson.id).lines, ["Verdict:  invalid-json (blocks action)"]);
+    assert.deepEqual(runCliTest(cursorEmptyObj.id).lines, ["Verdict:  invalid-json (blocks action)"]);
+    assert.deepEqual(runCliTest(cursorEmptyClosed.id).lines, ["Verdict:  fail-closed (blocks action)"]);
+    assert.deepEqual(runCliTest(cursorPromptBad.id).lines, ["Verdict:  invalid-json (does not block)"]);
+
+    // Copilot: preToolUse command exit 1 fails closed by default; broken JSON, timeout and HTTP 500 fail open.
+    const copilotCrash = find((h) => h.rootId === "copilot" && h.command?.includes("crash.mjs"));
+    const copilotSlow = find((h) => h.rootId === "copilot" && h.command?.includes("slow.mjs"));
+    const copilotBad = find((h) => h.rootId === "copilot" && h.command?.includes("bad-json.mjs"));
+    const copilotHttp = find((h) => h.rootId === "copilot" && h.kind === "http");
+    assert.deepEqual(runCliTest(copilotCrash.id).lines, ["Verdict:  fail-closed (blocks action)"]);
+    assert.deepEqual(runCliTest(copilotBad.id).lines, ["Verdict:  invalid-json (does not block)"]);
+
+    // Antigravity: user hook with failClosed: true fails open with warning.
+    const agyUser = find((h) => h.rootId === "gemini" && h.failClosed === true);
+    const agyRes = runCliTest(agyUser.id);
+    assert.deepEqual(agyRes.lines, ["Verdict:  fail-open"]);
+    assert.ok(agyRes.preview.warnings.some((w: string) => /Antigravity ignores failClosed/.test(w)));
+
+    // Timeouts (PreModelSwitch default blocks, Copilot preToolUse default fails open), Copilot HTTP 500, library pack and stashed hooks.
+    const engine = openEngine({
+      home: homes.packdeck, homes, crewEnv: { ...stripAgentEnv(), HOME: root, USERPROFILE: root }, allowRoots: entityAllowRoots(homes), registerWithCli: false,
+    });
+    const preSwitchPrev = engine.previewHookTest(claudePreSwitchSlow.id, { timeoutMs: 250 });
+    const preSwitchTimeout = await engine.runHookTest(claudePreSwitchSlow.id, {
+      timeoutMs: 250, stopGraceMs: 100, confirmed: true, previewHash: preSwitchPrev.previewHash,
+    });
+    assert.equal(preSwitchTimeout.timedOut, true);
+    assert.equal(preSwitchTimeout.verdict.kind, "fail-closed");
+    assert.equal(preSwitchTimeout.verdict.blocksAction, true);
+
+    const copilotSlowPrev = engine.previewHookTest(copilotSlow.id, { timeoutMs: 250 });
+    const copilotTimeout = await engine.runHookTest(copilotSlow.id, {
+      timeoutMs: 250, stopGraceMs: 100, confirmed: true, previewHash: copilotSlowPrev.previewHash,
+    });
+    assert.equal(copilotTimeout.timedOut, true);
+    assert.equal(copilotTimeout.verdict.kind, "fail-open");
+    assert.equal(copilotTimeout.verdict.blocksAction, false);
+
+    const copilotHttpPrev = engine.previewHookTest(copilotHttp.id, { allowHttp: true });
+    const copilotHttpRes = await engine.runHookTest(copilotHttp.id, {
+      allowHttp: true, confirmed: true, previewHash: copilotHttpPrev.previewHash,
+    });
+    assert.equal(copilotHttpRes.httpStatus, 500);
+    assert.equal(copilotHttpRes.verdict.kind, "fail-open");
+    assert.equal(copilotHttpRes.verdict.blocksAction, false);
+
+    // Claude WorktreeCreate HTTP hook fails closed on 200 without worktreePath and allows when worktreePath is returned.
+    const wtHttpMissingPrev = engine.previewHookTest(claudeWtCreateHttpMissing.id, { allowHttp: true });
+    const wtHttpMissingRes = await engine.runHookTest(claudeWtCreateHttpMissing.id, {
+      allowHttp: true, confirmed: true, previewHash: wtHttpMissingPrev.previewHash,
+    });
+    assert.equal(wtHttpMissingRes.httpStatus, 200);
+    assert.equal(wtHttpMissingRes.verdict.kind, "invalid-json");
+    assert.equal(wtHttpMissingRes.verdict.blocksAction, true);
+
+    const wtHttpOkPrev = engine.previewHookTest(claudeWtCreateHttpOk.id, { allowHttp: true });
+    const wtHttpOkRes = await engine.runHookTest(claudeWtCreateHttpOk.id, {
+      allowHttp: true, confirmed: true, previewHash: wtHttpOkPrev.previewHash,
+    });
+    assert.equal(wtHttpOkRes.httpStatus, 200);
+    assert.equal(wtHttpOkRes.verdict.kind, "allow");
+    assert.equal(wtHttpOkRes.verdict.blocksAction, false);
+
+    // Library pack hooks preserve onFailure and async in inventory/overview while refused to execute because Packdeck's
+    // plugin writer does not emit onFailure.
+    const packDir = path.join(root, "sources", "fail-pack");
+    fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
+    fs.mkdirSync(path.join(packDir, "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(packDir, "skills", "s"), { recursive: true });
+    fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "fail-pack", version: "1.0.0" }));
+    fs.writeFileSync(path.join(packDir, "skills", "s", "SKILL.md"), "---\nname: s\ndescription: s\n---\n");
+    fs.writeFileSync(path.join(packDir, "hooks", "crash.mjs"), 'process.stderr.write("Library crash");\nprocess.exit(1);\n');
+    fs.writeFileSync(path.join(packDir, "hooks", "hooks.json"), JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          { matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/crash.mjs"`, onFailure: "block" }] },
+          { matcher: "AsyncBash", hooks: [{ type: "command", command: `"${process.execPath}" "\${CLAUDE_PLUGIN_ROOT}/hooks/crash.mjs"`, onFailure: "block", async: true }] },
+        ],
+      },
+    }));
+    engine.add(packDir, []);
+    const libHooks = engine.hooks({ sourceKind: "library" });
+    const libHook = libHooks.find((h) => h.matcher === "Bash")!;
+    const libAsyncHook = libHooks.find((h) => h.matcher === "AsyncBash")!;
+    assert.equal(libHook.onFailure, "block");
+    assert.equal(hookFailPolicyLabel(libHook), "Fail-closed");
+    assert.equal(libAsyncHook.async, true);
+    assert.equal(hookFailPolicyLabel(libAsyncHook), "Fail-open (background)");
+    const libPrev = engine.previewHookTest(libHook.id);
+    assert.equal(libPrev.runnable, false);
+    assert.match(libPrev.refusedReason ?? "", /onFailure/);
+
+    // Stashing Claude JSON (sync and async), Codex JSON (async) and Grok TOML hooks preserves onFailure and async.
+    engine.toggleHook(claudeBlock.id, false);
+    const stashed = engine.hooks({ harness: "claude" }).find((h) => h.id === claudeBlock.id)!;
+    assert.equal(stashed.stashed, true);
+    assert.equal(stashed.onFailure, "block");
+    const stashedPrev = engine.previewHookTest(stashed.id);
+    const stashedRes = await engine.runHookTest(stashed.id, { confirmed: true, previewHash: stashedPrev.previewHash });
+    assert.equal(stashedRes.verdict.kind, "fail-closed");
+    assert.equal(stashedRes.verdict.blocksAction, true);
+
+    engine.toggleHook(claudeAsync.id, false);
+    const stashedClaudeAsync = engine.hooks({ harness: "claude" }).find((h) => h.id === claudeAsync.id)!;
+    assert.equal(stashedClaudeAsync.stashed, true);
+    assert.equal(stashedClaudeAsync.async, true);
+    assert.equal(hookFailPolicyLabel(stashedClaudeAsync), "Fail-open (background)");
+    const stashedClaudeAsyncPrev = engine.previewHookTest(stashedClaudeAsync.id);
+    const stashedClaudeAsyncRes = await engine.runHookTest(stashedClaudeAsync.id, { confirmed: true, previewHash: stashedClaudeAsyncPrev.previewHash });
+    assert.equal(stashedClaudeAsyncRes.verdict.kind, "fail-open");
+    assert.equal(stashedClaudeAsyncRes.verdict.blocksAction, false);
+
+    engine.toggleHook(codexAsync.id, false);
+    const stashedCodexAsync = engine.hooks({ harness: "codex" }).find((h) => h.id === codexAsync.id)!;
+    assert.equal(stashedCodexAsync.stashed, true);
+    assert.equal(stashedCodexAsync.async, true);
+    assert.equal(hookFailPolicyLabel(stashedCodexAsync), "Fail-open (async, skipped)");
+    const stashedCodexAsyncPrev = engine.previewHookTest(stashedCodexAsync.id);
+    const stashedCodexAsyncRes = await engine.runHookTest(stashedCodexAsync.id, { confirmed: true, previewHash: stashedCodexAsyncPrev.previewHash });
+    assert.equal(stashedCodexAsyncRes.verdict.kind, "fail-open");
+    assert.equal(stashedCodexAsyncRes.verdict.blocksAction, false);
+
+    engine.toggleHook(grokOnFailure.id, false);
+    const stashedGrok = engine.hooks({ harness: "grok" }).find((h) => h.id === grokOnFailure.id)!;
+    assert.equal(stashedGrok.stashed, true);
+    assert.equal(stashedGrok.onFailure, "block");
+    const stashedGrokPrev = engine.previewHookTest(stashedGrok.id);
+    const stashedGrokRes = await engine.runHookTest(stashedGrok.id, { confirmed: true, previewHash: stashedGrokPrev.previewHash });
+    assert.equal(stashedGrokRes.verdict.kind, "fail-closed");
+    assert.equal(stashedGrokRes.verdict.blocksAction, true);
+
+    // Standalone Copilot and Grok Build desktop scripts (active and quarantined) agree between Overview label and Test Run default event.
+    fs.mkdirSync(path.join(homes.copilot!, "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(homes.cursor!, "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(homes.copilot!, "hooks", "stand.mjs"), "process.exit(1);\n");
+    fs.writeFileSync(path.join(homes.cursor!, "hooks", "stand.mjs"), 'console.log("{}");\n');
+    const copilotStand = engine.hooks({ harness: "copilot" }).find((h) => h.storage === "standalone-file")!;
+    const cursorStand = engine.hooks({ harness: "cursor" }).find((h) => h.storage === "standalone-file")!;
+    assert.equal(copilotStand.event, "HookScript");
+    assert.equal(hookFailPolicyLabel(copilotStand), "Fail-closed on errors");
+    assert.equal(hookFailPolicyLabel(cursorStand), "Fail-open, invalid output blocks");
+    engine.toggleHook(copilotStand.id, false);
+    const quarantinedCopilot = engine.hooks({ harness: "copilot" }).find((h) => h.id === copilotStand.id)!;
+    assert.equal(quarantinedCopilot.quarantined, true);
+    assert.equal(hookFailPolicyLabel(quarantinedCopilot), "Fail-closed on errors");
+  } finally {
+    server.close();
+  }
 });
