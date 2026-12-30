@@ -4,6 +4,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
+import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
+import type { HookFailureAction } from "./types.ts";
 
 export function upsertTable(text: string, header: string, assignments: Record<string, string> | null): string {
   const newline = lineEnding(text);
@@ -901,7 +903,9 @@ export interface ParsedTomlHook {
   url?: string;
   timeout?: number;
   failClosed?: boolean;
+  onFailure?: HookFailureAction;
   async?: boolean;
+  asyncRewake?: boolean;
   enforced?: boolean;
   env?: Record<string, string>;
   headers?: Record<string, string>;
@@ -1433,7 +1437,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         const args = Array.isArray(rec.args) ? rec.args.filter((v): v is string => typeof v === "string") : undefined;
         const timeout = typeof rec.timeout === "number" ? rec.timeout : undefined;
         const failClosed = typeof rec.failClosed === "boolean" ? rec.failClosed : typeof rec.fail_closed === "boolean" ? rec.fail_closed : undefined;
-        const asyncHook = rec.async === true ? true : undefined;
+        const onFailure = parseHookOnFailure(rec.onFailure);
+        const bg = parseHookBackground(rec, hookType);
         const enforced = rec.enforced === true || groupEnforced ? true : rec.enforced === false ? false : undefined;
         const env = isStringRecord(rec.env) ? rec.env : undefined;
         const headers = isStringRecord(rec.headers) ? rec.headers : isStringRecord(rec.http_headers) ? rec.http_headers : undefined;
@@ -1449,7 +1454,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           ...(url !== undefined ? { url } : {}),
           ...(timeout !== undefined ? { timeout } : {}),
           ...(failClosed !== undefined ? { failClosed } : {}),
-          ...(asyncHook ? { async: true } : {}),
+          ...(onFailure !== undefined ? { onFailure } : {}),
+          ...bg,
           ...(enforced !== undefined ? { enforced } : {}),
           ...(env ? { env } : {}),
           ...(headers ? { headers } : {}),
@@ -1540,7 +1546,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
       const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
       const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
       const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
-      const asyncHook = fields.async === true ? true : undefined;
+      const onFailure = parseHookOnFailure(fields.onFailure);
+      const bg = parseHookBackground(fields, hookType);
       const enforced = typeof fields.enforced === "boolean" ? fields.enforced : typeof fields.policy === "boolean" ? fields.policy : undefined;
       const env = isStringRecord(fields.env) ? fields.env : undefined;
       const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
@@ -1555,7 +1562,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         ...(url !== undefined ? { url } : {}),
         ...(timeout !== undefined ? { timeout } : {}),
         ...(failClosed !== undefined ? { failClosed } : {}),
-        ...(asyncHook ? { async: true } : {}),
+        ...(onFailure !== undefined ? { onFailure } : {}),
+        ...bg,
         ...(enforced !== undefined ? { enforced } : {}),
         ...(env ? { env } : {}),
         ...(headers ? { headers } : {}),
@@ -1637,7 +1645,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           const args = Array.isArray(rec.args) ? rec.args.filter((v): v is string => typeof v === "string") : undefined;
           const timeout = typeof rec.timeout === "number" ? rec.timeout : undefined;
           const failClosed = typeof rec.failClosed === "boolean" ? rec.failClosed : typeof rec.fail_closed === "boolean" ? rec.fail_closed : undefined;
-          const asyncHook = rec.async === true ? true : undefined;
+          const onFailure = parseHookOnFailure(rec.onFailure);
+          const bg = parseHookBackground(rec, hookType);
           const enforced = rec.enforced === true || blockEnforced ? true : rec.enforced === false ? false : undefined;
           const env = isStringRecord(rec.env) ? rec.env : undefined;
           const headers = isStringRecord(rec.headers) ? rec.headers : isStringRecord(rec.http_headers) ? rec.http_headers : undefined;
@@ -1652,7 +1661,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
             ...(url !== undefined ? { url } : {}),
             ...(timeout !== undefined ? { timeout } : {}),
             ...(failClosed !== undefined ? { failClosed } : {}),
-            ...(asyncHook ? { async: true } : {}),
+            ...(onFailure !== undefined ? { onFailure } : {}),
+            ...bg,
             ...(enforced !== undefined ? { enforced } : {}),
             ...(env ? { env } : {}),
             ...(headers ? { headers } : {}),
@@ -1692,7 +1702,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
         const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
         const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
-        const asyncHook = fields.async === true ? true : undefined;
+        const onFailure = parseHookOnFailure(fields.onFailure);
+        const bg = parseHookBackground(fields, hookType);
         const enforced = typeof fields.enforced === "boolean" ? fields.enforced : undefined;
         const env = isStringRecord(fields.env) ? fields.env : undefined;
         const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
@@ -1706,7 +1717,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           ...(url !== undefined ? { url } : {}),
           ...(timeout !== undefined ? { timeout } : {}),
           ...(failClosed !== undefined ? { failClosed } : {}),
-          ...(asyncHook ? { async: true } : {}),
+          ...(onFailure !== undefined ? { onFailure } : {}),
+          ...bg,
           ...(enforced !== undefined ? { enforced } : {}),
           ...(env ? { env } : {}),
           ...(headers ? { headers } : {}),
@@ -1764,7 +1776,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
       const args = Array.isArray(fields.args) ? fields.args.filter((v): v is string => typeof v === "string") : undefined;
       const timeout = typeof fields.timeout === "number" ? fields.timeout : undefined;
       const failClosed = typeof fields.failClosed === "boolean" ? fields.failClosed : typeof fields.fail_closed === "boolean" ? fields.fail_closed : undefined;
-      const asyncHook = fields.async === true ? true : undefined;
+      const onFailure = parseHookOnFailure(fields.onFailure);
+      const bg = parseHookBackground(fields, hookType);
       const enforced = fields.enforced === true || ownerBlock?.enforced === true ? true : fields.enforced === false ? false : undefined;
       const env = isStringRecord(fields.env) ? fields.env : undefined;
       const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
@@ -1786,7 +1799,8 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         ...(url !== undefined ? { url } : {}),
         ...(timeout !== undefined ? { timeout } : {}),
         ...(failClosed !== undefined ? { failClosed } : {}),
-        ...(asyncHook ? { async: true } : {}),
+        ...(onFailure !== undefined ? { onFailure } : {}),
+        ...bg,
         ...(enforced !== undefined ? { enforced } : {}),
         ...(env ? { env } : {}),
         ...(headers ? { headers } : {}),

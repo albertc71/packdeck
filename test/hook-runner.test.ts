@@ -443,7 +443,7 @@ if (mode === "claude-deny") {
 `,
     );
 
-    // One fail-open hook and one fail-closed hook
+    // One fail-open hook and one fail-closed hook (using Claude Code's documented onFailure setting)
     fs.writeFileSync(
       path.join(homes.claude, "settings.json"),
       JSON.stringify({
@@ -452,8 +452,8 @@ if (mode === "claude-deny") {
             {
               matcher: "Bash",
               hooks: [
-                { type: "command", command: `"${process.execPath}" "${driverScript}"`, failClosed: false },
-                { type: "command", command: `"${process.execPath}" "${driverScript}" --strict`, failClosed: true },
+                { type: "command", command: `"${process.execPath}" "${driverScript}"`, failClosed: false, onFailure: "continue" },
+                { type: "command", command: `"${process.execPath}" "${driverScript}" --strict`, failClosed: true, onFailure: "block" },
               ],
             },
           ],
@@ -463,8 +463,8 @@ if (mode === "claude-deny") {
 
     const engine = openTestEngine(homes, env);
     const hooks = engine.hooks({ harness: "claude" });
-    const openHook = hooks.find((h) => h.failClosed === false)!;
-    const closedHook = hooks.find((h) => h.failClosed === true)!;
+    const openHook = hooks.find((h) => h.onFailure === "continue")!;
+    const closedHook = hooks.find((h) => h.onFailure === "block")!;
 
     const runCase = async (hookId: string, dialect: (typeof HOOK_DIALECTS)[number], event: string, mode: string) => {
       const preset = buildHookStdinPreset(dialect, event, "/tmp/scratch", "Bash");
@@ -486,15 +486,19 @@ if (mode === "claude-deny") {
     const rExit2Grok = await runCase(openHook.id, "grok", "PreToolUse", "exit-2-block");
     assert.equal(rExit2Grok.verdict.kind, "deny");
 
-    // Antigravity treats ALL non-zero exit codes (including exit 2) as execution error (fail-open unless failClosed)
+    // Antigravity treats ALL non-zero exit codes (including exit 2) as execution error: user hooks always fail open,
+    // while organization-enforced PreToolUse hooks fail closed.
     const rExit2AgyOpen = await runCase(openHook.id, "antigravity", "PreToolUse", "exit-2-block");
     assert.equal(rExit2AgyOpen.verdict.kind, "fail-open");
     assert.equal(rExit2AgyOpen.verdict.blocksAction, false);
-    const rExit2AgyClosed = await runCase(closedHook.id, "antigravity", "PreToolUse", "exit-2-block");
-    // The exit code shows the program ran: a hook that cannot start is fail-closed too.
-    assert.equal(rExit2AgyClosed.exitCode, 2);
-    assert.equal(rExit2AgyClosed.verdict.kind, "fail-closed");
-    assert.equal(rExit2AgyClosed.verdict.blocksAction, true);
+    const rExit2AgyUserClosed = await runCase(closedHook.id, "antigravity", "PreToolUse", "exit-2-block");
+    // The exit code shows the program ran, and user hooks ignore failClosed/onFailure in Antigravity.
+    assert.equal(rExit2AgyUserClosed.exitCode, 2);
+    assert.equal(rExit2AgyUserClosed.verdict.kind, "fail-open");
+    assert.equal(rExit2AgyUserClosed.verdict.blocksAction, false);
+    const vExit2AgyEnforced = parseHookVerdict({ dialect: "antigravity", event: "PreToolUse", exitCode: 2, stdout: "", stderr: "Blocked", enforced: true });
+    assert.equal(vExit2AgyEnforced.kind, "fail-closed");
+    assert.equal(vExit2AgyEnforced.blocksAction, true);
 
     const rFailOpen = await runCase(openHook.id, "claude", "PreToolUse", "exit-1-error");
     assert.equal(rFailOpen.exitCode, 1);
@@ -583,7 +587,7 @@ setInterval(() => {}, 1000);
       path.join(homes.claude, "settings.json"),
       JSON.stringify({
         hooks: {
-          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "${hangScript}"`, failClosed: true }] }],
+          PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "${hangScript}"`, onFailure: "block" }] }],
         },
       }, null, 2),
     );
@@ -739,7 +743,7 @@ test("keeps HTTP hooks dry-run by default and supports explicit allowHttp opt-in
                   type: "http",
                   url,
                   headers: { Authorization: "Bearer secret-webhook-token", "X-Env": "test" },
-                  failClosed: true,
+                  onFailure: "block",
                 },
               ],
             },
@@ -791,7 +795,7 @@ test("keeps HTTP hooks dry-run by default and supports explicit allowHttp opt-in
     assert.equal(liveDeny.verdict.kind, "deny");
     assert.equal(liveDeny.verdict.reason, "Blocked by HTTP webhook");
 
-    // 5. HTTP 500 with failClosed=true -> fail-closed
+    // 5. HTTP 500 with onFailure="block" -> fail-closed
     mode = "error";
     const liveErr = await panel["packdeck.hook.test"]({ id: httpHook.id, previewHash: livePreview.previewHash, allowHttp: true });
     assert.equal(liveErr.httpStatus, 500);
@@ -991,6 +995,7 @@ import fs from "node:fs";
 const payload = JSON.parse(fs.readFileSync(0, "utf8"));
 console.log(JSON.stringify({
   hookSpecificOutput: {
+    hookEventName: "PreToolUse",
     additionalContext: JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), payloadCwd: payload.cwd, envFlag: process.env.HOOK_LOCAL_FLAG ?? null }),
   },
 }));
@@ -1093,7 +1098,7 @@ X-Kimi-Header = "from-toml-subtable"
       path.join(homes.grok, "config.toml"),
       `[[hooks.PreToolUse]]
 matcher = "Bash"
-hooks = [{ type = "http", url = "${baseUrl}/grok", headers = { Authorization = "Bearer grok-secret", "X-Grok-Toml" = "inline-ok" } }]
+hooks = [{ type = "http", url = "${baseUrl}/grok", failClosed = true, headers = { Authorization = "Bearer grok-secret", "X-Grok-Toml" = "inline-ok" } }]
 `,
     );
 
@@ -1122,7 +1127,7 @@ hooks = [{ type = "http", url = "${baseUrl}/grok", headers = { Authorization = "
       assert.equal(info.payloadCwd.includes("<uuid>"), false);
     }
 
-    // 3. Editing hook env or failClosed on an inline hook invalidates previewHash
+    // 3. Editing hook env, failClosed, or onFailure on an inline hook invalidates previewHash
     const beforeEnvEdit = panel["packdeck.hook.preview"]({ id: jsonArgsHook.id });
     const claudeSettingsPath = path.join(homes.claude, "settings.json");
     const claudeDoc = JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8"));
@@ -1137,6 +1142,27 @@ hooks = [{ type = "http", url = "${baseUrl}/grok", headers = { Authorization = "
     fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeDoc, null, 2));
     await assert.rejects(
       () => panel["packdeck.hook.test"]({ id: jsonArgsHook.id, previewHash: beforeFailEdit.previewHash }),
+      /preview changed/i,
+    );
+    const beforeOnFailureEdit = panel["packdeck.hook.preview"]({ id: jsonArgsHook.id });
+    claudeDoc.hooks.PreToolUse[0].hooks[0].onFailure = "block";
+    fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeDoc, null, 2));
+    await assert.rejects(
+      () => panel["packdeck.hook.test"]({ id: jsonArgsHook.id, previewHash: beforeOnFailureEdit.previewHash }),
+      /preview changed/i,
+    );
+    const beforeAsyncEdit = panel["packdeck.hook.preview"]({ id: jsonArgsHook.id });
+    claudeDoc.hooks.PreToolUse[0].hooks[0].async = true;
+    fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeDoc, null, 2));
+    await assert.rejects(
+      () => panel["packdeck.hook.test"]({ id: jsonArgsHook.id, previewHash: beforeAsyncEdit.previewHash }),
+      /preview changed/i,
+    );
+    const beforeRewakeEdit = panel["packdeck.hook.preview"]({ id: jsonArgsHook.id });
+    claudeDoc.hooks.PreToolUse[0].hooks[0].asyncRewake = true;
+    fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeDoc, null, 2));
+    await assert.rejects(
+      () => panel["packdeck.hook.test"]({ id: jsonArgsHook.id, previewHash: beforeRewakeEdit.previewHash }),
       /preview changed/i,
     );
 
@@ -1158,8 +1184,8 @@ hooks = [{ type = "http", url = "${baseUrl}/grok", headers = { Authorization = "
               {
                 matcher: "Bash",
                 hooks: [
-                  { type: "command", command: 'printf "{\\"decision\\":\\"allow\\",\\"reason\\":\\"%s\\"}" foo\\ bar # ignored comment' },
-                  { type: "command", command: '(printf "{\\"decision\\":\\"allow\\",\\"reason\\":\\"subshell\\"}")' },
+                  { type: "command", command: 'printf "{\\"continue\\":true}" && printf "%s" foo\\ bar >&2 # ignored comment' },
+                  { type: "command", command: '(printf "{\\"continue\\":true}")' },
                 ],
               },
             ],
@@ -1216,15 +1242,21 @@ hooks = [{ type = "http", url = "${baseUrl}/grok", headers = { Authorization = "
     await panel["packdeck.hook.test"]({ id: kimiHttp.id, previewHash: kimiPrev.previewHash, allowHttp: true });
     assert.equal(lastReqHeaders["x-kimi-header"], "from-toml-subtable");
 
-    // 6. Premature TCP close on HTTP 200 and flooded 200 JSON prefix never parse as allow
+    // 6. Premature TCP close on HTTP 200 and flooded 200 JSON prefix never parse as allow;
+    //    Antigravity user hooks fail open while Grok Build failClosed hooks fail closed.
     serverMode = "premature-close";
     const prematureRes = await panel["packdeck.hook.test"]({ id: agyHttp.id, previewHash: agyPrev.previewHash, allowHttp: true });
-    assert.equal(prematureRes.verdict.kind, "fail-closed", "premature close on HTTP 200 must never parse as allow");
+    assert.equal(prematureRes.verdict.kind, "fail-open", "premature close on HTTP 200 must never parse as allow");
+    const grokPremature = await panel["packdeck.hook.test"]({ id: grokHttp.id, previewHash: grokPrev.previewHash, allowHttp: true });
+    assert.equal(grokPremature.verdict.kind, "fail-closed", "premature close on fail-closed HTTP 200 must fail closed");
 
     serverMode = "flood-valid-json";
     const floodRes = await panel["packdeck.hook.test"]({ id: agyHttp.id, previewHash: agyPrev.previewHash, allowHttp: true });
     assert.equal(floodRes.outputLimitExceeded, true);
-    assert.equal(floodRes.verdict.kind, "fail-closed", "flooded HTTP 200 with valid JSON prefix must never parse as allow");
+    assert.equal(floodRes.verdict.kind, "fail-open", "flooded HTTP 200 with valid JSON prefix must never parse as allow");
+    const grokFlood = await panel["packdeck.hook.test"]({ id: grokHttp.id, previewHash: grokPrev.previewHash, allowHttp: true });
+    assert.equal(grokFlood.outputLimitExceeded, true);
+    assert.equal(grokFlood.verdict.kind, "fail-closed", "flooded fail-closed HTTP 200 with valid JSON prefix must fail closed");
 
     // 7. IPv6 metadata SSRF bypasses and trailing-dot metadata host are blocked
     for (const blocked of [
@@ -1269,7 +1301,10 @@ hooks = [{ type = "http", url = "${baseUrl}/grok", headers = { Authorization = "
 
     // 9. Verdict parser: null rewrites -> allow; non-string decisions & unrecognized Antigravity Stop -> invalid-json
     assert.equal(parseHookVerdict({ dialect: "claude", event: "PreToolUse", exitCode: 0, stdout: JSON.stringify({ updatedInput: null }), stderr: "" }).kind, "allow");
-    assert.equal(parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ updated_input: null }), stderr: "" }).kind, "allow");
+    assert.equal(parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ permission: "allow", updated_input: null }), stderr: "" }).kind, "allow");
+    const cursorMissingPerm = parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ updated_input: null }), stderr: "" });
+    assert.equal(cursorMissingPerm.kind, "invalid-json");
+    assert.equal(cursorMissingPerm.blocksAction, true);
     assert.equal(parseHookVerdict({ dialect: "copilot", event: "preToolUse", exitCode: 0, stdout: JSON.stringify({ modifiedArgs: null }), stderr: "" }).kind, "allow");
     assert.equal(parseHookVerdict({ dialect: "claude", event: "PreToolUse", exitCode: 0, stdout: JSON.stringify({ decision: 123 }), stderr: "" }).kind, "invalid-json");
     assert.equal(parseHookVerdict({ dialect: "cursor", event: "beforeShellExecution", exitCode: 0, stdout: JSON.stringify({ permission: true }), stderr: "" }).kind, "invalid-json");

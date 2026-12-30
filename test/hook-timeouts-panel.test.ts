@@ -134,5 +134,5 @@ test("Test Run defaults to the agent/event timeout, filters options by event max
   assert.equal(optionTexts()[0], "Hook (2s)");
   const overviewTab = [...doc.querySelectorAll('[role="tab"]')].find((el) => el.textContent === "Overview") as HTMLButtonElement;
   overviewTab.click();
-  await waitForDom(doc, "Overview timeout", () => doc.body.textContent?.includes("Fail-open · 2s"));
+  await waitForDom(doc, "Overview timeout", () => doc.body.textContent?.includes("Fail-closed on errors · 2s"));
 });

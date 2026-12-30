@@ -1997,7 +1997,7 @@ function printHookTestResult(result: HookTestResult): void {
       ? `HTTP ${result.httpStatus}`
       : `exit ${result.exitCode ?? "null"}${result.signal ? ` (${result.signal})` : ""}`;
   const { kind, blocksAction, blockNote } = result.verdict;
-  console.log(`Verdict:  ${kind}${blocksAction ? " (blocks action)" : kind === "deny" || kind === "fail-closed" ? " (does not block)" : ""}`);
+  console.log(`Verdict:  ${kind}${blocksAction ? " (blocks action)" : kind === "deny" || kind === "fail-closed" || kind === "invalid-json" ? " (does not block)" : ""}`);
   if (blockNote) console.log(`Blocking: ${visible(blockNote)}`);
   console.log(`Status:   ${statusPart}  duration: ${result.durationMs}ms  dialect: ${result.dialect}  event: ${visible(result.event)}`);
   if (result.verdict.reason) console.log(`Reason:   ${visible(result.verdict.reason)}`);

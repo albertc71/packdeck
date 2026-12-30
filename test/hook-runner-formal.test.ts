@@ -342,8 +342,9 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
   // Part A: Bounded exhaustive matrix across all 6 dialects x outcomes x failPolicy
   const payloads: Array<{ name: string; stdout: string; expectedByDialect: (d: HookDialect) => string }> = [
     { name: "empty", stdout: "", expectedByDialect: () => "allow" },
-    { name: "empty-obj", stdout: "{}", expectedByDialect: () => "allow" },
+    { name: "empty-obj", stdout: "{}", expectedByDialect: (d) => (d === "cursor" ? "invalid-json" : "allow") },
     { name: "malformed", stdout: "{bad", expectedByDialect: () => "invalid-json" },
+    { name: "malformed-braced", stdout: "{bad}", expectedByDialect: () => "invalid-json" },
     { name: "non-obj", stdout: "[1,2,3]", expectedByDialect: () => "invalid-json" },
     {
       name: "deny",
@@ -353,7 +354,7 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
     {
       name: "ask",
       stdout: JSON.stringify({ decision: "ask", permission: "ask", permissionDecision: "ask", reason: "confirm" }),
-      expectedByDialect: () => "ask",
+      expectedByDialect: (d) => (d === "codex" ? "invalid-json" : "ask"),
     },
     {
       name: "rewrite",
@@ -379,7 +380,7 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
         overwrite: null,
         modifiedArgs: null,
       }),
-      expectedByDialect: () => "allow",
+      expectedByDialect: (d) => (d === "codex" ? "invalid-json" : "allow"),
     },
     {
       name: "non-string-decision",
@@ -404,37 +405,49 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
   let verdictCases = 0;
   for (const dialect of HOOK_DIALECTS) {
     const event = dialect === "cursor" ? "beforeShellExecution" : dialect === "copilot" ? "preToolUse" : "PreToolUse";
-    for (const failClosed of [false, true]) {
-      const expectedFail = failClosed ? "fail-closed" : "fail-open";
-      // For the failure policy each case supplies, not an agent's own default: Copilot documents that a timeout never
-      // blocks.
-      const timeoutBlocks = failClosed && dialect !== "copilot";
+    const documentedClosed = dialect === "claude" || dialect === "codex"
+      ? { onFailure: "block" as const }
+      : dialect === "grok" || dialect === "cursor"
+        ? { failClosed: true }
+        : dialect === "antigravity"
+          ? { enforced: true }
+          : {};
+    const modes: Array<{ label: string; config: Record<string, unknown>; configuredClosed: boolean }> = [
+      { label: "default", config: {}, configuredClosed: false },
+      { label: "documented-closed", config: documentedClosed, configuredClosed: dialect !== "copilot" },
+    ];
+    for (const { label, config, configuredClosed } of modes) {
+      const cmdFailsClosed = configuredClosed || dialect === "copilot";
+      const timeoutFailsClosed = configuredClosed;
+      const invalidFailsClosed = configuredClosed || dialect === "cursor";
+      const expectedCmdFail = cmdFailsClosed ? "fail-closed" : "fail-open";
+      const expectedTimeoutFail = timeoutFailsClosed ? "fail-closed" : "fail-open";
 
       // Timeout, cancel, output flood, exit 1, exit 2
-      const vCancel = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", failClosed, cancelled: true });
+      const vCancel = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", ...config, cancelled: true });
       assert.equal(vCancel.kind, "cancelled");
       assert.equal(vCancel.blocksAction, false);
       verdictCases += 1;
 
-      const vTimeout = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", failClosed, timedOut: true });
-      assert.equal(vTimeout.kind, expectedFail);
-      assert.equal(vTimeout.blocksAction, timeoutBlocks);
+      const vTimeout = parseHookVerdict({ dialect, event, exitCode: null, stdout: "", stderr: "", ...config, timedOut: true });
+      assert.equal(vTimeout.kind, expectedTimeoutFail, `dialect=${dialect} mode=${label} timeout`);
+      assert.equal(vTimeout.blocksAction, timeoutFailsClosed);
       verdictCases += 1;
 
-      const vFlood = parseHookVerdict({ dialect, event, exitCode: 0, stdout: "{}", stderr: "", failClosed, outputLimitExceeded: true });
-      assert.equal(vFlood.kind, expectedFail);
-      assert.equal(vFlood.blocksAction, failClosed);
+      const vFlood = parseHookVerdict({ dialect, event, exitCode: 0, stdout: "{}", stderr: "", ...config, outputLimitExceeded: true });
+      assert.equal(vFlood.kind, expectedCmdFail, `dialect=${dialect} mode=${label} flood`);
+      assert.equal(vFlood.blocksAction, cmdFailsClosed);
       verdictCases += 1;
 
-      const vExit1 = parseHookVerdict({ dialect, event, exitCode: 1, stdout: "", stderr: "err", failClosed });
-      assert.equal(vExit1.kind, expectedFail);
-      assert.equal(vExit1.blocksAction, failClosed);
+      const vExit1 = parseHookVerdict({ dialect, event, exitCode: 1, stdout: "", stderr: "err", ...config });
+      assert.equal(vExit1.kind, expectedCmdFail, `dialect=${dialect} mode=${label} exit1`);
+      assert.equal(vExit1.blocksAction, cmdFailsClosed);
       verdictCases += 1;
 
-      const vExit2 = parseHookVerdict({ dialect, event, exitCode: 2, stdout: "", stderr: "block", failClosed });
+      const vExit2 = parseHookVerdict({ dialect, event, exitCode: 2, stdout: "", stderr: "block", ...config });
       if (dialect === "antigravity") {
-        assert.equal(vExit2.kind, expectedFail);
-        assert.equal(vExit2.blocksAction, failClosed);
+        assert.equal(vExit2.kind, expectedCmdFail);
+        assert.equal(vExit2.blocksAction, cmdFailsClosed);
       } else {
         assert.equal(vExit2.kind, "deny");
         assert.equal(vExit2.blocksAction, true);
@@ -443,7 +456,11 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
 
       // Exit 0 payloads
       for (const p of payloads) {
-        const caseEvent = dialect === "antigravity" && p.name === "inject" ? "PreInvocation" : event;
+        const caseEvent = dialect === "antigravity" && p.name === "inject"
+          ? "PreInvocation"
+          : dialect === "cursor" && p.name === "inject"
+            ? "postToolUse"
+            : event;
         const stdout = dialect === "antigravity" && p.name === "rewrite"
           ? JSON.stringify({ decision: "allow", overwrite: { CommandLine: "ls" } })
           : dialect === "antigravity" && p.name === "null-rewrite-is-allow"
@@ -454,19 +471,35 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
                 ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: "extra context" } }] })
                 : dialect === "antigravity" && (p.name === "deny" || p.name === "ask")
                   ? JSON.stringify({ decision: p.name, reason: "test" })
-                  : p.stdout;
-        const v = parseHookVerdict({ dialect, event: caseEvent, exitCode: 0, stdout, stderr: "", failClosed });
-        assert.equal(v.kind, p.expectedByDialect(dialect), `dialect=${dialect} failClosed=${failClosed} payload=${p.name}`);
+                  : dialect === "codex" && p.name === "ask"
+                    ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "confirm" } })
+                    : dialect === "codex" && p.name === "rewrite"
+                      ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls" } } })
+                      : dialect === "codex" && p.name === "null-rewrite-is-allow"
+                        ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: null } })
+                        : dialect === "codex" && p.name === "inject"
+                          ? JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "extra context" } })
+                          : p.stdout;
+        const v = parseHookVerdict({ dialect, event: caseEvent, exitCode: 0, stdout, stderr: "", ...config });
+        const expectedKind = dialect === "cursor" && configuredClosed && p.name === "empty"
+          ? "fail-closed"
+          : p.expectedByDialect(dialect);
+        assert.equal(v.kind, expectedKind, `dialect=${dialect} mode=${label} payload=${p.name}`);
+        if (expectedKind === "invalid-json") {
+          // Claude Code treats command stdout not wrapped in {...} (such as "{bad" or "[1,2,3]") as plain text, not a failure.
+          const claudePlainText = dialect === "claude" && (p.name === "malformed" || p.name === "non-obj");
+          assert.equal(v.blocksAction, claudePlainText ? false : invalidFailsClosed, `dialect=${dialect} mode=${label} payload=${p.name} blocksAction`);
+        }
         verdictCases += 1;
       }
     }
   }
   // Antigravity Stop rejects unrecognized or non-string decisions and blocks on "continue".
-  for (const failClosed of [false, true]) {
-    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "continue" }), stderr: "", failClosed }).kind, "deny");
-    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "allow" }), stderr: "", failClosed }).kind, "allow");
-    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "bogus" }), stderr: "", failClosed }).kind, "invalid-json");
-    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: 42 }), stderr: "", failClosed }).kind, "invalid-json");
+  for (const enforced of [false, true]) {
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "continue" }), stderr: "", enforced }).kind, "deny");
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "allow" }), stderr: "", enforced }).kind, "allow");
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: "bogus" }), stderr: "", enforced }).kind, "invalid-json");
+    assert.equal(parseHookVerdict({ dialect: "antigravity", event: "Stop", exitCode: 0, stdout: JSON.stringify({ decision: 42 }), stderr: "", enforced }).kind, "invalid-json");
     verdictCases += 4;
   }
   assert.ok(verdictCases >= 184);

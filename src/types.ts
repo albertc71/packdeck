@@ -214,6 +214,7 @@ export interface DuplicateStatus {
 
 export type HookKind = "command" | "http" | "extension" | "prompt";
 export type HookStorageKind = "inline-json" | "inline-toml" | "standalone-file" | "extension" | "library-part" | "policy";
+export type HookFailureAction = "block" | "continue";
 
 export interface AntigravityHookFileRejection {
   file: string;
@@ -247,6 +248,7 @@ export interface HookRecord {
   host?: string | null;
   timeout?: number;
   failClosed?: boolean;
+  onFailure?: HookFailureAction;
   async?: boolean;
   asyncRewake?: boolean;
   env?: Record<string, string>;
@@ -310,6 +312,7 @@ export interface StashedHookEntry {
     url?: string;
     timeout?: number;
     failClosed?: boolean;
+    onFailure?: HookFailureAction;
     async?: boolean;
     asyncRewake?: boolean;
     env?: Record<string, string>;
@@ -370,6 +373,9 @@ export interface EntityQuarantineEntry {
     url?: string;
     timeout?: number;
     failClosed?: boolean;
+    onFailure?: HookFailureAction;
+    async?: boolean;
+    asyncRewake?: boolean;
     description?: string;
     model?: string;
     tools?: string[];
