@@ -14,7 +14,7 @@ import { agentName, reloadLine, HARNESSES } from "../src/harness-registry.ts";
 import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { type Operation } from "../src/plugins.ts";
 import { loadProfiles, loadState } from "../src/store.ts";
-import { tomlStringArrayItems } from "../src/toml-edit.ts";
+import { assignmentValue, tomlStringArrayItems } from "../src/toml-edit.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFiles, agentFolders, closed, filesOf, inside, passesThrough } from "./agent-folders.ts";
 import { tree } from "./build-draft-fixture.ts";
@@ -264,10 +264,23 @@ test("bounded check: Undo beside a closed Grok Build plugin folder, inner folder
 
       const configBook = Object.values(loadState(path.join(world.home, ".packdeck")).files).find((b) => path.basename(b.path) === "config.toml" && b.path.includes(".grok"));
       assert.ok(configBook && configBook.entries.length > 0, `${label}: config.toml journal preserved`);
-      const firstRawIdx = configBook.entries.findIndex((e) => e.pointer.startsWith("tarr-raw:"));
-      if (firstRawIdx !== -1) {
-        assert.equal(configBook.entries.slice(firstRawIdx).every((e) => e.pointer.startsWith("tarr-raw:")), true, `${label}: tarr-raw stays last`);
+      const dailyEntry = configBook.entries.find((e) => e.pointer === "tarr:plugins.enabled/pd-daily");
+      assert.ok(dailyEntry, `${label}: pd-daily journal entry exists`);
+      if (!scenario.dailyActiveBeforeSet) assert.equal(dailyEntry.undoHeld, true, `${label}: pd-daily entry marked undoHeld`);
+      if (releaseClosed) {
+        const releaseEntry = configBook.entries.find((e) => e.pointer === "tarr:plugins.enabled/pd-release");
+        assert.ok(releaseEntry && releaseEntry.undoHeld === true, `${label}: closed pd-release entry marked undoHeld`);
       }
+      if (scenario.grokConfig === null) {
+        assert.equal(configBook.entries.find((e) => e.pointer === "toml-present:[plugins]")?.undoHeld, true, `${label}: table creation entry held`);
+        assert.equal(configBook.entries.find((e) => e.pointer === "tarr-key:plugins/enabled")?.undoHeld, true, `${label}: key creation entry held`);
+      }
+      const firstRawIdx = configBook.entries.findIndex((e) => e.pointer.startsWith("tarr-raw:"));
+      assert.notEqual(firstRawIdx, -1, `${label}: tarr-raw snapshot exists`);
+      assert.equal(configBook.entries.slice(firstRawIdx).every((e) => e.pointer.startsWith("tarr-raw:")), true, `${label}: tarr-raw stays last`);
+      const enabledRaw = configBook.entries.find((e) => e.pointer === "tarr-raw:plugins/enabled");
+      assert.ok(enabledRaw, `${label}: tarr-raw:plugins/enabled exists`);
+      assert.equal(enabledRaw.wrote, assignmentValue(afterUndoGrokConfig, "[plugins]", "enabled"), `${label}: tarr-raw wrote matches current config.toml`);
 
       if (scenario.dailyActiveBeforeSet) {
         world.engine.on("Daily");
@@ -347,7 +360,6 @@ test("Undo handles closed ~/.grok/plugins after removing plugins (after === '-')
 });
 
 test("older Undo carries closed-parent plugin absence through History whether ~/.grok/plugins stays closed or reopens between Undos", { skip }, (t) => {
-  // Path A: remaining closed across both Undos.
   const stayClosed = prepared(t);
   stayClosed.engine.on("Daily");
   applySet(stayClosed.engine, [{ op: "switch", id: "profile:Release", enabled: true }]);
@@ -378,7 +390,6 @@ test("older Undo carries closed-parent plugin absence through History whether ~/
   stayClosed.engine.restore();
   assert.deepEqual(agentFiles(stayClosed.home), stayClosed.original);
 
-  // Path B: reopening ~/.grok/plugins between the two Undos (also across an intervening view-only set).
   for (const grokConfig of [undefined, null] as const) {
     const reopened = prepared(t, { grokConfig });
     reopened.engine.on("Daily");
@@ -403,8 +414,6 @@ test("older Undo carries closed-parent plugin absence through History whether ~/
     if (grokConfig === null) assert.equal(fs.existsSync(reopened.at(GROK_CONFIG)), false);
   }
 
-  // Path C: Set 1 edited Daily (without touching config.toml), Set 2 turned Daily off, Undo Set 2 closed,
-  // reopen, Undo Set 1 restores both pd-daily on disk and pd-daily in config.toml and ownership.
   const editThenOff = prepared(t);
   editThenOff.engine.on("Daily");
   const beforeEditPlugin = tree(editThenOff.at(PD_DAILY));
@@ -481,11 +490,9 @@ test("Undo restores Grok config.toml before rebuilding plugins so hook deduplica
     }, null, 2) + "\n");
     const original = agentFiles(world.home);
 
-    // Under default smart-omission, Grok reads Claude's hook so pd-daily omits the duplicate hook.
     world.engine.on("Daily");
     assert.equal(fs.existsSync(world.at(`${PD_DAILY}/hooks/hooks.json`)), false, "duplicate hook omitted before set");
 
-    // Apply a set under disable-compat so config.toml gains [compat.claude] hooks = false and pd-daily gets the hook.
     world.write(".packdeck/settings.json", JSON.stringify({ grokDedupeMode: "disable-compat" }, null, 2) + "\n");
     applySet(world.engine, [
       { op: "add-member", profile: "profile:Daily", pack: `pack:${world.extra}` },
@@ -494,7 +501,6 @@ test("Undo restores Grok config.toml before rebuilding plugins so hook deduplica
     assert.match(fs.readFileSync(world.at(GROK_CONFIG), "utf8"), /\[compat\.claude\]/);
     assert.equal(fs.existsSync(world.at(`${PD_DAILY}/hooks/hooks.json`)), true, "hook present while compat disabled");
 
-    // Switch back to smart-omission before Undo: Undo restores config.toml first, so rebuilds see Claude compat back on.
     world.write(".packdeck/settings.json", JSON.stringify({ grokDedupeMode: "smart-omission" }, null, 2) + "\n");
     closed(closeRelease ? [world.at(PD_RELEASE)] : [], () => {
       const res = world.engine.plugins.undo();
@@ -542,7 +548,6 @@ test("mid-Undo reopen keeps the held Grok Build plugin record intact", { skip },
 });
 
 test("Undo names a closed unchanged recorded Grok plugin across permission modes, keeps readable audit findings, and picks alphabetically", { skip }, (t) => {
-  // Unchanged recorded pd-daily closed (including denyList 0300) when only Release changed.
   for (const deny of [denyList, denyRead, denyEntry]) {
     const world = prepared(t);
     world.engine.on("Daily");
@@ -566,7 +571,6 @@ test("Undo names a closed unchanged recorded Grok plugin across permission modes
     assert.deepEqual(agentFiles(world.home), world.original);
   }
 
-  // Two closed subfolders inside pd-daily: Undo names first alphabetically and audit warns explicitly on each without deletion advice.
   const twoSubs = prepared(t, { withHook: true });
   twoSubs.engine.on("Daily");
   applySet(twoSubs.engine, [{ op: "add-member", profile: "profile:Daily", pack: `pack:${twoSubs.extra}` }]);
@@ -577,7 +581,6 @@ test("Undo names a closed unchanged recorded Grok plugin across permission modes
     assert.ok(effects.includes(uncheckedAudit(twoSubs.at(`${PD_DAILY}/hooks`))), effects.join("\n"));
   });
 
-  // Readable unapproved hook inside a 0300 (denyList) plugin is still reported by the audit rather than suppressed.
   const readableHook = prepared(t, { withHook: true });
   readableHook.engine.on("Daily");
   readableHook.engine.on("Release");
@@ -589,7 +592,6 @@ test("Undo names a closed unchanged recorded Grok plugin across permission modes
     assert.ok(effects.some((line) => line.includes("hooks/hooks.json") && line.includes("pd-daily")), `readable unapproved hook stays reported:\n${effects.join("\n")}`);
   }, denyList);
 
-  // Unchanged closed pd-daily needing hook refresh when only Release changed.
   const hookWorld = prepared(t, { withHook: true });
   hookWorld.engine.on("Daily");
   hookWorld.engine.on("Release");
@@ -605,7 +607,6 @@ test("Undo names a closed unchanged recorded Grok plugin across permission modes
   assert.equal(hookEffects.some((line) => REMOVAL_ADVICE.test(line)), false, hookEffects.join("\n"));
   assert.deepEqual(loadProfiles(path.join(hookWorld.home, ".packdeck")).find((p) => p.name === "Release")?.members.map((m) => m.packId), [hookWorld.bugs]);
 
-  // Alphabetical naming across creation orders.
   for (const order of [["a-notes", "z-notes"], ["z-notes", "a-notes"]]) {
     const world = prepared(t);
     world.engine.on("Daily");
@@ -718,9 +719,18 @@ test("closed foreign folders, symlinks, edited open folders, and over-limit modi
     applySet(world.engine, item.operations(world));
     const { close = [], expect } = item.tamper(world);
     const packdeckFile = (name: string) => fs.readFileSync(path.join(world.home, ".packdeck", name), "utf8");
+    const pathIdentity = (rel: string) => {
+      const full = world.at(rel);
+      const stat = fs.lstatSync(full, { bigint: true, throwIfNoEntry: false });
+      if (!stat) return undefined;
+      if (stat.isSymbolicLink()) return `link:${fs.readlinkSync(full)}:${stat.dev}:${stat.ino}`;
+      return `${stat.isDirectory() ? "dir" : "file"}:${stat.dev}:${stat.ino}`;
+    };
+    const trackedPaths = [PD_DAILY, GROK_PLUGINS, "moved-daily", "moved-plugins"];
     const historyBefore = packdeckFile("plugin-history.json");
     const stateBefore = packdeckFile("state.json");
     const profilesBefore = packdeckFile("profiles.json");
+    const identitiesBefore = trackedPaths.map(pathIdentity);
     const filesBefore = filesOf(world.home);
     closed(close, () => {
       assert.throws(() => world.engine.plugins.undo(), (error: Error) => {
@@ -732,6 +742,7 @@ test("closed foreign folders, symlinks, edited open folders, and over-limit modi
     assert.equal(packdeckFile("plugin-history.json"), historyBefore, `${item.name}: History unchanged`);
     assert.equal(packdeckFile("state.json"), stateBefore, `${item.name}: state.json unchanged`);
     assert.equal(packdeckFile("profiles.json"), profilesBefore, `${item.name}: profiles.json unchanged`);
+    assert.deepEqual(trackedPaths.map(pathIdentity), identitiesBefore, `${item.name}: folder identities and link targets unchanged`);
     assert.deepEqual(filesOf(world.home), filesBefore, `${item.name}: every protected file and tree unchanged`);
   }
 });
