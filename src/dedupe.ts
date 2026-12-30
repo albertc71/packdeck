@@ -3755,7 +3755,7 @@ export function loadedPlugins(
         const entry = agy?.states.get(slug);
         const folder = entry?.folder ?? path.join(homes.gemini, "plugins", slug);
         // Keep a closed current-profile copy visible so dedupe, hooks and blind-spots report or stop on the closed folder.
-        if (entry?.state === "on" || (entry?.state === "unknown" && closedBy(folder))) {
+        if (entry?.state === "on" || (entry?.state === "unknown" && entry.folder && closedBy(folder))) {
           return [{ harness, profile, slug, folder, installedInCodex: false, manifest: entry.state === "on" ? entry.manifest : null }];
         }
         noteAntigravityUnknown(entry, folder, slug);
@@ -3884,9 +3884,11 @@ function scanPublishedPluginForHarness(
     catch (error) { if (!isGone(error)) throw error; return false; }
   };
   const items: DedupeItem[] = [];
-  const enforceBoundary = !profile && harness === "antigravity";
+  const enforceBoundary = harness === "antigravity";
   let realRoot: string | undefined;
   if (enforceBoundary) {
+    const closed = profile && closedBy(pluginDir);
+    if (closed) throw closed;
     try {
       realRoot = resolveLinks(pluginDir);
     } catch (error) {
@@ -3919,31 +3921,29 @@ function scanPublishedPluginForHarness(
   }
 
   // 1. Published skills from the harness's manifest roots.
-  {
-    const uncheckable = (closed: ClosedFolder) =>
-      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: closed.path, message: `${couldNotOpen(closed)}, so it cannot check which skills ${agentName(harness)} loads from there` });
-    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, manifest, slug, boundary, uncheckable, planned)) {
-      const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot, undefined, boundary?.realRoot, planned);
-      if (!identity && planned) throw new Error(`Cannot preview ${skill.directory}`);
-      if (!identity) continue;
-      items.push({
-        id: `published:${slug}:skill:${skill.name}`,
-        kind: "skill",
-        name: skill.name,
-        root: `published:${slug}`,
-        sourceKind: "profile",
-        profileName: profile?.name,
-        slug,
-        path: skill.directory,
-        identity,
-        targetHarnesses: [harness],
-      });
-    }
-    if (planned) return items;
-    if (harness === "claude") {
-      for (const hook of pluginSkillHooks(pluginDir, slug, false, manifest)) {
-        items.push({ ...hook, sourceKind: "profile", profileName: profile?.name, slug, targetHarnesses: [harness] });
-      }
+  const uncheckable = (closed: ClosedFolder) =>
+    pushWarningOnce(warnings, { code: "unreadable-path", harness, path: closed.path, message: `${couldNotOpen(closed)}, so it cannot check which skills ${agentName(harness)} loads from there` });
+  for (const { absRoot, skill } of publishedSkillDirs(pluginDir, manifest, slug, boundary, uncheckable, planned)) {
+    const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot, undefined, boundary?.realRoot, planned);
+    if (!identity && planned) throw new Error(`Cannot preview ${skill.directory}`);
+    if (!identity) continue;
+    items.push({
+      id: `published:${slug}:skill:${skill.name}`,
+      kind: "skill",
+      name: skill.name,
+      root: `published:${slug}`,
+      sourceKind: "profile",
+      profileName: profile?.name,
+      slug,
+      path: skill.directory,
+      identity,
+      targetHarnesses: [harness],
+    });
+  }
+  if (planned) return items;
+  if (harness === "claude") {
+    for (const hook of pluginSkillHooks(pluginDir, slug, false, manifest)) {
+      items.push({ ...hook, sourceKind: "profile", profileName: profile?.name, slug, targetHarnesses: [harness] });
     }
   }
 
@@ -3963,16 +3963,32 @@ function scanPublishedPluginForHarness(
       ? read.agents.filter((entry): entry is string => typeof entry === "string")
       : null;
     if (rawAgents !== null) {
-      const realRoot = fs.realpathSync(pluginDir);
+      const root = boundary?.realRoot ?? resolveLinks(pluginDir);
       for (const relAgent of rawAgents) {
-        const full = path.resolve(pluginDir, relAgent);
-        const resolved = resolveWithinPlugin(full, pluginDir, realRoot);
-        if (resolved.status === "closed") throw resolved.error;
-        if (resolved.status === "outside") {
-          pushWarningOnce(warnings, { code: "unreadable-path", harness, path: full, message: `Skipped agent outside the plugin ${slug}: ${relAgent}` });
+        if (relAgent.includes("\0")) {
+          pushWarningOnce(warnings, { code: "unreadable-path", harness, path: pluginDir, message: `Skipped an invalid path in the manifest of ${slug}` });
           continue;
         }
-        if (resolved.status === "gone") continue;
+        const resolved = resolveManifestSubpath(pluginDir, relAgent, root);
+        const full = resolved.status === "inside" ? resolved.full : path.resolve(pluginDir, relAgent);
+        if (resolved.status === "closed") {
+          if (profile && closedAround(resolved.error)) throw resolved.error;
+          pushLinkWarning(warnings, full, resolved.error, harness, false);
+          continue;
+        }
+        if (resolved.status === "gone") {
+          // A missing agent is harmless, but a dangling link or loop must still be named.
+          try {
+            if (fs.lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink()) fs.statSync(full);
+          } catch (error) {
+            pushLinkWarning(warnings, full, error, harness);
+          }
+          continue;
+        }
+        if (resolved.status !== "inside") {
+          pushWarningOnce(warnings, { code: "unreadable-path", harness, path: full, message: `Skipped path outside the plugin ${slug}: ${full}` });
+          continue;
+        }
         const identity = canonicalFileIdentity(full, warnings, harness);
         if (!identity) continue;
         const fallbackName = path.basename(full).replace(/\.md$/i, "");

@@ -278,9 +278,9 @@ function grokPathOrder(a: string, b: string): number {
 }
 
 function readPluginDir(
-  dir: string, recordUnopened: UnopenedRecorder,
-  compare = (a: string, b: string) => a.localeCompare(b),
-  onSkipped?: (entry: fs.Dirent) => void,
+  dir: string,
+  recordUnopened: UnopenedRecorder,
+  ordered = (entries: fs.Dirent[]) => entries.sort((a, b) => a.name.localeCompare(b.name)),
 ): fs.Dirent[] | null {
   let entries: fs.Dirent[];
   try {
@@ -296,11 +296,7 @@ function readPluginDir(
     recordUnopened(dir, closed);
     return null;
   }
-  entries.sort((a, b) => compare(a.name, b.name));
-  if (onSkipped) {
-    for (let i = MAX_DIR_ENTRIES; i < entries.length; i++) onSkipped(entries[i]);
-  }
-  return entries.slice(0, MAX_DIR_ENTRIES);
+  return ordered(entries).slice(0, MAX_DIR_ENTRIES);
 }
 
 // A failure before we know a plugin's name belongs to the scan, not to a made-up plugin record.
@@ -358,18 +354,30 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
 
   // The first Grok entry after which a folder may be hidden or cut off.
   let unsureAfter: string | undefined;
-  function directPlugins(folder: string, home: string, outside: string, onSkipped?: (entry: fs.Dirent) => void): Map<string, string> {
+  function directPlugins(folder: string, home: string, outside: string): Map<string, string> {
     const found = new Map<string, string>();
     if (!inside(folder, [home], outside)) return found;
     const boundary = safeRealPath(folder);
-    // Apply Grok's precedence before the entry cap so a later copy cannot displace the winner.
-    const entries = readPluginDir(folder, record, agent === "grok" ? grokPathOrder : undefined, onSkipped) ?? [];
-    for (const entry of entries) {
-      // Grok includes hidden plugins when deciding which directory wins a name collision.
-      if (entry.name.startsWith(".") && agent !== "grok") {
-        onSkipped?.(entry);
-        continue;
+    // Apply each agent's precedence before the cap so a later copy cannot displace the winner.
+    const entries = readPluginDir(folder, record, (all) => {
+      if (agent === "grok") return all.sort((a, b) => grokPathOrder(a.name, b.name));
+      const candidates = all.filter((entry) => {
+        if (!entry.isDirectory() && !entry.isSymbolicLink()) return false;
+        if (!entry.name.startsWith(".")) return true;
+        skipped.set(entry.name, "Could not check this plugin folder");
+        return false;
+      });
+      const ordered = antigravityOrder(candidates, (entry) => entry.name);
+      if (candidates.length > MAX_DIR_ENTRIES) {
+        const detail = `Only the first ${MAX_DIR_ENTRIES} plugin folders were checked; some plugins may be missing`;
+        scan.incomplete = true;
+        folderWarnings.set(folder, detail);
+        for (const entry of ordered.slice(MAX_DIR_ENTRIES)) skipped.set(entry.name, detail);
+        scan.warnings.push(`${label}: ${detail}`);
       }
+      return ordered;
+    }) ?? [];
+    for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
       const plugin = path.join(folder, entry.name);
       let target: string | undefined;
@@ -380,7 +388,6 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
         if (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP") continue;
       }
       if (!target || !boundary || !insideRoot(target, [boundary])) {
-        onSkipped?.(entry);
         if (agent === "grok") unsureAfter ??= entry.name;
         const reason = agent === "antigravity" && (!target || !boundary) ? "could not resolve plugin folder" : "skipped plugin symlink outside plugins/";
         skipped.set(entry.name, `${reason}: ${entry.name}`);
@@ -2492,15 +2499,11 @@ function inspectAntigravityPluginFolders(
   options: { includeParts?: boolean } = {},
 ): AntigravityPluginCatalog {
   const pluginsDir = path.join(geminiHome, "plugins");
-  const folderMap = folders.directPlugins(pluginsDir, geminiHome, "skipped plugins symlink outside Gemini config home", (entry) => {
-    if (entry.isDirectory() || entry.isSymbolicLink()) folders.skipped.set(entry.name, "Could not check this plugin folder");
-  });
+  const folderMap = folders.directPlugins(pluginsDir, geminiHome, "skipped plugins symlink outside Gemini config home");
   const blockedPluginsDir = folders.blocked.has(pluginsDir);
   const pluginsDirWarning = folders.folderWarnings.get(pluginsDir);
   const skippedPlugins = new Map(folders.skipped);
-  const orderedFolders = [...folderMap.keys()]
-    .map((pluginId) => ({ pluginId, key: antigravityLoadKey(pluginId) }))
-    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const orderedFolders = [...folderMap.keys()];
   const scanned = new Map<string, {
     folder: string;
     manifest: Record<string, unknown> | null;
@@ -2510,7 +2513,7 @@ function inspectAntigravityPluginFolders(
     warnings: string[];
     unopenedFolders: NativePluginUnopenedFolder[];
   }>();
-  for (const { pluginId } of orderedFolders) {
+  for (const pluginId of orderedFolders) {
     const folder = folderMap.get(pluginId)!;
     const warnings: string[] = [];
     const folder = folderMap.get(pluginId) ?? null;
@@ -2573,13 +2576,11 @@ function inspectAntigravityPluginFolders(
       const more = refused.length > 1 ? ` and ${refused.length - 1} more` : "";
       const ignored = `Antigravity ignores every entry in config.json plugins because of an invalid value for "${safeString(refused[0], 100) ?? ""}"${more}`;
       const loadOrder = includeConfigOnly
-        ? [...new Set<string>([...Object.keys(configPlugins), ...folderMap.keys()])]
-            .map((pluginId) => ({ pluginId, key: antigravityLoadKey(pluginId) }))
-            .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+        ? antigravityOrder([...new Set([...Object.keys(configPlugins), ...orderedFolders])], (id) => id)
         : orderedFolders;
       const loadedNames = new Set<string>();
       const resolved = new Map<string, AntigravityPluginState>();
-      for (const { pluginId } of loadOrder) {
+      for (const pluginId of loadOrder) {
         const entry = scanned.get(pluginId);
         const folder = entry?.folder ?? null;
         const warnings = entry ? [...entry.warnings] : [];
@@ -2598,7 +2599,7 @@ function inspectAntigravityPluginFolders(
         const fault = entry?.fault ?? null;
         const loadedName = typeof manifest?.name === "string" && manifest.name ? manifest.name : pluginId;
         let stateKind: NativePluginState = "unknown";
-        let stateDetail = "Present in Antigravity plugins folder";
+        let stateDetail: string;
         if (manifestStatus === "checked" && !manifest) {
           stateKind = "off";
           stateDetail = "No Antigravity plugin manifest in this folder";

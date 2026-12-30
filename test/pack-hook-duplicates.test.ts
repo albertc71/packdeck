@@ -2802,6 +2802,94 @@ test("dedupe reads only agents inside the installed plugin from Antigravity's pr
   }
 });
 
+test("dedupe keeps both walks of Antigravity skills and the default agent search inside the plugin", (t) => {
+  const { root, homes, panel, add, profileOn } = open(t);
+  if (!canLinkFiles(t, root)) return;
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  const outside = path.join(root, "private");
+  const link = (source: string, dest: string, dir = false) => {
+    const at = path.join(copy, dest);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.symlinkSync(source, at, dir ? "junction" : "file");
+  };
+  write(path.join(copy, "plugin.json"), JSON.stringify({ skills: [], agents: [] }));
+  write(path.join(copy, ".antigravity-plugin", "plugin.json"), JSON.stringify({ skills: ["external", "skills"] }));
+  for (const file of ["SKILL.md", "agent.md", "notes.txt"]) write(path.join(outside, file), "Private.\n");
+  link(outside, "external", true);
+  link(outside, "skills/external", true);
+  link(path.join(outside, "SKILL.md"), "skills/hidden/SKILL.md");
+  const known = path.join(copy, "text", "SKILL.md");
+  write(known, "---\nname: known\n---\nKnown.\n");
+  link(known, "skills/known/SKILL.md");
+  write(path.join(copy, "skills/mixed/SKILL.md"), "Mixed.\n");
+  link(path.join(outside, "notes.txt"), "skills/mixed/notes.txt");
+  const agent = path.join(copy, "reviews", "reader.md");
+  write(agent, "Review.\n");
+  link(outside, "reviews/hidden", true);
+  link(path.join(outside, "agent.md"), "reviews/direct.md");
+  link(path.join(outside, "agent.md"), "reviews/nested/agent.md");
+  if (process.platform !== "win32") {
+    fs.mkdirSync(path.join(outside, "sub"));
+    write(path.join(outside, "reader.md"), "Private.\n");
+    link(path.join(outside, "sub"), "reviews/via", true);
+    link("via/../reader.md", "reviews/alias.md");
+  }
+  const read = t.mock.method(fs, "readFileSync");
+  const openFile = t.mock.method(fs, "openSync");
+  const list = t.mock.method(fs, "readdirSync");
+  for (const target of [outside, path.dirname(agent)]) {
+    link(target, "agents", true);
+    for (const fix of [false, true]) {
+      for (const spy of [list, read, openFile]) spy.mock.resetCalls();
+      const report = panel["packdeck.dedupe"]({ fix });
+      const accessed = [list, read, openFile].flatMap((spy) => spy.mock.calls.flatMap(({ arguments: [file] }) =>
+        typeof file === "string" && (file.startsWith(copy) || file.startsWith(outside)) && fs.existsSync(file) ? [fs.realpathSync.native(file)] : []));
+      assert.deepEqual(accessed.filter((file) => file.startsWith(fs.realpathSync(outside))), [], "no outside tree listed or file opened");
+      assert.ok(accessed.includes(fs.realpathSync(known)), "in-plugin skill link");
+      assert.equal(accessed.includes(fs.realpathSync(agent)), target !== outside, "in-plugin agent folder link");
+      assert.ok(report.warnings.some((w) => w.harness === "antigravity" && /outside.*plugin/i.test(w.message)));
+    }
+    fs.unlinkSync(path.join(copy, "agents"));
+  }
+});
+
+test("dedupe warns about invalid agent paths without aborting after Apply", (t) => {
+  const { homes, panel, add, profileOn } = open(t);
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  write(path.join(copy, ".antigravity-plugin", "plugin.json"), JSON.stringify({ agents: ["bad\0path", "absent.md"] }));
+  for (const fix of [false, true]) {
+    const report = panel["packdeck.dedupe"]({ fix });
+    assert.equal(report.clean, false);
+    assert.ok(report.warnings.some((w) => w.path === copy && /invalid path/i.test(w.message)));
+    assert.ok(!report.warnings.some((w) => w.path?.endsWith("absent.md")));
+  }
+});
+
+test("dedupe distinguishes absent agents from dangling links and loops in both plugin manifests", (t) => {
+  const { root, homes, plugin, panel, add, profileOn } = open(t);
+  if (!canLinkFiles(t, root)) return;
+  add("team", [{ command: "echo guard" }]);
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  for (const [folder, manifest] of [[plugin, ".claude-plugin"], [copy, ".antigravity-plugin"]]) {
+    write(path.join(folder, manifest, "plugin.json"), JSON.stringify({ agents: ["absent.md", "dangling.md", "loop.md"] }));
+    fs.symlinkSync("absent.md", path.join(folder, "dangling.md"), "file");
+    fs.symlinkSync("loop.md", path.join(folder, "loop.md"), "file");
+  }
+  const report = panel["packdeck.dedupe"]({});
+  for (const folder of [plugin, copy]) {
+    const warning = (file: string) => report.warnings.find((w) => w.path === path.join(folder, file));
+    assert.equal(warning("absent.md"), undefined);
+    assert.equal(warning("dangling.md")?.code, "broken-symlink");
+    assert.equal(warning("loop.md")?.code, "unreadable-path");
+  }
+  assert.equal(report.clean, false);
+});
+
 test("a skill and a subagent in two switched-on profiles are listed for the agents given both plugins, and for Antigravity only while it holds both copies", (t) => {
   const { homes, plugin, panel, add, profileOn } = open(t);
   add("team", [{ command: "echo hi" }], { "skills/ship/SKILL.md": "---\nname: ship\ndescription: Ships a release.\n---\nShip it.\n", "agents/reviewer.md": "---\nname: reviewer\ndescription: Reviews a change.\n---\nReview it.\n" });
@@ -3737,6 +3825,35 @@ test("bounded check: earlier same-name Antigravity folders, renamed/deleted prof
     const loadoutLinked = computeLoadout(homes, homes.packdeck);
     assert.equal(loadoutLinked.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 1);
     assert.ok(loadoutLinked.warnings.some((w) => w.path === copy));
+  }
+});
+
+test("Antigravity discovery counts plugin candidates, not ordinary files, and reports a cutoff for current and former copies", (t) => {
+  const { homes, panel, plugin, add, allowAll, profileOn, reported } = open(t);
+  add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const plugins = path.join(homes.gemini, "plugins");
+  const copy = path.join(plugins, "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command: "echo guard" }]));
+  for (let i = 0; i < 500; i++) write(path.join(plugins, `a${i}.txt`), "");
+  assert.deepEqual(reported(), ["antigravity"], "ordinary files do not hide a loaded duplicate");
+  for (let i = 0; i < 499; i++) fs.mkdirSync(path.join(plugins, `b${i}`));
+  assert.deepEqual(reported(), ["antigravity"], "the 500th folder is inspected");
+  assert.ok(!scanNativePlugins(homes, homes.packdeck).incomplete);
+  fs.mkdirSync(path.join(plugins, "b499"));
+  for (const former of [false, true]) {
+    if (former) {
+      panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+      panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+    }
+    const native = scanNativePlugins(homes, homes.packdeck);
+    assert.ok(native.incomplete && native.warnings.some((w) => w.includes("500")));
+    const report = panel["packdeck.dedupe"]({});
+    assert.equal(report.clean, false);
+    assert.ok(report.warnings.some((w) => w.path === plugins && w.message.includes("500")));
+    assert.ok(computeLoadout(homes, homes.packdeck).warnings.some((w) => w.path === plugins && w.message.includes("500")));
   }
 });
 

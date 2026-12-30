@@ -7673,7 +7673,9 @@ export function antigravitySwitchPreview(home: string, gemini: string, packs: Pa
   const { state, error } = readState(home);
   if (error) return () => new Map<string, boolean | undefined>();
   const place = placeKey(gemini);
-  const managed = [...installed].filter((slug) => foreignAntigravityCopy(gemini, place, state, slug) === null);
+  // Apply writes the destination name, not the qualified takeover id. Check ownership of exactly that name.
+  const destinations = new Set([...installed].map((id) => id.split("@")[0]));
+  const managed = new Set([...destinations].filter((slug) => foreignAntigravityCopy(gemini, place, state, slug) === null));
   const takeovers: StateFile["takeovers"] = [];
   for (const pluginId of Object.keys(plugins)) {
     const pack = takeoverPack(packs, pluginId);
@@ -7681,8 +7683,12 @@ export function antigravitySwitchPreview(home: string, gemini: string, packs: Pa
   }
   const single = loadSettings(home).singleSkillSwitch === "on";
   return (profiles: Profile[]) => {
-    const desired = desiredPlugins("antigravity", profiles, takeovers, single);
-    return new Map(managed.map((slug) => [slug, desired.get(slug)]));
+    const writes = new Map<string, boolean>();
+    for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, single)) {
+      const slug = id.split("@")[0];
+      if (managed.has(slug)) writes.set(slug, enabled);
+    }
+    return writes;
   };
 }
 
