@@ -590,8 +590,12 @@ const formatFieldSegment = (key: string) =>
 
 // Checks a Codex hook's exit-0 JSON object in Codex's own order: serde wire deserialization (schema.rs) before
 // event-specific semantic checks (output_parser.rs), naming the field that makes Codex refuse the answer.
+export function isCodexModeledEvent(event: string): boolean {
+  return Object.hasOwn(CODEX_OUTPUT_SCHEMA, event);
+}
+
 export function codexJsonRefusal(event: string, spelled: string, json: Record<string, unknown>): string | null {
-  const schema = Object.hasOwn(CODEX_OUTPUT_SCHEMA, event) ? CODEX_OUTPUT_SCHEMA[event] : undefined;
+  const schema = isCodexModeledEvent(event) ? CODEX_OUTPUT_SCHEMA[event] : undefined;
   if (!schema) return null;
 
   for (const key of Object.keys(json)) {
@@ -722,7 +726,7 @@ export function codexJsonRefusal(event: string, spelled: string, json: Record<st
 // PostModelRequest, or unknown events): rejects unsupported control fields so they cannot surface as
 // ask/rewrite verdicts or forward deeply nested updatedInput.
 export function codexUnmodeledControlRefusal(event: string, json: Record<string, unknown>): string | null {
-  if (Object.hasOwn(CODEX_OUTPUT_SCHEMA, event)) return null;
+  if (isCodexModeledEvent(event)) return null;
   const nested = isRecord(json.hookSpecificOutput) ? json.hookSpecificOutput : {};
   const refused = json.permissionDecision != null
     ? "permissionDecision"
@@ -734,13 +738,11 @@ export function codexUnmodeledControlRefusal(event: string, json: Record<string,
           ? "permission"
           : json.terminationBehavior != null
             ? "terminationBehavior"
-            : isRecord(json.hookSpecificOutput) && nested.hookEventName !== event
-              ? "hookEventName"
-              : json.decision != null
-                ? (typeof json.decision === "string" ? `decision: "${json.decision}"` : "decision")
-                : nested.updatedInput != null || json.updatedInput != null || json.updated_input != null
-                  ? "updatedInput"
-                  : null;
+            : json.decision != null
+              ? (typeof json.decision === "string" ? `decision: "${json.decision}"` : "decision")
+              : nested.updatedInput != null || json.updatedInput != null || json.updated_input != null
+                ? "updatedInput"
+                : null;
   return refused ? `Codex ${event} does not support ${refused}` : null;
 }
 
@@ -890,16 +892,20 @@ function documentedBlockingResult(
   const cannot = `A hook cannot block ${event} in ${agent}`;
   const rule = BLOCKING[dialect].get(normalizeHookEvent(event))?.rule;
   const documented = documentedEvent(dialect, event);
+  const kind: HookKind = outcome.httpStatus !== undefined ? "http" : "command";
+  const codexSkippedAsync = dialect === "codex" && isBackgroundCommand(dialect, outcome, kind) && outcome.onFailure === "block";
   if (rule?.length === 0) {
+    if (codexSkippedAsync) {
+      return { blocks: false, note: `${cannot}. Codex skips async command hooks configured with onFailure: "block".` };
+    }
     if (codexExitZero) {
       const detail = codexJsonRefusal(documented, event, verdict.parsedJson!);
       if (detail) return { blocks: false, note: `${cannot}. ${agent} refuses this answer: ${detail}.` };
     }
     return { blocks: false, note: `${cannot}.` };
   }
-  const kind: HookKind = outcome.httpStatus !== undefined ? "http" : "command";
   if (isBackgroundCommand(dialect, outcome, kind)) {
-    if (dialect === "codex" && outcome.onFailure === "block") {
+    if (codexSkippedAsync) {
       return { blocks: false, note: 'Codex skips async command hooks configured with onFailure: "block".' };
     }
     const note = `A background command hook cannot block ${event} in ${agent}`;

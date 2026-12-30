@@ -26,6 +26,7 @@ import {
   HOOK_DIALECTS,
   ignoredFailureSettingWarning,
   inferHookDialect,
+  isCodexModeledEvent,
   isCursorPermissionEvent,
   isHookDialect,
   isPascalCaseEvent,
@@ -3008,11 +3009,11 @@ function parseClaudeFamilyJson(
       parsedJson: obj,
     };
   }
-  // Claude Code validates hookSpecificOutput.hookEventName before honoring continue: false or non-denials
-  // (PreToolUse also matches PreSkillShellCommand in Claude Code).
-  if (hso !== null && base.dialect === "claude") {
+  // Claude Code (and Codex events without a modeled output schema) validate hookSpecificOutput.hookEventName
+  // before honoring continue: false or non-denials (PreToolUse also matches PreSkillShellCommand in Claude Code).
+  if (hso !== null && (base.dialect === "claude" || (base.dialect === "codex" && !isCodexModeledEvent(docEvent)))) {
     const hsoNamed = hso.hookEventName === docEvent
-      || (docEvent === "PreSkillShellCommand" && hso.hookEventName === "PreToolUse");
+      || (base.dialect === "claude" && docEvent === "PreSkillShellCommand" && hso.hookEventName === "PreToolUse");
     if (!hsoNamed) {
       return {
         ...invalid,

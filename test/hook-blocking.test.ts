@@ -221,7 +221,15 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
     for (const event of [...known, ...otherEvents(dialect), "SomeFutureEvent"]) {
       const expected = (kind: string, answers: string[], spelled: string, run: Run, configEntry?: FailureConfigEntry): { blocks: boolean; note?: string } => {
         const cannot = `A hook cannot block ${spelled} in ${agent}`;
-        if (has(unblockable, event)) return { blocks: false, note: `${cannot}.` };
+        if (has(unblockable, event)) {
+          const skipped = run.httpStatus === undefined && Boolean(configEntry?.skippedAgents?.includes(dialect));
+          return {
+            blocks: false,
+            note: skipped
+              ? `${cannot}. Codex skips async command hooks configured with onFailure: "block".`
+              : `${cannot}.`,
+          };
+        }
         if (run.httpStatus === undefined && configEntry?.backgroundAgents?.includes(dialect)) {
           if (configEntry.skippedAgents?.includes(dialect)) {
             return { blocks: false, note: 'Codex skips async command hooks configured with onFailure: "block".' };
@@ -256,15 +264,12 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
         for (const spelled of new Set([event, event === "SomeFutureEvent" ? event : snakeCase(event)])) {
           const verdict = parseHookVerdict({ dialect, event: spelled, ...run });
           const exp = expected(kind, answers, spelled, run, configEntry);
-          const isBg = run.httpStatus === undefined && Boolean(configEntry?.backgroundAgents?.includes(dialect));
-          const isSkipped = Boolean(configEntry?.skippedAgents?.includes(dialect));
+          const isSkipped = run.httpStatus === undefined && Boolean(configEntry?.skippedAgents?.includes(dialect));
           if (codexDetail && !isSkipped) {
             const detail = codexDetail(spelled);
-            exp.note = isBg
-              ? `A background command hook cannot block ${spelled} in Codex. Codex refuses this answer: ${detail}.`
-              : exp.blocks
-                ? `Codex blocks ${spelled} because it refuses this answer: ${detail}.`
-                : `Codex refuses this ${spelled} answer: ${detail}.`;
+            exp.note = exp.blocks
+              ? `Codex blocks ${spelled} because it refuses this answer: ${detail}.`
+              : `Codex refuses this ${spelled} answer: ${detail}.`;
           }
           assert.deepEqual(
             { kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote },
@@ -312,7 +317,6 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             continue;
           }
           const closed = configFailsClosed(entry, dialect);
-          const isBg = (entry.backgroundAgents ?? []).includes(dialect);
           // "For permission hooks", "a response that doesn't match the hook's schema blocks the action", so one without a
           // permission does even when failClosed is false.
           const unusable = dialect === "cursor" && has(blockedBy["permission: deny"], event) && !("permission" in json);
@@ -322,20 +326,18 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
             const verdict = parseHookVerdict({ dialect, event: spelled, ...prints(json, config) });
             const isInterrupt = event === "Interrupt";
             const isSkipped = Boolean(entry.skippedAgents?.includes(dialect));
-            if (detail && (isInterrupt || !isSkipped)) {
+            if (detail && !isSkipped) {
               const after = afterwards?.[event];
               const note = isInterrupt
                 ? `A hook cannot block ${spelled} in ${agent}. Codex refuses this answer: ${detail}.`
-                : isBg
-                  ? `A background command hook cannot block ${spelled} in ${agent}. Codex refuses this answer: ${detail}.`
-                  : after
-                    ? `A hook cannot block ${spelled} in ${agent}, ${after.still}, ${closed ? "as Codex does here because it refuses this answer" : "but Codex refuses this answer"}: ${detail}.`
-                    : closed
-                      ? `Codex blocks ${spelled} because it refuses this answer: ${detail}.`
-                      : `Codex refuses this ${spelled} answer: ${detail}.`;
+                : after
+                  ? `A hook cannot block ${spelled} in ${agent}, ${after.still}, ${closed ? "as Codex does here because it refuses this answer" : "but Codex refuses this answer"}: ${detail}.`
+                  : closed
+                    ? `Codex blocks ${spelled} because it refuses this answer: ${detail}.`
+                    : `Codex refuses this ${spelled} answer: ${detail}.`;
               assert.deepEqual(
                 { kind: verdict.kind, blocks: verdict.blocksAction, note: verdict.blockNote },
-                { kind: "deny", blocks: !isInterrupt && !isBg && !after && closed, note },
+                { kind: "deny", blocks: !isInterrupt && !after && closed, note },
                 `${agent} ${spelled}: the hook ${how} (${name})`,
               );
             } else {
@@ -2965,7 +2967,24 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
           : "A background command hook cannot block PreToolUse in Codex.",
       },
     );
-    checked += 3;
+    // Interrupt with async: true + onFailure: "block" is skipped before parsing, keeping the cannot-block sentence
+    // while reporting the skip instead of claiming Codex refused the answer.
+    const asyncInterrupt = parseHookVerdict({
+      dialect: "codex",
+      event: "Interrupt",
+      ...prints({ extra: true }, { async: true, ...extra }),
+    });
+    assert.deepEqual(
+      { kind: asyncInterrupt.kind, blocks: asyncInterrupt.blocksAction, note: asyncInterrupt.blockNote },
+      {
+        kind: "invalid-json",
+        blocks: false,
+        note: closed
+          ? 'A hook cannot block Interrupt in Codex. Codex skips async command hooks configured with onFailure: "block".'
+          : "A hook cannot block Interrupt in Codex. Codex refuses this answer: extra is not an accepted field.",
+      },
+    );
+    checked += 4;
 
     // PostToolUse updatedMCPToolOutput at depth 128 refuses and drops parsedJson; unknown field with 20,000 nested
     // arrays also drops parsedJson so structuredClone succeeds.
@@ -3018,7 +3037,6 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
         [{ updatedInput: { command: "ls" } }, "updatedInput"],
         [{ updated_input: { command: "ls" } }, "updatedInput"],
         [{ hookSpecificOutput: { hookEventName: event, updatedInput: { command: "ls" } } }, "updatedInput"],
-        [{ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "note" } }, "hookEventName"],
         [{ decision: "approve" }, 'decision: "approve"'],
         [{ decision: "ask" }, 'decision: "ask"'],
         [{ permissionDecision: "allow" }, "permissionDecision"],
@@ -3043,6 +3061,35 @@ test("bounded check: Codex exit-0 JSON output schema acceptance (11 schema-model
             note: invalidNote,
           },
           `Codex unmodeled ${event} (${closed ? "onFailure:block" : "open"}): ${JSON.stringify(payload)}`,
+        );
+        checked += 1;
+      }
+
+      // Missing or mismatched hookSpecificOutput.hookEventName on unmodeled Codex events fails before continue: false
+      // with the actionable requires-hookEventName error, preserving saved Expect deny outcomes.
+      for (const badHsoPayload of [
+        { hookSpecificOutput: {} },
+        { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: "note" } },
+        { continue: false, hookSpecificOutput: {} },
+        { continue: false, hookSpecificOutput: { hookEventName: "PreToolUse" } },
+      ]) {
+        const res = parseHookVerdict({ dialect: "codex", event, ...prints(badHsoPayload, extra) });
+        assert.deepEqual(
+          {
+            kind: res.kind,
+            blocks: res.blocksAction,
+            parseError: res.parseError,
+            reason: res.reason,
+            note: res.blockNote,
+          },
+          {
+            kind: "invalid-json",
+            blocks: false,
+            parseError: `${event} hookSpecificOutput requires hookEventName "${event}"`,
+            reason: `${event} hookSpecificOutput requires hookEventName: "${event}".`,
+            note: invalidNote,
+          },
+          `Codex unmodeled ${event} bad hookEventName (${closed ? "onFailure:block" : "open"}): ${JSON.stringify(badHsoPayload)}`,
         );
         checked += 1;
       }
@@ -3135,12 +3182,14 @@ console.log(JSON.stringify(cmd.includes("typo")
       ],
       Interrupt: [
         jsonHook("interrupt-bad-field.mjs", { extra: true }, { onFailure: "block" }),
+        jsonHook("interrupt-skipped-extra.mjs", { extra: true }, { async: true, onFailure: "block" }),
       ],
       SessionStart: [
         jsonHook("session-decision-null.mjs", { decision: null, continue: false, stopReason: "Blocked." }),
       ],
       SessionEnd: [
         writeHook("session-end-deep-updated-input.mjs", `console.log('{"updatedInput":' + '['.repeat(20000) + ']'.repeat(20000) + '}');\n`),
+        jsonHook("session-end-continue-missing-hso-name.mjs", { continue: false, hookSpecificOutput: {} }),
       ],
     },
   }));
@@ -3196,6 +3245,15 @@ console.log(JSON.stringify(cmd.includes("typo")
   assert.deepEqual(lines(run(hook("interrupt-bad-field.mjs"))), [
     "Verdict:  invalid-json (does not block)",
     "Blocking: A hook cannot block Interrupt in Codex. Codex refuses this answer: extra is not an accepted field.",
+  ]);
+  assert.deepEqual(lines(run(hook("interrupt-skipped-extra.mjs"))), [
+    "Verdict:  invalid-json (does not block)",
+    'Blocking: A hook cannot block Interrupt in Codex. Codex skips async command hooks configured with onFailure: "block".',
+  ]);
+  assert.deepEqual(lines(run(hook("session-end-continue-missing-hso-name.mjs"))), [
+    "Verdict:  invalid-json (does not block)",
+    "Blocking: A hook cannot block SessionEnd in Codex.",
+    'Reason:   SessionEnd hookSpecificOutput requires hookEventName: "SessionEnd".',
   ]);
   assert.deepEqual(lines(run(hook("weird-key.mjs"))).slice(0, 2), [
     "Verdict:  deny (does not block)",
@@ -3275,6 +3333,30 @@ console.log(JSON.stringify(cmd.includes("typo")
   assert.equal(asyncVerify.stdout, [
     "FAIL  Async allow: expected allow, observed invalid-json",
     "      A background command hook cannot block PreToolUse in Codex. Codex refuses this answer: systemMessage must be a string or null.",
+    "",
+  ].join("\n"));
+
+  // Skipped async Interrupt keeps the cannot-block plus skip note under saved guardrails without claiming refusal,
+  // and unmodeled SessionEnd with continue: false + missing hookEventName still fails Expect deny as invalid-json.
+  const skippedIntId = hook("interrupt-skipped-extra.mjs");
+  packdeck("test", skippedIntId, "--save-case", "Skipped Interrupt allow", "--expect", "allow");
+  const skippedIntPreview = JSON.parse(packdeck("test", skippedIntId, "--verify", "--json"));
+  const skippedIntVerify = packdeckRaw("test", skippedIntId, "--verify", "--run", "--preview-hash", skippedIntPreview.previewHash);
+  assert.equal(skippedIntVerify.status, 1);
+  assert.equal(skippedIntVerify.stdout, [
+    "FAIL  Skipped Interrupt allow: expected allow, observed invalid-json",
+    '      A hook cannot block Interrupt in Codex. Codex skips async command hooks configured with onFailure: "block".',
+    "",
+  ].join("\n"));
+
+  const sessionEndId = hook("session-end-continue-missing-hso-name.mjs");
+  packdeck("test", sessionEndId, "--save-case", "SessionEnd malformed deny", "--expect", "deny");
+  const sessionEndPreview = JSON.parse(packdeck("test", sessionEndId, "--verify", "--json"));
+  const sessionEndVerify = packdeckRaw("test", sessionEndId, "--verify", "--run", "--preview-hash", sessionEndPreview.previewHash);
+  assert.equal(sessionEndVerify.status, 1);
+  assert.equal(sessionEndVerify.stdout, [
+    "FAIL  SessionEnd malformed deny: expected deny, observed invalid-json",
+    "      A hook cannot block SessionEnd in Codex.",
     "",
   ].join("\n"));
 });

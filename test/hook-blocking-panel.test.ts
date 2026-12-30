@@ -470,6 +470,7 @@ console.log(JSON.stringify(cmd.includes("typo")
       ],
       Interrupt: [
         jsonHook("interrupt-bad-field.mjs", { extra: true }, { onFailure: "block" }),
+        jsonHook("interrupt-skipped-extra.mjs", { extra: true }, { async: true, onFailure: "block" }),
       ],
     },
   }));
@@ -523,6 +524,11 @@ console.log(JSON.stringify(cmd.includes("typo")
   assert.equal(interruptBad.badge, "Invalid JSON · does not block");
   assert.match(interruptBad.text, /A hook cannot block Interrupt in Codex\. Codex refuses this answer: extra is not an accepted field\./);
   assert.doesNotMatch(interruptBad.text, /Reason:|Parse error:/);
+
+  const interruptSkipped = await runCard("interrupt-skipped-extra.mjs");
+  assert.equal(interruptSkipped.badge, "Invalid JSON · does not block");
+  assert.match(interruptSkipped.text, /A hook cannot block Interrupt in Codex\. Codex skips async command hooks configured with onFailure: "block"\./);
+  assert.doesNotMatch(interruptSkipped.text, /Codex refuses this answer/);
 
   const asyncDeny = await runCard("async-unknown-deny.mjs");
   assert.equal(asyncDeny.badge, "Deny · does not block");
