@@ -4,7 +4,10 @@ import path from "node:path";
 import test from "node:test";
 import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
+import { grokCustodyOf } from "../src/apply.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { PARTS_RECORD } from "../src/plugin-parts.ts";
+import { loadState, saveState } from "../src/store.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 
@@ -434,4 +437,104 @@ test("Loadout view marks matching ~/ and full-path hooks Duplicate, counts them 
   dupFilter.click();
   await waitForDom(doc, "Shadow / Dup filter shows only the 2 duplicate rows", () => hookRows().length === 2);
   assert.deepEqual(hookRows().map((r) => r.getAttribute("data-resolution")), ["duplicate", "duplicate"]);
+});
+
+test("Loadout view lists and counts hooks in a renamed or deleted profile's Antigravity copy and omits unrelated pd-* plugins", async (t) => {
+  const { dir, doc, nav, requests } = await setup(t);
+  const packdeckHome = path.join(dir, "packdeck");
+  const geminiHome = path.join(dir, "gemini");
+  const bin = path.join(dir, "bin");
+  for (const name of ["echo", "sh"]) writeExecutableStandIn(bin, name);
+  t.after(scopeExecutableSearch(bin));
+  t.after(scopeHomeFolder(dir));
+
+  const packDir = path.join(dir, "guard");
+  fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }), "utf8");
+  fs.writeFileSync(
+    path.join(packDir, "hooks", "hooks.json"),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo guard" }] }] } }),
+    "utf8",
+  );
+  const added = requests["packdeck.add"]({ source: packDir, folders: [] }) as { id: string };
+  const [libHook] = requests["packdeck.hooks.list"]({ sourceKind: "library" }).filter((h) => h.packId === added.id);
+  assert.ok(libHook?.approvalHash);
+  requests["packdeck.part.allow"]({ id: libHook.id, hash: libHook.approvalHash });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: added.id });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+  const generatedWork = path.join(packdeckHome, "generated", "marketplace", "plugins", "pd-work");
+  const copy = path.join(geminiHome, "plugins", "pd-work");
+  fs.cpSync(generatedWork, copy, { recursive: true });
+  // Rename Work -> Daily before recording ownership so Work's switch-off leaves pd-work enabled in Antigravity.
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: false });
+  requests["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+
+  const { key, custody } = grokCustodyOf(packdeckHome, copy);
+  assert.ok(custody);
+  saveState(packdeckHome, { ...loadState(packdeckHome), antigravityCopies: { [key]: custody } });
+
+  const writtenHooks = JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"));
+  const [partId] = Object.keys(writtenHooks);
+  fs.writeFileSync(
+    path.join(geminiHome, "hooks.json"),
+    JSON.stringify({ hooks: { PreToolUse: [writtenHooks[partId].PreToolUse[0]] } }),
+    "utf8",
+  );
+  const unrelated = path.join(geminiHome, "plugins", "pd-vendor");
+  fs.mkdirSync(unrelated, { recursive: true });
+  fs.writeFileSync(
+    path.join(unrelated, "hooks.json"),
+    JSON.stringify({ vendor: { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "echo vendor" }] }] } }),
+    "utf8",
+  );
+
+  nav("settings");
+  await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
+  doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
+  await waitForDom(doc, "Loadout nav appears", () => Boolean(doc.querySelector('[data-focus-key="nav:loadout"]')));
+  nav("loadout");
+  await waitForDom(doc, "Antigravity tab renders", () => doc.querySelector('[data-testid="loadout-agent-tab:antigravity"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:antigravity"]')!.click();
+  const hookRows = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]')];
+  await waitForDom(doc, "Antigravity panel shows settings, pd-work duplicate, and Daily comparison", () =>
+    Boolean(doc.querySelector('[data-testid="loadout-agent-panel:antigravity"]')) &&
+    hookRows().some((r) => r.textContent?.includes("gemini/plugins/pd-work/hooks.json")),
+  );
+
+  assert.equal(hookRows().length, 3);
+  const workRow = hookRows().find((r) => r.textContent?.includes("gemini/plugins/pd-work/hooks.json"));
+  assert.equal(workRow?.getAttribute("data-resolution"), "duplicate");
+  assert.ok(workRow?.textContent?.includes("Both hooks may run."));
+  assert.equal(hookRows().find((r) => r.textContent?.includes("profile:Daily"))?.getAttribute("data-resolution"), "comparison");
+  assert.ok(!hookRows().some((r) => r.textContent?.includes("pd-vendor")));
+  assert.ok(doc.querySelector('[data-testid="loadout-impact:Daily"]')?.textContent?.includes("No net change"));
+
+  fs.writeFileSync(path.join(geminiHome, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: false } } }), "utf8");
+  const reloadBtn = () => doc.querySelector<HTMLButtonElement>('[aria-label="Reload loadout preview"]')!;
+  reloadBtn().click();
+  await waitForDom(doc, "pd-work row switches to disabled", () =>
+    hookRows().find((r) => r.textContent?.includes("gemini/plugins/pd-work/hooks.json"))?.getAttribute("data-resolution") === "disabled",
+  );
+  assert.ok(hookRows().find((r) => r.textContent?.includes("gemini/plugins/pd-work/hooks.json"))?.textContent?.includes("Plugin disabled in config.json"));
+
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: false });
+  requests["packdeck.profile.delete"]({ name: "Daily" });
+  requests["packdeck.pack.remove"]({ pack: added.id });
+  fs.rmSync(generatedWork, { recursive: true, force: true });
+  saveState(packdeckHome, { ...loadState(packdeckHome), antigravityCopies: {} });
+  fs.rmSync(path.join(geminiHome, "hooks.json"), { force: true });
+  fs.rmSync(path.join(geminiHome, "config.json"), { force: true });
+  assert.ok(fs.existsSync(path.join(copy, PARTS_RECORD)));
+  reloadBtn().click();
+  await waitForDom(doc, "pd-work renders active with 0 profiles remaining", () =>
+    hookRows().length === 1 &&
+    hookRows()[0].getAttribute("data-resolution") === "active" &&
+    Boolean(hookRows()[0].textContent?.includes("gemini/plugins/pd-work/hooks.json")),
+  );
+  assert.ok(!hookRows().some((r) => r.textContent?.includes("pd-vendor")));
+  assert.ok(doc.querySelector('[data-testid="loadout-profile-impacts"]')?.textContent?.includes("No profiles created yet."));
 });

@@ -22,7 +22,8 @@ import {
 } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
-import { antigravityMatcher } from "../src/plugin-parts.ts";
+import { antigravityMatcher, PARTS_RECORD } from "../src/plugin-parts.ts";
+import { denyEntry, denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -1599,6 +1600,267 @@ test("bounded check: Antigravity counts installed hooks, not profile comparisons
           delta, delta * Buffer.byteLength(`PreToolUse [run_command] ${program}`), Number(delta > 0), Number(delta < 0),
         ], where);
       }
+    }
+  }
+});
+
+// docs/plugin-parts.md: after a profile is renamed or deleted, Loadout and packdeck loadout still list and count
+// enabled hooks in its old Antigravity copy via the same three Packdeck ties as packdeck hooks and dedupe.
+test("bounded check: Loadout lists and counts hooks in a renamed or deleted profile's Antigravity copy across every Packdeck tie", (t) => {
+  const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
+  add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const originalHooks = fs.readFileSync(path.join(copy, "hooks.json"), "utf8");
+  const originalParts = fs.readFileSync(path.join(copy, PARTS_RECORD), "utf8");
+  const [partId] = Object.keys(JSON.parse(originalHooks));
+  const command: string = JSON.parse(originalHooks)[partId].PreToolUse[0].hooks[0].command;
+  const program = path.basename(command.split(" ")[0]);
+  const hookBytes = Buffer.byteLength(`PreToolUse [run_command] ${program}`);
+  const { key: copyKey, custody: copyCustody } = grokCustodyOf(homes.packdeck, copy);
+  assert.ok(copyCustody);
+
+  const generatedBackup = path.join(homes.packdeck, "generated-pd-work-backup");
+  fs.cpSync(plugin, generatedBackup, { recursive: true });
+
+  const openFor = (targetHomes: typeof homes) =>
+    createPanelRequests(openEngine({ home: homes.packdeck, homes: targetHomes, allowRoots: entityAllowRoots(targetHomes), registerWithCli: false }));
+
+  const linkedGemini = path.join(homes.packdeck, "linked-gemini");
+  fs.symlinkSync(homes.gemini, linkedGemini, "junction");
+  const linkedHomes = { ...homes, gemini: linkedGemini };
+  const linkedPanel = openFor(linkedHomes);
+
+  const altGemini = path.join(homes.packdeck, "alt-gemini");
+  write(path.join(altGemini, "plugins", "pd-work", "hooks.json"), originalHooks);
+  const replacedGemini = path.join(homes.packdeck, "replaced-gemini");
+  fs.symlinkSync(altGemini, replacedGemini, "junction");
+  const replacedHomes = { ...homes, gemini: replacedGemini };
+  const replacedPanel = openFor(replacedHomes);
+  const replacedUnresolvedKey = path.join(replacedGemini, "plugins", "pd-work");
+  const otherHomeKey = path.join(homes.packdeck, "other-gemini", "plugins", "pd-work");
+
+  // Rename Work -> Daily before recording ownership so Work's switch-off leaves pd-work enabled in Antigravity.
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+  panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+  panel["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const baseState = loadState(homes.packdeck);
+  const nonSlug = path.join(homes.gemini, "plugins", "vendor-guard");
+
+  const digestTree = (dirs: string[]) => {
+    const hash = createHash("sha256");
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+        const full = path.join(dir, entry.name);
+        if (entry.isSymbolicLink()) hash.update(`l\0${full}\0${fs.readlinkSync(full)}\n`);
+        else if (entry.isDirectory()) { hash.update(`d\0${full}\n`); walk(full); }
+        else if (entry.isFile()) hash.update(`f\0${full}\0`).update(fs.readFileSync(full)).update("\n");
+      }
+    };
+    for (const dir of dirs) if (fs.existsSync(dir)) walk(dir);
+    return hash.digest("hex");
+  };
+
+  type TieCase = { name: string; tied: boolean; testHomes: typeof homes; testPanel: typeof panel; setup: () => void };
+  const resetTies = () => {
+    fs.rmSync(plugin, { recursive: true, force: true });
+    fs.rmSync(path.join(copy, PARTS_RECORD), { recursive: true, force: true });
+    fs.rmSync(nonSlug, { recursive: true, force: true });
+    saveState(homes.packdeck, { ...baseState, antigravityCopies: {} });
+  };
+  const ties: TieCase[] = [
+    { name: "recorded-state", tied: true, testHomes: homes, testPanel: panel, setup: () => saveState(homes.packdeck, { ...baseState, antigravityCopies: { [copyKey]: copyCustody } }) },
+    { name: "recorded-linked-home", tied: true, testHomes: linkedHomes, testPanel: linkedPanel, setup: () => saveState(homes.packdeck, { ...baseState, antigravityCopies: { [copyKey]: copyCustody } }) },
+    { name: "recorded-replaced-home", tied: false, testHomes: replacedHomes, testPanel: replacedPanel, setup: () => saveState(homes.packdeck, { ...baseState, antigravityCopies: { [replacedUnresolvedKey]: copyCustody } }) },
+    { name: "generated-only", tied: true, testHomes: homes, testPanel: panel, setup: () => fs.cpSync(generatedBackup, plugin, { recursive: true }) },
+    { name: "parts-record-only", tied: true, testHomes: homes, testPanel: panel, setup: () => write(path.join(copy, PARTS_RECORD), originalParts) },
+    { name: "unrelated-pd", tied: false, testHomes: homes, testPanel: panel, setup: () => {} },
+    { name: "other-home-record", tied: false, testHomes: homes, testPanel: panel, setup: () => saveState(homes.packdeck, { ...baseState, antigravityCopies: { [otherHomeKey]: copyCustody } }) },
+    { name: "non-slug-with-parts", tied: false, testHomes: homes, testPanel: panel, setup: () => { write(path.join(nonSlug, "hooks.json"), originalHooks); write(path.join(nonSlug, PARTS_RECORD), originalParts); } },
+    { name: "wrong-kind-tie-artifacts", tied: false, testHomes: homes, testPanel: panel, setup: () => { write(plugin, "plain-file"); fs.mkdirSync(path.join(copy, PARTS_RECORD), { recursive: true }); } },
+  ];
+
+  const installedLabel = "gemini/plugins/pd-work/hooks.json";
+  const settingsLabel = "gemini/hooks.json";
+  let checked = 0;
+
+  for (const outcome of ["renamed-on", "renamed-off", "deleted"] as const) {
+    if (outcome === "renamed-off") panel["packdeck.profile.switch"]({ name: "Daily", enabled: false });
+    if (outcome === "deleted") panel["packdeck.profile.delete"]({ name: "Daily" });
+
+    for (const withSettings of [false, true]) {
+      for (const tie of ties) {
+        const where = `${outcome}, tie=${tie.name}, settings=${withSettings}`;
+        resetTies();
+        tie.setup();
+        const settingsFile = path.join(tie.testHomes.gemini, "hooks.json");
+        if (withSettings) write(settingsFile, declared([{ matcher: "run_command", command }]));
+        else fs.rmSync(settingsFile, { force: true });
+        fs.rmSync(path.join(tie.testHomes.gemini, "config.json"), { force: true });
+
+        const before = tie.name === "recorded-state" && outcome === "renamed-on" && withSettings ? digestTree([homes.packdeck, homes.gemini]) : null;
+        const report = computeLoadout(tie.testHomes, homes.packdeck);
+        if (before) assert.equal(digestTree([homes.packdeck, homes.gemini]), before, `read-only: ${where}`);
+
+        const agy = report.agents.find((agent) => agent.harness === "antigravity")!;
+        const active = agy.entries.filter((entry) => entry.kind === "hook" && entry.activeOnSession);
+        const expectedSources = [...(withSettings ? [settingsLabel] : []), ...(tie.tied ? [installedLabel] : [])];
+        assert.deepEqual(active.map((entry) => entry.sourceLabel).sort(), expectedSources.sort(), where);
+        assert.equal(agy.entries.filter((entry) => entry.resolution === "comparison").length, Number(outcome === "renamed-on"), where);
+        assert.equal(agy.totals.loaded, expectedSources.length, where);
+        assert.equal(agy.totals.byKind.hook.loaded, expectedSources.length, where);
+        assert.equal(agy.totals.duplicate, Number(tie.tied && withSettings), where);
+        assert.equal(agy.totals.configOnlyBytes, expectedSources.length * hookBytes, where);
+        assert.equal(agy.totals.totalFileBytes, expectedSources.length * hookBytes, where);
+        if (tie.tied) {
+          const row = active.find((entry) => entry.sourceLabel === installedLabel)!;
+          assert.equal(row.resolution, withSettings ? "duplicate" : "active", where);
+          if (withSettings) assert.match(row.winnerReason ?? "", /Both hooks may run\./, where);
+        }
+        if (outcome === "deleted") {
+          assert.deepEqual(agy.profileImpacts, [], where);
+        } else {
+          const [impact] = agy.profileImpacts;
+          assert.equal(impact.name, "Daily", where);
+          assert.equal(impact.deltaLoadedCount, 0, where);
+          assert.equal(impact.deltaTotalFileBytes, 0, where);
+        }
+
+        // With approval still standing, packdeck hooks and dedupe must agree on Antigravity duplicates.
+        if (withSettings) {
+          const installedHook = tie.testPanel["packdeck.hooks.list"]({ sourceKind: "installed" }).find((h) => h.harnesses.includes("antigravity"));
+          assert.equal(installedHook?.duplicateStatus.status, tie.tied ? "active-duplicate" : "unique", where);
+          const dedupe = tie.testPanel["packdeck.dedupe"]({ fix: false });
+          assert.equal(
+            dedupe.activeDuplicates.some((dup) => dup.harness === "antigravity" && dup.kind === "hook"),
+            tie.tied,
+            where,
+          );
+        }
+        fs.rmSync(settingsFile, { force: true });
+        checked++;
+      }
+    }
+
+    if (outcome === "renamed-on") {
+      // One switched-off case: disabled former copy stays listed as Disabled with 0 added loaded hooks and hooks list agrees.
+      resetTies();
+      saveState(homes.packdeck, { ...baseState, antigravityCopies: { [copyKey]: copyCustody } });
+      write(path.join(homes.gemini, "hooks.json"), declared([{ matcher: "run_command", command }]));
+      write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: false } } }));
+      const offReport = computeLoadout(homes, homes.packdeck);
+      const offAgy = offReport.agents.find((agent) => agent.harness === "antigravity")!;
+      const offRow = offAgy.entries.find((entry) => entry.sourceLabel === installedLabel);
+      assert.equal(offRow?.resolution, "disabled");
+      assert.equal(offRow?.statusDetail, "Plugin disabled in config.json");
+      assert.equal(offAgy.totals.loaded, 1);
+      assert.equal(offAgy.totals.duplicate, 0);
+      assert.equal(panel["packdeck.hooks.list"]({ sourceKind: "installed" }).find((h) => h.harnesses.includes("antigravity"))?.duplicateStatus.status, "unique");
+      fs.rmSync(path.join(homes.gemini, "config.json"), { force: true });
+      fs.rmSync(path.join(homes.gemini, "hooks.json"), { force: true });
+
+      // Paired current + former copies: flipping Daily changes only verified pd-daily, never pd-work.
+      const dailyCopy = path.join(homes.gemini, "plugins", "pd-daily");
+      fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily"), dailyCopy, { recursive: true });
+      const { key: dailyKey, custody: dailyCustody } = grokCustodyOf(homes.packdeck, dailyCopy);
+      assert.ok(dailyCustody);
+      saveState(homes.packdeck, { ...baseState, antigravityCopies: { [copyKey]: copyCustody, [dailyKey]: dailyCustody } });
+      const paired = computeLoadout(homes, homes.packdeck);
+      const pairedAgy = paired.agents.find((agent) => agent.harness === "antigravity")!;
+      assert.equal(pairedAgy.totals.loaded, 2);
+      assert.equal(pairedAgy.profileImpacts[0].deltaLoadedCount, -1);
+      assert.equal(pairedAgy.profileImpacts[0].removedItems, 1);
+      const text = formatLoadoutText(paired, "antigravity");
+      assert.match(text, /gemini\/plugins\/pd-work\/hooks\.json/);
+      assert.match(text, /gemini\/plugins\/pd-daily\/hooks\.json/);
+      fs.rmSync(dailyCopy, { recursive: true, force: true });
+    }
+  }
+  assert.equal(checked, 54);
+});
+
+// VISION.md: when a file or folder cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so.
+test("Antigravity former-copy lookup skips plain files and warns on malformed state.json, closed copy folders, and unlistable plugins folders", (t) => {
+  const { homes, plugin, panel, write, add, allowAll, profileOn } = openLoadoutFixture(t);
+  add("guard", [{ matcher: "Bash", command: "echo guard" }]);
+  allowAll();
+  profileOn();
+  const pluginsDir = path.join(homes.gemini, "plugins");
+  const copy = path.join(pluginsDir, "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+  panel["packdeck.profile.rename"]({ name: "Work", nextName: "Daily" });
+  panel["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  fs.rmSync(plugin, { recursive: true, force: true });
+  const savedState = loadState(homes.packdeck);
+
+  const copyBackup = path.join(homes.packdeck, "copy-backup");
+  fs.renameSync(copy, copyBackup);
+  write(copy, "not a directory");
+  saveState(homes.packdeck, {
+    ...savedState,
+    antigravityCopies: { [fs.realpathSync.native(copy)]: { identity: "plain", hash: "0".repeat(64) } },
+  });
+  const plainLoadout = computeLoadout(homes, homes.packdeck);
+  assert.equal(plainLoadout.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0);
+  assert.ok(!plainLoadout.warnings.some((w) => w.path === copy));
+  assert.ok(!panel["packdeck.dedupe"]({ fix: false }).warnings.some((w) => w.path === copy));
+  fs.rmSync(copy, { force: true });
+  fs.renameSync(copyBackup, copy);
+  saveState(homes.packdeck, { ...savedState, antigravityCopies: {} });
+
+  const statePath = path.join(homes.packdeck, "state.json");
+  const validStateText = fs.readFileSync(statePath, "utf8");
+  write(statePath, "{broken");
+  const badState = computeLoadout(homes, homes.packdeck);
+  assert.ok(badState.warnings.some((w) => w.path === statePath && w.scope === "library"));
+  const badStateAgy = badState.agents.find((a) => a.harness === "antigravity")!;
+  assert.equal(badStateAgy.totals.loaded, 1);
+  assert.equal(badStateAgy.profileImpacts[0].deltaLoadedCount, 0);
+  write(statePath, validStateText);
+
+  if (process.platform !== "win32" && !readsEverything) {
+    for (const [label, deny] of [["denyRead", denyRead], ["denyEntry", denyEntry]] as const) {
+      const restore = deny(copy);
+      try {
+        const loadout = computeLoadout(homes, homes.packdeck);
+        assert.equal(loadout.agents.find((a) => a.harness === "antigravity")!.totals.loaded, 0, label);
+        assert.ok(loadout.warnings.some((w) => w.path === copy && w.scope === "user"), `Loadout warns on closed copy (${label})`);
+        const dedupe = panel["packdeck.dedupe"]({ fix: false });
+        assert.ok(dedupe.warnings.some((w) => w.code === "unreadable-path" && w.path === copy), `dedupe warns on closed copy (${label})`);
+      } finally {
+        restore();
+      }
+    }
+  }
+
+  if (!readsEverything) {
+    const modes = process.platform === "win32"
+      ? ([["denyRead", denyRead]] as const)
+      : ([["denyRead", denyRead], ["denyList", denyList], ["denyEntry", denyEntry]] as const);
+    for (const [label, deny] of modes) {
+      const restore = deny(pluginsDir);
+      try {
+        const loadout = computeLoadout(homes, homes.packdeck);
+        assert.ok(loadout.warnings.some((w) => w.path === pluginsDir && w.scope === "user"), `Loadout warns on plugins/ (${label})`);
+        const dedupe = panel["packdeck.dedupe"]({ fix: false });
+        assert.ok(dedupe.warnings.some((w) => w.code === "unreadable-path" && w.path === pluginsDir), `dedupe warns on plugins/ (${label})`);
+      } finally {
+        restore();
+      }
+    }
+  }
+
+  if (process.platform !== "win32" && !readsEverything) {
+    const restore = denyRead(homes.gemini);
+    try {
+      const loadout = computeLoadout(homes, homes.packdeck);
+      assert.equal(loadout.agents.find((a) => a.harness === "antigravity")!.folderClosed, true);
+      assert.ok(!loadout.warnings.some((w) => w.path === pluginsDir));
+    } finally {
+      restore();
     }
   }
 });
