@@ -263,7 +263,11 @@ function grokPathOrder(a: string, b: string): number {
   return Buffer.compare(Buffer.from(a), Buffer.from(b));
 }
 
-function readPluginDir(dir: string, recordUnopened: UnopenedRecorder, compare = (a: string, b: string) => a.localeCompare(b)): fs.Dirent[] | null {
+function readPluginDir(
+  dir: string, recordUnopened: UnopenedRecorder,
+  compare = (a: string, b: string) => a.localeCompare(b),
+  onSkipped?: (entry: fs.Dirent) => void,
+): fs.Dirent[] | null {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -278,7 +282,11 @@ function readPluginDir(dir: string, recordUnopened: UnopenedRecorder, compare = 
     recordUnopened(dir, closed);
     return null;
   }
-  return entries.sort((a, b) => compare(a.name, b.name)).slice(0, MAX_DIR_ENTRIES);
+  entries.sort((a, b) => compare(a.name, b.name));
+  if (onSkipped) {
+    for (let i = MAX_DIR_ENTRIES; i < entries.length; i++) onSkipped(entries[i]);
+  }
+  return entries.slice(0, MAX_DIR_ENTRIES);
 }
 
 // A failure before we know a plugin's name belongs to the scan, not to a made-up plugin record.
@@ -329,18 +337,20 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
     return probe.ok;
   }
 
-  const skippedPlugins = new Set<string>();
   // The first Grok entry after which a folder may be hidden or cut off.
   let unsureAfter: string | undefined;
-  function directPlugins(folder: string, home: string, outside: string): Map<string, string> {
+  function directPlugins(folder: string, home: string, outside: string, onSkipped?: (entry: fs.Dirent) => void): Map<string, string> {
     const found = new Map<string, string>();
     if (!inside(folder, [home], outside)) return found;
     const boundary = safeRealPath(folder);
     // Apply Grok's precedence before the entry cap so a later copy cannot displace the winner.
-    const entries = readPluginDir(folder, record, agent === "grok" ? grokPathOrder : undefined) ?? [];
+    const entries = readPluginDir(folder, record, agent === "grok" ? grokPathOrder : undefined, onSkipped) ?? [];
     for (const entry of entries) {
       // Grok includes hidden plugins when deciding which directory wins a name collision.
-      if (entry.name.startsWith(".") && agent !== "grok") continue;
+      if (entry.name.startsWith(".") && agent !== "grok") {
+        onSkipped?.(entry);
+        continue;
+      }
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
       const plugin = path.join(folder, entry.name);
       let target: string | undefined;
@@ -351,7 +361,7 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
         if (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP") continue;
       }
       if (!target || !boundary || !insideRoot(target, [boundary])) {
-        skippedPlugins.add(entry.name);
+        onSkipped?.(entry);
         if (agent === "grok") unsureAfter ??= entry.name;
         const reason = agent === "antigravity" && (!target || !boundary) ? "could not resolve plugin folder" : "skipped plugin symlink outside plugins/";
         scan.warnings.push(`${label}: ${reason}: ${entry.name}`);
@@ -364,7 +374,7 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
     return found;
   }
 
-  return { hasChild, inside, directPlugins, record, blocked, skippedPlugins, get unsureAfter() { return unsureAfter; } };
+  return { hasChild, inside, directPlugins, record, blocked, get unsureAfter() { return unsureAfter; } };
 }
 
 function createUnopenedTracker(installPath: string, realRoot: string) {
@@ -2098,7 +2108,10 @@ function scanAntigravityPlugins(
 
   const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(geminiHome, "plugins");
-  const folderMap = folders.directPlugins(pluginsDir, geminiHome, "skipped plugins symlink outside Gemini config home");
+  const skippedPlugins = new Set<string>();
+  const folderMap = folders.directPlugins(pluginsDir, geminiHome, "skipped plugins symlink outside Gemini config home", (entry) => {
+    if (Object.hasOwn(configPlugins, entry.name) && (entry.isDirectory() || entry.isSymbolicLink())) skippedPlugins.add(entry.name);
+  });
   const pluginsDirUnchecked = folders.blocked.has(pluginsDir);
 
   const allIds = new Set<string>([...Object.keys(configPlugins), ...folderMap.keys()]);
@@ -2107,7 +2120,7 @@ function scanAntigravityPlugins(
   for (const { pluginId } of loadOrder) {
     const warnings: string[] = [];
     const folder = folderMap.get(pluginId) ?? null;
-    const installationUnknown = pluginsDirUnchecked || folders.skippedPlugins.has(pluginId);
+    const installationUnknown = pluginsDirUnchecked || skippedPlugins.has(pluginId);
     const entry = Object.hasOwn(configPlugins, pluginId) ? configPlugins[pluginId] : undefined;
     const entryIgnored = entry !== undefined && refused.length > 0;
     const enabled = !entryIgnored && isRecord(entry) ? entry.enabled : undefined;

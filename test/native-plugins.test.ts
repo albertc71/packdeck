@@ -958,6 +958,39 @@ test("an enabled Antigravity entry is Unknown when the plugins directory cannot 
   });
 });
 
+for (const prefix of [".", "z-"]) {
+  test(`Antigravity distinguishes ${prefix === "." ? "hidden folders" : "folders past the entry limit"} from missing ones`, (t) => {
+    const homes = defaultHomes(makeTemp(t));
+    const root = path.join(homes.gemini, "plugins");
+    const folder = `${prefix}live`;
+    const link = `${prefix}link`;
+    const file = `${prefix}file`;
+    writeJson(path.join(root, folder, "plugin.json"), { name: "live", version: "1.0.0" });
+    fs.symlinkSync(path.join(root, folder), path.join(root, link), process.platform === "win32" ? "junction" : "dir");
+    writeText(path.join(root, file), "");
+    if (prefix === "z-") for (let i = 0; i < 500; i++) writeText(path.join(root, `a${i}`), "");
+    for (const enabled of [true, false]) {
+      writeJson(path.join(homes.gemini, "config.json"), { plugins: {
+        [folder]: { enabled }, [link]: { enabled }, [file]: { enabled: true }, missing: { enabled: true },
+      } });
+      const report = scanNativePlugins(homes);
+      const plugins = new Map(report.plugins.map((plugin) => [plugin.pluginId, plugin]));
+      for (const id of [folder, link]) {
+        const plugin = plugins.get(id)!;
+        assert.equal(plugin.state, enabled ? "unknown" : "off", id);
+        assert.equal(plugin.installationUnknown, true, id);
+        assert.equal(plugin.stateDetail, enabled ? "Could not check this plugin folder" : "Disabled in config.json plugins", id);
+        assert.deepEqual(plugin.warnings, [], id);
+      }
+      for (const id of [file, "missing"]) {
+        assert.equal(plugins.get(id)?.state, "off", id);
+        assert.deepEqual(plugins.get(id)?.warnings, ["Listed in config.json plugins without a folder in plugins/"], id);
+      }
+      assert.equal(report.summary.unknown, enabled ? 2 : 0);
+    }
+  });
+}
+
 // The next four tests hold "Third-party plugins does not show an Antigravity plugin folder as On when agy cannot load it".
 // Their expected states are what agy 1.6.4 did offline: the skills a new session offered from the same folders.
 function antigravityStates(homes: ReturnType<typeof defaultHomes>): Map<string, [string, string]> {

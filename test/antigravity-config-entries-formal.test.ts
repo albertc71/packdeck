@@ -76,9 +76,10 @@ test("bounded check: one entry agy refuses in config.json makes the plugin list 
 });
 
 const folderCases = ["absent", "readable", "closed", "outside link", "unresolvable link", "dangling link"] as const;
+const cannotDenyTraversal = readsEverything || (process.platform === "win32" && "Windows permits lookup through a folder that denies listing");
 for (const folder of folderCases) {
   test(`bounded check: folderless Antigravity entries when plugin lookup is ${folder}`, {
-    skip: (folder === "closed" || folder === "unresolvable link") && readsEverything,
+    skip: (folder === "closed" && readsEverything) || (folder === "unresolvable link" && cannotDenyTraversal),
   }, (t) => {
     const root = scratchFolder(t, "packdeck-agy-folderless-");
     const homes = defaultHomes(root);
@@ -99,7 +100,7 @@ for (const folder of folderCases) {
       const target = path.join(locked, "team-lint");
       fs.mkdirSync(target, { recursive: true });
       fs.writeFileSync(path.join(target, "plugin.json"), '{ "version": "1.0.0" }');
-      fs.symlinkSync(target, path.join(pluginsDir, "team-lint"), process.platform === "win32" ? "junction" : "dir");
+      fs.symlinkSync(target, path.join(pluginsDir, "team-lint"), "dir");
       reopen = denyRead(locked);
     } else if (folder === "closed") {
       reopen = denyRead(pluginsDir);
