@@ -100,7 +100,7 @@ const cannotCheck = (folder: string, agent: string, outcome = "") => `Packdeck c
 
 // Bounded check of one rule on the real engine: whichever one folder is closed, of the folders above each agent's copy of a
 // profile's plugin and each copy with every folder in it, the app shows every skill and hook, and names that folder exactly
-// when the duplicate check stops at it or warns of it. Deduplicate then refuses by the same name and changes no file, or,
+// when it hides a known copy or some of its parts. Deduplicate then refuses by the same name and changes no file, or,
 // where the check only warns and for a copy it writes again itself, goes through. Each folder is tried closed, listable only
 // and enterable only, with the profile on and off. The app and check see every folder before the first successful fix,
 // which removes a skill. The fix is then tried beside every folder that remains.
@@ -133,7 +133,11 @@ for (const on of [true, false]) test(`with a profile ${on ? "on" : "off"} and an
     closed([at(folder)], () => {
       assert.deepEqual(shows(), { shown: everything, unopenedFolders: stop ? [{ path: at(folder), code: "EACCES", ...kind }] : [] }, `the app, ${label}`);
       if (stop && !stop.warns) assert.throws(() => engine.dedupe(), { message: cannotCheck(at(folder), stop.agent) }, `the check, ${label}`);
-      else {
+      else if (folder === ABOVE_ANTIGRAVITY && deny === denyList) {
+        // The known copy opens by name, but finding copies of former profiles needs a listing.
+        const warned = engine.dedupe().warnings.filter(({ code }) => code === "unreadable-path");
+        assert.deepEqual(warned, [{ code: "unreadable-path", harness: "antigravity", path: at(folder), message: `${at(folder)} could not be listed (EACCES)` }], `the check, ${label}`);
+      } else {
         const { warnings } = engine.dedupe();
         const unread = [ABOVE_ANTIGRAVITY, ...ABOVE_CODEX, CODEX, CODEX_VERSION].filter((copy) => warnings.some(({ message }) => message === `${at(copy)} could not be read (EACCES)`));
         assert.deepEqual(unread, copyWarning ? [copyWarning] : [], `the check, ${label}`);
@@ -413,6 +417,7 @@ test("a switch, All off and Restore name the closed part of a profile's plugin i
   // Restore takes back the yes for the pack's hook, and a hook switch then has no profile to write, so it comes last.
   const restore = { Restore: () => ({ effects: engine.restore() }) };
   const plugin = () => tree(at(GROK));
+  const templates = `${GROK}/skills/meeting-notes/templates`;
   const files = [...plugin()].filter(([, text]) => text !== "<folder>").map(([file]) => `${GROK}/${file}`);
   const places = [
     ...folderAndThoseIn(home, GROK).flatMap((folder) => [denyRead, denyList, denyEntry].map((deny) => ({ place: folder, deny }))),
@@ -432,7 +437,8 @@ test("a switch, All off and Restore name the closed part of a profile's plugin i
         const { effects } = step();
         assert.deepEqual(effects.filter((line) => line.includes("could not open") || NOT_PACKDECKS.test(line) || /permission denied/.test(line)), [leftClosed(at(place), name === "Restore" ? "run Restore" : "switch")], label);
         const about = effects.filter((line) => line.includes(at(GROK)) && (name !== "Restore" || !line.includes(" is still in ")));
-        const readAll = deny === denyList && READ_BY_NAME.includes(place);
+        // The hook check lists skill folders but only reads SKILL.md. The whole-copy check also reads the template.
+        const readAll = (deny === denyList && READ_BY_NAME.includes(place)) || place === `${templates}/weekly.md` || (place === templates && deny === denyEntry);
         assert.deepEqual(about.slice(1), readAll ? [] : [unchecked(at(place))], label);
         assert.deepEqual(custody(home), published.custody, label);
         assert.ok(enabledInGrok(home).includes("pd-daily"), label);
