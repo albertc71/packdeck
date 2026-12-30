@@ -5283,7 +5283,7 @@ export function safeUndoGrokSettings(
   home: string,
   file: string,
   text: string,
-  heldSlugs: ReadonlySet<string>,
+  heldGrokPaths: ReadonlySet<string>,
 ): { text: string; held: boolean; extraClosed: Array<{ dest: string; closed: ClosedFolder }>; journal?: FileJournal } {
   const active = undoSettingsText(file);
   const itemsOf = (source: string, key: "enabled" | "disabled") => tomlStringArrayItems(source, "plugins", key);
@@ -5298,6 +5298,12 @@ export function safeUndoGrokSettings(
 
   const state = loadState(home);
   const grokHome = path.dirname(file);
+  const grokRoot = placeKey(grokHome);
+  const heldSlugs = new Set(
+    [...heldGrokPaths]
+      .filter((dest) => insideRoot(dest, [grokHome]) || insideRoot(placeKey(dest), [grokRoot]))
+      .map((dest) => path.basename(dest)),
+  );
   const held = new Set<string>();
   const extraClosed: Array<{ dest: string; closed: ClosedFolder }> = [];
   for (const slug of changedSlugs) {
@@ -6391,6 +6397,11 @@ export function grokCustodyOf(home: string, dest: string): { key: string; custod
   return { key, custody: pathExists(dest) ? antigravityCopy(dest) : null, recorded: loadState(home).grokPlugins?.[key] ?? null };
 }
 
+export function grokRecordOf(home: string, dest: string): { key: string; recorded: boolean } {
+  const key = copyKey(dest);
+  return { key, recorded: loadState(home).grokPlugins?.[key] !== undefined };
+}
+
 // Whether a Grok Build plugin folder Undo would touch cannot be opened while still matching Packdeck's ownership record
 // (or while ~/.grok/plugins itself cannot be opened). A folder replaced with another identity stays unowned, even if closed.
 export function grokUndoUnopened(home: string, dest: string, afterAbsent = false): { key: string; closed: ClosedFolder } | undefined {
@@ -6408,7 +6419,7 @@ export function grokUndoUnopened(home: string, dest: string, afterAbsent = false
     closed = unopenedParent(dest);
     return closed ? { key, closed } : undefined;
   }
-  closed = unopenedTree(dest, SOURCE_LIMITS.files);
+  closed = unopenedParent(dest) ?? unopenedTree(dest, SOURCE_LIMITS.files);
   return closed ? { key, closed } : undefined;
 }
 

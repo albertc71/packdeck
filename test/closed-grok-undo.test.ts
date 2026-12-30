@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { openEngine } from "../src/engine.ts";
 import { agentName, reloadLine, HARNESSES } from "../src/harness-registry.ts";
 import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { type Operation } from "../src/plugins.ts";
@@ -180,6 +181,7 @@ test("bounded check: Undo beside a closed Grok Build plugin folder, inner folder
           ...innerDirs.flatMap((dir) => [denyRead, denyList, denyEntry].map((deny) => ({ target: dir, deny }))),
           ...innerFiles.map((file) => ({ target: file, deny: denyRead })),
           { target: GROK_PLUGINS, deny: denyRead, isParent: true },
+          { target: GROK_PLUGINS, deny: denyList, isParent: true },
           { target: GROK_PLUGINS, deny: denyEntry, isParent: true },
         ]
       : [
@@ -187,6 +189,7 @@ test("bounded check: Undo beside a closed Grok Build plugin folder, inner folder
           { target: `${PD_DAILY}/skills`, deny: denyEntry },
           { target: innerFiles.find((f) => f.endsWith("SKILL.md"))!, deny: denyRead },
           { target: GROK_PLUGINS, deny: denyRead, isParent: true },
+          { target: GROK_PLUGINS, deny: denyList, isParent: true },
         ];
     if (scenario.checkAllParts) {
       assert.ok(innerDirs.length >= 5 && innerFiles.some((f) => f.endsWith("SKILL.md")) && innerFiles.some((f) => f.endsWith("hooks.json")), "every plugin directory and file kind is exercised");
@@ -306,7 +309,7 @@ test("bounded check: Undo beside a closed Grok Build plugin folder, inner folder
 });
 
 test("Undo handles closed ~/.grok/plugins after removing plugins (after === '-') and same-bytes off-then-on identity moves", { skip }, (t) => {
-  for (const deny of [denyRead, denyEntry]) {
+  for (const deny of [denyRead, denyEntry, denyList]) {
     const world = prepared(t);
     world.engine.on("Daily");
     world.engine.on("Release");
@@ -428,6 +431,81 @@ test("older Undo carries closed-parent plugin absence through History whether ~/
   assert.deepEqual(enabledInGrok(editThenOff.home), ["notes", "pd-daily"], "reopened Undo re-enables restored pd-daily");
   editThenOff.engine.restore();
   assert.deepEqual(agentFiles(editThenOff.home), editThenOff.original);
+
+  // Three sets (edit Daily -> turn Release on -> turn Daily off): Set 2's config.toml change must not stop
+  // Set 1 from restoring pd-daily's enabled setting on reopen (or holding it absent while staying closed).
+  for (const stayClosedAll of [false, true]) {
+    const three = prepared(t);
+    three.engine.on("Daily");
+    const beforeEdit = tree(three.at(PD_DAILY));
+    applySet(three.engine, [{ op: "add-member", profile: "profile:Daily", pack: `pack:${three.extra}` }]);
+    applySet(three.engine, [{ op: "switch", id: "profile:Release", enabled: true }]);
+    const releaseCustody = grokCustody(three.home, PD_RELEASE);
+    applySet(three.engine, [{ op: "switch", id: "profile:Daily", enabled: false }]);
+    if (stayClosedAll) {
+      closed([three.at(GROK_PLUGINS)], () => {
+        assert.ok(three.engine.plugins.undo().effects.includes(leftPluginsDir(three.at(GROK_PLUGINS))));
+        assert.ok(three.engine.plugins.undo().effects.includes(leftPluginsDir(three.at(GROK_PLUGINS))));
+        assert.ok(three.engine.plugins.undo().effects.includes(leftPluginsDir(three.at(GROK_PLUGINS))));
+      });
+      assert.equal(fs.existsSync(three.at(PD_DAILY)), false);
+      assert.equal(fs.existsSync(three.at(PD_RELEASE)), true);
+      assert.equal(grokCustody(three.home, PD_DAILY), undefined);
+      assert.deepEqual(grokCustody(three.home, PD_RELEASE), releaseCustody);
+      assert.deepEqual(enabledInGrok(three.home), ["notes", "pd-release"]);
+    } else {
+      closed([three.at(GROK_PLUGINS)], () => {
+        assert.ok(three.engine.plugins.undo().effects.includes(leftPluginsDir(three.at(GROK_PLUGINS))));
+      });
+      three.engine.plugins.undo();
+      assert.equal(fs.existsSync(three.at(PD_RELEASE)), false);
+      assert.equal(fs.existsSync(three.at(PD_DAILY)), false);
+      assert.deepEqual(enabledInGrok(three.home), ["notes"]);
+      three.engine.plugins.undo();
+      assert.deepEqual(tree(three.at(PD_DAILY)), beforeEdit, "third Undo restores pd-daily on disk");
+      assert.ok(grokCustody(three.home, PD_DAILY), "third Undo restores pd-daily ownership");
+      assert.deepEqual(enabledInGrok(three.home), ["notes", "pd-daily"], "third Undo re-enables restored pd-daily in config.toml");
+    }
+    three.engine.restore();
+    assert.deepEqual(agentFiles(three.home), three.original);
+  }
+});
+
+test("closing a Grok Build plugin in an earlier Grok home does not keep the active Grok home's activation when Undo removes its copy", { skip }, (t) => {
+  const world = prepared(t);
+  world.engine.on("Daily");
+  const oldPlugin = world.at(PD_DAILY);
+  const oldCustody = grokCustody(world.home, PD_DAILY);
+  assert.ok(oldCustody);
+
+  const newGrokHome = world.at(".grok-new");
+  fs.mkdirSync(newGrokHome, { recursive: true });
+  fs.writeFileSync(path.join(newGrokHome, "config.toml"), "[plugins]\nenabled = [\n  'other'\n]\n");
+  const newEngine = openEngine({
+    home: world.homes.packdeck,
+    homes: { ...world.homes, grok: newGrokHome },
+    allowRoots: [world.home],
+    registerWithCli: false,
+  });
+  newEngine.off("Daily");
+  applySet(newEngine, [{ op: "switch", id: "profile:Daily", enabled: true }]);
+  const newPlugin = path.join(newGrokHome, "plugins", "pd-daily");
+  assert.equal(fs.existsSync(newPlugin), true);
+  assert.deepEqual(tomlStringArrayItems(fs.readFileSync(path.join(newGrokHome, "config.toml"), "utf8"), "plugins", "enabled").map(({ value }) => value), ["other", "pd-daily"]);
+
+  closed([oldPlugin], () => {
+    const res = newEngine.plugins.undo();
+    assert.ok(res.effects.includes(leftPlugin(oldPlugin)), res.effects.join("\n"));
+    assert.equal(res.effects.some((line) => RAW_ERROR.test(line) || REMOVAL_ADVICE.test(line)), false, res.effects.join("\n"));
+  });
+  assert.equal(fs.existsSync(newPlugin), false, "open copy in new Grok home removed");
+  assert.deepEqual(
+    tomlStringArrayItems(fs.readFileSync(path.join(newGrokHome, "config.toml"), "utf8"), "plugins", "enabled").map(({ value }) => value),
+    ["other"],
+    "new Grok home's config.toml drops pd-daily instead of leaking hold from closed old home",
+  );
+  assert.equal(fs.existsSync(oldPlugin), true, "closed copy in earlier Grok home left untouched");
+  assert.deepEqual(grokCustody(world.home, PD_DAILY), oldCustody, "earlier Grok home ownership preserved");
 });
 
 test("two-set Undo with a closed plugin folder preserves ownership and restores byte-for-byte", { skip }, (t) => {

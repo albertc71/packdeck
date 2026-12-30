@@ -938,13 +938,14 @@ export interface Host {
   grokCopies(): (source: string, to: string) => string;
   // A published Grok Build folder as it stands now, with the key its ownership record uses.
   grokCustody(dest: string): { key: string; custody: { identity: string; hash: string } | null; recorded: { identity: string; hash: string } | null };
+  grokRecord(dest: string): { key: string; recorded: boolean };
   // The closed folder keeping Undo from checking or updating a Grok Build plugin folder, if any.
   grokUndoUnopened(dest: string, afterAbsent: boolean): { key: string; closed: ClosedFolder } | undefined;
   grokClosedRecorded(): Array<{ dest: string; key: string; closed: ClosedFolder }>;
   isGrokSettings(file: string): boolean;
   undoOwnership(reverting: ReadonlySet<string>, heldGrok?: ReadonlySet<string>): ReturnType<typeof undoNativeOwnership>;
   safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
-  safeUndoGrokSettings(file: string, text: string, heldSlugs: ReadonlySet<string>): { text: string; held: boolean; extraClosed: Array<{ dest: string; closed: ClosedFolder }>; journal?: StateFile["files"][string] };
+  safeUndoGrokSettings(file: string, text: string, heldGrokPaths: ReadonlySet<string>): { text: string; held: boolean; extraClosed: Array<{ dest: string; closed: ClosedFolder }>; journal?: StateFile["files"][string] };
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
   // made since the set, or null.
@@ -1538,8 +1539,8 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   const heldAbsentGrok = new Set<string>();
   const hasClosedKey = (key: string) => [...closedGrok.values()].some((item) => item.key === key);
   for (const key of entry.grokHeldAbsent ?? []) {
-    if (entry.targets.some((item) => item.grokCopy && changed(item) && host.grokCustody(item.path).key === key)) continue;
-    if (host.grokCustody(key).recorded !== null) continue;
+    if (entry.targets.some((item) => item.grokCopy && changed(item) && host.grokRecord(item.path).key === key)) continue;
+    if (host.grokRecord(key).recorded) continue;
     heldAbsentGrok.add(key);
     heldGrokKeys.add(key);
     if (entry.touchesSettings && !isLeftOut(key) && !hasClosedKey(key)) {
@@ -1571,14 +1572,11 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     putBack(entry.targets, copies, (item) => !reverted(item) || special(item) || isSettings(item));
     putBackSettings(entry.targets, copies, (item) => !reverted(item) || special(item) || !isSettings(item));
     // Put Grok Build's config.toml back before refreshing or rebuilding plugins so hook deduplication sees the settings
-    // Undo leaves behind, while keeping any closed or held-absent plugin entries untouched.
-    const heldGrokSlugs = new Set([
-      ...[...closedGrok.keys()].map((dest) => path.basename(dest)),
-      ...[...heldAbsentGrok].map((dest) => path.basename(dest)),
-    ]);
+    // Undo leaves behind, while keeping any closed or held-absent plugin entries in that home untouched.
+    const heldGrokPaths = new Set([...closedGrok.keys(), ...heldAbsentGrok]);
     putBackSettings(entry.targets, copies, (item) => !reverted(item) || !isGrokSettings(item), (item, copyBytes) => {
       const text = copyBytes === undefined ? "" : copyBytes.toString("utf8");
-      const checked = host.safeUndoGrokSettings(item.path, text, heldGrokSlugs);
+      const checked = host.safeUndoGrokSettings(item.path, text, heldGrokPaths);
       for (const { dest, closed } of checked.extraClosed) {
         if (!hasClosedKey(dest)) closedGrok.set(dest, { key: dest, closed });
         heldGrokKeys.add(dest);
@@ -1803,22 +1801,23 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
         // ownership or re-enable an absent plugin on disk, whether ~/.grok/plugins stays closed or reopens first.
         let grokHeldAbsent = usable[i].grokHeldAbsent ? [...usable[i].grokHeldAbsent!] : [];
         for (const key of [...carryAbsent]) {
-          const matching = originalTargets.find((target) => target.grokCopy && host.grokCustody(target.path).key === key);
+          const matching = originalTargets.find((target) => target.grokCopy && host.grokRecord(target.path).key === key);
           if (matching && changed(matching)) {
             carryAbsent.delete(key);
           } else if (usable[i].touchesSettings) {
             if (!grokHeldAbsent.includes(key)) grokHeldAbsent.push(key);
           }
         }
-        let grokRebasedToAbsent = false;
-        for (const target of originalTargets) {
-          if (!target.grokCopy || !changed(target) || target.before === "-") continue;
-          const one = active.get(target.path);
-          if (one && one.before === target.after && one.restored === "-") {
-            grokRebasedToAbsent = true;
-            break;
-          }
-        }
+        const restoresAbsentGrokIn = (settingsPath: string) => {
+          const grokHome = path.dirname(settingsPath);
+          return originalTargets.some((target) => {
+            if (!target.grokCopy || target.undo === false || target.before === "-") return false;
+            if (!insideSource(target.path, grokHome)) return false;
+            if (target.after === "-") return true;
+            const one = active.get(target.path);
+            return Boolean(one && one.before === target.after && one.restored === "-");
+          });
+        };
         usable[i] = {
           ...usable[i],
           ...(grokHeldAbsent.length ? { grokHeldAbsent: grokHeldAbsent.sort() } : {}),
@@ -1831,7 +1830,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
               active.delete(target.path);
               return target;
             }
-            if (changed(target) || (grokRebasedToAbsent && isGrokSettings(target))) {
+            if (changed(target) || (isGrokSettings(target) && restoresAbsentGrokIn(target.path))) {
               active.delete(target.path);
               const rebasedJournal = target.journal && target.afterJournal !== undefined && nextJournal?.digest === one.restored
                 ? { afterJournal: nextJournal.reversible } : {};

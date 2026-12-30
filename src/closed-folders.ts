@@ -249,15 +249,24 @@ export function unopenedTree(folder: string, limit: number): ClosedFolder | unde
   }
 }
 
-// The closed folder keeping Packdeck from looking up target inside its parent, if any.
+// The closed folder keeping Packdeck from opening target's parent or looking up target inside it, if any.
 export function unopenedParent(target: string): ClosedFolder | undefined {
+  const parent = path.dirname(target);
   try {
     fs.lstatSync(target, { throwIfNoEntry: false });
   } catch (error) {
     if (isGone(error)) return undefined;
     return outermostClosed(target) ?? { path: target, error: error as NodeJS.ErrnoException };
   }
-  return outermostClosed(path.dirname(target));
+  const closed = outermostClosed(parent);
+  if (closed) return closed;
+  try {
+    fs.opendirSync(parent).closeSync();
+    return undefined;
+  } catch (error) {
+    if (isGone(error)) return undefined;
+    return outermostClosed(parent) ?? { path: parent, error: error as NodeJS.ErrnoException };
+  }
 }
 
 // What is directly in folder, or nothing when it is not there or cannot be opened, which unopened then hears.

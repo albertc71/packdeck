@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, dedupeCopyChange, draftDedupeFix, switchOffCodexSkill, grokClosedRecorded, grokCopies, grokCustodyOf, grokUndoUnopened, isGrokSettingsFile, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, safeUndoGrokSettings, stillActive, undoNativeOwnership, undoStillActive, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, dedupeCopyChange, draftDedupeFix, switchOffCodexSkill, grokClosedRecorded, grokCopies, grokCustodyOf, grokRecordOf, grokUndoUnopened, isGrokSettingsFile, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, safeUndoGrokSettings, stillActive, undoNativeOwnership, undoStillActive, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -916,12 +916,13 @@ export function openEngine(options: EngineOptions) {
     refreshUndoPlugins: (output, grokHooks) => refreshUndoPlugins(options.home, output, false, undefined, undoneHomes(), undefined, grokHooks),
     grokCopies: () => grokCopies(options.home, undoneHomes()),
     grokCustody: (dest) => grokCustodyOf(options.home, dest),
+    grokRecord: (dest) => grokRecordOf(options.home, dest),
     grokUndoUnopened: (dest, afterAbsent) => grokUndoUnopened(options.home, dest, afterAbsent),
     grokClosedRecorded: () => grokClosedRecorded(options.home),
     isGrokSettings: (file) => isGrokSettingsFile(options.home, undoneHomes(), file),
     undoOwnership: (reverting, heldGrok) => undoNativeOwnership(options.home, reverting, undoneHomes, heldGrok),
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, undoneHomes(), agent, file, text),
-    safeUndoGrokSettings: (file, text, heldSlugs) => safeUndoGrokSettings(options.home, file, text, heldSlugs),
+    safeUndoGrokSettings: (file, text, heldGrokPaths) => safeUndoGrokSettings(options.home, file, text, heldGrokPaths),
     confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
     undoTrouble: (removed, restored, profiles, existingQuarantine, existingSwitches) => {
       // A legacy copy can have an installed: ID. Its whole folder comes back, not just
