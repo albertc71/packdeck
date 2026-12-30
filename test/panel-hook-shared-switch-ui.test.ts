@@ -266,12 +266,23 @@ test("Hook Inspector per-agent switch, Escape keeping Inspector open, 3-agent sh
   });
   const updatedInspDlg = dialog()!;
   const inspAlert = updatedInspDlg.querySelector<HTMLElement>('[data-testid="shared-hook-readers-changed"]')!;
+  const inspReaders = updatedInspDlg.querySelector<HTMLElement>('[data-testid="shared-hook-readers"]')!;
   const inspBody = updatedInspDlg.querySelector<HTMLElement>('[data-testid="shared-hook-dialog-body"]')!;
+  const inspChips = [...updatedInspDlg.querySelectorAll<HTMLElement>("[data-shared-reader]")];
+  assert.ok(inspReaders, "Inspector pinned readers section renders");
+  assert.ok(inspChips.length >= 1, "Inspector reader badges render");
   assert.equal(inspBody.contains(inspAlert), false, "Inspector changed-readers warning stays outside scrollable body");
+  assert.equal(inspBody.contains(inspReaders), false, "Inspector reader badges stay outside scrollable body");
+  assert.equal(inspChips.every((chip) => !inspBody.contains(chip)), true, "every Inspector reader badge stays outside scrollable body");
   assert.equal(
-    Boolean(inspAlert.compareDocumentPosition(inspBody) & doc.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
+    Boolean(inspAlert.compareDocumentPosition(inspReaders) & doc.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
     true,
-    "Inspector changed-readers warning sits above scrollable body",
+    "Inspector changed-readers warning sits above pinned reader badges",
+  );
+  assert.equal(
+    Boolean(inspReaders.compareDocumentPosition(inspBody) & doc.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
+    true,
+    "Inspector pinned reader badges sit above scrollable body",
   );
   assert.equal(fs.readFileSync(claudeFile, "utf8").includes("echo guard"), false, "stale Inspector Confirm did not mutate disk");
   fs.writeFileSync(grokFile, grokOrig, "utf8");
@@ -414,17 +425,27 @@ test("Symlink reader, single-agent Batch Toolbar, and TOCTOU reader arrival whil
   });
   const updatedDlg = dialog()!;
   const readersChangedAlert = updatedDlg.querySelector<HTMLElement>('[data-testid="shared-hook-readers-changed"]');
+  const pinnedReaders = updatedDlg.querySelector<HTMLElement>('[data-testid="shared-hook-readers"]');
   const dialogBody = updatedDlg.querySelector<HTMLElement>('[data-testid="shared-hook-dialog-body"]');
+  const readerChips = [...updatedDlg.querySelectorAll<HTMLElement>("[data-shared-reader]")];
   assert.ok(readersChangedAlert, "changed-readers warning alert renders");
+  assert.ok(pinnedReaders, "pinned reader badges section renders");
   assert.ok(dialogBody, "scrollable dialog body renders");
   assert.equal(dialogBody.contains(readersChangedAlert), false, "changed-readers warning stays pinned outside the scrollable body");
+  assert.equal(dialogBody.contains(pinnedReaders), false, "reader badges stay pinned outside the scrollable body");
+  assert.equal(readerChips.every((chip) => !dialogBody.contains(chip)), true, "every single-hook reader badge stays outside the scrollable body");
   assert.equal(
-    Boolean(readersChangedAlert.compareDocumentPosition(dialogBody) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING),
+    Boolean(readersChangedAlert.compareDocumentPosition(pinnedReaders) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING),
     true,
-    "changed-readers warning sits above the scrollable body beside the fixed heading",
+    "changed-readers warning sits directly above pinned reader badges",
+  );
+  assert.equal(
+    Boolean(pinnedReaders.compareDocumentPosition(dialogBody) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING),
+    true,
+    "pinned reader badges sit above the scrollable body",
   );
   assert.match(readersChangedAlert.textContent!, /changed while this dialog was open/i);
-  assert.equal(updatedDlg.querySelectorAll("[data-shared-reader]").length, 3);
+  assert.equal(readerChips.length, 3);
   assert.equal(fs.readFileSync(claudeFile, "utf8"), claudeOrig, "disk still unchanged after stale Confirm");
 
   updatedDlg.querySelector<HTMLButtonElement>('[data-focus-key="confirm-shared-hook"]')!.click();

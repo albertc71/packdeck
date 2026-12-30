@@ -82,25 +82,28 @@ export function SharedHookSwitchDialog({ confirm }: { confirm: SharedHookConfirm
           </Alert>
         ) : null}
 
+        {single ? (
+          <div data-testid="shared-hook-readers" className="flex shrink-0 flex-col gap-1.5">
+            <span className="text-xs font-medium text-muted-foreground">Agents that read this hook</span>
+            <div className="flex flex-wrap gap-1.5">
+              {single.readers.map((id) => (
+                <span
+                  key={id}
+                  data-shared-reader={id}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-1 text-xs font-medium text-foreground"
+                >
+                  <HarnessIcon harness={id} className="size-3.5 shrink-0" />
+                  <span>{displayName(id)}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
         <div data-testid="shared-hook-dialog-body" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto py-0.5">
 
           {single ? (
             <>
-              <div className="flex flex-col gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">Agents that read this hook</span>
-                <div className="flex flex-wrap gap-1.5">
-                  {single.readers.map((id) => (
-                    <span
-                      key={id}
-                      data-shared-reader={id}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-1 text-xs font-medium text-foreground"
-                    >
-                      <HarnessIcon harness={id} className="size-3.5 shrink-0" />
-                      <span>{displayName(id)}</span>
-                    </span>
-                  ))}
-                </div>
-              </div>
               <div className="flex flex-col gap-1">
                 <span className="text-xs font-medium text-muted-foreground">Shared file</span>
                 <code className="rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs break-all text-foreground">
