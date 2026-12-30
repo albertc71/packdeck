@@ -619,9 +619,9 @@ test("with its one profile off and no pack hook allowed, packdeck hooks names a 
 
 // Intent: a report that with ~/.grok/plugins itself closed, turning a profile off and All off said that Grok Build has a plugin
 // there which Packdeck did not publish, for a profile that was never on. Bounded check of one rule on the real engine: whatever
-// lies in that folder, a switch that leaves no profile on names the closed folder once and nothing in it, Restore and its list
-// name it for each plugin whose setting is left, and Packdeck's record, Grok's settings and the folder stay as they were. Tried
-// with and without Packdeck's own plugin, a person's plugin under a profile's name and a plugin only Claude Code lists.
+// lies in that folder, a direct switch that leaves no profile on names the closed folder once and nothing in it, Restore and its
+// list name it for each plugin whose setting is left, and Packdeck's record, Grok's settings and the folder stay as they were.
+// Tried with and without Packdeck's own plugin, a person's plugin under a profile's name and a plugin only Claude Code lists.
 test("with Grok Build's plugins folder closed, a profile off, All off and Restore say Packdeck could not open it, whatever lies in it, and finish once it opens", { skip }, (t) => {
   const folder = ".grok/plugins";
   const person = `${folder}/pd-release`;
