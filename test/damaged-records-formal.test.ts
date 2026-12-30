@@ -483,7 +483,12 @@ for (const { name, field, damaged, readable } of both) {
       hooks: engine.hooks().find((item) => item.sourceKind === "installed")!.id, mcp: engine.mcpServers().find((item) => item.sourceKind === "installed")!.id,
       commands: engine.commands().find((item) => item.name === "ship")!.id, agents: engine.agents().find((item) => item.name === "reviewer")!.id,
     };
-    const kinds = { "profiles.json": ["hooks", "mcp", "commands"], "state.json": ["hooks", "mcp", "agents"] }[name];
+    // Grok Build's published copy needs state.json to establish ownership, even when the command itself is readable.
+    if (name === "state.json") {
+      engine.addToProfile("Daily", "installed:claude", undefined, undefined, { kind: "command", memberId: own.commands });
+      assert.ok(engine.readCommand(own.commands).command.activeHarnesses?.includes("grok"));
+    }
+    const kinds = ["hooks", "mcp", "commands", ...(name === "state.json" ? ["agents"] : [])];
     const saved = fs.readFileSync(at(name), "utf8");
     const run = async (...command: string[]) => {
       const { stdout, stderr } = await promisify(execFile)(process.execPath, [path.join(import.meta.dirname, "..", "src", "cli.ts"), ...command, "--json"], { env });

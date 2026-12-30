@@ -1014,7 +1014,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           ...(sourceKind ? { sourceKind } : {}),
         }),
       }));
-      nameUnread(readProfiles);
+      nameUnread(readProfiles, readState);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -1037,14 +1037,14 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "read") {
       const result = engine.readCommand(required(rest[1], "commands read needs a command id"));
-      nameUnread(readProfiles);
+      nameUnread(readProfiles, readState);
       emit(result);
       return;
     }
     if (action === "on" || action === "off") {
       const id = required(rest[1], `commands ${action} needs a command id`);
       const result = engine.toggleCommand(id, action === "on");
-      nameUnread(readProfiles);
+      nameUnread(readProfiles, readState);
       emit(result);
       printReport({ effects: result.effects, commands: result.commands });
       return;
