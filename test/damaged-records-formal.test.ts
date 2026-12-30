@@ -458,8 +458,13 @@ for (const { name, field, damaged, readable } of both) {
     if (name === "state.json") {
       engine.off("Daily");
       for (const profile of ["Daily", "Review"]) engine.deleteProfile(profile);
+      // Restore keeps the record of a missing agent folder Packdeck wrote to (README, Skills), so recreate Grok Build's
+      // folder with a file while restoring and remove it again to test the switch without Grok Build terminal.
+      fs.mkdirSync(homes.grok, { recursive: true });
+      fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
       engine.restore();
       engine.removePack(pack.id);
+      fs.rmSync(homes.grok, { recursive: true });
       engine.packSwitch("installed:claude", false);
       assert.deepEqual(there(), both);
       const [, text] = damaged.at(-1)!;
