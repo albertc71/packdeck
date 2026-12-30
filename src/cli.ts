@@ -21,6 +21,7 @@ import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replie
 import type { SignInEvent } from "./sign-in.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind, UnreadPackFile } from "./types.ts";
 import type { HookDialect, HookExpectation, HookGuardrailInput, HookTestOptions, HookTestPreview, HookTestResult } from "./hook-runner.ts";
+import { formatHookTimeout } from "./hook-timeouts.ts";
 import type { TerminalEnvironment, TerminalLaunchPreview, TerminalLaunchResult, TerminalTestTarget } from "./terminal-launch.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
@@ -1923,7 +1924,10 @@ function printHookPreview(preview: HookTestPreview, runHint = true): void {
     console.log(`  http:     ${preview.httpRequest.method} ${visible(preview.httpRequest.url)} (${preview.httpRequest.dryRun ? "dry-run" : "LIVE opt-in"})`);
   }
   console.log(`  cwd:      ${visible(preview.cwd)} (${preview.cwdMode})`);
-  console.log(`  timeout:  ${Math.round(preview.timeoutMs / 1000)}s (max 120s)  output cap: ${preview.maxOutputBytes / 1024} KiB/stream`);
+  const maxLabel = preview.timeoutMaxFromAgent
+    ? `${agentName(preview.dialect)} max ${formatHookTimeout(preview.timeoutMaxMs)}`
+    : `max ${formatHookTimeout(preview.timeoutMaxMs)}`;
+  console.log(`  timeout:  ${formatHookTimeout(preview.timeoutMs)} (${maxLabel})  output cap: ${preview.maxOutputBytes / 1024} KiB/stream`);
   console.log(`  env:      ${preview.env.kept.length} kept, ${preview.env.stripped.length} stripped${preview.env.optedIn.length > 0 ? `, opted-in: ${preview.env.optedIn.join(", ")}` : ""}`);
   if (preview.env.stripped.length > 0) {
     console.log(`  stripped: ${visible(preview.env.stripped.join(", "))}`);

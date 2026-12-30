@@ -661,7 +661,26 @@ If [an old plugin copy in Antigravity](docs/plugin-parts.md#antigravity-copies) 
 - the scrubbed environment, without keys, tokens, secrets, passwords, auth or cloud and provider variables unless you opt one in with `--env-opt-in`
 - the disposable scratch directory, `~/.packdeck/tmp/hook-test-<uuid>`
 
-To run the hook, pass `--run --preview-hash <sha256>` with the exact hash from the preview. Packdeck contains it in a process group, or a Job Object on Windows, and stops it after 30 seconds by default (120 at most). It keeps up to 256 KiB each of stdout and stderr, reads the verdict the way that harness would, and shows which files changed in the scratch folder before cleaning it up. HTTP hooks stay a dry run unless you pass `--allow-http`. Test runs never write `approvals.json`.
+To run the hook, pass `--run --preview-hash <sha256>` with the exact hash from the preview. Packdeck contains it in a process group, or a Job Object on Windows, and stops it at the hook's configured timeout (including Copilot's `timeoutSec`, which takes precedence over `timeout`) or at the time limit that agent documents for that event when the hook sets none. Passing `--timeout <sec>` replaces the hook's own timeout and is held to the same maximum.
+
+| Agent | Event | Default | Maximum |
+| --- | --- | --- | --- |
+| Codex | `Interrupt`, `SessionEnd` | 1s | 3s |
+| Codex | All other events | 600s | 600s (Packdeck cap) |
+| Claude Code | `SessionEnd` (settings) | 1.5s | 60s |
+| Claude Code | `SessionEnd` (pack / plugin) | 1.5s | 1.5s |
+| Claude Code | `MessageDisplay` | 10s | 600s (Packdeck cap) |
+| Claude Code | `UserPromptSubmit`, `Interrupt`, `PreModelSwitch`, `PostModelSwitch` | 30s | 600s (Packdeck cap) |
+| Claude Code | Other events (`command`/`http`, `agent`, `prompt`) | 600s / 60s / 30s | 600s (Packdeck cap) |
+| Grok Build terminal | `SessionEnd` | 1.5s | 60s |
+| Grok Build terminal | `UserPromptSubmit` | 30s | 600s (Packdeck cap) |
+| Grok Build terminal | `PostToolUse`, `Stop`, `SubagentStop` (`SubagentEnd`) | 600s | 600s (Packdeck cap) |
+| Grok Build terminal | All other events (including `PreToolUse`) | 5s | 600s (Packdeck cap) |
+| GitHub Copilot CLI | All events (`timeoutSec`, alias `timeout`) | 30s | 600s (Packdeck cap) |
+| Antigravity | All events | 30s | 600s (Packdeck cap) |
+| Grok Build desktop | All events (platform default fallback) | 30s | 600s (Packdeck cap) |
+
+It keeps up to 256 KiB each of stdout and stderr, reads the verdict the way that harness would, and shows which files changed in the scratch folder before cleaning it up. HTTP hooks stay a dry run unless you pass `--allow-http`. Test runs never write `approvals.json`.
 
 A verdict says that a hook blocks something only where the agent documents that this answer blocks this event. Packdeck reads the whole answer: the exit code, the exact decision field and value, a reason if the agent requires one, and `continue: false`, which can end a turn that the hook also asked to keep going. A denial that has no effect reads `deny (does not block)`, with a sentence saying why. If no hook can block the event, such as `Interrupt` in Codex, the result says so even when the hook allows it. After `PostToolUse` in Codex, it also says whether the answer withholds the tool's result from the model.
 

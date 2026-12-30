@@ -9,13 +9,11 @@ import {
   HOOK_DIALECTS,
   isSensitiveEnvVar,
   MAX_HOOK_OUTPUT_BYTES,
-  MAX_HOOK_TIMEOUT_MS,
-  MIN_HOOK_TIMEOUT_MS,
   parseHookVerdict,
-  resolveTimeoutMs,
   scrubHookEnv,
   type HookDialect,
 } from "../src/hook-runner.ts";
+import { MAX_HOOK_TIMEOUT_MS, MIN_HOOK_TIMEOUT_MS, resolveTimeoutMs } from "../src/hook-timeouts.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import type { Homes } from "../src/types.ts";
@@ -516,7 +514,7 @@ test("formal rule 3: bounded verdict totality and 256 KiB stream cap + timeout b
 
     // Timeout bound check over random positive numbers (including tiny and huge values)
     const randSec = rng() < 0.3 ? rng() * 0.05 : rng() < 0.7 ? 1 + rng() * 119 : 121 + rng() * 10_000;
-    const t = resolveTimeoutMs(undefined, { timeoutSec: randSec });
-    assert.ok(t.timeoutMs >= MIN_HOOK_TIMEOUT_MS && t.timeoutMs <= MAX_HOOK_TIMEOUT_MS);
+    const t = resolveTimeoutMs(undefined, { dialect: pick(HOOK_DIALECTS, rng), event: "PreToolUse", timeoutSec: randSec });
+    assert.ok(t.timeoutMs >= MIN_HOOK_TIMEOUT_MS && t.timeoutMs <= Math.min(t.maxMs, MAX_HOOK_TIMEOUT_MS));
   }
 });
