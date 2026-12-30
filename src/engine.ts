@@ -14,7 +14,7 @@ import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
-import { closedSubagentFolders, runDedupeCheck, type DedupeReport } from "./dedupe.ts";
+import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport } from "./dedupe.ts";
 import {
   listBindingViews,
   prepareBindingProfileDelete,
@@ -3126,8 +3126,8 @@ export function openEngine(options: EngineOptions) {
         }
       });
     },
-    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"] }): DedupeReport & { applied?: ApplyReport } {
-      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin, unopened: opts?.unopened });
+    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"]; unopenedPlugin?: DiscoverOptions["unopened"] }): DedupeReport & { applied?: ApplyReport } {
+      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin, unopened: opts?.unopened, unopenedPlugin: opts?.unopenedPlugin });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
       // out absent agents, including any whose own folder is closed, while leavingOut skips the closed folders themselves.
@@ -3149,6 +3149,7 @@ export function openEngine(options: EngineOptions) {
       let left: ClosedFolder[] = [];
       const applied = locked(() => leavingClosed((closed) => {
         left = closed;
+        assertPluginsOpen(options.home, registry().homes);
         return apply(options.home, options);
       }, named, (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, run packdeck dedupe --fix again.`));
       // Only the folders the fix named are left out, so one that closed since then stops the check by name. The writer
@@ -3313,8 +3314,9 @@ export function openEngine(options: EngineOptions) {
       filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string },
       unopened?: DiscoverOptions["unopened"],
       rejectedAntigravityFile?: (issue: AntigravityHookFileRejection) => void,
+      unopenedPlugins?: DiscoverOptions["unopened"],
     ): HookRecord[] {
-      const all = scanHooks(options.homes, options.home, { unopened, rejectedAntigravityFile });
+      const all = scanHooks(options.homes, options.home, { unopened, unopenedPlugins, rejectedAntigravityFile });
       if (!filters) return all.map(publicHookRecord);
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;

@@ -920,6 +920,8 @@ function antigravityCopies(home: string, gemini: string, packs: PackRecord[], pr
   const copyWarnings: DedupeWarning[] = [];
   const former = formerAntigravityCopies(home, gemini, current, Object.keys(state?.antigravityCopies ?? {}), copyWarnings);
   for (const warning of copyWarnings) {
+    // scanHooks already names a tied, enabled closed former copy under its plugins-folder warning.
+    if (warning.path && warnings.some((existing) => existing.path === warning.path)) continue;
     const scope: LoadoutWarning["scope"] = warning.path && insideSource(warning.path, home) ? "library" : "user";
     // Loadout prints warning.path before warning.message, so drop the repeated path prefix from dedupe warnings.
     const raw = warning.path && warning.message.startsWith(`${warning.path} `)

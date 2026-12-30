@@ -693,7 +693,7 @@ test("with Grok Build's plugins folder closed, a switch that has to look in it i
           "a hook off": () => engine.toggleHook(lint.id, false),
         } : {}),
       })) {
-        assert.throws(turn, (error: Error) => error.message.includes(at(".grok/plugins")), `${name}, ${label}`);
+        assert.throws(turn, { message: `Packdeck could not open ${at(".grok/plugins")} (EACCES), so it cannot check what Grok Build terminal loads from there. Once you can open that folder, try again.` }, `${name}, ${label}`);
       }
     });
     assert.deepEqual({ files: files(), on: on() }, before, `opened again, ${label}`);
