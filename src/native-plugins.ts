@@ -494,9 +494,10 @@ function safeReadBytes(file: string, boundary: string | string[], maxBytes: numb
   }
 }
 
-function safeReadJson(file: string, boundary: string | string[], warnings: string[], label: string, source?: "agent-settings"): Record<string, unknown> | null {
+function safeReadJson(file: string, boundary: string | string[], warnings: string[], label: string, source?: "agent-settings", parse?: (text: string) => string): Record<string, unknown> | null {
   const bytes = safeReadBytes(file, boundary, MAX_JSON_BYTES, warnings, label, source);
-  return bytes && parseJsonRecord(bytes.toString("utf8"), warnings, label);
+  const text = bytes?.toString("utf8");
+  return text === undefined ? null : parseJsonRecord(parse ? parse(text) : text, warnings, label);
 }
 
 function parseJsonRecord(text: string, warnings: string[], label: string): Record<string, unknown> | null {
@@ -633,14 +634,15 @@ function validGrokFields(text: string, fields = GROK_FIELDS): boolean {
   return true;
 }
 
-// The JSON agy 1.6.4 takes beyond the standard: a leading byte order mark, comments that are closed (a line comment by a
-// newline), one trailing comma after a value, and null for an empty manifest. Text it refuses stays invalid here.
-function antigravityJson(text: string): string {
+// The JSON agy 1.6.4 takes beyond the standard (checked on 1.6.6 for mcp_config.json and mcp.json): closed comments
+// (a line comment by a newline), one trailing comma after a value, null for an empty file, and a leading byte order
+// mark except in mcp.json. Text it refuses stays invalid here.
+function antigravityJson(text: string, allowBom = true): string {
   const out: string[] = [];
   let before = "";
   let last = "";
   let lastAt = -1;
-  for (let at = text.startsWith("\uFEFF") ? 1 : 0; at < text.length;) {
+  for (let at = allowBom && text.startsWith("\uFEFF") ? 1 : 0; at < text.length;) {
     let end = at + 1;
     if (text[at] === "/" && (text[end] === "/" || text[end] === "*")) {
       const close = text[end] === "/" ? "\n" : "*/";
@@ -1008,7 +1010,7 @@ function inspectPluginParts(
   grokConvention: string | null | undefined,
 ): NativePluginParts {
   const parts = EMPTY_PARTS();
-  const readPluginJson = (file: string, rel: string, seen?: Set<string>): Record<string, unknown> | null => {
+  const readPluginJson = (file: string, rel: string, seen?: Set<string>, parse?: (text: string) => string): Record<string, unknown> | null => {
     const resolved = resolveWithinPlugin(file, installPath, realRoot);
     if (resolved.status === "closed") {
       tracker.record(resolved.folder, resolved.error);
@@ -1021,7 +1023,7 @@ function inspectPluginParts(
       return null;
     }
     seen?.add(normalizeKeyPath(resolved.realPath));
-    return safeReadJson(file, realRoot, warnings, rel);
+    return safeReadJson(file, realRoot, warnings, rel, undefined, parse);
   };
 
   const collectMarkdownParts = (folders: readonly string[], partKind: "agent" | "command"): string[] => {
@@ -1222,9 +1224,9 @@ function inspectPluginParts(
   // Extract MCP server names ONLY — never env values, headers, args, commands, or URLs.
   const mcpNames = new Set<string>();
   const seenMcpFiles = new Set<string>();
-  const readDefaultMcp = (rel: string) => {
+  const readDefaultMcp = (rel: string, parse?: (text: string) => string) => {
     const file = path.join(installPath, rel);
-    if (probeLstat(file).ok) collectMcpNames(readPluginJson(file, rel, seenMcpFiles), mcpNames);
+    if (probeLstat(file).ok) collectMcpNames(readPluginJson(file, rel, seenMcpFiles, parse), mcpNames);
   };
   const readDeclaredMcp = (declaration: unknown) => {
     if (isRecord(declaration)) {
@@ -1255,7 +1257,7 @@ function inspectPluginParts(
       if (target.status === "gone" || (target.status === "inside" && !safeLstat(target.realPath)?.isFile())) {
         warnings.push(`Skipped ${AGENT_PLUGIN_MCP_FILE}: it is not a regular file`);
       } else {
-        const parsed = readPluginJson(file, AGENT_PLUGIN_MCP_FILE);
+        const parsed = readPluginJson(file, AGENT_PLUGIN_MCP_FILE, undefined, acceptedAntigravity ? (text) => antigravityJson(text, false) : undefined);
         const fits = parsed && isRecord(parsed.mcpServers)
           && (parsed.$schema === portableSchema || (!exact && parsed.$schema === undefined))
           && (!exact || Object.keys(parsed).every((key) => key === "$schema" || key === "mcpServers"));
@@ -1264,7 +1266,7 @@ function inspectPluginParts(
       }
     }
   } else if (acceptedAntigravity) {
-    readDefaultMcp("mcp_config.json");
+    readDefaultMcp("mcp_config.json", antigravityJson);
   } else if (agent === "codex" && manifest) {
     // An invalid legacy declaration falls back to .mcp.json; a valid path overrides it even if the file is missing.
     const declared = manifest.mcpServers;
