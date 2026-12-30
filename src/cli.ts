@@ -4,7 +4,7 @@ import { codeViews } from "./code-views.ts";
 import { agentName, isAgentNamed } from "./harness-registry.ts";
 import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
-import { unreadableDetail } from "./skills.ts";
+import { unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import { ignoredLinkPartNotice } from "./ignored-link-part.ts";
 import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings, readSwitches } from "./store.ts";
 import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
@@ -31,7 +31,7 @@ import { listedModWords, MOD_WARNING, modWords } from "./mods.ts";
 import { packChoiceOption, previewPartNames, unchangedButPicked } from "./preview-part-names.ts";
 import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
-import { couldNotOpen, whileShowing } from "./closed-folders.ts";
+import { couldNotOpen, insideClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
 import { RestoreChanged, restorePlanLines, RestoreRun, type RestorePlan } from "./restore-plan.ts";
 
@@ -198,6 +198,38 @@ function printModWarnings(lines: readonly string[]): void {
   if (lines.length === 0) return;
   for (const line of lines) console.error(visible(line));
   console.error(MOD_WARNING);
+}
+
+function mergeClosedFolders(
+  engine: ReturnType<typeof engineFromEnv>,
+  extra: readonly ClosedFolder[],
+  emptied = engine.emptiedAgentFolders(),
+): ClosedFolder[] {
+  const closed = [...engine.closedAgentFolders(), ...emptied];
+  const seen = new Map<string, ClosedFolder>(closed.map((folder) => [folder.path, folder]));
+  for (const folder of extra) {
+    if (!insideClosed(closed, folder.path) && !seen.has(folder.path)) seen.set(folder.path, folder);
+  }
+  return [...seen.values()];
+}
+
+function showingClosed<T>(
+  engine: ReturnType<typeof engineFromEnv>,
+  work: (unopened: DiscoverOptions["unopened"]) => T,
+): { result: T; leftOut: ClosedFolder[] } {
+  const emptied = engine.emptiedAgentFolders();
+  const extra: ClosedFolder[] = [];
+  const result = whileShowing(() => work((folder, error) => extra.push({ path: folder, error })), emptied);
+  return { result, leftOut: mergeClosedFolders(engine, extra, emptied) };
+}
+
+function printClosedFolders(folders: readonly ClosedFolder[]): void {
+  for (const folder of folders) {
+    const line = folder.emptied
+      ? `${couldNotOpen(folder)}, though it changed something there before, so what it holds is left out.`
+      : `${couldNotOpen(folder)}, so what it holds is left out.`;
+    console.error(visible(line));
+  }
 }
 
 async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
@@ -430,9 +462,12 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "scan") {
-    const skills = engine.scan();
+    // Outside whileShowing so taking the write lock finishes any interrupted recovery with real disk reads.
+    const extra: ClosedFolder[] = [];
+    const skills = engine.scan((folder, error) => extra.push({ path: folder, error }));
     emit(skills.map(brief));
     for (const skill of skills) if (skill.unreadable) console.error(unreadableDetail(skill));
+    printClosedFolders(mergeClosedFolders(engine, extra));
     return;
   }
   if (command === "profile" && rest[0] === "create") {
@@ -649,17 +684,31 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "harnesses") {
-    const reports = engine.harnesses();
-    const crew = engine.crewHarness();
-    if (asJson) return emit([...reports, crew]);
+    const { result: { reports, crew }, leftOut } = showingClosed(engine, () => ({
+      reports: engine.harnesses(),
+      crew: engine.crewHarness(),
+    }));
+    if (asJson) {
+      emit([...reports, crew]);
+      printClosedFolders(leftOut);
+      return;
+    }
     for (const item of reports) {
-      console.log(`${item.folderFound ? "folder found   " : "no folder found"}  ${item.label}${item.infinitary ? "" : " (Packdeck only)"}`);
+      const state = item.folderFound
+        ? "folder found   "
+        : item.emptiedFolders?.length
+          ? "folder empty   "
+          : item.folderClosed
+            ? "folder closed  "
+            : "no folder found";
+      console.log(`${state}  ${item.label}${item.infinitary ? "" : " (Packdeck only)"}`);
       for (const root of item.roots) console.log(`                 ${root.exists ? "+" : "-"} ${root.path}  (switched by ${root.switch === "settings" ? "its settings" : "moving the folder"}${root.shared ? "; shared: loads in every harness that reads it" : ""})`);
     }
     const crewStatus = crew.state === "on" ? `${crew.pluginCount} Claude Code plugins; ${crew.skillCount} skills read`
       : crew.state === "unknown" ? "Infinitary's switch unknown"
       : crew.state === "off" ? "Infinitary's switch is off" : "badges off in Packdeck";
     console.log(`${crew.label} (shows only)  ${crew.roots.join(", ")}  ·  ${crewStatus}`);
+    printClosedFolders(leftOut);
     return;
   }
   if (command === "hooks") {
@@ -668,34 +717,36 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const harness = flag(rest, "--harness") as HarnessId | undefined;
       const sourceKind = flag(rest, "--source") as "installed" | "library" | "policy" | undefined;
       const event = flag(rest, "--event");
-      const closed = new Map<string, string>();
+      const closedPlugins = new Map<string, string>();
       let rejection = "";
-      const list = engine.hooks({
-        ...(harness ? { harness } : {}),
-        ...(sourceKind ? { sourceKind } : {}),
-        ...(event ? { event } : {}),
-      }, undefined, ({ file, reason }) => {
-        if ((!harness || harness === "antigravity") && (!sourceKind || sourceKind === "installed")) {
-          rejection = `Antigravity did not load any hooks from ${file}: ${reason}`;
-        }
-      }, (folder, error, contents) => {
-        const reason = contents === "skills"
-          ? "it could not check all the hooks Claude Code loads from skills there"
-          : "this list may not show which agents load a pack's hook from there";
-        closed.set(folder, `${couldNotOpen({ path: folder, error })}, so ${reason}.`);
-      });
-      const unread = engine.unreadPackFiles({
-        kind: "hook",
-        ...(harness ? { harness } : {}),
-        ...(sourceKind ? { sourceKind } : {}),
-      });
-      const { mods, unseen } = engine.mods({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}) });
+      const { result: { list, unread, mods, unseen }, leftOut } = showingClosed(engine, (unopened) => ({
+        list: engine.hooks({
+          ...(harness ? { harness } : {}),
+          ...(sourceKind ? { sourceKind } : {}),
+          ...(event ? { event } : {}),
+        }, unopened, ({ file, reason }) => {
+          if ((!harness || harness === "antigravity") && (!sourceKind || sourceKind === "installed")) {
+            rejection = `Antigravity did not load any hooks from ${file}: ${reason}`;
+          }
+        }, (folder, error, contents) => {
+          const reason = contents === "skills"
+            ? "it could not check all the hooks Claude Code loads from skills there"
+            : "this list may not show which agents load a pack's hook from there";
+          closedPlugins.set(folder, `${couldNotOpen({ path: folder, error })}, so ${reason}.`);
+        }),
+        unread: engine.unreadPackFiles({
+          kind: "hook",
+          ...(harness ? { harness } : {}),
+          ...(sourceKind ? { sourceKind } : {}),
+        }),
+        ...engine.mods({ ...(harness ? { harness } : {}), ...(sourceKind ? { sourceKind } : {}) }),
+      }));
       // Which events a mod handles is written in its code, which Packdeck does not read, so an event filter cannot drop one.
       const unfiltered = event && mods.length > 0 ? "Mods are listed whatever --event asks: which events one handles is in its code, which Packdeck does not read." : null;
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        if (unread.length === 0 && mods.length === 0 && unseen.length === 0 && !rejection) console.log("No hooks found.");
+        if (unread.length === 0 && mods.length === 0 && unseen.length === 0 && !rejection && leftOut.length === 0) console.log("No hooks found.");
       } else {
         for (const hook of list) {
           const summary = hook.states.map((s) => `${s.harness}:${s.status}`).join(", ");
@@ -719,7 +770,8 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         console.log(MOD_WARNING);
       }
       for (const line of unseen) console.error(visible(`warning: ${line}`));
-      for (const warning of closed.values()) console.error(visible(warning));
+      printClosedFolders(leftOut);
+      for (const [folder, warning] of closedPlugins) if (!insideClosed(leftOut, folder)) console.error(visible(warning));
       return;
     }
     if (action === "on" || action === "off") {
@@ -739,7 +791,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "read") {
       const id = required(positionalArgs(rest.slice(1))[0], "hooks read needs a hook id");
-      const result = engine.readHook(id);
+      const result = whileShowing(() => engine.readHook(id), engine.emptiedAgentFolders());
       if (asJson) {
         emit(result);
       } else {
@@ -766,7 +818,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         return;
       }
       if (parsed.listCases) {
-        const cases = engine.hookGuardrails(parsed.id);
+        const cases = whileShowing(() => engine.hookGuardrails(parsed.id), engine.emptiedAgentFolders());
         if (asJson) emit(cases);
         else if (!cases.length) console.log("No saved guardrails for this hook.");
         else for (const fixture of cases) console.log(`${fixture.id}  ${visible(fixture.name)}  (expect ${fixture.expect})`);
@@ -840,20 +892,22 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const harness = flag(rest, "--harness") as HarnessId | undefined;
       const sourceKind = flag(rest, "--source") as "installed" | "library" | undefined;
       const transport = flag(rest, "--transport") as "stdio" | "http" | "sse" | "unknown" | undefined;
-      const list = engine.mcpServers({
-        ...(harness ? { harness } : {}),
-        ...(sourceKind ? { sourceKind } : {}),
-        ...(transport ? { transport } : {}),
-      });
-      const unread = engine.unreadPackFiles({
-        kind: "server",
-        ...(harness ? { harness } : {}),
-        ...(sourceKind ? { sourceKind } : {}),
-      });
+      const { result: { list, unread }, leftOut } = showingClosed(engine, () => ({
+        list: engine.mcpServers({
+          ...(harness ? { harness } : {}),
+          ...(sourceKind ? { sourceKind } : {}),
+          ...(transport ? { transport } : {}),
+        }),
+        unread: engine.unreadPackFiles({
+          kind: "server",
+          ...(harness ? { harness } : {}),
+          ...(sourceKind ? { sourceKind } : {}),
+        }),
+      }));
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        if (unread.length === 0) console.log("No MCP servers found.");
+        if (unread.length === 0 && leftOut.length === 0) console.log("No MCP servers found.");
       } else {
         for (const item of list) {
           const stateLabel = item.sourceKind === "library" ? item.approvalStatus ?? "needs-yes" : item.stashed ? "stashed" : item.enabled ? "on" : "off";
@@ -861,6 +915,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         }
       }
       printUnreadPackFiles(unread, "server");
+      printClosedFolders(leftOut);
       return;
     }
     if (action === "translate") {
@@ -907,19 +962,21 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (action === undefined || action === "list" || action.startsWith("--")) {
       const harness = flag(rest, "--harness") as HarnessId | undefined;
       const sourceKind = flag(rest, "--source") as "installed" | "library" | undefined;
-      const list = engine.commands({
-        ...(harness ? { harness } : {}),
-        ...(sourceKind ? { sourceKind } : {}),
-      });
-      const unread = engine.unreadPackFiles({
-        kind: "command",
-        ...(harness ? { harness } : {}),
-        ...(sourceKind ? { sourceKind } : {}),
-      });
+      const { result: { list, unread }, leftOut } = showingClosed(engine, (unopened) => ({
+        list: engine.commands({
+          ...(harness ? { harness } : {}),
+          ...(sourceKind ? { sourceKind } : {}),
+        }, unopened),
+        unread: engine.unreadPackFiles({
+          kind: "command",
+          ...(harness ? { harness } : {}),
+          ...(sourceKind ? { sourceKind } : {}),
+        }),
+      }));
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        if (unread.length === 0) console.log("No slash commands found.");
+        if (unread.length === 0 && leftOut.length === 0) console.log("No slash commands found.");
       } else {
         for (const item of list) {
           const duplicate = item.duplicateStatus;
@@ -933,6 +990,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         }
       }
       printUnreadPackFiles(unread, "command");
+      printClosedFolders(leftOut);
       return;
     }
     if (action === "read") {
@@ -953,21 +1011,23 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const harness = flag(rest, "--harness") as HarnessId | undefined;
       const sourceKind = flag(rest, "--source") as "installed" | "library" | undefined;
       const agentKind = flag(rest, "--kind") as "agent" | "persona" | undefined;
-      const list = engine.agents({
-        ...(harness ? { harness } : {}),
-        ...(sourceKind ? { sourceKind } : {}),
-        ...(agentKind ? { agentKind } : {}),
-      });
-      const unread = engine.unreadPackFiles({
-        kind: "agent",
-        ...(harness ? { harness } : {}),
-        ...(sourceKind ? { sourceKind } : {}),
-        ...(agentKind ? { agentKind } : {}),
-      });
+      const { result: { list, unread }, leftOut } = showingClosed(engine, (unopened) => ({
+        list: engine.agents({
+          ...(harness ? { harness } : {}),
+          ...(sourceKind ? { sourceKind } : {}),
+          ...(agentKind ? { agentKind } : {}),
+        }, unopened),
+        unread: engine.unreadPackFiles({
+          kind: "agent",
+          ...(harness ? { harness } : {}),
+          ...(sourceKind ? { sourceKind } : {}),
+          ...(agentKind ? { agentKind } : {}),
+        }),
+      }));
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        if (unread.length === 0) console.log("No agents found.");
+        if (unread.length === 0 && leftOut.length === 0) console.log("No agents found.");
       } else {
         for (const agent of list) {
           const summary = agent.states.map((s) => `${s.harness}:${s.status}`).join(", ");
@@ -980,6 +1040,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         }
       }
       printUnreadPackFiles(unread, "agent");
+      printClosedFolders(leftOut);
       return;
     }
     if (action === "on" || action === "off") {
@@ -999,7 +1060,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "read") {
       const id = required(positionalArgs(rest.slice(1))[0], "agents read needs an agent id");
-      const result = engine.readAgent(id);
+      const result = whileShowing(() => engine.readAgent(id), engine.emptiedAgentFolders());
       if (asJson) {
         emit(result);
       } else {
@@ -1009,8 +1070,14 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
   }
   if (command === "installed") {
-    emit(engine.installed({ harness: flag(rest, "--harness"), status: flag(rest, "--status") }));
+    // Outside whileShowing so taking the write lock finishes any interrupted recovery with real disk reads.
+    const extra: ClosedFolder[] = [];
+    emit(engine.installed(
+      { harness: flag(rest, "--harness"), status: flag(rest, "--status") },
+      (folder, error) => extra.push({ path: folder, error }),
+    ));
     nameUnreadSwitches();
+    printClosedFolders(mergeClosedFolders(engine, extra));
     return;
   }
   if (command === "skill") {
@@ -1174,9 +1241,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "parts") {
-    const rows = engine.parts(rest[0]);
+    const { result: rows, leftOut } = showingClosed(engine, () => engine.parts(rest[0]));
     emit(rows);
     if (rows.some((row) => row.kind === "mod")) console.error(MOD_WARNING);
+    printClosedFolders(leftOut);
     return;
   }
   if (command === "restore") {
