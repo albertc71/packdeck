@@ -13,7 +13,7 @@ import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoo
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
-import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
+import { antigravityRefusedEntries, normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
@@ -6335,6 +6335,14 @@ function unverifiedCodexSkill(skillMd: string, error: CodexSkillConfigError): st
   return `Packdeck did not change the Codex setting for ${skillMd}: ${error.message}`;
 }
 
+function antigravityRefusedNotice(refused: string[]): string {
+  const shown = refused.slice(0, 3).map((id) => JSON.stringify(id.length > 100 ? `${id.slice(0, 100)}…` : id));
+  const rest = refused.length - shown.length;
+  const names = new Intl.ListFormat("en").format(rest > 0 ? [...shown, `${rest} more`] : shown);
+  const noun = refused.length === 1 ? "the invalid value" : "the invalid values";
+  return `Antigravity ignores the plugin settings Packdeck wrote to config.json. Under plugins, correct ${noun} for ${names}.`;
+}
+
 function writeAgentSettings(
   home: string,
   edit: EditAgentSettings,
@@ -6396,6 +6404,7 @@ function writeAgentSettings(
     },
     gemini: (file) => {
       const changed: string[] = [];
+      let refused: string[] = [];
       edit(path.join(options.homes.gemini, "config.json"), (text, place) => {
         let next = text.trim() === "" ? "{}\n" : text;
         for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
@@ -6404,8 +6413,14 @@ function writeAgentSettings(
           changed.push(slug);
           next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
         }
+        // Check the text being written so fixing the only refused entry clears the warning, and skip unchanged
+        // config.json during targeted skill switches.
+        refused = changed.length > 0 && (!selectedSwitches || next !== text)
+          ? antigravityRefusedEntries((JSON.parse(next) as { plugins?: unknown }).plugins)
+          : [];
         return next;
       }, (place) => confirmAntigravity(path.dirname(place), state, changed), "antigravity");
+      if (refused.length > 0) notices.push(antigravityRefusedNotice(refused));
 
       if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
         edit(file, (text, place) => {
