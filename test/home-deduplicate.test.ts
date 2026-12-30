@@ -4,13 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { grokCustodyOf } from "../src/apply.ts";
+import { newCommandRecord } from "../src/command-records.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { loadState, saveState } from "../src/store.ts";
-import type { CommandRunner, EngineOptions } from "../src/types.ts";
+import { agents, readJson } from "./agent-commands.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
-import { canLinkFiles } from "./link-swap.ts";
+import { canLinkFiles, contents } from "./link-swap.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 
 function write(file: string, text: string) {
@@ -44,20 +45,22 @@ function pluginAndSkillPack(dir: string, withSkillHook = true) {
   return { pack, skillText };
 }
 
-function makeSandbox(t: TestContext, extra: (dir: string) => Partial<EngineOptions> = () => ({})) {
+function makeSandbox(t: TestContext, registerWithCli = false) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-home-dedupe-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = { ...defaultHomes(path.join(root, "home")), packdeck: path.join(root, "packdeck") };
   for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok, homes.pi!]) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false, ...extra(root) });
+  const sent: string[] = [];
+  const refused: { agent?: string } = {};
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli, runner: agents(homes, refused, sent) });
   const requests = createPanelRequests(engine);
   const homeDedupe = () => (requests["packdeck.snapshot"]() as { dedupe: ReturnType<typeof engine.dedupe> }).dedupe;
   const allowAllHooks = () => {
     for (const part of engine.parts()) if (part.kind === "hook") engine.allowPart(part.id, part.hash);
   };
-  return { root, homes, engine, requests, homeDedupe, allowAllHooks };
+  return { root, homes, engine, requests, homeDedupe, allowAllHooks, sent, refused };
 }
 
 function offersDeduplicate(report: { activeDuplicates: { fixable?: true }[]; grokFallbacks: { leaked: boolean; fixable?: true }[]; warnings: { fixable?: true }[] }) {
@@ -68,30 +71,24 @@ function offersDeduplicate(report: { activeDuplicates: { fixable?: true }[]; gro
   );
 }
 
-function loadKeys(report: ReturnType<ReturnType<typeof openEngine>["dedupe"]>) {
-  return {
-    active: report.activeDuplicates.map((item) => `${item.harness}:${item.kind}:${item.name}:${item.items.map((part) => part.id).join("|")}`).sort(),
-    leaked: report.grokFallbacks.filter((item) => item.leaked).map((item) => item.slug).sort(),
-  };
-}
+type HomeReport = ReturnType<ReturnType<typeof makeSandbox>["homeDedupe"]>;
 
-function makeCodexRunner(getRoot: () => string, shouldFail: () => boolean) {
-  let addCalls = 0;
-  const runner: CommandRunner = {
-    run(command, args) {
-      if (command !== "codex" || args[1] !== "add") return { code: 0, stdout: "", stderr: "" };
-      addCalls += 1;
-      if (shouldFail()) return { code: 1, stdout: "", stderr: "failed" };
-      const [slug] = args[2].split("@");
-      const root = getRoot();
-      const target = path.join(root, "home", ".codex", "plugins", "cache", "packdeck", slug, "1.0.0");
-      fs.rmSync(target, { recursive: true, force: true });
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.cpSync(path.join(root, "packdeck", "generated", "marketplace", "plugins", slug), target, { recursive: true });
-      return { code: 0, stdout: "", stderr: "" };
-    },
-  };
-  return { runner, getAddCalls: () => addCalls };
+// A newly listed load does not repair an original one, and two identical rows must consume two matches.
+function changedListedLoad(before: HomeReport, after: HomeReport) {
+  const loads = (report: HomeReport) => [
+    ...report.activeDuplicates.map(({ harness, kind, name, items }) => JSON.stringify([
+      harness, kind, name, items.map(({ root, slug, path, identity }) => [root, slug, path, identity.sha256]),
+    ])),
+    ...report.grokFallbacks.filter((item) => item.leaked).map((item) => `leaked:${item.slug}`),
+  ];
+  const remaining = new Map<string, number>();
+  for (const key of loads(after)) remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  for (const key of loads(before)) {
+    const count = remaining.get(key) ?? 0;
+    if (count === 0) return true;
+    remaining.set(key, count - 1);
+  }
+  return false;
 }
 
 async function openDetails(doc: Document, refresh: () => void, waitFor?: RegExp) {
@@ -236,24 +233,19 @@ test("Home hides Deduplicate for Codex when commands are off, marketplace differ
   assert.equal(offCli.fixable, undefined);
   assert.match(offCli.detail, /run packdeck dedupe --fix to install the plugin again/);
 
-  let codexRoot = "";
-  let failCodex = false;
-  const fake = makeCodexRunner(() => codexRoot, () => failCodex);
-  const on = makeSandbox(t, (dir) => {
-    codexRoot = dir;
-    return { registerWithCli: true, runner: fake.runner };
-  });
+  const on = makeSandbox(t, true);
+  const adds = () => on.sent.filter((line) => line === "codex add pd-work@packdeck").length;
   const onPack = on.engine.add(hookPack(on.root, "guard", "echo hi"));
   on.allowAllHooks();
   on.engine.createProfile("Work");
   on.engine.addToProfile("Work", onPack.id);
   on.engine.on("Work");
-  assert.equal(fake.getAddCalls(), 1);
+  assert.equal(adds(), 1);
   write(path.join(on.homes.codex, "hooks.json"), declared);
-  failCodex = true;
+  on.refused.agent = "codex";
   assert.equal(on.homeDedupe().activeDuplicates.find((item) => item.harness === "codex")?.fixable, true);
   on.engine.dedupe({ fix: true });
-  assert.equal(fake.getAddCalls(), 2);
+  assert.equal(adds(), 2);
   assert.ok(on.homeDedupe().activeDuplicates.some((item) => item.harness === "codex"));
 
   // An extra key under [marketplaces.packdeck] survives upsertTable and makes registerCodex skip plugin add.
@@ -263,7 +255,7 @@ test("Home hides Deduplicate for Codex when commands are off, marketplace differ
   assert.equal(skipped.fixable, undefined);
   assert.match(skipped.detail, /Packdeck leaves that copy in place/);
   on.engine.dedupe({ fix: true });
-  assert.equal(fake.getAddCalls(), 2);
+  assert.equal(adds(), 2);
 
   // Restore valid marketplace table and verify one unverified copy of another profile blocks both Codex and Claude.
   write(codexConfig, fs.readFileSync(codexConfig, "utf8").replace("extra = true\n", ""));
@@ -346,6 +338,9 @@ test("Home honors hard-link ownership refusals, edited Grok copies, unreadable s
     fs.rmSync(path.join(homes.grok, "config.toml"));
     fs.symlinkSync(outsideConfig, path.join(homes.grok, "config.toml"), "file");
     const blockedReport = homeDedupe();
+    assert.ok(blockedReport.activeDuplicates.some((item) => item.harness === "claude"));
+    assert.equal(offersDeduplicate(blockedReport), false, "the refused Grok write also blocks the Claude repair");
+    assert.throws(() => engine.dedupe({ fix: true }), /writes no agent settings through a link/);
     const blockedDrift = blockedReport.warnings.find((item) => item.code === "grok-compat-drift")!;
     assert.equal(blockedDrift.fixable, undefined);
     assert.match(blockedDrift.message, /Packdeck leaves ~\/\.grok\/config\.toml as it is/);
@@ -412,11 +407,28 @@ test("Home keeps Deduplicate hidden for a retained plugin-plus-skill hook and of
   assert.equal(homeDedupe().activeDuplicates.filter((item) => item.harness === "claude" && item.kind === "hook").length, 0);
 });
 
-// Bounded real snapshot-to-fix check: compares Home's Deduplicate offer against whether dedupe({ fix: true }) actually
-// changes any listed duplicate load or leaked Grok fallback (never using fixable itself as the oracle).
+test("a new unrelated duplicate in a mixed list is not a repair, but losing one repeated load is", (t) => {
+  const { homes, homeDedupe } = makeSandbox(t);
+  const personal = (commands: string[]) => JSON.stringify({ hooks: { PreToolUse: [{ hooks: commands.map((command) => ({ type: "command", command })) }] } });
+  const claude = path.join(homes.claude, "settings.json");
+  const grok = path.join(homes.grok, "hooks", "guard.json");
+  const commands = ["echo one", "echo two"];
+  write(claude, personal(commands));
+  write(grok, personal(commands));
+  const before = homeDedupe();
+  assert.equal(before.activeDuplicates.length, 2);
+  const more = personal([...commands, "echo three"]);
+  write(claude, more);
+  write(grok, more);
+  const after = homeDedupe();
+  assert.equal(after.activeDuplicates.length, 3);
+  assert.equal(changedListedLoad(before, after), false);
+  assert.equal(changedListedLoad({ ...before, activeDuplicates: [...before.activeDuplicates, before.activeDuplicates[0]] }, after), true);
+});
+
 test("bounded check: Home offers Deduplicate exactly when running it changes a listed duplicate or leak", (t) => {
   const declared = JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo hi" }] }] } });
-  const cases: Array<{ name: string; expected: boolean; setupCase: (box: ReturnType<typeof makeSandbox>, t: TestContext) => boolean | void }> = [
+  const cases: Array<{ name: string; expected: boolean; refusal?: RegExp; setupCase: (box: ReturnType<typeof makeSandbox>, t: TestContext) => boolean | void }> = [
     {
       name: "former-antigravity-only",
       expected: false,
@@ -597,6 +609,7 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     },
     {
       name: "hardlinked-codex-grok-global-refusal",
+      refusal: /Grok.*settings.*protected/i,
       expected: false,
       setupCase(box) {
         const pack = box.engine.add(hookPack(box.root, "guard", "echo hi"));
@@ -613,7 +626,41 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
       },
     },
     {
+      name: "grok-setting-linked-to-backup",
+      expected: false,
+      refusal: /another hard link/,
+      setupCase({ homes, root }) {
+        write(path.join(homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { "pd-leaked@packdeck": true } }));
+        const config = path.join(homes.grok, "config.toml");
+        write(config, '[cli]\ninstaller = "internal"\n');
+        fs.linkSync(config, path.join(root, "backup.toml"));
+      },
+    },
+    {
+      name: "unchanged-linked-settings-allow-repair",
+      expected: true,
+      setupCase({ homes, root, engine, allowAllHooks }) {
+        const pack = engine.add(hookPack(root, "guard", "echo hi"));
+        allowAllHooks();
+        engine.createProfile("Work");
+        engine.addToProfile("Work", pack.id);
+        engine.on("Work");
+        fs.linkSync(path.join(homes.codex, "config.toml"), path.join(root, "backup.toml"));
+        write(path.join(homes.claude, "settings.json"), declared);
+      },
+    },
+    {
+      name: "unresolved-command",
+      expected: false,
+      refusal: /may still be running/,
+      setupCase({ homes }) {
+        write(path.join(homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { "pd-leaked@packdeck": true } }));
+        write(path.join(newCommandRecord(homes.packdeck), process.platform === "win32" ? "job" : "group"), "");
+      },
+    },
+    {
       name: "blocked-grok-config-symlink",
+      refusal: /writes no agent settings through a link/,
       expected: false,
       setupCase(box, ctx) {
         if (!canLinkFiles(ctx, box.root)) return false;
@@ -627,48 +674,50 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     },
   ];
 
+  const check = (box: ReturnType<typeof makeSandbox>, name: string, expected: boolean, refusal?: RegExp) => {
+    // The panel normally indexes installed skills before the report. Only the forecast must leave that inventory alone.
+    box.engine.installed();
+    const original = contents(box.root);
+    const before = box.homeDedupe();
+    assert.deepEqual(contents(box.root), original, `${name}: Home must not write or claim a command`);
+    assert.ok(before.activeDuplicates.length > 0 || before.grokFallbacks.some((f) => f.leaked) || before.shadowed.length > 0 || before.warnings.length > 0, `${name}: setup must produce a finding`);
+    const fix = () => box.engine.dedupe({ fix: true });
+    if (refusal) assert.throws(fix, refusal, name);
+    else fix();
+    const changed = changedListedLoad(before, box.homeDedupe());
+    assert.equal(changed, expected, `${name}: expected change ${expected}`);
+    assert.equal(offersDeduplicate(before), changed, `${name}: actual change must match offer`);
+    return before;
+  };
   for (const item of cases) {
     const box = makeSandbox(t);
-    if (item.setupCase(box, t) === false) continue;
-    const before = box.homeDedupe();
-    assert.ok(before.activeDuplicates.length > 0 || before.grokFallbacks.some((f) => f.leaked) || before.shadowed.length > 0 || before.warnings.length > 0, `${item.name}: setup must produce a finding`);
-    const offered = offersDeduplicate(before);
-    const beforeKeys = loadKeys(before);
-    let actualChanged = false;
-    try {
-      box.engine.dedupe({ fix: true });
-      actualChanged = JSON.stringify(beforeKeys) !== JSON.stringify(loadKeys(box.homeDedupe()));
-    } catch {
-      actualChanged = false;
-    }
-    assert.equal(offered, item.expected, `${item.name}: expected offer ${item.expected}`);
-    assert.equal(actualChanged, offered, `${item.name}: actual change must match offer`);
+    if (item.setupCase(box, t) !== false) check(box, item.name, item.expected, item.refusal);
   }
 
-  for (const [name, mutateConfig, expected] of [
-    ["codex-stale-installable-with-runner", () => {}, true],
-    ["codex-stale-marketplace-extra-key", (file: string) => write(file, fs.readFileSync(file, "utf8").replace("[marketplaces.packdeck]\n", "[marketplaces.packdeck]\nextra = true\n")), false],
-  ] as const) {
-    let codexRoot = "";
-    const fake = makeCodexRunner(() => codexRoot, () => false);
-    const box = makeSandbox(t, (dir) => {
-      codexRoot = dir;
-      return { registerWithCli: true, runner: fake.runner };
-    });
+  for (const scenario of ["rebuild", "marketplace-extra-key", "current", "switch"] as const) {
+    const box = makeSandbox(t, true);
     const pack = box.engine.add(hookPack(box.root, "guard", "echo hi"));
     box.allowAllHooks();
     box.engine.createProfile("Work");
     box.engine.addToProfile("Work", pack.id);
     box.engine.on("Work");
-    mutateConfig(path.join(box.homes.codex, "config.toml"));
-    write(path.join(box.homes.codex, "hooks.json"), declared);
-    const before = box.homeDedupe();
-    assert.ok(before.activeDuplicates.length > 0 || before.grokFallbacks.some((f) => f.leaked) || before.shadowed.length > 0 || before.warnings.length > 0, `${name}: setup must produce a finding`);
-    const offered = offersDeduplicate(before);
-    const beforeKeys = loadKeys(before);
-    box.engine.dedupe({ fix: true });
-    const actualChanged = JSON.stringify(beforeKeys) !== JSON.stringify(loadKeys(box.homeDedupe()));
-    assert.equal(offered, expected, `${name}: expected offer ${expected}`);
-    assert.equal(actualChanged, offered, `${name}: actual change must match offer`);
+    const config = path.join(box.homes.codex, "config.toml");
+    const generated = path.join(box.homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+    const { version } = readJson(path.join(generated, ".codex-plugin", "plugin.json"));
+    const cached = path.join(box.homes.codex, "plugins", "cache", "packdeck", "pd-work", version, "hooks", "codex-hooks.json");
+    let personal = declared;
+    if (scenario === "current" || scenario === "switch") {
+      // Only the installed copy matches. Its folder identity and the generated version both stay the same.
+      personal = declared.replace("echo hi", "echo local");
+      write(cached, personal);
+      if (scenario === "switch") write(config, fs.readFileSync(config, "utf8").replace("enabled = true", "enabled = false"));
+    }
+    if (scenario === "marketplace-extra-key") write(config, fs.readFileSync(config, "utf8").replace("[marketplaces.packdeck]\n", "[marketplaces.packdeck]\nextra = true\n"));
+    write(path.join(box.homes.codex, "hooks.json"), personal);
+    const expected = scenario === "rebuild" || scenario === "switch";
+    box.sent.length = 0;
+    const before = check(box, `codex-${scenario}`, expected);
+    assert.deepEqual(before.activeDuplicates.map((row) => row.harness), ["codex"], scenario);
+    assert.deepEqual(box.sent.filter((line) => line.startsWith("codex add")), expected ? ["codex add pd-work@packdeck"] : [], scenario);
   }
 });

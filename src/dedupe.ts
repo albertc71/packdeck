@@ -3414,13 +3414,17 @@ export type DedupeChangeTarget =
   | { kind: "grok-fallback"; slug: string }
   | { kind: "grok-compat" };
 
-export type DedupeCopyChange = (
-  target: DedupeChangeTarget,
-  state: StateFile,
-  homes: Homes,
-  profiles: readonly Profile[],
-  singleSkillSwitch: boolean,
-) => "refresh" | "disable" | undefined;
+type CopyChange = "refresh" | "disable" | undefined;
+export type DedupeCopyChange = (snapshot: {
+  state: StateFile;
+  homes: Homes;
+  profiles: Profile[];
+  packs: PackRecord[];
+  approvals: Approval[];
+  switches: SkillSwitch[];
+  grokMode: GrokDedupeMode;
+  singleSkillSwitch: boolean;
+}) => (target: DedupeChangeTarget) => CopyChange;
 
 function probeAntigravityEntry(
   target: string,
@@ -3897,11 +3901,14 @@ export function runDedupeCheck(
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes, pluginSkills, skillHooks);
 
   const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, isShowing() ? options?.unopened : stopAt("grok"), isShowing() ? options?.unopenedPlugin : undefined);
-  const changeCache = new Map<string, ReturnType<DedupeCopyChange>>();
-  const changeFor = (target: DedupeChangeTarget): ReturnType<DedupeCopyChange> => {
+  // All rows share one settings transaction. Draft it once, and only if a row needs it.
+  let forecast: ReturnType<DedupeCopyChange> | undefined;
+  const changeCache = new Map<string, CopyChange>();
+  const changeFor: ReturnType<DedupeCopyChange> = (target) => {
     if (!options?.copyChange || switchesError) return undefined;
+    forecast ??= options.copyChange({ state, homes, profiles, packs, approvals, switches, grokMode, singleSkillSwitch: settings.singleSkillSwitch === "on" });
     const key = target.kind === "copy" ? `copy:${target.harness}:${target.slug}` : target.kind === "grok-fallback" ? `grok-fallback:${target.slug}` : "grok-compat";
-    if (!changeCache.has(key)) changeCache.set(key, options.copyChange(target, state, homes, profiles, settings.singleSkillSwitch === "on"));
+    if (!changeCache.has(key)) changeCache.set(key, forecast(target));
     return changeCache.get(key);
   };
 
