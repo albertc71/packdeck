@@ -904,6 +904,93 @@ test("Antigravity manifest lookup follows internal links, warns on outside links
   assert.equal(cc.version, undefined);
 });
 
+test("an enabled Antigravity entry is Off and not counted as On until its plugin folder exists", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const config = path.join(homes.gemini, "config.json");
+  writeJson(config, { plugins: { "team-old": { enabled: true } } });
+
+  const checkMissing = (expectedOn: number) => {
+    const { plugins, summary } = scanNativePlugins(homes, homes.packdeck);
+    const entry = plugins.find((plugin) => plugin.id === "antigravity:team-old");
+    assert.ok(entry);
+    assert.equal(entry.state, "off");
+    assert.equal(entry.stateDetail, "No matching folder in plugins/");
+    assert.equal(entry.installPath, null);
+    assert.deepEqual(entry.warnings, ["Listed in config.json plugins without a folder in plugins/"]);
+    assert.equal(summary.on, expectedOn);
+    assert.equal(summary.off, 1);
+  };
+  checkMissing(0);
+
+  writeJson(path.join(homes.gemini, "plugins", "team-live", "plugin.json"), { name: "team-live", version: "1.0.0" });
+  writeJson(config, { plugins: { "team-old": { enabled: true }, "team-live": { enabled: true } } });
+  checkMissing(1);
+
+  writeJson(path.join(homes.gemini, "plugins", "team-old", "plugin.json"), { name: "team-old", version: "1.0.0" });
+  const { plugins, summary } = scanNativePlugins(homes, homes.packdeck);
+  assert.deepEqual(plugins.map(({ pluginId, state, warnings }) => [pluginId, state, warnings]), [
+    ["team-live", "on", []],
+    ["team-old", "on", []],
+  ]);
+  assert.equal(summary.on, 2);
+  assert.equal(summary.off, 0);
+});
+
+test("an enabled Antigravity entry is Unknown when the plugins directory cannot be checked", { skip: readsEverything }, (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const pluginsDir = path.join(homes.gemini, "plugins");
+  writeJson(path.join(pluginsDir, "team-live", "plugin.json"), { name: "team-live", version: "1.0.0" });
+  writeJson(path.join(homes.gemini, "config.json"), { plugins: { "team-live": { enabled: true } } });
+
+  closed([pluginsDir], () => {
+    const report = scanNativePlugins(homes, homes.packdeck);
+    const [entry] = report.plugins;
+    assert.equal(entry?.id, "antigravity:team-live");
+    assert.equal(entry.state, "unknown");
+    assert.equal(entry.stateDetail, "Could not check plugins folder");
+    assert.equal(entry.installationUnknown, true);
+    assert.deepEqual(entry.warnings, []);
+    assert.equal(report.incomplete, true);
+    assert.ok(report.warnings.some((warning) => warning.startsWith(`Antigravity: Could not open plugins folder ${pluginsDir} (`)));
+    assert.equal(report.summary.on, 0);
+    assert.equal(report.summary.off, 0);
+    assert.equal(report.summary.unknown, 1);
+  });
+});
+
+for (const prefix of [".", "z-"]) {
+  test(`Antigravity distinguishes ${prefix === "." ? "hidden folders" : "folders past the entry limit"} from missing ones`, (t) => {
+    const homes = defaultHomes(makeTemp(t));
+    const root = path.join(homes.gemini, "plugins");
+    const folder = `${prefix}live`;
+    const link = `${prefix}link`;
+    const file = `${prefix}file`;
+    writeJson(path.join(root, folder, "plugin.json"), { name: "live", version: "1.0.0" });
+    fs.symlinkSync(path.join(root, folder), path.join(root, link), process.platform === "win32" ? "junction" : "dir");
+    writeText(path.join(root, file), "");
+    if (prefix === "z-") for (let i = 0; i < 500; i++) writeText(path.join(root, `a${i}`), "");
+    for (const enabled of [true, false]) {
+      writeJson(path.join(homes.gemini, "config.json"), { plugins: {
+        [folder]: { enabled }, [link]: { enabled }, [file]: { enabled: true }, missing: { enabled: true },
+      } });
+      const report = scanNativePlugins(homes);
+      const plugins = new Map(report.plugins.map((plugin) => [plugin.pluginId, plugin]));
+      for (const id of [folder, link]) {
+        const plugin = plugins.get(id)!;
+        assert.equal(plugin.state, enabled ? "unknown" : "off", id);
+        assert.equal(plugin.installationUnknown, true, id);
+        assert.equal(plugin.stateDetail, enabled ? "Could not check this plugin folder" : "Disabled in config.json plugins", id);
+        assert.deepEqual(plugin.warnings, [], id);
+      }
+      for (const id of [file, "missing"]) {
+        assert.equal(plugins.get(id)?.state, "off", id);
+        assert.deepEqual(plugins.get(id)?.warnings, ["Listed in config.json plugins without a folder in plugins/"], id);
+      }
+      assert.equal(report.summary.unknown, enabled ? 2 : 0);
+    }
+  });
+}
+
 // The next four tests hold "Third-party plugins does not show an Antigravity plugin folder as On when agy cannot load it".
 // Their expected states are what agy 1.6.4 did offline: the skills a new session offered from the same folders.
 function antigravityStates(homes: ReturnType<typeof defaultHomes>): Map<string, [string, string]> {
