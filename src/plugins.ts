@@ -469,7 +469,7 @@ function inspectChangeSet(
   settingsHomes = new Map<Operation, Homes>(),
   checkedTargets?: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> },
   sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>(),
-  prior?: { packs?: Record<string, string>; members?: Record<string, string[][]> },
+  prior?: { packs?: Record<string, string>; members?: Record<string, string[][]>; removals?: Record<string, { paths: string[]; stamp: string }[]> },
 ): Checked & { bound: Bound } {
   const world = virtualWorld(loaded, library);
   // A hold this set ends takes its kept names with it, as saving the profiles will.
@@ -499,14 +499,15 @@ function inspectChangeSet(
   let written: { homes: Homes; profiles: Profile[]; packs: PackRecord[] } | undefined;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
   const checkedMembers: Record<string, string[][]> = {};
+  const checkedRemovals: Record<string, { paths: string[]; stamp: string }[]> = {};
   const memberKey = (op: Extract<Operation, { op: "add-member" | "remove-member" }>) => JSON.stringify([op.pack, op.skill ?? null, op.op === "add-member" ? (op.relativePath ?? null) : null]);
   const skillPaths = (skill: SkillRecord): string[] => [skill.directory, ...linkedTargets(skill.directory, skillTextFile(skill), skill.symlinkTarget)];
-  const closedMatchedSkills = (key: string): ClosedFolder | undefined => {
-    const matched = prior?.members?.[key];
+  const closedMatchedPaths = (matched: string[][] | undefined): ClosedFolder | undefined => {
     if (!matched?.length) return undefined;
     const folders = matched.map((paths) => paths.map(leftOutAt).find(Boolean));
     return folders.every(Boolean) ? folders[0] : undefined;
   };
+  const closedMatchedSkills = (key: string): ClosedFolder | undefined => closedMatchedPaths(prior?.members?.[key]);
   const closedInstalledPack = (pack: string): ClosedFolder | undefined => {
     if (!pack.startsWith("installed:")) return undefined;
     const rootId = pack.slice("installed:".length);
@@ -739,12 +740,14 @@ function inspectChangeSet(
       if (kind !== "pack") return refuse(n, `${id}: ${known?.locked ? "locked" : "a built-in part is switched off, not removed"}`);
       const pack = packIdOf(id)!;
       if (!world.packs.has(pack)) {
-        const folder = closedInstalledPack(pack) ?? closedMatchedSkills(`remove:${pack}`);
+        const folder = closedInstalledPack(pack) ?? closedMatchedPaths(prior?.removals?.[pack]?.map((entry) => entry.paths));
         if (folder) return refuse(n, couldNotOpen(folder));
         return refuse(n, `no pack ${id}`);
       }
       const packRecord = world.packs.get(pack)!;
-      if (packRecord.origin === "installed" && packRecord.skills.length) checkedMembers[`remove:${pack}`] = packRecord.skills.map(skillPaths);
+      if (packRecord.origin === "installed" && packRecord.skills.length) {
+        checkedRemovals[pack] = packRecord.skills.map((skill) => ({ paths: skillPaths(skill), stamp: JSON.stringify(skill) }));
+      }
       if (library.switched.has(pack)) return refuse(n, `${id} still has switches in agent settings; use Restore settings first`);
       const holders = [...world.profiles.values()].filter((profile) => profile.members.some((member) => member.packId === pack)).map((profile) => `profile:${profile.name}`);
       if (holders.length) {
@@ -859,7 +862,9 @@ function inspectChangeSet(
   const bound: Bound = {
     operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []),
     withdrawals, drafts: [...drafts].map(([id, stamp]) => ({ id, stamp })), restores: [...restores.values()], profiles, packs, kept, outcome, clashes: clashes ?? [],
-    ...(shownHomes ? { shownHomes } : {}), shownPacks: checkedPacks, ...(Object.keys(checkedMembers).length ? { shownMembers: checkedMembers } : {}),
+    ...(shownHomes ? { shownHomes } : {}), shownPacks: checkedPacks,
+    ...(Object.keys(checkedMembers).length ? { shownMembers: checkedMembers } : {}),
+    ...(Object.keys(checkedRemovals).length ? { shownRemovals: checkedRemovals } : {}),
   };
   return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, ...(clashes ? { clashes } : {}), digest: boundDigest(bound), bound, ...(note ? { note } : {}) };
 }

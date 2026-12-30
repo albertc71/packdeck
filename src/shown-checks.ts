@@ -27,14 +27,15 @@ export interface Bound {
   outcome?: ProfileOutcome;
   // The clashes the preview named, which are those the whole set would leave.
   clashes: Clash[];
-  // Where each agent's settings, installed packs, and matched member skills live when checked; used only to explain
-  // a refusal when a folder closes between Check and Apply, never part of the bound digest.
+  // Where each agent's settings, installed packs, matched member skills, and removed pack skills live when checked;
+  // used only to explain a refusal when a folder closes between Check and Apply, never part of the bound digest.
   shownHomes?: Record<string, string>;
   shownPacks?: Record<string, string>;
   shownMembers?: Record<string, string[][]>;
+  shownRemovals?: Record<string, { paths: string[]; stamp: string }[]>;
 }
 
-const DIAGNOSTIC_KEYS = new Set(["shownAt", "shownTargets", "ambiguousSkills", "shownHomes", "shownPacks", "shownMembers"]);
+const DIAGNOSTIC_KEYS = new Set(["shownAt", "shownTargets", "ambiguousSkills", "shownHomes", "shownPacks", "shownMembers", "shownRemovals"]);
 
 export function boundDigest(bound: Bound): string {
   // Folder labels and closed-folder metadata explain a refusal without making an unrelated change refuse Apply.
@@ -56,9 +57,9 @@ export function createShownChecks() {
       kept.set(digest, bound);
       if (kept.size > KEPT) kept.delete(kept.keys().next().value!);
     },
-    checkedOf(digest: string): { packs?: Record<string, string>; members?: Record<string, string[][]> } | undefined {
+    checkedOf(digest: string): { packs?: Record<string, string>; members?: Record<string, string[][]>; removals?: Record<string, { paths: string[]; stamp: string }[]> } | undefined {
       const bound = kept.get(digest);
-      return bound ? { packs: bound.shownPacks, members: bound.shownMembers } : undefined;
+      return bound ? { packs: bound.shownPacks, members: bound.shownMembers, removals: bound.shownRemovals } : undefined;
     },
     changesSince(digest: string, now: Bound): string {
       const shown = kept.get(digest);
@@ -222,13 +223,35 @@ function settingsChanges(was: Bound, now: Bound, agents: { was: Set<string>; now
   return [...byAgent, ...byFile, ...bySwitch.map((file) => `the skills you switched on or off now change ${file} in another way`)];
 }
 
+// Explains a removed installed pack's stamp change when every dropped entry points into a closed folder and no open
+// entry changed independently; when an open edit also happened, still notes the closed folder and keeps the pack line.
+function closedRemovalOnly(was: Bound, now: Bound, id: string, noteClosed: NoteClosed): boolean {
+  const before = was.shownRemovals?.[id];
+  const after = now.shownRemovals?.[id];
+  if (!before?.length || !after) return false;
+  const beforeByDir = new Map(before.map((entry) => [entry.paths[0], entry]));
+  const afterByDir = new Map(after.map((entry) => [entry.paths[0], entry]));
+  let closedAny = false;
+  let unexplained = false;
+  for (const [dir, entry] of beforeByDir) {
+    if (afterByDir.has(dir)) continue;
+    if (noteClosed(closedIn(...entry.paths))) closedAny = true;
+    else unexplained = true;
+  }
+  for (const [dir, entry] of afterByDir) {
+    const prior = beforeByDir.get(dir);
+    if (!prior || prior.stamp !== entry.stamp) unexplained = true;
+  }
+  return closedAny && !unexplained;
+}
+
 function packChanges(was: Bound, now: Bound, noteClosed: NoteClosed): string[] {
   const before = new Map(was.packs.map((pack) => [pack.id, pack]));
   return now.packs.flatMap(({ id, stamp, yeses }) => {
     const old = before.get(id);
     if (!old) return [];
     return [
-      ...(old.stamp === stamp || noteClosed(closedIn(was.shownPacks?.[id])) ? [] : [`the pack ${id} changed`]),
+      ...(old.stamp === stamp || noteClosed(closedIn(was.shownPacks?.[id])) || closedRemovalOnly(was, now, id, noteClosed) ? [] : [`the pack ${id} changed`]),
       ...comings(old.yeses, yeses, (part) => `${part} was given a yes`, (part) => `the yes for ${part} was taken back`),
     ];
   });

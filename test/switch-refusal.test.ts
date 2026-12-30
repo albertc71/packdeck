@@ -601,6 +601,30 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     for (const omission of dedupe.omissions) assert.equal("coveredPaths" in omission, false, "dedupe JSON must stay free of preview diagnostics");
   }
 
+  // Grok scans agents before personas and gives both the same item id; closing the active nested agents folder must
+  // attribute the omission to that folder rather than the shadowed personas copy.
+  {
+    const { home, engine, write, snapshot } = agentFolders(t);
+    const activeBody = "---\nname: helper\ndescription: Primary helper\n---\n\nPrimary body.\n";
+    write(".grok/agents/nested/agent.md", activeBody);
+    write(".grok/personas/helper.md", "---\nname: helper\ndescription: Shadowed persona\n---\n\nDifferent persona body.\n");
+    write("team/.claude-plugin/plugin.json", JSON.stringify({ name: "team", version: "1.0.0" }));
+    write("team/agents/helper.md", activeBody);
+    const team = engine.add(path.join(home, "team"));
+    snapshot();
+    engine.createProfile("ShadowCover");
+    engine.addToProfile("ShadowCover", team.id);
+    const set = { operations: [{ op: "switch" as const, id: "profile:ShadowCover", enabled: true }] };
+    const nestedDir = path.join(home, ".grok/agents/nested");
+    const shown = engine.plugins.check(set).digest;
+    closed([nestedDir], () => {
+      let msg = "";
+      assert.throws(() => engine.plugins.apply(set, shown), (e: Error) => { msg = e.message; return true; });
+      assert.ok(msg.includes(`Packdeck could not open ${nestedDir} (EACCES)`), `shadowed cover: ${msg}`);
+      assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, `shadowed cover: ${msg}`);
+    });
+  }
+
   {
     const { home, engine, write, skill, snapshot } = agentFolders(t);
     const copy = fs.readFileSync(path.join(home, ".claude/skills/code-review/SKILL.md"), "utf8");
@@ -800,27 +824,68 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
 
     // Differently named link (linked-copy -> shared-target, no relativePath), with a surviving sibling and without one.
     const addLinked = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:cursor", skill: "shared-target" }] };
+    const removeCursor = { operations: [{ op: "remove" as const, id: "pack:installed:cursor" }] };
     const agentsDir = path.join(home, ".agents");
     const shownWithSibling = engine.plugins.check(addLinked).digest;
+    const shownPartialRemove = engine.plugins.check(removeCursor).digest;
     closed([agentsDir], () => {
       engine.scan();
       let msg = "";
       assert.throws(() => engine.plugins.apply(addLinked, shownWithSibling), (e: Error) => { msg = e.message; return true; });
       assert.ok(msg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), `with sibling: ${msg}`);
       assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, `with sibling: ${msg}`);
-      // Proposal text with path traversal must never probe outside the pack or blame a closed folder.
-      const traversal = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:cursor", skill: "../../.agents/skills/shared-target" }] };
+
+      // Partial inventory removal: linked-copy dropped because .agents closed while refactor survives.
+      let partialMsg = "";
+      assert.throws(() => engine.plugins.apply(removeCursor, shownPartialRemove), (e: Error) => { partialMsg = e.message; return true; });
+      assert.ok(partialMsg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), `partial remove: ${partialMsg}`);
+      assert.ok(!partialMsg.includes("the pack installed:cursor changed"), `partial remove: ${partialMsg}`);
+
+      // Proposal text with path traversal must never call readlink or realpath on a unique path outside the pack.
+      const marker = "packdeck-outside-probe-marker";
+      const traversal = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:cursor", skill: `../../${marker}` }] };
+      const probed: string[] = [];
+      const origReadlink = fs.readlinkSync;
+      const origRealpathNative = fs.realpathSync.native;
+      t.mock.method(fs, "readlinkSync", ((p: fs.PathLike, ...rest: unknown[]) => {
+        if (String(p).includes(marker)) probed.push(String(p));
+        return (origReadlink as (...args: unknown[]) => unknown)(p, ...rest);
+      }) as typeof fs.readlinkSync);
+      t.mock.method(fs.realpathSync, "native", ((p: fs.PathLike, ...rest: unknown[]) => {
+        if (String(p).includes(marker)) probed.push(String(p));
+        return (origRealpathNative as (...args: unknown[]) => unknown)(p, ...rest);
+      }) as typeof fs.realpathSync.native);
       let bad = "";
-      assert.throws(() => engine.plugins.apply(traversal), (e: Error) => { bad = e.message; return true; });
-      assert.ok(bad.includes("no skill ../../.agents/skills/shared-target in installed:cursor"), bad);
+      try {
+        assert.throws(() => engine.plugins.apply(traversal), (e: Error) => { bad = e.message; return true; });
+      } finally {
+        t.mock.restoreAll();
+      }
+      assert.deepEqual(probed, [], `proposal text probed outside pack: ${probed.join(", ")}`);
+      assert.ok(bad.includes(`no skill ../../${marker} in installed:cursor`), bad);
       assert.ok(!bad.includes("Packdeck could not open"), bad);
     });
+    engine.scan();
+
+    // Partial inventory removal with an independent open skill addition must report both the closed folder and the pack change.
+    const shownPartialAndOpen = engine.plugins.check(removeCursor).digest;
+    skill(".cursor/skills/open-extra", "Added open skill in Cursor");
+    try {
+      closed([agentsDir], () => {
+        engine.scan();
+        let msg = "";
+        assert.throws(() => engine.plugins.apply(removeCursor, shownPartialAndOpen), (e: Error) => { msg = e.message; return true; });
+        assert.ok(msg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), `partial+open remove: ${msg}`);
+        assert.ok(msg.includes("the pack installed:cursor changed"), `partial+open remove: ${msg}`);
+      });
+    } finally {
+      fs.rmSync(path.join(home, ".cursor/skills/open-extra"), { recursive: true, force: true });
+    }
     engine.scan();
 
     // Remove the surviving sibling so closing .agents and scanning retires installed:cursor completely.
     fs.rmSync(path.join(home, ".cursor/skills/refactor"), { recursive: true });
     engine.scan();
-    const removeCursor = { operations: [{ op: "remove" as const, id: "pack:installed:cursor" }] };
     const shownRetiredAdd = engine.plugins.check(addLinked).digest;
     const shownRetiredRemove = engine.plugins.check(removeCursor).digest;
     closed([agentsDir], () => {
@@ -834,7 +899,7 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
     engine.scan();
 
-    // Open-deletion controls for add-member: deleting the target while .agents stays open keeps missing-skill / no-pack refusals.
+    // Open-deletion controls for add-member and remove: deleting the target while .agents stays open keeps missing-skill / pack-changed / no-pack refusals.
     for (const withSibling of [true, false]) {
       const { home: h2, engine: e2, skill: s2, snapshot: snap2 } = agentFolders(t);
       s2(".agents/skills/shared-target", "Shared target");
@@ -842,13 +907,18 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
       if (!withSibling) fs.rmSync(path.join(h2, ".cursor/skills/refactor"), { recursive: true });
       snap2();
       e2.createProfile("Empty");
-      const shownOpen = e2.plugins.check(addLinked).digest;
+      const shownOpenAdd = e2.plugins.check(addLinked).digest;
+      const shownOpenRemove = e2.plugins.check(removeCursor).digest;
       fs.rmSync(path.join(h2, ".agents/skills/shared-target"), { recursive: true });
       e2.scan();
-      let msg = "";
-      assert.throws(() => e2.plugins.apply(addLinked, shownOpen), (e: Error) => { msg = e.message; return true; });
-      assert.ok(msg.includes(withSibling ? "no skill shared-target in installed:cursor" : "no pack pack:installed:cursor"), `open control sibling=${withSibling}: ${msg}`);
-      assert.ok(!msg.includes("Packdeck could not open"), msg);
+      let addMsg = "";
+      assert.throws(() => e2.plugins.apply(addLinked, shownOpenAdd), (e: Error) => { addMsg = e.message; return true; });
+      assert.ok(addMsg.includes(withSibling ? "no skill shared-target in installed:cursor" : "no pack pack:installed:cursor"), `open add sibling=${withSibling}: ${addMsg}`);
+      assert.ok(!addMsg.includes("Packdeck could not open"), addMsg);
+      let remMsg = "";
+      assert.throws(() => e2.plugins.apply(removeCursor, shownOpenRemove), (e: Error) => { remMsg = e.message; return true; });
+      assert.ok(remMsg.includes(withSibling ? "the pack installed:cursor changed" : "no pack pack:installed:cursor"), `open remove sibling=${withSibling}: ${remMsg}`);
+      assert.ok(!remMsg.includes("Packdeck could not open"), remMsg);
     }
 
     const addDeepseek = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:agent-deepseek-0", skill: "summaries" }] };
