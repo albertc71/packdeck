@@ -144,10 +144,17 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
           <p><strong>Script SHA-256:</strong> <code className="font-mono break-all">{current.cases[0]?.preview.scriptSha256}</code></p>
           <p><strong>Preview SHA-256:</strong> <code className="font-mono break-all">{current.previewHash}</code></p>
           {current.cases.map(({ fixture, preview }) => (
-            <details key={fixture.id}>
-              <summary className="cursor-pointer">{fixture.name} · {preview.dialect} · {preview.event} · {formatTimeoutLabel(preview.timeoutMs)}</summary>
-              <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap font-mono">{preview.stdinJson}</pre>
-            </details>
+            <div key={fixture.id}>
+              <details>
+                <summary className="cursor-pointer">{fixture.name} · {preview.dialect} · {preview.event} · {formatTimeoutLabel(preview.timeoutMs)}</summary>
+                <pre className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap font-mono">{preview.stdinJson}</pre>
+              </details>
+              {preview.warnings.length ? (
+                <ul className="mt-1 list-disc space-y-1 pl-4 text-warning-foreground">
+                  {[...new Set(preview.warnings)].map((warning) => <li key={warning}>{warning}</li>)}
+                </ul>
+              ) : null}
+            </div>
           ))}
           <Button size="sm" className="self-start" disabled={disabled} onClick={() => void verify()}>Verify saved cases</Button>
         </section>

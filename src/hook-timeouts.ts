@@ -2,8 +2,10 @@
 import { normalizeHookEvent } from "./dedupe.ts";
 import { agentName } from "./harness-registry.ts";
 import type { HookDialect } from "./hook-runner.ts";
+import { readClaudeUserEnvValue } from "./hooks.ts";
+import { envValue } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
-import type { HookKind, HookRecord } from "./types.ts";
+import type { Homes, HookKind, HookRecord } from "./types.ts";
 
 export const DEFAULT_HOOK_TIMEOUT_MS = 30_000;
 export const MIN_HOOK_TIMEOUT_MS = 100;
@@ -66,6 +68,33 @@ export function formatHookTimeout(ms: number): string {
   return ms < 1000 ? `${Math.round(ms)}ms` : `${Number((ms / 1000).toFixed(3))}s`;
 }
 
+export function readSessionEndTimeoutOverride(homes: Homes, dialect: HookDialect, event: string, env: NodeJS.ProcessEnv): { ms?: number; warning?: string } {
+  if (normalizeHookEvent(event) !== "sessionend") return {};
+  if (dialect === "claude") {
+    const key = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
+    const { value, warning } = readClaudeUserEnvValue(homes.claude, key);
+    // A settings env entry replaces even a valid shell export when the entry is empty.
+    return { ms: parseClaudeMilliseconds(value ?? envValue(env, key)), warning };
+  }
+  if (dialect === "grok") return { ms: parseGrokMilliseconds(envValue(env, "GROK_SESSION_END_HOOKS_TIMEOUT_MS")) };
+  return {};
+}
+
+function parseClaudeMilliseconds(value?: string): number | undefined {
+  const numeric = value?.trim().replace(/(?<=\d)_(?=\d)/g, "");
+  if (!numeric || !/^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(numeric)) return undefined;
+  const ms = Number(numeric);
+  return Number.isFinite(ms) && ms > 0 ? Math.max(1, Math.round(ms)) : undefined;
+}
+
+function parseGrokMilliseconds(value?: string): number | undefined {
+  // Grok parses a positive u64; values above its 60s cap can still be valid input.
+  const digits = /^\+?0*(\d{1,20})$/.exec(value?.trim() ?? "")?.[1];
+  if (!digits) return undefined;
+  const ms = BigInt(digits);
+  return ms > 0n && ms < (1n << 64n) ? Number(ms) : undefined;
+}
+
 export function resolveTimeoutMs(
   hookTimeoutSec: number | undefined,
   options: {
@@ -74,22 +103,25 @@ export function resolveTimeoutMs(
     kind?: HookKind;
     agentHook?: boolean;
     sourceKind?: HookRecord["sourceKind"];
+    userSessionEndTimeoutMs?: number;
     timeoutSec?: number;
     timeoutMs?: number;
   },
 ): ResolvedHookTimeout {
   const { dialect, event, kind = "command", agentHook = false, sourceKind } = options;
   const matched = BY_EVENT[dialect].get(normalizeHookEvent(event));
-  // Claude Code documents that timeouts on plugin-provided SessionEnd hooks do not raise its 1.5s budget;
-  // Packdeck installs pack (library) hooks through a Claude Code plugin.
-  const pluginSessionEnd = dialect === "claude" && matched?.event === "SessionEnd" && sourceKind === "library";
-  const defaultMs = matched
-    ? matched.defaultMs
-    : dialect === "claude"
-      ? (kind === "prompt" ? 30_000 : agentHook ? 60_000 : 600_000)
-      : DOCUMENTED[dialect].defaultMs;
-  const maxMs = pluginSessionEnd ? 1_500 : (matched?.maxMs ?? MAX_HOOK_TIMEOUT_MS);
-  const maxFromAgent = pluginSessionEnd || matched?.maxMs !== undefined;
+  const sessionEnd = matched?.event === "SessionEnd";
+  // Claude replaces the whole budget; Grok changes only the default for hooks without a timeout.
+  const claudeBudget = sessionEnd && dialect === "claude" ? options.userSessionEndTimeoutMs : undefined;
+  const grokDefault = sessionEnd && dialect === "grok" ? options.userSessionEndTimeoutMs : undefined;
+  // A pack hook cannot raise Claude Code's budget on its own, but an explicit user budget applies to it too.
+  const pluginSessionEnd = sessionEnd && dialect === "claude" && sourceKind === "library" && claudeBudget === undefined;
+  const agentMax = claudeBudget ?? (pluginSessionEnd ? matched.defaultMs : matched?.maxMs);
+  const maxMs = Math.min(agentMax ?? MAX_HOOK_TIMEOUT_MS, MAX_HOOK_TIMEOUT_MS);
+  const maxFromAgent = agentMax !== undefined && agentMax <= MAX_HOOK_TIMEOUT_MS;
+  const defaultMs = claudeBudget ?? grokDefault ?? matched?.defaultMs ?? (dialect === "claude"
+    ? (kind === "prompt" ? 30_000 : agentHook ? 60_000 : 600_000)
+    : DOCUMENTED[dialect].defaultMs);
 
   let requested: number;
   let fromHook = false;
@@ -110,20 +142,25 @@ export function resolveTimeoutMs(
     requested = defaultMs;
   }
 
-  if (requested < MIN_HOOK_TIMEOUT_MS) {
+  // The Packdeck minimum applies only to explicit requests, not an agent's own default.
+  const minMs = options.timeoutMs !== undefined || options.timeoutSec !== undefined || fromHook
+    ? Math.min(MIN_HOOK_TIMEOUT_MS, maxMs)
+    : 0;
+  if (requested < minMs) {
     return {
-      timeoutMs: MIN_HOOK_TIMEOUT_MS,
+      timeoutMs: minMs,
       maxMs,
       maxFromAgent,
       fromHook,
-      warning: `Timeout ${requested}ms is below minimum; raised to ${MIN_HOOK_TIMEOUT_MS}ms.`,
+      warning: `Timeout ${requested}ms is below minimum; raised to ${minMs}ms.`,
     };
   }
   if (requested > maxMs) {
     const scope = pluginSessionEnd ? "plugin SessionEnd" : (matched?.event ?? event);
-    const warning = maxFromAgent
-      ? `Timeout ${formatHookTimeout(requested)} exceeds ${agentName(dialect)}'s ${formatHookTimeout(maxMs)} maximum for ${scope}; clamped to ${formatHookTimeout(maxMs)}.`
-      : `Timeout ${formatHookTimeout(requested)} exceeds Packdeck's ${formatHookTimeout(maxMs)} test maximum; clamped to ${formatHookTimeout(maxMs)}.`;
+    const limit = formatHookTimeout(maxMs);
+    const amount = requested > Number.MAX_SAFE_INTEGER ? `at least ${formatHookTimeout(Number.MAX_SAFE_INTEGER)}` : formatHookTimeout(requested);
+    const maximum = maxFromAgent ? `${agentName(dialect)}'s ${limit} maximum for ${scope}` : `Packdeck's ${limit} test maximum`;
+    const warning = `Timeout ${amount} exceeds ${maximum}; clamped to ${limit}.`;
     return { timeoutMs: maxMs, maxMs, maxFromAgent, fromHook, warning };
   }
   return { timeoutMs: requested, maxMs, maxFromAgent, fromHook };

@@ -797,6 +797,10 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       void request("packdeck.hook.preview", payload).then(
         (next: HookTestPreview) => {
           if (previewSeq.current !== seq) return
+          if (timeoutSec !== undefined && timeoutSec * 1000 > next.timeoutMaxMs) {
+            setTimeoutSec(undefined)
+            return
+          }
           const effectiveStdin = customStdin ?? next.stdinJson
           const resolvedKey = hookTestInputKey({
             hookId: hook.id,

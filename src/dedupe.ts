@@ -2805,7 +2805,8 @@ export function buildProfileItems(
             `profile:${slug}:hook:${hook.id}`,
             claudeEntry,
             claudeEntry?.matcher ?? "",
-            hook.inText ? ["claude"] : COPY_HARNESSES.filter((harness) => harness !== "antigravity"),
+            // Check the pack's spelling before comparing normalized events: Pretooluse cannot cover PreToolUse in Codex.
+            hook.inText ? ["claude"] : COPY_HARNESSES.filter((harness) => harness !== "antigravity" && (harness !== "codex" || codexRuns(hook.event ?? ""))),
             !hook.inText,
           );
           // Antigravity's hooks.json holds only what targetEntry writes there, with Antigravity's tool names and no

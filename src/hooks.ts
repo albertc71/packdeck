@@ -135,14 +135,16 @@ function safeRealPath(target: string): string | null {
   }
 }
 
+function readScanText(filePath: string): string {
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile()) throw new Error("not a regular file");
+  if (stat.size > MAX_SCAN_FILE_BYTES) throw new Error(`exceeds the ${MAX_SCAN_FILE_BYTES} byte scan limit`);
+  return fs.readFileSync(filePath, "utf8");
+}
+
 function safeReadText(filePath: string, settings = false): string | null {
   try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) {
-      if (settings) unreadSetting(filePath, new Error(!stat.isFile() ? "not a regular file" : `exceeds the ${MAX_SCAN_FILE_BYTES} byte scan limit`));
-      return null;
-    }
-    return fs.readFileSync(filePath, "utf8");
+    return readScanText(filePath);
   } catch (error) {
     if (settings && !isGone(error)) unreadSetting(filePath, error);
     return null;
@@ -273,6 +275,20 @@ function parseHost(url: string | undefined): string | null {
 function isDedicatedHooksJson(sourceFile: string): boolean {
   return path.basename(sourceFile).toLowerCase() === "hooks.json" ||
     path.basename(path.dirname(sourceFile)).toLowerCase() === "hooks";
+}
+
+export function readClaudeUserEnvValue(claudeHome: string, key: string): { value?: string; warning?: string } {
+  const file = path.join(claudeHome, "settings.json");
+  try {
+    const settings: unknown = JSON.parse(readScanText(file));
+    if (!isRecord(settings)) throw new SyntaxError("expected a JSON object");
+    const env = settings.env;
+    const value = isRecord(env) && Object.hasOwn(env, key) ? env[key] : undefined;
+    return typeof value === "string" ? { value } : {};
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return {};
+    return { warning: unreadSetting(file, error) };
+  }
 }
 
 function readPiExtensionExclusions(piHome: string): string[] {
