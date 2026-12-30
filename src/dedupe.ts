@@ -3337,7 +3337,8 @@ function probeAntigravityEntry(
 // three things must tie the copy to Packdeck. Its own list of parts is often the only one left: removing a pack takes the
 // generated plugin away, and a copy the person installed has no record. A closed copy hides that list, so dedupe warns on any
 // closed pd-* copy it cannot inspect, while a caller watching unopened folders hears of it only when that folder itself is
-// closed and one of the other two ties it to Packdeck.
+// closed and one of the other two ties it to Packdeck. Only the duplicate check needs copies without hooks.json; the
+// hook readers, including Loadout, must not start opening their metadata.
 export function formerAntigravityCopies(
   home: string,
   gemini: string,
@@ -3427,6 +3428,7 @@ export function loadedPlugins(
   warnings?: DedupeWarning[],
   unopened?: DiscoverOptions["unopened"],
   unopenedPlugin?: UnopenedPlugin,
+  formerParts: "hooks" | "all" = "all",
 ): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const state = loadState(home);
@@ -3468,7 +3470,7 @@ export function loadedPlugins(
     const onClosed = unopenedPlugin && ((slug: string, folder: string, error: NodeJS.ErrnoException) => {
       if (enabled(slug)) unopenedPlugin(folder, error);
     });
-    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed, "all")) {
+    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed, formerParts)) {
       if (enabled(slug)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
     }
   }
@@ -3510,9 +3512,17 @@ function scanPublishedPluginForHarness(
       : harness === "grok" && fs.lstatSync(path.join(pluginDir, "plugin.json"), { throwIfNoEntry: false })
         ? "plugin.json"
         : ".claude-plugin/plugin.json";
+  const isFormerAgy = !profile && harness === "antigravity";
+  const agyHooksFile = path.resolve(pluginDir, "hooks.json");
+  // Hook-free former copies keep skipping hook metadata reads so rejected links never open plugin.json.
+  const readHookMeta = !isFormerAgy || (
+    (!boundary || resolveWithinPlugin(agyHooksFile, boundary.root, boundary.realRoot).status === "inside") &&
+    probeAntigravityEntry(agyHooksFile, "file", agyHooksFile, warnings)
+  );
   const manifestPath = path.join(pluginDir, manifestRel);
-  const manifestInside = !boundary || resolveWithinPlugin(manifestPath, boundary.root, boundary.realRoot).status === "inside";
-  const rootManifest = manifestInside ? readJsonSafe(manifestPath, warnings, harness) : null;
+  const rootManifest = readHookMeta && (!boundary || resolveWithinPlugin(manifestPath, boundary.root, boundary.realRoot).status === "inside")
+    ? readJsonSafe(manifestPath, warnings, harness)
+    : null;
   const itemsManifest = options.itemsManifest !== undefined ? options.itemsManifest : rootManifest;
   const scanItems = options.scanItems !== false;
 
@@ -3542,12 +3552,14 @@ function scanPublishedPluginForHarness(
   }
 
   // 2. Published hooks keep the bounded root manifest so hooks.ts and dedupe agree on hook eligibility.
-  const hooksRel = harness === "antigravity" ? "hooks.json"
-    : harness === "codex" && typeof rootManifest?.hooks === "string" ? rootManifest.hooks : "hooks/hooks.json";
-  const hooksFile = path.resolve(pluginDir, hooksRel);
-  const hooksInside = !boundary || resolveWithinPlugin(hooksFile, boundary.root, boundary.realRoot).status === "inside";
-  if (hooksInside) {
-    items.push(...publishedHooks(hooksFile, rootManifest, pluginDir, harness, slug, warnings, profile));
+  if (readHookMeta) {
+    const hooksRel = harness === "antigravity" ? "hooks.json"
+      : harness === "codex" && typeof rootManifest?.hooks === "string" ? rootManifest.hooks : "hooks/hooks.json";
+    const hooksFile = path.resolve(pluginDir, hooksRel);
+    const hooksInside = !boundary || resolveWithinPlugin(hooksFile, boundary.root, boundary.realRoot).status === "inside";
+    if (hooksInside) {
+      items.push(...publishedHooks(hooksFile, rootManifest, pluginDir, harness, slug, warnings, profile));
+    }
   }
 
   // 3. Published agents for harnesses that read plugin agents.
@@ -3720,9 +3732,11 @@ export function runDedupeCheck(
         if (bounded) {
           try {
             const realRoot = resolveLinks(folder);
-            const leaf = routeLeaf(commandsFile, realRoot);
+            // Match routeLeaf's prefix walk against the resolved root while keeping the displayed folder for item matching.
+            const realCommandsFile = path.join(realRoot, COMMANDS_RECORD);
+            const leaf = routeLeaf(realCommandsFile, realRoot);
             if (!leaf || !leaf.isFile() || leaf.size > BigInt(MAX_COMMANDS_RECORD_BYTES)) return local;
-            const bytes = readPlain(commandsFile, realRoot, leaf, (fd) => fs.readFileSync(fd));
+            const bytes = readPlain(realCommandsFile, realRoot, leaf, (fd) => fs.readFileSync(fd));
             const raw = JSON.parse(bytes.toString("utf8"));
             if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
           } catch {
@@ -3787,15 +3801,18 @@ export function runDedupeCheck(
         const skillsFile = path.join(homes.gemini, "skills.json");
         try {
           if (fs.lstatSync(skillsFile, { throwIfNoEntry: false }) !== undefined) {
-            const parsed = JSON.parse(fs.readFileSync(skillsFile, "utf8"));
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
-            if (Array.isArray((parsed as Record<string, unknown>).exclude)) {
-              agyExcludes = ((parsed as Record<string, unknown>).exclude as unknown[]).filter((entry): entry is string => typeof entry === "string");
+            const text = fs.readFileSync(skillsFile, "utf8");
+            if (text.trim()) {
+              const parsed = JSON.parse(text);
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
+              if (Array.isArray((parsed as Record<string, unknown>).exclude)) {
+                agyExcludes = ((parsed as Record<string, unknown>).exclude as unknown[]).filter((entry): entry is string => typeof entry === "string");
+              }
             }
           }
         } catch (error) {
           agyExcludesUnread = true;
-          pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: skillsFile, message: `Could not read ${skillsFile} (${(error as Error).message})` });
+          pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: skillsFile, message: unreadSetting(skillsFile, error) });
         }
       }
       const excludedSkill = (item: DedupeItem) =>
