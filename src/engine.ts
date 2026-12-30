@@ -2467,7 +2467,7 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const previousProfiles = structuredClone(profiles);
       for (const profile of profiles) profile.on = false;
-      const report = apply(options.home, options, { profiles, previousProfiles });
+      const report = apply(options.home, options, { profiles, previousProfiles, profileSwitch: true });
       saveProfiles(options.home, profiles);
       return report;
     },
@@ -2494,7 +2494,7 @@ export function openEngine(options: EngineOptions) {
           }
         }
       }
-      const report = apply(options.home, options, { profiles, previousProfiles });
+      const report = apply(options.home, options, { profiles, previousProfiles, profileSwitch: true });
       saveProfiles(options.home, profiles);
       return { profile: target.name, activated, deactivated, report };
     },
@@ -4669,7 +4669,7 @@ function setProfile(options: EngineOptions, name: string, on: boolean, checkedHo
   if (!profile) throw new PackdeckError(`no profile ${name}`);
   if (on) assertCanTurnOn(options.home, profile);
   profile.on = on;
-  const report = apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}) });
+  const report = apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}), profileSwitch: true });
   saveProfiles(options.home, profiles);
   return report;
 }

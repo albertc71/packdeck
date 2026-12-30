@@ -15,7 +15,7 @@ import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavin
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { antigravityRefusedEntries, normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
-import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, literal, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
@@ -298,7 +298,7 @@ export type PluginWrites = { changed?: Set<string>; only?: ReadonlySet<string>; 
 export function apply(
   home: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean },
 ): ApplyReport {
   assertCommandsStopped(home);
   const assertCheckedAgents = () => {
@@ -399,7 +399,7 @@ export function apply(
       if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
         releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
       }
-      ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings)));
+      ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings), pending?.profileSwitch));
       assertCheckedAgents();
       rememberHomes(state, options.homes);
       saveState(home, state);
@@ -6335,12 +6335,15 @@ function unverifiedCodexSkill(skillMd: string, error: CodexSkillConfigError): st
   return `Packdeck did not change the Codex setting for ${skillMd}: ${error.message}`;
 }
 
-function antigravityRefusedNotice(refused: string[]): string {
-  const shown = refused.slice(0, 3).map((id) => JSON.stringify(id.length > 100 ? `${id.slice(0, 100)}…` : id));
+function antigravityRefusedNotice(refused: string[], wrote: boolean): string {
+  const shown = refused.slice(0, 3).map((id) => literal(JSON.stringify(id.length > 100 ? `${id.slice(0, 100)}…` : id)));
   const rest = refused.length - shown.length;
   const names = new Intl.ListFormat("en").format(rest > 0 ? [...shown, `${rest} more`] : shown);
   const noun = refused.length === 1 ? "the invalid value" : "the invalid values";
-  return `Antigravity ignores the plugin settings Packdeck wrote to config.json. Under plugins, correct ${noun} for ${names}.`;
+  const subject = wrote
+    ? "Antigravity ignores the plugin settings Packdeck wrote to config.json."
+    : "Antigravity ignores the plugin settings in config.json.";
+  return `${subject} Under plugins, correct ${noun} for ${names}.`;
 }
 
 function writeAgentSettings(
@@ -6363,6 +6366,7 @@ function writeAgentSettings(
   claudePdSlugs?: ReadonlySet<string>,
   grokOverrides?: ReadonlyMap<string, GrokPluginOverrides>,
   switched?: (settings: string, id: string) => void,
+  profileSwitch = false,
 ): { codexPlace: string; claudePlace: string } {
   const routed = routeSwitches(home, switches, packs, options.homes);
   const selected = selectedSwitches ? routeSwitches(home, selectedSwitches, packs, options.homes) : routed;
@@ -6405,6 +6409,7 @@ function writeAgentSettings(
     gemini: (file) => {
       const changed: string[] = [];
       let refused: string[] = [];
+      let wrote = false;
       edit(path.join(options.homes.gemini, "config.json"), (text, place) => {
         let next = text.trim() === "" ? "{}\n" : text;
         for (const [id, enabled] of desiredPlugins("antigravity", profiles, takeovers, singleSkillSwitch)) {
@@ -6413,14 +6418,15 @@ function writeAgentSettings(
           changed.push(slug);
           next = rememberJsonKey(state, place, next, ["plugins"], slug, { enabled });
         }
-        // Check the text being written so fixing the only refused entry clears the warning, and skip unchanged
-        // config.json during targeted skill switches.
-        refused = changed.length > 0 && (!selectedSwitches || next !== text)
+        wrote = next !== text;
+        // Check the text being written so fixing the only refused entry clears the warning. Only changed text claims
+        // Packdeck wrote config.json; repeated profile switches keep a neutral warning, and unchanged reconciliations skip it.
+        refused = changed.length > 0 && (wrote || profileSwitch)
           ? antigravityRefusedEntries((JSON.parse(next) as { plugins?: unknown }).plugins)
           : [];
         return next;
       }, (place) => confirmAntigravity(path.dirname(place), state, changed), "antigravity");
-      if (refused.length > 0) notices.push(antigravityRefusedNotice(refused));
+      if (refused.length > 0) notices.push(antigravityRefusedNotice(refused, wrote));
 
       if (routed.antigravity.off.length > 0 || routed.antigravity.on.length > 0) {
         edit(file, (text, place) => {
