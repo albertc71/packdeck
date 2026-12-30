@@ -29,6 +29,7 @@ export type MatrixCellState =
   | "needs-approval"
   | "refused"
   | "enforced"
+  | "not-loaded"
   | "read-only"
   | "not-applicable"
 
@@ -110,12 +111,13 @@ export const MATRIX_STATE_RANK: Record<MatrixCellState, number> = {
   drifted: 4,
   "off-packdeck": 5,
   "off-external": 6,
-  stashed: 7,
-  "on-elsewhere": 8,
-  quarantined: 9,
-  "needs-approval": 10,
-  enforced: 11,
-  refused: 12,
+  "not-loaded": 7,
+  stashed: 8,
+  "on-elsewhere": 9,
+  quarantined: 10,
+  "needs-approval": 11,
+  enforced: 12,
+  refused: 13,
 }
 
 export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable">, { short: string; label: string }> = {
@@ -130,6 +132,7 @@ export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable"
   "needs-approval": { short: "Approve", label: "Needs approval" },
   refused: { short: "Refused", label: "Refused" },
   enforced: { short: "Policy", label: "Enforced" },
+  "not-loaded": { short: "Not loaded", label: "Not loaded" },
   "read-only": { short: "Read", label: "Read-only" },
 }
 
@@ -176,6 +179,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     input.rawStatus !== "needs-yes" &&
     input.rawStatus !== "changed" &&
     input.rawStatus !== "still-active" &&
+    input.rawStatus !== "not-loaded" &&
     input.rawStatus !== "read-only"
 
   if (input.refused || input.rawStatus === "refused") {
@@ -253,6 +257,14 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       detail: sortedDetail || "Turned off by Packdeck",
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
+    }
+  }
+  if (input.rawStatus === "not-loaded") {
+    return {
+      state: "not-loaded",
+      label: MATRIX_STATE_META["not-loaded"].short,
+      detail: sortedDetail || "Not loaded",
+      canToggle: false,
     }
   }
   if (input.rawStatus === "read-only") {
@@ -415,6 +427,7 @@ const ISSUE_STATES = new Set<MatrixCellState>([
   "drifted",
   "needs-approval",
   "refused",
+  "not-loaded",
 ])
 
 function buildDriftLookups(drift: SnapshotDrift | undefined) {

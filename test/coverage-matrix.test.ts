@@ -51,6 +51,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
     "changed",
     "refused",
     "still-active",
+    "not-loaded",
     "read-only",
     "custom-external",
   ] as const;
@@ -104,6 +105,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
                   rawStatus === "needs-yes" ||
                   rawStatus === "changed" ||
                   rawStatus === "still-active" ||
+                  rawStatus === "not-loaded" ||
                   rawStatus === "read-only";
                 if (mustBlockToggle) {
                   assert.equal(
@@ -141,6 +143,7 @@ test("property test: resolveMatrixCell is strictly invariant to input state perm
     { harness: "claude", rawStatus: "needs-yes", canToggle: false, detail: "needs exact-byte approval" },
     { harness: "claude", rawStatus: "refused", canToggle: false, refused: "uses env wrapper" },
     { harness: "claude", rawStatus: "enforced", canToggle: false, enforced: true, detail: "policy" },
+    { harness: "claude", rawStatus: "not-loaded", canToggle: false, detail: "rejected file" },
     { harness: "claude", rawStatus: "on", canToggle: true, drifted: true, driftDetail: "args differ" },
     { harness: "claude", rawStatus: "on", canToggle: true, duplicateStatus: { status: "shadowed", harnesses: ["claude"], detail: "shadowed copy" } },
     { harness: "claude", rawStatus: "on", canToggle: true, duplicateStatus: { status: "symlink-alias", harnesses: ["claude"], detail: "linked" } },

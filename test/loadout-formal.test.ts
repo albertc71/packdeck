@@ -618,10 +618,10 @@ test("bounded check: Antigravity Loadout handles grouped tool events, bare Sessi
   const buildHooksDoc = (entries: Array<{ event: string; matcher?: string; command: string }>) => {
     const grouped: Record<string, unknown[]> = {};
     for (const { event, matcher, command } of entries) {
+      const match = matcher ? { matcher } : {};
+      const handler = { type: "command", command };
       (grouped[event] ??= []).push(
-        matcher === undefined && (event === "SessionStart" || event === "Stop")
-          ? { type: "command", command }
-          : { ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] },
+        event === "SessionStart" || event === "Stop" ? { ...match, ...handler } : { ...match, hooks: [handler] },
       );
     }
     return { hooks: grouped };

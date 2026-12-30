@@ -1308,9 +1308,11 @@ for (const event of antigravitySupported) test(`bounded check: a hook in Antigra
   assert.deepEqual([...written.keys()].sort(), wordsOf(known));
   const onTools = event === "PreToolUse" || event === "PostToolUse";
   assert.deepEqual([...new Set([...written.values()].map(({ bare }) => bare === true))], [!onTools]);
-  const settingsWith = (formOf: (matcher: string, index: number) => Form) => JSON.stringify({ hooks: { [event]: matchers.map((own, index) => {
+  const settingsWith = (formOf: (matcher: string, index: number) => Form, grouped = onTools) => JSON.stringify({ hooks: { [event]: matchers.map((own, index) => {
     const { matcher, bare } = formOf(own, index), hook = { type: "command", command: `echo hook${index}` };
-    return bare ? hook : { ...(matcher ? { matcher } : {}), hooks: [hook] };
+    if (bare) return hook;
+    const match = matcher ? { matcher } : {};
+    return grouped ? { ...match, hooks: [hook] } : { ...match, ...hook };
   }) } });
   const layouts: [string, (matcher: string, index: number) => Form, string[]][] = [
     ["as Packdeck writes Antigravity's hooks", (_, index) => written.get(`hook${index}`) ?? { bare: !onTools }, wordsOf(known)],
@@ -1345,7 +1347,7 @@ for (const event of antigravitySupported) test(`bounded check: a hook in Antigra
   assert.equal(checked, 2 * 3 * (3 + 10 + 45));
   // Packdeck writes Claude Code and Grok Build a pack's matcher on every event, so there only a hook for every tool matches.
   fs.rmSync(path.join(homes.gemini, "hooks.json"));
-  write(path.join(homes.claude, "settings.json"), settingsWith(() => ({})));
+  write(path.join(homes.claude, "settings.json"), settingsWith(() => ({}), true));
   assert.deepEqual(marks("library"), matchers.map((matcher, index) => `hook${index} ${everyTool(matcher) ? "active-duplicate claude grok" : "unique"}`).sort(), `${event} in Claude Code's settings`);
 });
 
@@ -1656,7 +1658,10 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
     }
     const entries: Record<string, unknown[]> = {};
     for (const { event, agyEvent = event, agyMatcher } of events) {
-      (entries[agyEvent] ??= []).push({ ...(agyMatcher ? { matcher: agyMatcher } : {}), hooks: [{ type: "command", command: `echo evt-${event}` }] });
+      const handler = { type: "command", command: `echo evt-${event}` };
+      const match = agyMatcher ? { matcher: agyMatcher } : {};
+      const flat = layout === "standard" && /^(SessionStart|Stop|PreInvocation|PostInvocation)$/.test(agyEvent);
+      (entries[agyEvent] ??= []).push(flat ? { ...match, ...handler } : { ...match, hooks: [handler] });
     }
     write(layout === "standard" ? agyHooksFile : agyDirFile, JSON.stringify({ hooks: entries }, null, 2));
   };
@@ -1832,7 +1837,9 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
   const settingsFile = path.join(homes.gemini, "hooks.json");
   const copyOf = (slug: string) => path.join(homes.gemini, "plugins", slug);
   const hook = { type: "command", command: "echo by-hand" };
-  const entry = (event: string) => (/^(?:Pre|Post)ToolUse$/.test(event) ? { matcher: "run_command", hooks: [hook] } : hook);
+  const entry = (event: string, matcher = "run_command") => /^(?:Pre|Post)ToolUse$/.test(event)
+    ? { ...(matcher ? { matcher } : {}), hooks: [hook] }
+    : hook;
   const groups = (event: string, ...names: string[]) => Object.fromEntries(names.map((name) => [name, { [event]: [entry(event)] }]));
   const settings = (declaration: unknown) => write(settingsFile, JSON.stringify(declaration));
   const copy = (slug: string, declaration: unknown, manifest: Record<string, unknown> = {}) => {
@@ -1859,7 +1866,7 @@ test("bounded check: dedupe and the Hooks list count a hook in two of Antigravit
     "two 1.0.0 copies in Antigravity's own form": { runs: own, place: (event) => twoCopies(groups(event, "added"), schemaOf("1.0.0", "plugin")) },
     "two copies with 1.1.0 hooks and no format in plugin.json": { runs: [], place: (event) => twoCopies({ ...schemaOf("1.1.0", "hooks"), ...portableHooks(event) }, {}) },
     "two Agent Plugins copies whose hooks map says enabled is false": { runs: portable, place: (event) => twoCopies({ ...schemaOf("1.1.0", "hooks"), hooks: { enabled: false, ...portableHooks(event).hooks } }, schemaOf("1.1.0", "plugin")) },
-    "settings and an Agent Plugins copy": { runs: own.filter((event) => portable.includes(event)), besideSettings: true, place: (event) => { settings({ hooks: { [event]: [{ hooks: [hook] }] } }); portableCopy("pd-work", event); } },
+    "settings and an Agent Plugins copy": { runs: own.filter((event) => portable.includes(event)), besideSettings: true, place: (event) => { settings({ hooks: { [event]: [entry(event, "")] } }); portableCopy("pd-work", event); } },
   };
   const placeOnly = (name: string, event: string) => {
     fs.rmSync(settingsFile, { force: true });
