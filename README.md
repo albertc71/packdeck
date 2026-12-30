@@ -90,7 +90,7 @@ The screenshots show the desktop app with sample skills, profiles and packs in a
 
 ### The Library
 
-Skills, hooks, subagents, MCP servers and supported custom commands all live in one place. A switcher at the top moves between Skills, Hooks, Subagents, MCP, Commands, Third-party plugins and Instructions. Subagents, MCP and Commands appear once you have one. MCP also stays while Packdeck cannot read its record of the servers it switched off. You can view items as a grid of cards or a compact list, narrow them with the collapsible Filters popovers, tag them and act on several at once. If an agent would load the same item twice, or one copy shadows another, Home says so under **Needs you**. Its duplicate details offer **Deduplicate** only if Packdeck can change at least one of the items listed there.
+Skills, hooks, subagents, MCP servers and supported custom commands all live in one place. A switcher at the top moves between Skills, Hooks, Subagents, MCP, Commands, Third-party plugins and Instructions. Subagents, MCP and Commands appear once you have one. MCP also stays while Packdeck cannot read its record of the servers it switched off. You can view items as a grid of cards or a compact list, narrow them with the collapsible Filters popovers, tag them and act on several at once. If an agent would load the same item twice, or one copy shadows another, Home says so under **Needs you**. Its duplicate details offer **Deduplicate** only if Packdeck can remove or change at least one of the duplicates it lists.
 
 <img src="docs/media/screenshot-skills-hub.png" alt="The Library showing agent filters and skill cards" width="760">
 

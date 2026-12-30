@@ -257,7 +257,6 @@ test("Skills | Hooks | Agents top-level switcher shares Grid/List, tags, batch t
   const duplicates = await waitForDom(doc, "the duplicates row", () => doc.querySelector('[data-need="duplicates"]')).then(() => doc.querySelector('[data-need="duplicates"]')!);
   assert.match(duplicates.textContent!, /^1 thing may load twice/);
 
-  // Expand details and verify personal copies are explained without offering Deduplicate
   doc.querySelector<HTMLButtonElement>('[data-focus-key="dedupe-details-toggle"]')!.click();
   await waitForDom(doc, "dedupe details open", () => doc.querySelector('[data-testid="dedupe-details"]'));
   assert.ok(doc.querySelector('[data-testid="dedupe-details"]')!.textContent!.includes(`Duplicate load${agentName("cursor")}skillshared-review`));

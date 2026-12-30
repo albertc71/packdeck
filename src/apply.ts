@@ -5888,37 +5888,34 @@ function isPlainGrokFolder(options: ApplyOptions, dest: string): boolean {
 }
 
 // Reports whether apply() can refresh a plugin copy, switch off a verified Antigravity copy, or update Grok settings.
-export function dedupeCopyChange(options: ApplyOptions): DedupeCopyChange {
-  let codexBlockedKey: string | undefined;
-  let codexBlocked = false;
-  const isCodexBlocked = (state: StateFile, effectiveHomes: Homes, profiles: readonly Profile[]): boolean => {
-    if (!options.registerWithCli || !options.runner || effectiveHomes.inactiveAgents?.includes("codex")) return false;
-    const key = `${effectiveHomes.codex}\0${profiles.map((profile) => profile.name).join("\0")}`;
-    if (codexBlockedKey !== key) {
-      codexBlockedKey = key;
-      const place = bookKey(path.join(effectiveHomes.codex, "config.toml"));
-      const book = state.files[place];
-      codexBlocked = profiles.some(({ name }) => foreignCodexCopy(book, path.dirname(place), `${pluginSlug(name)}@packdeck`));
+export function dedupeCopyChange(home: string, options: ApplyOptions): DedupeCopyChange {
+  let blockedKey: string | undefined;
+  let blocked = false;
+  const isOperationBlocked = (state: StateFile, localOptions: ApplyOptions, profiles: readonly Profile[]): boolean => {
+    const { homes } = localOptions;
+    const key = JSON.stringify([homes.claude, homes.codex, homes.cursor, homes.gemini, homes.geminiCli, homes.grok, homes.pi, homes.copilot, homes.kimi, homes.kimiCode, homes.opencode, homes.inactiveAgents, profiles.map((profile) => profile.name)]);
+    if (blockedKey !== key) {
+      blockedKey = key;
+      try {
+        checkProfileOwnership(home, localOptions, [...profiles], state);
+        blocked = false;
+      } catch {
+        blocked = true;
+      }
     }
-    return codexBlocked;
+    return blocked;
+  };
+  const grokReady = (state: StateFile, effectiveHomes: Homes, localOptions: ApplyOptions, slug?: string): boolean => {
+    if (effectiveHomes.inactiveAgents?.includes("grok") || !isFolder(localOptions.homes.grok)) return false;
+    if (!placeIf(grokConfigFile(localOptions), options.allowRoots)) return false;
+    return slug === undefined || foreignGrokFolder(localOptions, state, slug) === null;
   };
   return (target, state, homes, profiles, singleSkillSwitch) => {
     const effectiveHomes = withoutBlockedHomes(homes);
     const localOptions: ApplyOptions = { ...options, homes };
-    if (isCodexBlocked(state, effectiveHomes, profiles)) return;
-    if (target.kind === "grok-compat") {
-      if (effectiveHomes.inactiveAgents?.includes("grok") || !isFolder(homes.grok)) return;
-      if (!placeIf(grokConfigFile(localOptions), options.allowRoots)) return;
-      return "refresh";
-    }
-    if (target.kind === "grok-fallback") {
-      if (effectiveHomes.inactiveAgents?.includes("grok") || !isFolder(homes.grok)) return;
-      const plugins = grokPluginsFolder(localOptions);
-      if ("refusal" in plugins || !placeIf(grokConfigFile(localOptions), options.allowRoots)) return;
-      const dest = path.join(plugins.folder, target.slug);
-      if (pathExists(dest) && !sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null)) return;
-      return "refresh";
-    }
+    if (isOperationBlocked(state, localOptions, profiles)) return;
+    if (target.kind === "grok-compat") return grokReady(state, effectiveHomes, localOptions) ? "refresh" : undefined;
+    if (target.kind === "grok-fallback") return grokReady(state, effectiveHomes, localOptions, target.slug) ? "refresh" : undefined;
     const { harness, slug, profile, installedInCodex } = target;
     if (harness === "antigravity") {
       // Rebuilding a generated plugin does not replace the installed copy. Only a current profile that is off and
@@ -5930,18 +5927,21 @@ export function dedupeCopyChange(options: ApplyOptions): DedupeCopyChange {
       if (foreignAntigravityCopy(homes.gemini, gemini, state, slug) === null) return "disable";
       return;
     }
-    if (harness === "grok") {
-      if (effectiveHomes.inactiveAgents?.includes("grok") || !isFolder(homes.grok)) return;
-      const plugins = grokPluginsFolder(localOptions);
-      if ("refusal" in plugins || !placeIf(grokConfigFile(localOptions), options.allowRoots)) return;
-      const dest = path.join(plugins.folder, slug);
-      if (pathExists(dest) && !sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null)) return;
-      return "refresh";
-    }
+    if (harness === "grok") return grokReady(state, effectiveHomes, localOptions, slug) ? "refresh" : undefined;
     if (installedInCodex) {
       if (!options.registerWithCli || !options.runner || effectiveHomes.inactiveAgents?.includes("codex") || !isFolder(homes.codex)) return;
       const settings = placeIf(path.join(homes.codex, "config.toml"), options.allowRoots);
-      if (!settings || foreignCodexCopy(state.files[bookKey(settings)], path.dirname(settings), `${slug}@packdeck`)) return;
+      if (!settings) return;
+      const id = `${slug}@packdeck`;
+      if (foreignCodexCopy(state.files[bookKey(settings)], path.dirname(settings), id)) return;
+      if (desiredPlugins("codex", [...profiles], state.takeovers, singleSkillSwitch).get(id) !== true) return;
+      const marketplace = path.join(home, "generated", "marketplace");
+      try {
+        const { text } = readCodexSettings(settings, options.allowRoots);
+        if (!marketplaceAsWritten(upsertTable(text, CODEX_MARKETPLACE, codexMarketplace(marketplace)), marketplace)) return;
+      } catch {
+        return;
+      }
     }
     return "refresh";
   };

@@ -3805,17 +3805,17 @@ function scanPublishedPluginForHarness(
   return items;
 }
 
-function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean, fixable?: boolean): string {
+function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean, fixable?: boolean, fixableSlug?: string): string {
   const what = `${pub.kind} ${pub.name}`;
   const blocked = fixable === false;
   if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} ${writtenAgain ? "declares" : "still declares"} ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; ${writtenAgain || blocked ? "Packdeck leaves both in place" : "run packdeck dedupe --fix to regenerate"}`;
   if (twin.sourceKind === "root") {
     if (writtenAgain && harness !== "antigravity") return `${installedInCodex ? `The copy of ${pub.slug} installed in Codex` : `Published plugin ${pub.slug}`} carries ${what}, which ${harness} also loads from ${twin.root}; Packdeck leaves both in place`;
     if (installedInCodex) return `The copy of ${pub.slug} installed in Codex still carries ${what} while Codex also loads it from ${twin.root}; ${blocked ? "Packdeck leaves that copy in place" : "run packdeck dedupe --fix to install the plugin again"}`;
-    if (harness === "antigravity") return `The copy of ${pub.slug} installed in Antigravity still carries ${what} while Antigravity also loads it from ${twin.root}; ${fixable ? "click Deduplicate to switch it off in Antigravity" : "Packdeck leaves that copy in place"}`;
+    if (harness === "antigravity") return `The copy of ${pub.slug} installed in Antigravity still carries ${what} while Antigravity also loads it from ${twin.root}; ${fixableSlug ? `click Deduplicate to switch off ${fixableSlug} in Antigravity` : "Packdeck leaves that copy in place"}`;
     return `Published plugin ${pub.slug} still carries ${what} for ${harness} while ${harness} also loads it from ${twin.root}; ${blocked ? "Packdeck leaves that copy in place" : "run packdeck dedupe --fix to regenerate"}`;
   }
-  if (harness === "antigravity") return `The copy of ${pub.slug} installed in Antigravity carries ${what}, which Antigravity also loads from ${twin.root}; ${fixable ? "click Deduplicate to switch it off in Antigravity" : "Packdeck leaves both in place"}`;
+  if (harness === "antigravity") return `The copy of ${pub.slug} installed in Antigravity carries ${what}, which Antigravity also loads from ${twin.root}; ${fixableSlug ? `click Deduplicate to switch off ${fixableSlug} in Antigravity` : "Packdeck leaves both in place"}`;
   return twin.slug === pub.slug
     ? `Published plugin ${pub.slug} carries ${what} twice for ${harness}; ${blocked ? "Packdeck leaves both in place" : "run packdeck dedupe --fix to regenerate"}`
     : `Profile ${pub.profileName ?? pub.slug} emits the same ${what} as profile ${twin.profileName ?? twin.slug} for ${harness}`;
@@ -4121,9 +4121,13 @@ export function runDedupeCheck(
               identityIn(copyHarness, other).sha256 === part.identity.startedDirectly &&
               !selection.standbys.some(({ slug, partId }) => slug === part.slug && partId === part.partId))
           ));
-          return matching.length < (item.slug === other.slug ? 2 : 1);
+          // Skill hooks live in skillHooks rather than emittedProfileItems, so a retained plugin-plus-skill pair has only 1 entry in next.
+          return matching.length < (item.slug === other.slug && !pub.declaredBySkill ? 2 : 1);
         };
-        const fixable = options?.copyChange ? (copyWouldChange(pub) || (!rootMatch && copyWouldChange(twin))) : undefined;
+        const pubFixes = options?.copyChange ? copyWouldChange(pub) : false;
+        const twinFixes = options?.copyChange && !rootMatch && !pubFixes ? copyWouldChange(twin) : false;
+        const fixable = options?.copyChange ? (pubFixes || twinFixes) : undefined;
+        const fixableSlug = pubFixes ? pub.slug : twinFixes ? twin.slug : undefined;
         selection.activeDuplicates.push({
           classification: "active-duplicate",
           harness: copyHarness,
@@ -4133,7 +4137,7 @@ export function runDedupeCheck(
           ...(fixable ? { fixable: true } : {}),
           sameContent: matches(twin),
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
-          detail: publishedTwinDetail(copyHarness, twin, pub, installed, writtenAgain, fixable),
+          detail: publishedTwinDetail(copyHarness, twin, pub, installed, writtenAgain, fixable, fixableSlug),
         });
       }
     }
@@ -4198,15 +4202,25 @@ export function runDedupeCheck(
       }
     }
     if (missingDisable.length > 0 && !unreadInLibrary(grokConfig)) {
-      const fixable = options?.copyChange ? changeFor({ kind: "grok-compat" }) === "refresh" : undefined;
+      const disablesRoot = (kind: DedupeKind, root: string) =>
+        (kind === "skill" || kind === "hook") &&
+        (root === "claude" || root === "cursor") &&
+        missingDisable.includes(`compat.${root}.${kind === "skill" ? "skills" : "hooks"}`);
+      const changesDuplicate = activeDuplicates.some((overlap) =>
+        overlap.harness === "grok" &&
+        overlap.items.some((item) => item.sourceKind === "root" && disablesRoot(overlap.kind, item.root)));
+      const canWrite = options?.copyChange ? changeFor({ kind: "grok-compat" }) === "refresh" : undefined;
+      const fixable = options?.copyChange ? Boolean(canWrite && changesDuplicate) : undefined;
       warnings.push({
         code: "grok-compat-drift",
         harness: "grok",
         path: grokConfig,
         ...(fixable ? { fixable: true } : {}),
-        message: fixable === false
+        message: canWrite === false
           ? `~/.grok/config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; Packdeck leaves ~/.grok/config.toml as it is`
-          : `~/.grok/config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; run packdeck dedupe --fix`,
+          : fixable === false
+            ? `~/.grok/config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; no listed duplicate depends on it`
+            : `~/.grok/config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; run packdeck dedupe --fix`,
         settings: missingDisable,
       });
     }

@@ -3183,7 +3183,7 @@ export function openEngine(options: EngineOptions) {
         grokBin: opts?.grokBin,
         unopened: opts?.unopened,
         unopenedPlugin: opts?.unopenedPlugin,
-        copyChange: opts?.homeActions ? dedupeCopyChange({ ...options, homes }) : undefined,
+        copyChange: opts?.homeActions ? dedupeCopyChange(options.home, { ...options, homes }) : undefined,
       });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves

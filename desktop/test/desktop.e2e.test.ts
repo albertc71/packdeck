@@ -5308,7 +5308,7 @@ journey("Home offers Deduplicate for the generated copy, not for an old Antigrav
   assert.equal(await action.count(), 0, "the action would not change either personal hook");
 });
 
-journey("Home leaves reports alone and offers Deduplicate for the Grok fallback it can stop", { timeout: 90_000 + QUIT_ROOM_MS + 8 * SHOT_ROOM_MS }, async (t) => {
+journey("Home leaves reports alone and offers Deduplicate for the Grok fallback it can stop", { timeout: 90_000 + QUIT_ROOM_MS + 10 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const writeSkill = (dir: string, name: string, desc: string) => {
@@ -5354,6 +5354,73 @@ journey("Home leaves reports alone and offers Deduplicate for the Grok fallback 
   await homeDedupeShots(page, "grok-fixed");
   assert.equal(await action.count(), 0);
   assert.ok(!engine.dedupe().grokFallbacks.some((item) => item.leaked));
+
+  const grokConfig = path.join(env.PACKDECK_GROK_HOME!, "config.toml");
+  const outsideDir = path.join(root, "outside-grok");
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const outsideConfig = path.join(outsideDir, "config.toml");
+  fs.writeFileSync(outsideConfig, '[cli]\ninstaller = "internal"\n');
+  const probe = path.join(outsideDir, "probe-link");
+  let canLink = true;
+  try {
+    fs.symlinkSync(outsideConfig, probe, "file");
+    fs.unlinkSync(probe);
+  } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    canLink = false;
+  }
+  if (canLink) {
+    fs.writeFileSync(claude, JSON.stringify({ enabledPlugins: { "pd-work@packdeck": true } }));
+    fs.rmSync(grokConfig);
+    fs.symlinkSync(outsideConfig, grokConfig, "file");
+    await rescan(page);
+    await openHomeDuplicates(page);
+    await details.getByText(/Packdeck leaves this plugin setting in place\./).waitFor();
+    await homeDedupeShots(page, "blocked-leak");
+    assert.equal(await action.count(), 0, "a blocked Grok config offers no Deduplicate button");
+  }
+});
+
+journey("Home hides Deduplicate for a retained plugin-plus-skill hook until one copy becomes stale", { timeout: 90_000 + QUIT_ROOM_MS + 6 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const engine = engineFromEnv(env);
+  const source = path.join(root, "release");
+  const script = '#!/usr/bin/env node\nprocess.exit(0);\n';
+  const command = 'node "${CLAUDE_PLUGIN_ROOT}/check.mjs" --strict';
+  fs.mkdirSync(path.join(source, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(source, "hooks"));
+  fs.mkdirSync(path.join(source, "skills", "ship"), { recursive: true });
+  fs.writeFileSync(path.join(source, "check.mjs"), script);
+  fs.writeFileSync(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "release", version: "1.0.0" }));
+  const declared = { hooks: { PreToolUse: [{ hooks: [{ type: "command", command }] }] } };
+  fs.writeFileSync(path.join(source, "hooks", "hooks.json"), JSON.stringify(declared));
+  const skillText = (withHook: boolean) => `---\nname: ship\ndescription: Ships a release.\n${withHook ? `hooks: ${JSON.stringify(declared.hooks)}\n` : ""}---\nShip it.\n`;
+  fs.writeFileSync(path.join(source, "skills", "ship", "SKILL.md"), skillText(true));
+  const pack = engine.add(source);
+  for (const part of engine.parts()) if (part.kind === "hook") engine.allowPart(part.id, part.hash);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+
+  const { page } = await launch(root, env);
+  const details = await openHomeDuplicates(page);
+  const action = details.getByRole("button", { name: "Deduplicate", exact: true });
+  const overlap = details.getByText(/Skill ship in published plugin pd-work (?:declares|still declares) hook/);
+  await overlap.waitFor();
+  await homeDedupeShots(page, "retained-plugin-skill");
+  assert.equal(await action.count(), 0, "an unchanged plugin-plus-skill hook stays after rebuilding");
+
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "library", pack.id, "files", "skills", "ship", "SKILL.md"), skillText(false));
+  await rescan(page);
+  await openHomeDuplicates(page);
+  await details.getByText(/Skill ship in published plugin pd-work still declares hook.*run packdeck dedupe --fix to regenerate/).waitFor();
+  await homeDedupeShots(page, "stale-plugin-skill");
+  await action.click();
+  await idle(page);
+  await overlap.waitFor({ state: "hidden" });
+  await homeDedupeShots(page, "stale-plugin-skill-fixed");
+  assert.equal(await action.count(), 0);
 });
 
 

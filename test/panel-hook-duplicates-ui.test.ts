@@ -92,6 +92,7 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
 // say what is left without calling Codex's copy of the profile, which Packdeck had installed, a manual one.
 test("Deduplicate says how many duplicate loads remain when Codex's old copy still holds your hook, and Home's Show lists that copy", async (t) => {
   let failCodex = false;
+  let addCalls = 0;
   let root = "";
   const { dir, requests, doc, refresh } = await setup(t, undefined, (dir) => {
     root = dir;
@@ -100,6 +101,7 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
       runner: {
         run(command, args) {
           if (command !== "codex" || args[1] !== "add") return { code: 0, stdout: "", stderr: "" };
+          addCalls += 1;
           if (failCodex) return { code: 1, stdout: "", stderr: "Error: failed to install plugin" };
           const [slug] = args[2].split("@");
           const target = path.join(root, "codex", "plugins", "cache", "packdeck", slug, "1.0.0");
@@ -130,10 +132,13 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   };
   await press("dedupe-details-toggle");
   await waitForDom(doc, "Show to name the copy", () => doc.querySelector('[data-testid="dedupe-details"]')?.textContent?.includes("The copy of pd-work installed in Codex still carries hook"));
+  assert.equal(addCalls, 1);
   await press("dedupe-fix");
   const said = () => doc.querySelector("#messages")?.textContent ?? "";
   await waitForDom(doc, "what Deduplicate did", () => said().includes("Deduplication"));
+  assert.equal(addCalls, 2);
   assert.match(said(), /Deduplication applied\. 1 duplicate load and 0 shadowed items remain\. Open Home to see why\./);
+  assert.match(doc.querySelector('[data-testid="dedupe-details"]')?.textContent ?? "", /The copy of pd-work installed in Codex still carries hook/);
 });
 test("the Hooks list and Inspector never mark a pack hook as active in Antigravity for an event Antigravity lacks", async (t) => {
   const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
