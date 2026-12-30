@@ -540,9 +540,13 @@ export interface AntigravityRepeatedKeys {
   enabledIn: string[];
 }
 
-// agy 1.6.4, 1.6.5 and 1.6.6 ignore all config.json plugin entries when the file repeats "plugins", a plugin ID inside
-// "plugins", or "enabled" inside a plugin entry (including JSON-escaped spellings and entries with no folder). Repeated
-// keys outside those positions are accepted.
+// agy 1.6.6 accepts one leading UTF-8 byte order mark in config.json. JSON.parse refuses it before we can check keys.
+export function antigravityConfigText(text: string): string {
+  return text.startsWith("\uFEFF") ? text.slice(1) : text;
+}
+
+// agy 1.6.6 rejects repeats only at these three positions, even for plugins with no folder. Compare the decoded
+// keys in the original text: JSON.parse keeps only the last occurrence, including differently escaped spellings.
 export function antigravityRepeatedKeys(text: string): AntigravityRepeatedKeys {
   const none: AntigravityRepeatedKeys = { pluginsMap: false, pluginIds: [], enabledIn: [] };
   if (!text.trim()) return none;
@@ -584,16 +588,9 @@ export function hasAntigravityRepeatedKeys(repeated: AntigravityRepeatedKeys): b
 }
 
 export function readAntigravitySettings(file: string, read: SettingsReader = readIf): { plugins: unknown; repeated: boolean } {
-  const text = read(file);
-  if (!text.trim()) return { plugins: undefined, repeated: false };
-  try {
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
-    return { plugins: (parsed as Record<string, unknown>).plugins, repeated: hasAntigravityRepeatedKeys(antigravityRepeatedKeys(text)) };
-  } catch (error) {
-    unreadSetting(file, error);
-    return { plugins: undefined, repeated: false };
-  }
+  const text = antigravityConfigText(read(file));
+  const { plugins } = readJsonSettings(file, () => text);
+  return { plugins, repeated: plugins !== undefined && hasAntigravityRepeatedKeys(antigravityRepeatedKeys(text)) };
 }
 
 export function readClaudeOverrides(file: string, read: SettingsReader = readIf): Record<string, unknown> {

@@ -1,7 +1,5 @@
-// Intent: Third-party plugins, the duplicate check, and the Hooks audit treat Antigravity's config.json the way agy
-// 1.6.4, 1.6.5 and 1.6.6 do when a key is repeated: repeating "plugins", a plugin ID inside "plugins", or "enabled"
-// inside a plugin entry (including JSON-escaped spellings and entries with no folder) makes agy ignore every entry,
-// while repeated keys outside those positions are accepted.
+// agy 1.6.6 treats repeated plugin settings differently from repeated unknown fields. The file fixtures must
+// preserve duplicate keys and their original escapes, which a round trip through JSON.stringify would lose.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -129,6 +127,7 @@ test("repeated plugins key at the root ignores every entry and warns without mar
     `{"plugins":{${switched}},"plugins":null}`,
     `{"plugins":{${switched}},"plugins":false}`,
     `{"\\u0070lugins":{},"plugins":{${switched}}}`,
+    `\uFEFF{"plugins":{},"plugins":{${switched}}}`,
   ];
   for (const text of files) {
     fs.writeFileSync(path.join(homes.gemini, "config.json"), text);
@@ -153,6 +152,7 @@ test("repeated unrelated keys, distinct cases, separate objects, and key-like st
   const switched = '"plugins":{"pd-daily":{"enabled":false},"pd-weekly":{"enabled":true}}';
   const accepted = [
     `{"note":1,"note":2,${switched}}`,
+    `\uFEFF{"note":1,"note":2,${switched}}`,
     `{"note":{"x":1,"x":2},${switched}}`,
     `{"note":[{"x":1,"x":2}],${switched}}`,
     `{"note":{"enabled":true,"enabled":false},${switched}}`,
@@ -241,6 +241,8 @@ test("the Hooks audit for an unapproved Antigravity copy follows repeated keys i
     ['{"plugins":{"pd-work":{"enabled":true,"enabled":false}}}', true],
     ['{"plugins":{"pd-work":{"en\\u0061bled":true,"enabled":false}}}', true],
     ['{"plugins":{},"plugins":{"pd-work":{"enabled":false}}}', true],
+    ['\uFEFF{"plugins":{"pd-work":{"enabled":true,"enabled":false}}}', true],
+    ['\uFEFF{"note":1,"note":2,"plugins":{"pd-work":{"enabled":false}}}', false],
     ['{"note":1,"note":2,"plugins":{"pd-work":{"enabled":false}}}', false],
     ['{"plugins":{"pd-work":{"enabled":false,"note":1,"note":2}}}', false],
     ['{"plugins":{"pd-work":{"enabled":false}}}', false],

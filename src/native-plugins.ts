@@ -12,7 +12,7 @@ import { AGENT_PLUGIN_MCP_FILE, AGENT_PLUGIN_SCHEMA_1_0, AGENT_PLUGIN_SCHEMA_PRE
 import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
-import { antigravityRefusedEntries, antigravityRepeatedKeys, hasAntigravityRepeatedKeys } from "./harness-state.ts";
+import { antigravityConfigText, antigravityRefusedEntries, antigravityRepeatedKeys, hasAntigravityRepeatedKeys } from "./harness-state.ts";
 import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
 import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
@@ -2111,9 +2111,10 @@ function evaluateAntigravityPlugins(
   const configFile = path.join(geminiHome, "config.json");
   let repeated = { pluginsMap: false, pluginIds: [] as string[], enabledIn: [] as string[] };
   const { value: configJson, unread: configUnread } = readAgentSettings("antigravity", scan, (warnings) => {
-    const bytes = safeReadBytes(configFile, settingsBoundary, MAX_JSON_BYTES, warnings, "config.json", "agent-settings");
-    const text = bytes ? bytes.toString("utf8") : "";
-    const parsed = bytes && parseJsonRecord(text, warnings, "config.json");
+    const raw = safeReadText(configFile, settingsBoundary, MAX_JSON_BYTES, warnings, "config.json", "agent-settings");
+    if (raw === null) return null;
+    const text = antigravityConfigText(raw);
+    const parsed = parseJsonRecord(text, warnings, "config.json");
     if (parsed) {
       repeated = antigravityRepeatedKeys(text);
       if (!repeated.pluginsMap && parsed.plugins !== undefined && !isRecord(parsed.plugins)) {

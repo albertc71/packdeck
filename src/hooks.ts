@@ -48,7 +48,7 @@ import {
   type DedupeWarning,
 } from "./dedupe.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
-import { antigravityRepeatedKeys, hasAntigravityRepeatedKeys, normalizePath, readAntigravitySettings, type SettingsReader } from "./harness-state.ts";
+import { antigravityConfigText, antigravityRepeatedKeys, hasAntigravityRepeatedKeys, normalizePath, readAntigravitySettings, type SettingsReader } from "./harness-state.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, unknownHome, type HomeReader, type HomeReading } from "./hook-home.ts";
 import { isRecord, MAX_SCAN_FILE_BYTES, parseJsonOrJsonc } from "./hook-settings.ts";
@@ -4399,7 +4399,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       if (readingLibrary()) {
         agyConfigs.set(file, readAntigravitySettings(file));
       } else {
-        const text = safeReadText(file) ?? "";
+        const text = antigravityConfigText(safeReadText(file) ?? "");
         const value = parseJsonOrJsonc(text)?.value;
         agyConfigs.set(file, {
           plugins: isRecord(value) ? value.plugins : undefined,
