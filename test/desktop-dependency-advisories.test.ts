@@ -30,6 +30,7 @@ const advisories = [
   { id: "GHSA-wpwg-r92p-fjjh", name: "tar", vulnerable: "< 8.0.0" },
   { id: "GHSA-343g-5v7x-x325", name: "tar", vulnerable: "< 8.0.0" },
   { id: "GHSA-5qxq-cgm8-6j7r", name: "tar", vulnerable: "< 8.0.0" },
+  { id: "GHSA-4fq2-59rh-c7cw", name: "tar", vulnerable: ">= 8.0.0, <= 8.1.8" },
 ];
 
 function parseVersion(version: string): number[] {
