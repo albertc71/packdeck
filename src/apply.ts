@@ -326,7 +326,7 @@ export function publicationPacks(home: string, configured: string, packs = loadP
 export function apply(
   configured: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; plugins?: PluginWrites; profileSwitch?: boolean },
 ): ApplyReport {
   const destination = publicationHome(configured, pending?.plugins?.base);
   const home = destination.base;
@@ -438,7 +438,7 @@ export function apply(
           throw new PackdeckError(`${lost}. ${errorMessage(error)}`, { cause: error });
         }
       };
-      releasePlugins(edit, writeOptions.homes, state, profiles, state.takeovers, singleSkillSwitch, mayChange);
+      releasePlugins(edit, writeOptions.homes, state, profiles, state.takeovers, singleSkillSwitch, mayChange, notices);
       ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, storedPacks, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings), pending?.profileSwitch));
       assertCheckedAgents();
       rememberHomes(state, options.homes);
@@ -1821,7 +1821,7 @@ function settingsAfterSwitches(home: string, options: ApplyOptions, state: State
 export function profileSettingsChecker(home: string, base: ApplyOptions, switches: SkillSwitch[]) {
   let journal: StateFile | undefined;
   let texts = new Map<string, string>();
-  return (homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] } => {
+  return (homes: Homes, profiles: Profile[], packs: PackRecord[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] } => {
     const options = { ...base, homes: withoutBlockedHomes(homes) };
     assertCommandsStopped(home, { readOnly: true });
     for (const { file } of profileSettingsFiles(options.homes)) settingsPlace(file, options.allowRoots);
@@ -5844,6 +5844,7 @@ function releasePlugins(
   takeovers: StateFile["takeovers"],
   singleSkillSwitch: boolean,
   mayChange: (slug: string) => boolean,
+  notices?: string[],
 ): void {
   for (const taken of takeovers) {
     if (homes.inactiveAgents?.includes(taken.agent)) continue;
@@ -5861,17 +5862,44 @@ function releasePlugins(
     const entry = book?.entries.find((item) => item.pointer === pointer);
     if (!entry) continue;
     let restored = false;
+    let leftAlone: "unverified" | "changed" | null = null;
+    let targetPlace = file;
     edit(file, (text, place) => {
+      targetPlace = place;
       // The entry undone is the one recorded for the file about to be written.
       if (place !== book.path) return text;
-      if (pointer.startsWith("json:") && entry.wrote !== undefined) {
+      if (entry.wrote === undefined) {
+        leftAlone = "unverified";
+        return text;
+      }
+      if (pointer.startsWith("json:")) {
         const parts = pointer.slice(5).split("/");
         const key = parts.pop()!;
-        if (jsonBefore(text, parts, key) !== entry.wrote) return text;
+        if (jsonBefore(text, parts, key) !== entry.wrote) {
+          leftAlone = "changed";
+          return text;
+        }
+      } else if (pointer.startsWith("toml-key:")) {
+        const body = pointer.slice("toml-key:".length);
+        const slash = body.lastIndexOf("/");
+        const header = body.slice(0, slash);
+        const key = body.slice(slash + 1);
+        if (assignmentValue(text, header, key) !== entry.wrote) {
+          leftAlone = "changed";
+          return text;
+        }
       }
       restored = true;
       return undoEntry(text, entry.pointer, entry.before, entry.wrote);
-    }, taken.agent === "antigravity" ? (place) => confirmAntigravity(path.dirname(place), state, [id]) : undefined, taken.agent);
+    }, taken.agent === "antigravity" ? (place) => { if (restored) confirmAntigravity(path.dirname(place), state, [id]); } : undefined, taken.agent);
+    if (leftAlone) {
+      notices?.push(
+        leftAlone === "unverified"
+          ? `Packdeck left ${taken.pluginId} alone in ${targetPlace} because its record does not name the value Packdeck last wrote there.`
+          : `Packdeck left ${taken.pluginId} alone in ${targetPlace} because it changed since Packdeck wrote it.`,
+      );
+      continue;
+    }
     if (!restored) continue;
     book.entries = book.entries.filter((item) => item !== entry);
     if (taken.agent === "codex") {
@@ -7485,10 +7513,17 @@ function rememberTomlTable(
 ): string {
   const present = tableExists(text, header);
   remember(state, file, `toml-present:${header}`, present ? "present" : "absent");
+  const next = upsertTable(text, header, assignments);
   for (const key of Object.keys(assignments)) {
-    remember(state, file, `toml-key:${header}/${key}`, present ? assignmentValue(text, header, key) : "absent");
+    remember(
+      state,
+      file,
+      `toml-key:${header}/${key}`,
+      present ? assignmentValue(text, header, key) : "absent",
+      assignmentValue(next, header, key),
+    );
   }
-  return upsertTable(text, header, assignments);
+  return next;
 }
 
 function rememberSkillsConfig(state: StateFile, file: string, text: string, skillPath: string, enabled: boolean): string {

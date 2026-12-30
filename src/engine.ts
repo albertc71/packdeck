@@ -869,9 +869,8 @@ export function openEngine(options: EngineOptions) {
       }
     }
     if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
-    const previousProfiles = structuredClone(profiles);
     profile.members.splice(index, 1);
-    const report = apply(options.home, options, { profiles, plugins: { base }, previousProfiles, ...(checkedHomes ? { checkedHomes } : {}) });
+    const report = apply(options.home, options, { profiles, plugins: { base }, ...(checkedHomes ? { checkedHomes } : {}) });
     saveProfiles(base, profiles);
     return { profile, report };
   };
@@ -2555,9 +2554,8 @@ export function openEngine(options: EngineOptions) {
     allProfilesOff(): ApplyReport {
       const { base } = publicationHome(options.home);
       const profiles = loadProfiles(base);
-      const previousProfiles = structuredClone(profiles);
       for (const profile of profiles) profile.on = false;
-      const report = apply(options.home, options, { profiles, plugins: { base }, previousProfiles, profileSwitch: true });
+      const report = apply(options.home, options, { profiles, plugins: { base }, profileSwitch: true });
       saveProfiles(base, profiles);
       return report;
     },
@@ -2573,7 +2571,6 @@ export function openEngine(options: EngineOptions) {
       const target = profiles.find((item) => item.name === name);
       if (!target) throw new PackdeckError(`no profile ${name}`);
       assertCanTurnOn(base, target);
-      const previousProfiles = structuredClone(profiles);
       const activated = !target.on;
       const deactivated: string[] = [];
       target.on = true;
@@ -2585,7 +2582,7 @@ export function openEngine(options: EngineOptions) {
           }
         }
       }
-      const report = apply(options.home, options, { profiles, plugins: { base }, previousProfiles, profileSwitch: true });
+      const report = apply(options.home, options, { profiles, plugins: { base }, profileSwitch: true });
       saveProfiles(base, profiles);
       return { profile: target.name, activated, deactivated, report };
     },
@@ -3454,7 +3451,7 @@ export function openEngine(options: EngineOptions) {
       saveSettings(base, { ...before, singleSkillSwitch: next });
       try {
         return leavingClosed(
-          () => apply(options.home, options, { plugins: { base }, previousSingleSkillSwitch: before.singleSkillSwitch === "on" }),
+          () => apply(options.home, options, { plugins: { base } }),
           named,
           (once) => `it saved the setting, changed nothing there and kept its record of what it wrote there. ${once}, your next profile switch brings it up to date.`,
         );

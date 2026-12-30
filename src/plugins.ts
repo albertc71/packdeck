@@ -334,7 +334,7 @@ export interface Library {
   offKnown: boolean;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
-  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
+  checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
   profileOutcome(homes: Homes, profiles: Profile[], packs: PackRecord[]): ProfileOutcome;
   profileClashes(profiles: Profile[], packs: PackRecord[]): Clash[];
   checkQuarantine(packId: string, only?: string[]): { destination: string; stamp: string; nestedIn?: string[] }[];
@@ -540,13 +540,13 @@ function inspectChangeSet(
     const checkedSource = own(prior?.packs, pack);
     return checkedSource ? leftOutAt(checkedSource) : undefined;
   };
-  const settings = (n: number, op: Operation, previousProfiles?: Profile[]) => {
+  const settings = (n: number, op: Operation) => {
     touchesSettings = true;
     try {
       const { homes, specs } = registry();
       const present = withPresentAgents(homes);
       const agents = specs.filter((spec) => spec.settings && !present.inactiveAgents?.includes(spec.id)).map((spec) => spec.id);
-      const { files, grokCopies } = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
+      const { files, grokCopies } = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()]);
       destinations.push({ n, agents, files: files.map(({ path: file }) => file), grokCopies });
       settingsHomes.set(op, present);
       written = { homes: present, profiles: structuredClone([...world.profiles.values()]), packs: [...world.packs.values()] };
@@ -603,10 +603,9 @@ function inspectChangeSet(
         const matched = op.skill === undefined ? packRecord.skills : packRecord.skills.filter((skill) => skill.name === op.skill);
         if (matched.length) checkedMembers[memberKey(op)] = matched.map(skillPaths);
       }
-      const previous = profile.on ? structuredClone([...world.profiles.values()]) : undefined;
       profile.members.splice(at, 1);
       if (op.skill === undefined) heldNames = heldNames.filter((entry) => entry.profile !== profile.name || entry.packId !== pack);
-      if (profile.on) settings(n, op, previous);
+      if (profile.on) settings(n, op);
       return step(`Remove ${what} from ${op.profile}`);
     }
     const id = op.id;
