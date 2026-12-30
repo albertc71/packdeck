@@ -17,7 +17,7 @@ import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, r
 import { modLeftOut, modsBesideParts } from "./mods.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, literal, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, packStorage, presentSkills, readProfiles, readSwitches, loadSwitches, pluginSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, skillRealFolder, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
@@ -306,6 +306,20 @@ export function publicationHome(configured: string, base = resolvedPlace(configu
   return { base, configured, current, check };
 }
 
+// Saved copies name the configured library. Discover their manifests and read their skills from the same pinned
+// tree, even when rollback starts after the link moved. Installed skills belong to their own roots instead.
+function publicationPacks(home: string, configured: string, packs = loadPacks(home)): PackRecord[] {
+  if (home === configured) return packs;
+  return packs.map((pack) => {
+    if (pack.manifestHome || packStorage(home, pack) !== "copy") return pack;
+    const from = packFilesRoot(configured, pack.id);
+    const to = packFilesRoot(home, pack.id);
+    return { ...pack, skills: pack.skills.map((skill) => ({
+      ...skill, directory: underResolved(from, to, skill.directory) ?? skill.directory,
+    })) };
+  });
+}
+
 export function apply(
   configured: string,
   rawOptions: ApplyOptions,
@@ -326,7 +340,8 @@ export function apply(
   const options: ApplyOptions = { ...rawOptions, homes: pending?.checkedHomes ?? withPresentAgents(rawOptions.homes) };
   const profiles = pending?.profiles ?? loadProfiles(home);
   const switches = pending?.switches ?? loadSwitches(home);
-  const packs = loadPacks(home);
+  const storedPacks = loadPacks(home);
+  const packs = publicationPacks(home, configured, storedPacks);
   const state = loadState(home);
   // Read before the switch is worked out, which reads the agents' folders too: one emptied meanwhile held something when it
   // began.
@@ -347,7 +362,7 @@ export function apply(
   const singleSkillSwitch = settings.singleSkillSwitch === "on";
   const grokDedupeMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
   // The plugins are written before the settings, and leave a skill out only for an agent that loads it itself once both are.
-  const nextSettings = settingsAfterSwitches(home, options, state, packs, switches, grokDedupeMode);
+  const nextSettings = settingsAfterSwitches(home, options, state, storedPacks, switches, grokDedupeMode);
   const reads = createSwitchReads();
   const dedupePlan = reads.plan(() => buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokDedupeMode, nextSettings));
   const grokOverrides = new Map<string, GrokPluginOverrides>();
@@ -419,7 +434,7 @@ export function apply(
       if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
         releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
       }
-      ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings), pending?.profileSwitch));
+      ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, storedPacks, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings), pending?.profileSwitch));
       assertCheckedAgents();
       rememberHomes(state, options.homes);
       saveState(home, state);
@@ -509,7 +524,7 @@ export function apply(
   }
   const kept = [...keptSkills.values()].map(({ agent, pluginId, names }) =>
     `${agent} still has ${new Intl.ListFormat("en").format([...names].sort())} from its own plugin ${pluginId}: Packdeck switches an installed plugin only as a whole`);
-  const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices, ...still, ...kept], commands: [] };
+  const report: ApplyReport = { clashes: clashes(home, profiles, switches, packs), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices, ...still, ...kept], commands: [] };
   const audit = (final = false) => report.effects.push(...(final
     ? stillActive(home, withPresentAgents(rawOptions.homes), loadApprovals(home), undefined, loadProfiles(home))
     : reads.check(() => stillActive(home, options.homes, approvals, inventory, profiles))));
@@ -4086,7 +4101,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
 export function writeProfilePlugins(configured: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[]; rehearse?: boolean }, homes?: Homes, writes?: PluginWrites, grokOverridesOut?: Map<string, GrokPluginOverrides>, writtenSlugs?: Set<string>): string[] {
   const destination = publicationHome(configured, route ? configured : writes?.base);
   const home = destination.base;
-  const packs = loadPacks(home);
+  const packs = publicationPacks(home, homes?.packdeck ?? configured);
   const { switches, error }: ReturnType<typeof readSwitches> = route ? { switches: loadSwitches(home) } : readSwitches(home);
   const profileList = route?.profiles ?? loadProfiles(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
@@ -4810,7 +4825,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     ...Object.keys(state.grokPlugins ?? {}).map((copy) => path.basename(copy)).filter(isPluginSlug),
     ...listedCaches.flatMap((item) => item.names ? [...item.names] : []),
   ]);
-  const packs = loadPacks(home);
+  const packs = publicationPacks(home, homes.packdeck);
   const { switches, error: switchesError } = readSwitches(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
   // An audit can skip an off profile that still cannot be listed after ambiguous names are left out.
@@ -5084,7 +5099,9 @@ export function profileOmissions(home: string, profile: Profile, present: Set<Ha
   return (record?.leftOut ?? []).flatMap(({ packId, name, directory, eligible, missing, reason }) => {
     const agents = eligible.filter((id) => !present.size || present.has(id));
     const without = agents.filter((id) => missing.includes(id));
-    return without.length ? [{ packId, name, directory, reason, missing: without, all: without.length === agents.length }] : [];
+    // The panel matches an omission to the directory in the saved pack, not the resolved path used to publish it.
+    const saved = underResolved(packFilesRoot(base, packId), packFilesRoot(home, packId), directory) ?? directory;
+    return without.length ? [{ packId, name, directory: saved, reason, missing: without, all: without.length === agents.length }] : [];
   });
 }
 
@@ -6941,7 +6958,10 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
   const journal = state.files[file] ?? { path: file, backup: null, created: false, entries: [] };
   if (!journal.backup) {
     const backup = path.join(home, "backups", `${path.basename(file)}.${createHash("sha256").update(file).digest("hex")}`);
-    if (!insideRoot(backup, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${backup}`);
+    // A switch pins its backup to the physical library, but its allowed roots can still name the configured link.
+    if (!insideRoot(backup, options.allowRoots) && !insideRoot(backup, options.allowRoots.map(placeKey))) {
+      throw new PackdeckError(`refusing to write outside Packdeck's homes: ${backup}`);
+    }
     ensurePluginDirectory(path.dirname(backup));
     if (!fs.existsSync(backup)) {
       if (pluginWriteActive()) atomicWrite(backup, original);

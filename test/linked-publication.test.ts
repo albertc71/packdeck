@@ -15,13 +15,15 @@ import {
   writeProfilePlugins,
 } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
-import { defaultHomes } from "../src/paths.ts";
+import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { COMMANDS_RECORD } from "../src/plugin-parts.ts";
 import { withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { loadProfiles, loadSettings } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const commandText = "---\ndescription: Draft release notes\n---\nSummarize changes since the last release.\n";
+const skillText = "---\nname: summarize\ndescription: Summarize a release\n---\nUse the original notes.\n";
+const skillFile = path.join("skills", "summarize", "SKILL.md");
 const homesToTry = ["plain", "linked home", "linked parent"] as const;
 
 function setup(t: TestContext, shape: typeof homesToTry[number]) {
@@ -44,7 +46,9 @@ function setup(t: TestContext, shape: typeof homesToTry[number]) {
   fs.mkdirSync(path.join(pack, ".claude-plugin"));
   fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), '{"name":"notes"}');
   fs.writeFileSync(path.join(pack, "commands", "draft-notes.md"), commandText);
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  fs.mkdirSync(path.dirname(path.join(pack, skillFile)), { recursive: true });
+  fs.writeFileSync(path.join(pack, skillFile), skillText);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
   const { id } = engine.add(pack);
   engine.createProfile("Notes");
   engine.addToProfile("Notes", id);
@@ -58,12 +62,13 @@ function setup(t: TestContext, shape: typeof homesToTry[number]) {
   const record = path.join(target, "generated", "published", "pd-notes.json");
   const command = path.join(folder, "commands", "draft-notes.md");
   assert.equal(fs.readFileSync(command, "utf8"), commandText, shape);
+  assert.equal(fs.readFileSync(path.join(folder, skillFile), "utf8"), skillText, shape);
   assert.ok(fs.lstatSync(record).isFile(), shape);
   return { root, homes, target, engine, folder, record, command, settings, original, packId: id };
 }
 
 for (const shape of homesToTry) test(`the publishing record under a ${shape} governs command reporting and Restore`, (t) => {
-  const { root, engine, folder, record, command, settings, original } = setup(t, shape);
+  const { root, engine, folder, record, command, settings, original, target, packId } = setup(t, shape);
   const library = () => engine.commands().find((item) => item.sourceKind === "library")!;
   const loadout = () => engine.loadout().agents.flatMap(({ harness, entries }) => entries
     .filter((entry) => entry.scope === "profile" && entry.kind === "command" && entry.activeOnSession)
@@ -102,6 +107,11 @@ for (const shape of homesToTry) test(`the publishing record under a ${shape} gov
   fs.renameSync(moved, recordDir);
   assert.deepEqual(settings.map((file) => fs.readFileSync(file, "utf8")), original);
 
+  const updated = `${commandText}\nUpdated.\n`;
+  fs.writeFileSync(path.join(target, "library", packId, "files", "commands", "draft-notes.md"), updated);
+  engine.restore();
+  assert.equal(fs.readFileSync(command, "utf8"), updated);
+  assert.equal(fs.readFileSync(path.join(folder, skillFile), "utf8"), skillText);
   engine.deleteProfile("Notes");
   const restored = engine.restore();
   assert.ok(restored.some((line) => /Packdeck removed .*pd-notes/.test(line)), restored.join("\n"));
@@ -112,6 +122,22 @@ for (const shape of homesToTry) test(`the publishing record under a ${shape} gov
   );
   assert.equal(fs.existsSync(folder), false);
   assert.equal(fs.existsSync(record), false);
+});
+
+test("a linked library outside the allowed roots cannot receive a settings backup", (t) => {
+  const root = scratchFolder(t, "packdeck-backup-");
+  const homes = defaultHomes(root);
+  const target = path.join(root, "outside");
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, homes.packdeck, "junction");
+  fs.mkdirSync(homes.claude);
+  const file = path.join(homes.claude, "settings.json");
+  fs.writeFileSync(file, "{}\n");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [homes.claude], registerWithCli: false });
+  engine.createProfile("Notes");
+  assert.throws(() => engine.on("Notes"), /refusing to write outside Packdeck's homes: .*backups/);
+  assert.deepEqual(fs.readdirSync(path.join(target, "backups")), []);
+  assert.equal(fs.readFileSync(file, "utf8"), "{}\n");
 });
 
 test("a publication reader refuses a different destination of the Packdeck home link", (t) => {
@@ -158,6 +184,7 @@ for (const action of ["rewrite", "switch", "approve on", "approve off", "change 
   const { homes, target, engine, packId, folder, record } = setup(t, "linked home");
   const server = path.join(folder, ".mcp.json");
   const other = setup(t, "plain");
+  fs.appendFileSync(path.join(other.target, "library", other.packId, "files", skillFile), "Other library.\n");
   if (action === "rewrite") fs.rmSync(other.record);
   const sentinel = path.join(other.folder, "commands", "sentinel.md");
   fs.writeFileSync(sentinel, "sentinel\n");
@@ -189,6 +216,7 @@ for (const action of ["rewrite", "switch", "approve on", "approve off", "change 
       switched = true;
       fs.unlinkSync(homes.packdeck);
       fs.symlinkSync(other.target, homes.packdeck, "junction");
+      if (granting) assert.deepEqual(activeCopies(target, homes, loadApprovals(target)).filter((item) => item.copy === folder), []);
     }
     return made;
   }) as typeof fs.mkdirSync);
@@ -203,6 +231,7 @@ for (const action of ["rewrite", "switch", "approve on", "approve off", "change 
   assert.equal(switched, true);
   assert.equal(fs.readFileSync(sentinel, "utf8"), "sentinel\n");
   assert.equal(writeDigest(other.target), before);
+  assert.equal(fs.readFileSync(path.join(folder, skillFile), "utf8"), skillText);
   assert.deepEqual(loadApprovals(target), []);
   assert.equal(fs.existsSync(server), false);
   assert.equal(loadSettings(target).singleSkillSwitch, "off");
@@ -285,6 +314,7 @@ test("profileOmissions and unreadable switches read the record under a linked Pa
   const omissions = profileOmissions(homes.packdeck, profile, new Set(["claude", "codex"]));
   assert.equal(omissions.length, 1);
   assert.equal(omissions[0].name, "broken");
+  assert.equal(omissions[0].directory, path.join(homes.packdeck, "library", id, "files", "skills", "broken"));
   assert.equal(omissions[0].reason, "front-matter");
 
   // With switches.json damaged, activeCopies consults withoutSwitches, which reads the recorded publication.
