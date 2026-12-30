@@ -31,6 +31,8 @@ const OMISSION_LABELS: Record<CurrentStateOmittedItem["reason"], string> = {
   "unreadable-skill": "Unreadable",
   "gone-skill": "Missing",
   "lost-pack": "Missing",
+  "unopened-folder": "Could not open",
+  "emptied-folder": "Empty folder",
 }
 
 export function defaultCaptureName(existing: string[]): string {
@@ -82,9 +84,10 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
     setError("")
     void run(async () => {
       try {
-        await request("packdeck.profile.capture.save", { name: trimmed, digest: preview.digest })
+        const result = await request("packdeck.profile.capture.save", { name: trimmed, digest: preview.digest })
         set({ view: "profiles", profileOpen: trimmed, selected: trimmed, target: trimmed, create: false })
         onClose()
+        return result
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
         throw err
@@ -160,7 +163,7 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
 
               <section className="flex flex-col gap-1.5 rounded-lg border bg-card p-3" data-testid="capture-omitted">
                 <div className="flex items-center justify-between gap-2">
-                  <Cap className="min-w-0">Kept local, not saved in this profile</Cap>
+                  <Cap className="min-w-0">Not saved in this profile</Cap>
                   <Badge variant={preview.omitted.length ? "warning" : "secondary"} className="shrink-0">
                     {preview.omitted.length ? count(preview.omitted.length, "item") : "None"}
                   </Badge>
