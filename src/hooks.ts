@@ -52,7 +52,7 @@ import { isOpenFolder } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, linkPlaces, packFilesRoot, resolveHarnessHomes, sameSpelling, skillLinkName } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, PARTS_RECORD, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, CODEX_EVENTS, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, packPreToolUseHasWrongCase, PARTS_RECORD, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, type QuarantineEntityInput, type SwitchStep } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
@@ -1899,6 +1899,7 @@ function pluginJson(file: string): Record<string, unknown> {
 
 function libraryHookIdentity(record: HookRecord, part: ExecPart, harness: HarnessId): CanonicalIdentity | null {
   if (harness === "antigravity" && (!part.event || !ANTIGRAVITY_EVENTS.has(part.event))) return null;
+  if ((harness === "claude" || harness === "grok") && packPreToolUseHasWrongCase(part)) return null;
   const matcher = harness === "antigravity" ? antigravityMatcher(record.matcher) : record.matcher;
   if (typeof matcher !== "string") return null;
   return comparedBy(record, part, null, harness === "antigravity" && !antigravityHookGrouped(part.event) ? "" : matcher);
@@ -2359,6 +2360,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
     if (isHookFile(hook)) return JSON.stringify([reading]);
     const part = parts.get(hook.id);
     if (part && eventsIn[reading]?.has(part.event ?? "") === false) return null;
+    if (part && (reading === "claude" || reading === "everywhere") && packPreToolUseHasWrongCase(part)) return null;
     const matcher = part && reading === "antigravity" ? antigravityMatcher(hook.matcher) : hook.matcher;
     if (typeof matcher !== "string") return null;
     return JSON.stringify([reading, normalizeHookEvent(hook.rawEvent ?? hook.event), part && reading === "antigravity" && !antigravityHookGrouped(part.event) ? "" : comparableMatcher(matcher)]);
