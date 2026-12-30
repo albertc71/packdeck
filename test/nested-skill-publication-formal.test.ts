@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { activeCopies, grokCustodyOf, OWNERSHIP_LIMITS, refreshUndoPlugins, savedPluginUnsafe } from "../src/apply.ts";
+import { activeCopies, GROK_EFFECT, grokCustodyOf, OWNERSHIP_LIMITS, refreshUndoPlugins, savedPluginUnsafe, writeProfilePlugins } from "../src/apply.ts";
 import { loadApprovals } from "../src/approvals.ts";
 import { pluginSkillHooks } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
@@ -487,9 +487,25 @@ test("Grok-only saved tree under grok-skills is caught by readPayload, activeCop
   const cleanSavedPlugin = path.join(cleanSavedRoot, "marketplace", "plugins", "pd-work");
   fs.cpSync(pluginDir, cleanSavedPlugin, { recursive: true });
   assert.equal(savedPluginUnsafe(homes.packdeck, cleanSavedRoot, "pd-work", cleanSavedPlugin), false);
+
+  // Full Undo projection: seed a legacy hook only under grok-skills/, snapshot it via plugins.apply, then undo and
+  // confirm Undo rebuilds the saved tree before projecting into Grok Build's plugins folder.
+  const grokDir = path.join(homes.grok, "plugins", "pd-work");
+  const grokProjectedNested = path.join(grokDir, ...grokNestedRel.split("/"));
+  seedLegacyPublishedFile(homes.packdeck, "pd-work", grokNestedRel, nestedSkillContent("hook").source);
+  seedLegacyGrokFile(homes.packdeck, grokDir, grokNestedRel, nestedSkillContent("hook").source, true);
+  engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
+  assert.equal(fs.existsSync(grokDir), false);
+  const fullUndo = engine.plugins.undo();
+  assert.ok(fullUndo.effects.some((line) => line.includes("Rebuilt Work's plugin")), fullUndo.effects.join("\n"));
+  assert.equal(fs.readFileSync(grokNestedPath, "utf8"), nestedSkillContent("hook").stripped);
+  assert.equal(fs.readFileSync(grokProjectedNested, "utf8"), nestedSkillContent("hook").stripped);
+  const grokManifest = JSON.parse(fs.readFileSync(path.join(grokDir, ".claude-plugin", "plugin.json"), "utf8")) as { skills: string[] };
+  assert.deepEqual(grokManifest.skills, ["./skills/", "./grok-skills/"]);
+  assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
 });
 
-test("parent-only approval withdrawal refreshes owned legacy Grok copies across deny, named-hook switch and package-runner off while leaving unowned copies alone", (t) => {
+test("parent-only approval withdrawal refreshes owned legacy Grok copies across deny, named-hook switch and package-runner off while leaving unaffected and unowned copies alone", (t) => {
   const { root, homes, engine } = setupHomes(t, "packdeck-nested-withdraw-");
   const bin = path.join(root, "bin");
   for (const name of ["node", "npx"]) writeExecutableStandIn(bin, name);
@@ -515,12 +531,26 @@ test("parent-only approval withdrawal refreshes owned legacy Grok copies across 
   writeFile(path.join(packSrc, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "runner-kit" }));
   writeFile(path.join(packSrc, "skills", "parent", "SKILL.md"), parentSkillContent());
   writeFile(path.join(packSrc, "skills", "parent", "child", "SKILL.md"), runnerHookSkill);
+  const otherSrc = path.join(root, "other-kit");
+  writeFile(path.join(otherSrc, "skills", "plain", "SKILL.md"), "---\nname: plain\ndescription: Ordinary helper skill.\n---\n\nPlain.\n");
+  writeFile(path.join(otherSrc, "skills", "plain", "notes.md"), "v1 notes\n");
+
   engine.setPackageRunners(true);
   const pack = engine.add(packSrc);
+  const otherPack = engine.add(otherSrc);
   engine.createProfile("Work");
   // Selecting parent alone leaves holdsParts() false when child's hook approval is withdrawn.
   engine.addToProfile("Work", pack.id, "parent");
   engine.on("Work");
+
+  engine.createProfile("Other");
+  engine.addToProfile("Other", otherPack.id, "plain");
+  engine.on("Other");
+  const otherLibNotes = path.join(packFilesRoot(homes.packdeck, otherPack.id), "skills", "plain", "notes.md");
+  const otherGrokNotes = path.join(homes.grok, "plugins", "pd-other", "skills", "plain", "notes.md");
+  assert.equal(fs.readFileSync(otherGrokNotes, "utf8"), "v1 notes\n");
+  // Pending ordinary edit on an unrelated active profile must not be published to Grok during withdrawal.
+  writeFile(otherLibNotes, "v2 unpublished edit\n");
 
   const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const grokDir = path.join(homes.grok, "plugins", "pd-work");
@@ -537,33 +567,173 @@ test("parent-only approval withdrawal refreshes owned legacy Grok copies across 
     assert.deepEqual(entries.filter((name) => name.includes(".packdeck-")), [], entries.join("\n"));
   };
 
+  // No-op withdrawal when no owned Grok copy has nested payload must not emit GROK_EFFECT or touch Other.
   const hook = findChildHook();
   engine.allowPart(hook.id!, hook.hash!);
+  const noopDeny = engine.denyPart(hook.id!);
+  assert.equal(noopDeny.effects.includes(GROK_EFFECT), false, noopDeny.effects.join("\n"));
+  assert.equal(fs.readFileSync(otherGrokNotes, "utf8"), "v1 notes\n");
+
+  engine.allowPart(hook.id!, hook.hash!);
   seedBothOwned();
-  engine.denyPart(hook.id!);
+  const denyRes = engine.denyPart(hook.id!);
   assert.equal(fs.readFileSync(marketChild, "utf8"), strippedRunnerSkill);
   assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
+  assert.equal(fs.readFileSync(otherGrokNotes, "utf8"), "v1 notes\n");
+  assert.equal(denyRes.effects.includes(GROK_EFFECT), true, denyRes.effects.join("\n"));
   assertNoAsideLeft();
   assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
 
   engine.allowPart(hook.id!, hook.hash!);
   seedBothOwned();
   const named = engine.hooks({ sourceKind: "library" }).find((item) => item.id === hook.id)!;
-  engine.switchNamedHooks([named.id], false);
+  const namedRes = engine.switchNamedHooks([named.id], false);
   assert.equal(fs.readFileSync(marketChild, "utf8"), strippedRunnerSkill);
   assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
+  assert.equal(fs.readFileSync(otherGrokNotes, "utf8"), "v1 notes\n");
+  assert.equal(namedRes.effects.includes(GROK_EFFECT), true, namedRes.effects.join("\n"));
   assertNoAsideLeft();
   assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
 
   engine.allowPart(hook.id!, hook.hash!);
   seedBothOwned();
-  engine.setPackageRunners(false);
+  const runnerRes = engine.setPackageRunners(false);
   assert.equal(fs.readFileSync(marketChild, "utf8"), strippedRunnerSkill);
   assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
+  assert.equal(fs.readFileSync(otherGrokNotes, "utf8"), "v1 notes\n");
+  assert.equal(runnerRes.effects.includes(GROK_EFFECT), true, runnerRes.effects.join("\n"));
   assertNoAsideLeft();
   assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), []);
 
+  // Missing Grok destination during the marketplace check must be refused rather than recreating the folder.
   engine.setPackageRunners(true);
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  const origOpendir = fs.opendirSync;
+  let sawGrokCheck = false;
+  let vanished = false;
+  fs.opendirSync = ((dir: fs.PathLike, ...args: unknown[]) => {
+    if (String(dir) === grokDir) sawGrokCheck = true;
+    if (sawGrokCheck && !vanished && String(dir) === pluginDir) {
+      vanished = true;
+      fs.rmSync(grokDir, { recursive: true, force: true });
+    }
+    return (origOpendir as (...args: unknown[]) => fs.Dir)(dir, ...args);
+  }) as typeof fs.opendirSync;
+  let vanishRes: { effects: string[] };
+  try {
+    vanishRes = engine.denyPart(hook.id!);
+  } finally {
+    fs.opendirSync = origOpendir;
+  }
+  assert.equal(vanished, true);
+  assert.equal(fs.existsSync(grokDir), false, "vanished Grok folder must not be recreated");
+  assert.equal(vanishRes.effects.includes(GROK_EFFECT), false, vanishRes.effects.join("\n"));
+  assert.ok(vanishRes.effects.some((line) => line.includes("no longer there")), vanishRes.effects.join("\n"));
+
+  // Redirected Grok plugins symlink during the marketplace check must be refused without creating a copy at the new target.
+  if (canLinkFiles(t, root)) {
+    const linkEnv = setupHomes(t, "packdeck-nested-grok-link-");
+    const pluginsA = path.join(linkEnv.homes.grok, "plugins-a");
+    const pluginsB = path.join(linkEnv.homes.grok, "plugins-b");
+    fs.mkdirSync(pluginsA, { recursive: true });
+    fs.mkdirSync(pluginsB, { recursive: true });
+    fs.symlinkSync(pluginsA, path.join(linkEnv.homes.grok, "plugins"));
+    linkEnv.engine.setPackageRunners(true);
+    const linkPack = linkEnv.engine.add(packSrc);
+    linkEnv.engine.createProfile("Work");
+    linkEnv.engine.addToProfile("Work", linkPack.id, "parent");
+    linkEnv.engine.on("Work");
+    const linkHook = (linkEnv.engine.parts() as { id?: string; hash?: string; kind: string }[]).find((part) => part.kind === "hook")!;
+    linkEnv.engine.allowPart(linkHook.id!, linkHook.hash!);
+    const linkMarket = path.join(linkEnv.homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+    const linkGrokA = path.join(pluginsA, "pd-work");
+    seedLegacyPublishedFile(linkEnv.homes.packdeck, "pd-work", "skills/parent/child/SKILL.md", runnerHookSkill);
+    seedLegacyGrokFile(linkEnv.homes.packdeck, linkGrokA, "skills/parent/child/SKILL.md", runnerHookSkill, true);
+    let sawLinkGrok = false;
+    let redirected = false;
+    const origOpendirLink = fs.opendirSync;
+    fs.opendirSync = ((dir: fs.PathLike, ...args: unknown[]) => {
+      if (String(dir) === linkGrokA) sawLinkGrok = true;
+      if (sawLinkGrok && !redirected && String(dir) === linkMarket) {
+        redirected = true;
+        fs.unlinkSync(path.join(linkEnv.homes.grok, "plugins"));
+        fs.symlinkSync(pluginsB, path.join(linkEnv.homes.grok, "plugins"));
+      }
+      return (origOpendirLink as (...args: unknown[]) => fs.Dir)(dir, ...args);
+    }) as typeof fs.opendirSync;
+    let redirectRes: { effects: string[] };
+    try {
+      redirectRes = linkEnv.engine.denyPart(linkHook.id!);
+    } finally {
+      fs.opendirSync = origOpendirLink;
+    }
+    assert.equal(redirected, true);
+    assert.equal(fs.existsSync(path.join(pluginsB, "pd-work")), false, "redirected plugins target must not receive a new copy");
+    assert.equal(redirectRes.effects.includes(GROK_EFFECT), false, redirectRes.effects.join("\n"));
+    assert.ok(redirectRes.effects.some((line) => line.includes("plugins folder moved")), redirectRes.effects.join("\n"));
+  }
+
+  // Failed stage-to-destination move must keep the earlier aside tracked and named without deleting it or restoring revoked content.
+  engine.on("Work");
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  const origRename = fs.renameSync;
+  let blockedStageMove = false;
+  let seenAside = "";
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    const src = String(from), dst = String(to);
+    if (src === grokDir && dst.endsWith(".old")) seenAside = dst;
+    if (!blockedStageMove && dst === grokDir && src.includes(".pd-work.packdeck-")) {
+      blockedStageMove = true;
+      throw Object.assign(new Error("simulated rename failure"), { code: "EIO" });
+    }
+    return origRename(from, to);
+  }) as typeof fs.renameSync;
+  let failedMoveRes: { effects: string[] };
+  try {
+    failedMoveRes = engine.denyPart(hook.id!);
+  } finally {
+    fs.renameSync = origRename;
+  }
+  assert.equal(blockedStageMove, true);
+  assert.ok(seenAside.endsWith(".old"));
+  assert.equal(fs.existsSync(grokDir), false, "revoked copy must not be restored to dest");
+  assert.equal(fs.existsSync(seenAside), true, "failed stage rename must not run settlement on the only earlier copy");
+  assert.ok(loadState(homes.packdeck).grokPlugins?.[seenAside], "aside custody must be saved in state.json");
+  assert.equal(failedMoveRes.effects.includes(GROK_EFFECT), false, failedMoveRes.effects.join("\n"));
+  assert.ok(failedMoveRes.effects.some((line) => line.includes(seenAside)), failedMoveRes.effects.join("\n"));
+  fs.rmSync(seenAside, { recursive: true, force: true });
+
+  // Failed saveState after a committed replacement must still settle the old aside and report the unsaved ownership record.
+  engine.on("Work");
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  const statePath = path.join(homes.packdeck, "state.json");
+  const origWriteFile = fs.writeFileSync;
+  let blockedStateSaves = 0;
+  fs.writeFileSync = ((file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (typeof file === "string" && path.dirname(file) === homes.packdeck && path.basename(file).startsWith(".state.json.")) {
+      blockedStateSaves += 1;
+      throw Object.assign(new Error("simulated state write failure"), { code: "EACCES" });
+    }
+    return (origWriteFile as (...args: unknown[]) => void)(file, ...args);
+  }) as typeof fs.writeFileSync;
+  let failedSaveRes: { effects: string[] };
+  try {
+    failedSaveRes = engine.denyPart(hook.id!);
+  } finally {
+    fs.writeFileSync = origWriteFile;
+  }
+  assert.ok(blockedStateSaves >= 2, `expected saveState failure before and after settlement, saw ${blockedStateSaves}`);
+  assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
+  assertNoAsideLeft();
+  assert.equal(failedSaveRes.effects.includes(GROK_EFFECT), true, failedSaveRes.effects.join("\n"));
+  assert.ok(failedSaveRes.effects.some((line) => line.includes("could not update its ownership record") && line.includes(grokDir)), failedSaveRes.effects.join("\n"));
+  assert.ok(fs.existsSync(statePath));
+
+  // Unowned Grok copy must stay untouched while still reported.
+  engine.on("Work");
   engine.allowPart(hook.id!, hook.hash!);
   seedLegacyPublishedFile(homes.packdeck, "pd-work", "skills/parent/child/SKILL.md", runnerHookSkill);
   const foreignCopy = path.join(homes.grok, "plugins", "pd-work-foreign");
@@ -577,6 +747,7 @@ test("parent-only approval withdrawal refreshes owned legacy Grok copies across 
   assert.equal(fs.readFileSync(marketChild, "utf8"), strippedRunnerSkill);
   assert.equal(fs.lstatSync(grokDir, { bigint: true }).ino, foreignInode);
   assert.equal(fs.readFileSync(grokChild, "utf8"), runnerHookSkill);
+  assert.equal(denied.effects.includes(GROK_EFFECT), false, denied.effects.join("\n"));
   assert.ok(denied.effects.some((line) => line.includes(grokChild)), denied.effects.join("\n"));
   assert.ok(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)).some((item) => item.where === grokChild));
 });
@@ -638,7 +809,46 @@ test("nested skill filtering shares filtered buffers by source, bounds aggregate
   const pluginDir = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "a", "SKILL.md"), "utf8"), strippedSized("a"));
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "b", "SKILL.md")), false);
-  assert.ok(overReport.effects.some((line) => line.includes("b/SKILL.md of the skill parent") && line.includes("holds more than Packdeck checks")), overReport.effects.join("\n"));
+  assert.ok(
+    overReport.effects.some((line) => line.includes("b/SKILL.md of the skill parent") && line.includes("remaining nested skill file check limit")),
+    overReport.effects.join("\n"),
+  );
+
+  // Kept maps retain SHA-256 digests rather than full Buffers for nested SKILL.md files across normal writes and Restore rehearsal.
+  SOURCE_LIMITS.bytes = savedBytes;
+  const keptWrite = new Map<string, Map<string, Buffer | string>>();
+  writeProfilePlugins(homes.packdeck, [], new Map(), keptWrite, undefined, homes);
+  assert.equal(Buffer.isBuffer(keptWrite.get("pd-work")?.get("skills/parent/SKILL.md")), true);
+  assert.equal(typeof keptWrite.get("pd-work")?.get("skills/parent/a/SKILL.md"), "string");
+  const allowRoute = (_slug: string, place?: string, seen?: { places?: Map<string, (fs.BigIntStats | "absent")[]> }) => {
+    if (place && seen?.places) {
+      const stat = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
+      seen.places.set(path.resolve(place), [stat ?? "absent"]);
+    }
+    return null;
+  };
+  const keptRestore = new Map<string, Map<string, Buffer | string>>();
+  const skippedRehearse: string[] = [];
+  writeProfilePlugins(homes.packdeck, [], new Map(), keptRestore, {
+    allows: allowRoute,
+    absent: () => false,
+    skipped: skippedRehearse,
+    rehearse: true,
+  }, homes);
+  assert.deepEqual(skippedRehearse, []);
+  assert.equal(Buffer.isBuffer(keptRestore.get("pd-work")?.get("skills/parent/SKILL.md")), true);
+  assert.equal(typeof keptRestore.get("pd-work")?.get("skills/parent/a/SKILL.md"), "string");
+  const keptRestoreReal = new Map<string, Map<string, Buffer | string>>();
+  const skippedReal: string[] = [];
+  writeProfilePlugins(homes.packdeck, [], new Map(), keptRestoreReal, {
+    allows: allowRoute,
+    absent: () => false,
+    skipped: skippedReal,
+    rehearse: false,
+  }, homes);
+  assert.deepEqual(skippedReal, []);
+  assert.equal(Buffer.isBuffer(keptRestoreReal.get("pd-work")?.get("skills/parent/SKILL.md")), true);
+  assert.equal(typeof keptRestoreReal.get("pd-work")?.get("skills/parent/a/SKILL.md"), "string");
 
   // One ~10 KB nested file shared across multiple ancestors and scoped roots is charged once and published everywhere.
   SOURCE_LIMITS.bytes = savedBytes;
@@ -675,6 +885,20 @@ test("nested skill filtering shares filtered buffers by source, bounds aggregate
   assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "a", "SKILL.md"), "utf8"), strippedSized("a"));
   assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "late-huge", "SKILL.md")), false);
   assert.ok(restored.some((line) => line.includes("Restore did not add") && line.includes("skills/parent/late-huge/SKILL.md")), restored.join("\n"));
+
+  // When a published nested file exceeds Restore's remaining nested budget, Restore removes it and names the remaining limit.
+  fs.rmSync(path.join(libParent, "late-huge"), { recursive: true, force: true });
+  writeFile(path.join(libParent, "b", "SKILL.md"), makeSizedNested("b"));
+  SOURCE_LIMITS.bytes = savedBytes;
+  engine.on("Work");
+  SOURCE_LIMITS.bytes = 16384;
+  const restoredOver = engine.restore();
+  assert.equal(fs.readFileSync(path.join(pluginDir, "skills", "parent", "a", "SKILL.md"), "utf8"), strippedSized("a"));
+  assert.equal(fs.existsSync(path.join(pluginDir, "skills", "parent", "b", "SKILL.md")), false);
+  assert.ok(
+    restoredOver.some((line) => line.includes("b/SKILL.md of the skill parent") && line.includes("remaining nested skill file check limit")),
+    restoredOver.join("\n"),
+  );
 });
 
 test("late-added, unreadable, symlinked nested skill files and switchPreviewed follow the same safety gates", (t) => {

@@ -1949,12 +1949,15 @@ function writable(profile: Profile, packs: PackRecord[], leaveOut?: LeaveOut): {
   return profile.on ? present : { ...present, profile: availableMembers(present.profile, present.packs, true) };
 }
 
-const PROFILE_TEXT_FILE = /^(?:(?:commands|agents|command-skills)\/|(?:(?:claude|codex|antigravity|grok)-)?skills\/.+\/SKILL\.md$)/i;
+const PROFILE_TEXT_FILE = /^(?:(?:commands|agents|command-skills)\/|(?:(?:claude|codex|antigravity|grok)-)?skills\/[^/]+\/SKILL\.md$)/;
 
 // Case-insensitive so case-variant skill.md files on case-insensitive volumes cannot bypass front-matter gating.
 function isSkillMdFile(relative: string): boolean {
   return path.posix.basename(relative.replaceAll("\\", "/")).toLowerCase() === "skill.md";
 }
+
+// Nested SKILL.md inside another skill's folder (depth >= 4 under a skills root).
+const NESTED_SKILL_PATH = /^(?:(?:claude|codex|antigravity|grok)-)?skills\/[^/]+\/.+\/skill\.md$/i;
 
 export type GrokPluginOverrides = {
   hooksJson?: Buffer | null;
@@ -2018,6 +2021,7 @@ function readNestedSkillFile(
 
 const NESTED_DECLARATIONS_NOTICE = "nested skill files do not carry hooks or tool servers";
 const NESTED_MALFORMED_REASON = "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see";
+const NESTED_OVER_BUDGET_REASON = "reading it would exceed this plugin's remaining nested skill file check limit";
 function unreadReason(failed: Map<string, unknown>, off = ""): string {
   const files = [...failed].map(([file, error]) => `${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`);
   return `${off}Packdeck could not read ${files.join(", ")}. The next skill or profile switch tries ${files.length === 1 ? "it" : "them"} again`;
@@ -2426,7 +2430,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           const read = readNestedSkillFile(source, nestedBudget, nestedCache);
           if (read.kind === "over-budget") {
             omittedNested.add(file);
-            leaveOut(`${file} of the skill ${skill.name}`, skill.packId, "it holds more than Packdeck checks");
+            leaveOut(`${file} of the skill ${skill.name}`, skill.packId, NESTED_OVER_BUDGET_REASON);
           } else if (read.kind === "unread") {
             omittedNested.add(file);
             failed.set(source, read.cause);
@@ -2454,9 +2458,6 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         const folder = `${root}/${skillLinkName(skill.name)}`;
         if (dry) {
           dry.set(`${folder}/SKILL.md`, text);
-          for (const [file, nested] of nestedFiles) {
-            dry.set(`${folder}/${file.split(path.sep).join("/")}`, nested.bytes);
-          }
           if (unread?.nestedSkills) {
             for (const file of deferredNested) {
               const rel = file.split(path.sep).join("/");
@@ -2473,8 +2474,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           continue;
         }
         kept?.set(`${folder}/SKILL.md`, text);
+        // Filtered nested SKILL.md files carry no kept references, so a digest suffices for source verification.
         for (const [file, nested] of nestedFiles) {
-          kept?.set(`${folder}/${file.split(path.sep).join("/")}`, nested.bytes);
+          kept?.set(`${folder}/${file.split(path.sep).join("/")}`, digest(nested.bytes));
         }
         for (const file of files) {
           if (omittedNested.has(file)) continue;
@@ -3145,7 +3147,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       }
       const read = readNestedSkillFile(entry.from, nestedBudget, nestedCache);
       if (read.kind === "over-budget") {
-        noteNestedOnce(entry, `${profile.name}: left out ${entry.file} of the skill ${entry.skill.name} from ${entry.skill.packId}; it holds more than Packdeck checks`);
+        noteNestedOnce(entry, `${profile.name}: left out ${entry.file} of the skill ${entry.skill.name} from ${entry.skill.packId}; ${NESTED_OVER_BUDGET_REASON}`);
         unread.places.push(file);
       } else if (read.kind === "unread") {
         const failed = unreadNested.get(entry.skill) ?? new Map<string, unknown>();
@@ -3277,7 +3279,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     if (!unchangedSince(observed, check)) throw new RouteChanged(name, "foreign");
     if (rehearse) {
       // The copies the agents hold are compared with what the plugin would hold, as after a Restore.
-      for (const [file, bytes] of target) kept?.set(file, bytes);
+      for (const [file, bytes] of target) kept?.set(file, nestedModes.has(file) ? digest(bytes) : bytes);
       return notices;
     }
     // One change of files: each removal, and each replacement written first under a fresh name beside its file. The fresh
@@ -4245,9 +4247,10 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
   return effects;
 }
 
-// Refreshes verified, Packdeck-owned Grok Build copies for active profiles after an approval withdrawal that did not
-// run apply() (for example, when an active profile selects only a parent skill). Leaves unowned, closed or absent
-// Grok copies alone, and copies only from a generated plugin written and verified in this pass.
+// Refreshes verified, Packdeck-owned Grok Build copies for active profiles that hold nested skill declarations or
+// unreadable nested front matter after an approval withdrawal that did not run apply(). Leaves unaffected, unowned,
+// closed, missing, or redirected Grok copies alone, settles only committed replacements, and names every leftover on
+// partial failure without restoring revoked content.
 export function refreshWithdrawnGrokCopies(
   home: string,
   options: ApplyOptions,
@@ -4261,42 +4264,77 @@ export function refreshWithdrawnGrokCopies(
   if ("refusal" in checked || isLeftOut(checked.folder)) return [];
   const profiles = loadProfiles(home);
   const check = plainUnder(home);
-  const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
   const effects: string[] = [];
-  try {
-    for (const profile of profiles) {
-      if (!profile.on) continue;
-      const slug = pluginSlug(profile.name);
-      if (!writtenSlugs.has(slug)) continue;
-      const dest = path.join(checked.folder, slug);
-      if (isLeftOut(dest)) continue;
-      const recorded = state.grokPlugins[copyKey(dest)];
-      if (!recorded || !pathExists(dest) || !isPlainGrokFolder(options, dest)) continue;
-      if (!sameCustody(antigravityCopy(dest), recorded)) continue;
-      const source = path.join(home, "generated", "marketplace", "plugins", slug);
-      if (!publishedAsWritten(home, slug, source, check)) continue;
-      const hash = wholeCopyHash(source);
-      if (hash === null || !publishedAsWritten(home, slug, source, check)) continue;
-      const refused = publishGrokPlugin(home, options, state, slug, changes, hash, grokOverrides.get(slug));
-      if (refused) effects.push(refused);
+  let anyChanged = false;
+  let stateSaved = true;
+  const trySaveState = (): unknown | null => {
+    try {
+      saveState(home, state);
+      stateSaved = true;
+      return null;
+    } catch (error) {
+      stateSaved = false;
+      return error;
     }
-  } catch (error) {
-    const extra = [...changes.stages, ...changes.notices];
-    if (extra.length > 0) throw new PackdeckError(`${errorMessage(error)}. ${extra.join(". ")}`);
-    throw error;
-  } finally {
-    if (changes.changed || changes.stages.length > 0) saveState(home, state);
-    for (const settle of changes.settle) {
-      try {
-        const left = settle();
-        if (left) changes.notices.push(left);
-      } catch (settleError) {
-        changes.notices.push(`Packdeck could not remove a ${GROK_NAME} plugin folder it set aside: ${errorMessage(settleError)}`);
+  };
+  for (const profile of profiles) {
+    if (!profile.on) continue;
+    const slug = pluginSlug(profile.name);
+    if (!writtenSlugs.has(slug)) continue;
+    const dest = path.join(checked.folder, slug);
+    if (isLeftOut(dest)) continue;
+    const recorded = state.grokPlugins?.[copyKey(dest)];
+    if (!recorded || !pathExists(dest) || !isPlainGrokFolder(options, dest)) continue;
+    if (!sameCustody(antigravityCopy(dest), recorded)) continue;
+    const copyPayload = readPayload(folderSource(dest));
+    if (![...copyPayload.declarations, ...copyPayload.unreadable].some(({ file }) => NESTED_SKILL_PATH.test(file))) continue;
+    const source = path.join(home, "generated", "marketplace", "plugins", slug);
+    if (!publishedAsWritten(home, slug, source, check)) continue;
+    const hash = wholeCopyHash(source);
+    if (hash === null || !publishedAsWritten(home, slug, source, check)) continue;
+    const perProfile: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
+    const beforeKeys = new Set(Object.keys(state.grokPlugins ?? {}));
+    let refused: string | null = null;
+    let failed: unknown = null;
+    try {
+      refused = publishGrokPlugin(
+        home, options, state, slug, perProfile, hash, grokOverrides.get(slug),
+        { dest, custody: recorded },
+      );
+    } catch (error) {
+      failed = error;
+    }
+    if (refused) {
+      effects.push(refused, ...perProfile.notices, ...perProfile.stages);
+      continue;
+    }
+    if (failed !== null) {
+      const saveErr = trySaveState();
+      const addedFolders = Object.keys(state.grokPlugins ?? {}).filter((key) => !beforeKeys.has(key));
+      effects.push(`Packdeck could not finish refreshing ${slug} for ${GROK_NAME}: ${errorMessage(failed)}`);
+      effects.push(...perProfile.stages, ...perProfile.notices);
+      if (saveErr !== null) {
+        const extra = addedFolders.length > 0 ? ` (${addedFolders.join(", ")})` : "";
+        effects.push(`Packdeck could not update its ${GROK_NAME} ownership record after the failed refresh of ${dest}${extra}: ${errorMessage(saveErr)}`);
       }
+      continue;
     }
-    if (changes.settle.length > 0) saveState(home, state);
+    if (!perProfile.changed) continue;
+    anyChanged = true;
+    const firstSaveErr = trySaveState();
+    for (const settle of perProfile.settle) {
+      const left = settle();
+      if (left) perProfile.notices.push(left);
+    }
+    const finalSaveErr = perProfile.settle.length > 0 || firstSaveErr !== null ? trySaveState() : null;
+    const saveErr = finalSaveErr ?? (stateSaved ? null : firstSaveErr);
+    if (saveErr !== null) {
+      effects.push(`Packdeck refreshed ${dest} for ${GROK_NAME}, but could not update its ownership record: ${errorMessage(saveErr)}`);
+    }
+    effects.push(...perProfile.notices, ...perProfile.stages);
   }
-  return [...effects, ...changes.notices, ...changes.stages];
+  if (anyChanged) effects.push(GROK_EFFECT);
+  return effects;
 }
 
 // Each copy of a generated plugin an agent may load that holds a hook or tool server beyond what Packdeck writes for
@@ -5617,7 +5655,7 @@ export function grokCopies(home: string, agents: Homes): (source: string, to: st
 
 // null when the plugin is published and owned; otherwise the reason Packdeck published nothing. Only a folder a record
 // made when Packdeck published it still matches is replaced: one a person put there, even with the same bytes, stays.
-function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile, slug: string, changes: GrokChanges, expectedHash?: string, overrides?: GrokPluginOverrides): string | null {
+function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile, slug: string, changes: GrokChanges, expectedHash?: string, overrides?: GrokPluginOverrides, replaceOnly?: { dest: string; custody: Custody }): string | null {
   const source = path.join(home, "generated", "marketplace", "plugins", slug);
   const grok: GrokProjection = { hash: createHash("sha256"), holds: [], ...(overrides ? { overrides } : {}) };
   const sourceHash = wholeCopyHash(source, grok);
@@ -5628,6 +5666,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
   if ("refusal" in checked) return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${checked.refusal}`;
   const folder = checked.folder;
   const dest = path.join(folder, slug);
+  if (replaceOnly && dest !== replaceOnly.dest) return `Packdeck did not refresh ${slug} for ${GROK_NAME}: ${GROK_NAME}'s plugins folder moved from ${replaceOnly.dest} to ${dest}`;
   const key = copyKey(dest);
   let before: Custody | null = null;
   let observed: { digest: string; node: string | null } = { digest: "-", node: null };
@@ -5640,10 +5679,14 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
       if (unopened) return leftUnopened(unopened, slug, "switch");
       return `${GROK_NAME} already has a plugin at ${dest} that Packdeck did not publish, so Packdeck left it and did not switch ${slug} for ${GROK_NAME}`;
     }
+    if (replaceOnly && !sameCustody(before, replaceOnly.custody)) return `Packdeck left ${dest} as it is: it changed while Packdeck checked it`;
     // Read only once custody is established, so an outside folder is never read through; the write inside a set replaces only this.
     observed = { digest: writeDigest(dest), node: writeNode(dest) };
     if (before!.hash === publishedHash || changes.only?.has(slug) === false) return null;
-  } else assertHeld(options, "grok", changes.held ?? [], key);
+  } else {
+    if (replaceOnly) return `Packdeck did not refresh ${slug} for ${GROK_NAME}: ${dest} is no longer there`;
+    assertHeld(options, "grok", changes.held ?? [], key);
+  }
   if (!isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`);
   if (!isFolder(options.homes.grok)) return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${options.homes.grok} is no longer a folder`;
   try {
@@ -5696,26 +5739,47 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
       recordGrok(state, key, previous ?? null);
       return null;
     });
+    let asideReplaced: Custody | null = null;
     if (inSet) {
       replacePluginPath(dest, stage, { expected: observed.digest, expectedNode: observed.node });
       placed = true;
     } else {
       recordGrok(state, stage, staged);
       if (before) {
-        const replaced = before;
+        asideReplaced = before;
         fs.renameSync(dest, aside);
         moved = true;
         recordGrok(state, key, null);
-        recordGrok(state, aside, replaced);
-        changes.settle.push(() => dropGrokAside(state, folder, aside, replaced));
+        recordGrok(state, aside, asideReplaced);
       }
-      fs.renameSync(stage, dest);
-      placed = true;
-      recordGrok(state, stage, null);
+      try {
+        fs.renameSync(stage, dest);
+        placed = true;
+        recordGrok(state, stage, null);
+      } catch (renameError) {
+        if (moved && !placed && replaceOnly) changes.notices.push(`Packdeck left the earlier copy at ${aside}`);
+        throw renameError;
+      }
+    }
+    recordGrok(state, key, staged);
+    if (!sameCustody(antigravityCopy(dest), staged)) {
+      if (replaceOnly) {
+        recordGrok(state, key, null);
+        if (asideReplaced) changes.notices.push(`Packdeck left the earlier copy at ${aside}`);
+      }
+      throw new PackdeckError(`the folder at ${dest} is not the copy of ${slug} Packdeck staged`);
     }
     changes.changed = true;
-    recordGrok(state, key, staged);
-    if (!sameCustody(antigravityCopy(dest), staged)) throw new PackdeckError(`the folder at ${dest} is not the copy of ${slug} Packdeck staged`);
+    if (asideReplaced) {
+      const settledAside = asideReplaced;
+      changes.settle.push(replaceOnly ? () => {
+        try {
+          return dropGrokAside(state, folder, aside, settledAside);
+        } catch (settleError) {
+          return `Packdeck could not remove the earlier ${GROK_NAME} plugin folder at ${aside}: ${errorMessage(settleError)}`;
+        }
+      } : () => dropGrokAside(state, folder, aside, settledAside));
+    }
     return null;
   } catch (error) {
     // The move took the stage from its name, but in a folder that closed since it would seem to be there still. The undo
