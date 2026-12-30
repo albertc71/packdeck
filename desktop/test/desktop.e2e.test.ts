@@ -1893,8 +1893,8 @@ journey("Third-party plugins shows a folderless Antigravity entry as Off without
   const panel = page.locator("#content");
   const missing = panel.locator('[data-native-plugin="antigravity:team-old"]');
   const present = panel.locator('[data-native-plugin="antigravity:team-live"]');
-  await missing.getByText("Off", { exact: true }).waitFor();
-  await present.getByText("On", { exact: true }).waitFor();
+  assert.equal(await missing.getByText(/^(On|Off|Unknown)$/).innerText(), "Off");
+  assert.equal(await present.getByText(/^(On|Off|Unknown)$/).innerText(), "On");
   await panel.getByText("1 on", { exact: true }).waitFor();
   await panel.getByText("1 off", { exact: true }).waitFor();
   assert.equal(await missing.getByRole("region", { name: "Warnings for team-old" }).innerText(), "Listed in config.json plugins without a folder in plugins/");

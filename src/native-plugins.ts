@@ -329,6 +329,7 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
     return probe.ok;
   }
 
+  const skippedPlugins = new Set<string>();
   // The first Grok entry after which a folder may be hidden or cut off.
   let unsureAfter: string | undefined;
   function directPlugins(folder: string, home: string, outside: string): Map<string, string> {
@@ -347,11 +348,13 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
         target = fs.realpathSync(plugin);
       } catch (error) {
         // A broken link cannot supply a plugin, unlike a directory we are not allowed to inspect.
-        if (agent === "grok" && (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP")) continue;
+        if (isGone(error) || (error as NodeJS.ErrnoException).code === "ELOOP") continue;
       }
       if (!target || !boundary || !insideRoot(target, [boundary])) {
+        skippedPlugins.add(entry.name);
         if (agent === "grok") unsureAfter ??= entry.name;
-        scan.warnings.push(`${label}: skipped plugin symlink outside plugins/: ${entry.name}`);
+        const reason = agent === "antigravity" && (!target || !boundary) ? "could not resolve plugin folder" : "skipped plugin symlink outside plugins/";
+        scan.warnings.push(`${label}: ${reason}: ${entry.name}`);
         continue;
       }
       if (agent === "grok" && entry.isSymbolicLink() && safeLstat(target)?.isDirectory() === false) continue;
@@ -361,7 +364,7 @@ function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDi
     return found;
   }
 
-  return { hasChild, inside, directPlugins, record, blocked, get unsureAfter() { return unsureAfter; } };
+  return { hasChild, inside, directPlugins, record, blocked, skippedPlugins, get unsureAfter() { return unsureAfter; } };
 }
 
 function createUnopenedTracker(installPath: string, realRoot: string) {
@@ -2096,7 +2099,7 @@ function scanAntigravityPlugins(
   const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(geminiHome, "plugins");
   const folderMap = folders.directPlugins(pluginsDir, geminiHome, "skipped plugins symlink outside Gemini config home");
-  const installationUnknown = folders.blocked.has(pluginsDir);
+  const pluginsDirUnchecked = folders.blocked.has(pluginsDir);
 
   const allIds = new Set<string>([...Object.keys(configPlugins), ...folderMap.keys()]);
   const loadOrder = [...allIds].map((pluginId) => ({ pluginId, key: antigravityLoadKey(pluginId) })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
@@ -2104,6 +2107,7 @@ function scanAntigravityPlugins(
   for (const { pluginId } of loadOrder) {
     const warnings: string[] = [];
     const folder = folderMap.get(pluginId) ?? null;
+    const installationUnknown = pluginsDirUnchecked || folders.skippedPlugins.has(pluginId);
     const entry = Object.hasOwn(configPlugins, pluginId) ? configPlugins[pluginId] : undefined;
     const entryIgnored = entry !== undefined && refused.length > 0;
     const enabled = !entryIgnored && isRecord(entry) ? entry.enabled : undefined;
@@ -2123,7 +2127,7 @@ function scanAntigravityPlugins(
     if (refused.includes(pluginId)) warnings.push("Invalid value in config.json plugins. Antigravity ignores every entry there until it is corrected");
 
     let stateKind: NativePluginState = "unknown";
-    let stateDetail = "Present in Antigravity plugins folder";
+    let stateDetail: string;
     const fault = manifest && manifestStatus === "checked" ? antigravityManifestFault(manifest) : null;
     if (manifestStatus === "checked" && !manifest) {
       stateKind = "off";
@@ -2133,16 +2137,20 @@ function scanAntigravityPlugins(
       stateDetail = `Antigravity rejects this plugin manifest${fault ? ` (${fault})` : ""}`;
     } else if (configUnread) {
       stateDetail = configJson ? "Could not read config.json plugins" : "Could not read config.json";
-    } else if (!folder && (enabled === true || entryIgnored)) {
-      stateKind = installationUnknown ? "unknown" : "off";
-      stateDetail = installationUnknown ? (entryIgnored ? ignored : "Could not check plugins folder") : "No matching folder in plugins/";
-    } else if (enabled === true) {
-      stateKind = "on";
-      stateDetail = "Enabled in config.json plugins";
     } else if (enabled === false) {
       stateKind = "off";
       stateDetail = "Disabled in config.json plugins";
-    } else if (folder) {
+    } else if (!folder) {
+      if (installationUnknown) {
+        stateDetail = entryIgnored ? ignored : pluginsDirUnchecked ? "Could not check plugins folder" : "Could not check this plugin folder";
+      } else {
+        stateKind = "off";
+        stateDetail = "No matching folder in plugins/";
+      }
+    } else if (enabled === true) {
+      stateKind = "on";
+      stateDetail = "Enabled in config.json plugins";
+    } else {
       stateKind = "on";
       stateDetail = entryIgnored ? `On by default. ${ignored}` : "Present in plugins folder (no explicit disable in config.json)";
     }
