@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
-import { loadStashedHooks, restoreAllStashedHooks } from "../src/hooks.ts";
+import { loadStashedHooks, restoreAllStashedHooks, saveStashedHooks } from "../src/hooks.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadSwitchReceipts } from "../src/store.ts";
@@ -644,6 +644,125 @@ test("batch execution re-checks readers per item, preserves relative link on che
   assert.equal(enableDone.needsConfirmation, undefined);
   assert.equal(fs.existsSync(at(".config/opencode/plugins/a.ts")), true);
   assert.equal(fs.existsSync(at(".config/opencode/plugins/b.ts")), true);
+});
+
+for (const enabled of [false, true]) {
+  test(`rollback ownership: two OpenCode settings switches before a Pi fallback (enable=${enabled})`, (t) => {
+    if (!canLinkFiles(t, scratchFolder(t, "packdeck-undo-probe-"))) return;
+    const settings = ".config/opencode/opencode.json";
+    const { at, app, listHooks, seen, receiptCount, packdeckHome } = setup(t, {
+      files: {
+        [settings]: bash("one", "two"),
+        ".config/opencode/plugins/a.ts": plugin,
+        ".config/opencode/plugins/b.ts": plugin,
+      },
+      links: {
+        ".pi/agent/extensions/bundle/index.ts": ".config/opencode/plugins/a.ts",
+        ".pi/agent/extensions/bundle/index.js": ".config/opencode/plugins/b.ts",
+        ".copilot/hooks/extra.js": ".config/opencode/plugins/b.ts",
+      },
+      readers: {},
+    });
+    const hooks = listHooks();
+    const inline = ["two", "one"].map((name) => hooks.find((h) => h.command === `echo ${name}`)!.id);
+    const pair = ["a", "b"].map((name) => hooks.find((h) => h.sourceFile === at(`.config/opencode/plugins/${name}.ts`))!.id);
+    const toggle = app["packdeck.hooks.toggleMany"];
+    if (enabled) {
+      assert.equal(toggle({ items: [...inline, ...pair].map((id) => ({ id, enabled: false })) }).changed, true);
+      inline.reverse();
+    }
+    const items = [...inline, ...pair].map((id) => ({ id, harness: "opencode" as const, enabled }));
+    const stash = path.join(packdeckHome, "disabled-hooks.json");
+    const saved = () => fs.existsSync(stash) ? fs.readFileSync(stash, "utf8") : null;
+    const snapshot = () => ({ settings: fs.readFileSync(at(settings), "utf8"), stash: saved(), files: seen(), receipts: receiptCount() });
+    const before = snapshot();
+    const first = toggle({ items, singleAgent: true });
+    assert.deepEqual(first.needsConfirmation?.map(({ id }) => id), pair);
+    const retry = toggle({
+      items: items.map((item) => ({ ...item, confirmedReaders: first.needsConfirmation?.find(({ id }) => id === item.id)?.readers })),
+      singleAgent: true,
+    });
+    assert.equal(retry.changed, false);
+    const b = retry.needsConfirmation?.find(({ id }) => id === pair[1]);
+    assert.deepEqual(sorted(b?.readers ?? []), enabled ? ["copilot", "opencode"] : ["copilot", "opencode", "pi"]);
+    assert.deepEqual(snapshot(), before);
+  });
+
+  for (const caller of ["app", "named"]) {
+    test(`rollback ownership: ${caller} preserves a conflicting saved record (enable=${enabled})`, (t) => {
+      if (caller === "app" && !canLinkFiles(t, scratchFolder(t, "packdeck-undo-probe-"))) return;
+      let inject = false;
+      let published = "";
+      const { at, app, service, listHooks, packdeckHome } = setup(t, {
+        files: { ".grok/config.toml": '[[hooks.pre_tool_use]]\nmatcher = "Bash"\ncommand = "echo later"\n' },
+        readers: {},
+        beforeWrite(file, pathAt) {
+          if (!inject || file !== pathAt(".grok/config.toml")) return;
+          inject = false;
+          published = fs.readFileSync(pathAt(".claude/settings.json"), "utf8");
+          const current = loadStashedHooks(packdeckHome);
+          const own = current.find(({ id }) => id === guard.id);
+          assert.equal(Boolean(own), !enabled);
+          conflict = { ...(own ?? original!), matcher: "a different matcher" };
+          saveStashedHooks(packdeckHome, [...current.filter(({ id }) => id !== guard.id), conflict]);
+          if (caller === "app") fs.symlinkSync(pathAt(".grok/hooks/tidy.sh"), pathAt(".copilot/hooks/borrowed.sh"), "file");
+          else throw new Error("stop the named switch");
+        },
+      });
+      const hooks = listHooks();
+      const guard = hooks.find((h) => h.command === "echo guard")!;
+      const later = hooks.find((h) => h.command === "echo later")!;
+      const tidy = hooks.find((h) => h.sourceFile === at(".grok/hooks/tidy.sh"))!;
+      const targets = [guard, later, tidy].map(({ id }) => ({ id, harness: "grok" as const, enabled }));
+      if (enabled) app["packdeck.hooks.toggleMany"]({ items: targets.map((item) => ({ ...item, enabled: false })) });
+      const original = loadStashedHooks(packdeckHome).find(({ id }) => id === guard.id);
+      let conflict: typeof original;
+      inject = true;
+      let failure: unknown;
+      try {
+        if (caller === "app") {
+          app["packdeck.hooks.toggleMany"]({
+            items: [{ ...targets[0], confirmedReaders: ["claude", "grok"] }, ...targets.slice(1)], singleAgent: true,
+          });
+        } else service.switchNamedHooks([guard.id, later.id], enabled);
+      } catch (error) {
+        failure = error;
+      }
+      assert.ok(conflict);
+      assert.deepEqual(loadStashedHooks(packdeckHome).filter(({ id }) => id === guard.id), [conflict]);
+      assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), published);
+      assert.ok(failure instanceof Error);
+      assert.match(failure.message, /disabled-hooks\.json/);
+      assert.ok(failure.message.includes(guard.id) || failure.message.includes(guard.name));
+    });
+  }
+}
+
+test("rollback ownership: an outside replacement with identical bytes is not a sibling publication", (t) => {
+  if (!canLinkFiles(t, scratchFolder(t, "packdeck-undo-probe-"))) return;
+  let replacement = "";
+  const { at, app, listHooks, packdeckHome } = setup(t, {
+    readers: {},
+    beforeWrite(file, pathAt) {
+      if (file !== pathAt(".claude/settings.local.json")) return;
+      const settings = pathAt(".claude/settings.json");
+      replacement = fs.readFileSync(settings, "utf8");
+      fs.writeFileSync(`${settings}.new`, replacement);
+      fs.renameSync(`${settings}.new`, settings);
+      fs.symlinkSync(pathAt(".grok/hooks/tidy.sh"), pathAt(".copilot/hooks/borrowed.sh"), "file");
+    },
+  });
+  const hooks = listHooks();
+  const confirmedReaders: HarnessId[] = ["claude", "grok"];
+  const items = ["echo log", "echo guard", "echo local"].map((command) => ({
+    id: hooks.find((h) => h.command === command)!.id, enabled: false, harness: "grok" as const, confirmedReaders,
+  }));
+  const tidy = hooks.find((h) => h.sourceFile === at(".grok/hooks/tidy.sh"))!;
+  assert.throws(() => app["packdeck.hooks.toggleMany"]({
+    items: [...items, { id: tidy.id, enabled: false, harness: "grok" }], singleAgent: true,
+  }), /settings\.json was replaced/);
+  assert.equal(fs.readFileSync(at(".claude/settings.json"), "utf8"), replacement);
+  assert.deepEqual(loadStashedHooks(packdeckHome).map(({ id }) => id), items.slice(0, 2).map(({ id }) => id));
 });
 
 test("batch mid-flight undo reverses stash switches cleanly and refuses to re-stash a re-enabled Grok disabled-hooks entry", (t) => {

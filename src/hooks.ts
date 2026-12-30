@@ -1229,12 +1229,16 @@ function captureLiveCoveringLinesForMissing(
   return covered;
 }
 
+type RestoredFiles = Map<string, { previous: string; current: string }>;
+type HookUndo = (restored?: RestoredFiles) => void;
+
 // Writes the file and the records of its stashed hooks using one checked transition forward and backward. When
 // removing hooks from settings, the up-to-date stash record (including any newly covering disabled-hooks lines) is
 // secured before touching settings and confirmed intact alongside settings and Grok state at publication; failed
 // undo and compensation reconcile live occurrences so missing commands stay recoverable without duplicating live ones.
-function writeStashSwitch(home: string, { sourceFile, place, text, entries, enabled, grokGuard, steps }: StashSwitch, allowRoots: string[], beforeWrite?: (file: string) => void): () => void {
+function writeStashSwitch(home: string, { sourceFile, place, text, entries, enabled, grokGuard, steps }: StashSwitch, allowRoots: string[], beforeWrite?: (file: string) => void): HookUndo {
   const createdDirs: Array<{ path: string; identity: string | null }> = [];
+  let previousIdentity: string | null = null;
   let publishedFile: { path: string; identity: string | null; created: boolean } | null = null;
   const format = entries[0]?.format;
   const file = path.join(home, STASH_FILE);
@@ -1269,9 +1273,9 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     const filtered = onlyIds ? sourceList.filter((item) => onlyIds.has(item.id)) : sourceList;
     return mergeCovered(filtered, covered);
   };
-  const assertRecoveryBackupIntact = (expected: readonly StashedHookEntry[]) => {
-    const live = readStashedHooksStrict(home);
-    const byId = new Map(live.map((item) => [item.id, item]));
+  const assertRecoveryBackupIntact = (expected: readonly StashedHookEntry[], live = readStashedHooksStrict(home)) => {
+    const byId = new Map<string, StashedHookEntry | null>();
+    for (const item of live) byId.set(item.id, byId.has(item.id) ? null : item);
     for (const want of expected) {
       const got = byId.get(want.id);
       if (!got || canonicalJsonValue(got) !== canonicalJsonValue(want)) {
@@ -1288,8 +1292,13 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
   };
   // Update only this step's own stash entries against the live strict stash read so a refused sibling undo or
   // transient read failure never overwrites unrelated backups, preserving original relative entry order on undo.
-  const addOwnEntries = (covered?: ReadonlyMap<string, string[]>, onlyIds?: ReadonlySet<string>) => {
-    const base = readStashedHooksStrict(home).filter((item) => !entryIds.has(item.id));
+  const addOwnEntries = (covered: ReadonlyMap<string, string[]>, alreadyInStash: boolean, onlyIds?: ReadonlySet<string>) => {
+    const live = readStashedHooksStrict(home);
+    // Undoing an enable can reclaim only the slots it emptied. Compensation after a failed drop still owns its backup.
+    if (enabled && !alreadyInStash && (ownOriginal.length !== entries.length || live.some(({ id }) => entryIds.has(id)))) {
+      throw new PackdeckError(`${file} changed while Packdeck was switching hooks; cannot safely undo ${path.basename(place)}`);
+    }
+    const base = live.filter((item) => !entryIds.has(item.id));
     const toInsert = expectedRecoveryEntries(covered, onlyIds);
     if (!enabled) {
       const raised = new Map<string, number>();
@@ -1329,8 +1338,9 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
     }
     save(next);
   };
-  const dropOwnEntries = () => {
+  const dropOwnEntries = (expected?: readonly StashedHookEntry[]) => {
     const live = readStashedHooksStrict(home);
+    if (expected) assertRecoveryBackupIntact(expected, live);
     if (!live.some((item) => entryIds.has(item.id))) return;
     save(live.filter((item) => !entryIds.has(item.id)));
   };
@@ -1514,7 +1524,10 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       let publishedStat: fs.BigIntStats | undefined;
       atomicWriteSettings(place, toText, {
         confirm: checkUnchanged,
-        onPublishedStat: (stat) => { publishedStat = stat; },
+        onPublishedStat: (stat, prior) => {
+          publishedStat = stat;
+          if (!isRollback && prior) previousIdentity = createdEntryIdentity(prior, "file");
+        },
       });
       publishedFile = {
         path: place,
@@ -1529,6 +1542,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       throw error;
     }
   };
+
   const baselineStashEntries = () => expectedRecoveryEntries(undefined);
 
   const reconcileStashAfterFailedRemoval = (
@@ -1554,7 +1568,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       if (missingIds.size === 0) {
         if (stashWritten) dropOwnEntries();
       } else if (!stashWritten || missingIds.size < entryIds.size || needsProtUpdate) {
-        addOwnEntries(mergedCovered, missingIds);
+        addOwnEntries(mergedCovered, stashWritten, missingIds);
         if (error instanceof Error) error.message += "; kept stashed record";
       } else if (error instanceof Error) {
         error.message += "; kept stashed record";
@@ -1586,7 +1600,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
           publishedFile = null;
           if (alreadyInStash) assertRecoveryBackupIntact(baselineStashEntries());
           const liveCovered = captureLiveCoveringLinesForMissing(format, grokGuard, sourceFile, place, steps, enabled, entryIds);
-          if (!alreadyInStash || hasNewCovered(existingSavedMap, liveCovered)) addOwnEntries(liveCovered);
+          if (!alreadyInStash || hasNewCovered(existingSavedMap, liveCovered)) addOwnEntries(liveCovered, alreadyInStash);
           return;
         }
       }
@@ -1609,7 +1623,7 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
       const expectedBackup = expectedRecoveryEntries(covered);
       if (alreadyInStash) assertRecoveryBackupIntact(baselineStashEntries());
       const needsStashWrite = !alreadyInStash || hasNewCovered(existingSavedMap, covered);
-      if (needsStashWrite) addOwnEntries(covered);
+      if (needsStashWrite) addOwnEntries(covered, alreadyInStash);
       assertRecoveryBackupIntact(expectedBackup);
       let backupConflict = false;
       try {
@@ -1636,9 +1650,10 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
 
     if (isRollback) assertSourceUnchanged(fromText, true);
     const { guard } = prepareGuard(direction);
-    commitSettingsWrite(fromText, toText, guard, isRollback);
+    const expectedBackup = direction === "inverse" ? entries : undefined;
+    commitSettingsWrite(fromText, toText, guard, isRollback, expectedBackup);
     try {
-      dropOwnEntries();
+      dropOwnEntries(expectedBackup);
     } catch (error) {
       const rollbackDirection: "inverse" | "reapply" = direction === "forward" ? "inverse" : "reapply";
       let rollbackFailed = false;
@@ -1662,10 +1677,17 @@ function writeStashSwitch(home: string, { sourceFile, place, text, entries, enab
 
   beforeWrite?.(place);
   transition(!enabled, text[0], text[1], "forward", false);
-  return () => {
+  return (restored) => {
+    // An atomic undo publishes a new file even when it restores the exact bytes. Follow only a successful
+    // sibling's replacement of this step's own publication, never a fresh stat of a possibly replaced path.
+    const sibling = restored?.get(place);
+    if (sibling && publishedFile?.identity === sibling.previous) publishedFile.identity = sibling.current;
     transition(enabled, text[1], text[0], "inverse", false);
     const problems = cleanupCreatedDirs();
     if (problems.length > 0) throw new PackdeckError(problems.join("; "));
+    if (previousIdentity && publishedFile?.identity) {
+      restored?.set(place, { previous: previousIdentity, current: publishedFile.identity });
+    }
   };
 }
 
@@ -3190,7 +3212,7 @@ function stashInlineHookWithUndo(
   allowRoots: string[],
   beforeWrite?: (file: string) => void,
   homes?: Homes,
-): { entry: StashedHookEntry; undo: () => void } {
+): { entry: StashedHookEntry; undo: HookUndo } {
   const place = settingsPlace(hook.sourceFile, allowRoots);
   if (!fs.existsSync(place)) {
     throw new PackdeckError(`${hook.sourceFile} no longer exists; rescan hooks and try again`);
@@ -3239,7 +3261,7 @@ function unstashInlineHookWithUndo(
   beforeWrite?: (file: string) => void,
   homes?: Homes,
   run?: RestoreRun,
-): { entry: StashedHookEntry; undo: () => void } {
+): { entry: StashedHookEntry; undo: HookUndo } {
   const allStashed = readStashedHooksStrict(home);
   const entry = allStashed.find((item) => item.id === id);
   if (!entry) throw new PackdeckError(`no stashed hook found for ${id}`);
@@ -5299,7 +5321,7 @@ function switchHook(
   // "named" refuses a shared single-agent switch for the CLI; askShared returns needsConfirmation for the app until
   // every current reader is confirmed. The app's main switch omits mode and switches for all reading agents directly.
   mode?: HookSwitchMode,
-  step?: { onUndo?: (undo: () => void) => void; onShared?: (shared: HookSharedReaders) => void },
+  step?: { onUndo?: (undo: HookUndo) => void; onShared?: (shared: HookSharedReaders) => void },
 ): HookToggleResult {
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
@@ -5503,7 +5525,7 @@ export function toggleHooksMany(
     }
   }
   const done: HookToggleResult[] = [];
-  const switched: Array<{ result: HookToggleResult; undo?: () => void }> = [];
+  const switched: Array<{ result: HookToggleResult; undo?: HookUndo }> = [];
   const observed: HookSharedReaders[] = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];
@@ -5515,7 +5537,7 @@ export function toggleHooksMany(
       const itemMode = mode?.askShared && item.harness !== undefined
         ? { askShared: true as const, ...(item.confirmedReaders !== undefined ? { confirmedReaders: item.confirmedReaders } : {}) }
         : undefined;
-      let stepUndo: (() => void) | undefined;
+      let stepUndo: HookUndo | undefined;
       let stepShared: HookSharedReaders | undefined;
       const res = switchHook(
         home,
@@ -5538,6 +5560,7 @@ export function toggleHooksMany(
         // closures so hand edits stay intact.
         const stuck: string[] = [];
         const remaining: HookToggleResult[] = [];
+        const restoredFiles: RestoredFiles = new Map();
         for (const prev of [...switched].reverse()) {
           if (!prev.result.changed) continue;
           if (!prev.undo) {
@@ -5546,7 +5569,7 @@ export function toggleHooksMany(
             continue;
           }
           try {
-            prev.undo();
+            prev.undo(restoredFiles);
           } catch (failure) {
             const why = failure instanceof Error ? failure.message : String(failure);
             stuck.push(`${prev.result.hook.name} (${why})`);
