@@ -79,24 +79,22 @@ type LeftoverRowGroup =
   | { kind: "single"; item: RestoreLeftoverFolder }
   | { kind: "cache-group"; parent: string; items: RestoreLeftoverFolder[] }
 
-// Groups two or more removable copies under the same clean Claude Code cache folder so the shared prefix prints once
-// while every distinct copy folder name stays visible once.
+// Even one copy needs the cache path: the version folder is not the target of the shared action.
 function groupLeftovers(folders: readonly RestoreLeftoverFolder[]): LeftoverRowGroup[] {
   const byParent = new Map<string, RestoreLeftoverFolder[]>()
-  for (const item of folders) {
-    if (item.parent && item.relative) byParent.set(item.parent, [...(byParent.get(item.parent) ?? []), item])
-  }
-  const emittedParents = new Set<string>()
   const groups: LeftoverRowGroup[] = []
   for (const item of folders) {
-    const siblings = item.parent && item.relative ? byParent.get(item.parent) : undefined
-    if (siblings && siblings.length > 1) {
-      if (emittedParents.has(item.parent!)) continue
-      emittedParents.add(item.parent!)
-      groups.push({ kind: "cache-group", parent: item.parent!, items: siblings })
-    } else {
+    if (!item.parent || !item.relative) {
       groups.push({ kind: "single", item })
+      continue
     }
+    let items = byParent.get(item.parent)
+    if (!items) {
+      items = []
+      byParent.set(item.parent, items)
+      groups.push({ kind: "cache-group", parent: item.parent, items })
+    }
+    items.push(item)
   }
   return groups
 }
@@ -104,6 +102,7 @@ function groupLeftovers(folders: readonly RestoreLeftoverFolder[]): LeftoverRowG
 function RestoreLeftoversAlert({ message, detail, variant }: { message?: string; detail: RestoreLeftoverDetail; variant: "destructive" | "warning" }) {
   useRefusalShown(message)
   const grouped = groupLeftovers(detail.folders)
+  const superseded = new Set(detail.superseded)
   const detailsKey = `${detail.headline}\n${detail.details.length}\n${message ?? ""}`
   return (
     <Alert variant={variant} data-testid="restore-leftovers" className="mt-3.5">
@@ -120,10 +119,8 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
                   </li>
                 )
               }
-              const sameSummary = entry.items.every((item) => item.summary === entry.items[0].summary)
-              const sharedLead = sameSummary
-                ? entry.items[0].summary.replace("this old plugin copy", `${entry.items.length} old plugin copies`).replace("remove this folder", "remove these folders")
-                : `Claude Code kept ${entry.items.length} old plugin copies here; you can remove these folders or delete the cache folder.`
+              const count = entry.items.length
+              const sharedLead = `Claude Code kept ${count === 1 ? "an old plugin copy" : `${count} old plugin copies`}. You can delete this cache folder:`
               return (
                 <li key={entry.parent} data-leftover-cache={entry.parent}>
                   <span>{sharedLead}</span>
@@ -132,7 +129,6 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
                     {entry.items.map((item) => (
                       <li key={item.folder} data-leftover-path={item.folder}>
                         <span className="font-mono text-[11.5px] leading-snug text-foreground">{item.relative}</span>
-                        {sameSummary ? null : <span className="block text-[12px] text-muted-foreground">{item.summary}</span>}
                       </li>
                     ))}
                   </ul>
@@ -142,9 +138,7 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
           </ul>
         ) : null}
         {detail.other.length > 0 ? (
-          <ul data-testid="restore-leftover-other" className="mt-1.5 grid gap-1 text-[13px] leading-snug text-foreground">
-            {detail.other.map((line, index) => <li key={index}>{line}</li>)}
-          </ul>
+          <p className="mt-1.5 text-[13px] leading-snug">Check Full details for any further steps.</p>
         ) : null}
         {detail.details.length > 0 ? (
           <details key={detailsKey} data-testid="restore-leftovers-details" className="mt-2">
@@ -153,7 +147,14 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
             </summary>
             <ul tabIndex={0} className="mt-1.5 grid list-disc gap-1 pl-4 text-[12px] leading-snug text-muted-foreground">
               {detail.details.map((line, index) => (
-                <li key={index} className="whitespace-pre-wrap [overflow-wrap:anywhere]">{line}</li>
+                <li key={index} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                  {superseded.has(line) ? (
+                    <>
+                      <strong className="block text-foreground">Keep this folder. Packdeck could not verify all its contents. The earlier advice below no longer applies.</strong>
+                      <q>{line}</q>
+                    </>
+                  ) : line}
+                </li>
               ))}
             </ul>
           </details>
@@ -166,6 +167,11 @@ function RestoreLeftoversAlert({ message, detail, variant }: { message?: string;
 export function RestoreDialog() {
   const { state, set, run } = usePanel()
   const [outcome, setOutcome] = React.useState<{ message?: string; detail?: RestoreLeftoverDetail; variant: "destructive" | "warning" } | null>(null)
+  const body = React.useRef<HTMLDivElement>(null)
+  React.useLayoutEffect(() => {
+    // The previous list may be scrolled to its end. A refresh or opening Full details must not move the reader again.
+    if (outcome && body.current) body.current.scrollTop = 0
+  }, [outcome])
   // null while the list is read; why is set when it could not be, and Restore then runs without one.
   const [listed, setListed] = React.useState<{ plan?: RestorePlan; why?: string } | null>(null)
   const list = React.useCallback(async () => {
@@ -204,7 +210,7 @@ export function RestoreDialog() {
     </>
   )
   return (
-    <Sheet wide title="Restore agent settings?" description="Puts back every setting Packdeck changed in your agents. Your skills stay on this computer." busy={acting(state)} onClose={close} footer={footer}>
+    <Sheet wide title="Restore agent settings?" description="Puts back every setting Packdeck changed in your agents. Your skills stay on this computer." busy={acting(state)} onClose={close} footer={footer} bodyRef={body}>
       {outcome ? (outcome.detail ? <RestoreLeftoversAlert message={outcome.message} detail={outcome.detail} variant={outcome.variant} /> : <Refusal>{outcome.message ?? ""}</Refusal>) : null}
       {listed === null ? <p role="status" className="mt-3.5 text-sm text-muted-foreground">Reading what Restore would change…</p> : null}
       {listed?.plan ? <RestoreList plan={listed.plan} /> : null}

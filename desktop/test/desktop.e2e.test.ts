@@ -331,6 +331,17 @@ async function click(page: Page, name: string | RegExp): Promise<void> {
   await idle(page);
 }
 
+// A skipped folder keeps Restore open. Its original notice belongs in Full details, not behind the dialog.
+async function folderNotice(page: Page, restoring: boolean, picture?: string): Promise<string> {
+  const notices = restoring ? page.getByTestId("restore-leftovers-details") : page.locator("#messages");
+  if (restoring) await notices.locator("summary").click();
+  const said = await notices.innerText();
+  assert.equal(await page.locator("#messages .error").count(), 0, said);
+  if (picture) await shot(page, picture);
+  await click(page, restoring ? "Cancel" : "Dismiss notice");
+  return said;
+}
+
 // Reads the agents' folders again from the Library, where Refresh stands, and leaves the window there.
 async function rescan(page: Page): Promise<void> {
   await page.locator('#nav [data-focus-key="nav:skills"]').click();
@@ -1324,10 +1335,8 @@ journey("an agent's own folder the app cannot open is named while every other ag
   const said = async (agent: string) => { await tab(page, "Settings"); return page.locator(`[data-settings-agent="${agent}"]`).innerText(); };
   const goesOn = async (did: string, what: string) => {
     await idle(page);
-    const said = await page.locator("#messages").innerText();
-    assert.equal(await page.locator("#messages .error").count(), 0, `${what}: ${said}`);
+    const said = await folderNotice(page, did === "restored");
     assert.ok(said.includes(`Packdeck could not open ${closed} (EACCES), so it ${did} nothing there`), `${what} names the folder: ${said}`);
-    await click(page, "Dismiss notice");
   };
   try {
     assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
@@ -1757,14 +1766,11 @@ journey("beside the closed folder of a profile's plugin in Grok Build, a switch 
     const { page } = await launch(root, env);
     const leaves = async (what: string, retry: string, name: string) => {
       await idle(page);
-      const said = await page.locator("#messages").innerText();
-      assert.equal(await page.locator("#messages .error").count(), 0, `${what}: ${said}`);
+      const said = await folderNotice(page, what === "Restore", `closed-profile-plugin-${name}`);
       assert.ok(said.includes(`Packdeck could not open ${plugin} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, ${retry} again.`), `${what} names the folder: ${said}`);
       assert.doesNotMatch(said, untrue, what);
       assert.deepEqual(said.match(/Packdeck could not check .+?, since it cannot open it/g), [`Packdeck could not check ${plugin}, since it cannot open it`], `${what} names once what it could not check: ${said}`);
       assert.doesNotMatch(said, /remove that copy|reinstall the plugin|could not be checked/, `${what} tells nobody to remove the plugin`);
-      await shot(page, `closed-profile-plugin-${name}`);
-      await click(page, "Dismiss notice");
     };
     await tab(page, "Home");
     // A profile's first switch is previewed and goes through a change set. The next one goes straight to the engine.
@@ -2168,11 +2174,8 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
   const { page } = await launch(root, env);
   const goesOn = async (folder: string, did: string, what: string, picture: string) => {
     await settled(page);
-    await shot(page, `closed-subagent-folder-${picture}`);
-    const said = await page.locator("#messages").innerText();
-    assert.equal(await page.locator("#messages .error").count(), 0, `${what}: ${said}`);
+    const said = await folderNotice(page, did === "restored", `closed-subagent-folder-${picture}`);
     assert.equal(said.split(`Packdeck could not open ${folder} (EACCES), so it ${did} nothing there`).length, 2, `${what} names the folder once: ${said}`);
-    await click(page, "Dismiss notice");
   };
   await tab(page, "Installed");
   await hubTab(page, "agents").click();

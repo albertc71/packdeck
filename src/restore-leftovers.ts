@@ -20,6 +20,8 @@ export interface RestoreLeftoverEntry {
   folder: string;
   name?: string;
   reason?: string;
+  // Advice given before the final audit may need to be withdrawn alongside the original notice.
+  advice?: string;
   // True when the leftover path is a single file (such as a quarantined command or subagent .md), not a folder.
   isFile?: boolean;
   // What Packdeck actually observed inside a copy, so the summary never asserts hooks or tool servers without evidence.
@@ -42,6 +44,7 @@ export interface RestoreLeftoverDetail {
   folders: RestoreLeftoverFolder[];
   other: string[];
   details: string[];
+  superseded?: string[];
   // True when headline names a failure rather than the auto-generated leftover count.
   customHeadline?: boolean;
 }
@@ -77,22 +80,14 @@ function pathKey(target: string, sep: "/" | "\\"): string {
   return sep === "\\" ? trimmed.replace(/\\/g, "/") : trimmed;
 }
 
-function relativeInside(child: string, parent: string, sep: "/" | "\\"): string | null {
-  const childTrim = trimTrailingSep(child, sep);
-  const parentTrim = trimTrailingSep(parent, sep);
-  if (sep === "/") {
-    if (parentTrim === "/") return childTrim.startsWith("/") && childTrim.length > 1 ? childTrim.slice(1) : null;
-    return childTrim.startsWith(`${parentTrim}/`) && childTrim.length > parentTrim.length + 1
-      ? childTrim.slice(parentTrim.length + 1)
-      : null;
+// Keys use forward slashes even on Windows. Preserve the root separator for a drive or the filesystem root.
+function* ancestors(key: string, sep: "/" | "\\") {
+  for (let end = key.lastIndexOf("/"); end >= 0; end = key.lastIndexOf("/", end - 1)) {
+    const root = end === 0 || (sep === "\\" && end === 2 && key[1] === ":");
+    const parent = key.slice(0, root ? end + 1 : end);
+    if (parent !== key) yield parent;
+    if (root) break;
   }
-  const childKey = childTrim.replace(/\\/g, "/");
-  const parentKey = parentTrim.replace(/\\/g, "/");
-  if (childKey.length <= parentKey.length) return null;
-  if (parentKey === "/" || /^[A-Za-z]:\/$/.test(parentKey)) {
-    return childKey.startsWith(parentKey) ? childTrim.slice(parentTrim.length) : null;
-  }
-  return childKey.startsWith(`${parentKey}/`) ? childTrim.slice(parentTrim.length + 1) : null;
 }
 
 function plural(n: number, one: string, many = `${one}s`): string {
@@ -106,15 +101,7 @@ function joinWords(parts: readonly string[]): string {
 }
 
 function uniqueStrings(values: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const value of values) {
-    if (!seen.has(value)) {
-      seen.add(value);
-      out.push(value);
-    }
-  }
-  return out;
+  return [...new Set(values)];
 }
 
 export function restoreLeftoverHeadline(folders: readonly RestoreLeftoverFolder[], otherCount: number): string {
@@ -128,7 +115,8 @@ export function restoreLeftoverHeadline(folders: readonly RestoreLeftoverFolder[
 }
 
 export function appendRestoreOther(detail: RestoreLeftoverDetail, extra: readonly string[]): RestoreLeftoverDetail {
-  const added = uniqueStrings(extra).filter((line) => !detail.details.includes(line));
+  const existing = new Set(detail.details);
+  const added = uniqueStrings(extra).filter((line) => !existing.has(line));
   if (added.length === 0) return detail;
   const other = uniqueStrings([...detail.other, ...added]);
   const details = uniqueStrings([...detail.details, ...added]);
@@ -188,29 +176,32 @@ export function summarizeRestoreLeftovers(input: {
   }
 
   const all = [...groups.values()];
-  const hasNonRemovable = (group: Group) => group.entries.some((entry) => !REMOVABLE_KINDS.has(entry.kind));
-  const hasNonRemovableAtOrInside = (group: Group) =>
-    auditFailed || all.some((other) => (other.key === group.key || (!group.isFile && relativeInside(other.folder, group.folder, sep) !== null)) && hasNonRemovable(other));
-
-  // A clean Claude Code cache folder never drops its distinct child copy folders: when child copies exist, each child
-  // is named once under that common cache parent instead of hiding distinct profile copies behind the parent path.
-  const cleanClaudeParents = all
-    .filter((group) => !group.isFile && group.entries.some((entry) => entry.kind === "claude-cache") && !hasNonRemovableAtOrInside(group))
-    .sort((a, b) => b.folder.length - a.folder.length);
+  // An unsafe item blocks advice for its own folder and ancestors, not its siblings. Walk only its
+  // path components: a cache can have thousands of unrelated version folders.
+  const unsafeKeys = new Set<string>();
+  const caches = new Set<string>();
+  for (const group of all) {
+    if (!group.isFile && group.entries.some((entry) => entry.kind === "claude-cache")) caches.add(group.key);
+    if (!group.entries.some((entry) => !REMOVABLE_KINDS.has(entry.kind))) continue;
+    unsafeKeys.add(group.key);
+    for (const key of ancestors(group.key, sep)) {
+      if (groups.get(key)?.isFile === false) unsafeKeys.add(key);
+    }
+  }
   const parentOfChild = new Map<string, { parent: string; relative: string }>();
   const cleanParentsWithChildren = new Set<string>();
-  for (const group of all) {
-    for (const parent of cleanClaudeParents) {
-      if (parent.key === group.key) continue;
-      const rel = relativeInside(group.folder, parent.folder, sep);
-      if (rel !== null) {
-        parentOfChild.set(group.key, { parent: parent.folder, relative: rel });
-        cleanParentsWithChildren.add(parent.key);
-        break;
-      }
+  if (!auditFailed && caches.size) for (const group of all) {
+    for (const key of ancestors(group.key, sep)) {
+      if (!caches.has(key) || unsafeKeys.has(key)) continue;
+      const parent = groups.get(key)!.folder;
+      const relative = group.folder.slice(key.endsWith("/") ? key.length : key.length + 1);
+      parentOfChild.set(group.key, { parent, relative });
+      cleanParentsWithChildren.add(key);
+      break;
     }
   }
 
+  const superseded = new Set<string>();
   const folders: RestoreLeftoverFolder[] = [];
   for (const group of all) {
     const kinds = new Set(group.entries.map((entry) => entry.kind));
@@ -218,7 +209,8 @@ export function summarizeRestoreLeftovers(input: {
     // individually under it, omit the duplicate parent row so the folder count matches the distinct copies left behind.
     if (cleanParentsWithChildren.has(group.key) && kinds.size === 1 && kinds.has("claude-cache")) continue;
 
-    const unsafe = hasNonRemovableAtOrInside(group);
+    const unsafe = auditFailed || unsafeKeys.has(group.key);
+    if (unsafe) for (const entry of group.entries) if (entry.advice) superseded.add(entry.advice);
     const removable = !unsafe && (kinds.has("claude-cache") || kinds.has("removable-copy"));
     const observed = observedPhrase(new Set(group.entries.map((entry) => entry.observed).filter((item): item is RestoreLeftoverObserved => item !== undefined)));
     const cacheParent = removable ? parentOfChild.get(group.key) : undefined;
@@ -267,7 +259,7 @@ export function summarizeRestoreLeftovers(input: {
       } else if (kinds.has("unverified")) {
         parts.push("Packdeck could not check or verify this folder and left it as it is; it may still hold hooks or tool servers.");
       } else if (kinds.has("kept")) {
-        parts.push("Packdeck kept this folder as it is without checking it; it may still hold hooks or tool servers.");
+        parts.push(group.entries.find((entry) => entry.kind === "kept" && entry.reason)?.reason ?? "Packdeck kept this folder as it is without checking it; it may still hold hooks or tool servers.");
       } else {
         if (kinds.has("antigravity-copy")) {
           parts.push(
@@ -310,7 +302,7 @@ export function summarizeRestoreLeftovers(input: {
   const details = uniqueStrings(input.details);
   const customHeadline = input.baseHeadline !== undefined;
   const headline = customHeadline ? input.baseHeadline! : restoreLeftoverHeadline(folders, other.length);
-  return { headline, folders, other, details, ...(customHeadline ? { customHeadline: true } : {}) };
+  return { headline, folders, other, details, ...(superseded.size ? { superseded: [...superseded] } : {}), ...(customHeadline ? { customHeadline: true } : {}) };
 }
 
 export function isRestoreLeftoverDetail(value: unknown): value is RestoreLeftoverDetail {
@@ -331,6 +323,7 @@ export function isRestoreLeftoverDetail(value: unknown): value is RestoreLeftove
     })
     && Array.isArray(candidate.other)
     && candidate.other.every((item) => typeof item === "string")
+    && (candidate.superseded === undefined || (Array.isArray(candidate.superseded) && candidate.superseded.every((line) => typeof line === "string")))
     && Array.isArray(candidate.details)
     && candidate.details.every((item) => typeof item === "string");
 }

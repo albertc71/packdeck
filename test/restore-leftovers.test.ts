@@ -8,6 +8,8 @@ import { homesFromEnv } from "../src/paths.ts";
 import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { isRestoreLeftoverDetail, summarizeRestoreLeftovers, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverKind } from "../src/restore-leftovers.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
+import { readsEverything } from "./deny-read.ts";
 import { addExtraClaudePlugin, ensureClaudeSettings, restoreAgentRunner, writeRestoreToolkitPack, writeSkillFolder } from "./restore-leftovers-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -50,6 +52,7 @@ const SAFE_KIND: Readonly<Record<RestoreLeftoverKind, boolean>> = {
 // audit succeeded and every leftover recorded for it and inside it is a removable plugin copy or Claude Code's
 // empty-install cache folder, never when any unverified, unfinished, kept, Antigravity, Grok, or blocked item shares
 // that folder or sits inside it; an unfinished folder is never described as left as it was.
+// When a later audit rules out removing a cache, its earlier deletion notice is marked as superseded.
 test("bounded check: every subset of leftover kinds on one folder and every nested cache state upholds both rules", () => {
   // Part A: all 2^10 - 1 = 1,023 non-empty subsets of all 10 leftover kinds on one folder, in both orders (2,046 cases).
   const oneFolder = "/demo/.claude/plugins/cache/packdeck/pd-daily/0.0.0";
@@ -100,10 +103,11 @@ test("bounded check: every subset of leftover kinds on one folder and every nest
   const childB = "/demo/.claude/plugins/cache/packdeck/pd-work/0.0.0";
   const skill = "/demo/.cursor/skills/mine";
 
+  const advice = `Claude Code clears old plugin copies only while it has a plugin installed, and it has none, so Packdeck's copies stay in ${cache}; you can delete that folder`;
   const parentStates = [
     { tag: "none" as const, entries: [] as RestoreLeftoverEntry[], unsafe: false },
-    { tag: "clean" as const, entries: [{ kind: "claude-cache" as const, folder: cache }], unsafe: false },
-    { tag: "unverified" as const, entries: [{ kind: "claude-cache" as const, folder: cache }, { kind: "unverified" as const, folder: cache }], unsafe: true },
+    { tag: "clean" as const, entries: [{ kind: "claude-cache" as const, folder: cache, advice }], unsafe: false },
+    { tag: "unverified" as const, entries: [{ kind: "claude-cache" as const, folder: cache, advice }, { kind: "unverified" as const, folder: cache }], unsafe: true },
   ];
   const childAStates = [
     { tag: "none" as const, entries: [] as RestoreLeftoverEntry[], unsafe: false },
@@ -171,12 +175,13 @@ test("bounded check: every subset of leftover kinds on one folder and every nest
               expected.set(skill, { removable: false });
             }
 
-            const details = base.map((entry, idx) => `notice-${idx}:${entry.kind}:${entry.folder}`);
+            const details = base.map((entry, idx) => entry.kind === "claude-cache" ? advice : `notice-${idx}:${entry.kind}:${entry.folder}`);
             const parentFirst = summarizeRestoreLeftovers({ entries: base, details, auditFailed, sep: "/" });
             const childFirst = summarizeRestoreLeftovers({ entries: [...a.entries, ...b.entries, ...s.entries, ...p.entries], details, auditFailed, sep: "/" });
             for (const [orderTag, result] of [["pf", parentFirst], ["cf", childFirst]] as const) {
               const label = `nested-${orderTag}-${auditFailed ? "fail" : "ok"}-${p.tag}-${a.tag}-${b.tag}-${s.tag}`;
               assert.equal(isRestoreLeftoverDetail(result), true, `${label}: valid shape`);
+              assert.deepEqual(result.superseded ?? [], cacheUnsafe && p.tag !== "none" ? [advice] : [], `${label}: earlier cache advice`);
               const actualNames = result.folders.map((row) => row.folder);
               assert.equal(new Set(actualNames).size, actualNames.length, `${label}: no duplicate folder`);
               assert.equal(result.folders.length, expected.size, `${label}: exact folder count (${JSON.stringify(actualNames)})`);
@@ -475,6 +480,9 @@ test("when the post-restore audit of agent copies fails, Restore never marks Cla
   assert.equal(cacheRow.removable, false, "cache folder must not be marked deletable when the audit failed");
   assert.doesNotMatch(cacheRow.summary, /\b(?:remove|delete|reinstall)\b/i, cacheRow.summary);
   assert.ok(detail.other.some((line) => line.includes("the agents' copies could not be checked: simulated audit failure")));
+  const earlier = detail.details.find((line) => line.includes(cacheDir) && line.includes("you can delete that folder"));
+  assert.ok(earlier);
+  assert.deepEqual(detail.superseded, [earlier]);
 });
 
 test("a modified Grok Build plugin associates its settings refusal and folder notice into one folder row", (t) => {
@@ -509,6 +517,100 @@ test("a modified Grok Build plugin associates its settings refusal and folder no
   assert.deepEqual(detail.other, [], `settings refusal must be associated with ${grokPlugin}, not duplicated in other: ${JSON.stringify(detail.other)}`);
   assert.ok(detail.details.some((line) => line.includes("config.toml") && line.includes(grokPlugin)));
   assert.ok(detail.details.some((line) => line.includes("Packdeck left") && line.includes(grokPlugin)));
+});
+
+// Restore's copy audit can run before the install journals are processed, or without a journal at all.
+for (const early of [false, true]) test(`audit never recommends removing an unowned Grok plugin or replaced Codex copy ${early ? "on early failure" : "on completion"}`, (t) => {
+  const { engine, homes, root, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
+  const grok = path.join(homes.grok, "plugins", "pd-daily");
+  fs.cpSync(path.join(dailyCopy, "hooks"), path.join(grok, "hooks"), { recursive: true });
+  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily");
+  const codex = path.join(cache, fs.readdirSync(cache)[0]);
+  fs.renameSync(codex, path.join(root, "previous"));
+  fs.cpSync(dailyCopy, codex, { recursive: true });
+  if (early) {
+    const read = fs.readFileSync;
+    let stopped = false;
+    t.mock.method(fs, "readFileSync", (...args: Parameters<typeof read>) => {
+      if (!stopped && path.basename(String(args[0])) === "pack.json") {
+        stopped = true;
+        throw Object.assign(new Error("cannot read pack record"), { code: "EIO" });
+      }
+      return read(...args);
+    });
+  }
+  let result: unknown;
+  try {
+    engine.restore(true, { leftovers: (value) => { result = value; } });
+    assert.ok(!early, "the unreadable pack record stops Restore before agent cleanup");
+  } catch (error) {
+    if (!early || !(error instanceof Error) || !("detail" in error)) throw error;
+    assert.match(error.message, /cannot read pack record/);
+    result = error.detail;
+  }
+  assert.ok(isRestoreLeftoverDetail(result));
+  for (const folder of [grok, codex]) {
+    const row = result.folders.find((item) => item.folder === folder);
+    assert.ok(row, `names ${folder}`);
+    assert.equal(row.removable, false);
+    const lines = result.details.filter((line) => line.includes(folder));
+    assert.ok(lines.some((line) => line.includes("hooks.json")), lines.join("\n"));
+    assert.doesNotMatch([row.summary, ...lines].join("\n"), /\b(?:remove|delete|reinstall)\b/i);
+  }
+});
+
+test("a closed agent folder alone keeps the Restore result available", { skip: readsEverything || passesThrough }, (t) => {
+  const { homes, engine } = agentFolders(t);
+  closed([homes.claude], () => {
+    const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+    assert.ok(leftovers);
+    assert.deepEqual(leftovers.folders.map((item) => item.folder), [homes.claude]);
+    assert.deepEqual(leftovers.other, []);
+    assert.ok(leftovers.details.some((line) => line.includes(homes.claude) && line.includes("run Restore again")));
+  });
+});
+
+test("a foreign Antigravity copy with no unexpected parts is named from its settings refusal", (t) => {
+  const { homes, engine } = agentFolders(t);
+  engine.createProfile("Daily");
+  engine.on("Daily");
+  const copy = path.join(homes.gemini, "plugins", "pd-daily");
+  fs.mkdirSync(copy, { recursive: true });
+  fs.writeFileSync(path.join(copy, "notes.txt"), "personal notes\n");
+  const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+  assert.ok(leftovers);
+  assert.deepEqual(leftovers.folders.map((item) => item.folder), [copy]);
+  assert.deepEqual(leftovers.other, []);
+  assert.ok(leftovers.details.some((line) => line.includes(copy) && line.includes("not the one Packdeck installed")));
+});
+
+test("a blocked skill stays in the summary and Full details when the later command record is unreadable", (t) => {
+  const { engine, homes, mineDir } = openLeftoverScratch(t);
+  fs.writeFileSync(path.join(homes.packdeck, "disabled", "entities.json"), "[");
+  assert.throws(() => engine.restore(true), (error) => {
+    assert.ok(error instanceof Error && "detail" in error && isRestoreLeftoverDetail(error.detail));
+    assert.match(error.detail.headline, /entities\.json/);
+    assert.ok(error.detail.folders.some((item) => item.folder === mineDir && !item.removable));
+    assert.ok(error.detail.details.some((line) => line.includes(mineDir!) && line.includes("already exists")));
+    return true;
+  });
+});
+
+test("a part record and a named server reference alone do not claim a hook or server without approval", (t) => {
+  const { engine, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
+  for (const name of fs.readdirSync(dailyCopy)) {
+    if (name !== ".packdeck-parts.json") fs.rmSync(path.join(dailyCopy, name), { recursive: true });
+  }
+  const agent = path.join(dailyCopy, "agents", "release.md");
+  fs.mkdirSync(path.dirname(agent));
+  fs.writeFileSync(agent, '---\nmcpServers: ["github"]\n---\nPrepare a release.\n');
+  const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+  assert.ok(leftovers);
+  assert.ok(leftovers.details.some((line) => line.includes("tool server reference github")));
+  assert.ok(leftovers.details.some((line) => line.includes(`is still in ${dailyCopy};`)));
+  const row = leftovers.folders.find((item) => item.folder === dailyCopy);
+  assert.ok(row);
+  assert.doesNotMatch(row.summary, /hooks or tool servers/);
 });
 
 test("a blocked quarantined command Markdown file is counted as a leftover file, not a folder", (t) => {

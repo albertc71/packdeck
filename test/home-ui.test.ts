@@ -826,7 +826,7 @@ test("Restore says settings are back only when nothing was left undone", async (
 // leftover folder named once, keeping the title and buttons readable, and the full detail stays available.
 async function setupRestoreLeftovers(
   t: TestContext,
-  { blockedSkill = true, secondProfile = false, unverifiedInsideCache = false } = {},
+  { blockedSkill = true, secondProfile = false, unverifiedInsideCache = false, refused = { agent: "" } } = {},
 ) {
   const panel = await setup(t, undefined, (root) => {
     const cursorSkills = path.join(root, "cursor", "skills");
@@ -843,7 +843,7 @@ async function setupRestoreLeftovers(
     return {
       registerWithCli: true,
       homes,
-      runner: restoreAgentRunner(homes),
+      runner: restoreAgentRunner(homes, refused),
     };
   });
   const { dir, doc, requests, refresh } = panel;
@@ -885,11 +885,13 @@ test("the Restore window summarizes leftovers once per folder and keeps full det
 
   button("Restore agent settings").click();
   await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
+  const body = doc.querySelector<HTMLElement>('[data-testid="sheet-body"]')!;
+  body.scrollTop = 300;
   restoreButton(doc)!.click();
   await waitForDom(doc, "leftover summary appears", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-testid="restore-leftovers"]'));
 
   const dialog = doc.querySelector('[role="dialog"]')!;
-  const body = dialog.querySelector('[data-testid="sheet-body"]')!;
+  assert.equal(body.scrollTop, 0, "the result starts at the top even after reading the preview to the end");
   const heading = dialog.querySelector("h2")!;
   const cancelBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Cancel")!;
   const confirmBtn = restoreButton(doc)!;
@@ -912,6 +914,7 @@ test("the Restore window summarizes leftovers once per folder and keeps full det
   assert.equal(cacheGroup.getAttribute("data-leftover-cache"), cacheDir);
   assert.ok(cacheGroup.textContent!.includes(path.join("pd-daily", "0.0.0")));
   assert.ok(cacheGroup.textContent!.includes(path.join("pd-work", "0.0.0")));
+  assert.equal(cacheGroup.textContent!.match(/delete this cache folder/g)?.length, 1);
   const summaryRowsText = [...dialog.querySelectorAll('[data-testid="restore-leftover-folders"] li')].map((el) => el.textContent ?? "").join("\n");
   assert.doesNotMatch(summaryRowsText, /Packdeck has no verified plugin to replace that copy with/);
 
@@ -931,7 +934,7 @@ test("the Restore window summarizes leftovers once per folder and keeps full det
 });
 
 test("the Restore window stays open with the short summary when Restore completes normally with leftovers", async (t) => {
-  const { doc, button, dailyCopy } = await setupRestoreLeftovers(t, { blockedSkill: false });
+  const { doc, button, dailyCopy, cacheDir } = await setupRestoreLeftovers(t, { blockedSkill: false });
 
   button("Restore agent settings").click();
   await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
@@ -945,6 +948,10 @@ test("the Restore window stays open with the short summary when Restore complete
 
   const paths = [...dialog.querySelectorAll('[data-testid="restore-leftover-folders"] [data-leftover-path]')].map((el) => el.getAttribute("data-leftover-path"));
   assert.deepEqual(paths, [dailyCopy]);
+  const group = dialog.querySelector("[data-leftover-cache]");
+  assert.ok(group && group.textContent && group.textContent.includes(cacheDir));
+  assert.ok(group.textContent.includes(path.join("pd-daily", "0.0.0")));
+  assert.equal(group.textContent.match(/delete this cache folder/g)?.length, 1);
   const details = dialog.querySelector<HTMLDetailsElement>('[data-testid="restore-leftovers-details"]')!;
   assert.equal(details.open, false);
   details.querySelector("summary")!.click();
@@ -975,6 +982,28 @@ test("the Restore window never advises removing an unverified folder inside Clau
     assert.ok(row, `row exists for ${unsafe}`);
     assert.doesNotMatch(row.summary, /\b(?:remove|delete|reinstall)\b/i, `${unsafe}: ${row.summary}`);
   }
+  const details = doc.querySelector<HTMLDetailsElement>('[data-testid="restore-leftovers-details"]')!;
+  details.querySelector("summary")!.click();
+  const earlier = [...details.querySelectorAll("li")].find((item) => item.textContent?.includes("you can delete that folder"));
+  assert.ok(earlier && earlier.textContent && earlier.textContent.includes(cacheDir));
+  assert.match(earlier.textContent, /^Keep this folder\..*no longer applies\..*you can delete that folder/s);
+});
+
+test("the Restore window keeps additional instructions in Full details, not in the summary", async (t) => {
+  const refused = { agent: "" };
+  const { doc, button } = await setupRestoreLeftovers(t, { refused });
+  refused.agent = "claude";
+  button("Restore agent settings").click();
+  await waitForDom(doc, "Restore list ready", () => restoreButton(doc)?.disabled === false);
+  restoreButton(doc)!.click();
+  await waitForDom(doc, "leftover summary appears", () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-testid="restore-leftovers"]'));
+  const alert = doc.querySelector('[data-testid="restore-leftovers"]')!;
+  const details = alert.querySelector("details")!;
+  const collapsed = alert.textContent!.replace(details.textContent!, "");
+  assert.match(collapsed, /other notice/);
+  assert.doesNotMatch(collapsed, /claude plugin uninstall/);
+  details.querySelector("summary")!.click();
+  assert.match(details.textContent!, /claude plugin uninstall pd-daily@packdeck/);
 });
 
 // A pack with one item of each kind. Two such packs share every name, and their files differ.
