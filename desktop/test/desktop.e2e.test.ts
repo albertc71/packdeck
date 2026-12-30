@@ -1487,6 +1487,13 @@ journey("closing an agent's own folder between check and Apply refuses naming th
     await page.waitForFunction(() => [...document.querySelectorAll("button")].some((btn) => btn.textContent?.trim() === "Apply" && !(btn as HTMLButtonElement).disabled));
   };
   const apply = page.getByRole("button", { name: "Apply", exact: true });
+  // Closing ~/.claude can also surface a settingsError alert in #messages after a watch refresh; read the action error specifically.
+  const actionError = async () => {
+    await idle(page);
+    const alert = page.locator("#messages .error").filter({ has: page.getByRole("button", { name: "Dismiss error", exact: true }) });
+    await alert.waitFor();
+    return (await alert.innerText()).trim();
+  };
 
   await pasteAndReview({ title: "Turn off Daily", operations: [{ op: "switch", id: "profile:Daily", enabled: false }] });
   const codexBeforeOff = fs.readFileSync(codexSettings, "utf8");
@@ -1494,7 +1501,7 @@ journey("closing an agent's own folder between check and Apply refuses naming th
   try {
     await page.evaluate(() => (window as any).packdeckRequest("packdeck.scan"));
     await apply.click();
-    const text = await errorText(page);
+    const text = await actionError();
     await settled(page);
     assert.ok(text.includes(`Packdeck could not open ${claude} (EACCES)`), `post-scan claude: ${text}`);
     assert.ok(!text.includes("is no longer in") && !text.includes("can no longer be read"), `post-scan claude: ${text}`);
@@ -1518,7 +1525,7 @@ journey("closing an agent's own folder between check and Apply refuses naming th
   try {
     await page.evaluate(() => (window as any).packdeckRequest("packdeck.scan"));
     await apply.click();
-    const text = await errorText(page);
+    const text = await actionError();
     await settled(page);
     assert.ok(text.includes(`Packdeck could not open ${cursor} (EACCES)`), `post-scan cursor: ${text}`);
     assert.ok(!text.includes("is no longer in") && !text.includes("can no longer be read"), `post-scan cursor: ${text}`);
