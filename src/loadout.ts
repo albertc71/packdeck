@@ -5,7 +5,7 @@ import { scanAgents } from "./agents.ts";
 import { antigravitySwitchPreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher } from "./dedupe.ts";
+import { AGENT_ROOTS, antigravityCopyHooks, antigravityPluginSetting, antigravityRuns, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName, normalizeLauncher, qualifyPackHookWords } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, codexPluginSkillName, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
@@ -15,7 +15,7 @@ import { closedAgentFolders, emptiedAgentFolders, insideClosed, whileShowing, ty
 import { harnessReports } from "./harnesses.ts";
 import { antigravityGroupHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
-import { antigravityHookGrouped, antigravityMatcher, commandSkill, isPackInterpreter, packParts, ROOT_WORD, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
+import { antigravityHookGrouped, antigravityMatcher, commandSkill, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
@@ -997,19 +997,16 @@ function hookIdentityKey(
 function packHookCommand(hookPart: ExecPart): HookCommandIdentity {
   const launch = hookPart.launch;
   if (!launch || launch.length === 0) return {};
-  // Pack-root arguments resolve under parts/<alias> per pack/plugin root when emitted, so two packs naming the same
-  // relative data file pass distinct paths at runtime while two hooks in the same pack share one alias.
-  const qualify = (word: string) => word.replaceAll(ROOT_WORD, `${ROOT_WORD}/parts/${hookPart.alias}`);
   const scriptAt = hookPart.entryPoints.length === 1 ? 0 : launch.length >= 2 && isPackInterpreter(launch[0]) ? 1 : -1;
   const scriptBytes = scriptAt >= 0 && hookPart.named[0] ? hookPart.support.get(hookPart.named[0]) ?? null : null;
   if (scriptBytes !== null) {
     return {
       scriptBytes,
-      scriptArgv: launch.slice(scriptAt + 1).map(qualify),
+      scriptArgv: qualifyPackHookWords(launch.slice(scriptAt + 1), hookPart.alias),
       scriptLauncher: normalizeLauncher(scriptAt === 0 ? hookPart.runWith : [launch[0]]),
     };
   }
-  return { argv: launch.map(qualify) };
+  return { argv: qualifyPackHookWords(launch, hookPart.alias) };
 }
 
 function walkFilesWithWarnings(
