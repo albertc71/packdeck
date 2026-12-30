@@ -13,9 +13,10 @@ import { closedBy } from "./closed-folders.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
 import { antigravityRefusedEntries, parseAntigravityConfig } from "./harness-state.ts";
+import { exceedsCodexJsonDepth } from "./hook-blocking.ts";
 import { jsonObjectEntries, wellFormedJsonStrings } from "./json-edit.ts";
 import { pluginMods, type Mod, type PluginFolder } from "./mods.ts";
-import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
+import { insideRoot, isPluginSlug, resolveHarnessHomes, sameEntry } from "./paths.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone } from "./skills.ts";
 import { loadPacks, loadProfiles, loadState } from "./store.ts";
@@ -171,9 +172,9 @@ function probeLstat(target: string): LstatProbe {
   }
 }
 
-const errorCode = (error: NodeJS.ErrnoException): string => error.code ?? "error";
+const errorCode = (error: Pick<NodeJS.ErrnoException, "code">): string => error.code ?? "error";
 
-function errorReason(error: NodeJS.ErrnoException): string {
+function errorReason(error: Pick<NodeJS.ErrnoException, "code">): string {
   const code = errorCode(error);
   return code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code;
 }
@@ -188,7 +189,7 @@ type UnopenedRecorder = (folder: string, error: NodeJS.ErrnoException) => void;
 type PluginPathResolution =
   | { status: "inside"; realPath: string }
   | { status: "outside" }
-  | { status: "gone"; code?: string }
+  | { status: "gone"; code: string }
   | { status: "closed"; folder: string; error: NodeJS.ErrnoException };
 
 const MAX_SYMLINK_HOPS = 40;
@@ -423,7 +424,7 @@ function insideBoundary(target: string, boundary: string | string[]): boolean {
   return insideRoot(realTarget, realBoundaries);
 }
 
-function settingsReadReason(error: NodeJS.ErrnoException): string {
+function settingsReadReason(error: Pick<NodeJS.ErrnoException, "code">): string {
   switch (error.code) {
     case "ENOENT": return "target not found, ENOENT";
     case "ENOTDIR": return "part of the target path is not a folder, ENOTDIR";
@@ -716,7 +717,7 @@ type ManifestReading = {
   manifest: Record<string, unknown> | null;
   status?: ManifestStatus;
   relativePath?: string;
-  portableHooks?: unknown;
+  codexHooks?: unknown;
 };
 
 const isOptionalText = (value: unknown): boolean => value === undefined || value === null || typeof value === "string";
@@ -759,6 +760,9 @@ function isValidCodexLegacyManifest(manifest: Record<string, unknown>): boolean 
   if (!isOptionalStringArray(manifest.keywords)) return false;
   if (manifest.interface !== undefined && manifest.interface !== null) {
     if (!isRecord(manifest.interface)) return false;
+    for (const stem of ["website", "privacyPolicy", "termsOfService"]) {
+      if (Object.hasOwn(manifest.interface, `${stem}Url`) && Object.hasOwn(manifest.interface, `${stem}URL`)) return false;
+    }
     for (const field of CODEX_LEGACY_INTERFACE_TEXT_FIELDS) {
       if (!isOptionalText(manifest.interface[field])) return false;
     }
@@ -767,13 +771,22 @@ function isValidCodexLegacyManifest(manifest: Record<string, unknown>): boolean 
   return true;
 }
 
+// The last valid u64 and the first invalid one round to the same Number. Preserve integer tokens for the
+// warning check only, after the depth check: JSON.parse with a reviver traverses the entire tree recursively.
+function codexHookNumber(key: string, value: unknown, context?: { source?: string }): unknown {
+  if (typeof value !== "number" || (key !== "timeout" && key !== "additionalContextLimit")) return value;
+  const token = context?.source;
+  return token && /^\d{1,20}$/.test(token) ? BigInt(token) : value;
+}
+
 const isOptionalU64 = (value: unknown): boolean =>
-  value === undefined || value === null || (typeof value === "number" && Number.isInteger(value) && value >= 0);
+  value === undefined || value === null || (typeof value === "bigint" && value >= 0n && value < 2n ** 64n);
 const isOptionalFailurePolicy = (value: unknown): boolean =>
   value === undefined || value === null || value === "continue" || value === "block";
 
 function isValidCodexTomlValue(value: unknown): boolean {
   if (typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "bigint") return value < 2n ** 63n;
   if (typeof value === "number") {
     return Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value) || (value >= -9223372036854775808 && value < 9223372036854775808));
   }
@@ -787,6 +800,7 @@ function isValidCodexHookHandler(value: unknown): boolean {
   if (value.type === "prompt" || value.type === "agent") return true;
   if (value.type === "command") {
     if (typeof value.command !== "string") return false;
+    if (Object.hasOwn(value, "commandWindows") && Object.hasOwn(value, "command_windows")) return false;
     if (!isOptionalText(value.commandWindows) || !isOptionalText(value.command_windows)) return false;
     if (!isOptionalU64(value.timeout) || !isOptionalU64(value.additionalContextLimit)) return false;
     if (value.async !== undefined && typeof value.async !== "boolean") return false;
@@ -869,7 +883,7 @@ function inspectCodexManifest(
             const codexExtension = isRecord(parsed.extensions) && isRecord(parsed.extensions["com.openai"])
               ? parsed.extensions["com.openai"]
               : undefined;
-            const accepted = isValidCodexAgentPluginManifest(parsed)
+            const accepted = !exceedsCodexJsonDepth(parsed) && isValidCodexAgentPluginManifest(parsed)
               && (!codexExtension || isValidCodexLegacyManifest(codexExtension));
             // Codex drops skills, hooks and mcpServers from Agent Plugins root plugin.json (AGENT_PLUGIN_FIELDS);
             // retain extensions["com.openai"].hooks solely to warn on unreadable declared hook files.
@@ -881,7 +895,7 @@ function inspectCodexManifest(
                 ...(parsed.description !== undefined ? { description: parsed.description } : {}),
               },
               status: accepted ? "checked" : "rejected",
-              ...(accepted && codexExtension ? { portableHooks: codexExtension.hooks } : {}),
+              ...(accepted && codexExtension ? { codexHooks: codexExtension.hooks } : {}),
             };
           }
           if (parsed.$schema.startsWith(AGENT_PLUGIN_SCHEMA_PREFIX)) {
@@ -906,13 +920,17 @@ function inspectCodexManifest(
     const fileStatus = checkEntry(filePath, dirPath, "file", `Skipped symlink outside boundary: ${rel}`);
     if (fileStatus === "absent") continue;
     if (fileStatus === "stop") return { manifest: null, status: "rejected" };
-    const legacy = safeReadJson(filePath, realRoot, warnings, rel);
+    const text = safeReadText(filePath, realRoot, MAX_JSON_BYTES, warnings, rel);
+    if (text === null) return { manifest: null, status: "rejected" };
+    const legacy = parseJsonRecord(text, warnings, rel);
+    if (!legacy) return { manifest: null, status: "rejected" };
+    const accepted = !exceedsCodexJsonDepth(legacy) && isValidCodexLegacyManifest(legacy);
     // Codex loads the Agent Plugins format from a root plugin.json alone, so a $schema here must not bring in mcp.json.
-    if (legacy) delete legacy.$schema;
-    return {
-      manifest: legacy,
-      status: legacy && isValidCodexLegacyManifest(legacy) ? "checked" : "rejected",
-    };
+    delete legacy.$schema;
+    if (!accepted) return { manifest: legacy, status: "rejected" };
+    const codexHooks = isRecord(legacy.hooks) || Array.isArray(legacy.hooks)
+      ? JSON.parse(text, codexHookNumber).hooks : legacy.hooks;
+    return { manifest: legacy, status: "checked", codexHooks };
   }
   return { manifest: null, status: "checked" };
 }
@@ -1066,12 +1084,13 @@ function claudeMods(installPath: string, realRoot: string, name: string): Native
 }
 
 // Codex and Claude reject parent components before normalization, even if the resulting path would stay inside.
-function isDotRelativeMcpPath(value: string): boolean {
+function isDotRelativeConfigPath(value: string): boolean {
   const relative = value.startsWith("./") ? value.slice(2) : "";
   const windows = process.platform === "win32";
-  return relative !== "" && !path.isAbsolute(relative) && !(windows && /^[A-Za-z]:/.test(relative))
+  return relative !== "" && !relative.includes("\0") && !path.isAbsolute(relative) && !(windows && /^[A-Za-z]:/.test(relative))
     && !relative.split(windows ? /[\\/]/ : "/").includes("..");
 }
+
 function inspectPluginDirectory(
   agent: NativePluginAgent,
   installPath: string,
@@ -1152,7 +1171,7 @@ function inspectPluginParts(
   installPath: string,
   realRoot: string,
   agent: NativePluginAgent,
-  { manifest, status, relativePath, portableHooks }: ManifestReading,
+  { manifest, status, relativePath, codexHooks }: ManifestReading,
   warnings: string[],
   tracker: ReturnType<typeof createUnopenedTracker>,
   declaredMods: number,
@@ -1162,12 +1181,27 @@ function inspectPluginParts(
   // A hook or language-server declaration can select a server filename and vice versa. Collect paths at selection
   // time, then diagnose each entry once, even if another component already tried to read it.
   const watched = new Set<string>();
+  const configLabel = (entry: string) => {
+    const normalized = path.normalize(entry).split(path.sep).join("/");
+    // Codex joins the non-empty, non-dot components. A valid override need not name a monitored file.
+    return agent === "codex" ? normalized.replace(/\/$/, "") : normalized;
+  };
   const watch = (entry: string) => {
-    const rel = path.normalize(entry).split(path.sep).join("/");
     if (agent === "codex" && status !== "checked") return;
-    if (agent === "claude" && status === "unknown") return;
-    const key = process.platform === "win32" || process.platform === "darwin" ? rel.toLowerCase() : rel;
-    if (MONITORED_CONFIGS.has(key)) watched.add(key);
+    const rel = configLabel(entry);
+    const key = rel.toLowerCase();
+    if (!MONITORED_CONFIGS.has(key) || watched.has(key)) return;
+    if (key === "hooks/hooks.json" && !hooksDirInside) return;
+    if (rel !== key) {
+      // Case sensitivity can vary by directory. Compare the entries, not the targets of two different links.
+      if (key === "hooks/hooks.json" && !rel.startsWith("hooks/")) {
+        const parent = safeLstat(hooksDir);
+        if (!parent || !sameEntry(parent, safeLstat(path.join(installPath, path.dirname(rel))))) return;
+      }
+      const canonical = safeLstat(path.join(installPath, key));
+      if (!canonical || !sameEntry(canonical, safeLstat(path.join(installPath, rel)))) return;
+    }
+    watched.add(key);
   };
   const probes = new Map<string, LstatProbe>();
   const probeConfig = (file: string) => {
@@ -1175,10 +1209,15 @@ function inspectPluginParts(
     probes.set(file, probe);
     return probe;
   };
+  const recordConfigError = (rel: string, { folder, error }: Extract<PluginPathResolution, { status: "closed" }>) => {
+    // An overlong link target is diagnosed below, not as an unreadable parent that hides other folder errors.
+    if (error.code === "ENAMETOOLONG" && MONITORED_CONFIGS.has(configLabel(rel).toLowerCase())) return;
+    tracker.record(folder, error);
+  };
   const readPluginJson = (file: string, rel: string, seen?: Set<string>, parse?: (text: string) => string): Record<string, unknown> | null => {
     const resolved = resolveWithinPlugin(file, installPath, realRoot);
     if (resolved.status === "closed") {
-      tracker.record(resolved.folder, resolved.error);
+      recordConfigError(rel, resolved);
       return null;
     }
     if (resolved.status === "gone") return null;
@@ -1359,10 +1398,10 @@ function inspectPluginParts(
   if (manifest?.hooks) {
     if (isRecord(manifest.hooks)) {
       hookCount += countHooksObject(manifest.hooks, hookEvents);
-    } else if (typeof manifest.hooks === "string") {
+    } else if (typeof manifest.hooks === "string" && !manifest.hooks.includes("\0")) {
       const resolved = resolveManifestSubpath(installPath, manifest.hooks, realRoot);
       if (resolved.status === "closed") {
-        tracker.record(resolved.folder, resolved.error);
+        recordConfigError(manifest.hooks, resolved);
       } else if (resolved.status === "inside") {
         // Deduplicate by resolved path rather than filename suffix so custom-hooks/hooks.json is still read.
         const key = normalizeKeyPath(resolved.realPath);
@@ -1401,7 +1440,7 @@ function inspectPluginParts(
       watch(declaration);
       const resolved = resolveManifestSubpath(installPath, declaration, realRoot, "native");
       if (resolved.status === "closed") {
-        tracker.record(resolved.folder, resolved.error);
+        recordConfigError(declaration, resolved);
       } else if (resolved.status === "inside") {
         const key = normalizeKeyPath(resolved.realPath);
         if (seenMcpFiles.has(key)) return;
@@ -1416,9 +1455,8 @@ function inspectPluginParts(
   if (acceptedAntigravity) watch("hooks.json");
   if (agent === "codex" && manifest && status === "checked") {
     // Portable plugins must opt into hooks via the OpenAI extension; only legacy plugins have a default file.
-    const hooks = portableSchema ? portableHooks : manifest.hooks;
-    const paths = Array.isArray(hooks) ? hooks : [hooks];
-    const declaredHooks = paths.every((item) => typeof item === "string") ? paths.filter(isDotRelativeMcpPath) : [];
+    const paths = Array.isArray(codexHooks) ? codexHooks : [codexHooks];
+    const declaredHooks = paths.every((item) => typeof item === "string") ? paths.filter(isDotRelativeConfigPath) : [];
     if (declaredHooks.length) declaredHooks.forEach(watch);
     else if (!portableSchema && (!paths.length || !paths.every(isValidCodexHooksFile))) watch("hooks/hooks.json");
   }
@@ -1446,7 +1484,7 @@ function inspectPluginParts(
   } else if (agent === "codex" && manifest) {
     // An invalid legacy declaration falls back to .mcp.json; a valid path overrides it even if the file is missing.
     const declared = manifest.mcpServers;
-    if (isRecord(declared) || (typeof declared === "string" && isDotRelativeMcpPath(declared))) readDeclaredMcp(declared);
+    if (isRecord(declared) || (typeof declared === "string" && isDotRelativeConfigPath(declared))) readDeclaredMcp(declared);
     else readDefaultMcp(".mcp.json");
   } else if (agent === "grok" && status === "checked" && (manifest ? validGrokManifest(manifest) : grokConvention)) {
     for (const [entry, fallback] of [[manifest?.hooks, "hooks/hooks.json"], [manifest?.lspServers, ".lsp.json"]] as const) {
@@ -1465,7 +1503,7 @@ function inspectPluginParts(
     if (relativePath === ".claude-plugin/plugin.json" && status === "checked" && manifest) {
       for (const field of [manifest.hooks, manifest.lspServers]) {
         for (const entry of Array.isArray(field) ? field : [field]) {
-          if (typeof entry === "string" && isDotRelativeMcpPath(entry)) watch(entry);
+          if (typeof entry === "string" && isDotRelativeConfigPath(entry)) watch(entry);
         }
       }
     }
@@ -1474,7 +1512,7 @@ function inspectPluginParts(
       const declared = manifest?.mcpServers;
       for (const entry of Array.isArray(declared) ? declared : [declared]) {
         // Bundles and URLs aren't local JSON declarations and may require execution or a download to inspect.
-        if (typeof entry !== "string" || (entry.endsWith(".json") && isDotRelativeMcpPath(entry)
+        if (typeof entry !== "string" || (entry.endsWith(".json") && isDotRelativeConfigPath(entry)
           && (process.platform === "win32" || !entry.includes("\\")))) readDeclaredMcp(entry);
       }
     }
@@ -1510,7 +1548,6 @@ function inspectPluginParts(
     if (lspNames.size > 0) other.push({ kind: "lsp-servers", count: lspNames.size });
   }
   for (const rel of watched) {
-    if (rel === "hooks/hooks.json" && !hooksDirInside) continue;
     const file = path.join(installPath, rel);
     const scanned = probes.get(file);
     const entry = scanned ?? probeLstat(file);
@@ -1520,8 +1557,8 @@ function inspectPluginParts(
       continue;
     }
     const target = resolveWithinPlugin(file, installPath, realRoot);
-    if (target.status === "gone") {
-      warnings.push(`Could not read ${rel} (${settingsReadReason({ code: target.code ?? "ENOENT" } as NodeJS.ErrnoException)})`);
+    if (target.status === "gone" || (target.status === "closed" && target.error.code === "ENAMETOOLONG")) {
+      warnings.push(`Could not read ${rel} (${settingsReadReason(target.status === "gone" ? target : target.error)})`);
     } else if (target.status === "inside" && !safeLstat(target.realPath)?.isFile()) {
       warnings.push(`Could not read ${rel} (target is not a regular file)`);
     } else if (target.status === "outside" && !scanned) {

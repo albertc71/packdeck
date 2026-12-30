@@ -564,17 +564,17 @@ function codexValueRefusal(field: string, root: unknown, parentDepth: number): s
   return null;
 }
 
-function exceedsJsonDepth(root: unknown, maxDepth: number): boolean {
+export function exceedsCodexJsonDepth(root: unknown): boolean {
   const stack: Array<[unknown, number]> = [[root, 0]];
   while (stack.length > 0) {
     const [value, depth] = stack.pop()!;
     if (Array.isArray(value)) {
       const nextDepth = depth + 1;
-      if (nextDepth > maxDepth) return true;
+      if (nextDepth > CODEX_MAX_JSON_DEPTH) return true;
       for (let i = value.length - 1; i >= 0; i -= 1) stack.push([value[i], nextDepth]);
     } else if (isRecord(value)) {
       const nextDepth = depth + 1;
-      if (nextDepth > maxDepth) return true;
+      if (nextDepth > CODEX_MAX_JSON_DEPTH) return true;
       for (const v of Object.values(value)) stack.push([v, nextDepth]);
     }
   }
@@ -881,7 +881,7 @@ export function documentedBlocking(outcome: HookOutcome, verdict: HookVerdict): 
     outcome.dialect === "codex" && outcome.exitCode === 0 && !outcome.timedOut
       && !outcome.outputLimitExceeded && !outcome.startError && verdict.parsedJson,
   );
-  const dropParsed = codexExitZero && exceedsJsonDepth(verdict.parsedJson!, CODEX_MAX_JSON_DEPTH);
+  const dropParsed = codexExitZero && exceedsCodexJsonDepth(verdict.parsedJson!);
   const result = documentedBlockingResult(outcome, verdict, codexExitZero);
   return dropParsed ? { ...result, dropParsed: true } : result;
 }

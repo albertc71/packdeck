@@ -1864,6 +1864,8 @@ test("bounded check: unusable plugin config files warn only when the plugin's ag
     return { mcpServers: { "docs-search": { command: "node", env: { TOKEN: SECRET } } } };
   };
 
+  writeText(path.join(root, "case-probe"), "");
+  const foldsCase = fs.existsSync(path.join(root, "CASE-PROBE"));
   type LayoutSpec = {
     name: string;
     setup: (plugin: string, id: string) => void;
@@ -1901,13 +1903,17 @@ test("bounded check: unusable plugin config files warn only when the plugin's ag
       { name: "legacy-no-dotslash", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "codex-mcp.json", hooks: "hooks.json" }), watched: [".mcp.json", "hooks/hooks.json"] },
       { name: "legacy-double-slash", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: ".//codex-mcp.json" }), watched: [".mcp.json", "hooks/hooks.json"] },
       { name: "legacy-backslash-hooks", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: "./hooks\\hooks.json" }), watched: process.platform === "win32" ? [".mcp.json", "hooks/hooks.json"] : [".mcp.json"] },
-      { name: "legacy-uppercase-mcp", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./CODEX-MCP.JSON" }), watched: process.platform === "win32" || process.platform === "darwin" ? ["codex-mcp.json", "hooks/hooks.json"] : ["hooks/hooks.json"] },
+      { name: "legacy-uppercase-mcp", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./CODEX-MCP.JSON" }), watched: foldsCase ? ["codex-mcp.json", "hooks/hooks.json"] : ["hooks/hooks.json"] },
+      { name: "legacy-joined", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "././codex-mcp.json/", hooks: "./hooks.json/" }), watched: ["codex-mcp.json", "hooks.json"] },
+      { name: "legacy-dot", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./.", hooks: "./." }), watched: [] },
+      { name: "legacy-nul", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./bad\0.json", hooks: "./bad\0.json" }), watched: [".mcp.json", "hooks/hooks.json"] },
       { name: "legacy-dotdot-and-bad-array", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, mcpServers: "./sub/../codex-mcp.json", hooks: ["bad-no-dotslash", "./../escape"] }), watched: [".mcp.json", "hooks/hooks.json"] },
       { name: "legacy-other-hooks-array", setup: (p, n) => writeJson(path.join(p, ".codex-plugin", "plugin.json"), { name: n, hooks: ["./other-hooks.json"] }), watched: [".mcp.json"] },
       { name: "agent-plugins-1-0", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n }), watched: [] },
       { name: "agent-plugins-1-0-openai-hooks", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n, extensions: { "com.openai": { hooks: "./hooks.json" } } }), watched: ["hooks.json"] },
       { name: "agent-plugins-1-0-openai-hooks-array", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n, extensions: { "com.openai": { hooks: ["./hooks/hooks.json"] } } }), watched: ["hooks/hooks.json"] },
       { name: "agent-plugins-1-0-bad-openai-ext", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n, extensions: { "com.openai": { version: 5, hooks: "./hooks.json" } } }), watched: [] },
+      { name: "portable-joined", setup: (p, n) => writeJson(path.join(p, "plugin.json"), { $schema: schema10, name: n, extensions: { "com.openai": { hooks: ["./hooks//./hooks.json/", "./bad\0.json"] } } }), watched: ["hooks/hooks.json"] },
     ],
     grok: [
       { name: "no-manifest-empty", setup: () => {}, watched: [] },
@@ -1994,6 +2000,79 @@ test("bounded check: unusable plugin config files warn only when the plugin's ag
     totalWarnings += item.warnings.length;
   }
   assert.equal(report.summary.warnings, totalWarnings);
+});
+
+test("Codex rejects too-deep manifests without losing siblings and falls back only on invalid inline handlers", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const expected = new Map<string, string[]>();
+  const mcp = "Could not read .mcp.json (not a regular file)";
+  const hooks = "Could not read hooks/hooks.json (not a regular file)";
+  const add = (name: string, text: string, warnings: string[], portable = false) => {
+    const dir = path.join(homes.codex, "plugins", "cache", "tools", name, "1.0.0");
+    writeText(path.join(dir, portable ? "" : ".codex-plugin", "plugin.json"), text);
+    for (const file of [".mcp.json", "hooks/hooks.json"]) fs.mkdirSync(path.join(dir, file), { recursive: true });
+    expected.set(`codex:${name}@tools`, warnings);
+  };
+  const inline = (handler: string) => `{"hooks":{"hooks":{"PreToolUse":[{"hooks":[${handler}]}]}}}`;
+  const tool = '"type":"mcp_tool","server":"tools","tool":"search"';
+  // The manifest through the input object accounts for eight of serde_json's 127 accepted levels.
+  for (const depth of [119, 120, 12000]) {
+    const nested = "[".repeat(depth) + "true" + "]".repeat(depth);
+    add(`depth-${depth}`, inline(`{${tool},"input":{"arg":${nested}}}`), depth === 119 ? [mcp] : []);
+  }
+  for (const stem of ["website", "privacyPolicy", "termsOfService"]) {
+    const fields = { [`${stem}URL`]: "one", [`${stem}Url`]: "two" };
+    add(stem, JSON.stringify({ interface: fields }), []);
+    add(`portable-${stem}`, JSON.stringify({
+      name: "portable", $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      extensions: { "com.openai": { interface: fields, hooks: "./hooks/hooks.json" } },
+    }), [], true);
+  }
+  const command = '"type":"command","command":"echo ok"';
+  add("aliases", inline(`{${command},"commandWindows":"a","command_windows":"b"}`), [mcp, hooks]);
+  add("alias-only", inline(`{${command},"command_windows":"ok"}`), [mcp]);
+  add("limit", inline(`{${tool},"additionalContextLimit":1e30}`), [mcp, hooks]);
+  add("timeout", inline(`{${command},"timeout":18446744073709551616}`), [mcp, hooks]);
+  add("max-timeout", inline(`{${command},"timeout":18446744073709551615}`), [mcp]);
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.equal(report.plugins.length, expected.size);
+  for (const plugin of report.plugins) assert.deepEqual(plugin.warnings.sort(), expected.get(plugin.id), plugin.id);
+});
+
+test("Claude still checks its defaults when only foreign metadata is unreadable or its manifest is a folder", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const catalog = path.join(homes.claude, "plugins", "cache", "tools", "oversized", "1.0.0");
+  const skills = path.join(homes.claude, "skills", "folder");
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), {
+    version: 2, plugins: { "oversized@tools": [{ scope: "user", installPath: catalog }] },
+  });
+  writeText(path.join(catalog, "plugin.json"), " ".repeat(256 * 1024 + 1));
+  fs.mkdirSync(path.join(skills, ".claude-plugin", "plugin.json"), { recursive: true });
+  const defaults = [".lsp.json", ".mcp.json", "hooks/hooks.json"];
+  for (const dir of [catalog, skills]) for (const rel of defaults) fs.mkdirSync(path.join(dir, rel), { recursive: true });
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.equal(report.plugins.length, 2);
+  for (const plugin of report.plugins) {
+    const expected = defaults.map((rel) => `Could not read ${rel} (not a regular file)`);
+    if (plugin.pluginId === "oversized@tools") expected.push("Skipped oversized file (262145 bytes): plugin.json");
+    assert.deepEqual(plugin.warnings.sort(), expected, plugin.id);
+  }
+});
+
+test("an overlong config link names the file, not its readable parent, and preserves a closed sibling", { skip: process.platform !== "linux" || readsEverything }, (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const dir = path.join(homes.codex, "plugins", "cache", "tools", "review", "1.0.0");
+  writeJson(path.join(dir, ".codex-plugin", "plugin.json"), { name: "review", mcpServers: "./codex-mcp.json", hooks: "./hooks.json" });
+  const commands = path.join(dir, "commands");
+  fs.mkdirSync(commands);
+  for (const rel of ["codex-mcp.json", "hooks.json"]) fs.symlinkSync("x".repeat(256), path.join(dir, rel));
+  closed([commands], () => {
+    const [plugin] = scanNativePlugins(homes, homes.packdeck).plugins;
+    assert.deepEqual(plugin.unopenedFolders?.map(({ folder }) => folder), ["commands"]);
+    assert.deepEqual(plugin.warnings.filter((item) => !item.startsWith("Could not open commands/")).sort(), [
+      "Could not read codex-mcp.json (ENAMETOOLONG)", "Could not read hooks.json (ENAMETOOLONG)",
+    ]);
+  });
 });
 
 test("multiple unusable configs warn independently, preserve readable parts, and report ENOTDIR and escaping symlinks", (t) => {
