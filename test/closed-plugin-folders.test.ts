@@ -215,7 +215,7 @@ test("a closed copy that Antigravity keeps for a deleted profile is named in the
     requests["packdeck.dedupe"]({ fix: true });
   }, deny);
   const config = path.join(homes.gemini, "config.json");
-  fs.writeFileSync(config, JSON.stringify({ plugins: { "pd-daily": false } }));
+  fs.writeFileSync(config, JSON.stringify({ plugins: { "pd-daily": { enabled: false } } }));
   closed([at(ANTIGRAVITY)], () => {
     const warning = [`${at(ANTIGRAVITY)} could not be read (EACCES)`];
     assert.deepEqual(named(), { app: [], snapshotWarnings: warning, check: warning, hooks: [] }, "Antigravity does not load it");
