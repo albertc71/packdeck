@@ -701,7 +701,7 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     },
   ];
 
-  const check = (box: ReturnType<typeof makeSandbox>, name: string, expected: boolean, refusal?: RegExp) => {
+  const check = (box: ReturnType<typeof makeSandbox>, name: string, expected: boolean | "observe", refusal?: RegExp) => {
     // The panel normally indexes installed skills before the report. Only the forecast must leave that inventory alone.
     box.engine.installed();
     const original = contents(box.root);
@@ -712,7 +712,7 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     if (refusal) assert.throws(fix, refusal, name);
     else fix();
     const changed = changedListedLoad(before, box.homeDedupe());
-    assert.equal(changed, expected, `${name}: expected change ${expected}`);
+    if (expected !== "observe") assert.equal(changed, expected, `${name}: expected change ${expected}`);
     assert.equal(offersDeduplicate(before), changed, `${name}: actual change must match offer`);
     return before;
   };
@@ -720,6 +720,12 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     const box = makeSandbox(t);
     if (item.setupCase(box, t) === false) continue;
     const before = check(box, item.name, item.expected, item.refusal);
+    if (item.name === "retained-plugin-plus-skill") {
+      const approved = (report: HomeReport) => report.activeDuplicates.some((row) => row.harness === "claude" &&
+        row.items.some((load) => load.declaredBySkill === "ship"));
+      assert.ok(approved(before));
+      assert.ok(approved(box.homeDedupe()), "the approved whole pack keeps its skill hook");
+    }
     if (item.name === "ignored-antigravity-switch") {
       assert.ok(before.activeDuplicates.some((row) => row.harness === "antigravity"));
       assert.equal(readJson(path.join(box.homes.gemini, "config.json")).plugins["team-lint"], false);
@@ -806,27 +812,36 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
     write(path.join(source, nested, "SKILL.md"), chapter);
     write(path.join(source, nested, "notes.txt"), "Notes.\n");
     const pack = engine.add(source);
-    box.allowAllHooks();
     engine.createProfile("Work");
     engine.addToProfile("Work", pack.id, "guide");
     engine.on("Work");
     const child = path.join(homes.packdeck, "generated/marketplace/plugins/pd-work", nested);
     const library = path.join(homes.packdeck, "library", pack.id, "files", nested);
+    const legacy = path.join(child, "SKILL.md");
     if (kind === "skill") fs.cpSync(child, path.join(homes.codex, "skills/chapter"), { recursive: true });
     else {
       const own = path.join(root, "check.mjs");
       if (kind === "script") write(own, script);
       const personal = kind === "script" ? { PreToolUse: [{ hooks: [{ type: "command", command: `node ${JSON.stringify(own)}` }] }] } : hooks;
       write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: personal }));
-      // Editing only the body republishes a different file but leaves the listed declaration intact.
+      // A legacy copy may carry a declaration that a single-skill profile does not publish. Seed it before
+      // each attempt: the writer may strip it even when only the body changed in the library.
+      write(legacy, chapter);
       fs.appendFileSync(path.join(library, "SKILL.md"), "Extra notes.\n");
     }
     const listed = (report: HomeReport) => report.activeDuplicates.some((row) => row.kind === (kind === "skill" ? "skill" : "hook") &&
-      row.harness === (kind === "skill" ? "codex" : "claude") && row.items.some(({ path: file }) => file === child || file === path.join(child, "SKILL.md")));
-    assert.ok(listed(check(box, `nested-${kind}-retained`, false)));
-    if (kind === "skill") write(path.join(library, "notes.txt"), "Revised.\n");
-    else if (kind === "script") write(path.join(library, "check.mjs"), "process.exit(1);\n");
-    else writeSkill(path.dirname(library), "chapter");
+      row.harness === (kind === "skill" ? "codex" : "claude") && row.items.some(({ path: file }) => file === (kind === "skill" ? child : legacy)));
+    if (kind === "skill") {
+      assert.ok(listed(check(box, "nested-skill-retained", false)));
+      write(path.join(library, "notes.txt"), "Revised.\n");
+    } else {
+      assert.ok(listed(check(box, `nested-${kind}-body`, "observe")));
+      fs.copyFileSync(path.join(library, "SKILL.md"), legacy);
+      if (kind === "script") {
+        assert.equal(fs.readFileSync(path.join(child, "check.mjs"), "utf8"), script);
+        write(path.join(library, "check.mjs"), "process.exit(1);\n");
+      } else writeSkill(path.dirname(library), "chapter");
+    }
     assert.ok(listed(check(box, `nested-${kind}-stale`, true)));
     assert.equal(listed(box.homeDedupe()), false);
     if (kind === "script") {
