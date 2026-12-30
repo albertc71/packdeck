@@ -236,7 +236,7 @@ test("a closed Antigravity plugins folder hides a deleted profile's plugin only 
   const root = at(ABOVE_ANTIGRAVITY);
   const { key, custody } = grokCustodyOf(homes.packdeck, at(ANTIGRAVITY));
   assert.ok(custody);
-  const check = (label: string, hidden: boolean) => closed([root], () => {
+  const check = (label: string, hidden: boolean, deny = denyRead) => closed([root], () => {
     const heard: string[] = [];
     engine.hooks(undefined, undefined, undefined, (folder) => heard.push(folder));
     assert.deepEqual(heard, hidden ? [root] : [], `hooks, ${label}`);
@@ -244,14 +244,26 @@ test("a closed Antigravity plugins folder hides a deleted profile's plugin only 
     // Even without a name to check, dedupe still looks for unknown copies by listing the plugins folder.
     const warnings = engine.dedupe().warnings.filter(({ path }) => path === root);
     assert.deepEqual(warnings.map(({ message }) => message), [`${root} could not be ${hidden ? "read" : "listed"} (EACCES)`], `dedupe, ${label}`);
-  });
+  }, deny);
   check("the generated plugin remains", true);
+  closed([path.dirname(at(OWN))], () => {
+    check("listable plugins folder with an enterable-only generated folder", true, denyEntry);
+  }, denyList);
   fs.rmSync(at(OWN), { recursive: true });
   check("no name outside the folder", false);
   saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: { [key]: custody } });
   check("the install is recorded", true);
-  fs.writeFileSync(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-daily": { enabled: false } } }));
+  check("listable plugins folder with the install recorded", true, denyEntry);
+  const config = path.join(homes.gemini, "config.json");
+  fs.writeFileSync(config, JSON.stringify({ plugins: { "pd-daily": { enabled: false } } }));
   check("the plugin is off in Antigravity", false);
+  check("listable plugins folder while the plugin is off in Antigravity", false, denyEntry);
+  fs.rmSync(config);
+  fs.rmSync(at(ANTIGRAVITY), { recursive: true });
+  check("listable empty plugins folder rules out the recorded install", false, denyEntry);
+  saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: {} });
+  fs.mkdirSync(at(OWN), { recursive: true });
+  check("listable empty plugins folder rules out a stale generated plugin", false, denyEntry);
 });
 
 // Listing the hooks takes Claude Code's skills from that manifest, and a hook switch lists them before it writes.

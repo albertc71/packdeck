@@ -3299,7 +3299,8 @@ export function formerAntigravityCopies(
 }
 
 // When ~/.gemini/config/plugins itself cannot be entered, only a saved profile, the install record or a generated plugin can
-// name a copy Antigravity may still load from it. One such name suffices to report the closed folder once.
+// name a copy Antigravity may still load from it. When it can still be listed, check its own names against the record or
+// generated directory by name, and fall back to outside names only when listing fails. One name suffices to report it once.
 function hiddenAntigravitySlug(
   root: string,
   generated: string,
@@ -3312,9 +3313,14 @@ function hiddenAntigravitySlug(
   const former = (slug: string) => isPluginSlug(slug) && !current.has(slug) && enabled(slug);
   let place: string;
   try { place = normalizePath(fs.realpathSync.native(root)); } catch { place = normalizePath(root); }
-  const known = recorded.map(normalizePath).filter((file) => path.dirname(file) === place).map((file) => path.basename(file));
-  const generatedNames = folderEntries(generated, undefined).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
-  return [...known, ...generatedNames].find(former);
+  const known = new Set(recorded.map(normalizePath).filter((file) => path.dirname(file) === place).map((file) => path.basename(file)));
+  try {
+    return fs.readdirSync(root).filter(former).sort()
+      .find((slug) => known.has(slug) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug)));
+  } catch {
+    const generatedNames = folderEntries(generated, undefined).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+    return [...known, ...generatedNames].find(former);
+  }
 }
 
 // The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it
