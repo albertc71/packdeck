@@ -652,23 +652,27 @@ test("only the two Antigravity server files accept loose JSON, with a BOM limite
     ["split-token", `{${fields},"note":tr/* comment */ue}`, "reject"],
   ] as const;
   const locations = [
-    ["antigravity", "mcp_config.json", ["strict", "loose", "bom"]],
-    ["antigravity", "mcp.json", ["strict", "loose"]],
-    ["antigravity", ".mcp.json", ["strict"]],
-    ["codex", "mcp_config.json", ["strict"]],
-    ["codex", "mcp.json", ["strict"]],
-    ["claude", "mcp_config.json", ["strict"]],
-    ["grok", "mcp_config.json", ["strict"]],
+    ["antigravity", "mcp_config.json", false, ["strict", "loose", "bom"]],
+    ["antigravity", "mcp.json", true, ["strict", "loose"]],
+    ["codex", "mcp.json", true, ["strict"]],
+    ["claude", ".mcp.json", false, ["strict"]],
+    ["grok", ".mcp.json", false, ["strict"]],
   ] as const;
   const installed: Record<string, unknown> = {};
-  const cases = locations.flatMap(([agent, file, modes], index) => variants.map(([variant, text, mode]) => {
+  const cases = locations.flatMap(([agent, file, portable, modes], index) => variants.map(([variant, text, mode]) => {
     const plugin = `${index}-${variant}`;
     const folder = agent === "antigravity"
       ? path.join(homes.gemini, "plugins", plugin)
       : agent === "grok"
         ? path.join(homes.grok, "plugins", plugin)
         : path.join(homes[agent], "plugins", "cache", "tools", plugin, "1.0.0");
-    writeJson(path.join(folder, "plugin.json"), { $schema: `${schema}plugin.schema.json`, name: plugin, version: "1.0.0" });
+    // Use legacy manifests for native server files and portable ones for mcp.json so each agent selects the file under test.
+    const manifestPath = agent === "claude" ? path.join(folder, ".claude-plugin", "plugin.json") : path.join(folder, "plugin.json");
+    writeJson(manifestPath, {
+      ...(portable ? { $schema: `${schema}plugin.schema.json` } : {}),
+      name: plugin,
+      version: "1.0.0",
+    });
     writeText(path.join(folder, file), text);
     const pluginId = agent === "codex" || agent === "claude" ? `${plugin}@tools` : plugin;
     if (agent === "claude") installed[pluginId] = [{ scope: "user", installPath: folder, version: "1.0.0" }];
