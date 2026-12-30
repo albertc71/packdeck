@@ -1750,6 +1750,7 @@ journey("beside the closed folder of a profile's plugin in Grok Build, a switch 
   const published = files();
   assert.ok(published.length > 1, "Grok Build has its copy of the profile's plugin");
 
+  const untrue = /did not publish|no longer exactly|is not one Packdeck published|permission denied/;
   const reopen = denyRead(plugin);
   try {
     const { page } = await launch(root, env);
@@ -1758,7 +1759,7 @@ journey("beside the closed folder of a profile's plugin in Grok Build, a switch 
       const said = await page.locator("#messages").innerText();
       assert.equal(await page.locator("#messages .error").count(), 0, `${what}: ${said}`);
       assert.ok(said.includes(`Packdeck could not open ${plugin} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, ${retry} again.`), `${what} names the folder: ${said}`);
-      assert.doesNotMatch(said, /did not publish|no longer exactly|is not one Packdeck published|permission denied/, what);
+      assert.doesNotMatch(said, untrue, what);
       await shot(page, `closed-profile-plugin-${name}`);
       await click(page, "Dismiss notice");
     };
@@ -1779,13 +1780,16 @@ journey("beside the closed folder of a profile's plugin in Grok Build, a switch 
     await leaves("All off", "switch", "all-off");
     await tab(page, "Settings");
     await click(page, "Restore settings");
-    await click(page, "Confirm restore");
+    const listed = await page.getByTestId("restore-list").innerText();
+    assert.ok(listed.includes(`Packdeck could not open ${plugin} (EACCES), so it left pd-daily in Grok Build terminal as it is.`), `Restore's list names the folder: ${listed}`);
+    assert.doesNotMatch(listed, untrue, "Restore's list");
+    await click(page, "Restore");
     await leaves("Restore", "run Restore", "restore");
 
     reopen();
     assert.deepEqual(files(), published, "the plugin is as it was");
     await click(page, "Restore settings");
-    await click(page, "Confirm restore");
+    await click(page, "Restore");
     await idle(page);
     assert.ok(!fs.existsSync(plugin), "Restore takes the plugin away once its folder opens");
   } finally {
