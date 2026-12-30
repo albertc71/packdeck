@@ -180,3 +180,103 @@ console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_eve
   assert.ok(gDeny.presets.includes("Copilot permissionRequest"));
   await close();
 });
+
+// Background command hooks in Claude Code (async/asyncRewake) and Codex (async) cannot block even on PreToolUse.
+test("Test Run says Claude Code and Codex background command hooks cannot block, including beside a saved guardrail, while synchronous controls still block", async (t) => {
+  const { dir, dom, mount } = panelWindow(t);
+  const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
+  const makeHook = (name: string) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, 'process.stderr.write("Deploys are frozen until Monday.");\nprocess.exit(2);\n');
+    return `"${process.execPath}" "${file}"`;
+  };
+  fs.mkdirSync(homes.claude, { recursive: true });
+  fs.mkdirSync(homes.codex, { recursive: true });
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [{
+        matcher: "Bash",
+        hooks: [
+          { type: "command", command: makeHook("claude-async.mjs"), async: true },
+          { type: "command", command: makeHook("claude-rewake.mjs"), asyncRewake: true },
+          { type: "command", command: makeHook("claude-sync.mjs") },
+        ],
+      }],
+    },
+  }));
+  fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [{
+        matcher: "Bash",
+        hooks: [
+          { type: "command", command: makeHook("codex-async.mjs"), async: true },
+          { type: "command", command: makeHook("codex-sync.mjs") },
+        ],
+      }],
+      PostToolUse: [{
+        matcher: "Bash",
+        hooks: [
+          { type: "command", command: makeHook("codex-post-async.mjs"), async: true },
+        ],
+      }],
+    },
+  }));
+  const engine = openEngine({ home: homes.packdeck, homes, crewEnv: { ...stripAgentEnv(), HOME: dir, USERPROFILE: dir }, allowRoots: [dir], registerWithCli: false });
+  const requests = createPanelRequests(engine);
+  mount(async (name, input) => requests[name](input));
+  const doc = dom.window.document;
+  const press = async (label: string, find: () => HTMLButtonElement | null | undefined) => {
+    await waitForDom(doc, label, () => find()?.disabled === false);
+    find()!.click();
+  };
+  const openScript = (name: string) => () => {
+    const card = [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes(name));
+    return card?.querySelector<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]');
+  };
+  const close = () => doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]');
+  const runScript = async (name: string) => {
+    await press(`the ${name} hook`, openScript(name));
+    await press("Run", () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]'));
+    await waitForDom(doc, `the ${name} result`, () => doc.querySelector('[data-testid="hook-test-result"]'));
+    const result = doc.querySelector('[data-testid="hook-test-result"]')!;
+    const out = {
+      badge: doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent,
+      note: result.textContent!.match(/A background command hook cannot block [^.]+\./)?.[0],
+      withhold: result.textContent!.includes("withhold the tool's result"),
+    };
+    return out;
+  };
+
+  await press("Skills", () => doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]'));
+  await press("Hooks", () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]'));
+
+  assert.deepEqual(await runScript("claude-async.mjs"), { badge: "Deny · does not block", note: "A background command hook cannot block PreToolUse in Claude Code.", withhold: false });
+  await press("Close inspector", close);
+  assert.deepEqual(await runScript("claude-rewake.mjs"), { badge: "Deny · does not block", note: "A background command hook cannot block PreToolUse in Claude Code; exit code 2 still wakes Claude.", withhold: false });
+  await press("Close inspector", close);
+  assert.deepEqual(await runScript("claude-sync.mjs"), { badge: "Deny · blocks action", note: undefined, withhold: false });
+  await press("Close inspector", close);
+  assert.deepEqual(await runScript("codex-post-async.mjs"), { badge: "Deny · does not block", note: "A background command hook cannot block PostToolUse in Codex.", withhold: false });
+  await press("Close inspector", close);
+  assert.deepEqual(await runScript("codex-sync.mjs"), { badge: "Deny · blocks action", note: undefined, withhold: false });
+  await press("Close inspector", close);
+
+  assert.deepEqual(await runScript("codex-async.mjs"), { badge: "Deny · does not block", note: "A background command hook cannot block PreToolUse in Codex.", withhold: false });
+  const guardrails = () => doc.querySelector('section[aria-label="Saved guardrails"]');
+  const guardrailButton = (text: string) => () => [...(guardrails()?.querySelectorAll("button") ?? [])].find((button) => button.textContent === text);
+  const nameInput = guardrails()!.querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!;
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(nameInput, "Async pre-tool");
+  nameInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  const expectSelect = guardrails()!.querySelector<HTMLSelectElement>('[aria-label="Expected decision"]')!;
+  Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, "value")!.set!.call(expectSelect, "deny");
+  expectSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await press("Save case", guardrailButton("Save case"));
+  await waitForDom(doc, "saved case", () => guardrails()!.querySelectorAll('button[aria-label^="Remove "]').length === 1);
+  await press("Preview saved cases", guardrailButton("Preview saved cases"));
+  await press("Verify saved cases", guardrailButton("Verify saved cases"));
+  const results = () => doc.querySelectorAll('ul[aria-label="Guardrail results"] li');
+  await waitForDom(doc, "guardrail results", () => results().length);
+  assert.deepEqual([...results()].map((row) => row.textContent), [
+    "PassAsync pre-tool · Expected deny, observed denyA background command hook cannot block PreToolUse in Codex.",
+  ]);
+});
