@@ -21,7 +21,7 @@ import { profileOwnFile } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import type { FolderView } from "./returned-skills.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
-import { type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { collectingSettingsErrors, type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
@@ -3902,13 +3902,17 @@ export function runDedupeCheck(
 
   const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, isShowing() ? options?.unopened : stopAt("grok"), isShowing() ? options?.unopenedPlugin : undefined);
   // All rows share one settings transaction. Draft it once, and only if a row needs it.
+  const copyChange = options?.copyChange;
   let forecast: ReturnType<DedupeCopyChange> | undefined;
   const changeCache = new Map<string, CopyChange>();
   const changeFor: ReturnType<DedupeCopyChange> = (target) => {
-    if (!options?.copyChange || switchesError) return undefined;
-    forecast ??= options.copyChange({ state, homes, profiles, packs, approvals, switches, grokMode, singleSkillSwitch: settings.singleSkillSwitch === "on" });
+    if (!copyChange || switchesError) return undefined;
     const key = target.kind === "copy" ? `copy:${target.harness}:${target.slug}` : target.kind === "grok-fallback" ? `grok-fallback:${target.slug}` : "grok-compat";
-    if (!changeCache.has(key)) changeCache.set(key, forecast(target));
+    // Library can show partial results, but the fix cannot take an unreadable setting for an empty one.
+    if (!changeCache.has(key)) changeCache.set(key, collectingSettingsErrors(undefined, () => {
+      forecast ??= copyChange({ state, homes, profiles, packs, approvals, switches, grokMode, singleSkillSwitch: settings.singleSkillSwitch === "on" });
+      return forecast(target);
+    }));
     return changeCache.get(key);
   };
 

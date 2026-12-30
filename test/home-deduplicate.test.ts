@@ -10,6 +10,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { agents, readJson } from "./agent-commands.ts";
+import { closed, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles, contents } from "./link-swap.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
@@ -407,6 +408,33 @@ test("Home keeps Deduplicate hidden for a retained plugin-plus-skill hook and of
   assert.equal(homeDedupe().activeDuplicates.filter((item) => item.harness === "claude" && item.kind === "hook").length, 0);
 });
 
+test("Home keeps a removable Claude hook visible but offers no repair while another loaded plugin is closed", { skip: readsEverything || passesThrough }, (t) => {
+  const { root, homes, engine, requests, homeDedupe, allowAllHooks } = makeSandbox(t);
+  const pack = engine.add(hookPack(root, "guard", "echo hi"));
+  allowAllHooks();
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
+  write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo hi" }] }] } }));
+  const removable = homeDedupe();
+  assert.ok(removable.activeDuplicates.some((row) => row.harness === "claude" && row.fixable));
+  for (const folder of [copy, path.join(homes.grok, "plugins", "pd-work")]) {
+    closed([folder], () => {
+      const snapshot = requests["packdeck.snapshot"]();
+      assert.ok(snapshot.unopenedFolders.some((item) => item.path === folder && item.profilePlugin));
+      assert.ok(snapshot.dedupe.activeDuplicates.some((row) => row.harness === "claude"));
+      assert.equal(offersDeduplicate(snapshot.dedupe), false, `closed plugin blocks repair: ${folder}`);
+      assert.throws(() => engine.dedupe({ fix: true }), /cannot check what .* loads from there and changed nothing/);
+      assert.equal(changedListedLoad(snapshot.dedupe, homeDedupe()), false);
+    });
+  }
+  assert.equal(offersDeduplicate(homeDedupe()), true);
+  engine.dedupe({ fix: true });
+  assert.equal(changedListedLoad(removable, homeDedupe()), true);
+});
+
 test("a new unrelated duplicate in a mixed list is not a repair, but losing one repeated load is", (t) => {
   const { homes, homeDedupe } = makeSandbox(t);
   const personal = (commands: string[]) => JSON.stringify({ hooks: { PreToolUse: [{ hooks: commands.map((command) => ({ type: "command", command })) }] } });
@@ -692,6 +720,37 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
   for (const item of cases) {
     const box = makeSandbox(t);
     if (item.setupCase(box, t) !== false) check(box, item.name, item.expected, item.refusal);
+  }
+
+  const malformed = makeSandbox(t);
+  const leak = JSON.stringify({ enabledPlugins: { "pd-leaked@packdeck": true } });
+  write(path.join(malformed.homes.claude, "settings.json"), leak);
+  write(path.join(malformed.homes.claude, "plugins", "installed_plugins.json"), "{broken");
+  const invalid = /installed_plugins\.json could not be read: invalid JSON/;
+  const partial = check(malformed, "invalid-claude-catalog", false, invalid);
+  assert.ok(partial.grokFallbacks.some((item) => item.leaked));
+  assert.match(malformed.requests["packdeck.snapshot"]().settingsError ?? "", invalid);
+
+  if (!readsEverything && process.platform !== "win32") {
+    for (const scenario of ["replacement", "creation", "unchanged"]) {
+      const box = makeSandbox(t);
+      const unchanged = scenario === "unchanged";
+      // Codex already has the required settings; this leak needs a write only in the other homes.
+      if (unchanged) box.engine.dedupe({ fix: true });
+      write(path.join(box.homes.claude, "settings.json"), leak);
+      const folder = unchanged ? box.homes.codex : box.homes.grok;
+      const config = path.join(folder, "config.toml");
+      if (scenario === "replacement") write(config, '[cli]\ninstaller = "internal"\n');
+      const { mode } = fs.statSync(folder);
+      fs.chmodSync(folder, 0o555);
+      try {
+        if (scenario !== "creation") fs.accessSync(config, fs.constants.W_OK);
+        const report = check(box, `read-only-folder-${scenario}`, unchanged, unchanged ? undefined : /EACCES.*mkdtemp/);
+        assert.ok(report.grokFallbacks.some((item) => item.leaked));
+      } finally {
+        fs.chmodSync(folder, mode);
+      }
+    }
   }
 
   for (const scenario of ["rebuild", "marketplace-extra-key", "current", "switch"] as const) {

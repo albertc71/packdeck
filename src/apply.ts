@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
-import { buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type DedupeCopyChange, type ProfilePluginDedupe } from "./dedupe.ts";
+import { assertPluginsOpen, buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type DedupeCopyChange, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
@@ -3094,12 +3094,10 @@ const CODEX_MANIFEST = ".codex-plugin/plugin.json";
 // pack's file to copy with its own permissions. One listed in unread, with the error, could not be read and is left out.
 type PluginEntry = { name: string } & ({ bytes: Buffer; mode: number | null } | { from: string; unread: Map<string, unknown> });
 
-// Whether the published plugin already is what writing these entries would make: the very folder Packdeck's record names,
-// holding exactly these files and their folders, each still the one Packdeck created, with these bytes and permissions.
-// The pack's files and the published ones are both read here, so nothing is taken from their times. A pack's file that
-// cannot be read is added to its entry's unread and compared as left out, so it does not make every switch write the plugin
-// again. Whatever else is missing, extra, linked or cannot be read answers no, and the write that follows then replaces it
-// or names what is wrong.
+// Skipping publication requires the recorded folder, exactly its files and directories, and the original identities,
+// bytes and permissions. A pack file we cannot read counts as omitted so it does not force a rewrite on every switch.
+// For install invalidation only, compare the proposed files with recorded digests and live file modes. That comparison
+// does not verify the published bytes, folder identity or extra entries and cannot authorize skipping publication.
 function alreadyPublished(output: string, base: string, name: string, entries: readonly PluginEntry[], leftOut: SkillOmission[] | "install", codexManifest: (hash: string) => Buffer): boolean {
   try {
     const directory = path.join(base, "generated", "marketplace", "plugins", name);
@@ -5922,8 +5920,15 @@ export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyCh
     const edit: EditAgentSettings = (file, mutate, confirm) => {
       const place = draft(file, (text, at) => {
         const next = mutate(text, at);
-        // commitWrite leaves identical text in place, even when the target has another hard link.
-        if (next !== text) assertPlainWritableSettingsTarget(at, fs.lstatSync(at, { throwIfNoEntry: false }));
+        // commitWrite leaves identical files alone. A creation or replacement needs room to stage beside the file,
+        // or to create the missing folders first, even when the file itself is writable.
+        const prior = fs.lstatSync(at, { throwIfNoEntry: false });
+        if (!prior || next !== text) {
+          assertPlainWritableSettingsTarget(at, prior);
+          let folder = path.dirname(at);
+          while (!prior && path.dirname(folder) !== folder && !fs.statSync(folder, { throwIfNoEntry: false })) folder = path.dirname(folder);
+          fs.accessSync(folder, fs.constants.W_OK | fs.constants.X_OK);
+        }
         return next;
       });
       confirm?.(place);
@@ -5931,6 +5936,7 @@ export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyCh
     };
     let codexPlace: string;
     try {
+      assertPluginsOpen(home, base.homes);
       assertCommandsStopped(home, { readOnly: true });
       checkProfileOwnership(home, options, profiles, state);
       state.takeovers = discoverTakeovers(homes, packs, read, settingsEdit);
