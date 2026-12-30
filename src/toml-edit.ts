@@ -924,6 +924,8 @@ export interface ParsedTomlHook {
   hookIndex: number;
   // An event-table declaration can span unrelated settings. Its readable pieces are not a safe splice range.
   declarationSpans: HookDeclarationSpan[];
+  // Shared reference to the enclosing group's spans so many children and subtables stay linear in memory and time.
+  groupSpans?: HookDeclarationSpan[];
   rawHookIndex?: number;
   groupOrderIndex?: number;
   // Exact character span of the removable block in source text (the [[hooks]] or [[hooks.<Event>]] / [[hooks.<Event>.hooks]] block).
@@ -1662,7 +1664,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         contentEnd,
         groupHeader,
         groupResults: [],
-        groupSpans: [span],
+        groupSpans: !Array.isArray(fields.hooks) && !isDirect ? [span] : [],
         inlineCount: 0,
         lastChildRawEnd: -1,
         parted: false,
@@ -1695,6 +1697,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
           currentEventBlock.inlineCount += 1;
           const parsedInline: ParsedTomlHook = {
             declarationSpans: [{ ...span, inline: { ...hooksSpan!, item: itemRaw } }],
+            groupSpans: currentEventBlock.groupSpans,
             style: "grok-event-table",
             event,
             matcher,
@@ -1752,6 +1755,7 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         const headers = isStringRecord(fields.headers) ? fields.headers : isStringRecord(fields.http_headers) ? fields.http_headers : undefined;
         const parsedDirect: ParsedTomlHook = {
           declarationSpans: [span],
+          groupSpans: currentEventBlock.groupSpans,
           style: "grok-event-table",
           event,
           matcher,
@@ -1852,7 +1856,8 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
         ...(env ? { env } : {}),
         ...(headers ? { headers } : {}),
         ...(last ? { grouped: { group: last.group, hook } } : {}),
-        declarationSpans: [...(ownerBlock?.groupSpans ?? []), span],
+        declarationSpans: [span],
+        ...(ownerBlock ? { groupSpans: ownerBlock.groupSpans } : {}),
         groupIndex,
         hookIndex,
         rawHookIndex,
@@ -1890,7 +1895,6 @@ export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLa
       } else if (last) {
         last.group.set(segs.slice(2).join("."), undefined);
         last.block.groupSpans.push(span);
-        for (const item of last.block.groupResults) item.declarationSpans.push(span);
       }
       // Resolve metadata by TOML ownership, but extend a removable range only for adjacent blocks below.
       const owner = nested && segs.length === 4 ? last?.hook?.entry
@@ -1989,7 +1993,9 @@ export function extractTomlHookDeclaration(
       item.hookIndex === target.hookIndex &&
       fullTarget(item) === wantTarget,
   );
-  return found ? `${found.declarationSpans.map((span) => sliceTomlSpan(text, span)).join("\n\n")}\n` : null;
+  if (!found) return null;
+  const spans = [...(found.groupSpans ?? []), ...found.declarationSpans].sort((a, b) => a.start - b.start);
+  return `${spans.map((span) => sliceTomlSpan(text, span)).join("\n\n")}\n`;
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {

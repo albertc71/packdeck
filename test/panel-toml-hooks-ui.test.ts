@@ -140,14 +140,12 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
     return heading?.nextElementSibling?.textContent?.trim();
   };
 
-  // Hook Inspector for Grok parted hook shows Matcher Bash.
   grokCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
   await waitForDom(doc, "Grok inspector overview", () => doc.querySelector('[data-testid="hook-overview"]'));
   assert.equal(overviewField("Matcher"), "Bash");
   button("Close inspector").click();
   await waitForDom(doc, "Grok inspector closed", () => !doc.querySelector(".inspector-drawer"));
 
-  // Hook Inspector for Codex config.toml hook shows Matcher Read, Read-only with no switch, and isolated Source.
   codexTomlCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')!.click();
   await waitForDom(doc, "Codex inspector overview", () => doc.querySelector('[data-testid="hook-overview"]'));
   const drawer = doc.querySelector(".inspector-drawer")!;
@@ -167,7 +165,6 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
   button("Close inspector").click();
   await waitForDom(doc, "Codex inspector closed", () => !doc.querySelector(".inspector-drawer"));
 
-  // Compact List preserves titles and omits the switch on the read-only Codex config.toml row.
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
   await waitForDom(doc, "compact list rendered", () => audit("tr[data-hook-id]"));
   assert.match(audit("tr[data-hook-id]")!.textContent!, /PreToolUse:Bash:npm run audit/);
@@ -176,7 +173,6 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
   assert.match(codexRow.textContent!, /Read-only/);
   assert.equal(codexRow.querySelectorAll('[role="switch"]').length, 0);
 
-  // Coverage Matrix lists the parted Grok hook and shows the Codex config.toml hook as Read-only.
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
   await waitForDom(doc, "matrix rendered", () => audit('[data-matrix-row-kind="hook"]'));
   assert.match(audit('[data-matrix-row-kind="hook"]')!.textContent!, /PreToolUse:Bash:npm run audit/);
@@ -188,7 +184,6 @@ test("Hooks tab, Coverage Matrix, and Hook Inspector show parted Grok and read-o
   assert.equal(codexMatrixCell.querySelector("button"), null);
   assert.equal(codexMatrixCell.textContent?.trim(), "Read");
 
-  // Filtering by Off status in Hooks view shows an off hook and hides the read-only Codex config.toml hook.
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:grid"]')!.click();
   await waitForDom(doc, "grid restored", () => doc.querySelector(".hook-card"));
   fs.writeFileSync(path.join(dir, "grok", "disabled-hooks"), "user:post_tool_use[0].hooks[0]\n");

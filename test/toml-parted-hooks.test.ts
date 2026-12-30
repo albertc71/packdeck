@@ -240,7 +240,7 @@ test("Grok Build parted config.toml hooks keep their IDs but only a contiguous g
   assert.deepEqual(summary(), apart);
 });
 
-test("Grok Build parted direct-script hook stands by for its true matcher and stays plain when its group has an env subtable", { skip: process.platform === "win32" && "direct shebang standby is POSIX-only" }, (t) => {
+test("library Bash hook stands by for a parted Grok Build direct-script hook's true matcher and stays plain when its group has an env subtable", { skip: process.platform === "win32" && "direct shebang standby is POSIX-only" }, (t) => {
   const { root, homes, panel } = openEnv(t);
   const scriptText = "#!/usr/bin/env node\nprocess.exit(0);\n";
   const packDir = path.join(root, "guard");
@@ -267,7 +267,7 @@ test("Grok Build parted direct-script hook stands by for its true matcher and st
   panel["packdeck.profile.create"]({ name: "Work" });
   panel["packdeck.profile.add"]({ name: "Work", pack: "guard" });
 
-  // Parted Bash group in Grok config.toml stands by for Bash only, never for *.
+  // The library's Bash hook stands by behind Grok's parted Bash hook, never behind *.
   write(
     path.join(homes.grok, "config.toml"),
     `[[hooks.PreToolUse]]\nmatcher = "Bash"\n\n[ui]\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(`"${ownScript}"`)}\n`,
@@ -476,12 +476,34 @@ test("bounded check: Codex config.toml [[hooks.<Event>]] hooks stay read-only, i
   assert.equal(stale, null);
 });
 
-test("Codex config.toml read-only hooks count as loaded in Loadout and appear in current-state profile capture", (t) => {
+test("Codex config.toml read-only hooks count as loaded in Loadout and profile capture while ignored Antigravity events and unreadable Grok disabled-hooks stay excluded", (t) => {
   const { homes, engine } = openEnv(t);
   write(
     path.join(homes.codex, "config.toml"),
     '[[hooks.PreToolUse]]\nmatcher = "Read"\n\n[ui]\ntheme = "dark"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run docs"\n',
   );
+  write(
+    path.join(homes.gemini, "hooks.json"),
+    JSON.stringify({
+      guard: {
+        UserPromptSubmit: [{ hooks: [{ type: "command", command: "npm run prompt-check" }] }],
+      },
+    }),
+  );
+  write(
+    path.join(homes.grok, "config.toml"),
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "npm run grok-toml"\n',
+  );
+  write(
+    path.join(homes.grok, "hooks", "local.json"),
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "npm run grok-json" }] }],
+      },
+    }),
+  );
+  // A directory at disabled-hooks makes it unreadable on every platform, yielding unknown read-only status for Grok.
+  fs.mkdirSync(path.join(homes.grok, "disabled-hooks"), { recursive: true });
 
   const loadout = engine.loadout();
   const codexAgent = loadout.agents.find((agent) => agent.harness === "codex");
@@ -491,9 +513,90 @@ test("Codex config.toml read-only hooks count as loaded in Loadout and appear in
   assert.equal(loadoutHook.resolution, "active");
   assert.equal(loadoutHook.matcher, "Read");
 
+  const antigravityAgent = loadout.agents.find((agent) => agent.harness === "antigravity");
+  const ignoredHook = antigravityAgent?.entries.find((entry) => entry.kind === "hook" && entry.sourceLabel === "gemini/hooks.json");
+  assert.ok(ignoredHook, "Antigravity UserPromptSubmit hook listed in loadout");
+  assert.equal(ignoredHook.resolution, "disabled");
+  assert.equal(ignoredHook.statusDetail, "Antigravity ignores UserPromptSubmit in settings");
+
+  const grokAgent = loadout.agents.find((agent) => agent.harness === "grok");
+  const grokToml = grokAgent?.entries.find((entry) => entry.kind === "hook" && entry.sourceLabel === "grok/config.toml");
+  const grokJson = grokAgent?.entries.find((entry) => entry.kind === "hook" && entry.sourceLabel === "grok/hooks/local.json");
+  assert.ok(grokToml && grokJson, "Grok hooks listed in loadout");
+  assert.equal(grokToml.resolution, "disabled");
+  assert.equal(grokJson.resolution, "disabled");
+
   const capture = engine.previewCurrentStateProfile();
   const omittedHook = capture.omitted.find(
     (entry) => entry.reason === "installed-hook" && entry.kind === "hook" && entry.name === "PreToolUse:Read:npm run docs",
   );
   assert.ok(omittedHook, "Codex config.toml hook named in current-state profile capture omitted list");
+  assert.equal(
+    capture.omitted.some((entry) => entry.name.includes("npm run grok-toml") || entry.name.includes("npm run grok-json")),
+    false,
+    "Grok hooks with unreadable disabled-hooks stay out of known local installed hooks",
+  );
+});
+
+test("readHook omits scriptContent when a Codex config.toml hook points to config.toml itself or a symlink to it", (t) => {
+  const { homes, engine } = openEnv(t);
+  const configFile = path.join(homes.codex, "config.toml");
+  const secretLine = 'API_KEY = "do-not-expose"';
+  const lines = [
+    `[mcp_servers.secret.env]\n${secretLine}\n`,
+    '[[hooks.PreToolUse]]\nmatcher = "Bash"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node ./config.toml"\n',
+  ];
+  if (process.platform !== "win32") {
+    const linkFile = path.join(homes.codex, "alias.mjs");
+    fs.mkdirSync(homes.codex, { recursive: true });
+    fs.writeFileSync(configFile, "");
+    fs.symlinkSync(configFile, linkFile);
+    lines.push('[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "node ./alias.mjs"\n');
+  }
+  write(configFile, lines.join("\n"));
+
+  const tomlHooks = engine.hooks({ harness: "codex" }).filter((h) => h.relativePath === "config.toml");
+  assert.equal(tomlHooks.length, process.platform !== "win32" ? 2 : 1);
+  for (const hook of tomlHooks) {
+    const read = engine.readHook(hook.id);
+    assert.equal(read.scriptPath, undefined);
+    assert.equal(read.scriptContent, undefined);
+    assert.doesNotMatch(read.content, /do-not-expose/);
+  }
+});
+
+test("parseTomlHooks shares groupSpans across children while extractTomlHookDeclaration preserves file order", () => {
+  const subCount = 200;
+  const childCount = 200;
+  const parts = ['[[hooks.PreToolUse]]\nmatcher = "Bash"\n'];
+  for (let i = 0; i < subCount / 2; i += 1) {
+    parts.push(`[hooks.PreToolUse.meta_${i}]\nvalue = "${i}"\n`);
+  }
+  for (let i = 0; i < childCount; i += 1) {
+    parts.push(`[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "echo c-${i}"\n`);
+  }
+  for (let i = subCount / 2; i < subCount; i += 1) {
+    parts.push(`[hooks.PreToolUse.meta_${i}]\nvalue = "${i}"\n`);
+  }
+  const text = parts.join("\n");
+  const parsed = tomlEdit.parseTomlHooks(text);
+  assert.equal(parsed.length, childCount);
+  assert.ok(parsed[0].groupSpans);
+  assert.equal(parsed[0].groupSpans.length, subCount + 1);
+  for (const hook of parsed) {
+    assert.equal(hook.groupSpans, parsed[0].groupSpans);
+    assert.equal(hook.declarationSpans.length, 1);
+  }
+  const extracted = tomlEdit.extractTomlHookDeclaration(text, {
+    event: "PreToolUse",
+    groupIndex: 0,
+    hookIndex: 1,
+    command: "echo c-1",
+  });
+  assert.ok(extracted);
+  const beforePos = extracted.indexOf("[hooks.PreToolUse.meta_0]");
+  const childPos = extracted.indexOf('command = "echo c-1"');
+  const afterPos = extracted.indexOf(`[hooks.PreToolUse.meta_${subCount - 1}]`);
+  assert.ok(beforePos > 0 && beforePos < childPos && childPos < afterPos);
+  assert.equal(extracted.includes('command = "echo c-0"'), false);
 });

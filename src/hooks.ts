@@ -6511,6 +6511,12 @@ const shownSourceRoots = (homes: Homes, home: string) => [
   ...(homes.grokSystem ? [homes.grokSystem] : []),
 ];
 
+export function isCodexConfigTomlHook(hook: Pick<HookRecord, "storage" | "rootId" | "relativePath">): boolean {
+  return hook.storage === "inline-toml"
+    && hook.rootId === "codex"
+    && hook.relativePath === "config.toml";
+}
+
 export function readHookSource(homes: Homes, home: string, id: string): HookSourceRead {
   const hook = scanHooks(homes, home).find((item) => item.id === id);
   if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
@@ -6554,9 +6560,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
     throw new PackdeckError(`hook source is unreadable or exceeds size limit: ${targetFile}`);
   }
   const rawContent = fs.readFileSync(resolved, "utf8");
-  const isCodexConfigToml = hook.storage === "inline-toml"
-    && hook.rootId === "codex"
-    && hook.relativePath === "config.toml";
+  const isCodexConfigToml = isCodexConfigTomlHook(hook);
   let content = rawContent;
   if (isCodexConfigToml) {
     const extracted = extractTomlHookDeclaration(rawContent, {
@@ -6579,7 +6583,15 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   if (hook.command && hook.storage !== "standalone-file") {
     const { own, named } = shownScriptWords(hook, homeInShownCommand(homes));
     const baseDir = shownScriptBase(hook, () => resolved);
-    const read = (word: string | undefined, startsItself = false) => word ? readScript(path.resolve(baseDir, word), allowRoots, startsItself) : null;
+    const read = (word: string | undefined, startsItself = false) => {
+      if (!word) return null;
+      const candidate = path.resolve(baseDir, word);
+      if (isCodexConfigToml) {
+        const candidateReal = safeRealPath(candidate);
+        if (candidateReal && sameSpelling(candidateReal) === sameSpelling(resolved)) return null;
+      }
+      return readScript(candidate, allowRoots, startsItself);
+    };
     script = read(own, true) ?? read(named);
   }
 
