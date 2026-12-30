@@ -54,11 +54,16 @@ const switches: Record<string, (world: World) => string[]> = {
 };
 
 const emptied = (folder: string) => {
-  fs.mkdirSync(`${folder}.away`);
-  for (const name of fs.readdirSync(folder)) fs.renameSync(path.join(folder, name), path.join(`${folder}.away`, name));
+  const away = `${folder}.away`;
+  const moveContents = (from: string, to: string) => {
+    for (const name of fs.readdirSync(from)) fs.renameSync(path.join(from, name), path.join(to, name));
+  };
+  fs.mkdirSync(away);
+  moveContents(folder, away);
   return () => {
-    fs.rmSync(folder, { recursive: true });
-    fs.renameSync(`${folder}.away`, folder);
+    for (const name of fs.readdirSync(folder)) fs.rmSync(path.join(folder, name), { recursive: true });
+    moveContents(away, folder);
+    fs.rmdirSync(away);
   };
 };
 
@@ -267,18 +272,22 @@ for (const { name: agent, folder, files } of [
   }
 });
 
-// Intent: the report that a switch which loses Antigravity's files says nothing of it. A new config.json is prepared beside the
-// old one and then moved over it. Files lost between those steps fail the write by whatever it asks for first.
-test("Antigravity's folder emptied while its settings file is being replaced stops the switch, which names the folder, and Restore leaves nothing behind but the new file prepared there", { skip }, (t) => {
+// Before ownership is saved (openSync after mkdtempSync), an emptied folder can leave only the empty hidden staging
+// directory; once ownership is saved (renameSync), the refusal names the private copy and Restore removes everything.
+test("Antigravity's folder emptied while its settings file is being replaced stops the switch, names the folder and private copy, and Restore leaves no settings copy behind", { skip }, (t) => {
   for (const [name, at] of [["openSync", 0], ["renameSync", 1]] as const) {
     const world = prepared(t);
     const folder = path.join(world.home, antigravity);
     const before = { files: filesOf(world.home), profiles: world.profiles() };
+    const originalEntries = [...new Set([...world.original.keys()].filter((file) => inside(file, [antigravity])).map((file) => path.relative(antigravity, file).split("/")[0]))].sort();
     let back: (() => void) | undefined;
     const original = fs[name] as (...args: unknown[]) => unknown;
     const step = t.mock.method(fs, name, (...args: unknown[]) => {
       const file = String(args[at]);
-      if (!back && path.dirname(file) === folder && path.basename(file).includes("config.json")) back = emptied(folder);
+      const privateOpen = name === "openSync" && path.basename(file) === "owned" &&
+        path.dirname(path.dirname(file)) === folder && path.basename(path.dirname(file)).startsWith(".packdeck-settings-");
+      const publication = name === "renameSync" && file === path.join(folder, "config.json");
+      if (!back && (privateOpen || publication)) back = emptied(folder);
       return original(...args);
     });
     let said = "";
@@ -290,18 +299,33 @@ test("Antigravity's folder emptied while its settings file is being replaced sto
       step.mock.restore();
     }
     const put = [...filesOf(world.home).keys()].filter((file) => inside(file, [antigravity]));
+    const putEntries = fs.readdirSync(folder);
     back!();
     const label = `emptied before ${name}: ${said || "the switch went through"}`;
     assert.ok(said.includes(`Check that Antigravity's folder ${folder} has its files again`), label);
     assert.deepEqual(put, [], label);
-    // The new file prepared there went away with the others. No agent reads it under that name, so it is only named.
+    assert.deepEqual(putEntries, [], label);
     const copies = [...filesOf(world.home).keys()].filter((file) => !before.files.has(file));
     assert.equal(copies.length, name === "renameSync" ? 1 : 0, label);
-    for (const file of copies) assert.ok(said.includes(path.join(world.home, file)), label);
+    if (name === "renameSync") {
+      const privateCopy = path.join(world.home, copies[0]);
+      assert.match(copies[0], /^\.gemini\/config\/\.packdeck-settings-[a-zA-Z0-9]{6}\/owned$/, label);
+      assert.ok(said.includes(`Packdeck kept ${privateCopy}`), label);
+      assert.doesNotMatch(said, /\.config\.json\.[0-9a-f-]+\.tmp/, label);
+    }
     const others = (all: Map<string, string>) => new Map([...all].filter(([file]) => !copies.includes(file)));
     assert.deepEqual({ files: others(filesOf(world.home)), profiles: world.profiles() }, before, label);
     world.engine.restore();
-    assert.deepEqual(others(agentFiles(world.home)), world.original, `${label}, Restore`);
+    assert.deepEqual(agentFiles(world.home), world.original, `${label}, Restore`);
+    const afterEntries = fs.readdirSync(folder).sort();
+    if (name === "renameSync") {
+      assert.deepEqual(afterEntries, originalEntries, `${label}, Restore entries`);
+    } else {
+      const extra = afterEntries.filter((entry) => !originalEntries.includes(entry));
+      assert.equal(extra.length, 1, `${label}, pre-claim empty cell`);
+      assert.match(extra[0], /^\.packdeck-settings-[a-zA-Z0-9]{6}$/, label);
+      assert.deepEqual(fs.readdirSync(path.join(folder, extra[0])), [], `${label}, pre-claim cell is empty`);
+    }
   }
 });
 

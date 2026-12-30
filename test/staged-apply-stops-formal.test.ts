@@ -47,7 +47,7 @@ const KINDS: Record<string, Kind> = {
 // How the disk fails from the chosen write on: that write alone, that write although it was done, or every write after it too,
 // so that putting back fails as well, or only those in an agent's folders, so that Packdeck's own record still works.
 const FAILURES = ["fails once", "is reported as failed though it was done", "fails, and every write after it", "fails, and every write after it in an agent's folders"] as const;
-const WRITES = ["writeFileSync", "renameSync", "mkdirSync", "mkdtempSync", "copyFileSync", "cpSync", "rmSync", "rmdirSync", "unlinkSync", "symlinkSync", "chmodSync", "appendFileSync", "utimesSync"] as const;
+const WRITES = ["writeFileSync", "renameSync", "mkdirSync", "mkdtempSync", "copyFileSync", "cpSync", "rmSync", "rmdirSync", "unlinkSync", "symlinkSync", "linkSync", "chmodSync", "appendFileSync", "utimesSync"] as const;
 
 // The card's own record and the write lock are left out: a disk that cannot take the record back either leaves the set closed.
 const NOT_THE_SET = /[\\/]staged-sets(?:[\\/]|$)|[\\/]\.write-lock|[\\/]\.retired-lock|[\\/]\.lock-/;
@@ -350,6 +350,93 @@ for (const [what, { at, change }] of Object.entries(RECORDS)) {
     assert.deepEqual(changed(before, filesIn(root)), [], "everything is as before once it is moved away");
   });
 }
+
+for (const copyKind of ["replacement", "backup"]) for (const stop of ["preparation", "handoff", "transfer"]) for (const didSave of [false, true]) {
+  test(`Apply is offered again after the ${copyKind} ${stop} save fails (save took effect: ${didSave})`, async (t) => {
+    const root = plainFolder("packdeck-settings-stop-");
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const homes = defaultHomes(root);
+    fs.mkdirSync(homes.claude);
+    const file = path.join(homes.claude, "settings.json");
+    const original = '{"theme":"dark"}\n';
+    fs.writeFileSync(file, original);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    const kind = KINDS["changes a profile and switches it on"];
+    kind.prepare(engine, root);
+    const { id } = await engine.stagedSets.stage({ name: "set.json", text: JSON.stringify({ operations: kind.operations(root) }) });
+    const { ok, digest } = engine.stagedSets.check({ id });
+    assert.ok(ok);
+    const before = filesIn(root);
+    let interrupted = false;
+    const { renameSync, unlinkSync } = fs;
+    const forThisCopy = (copy: string) => path.dirname(copy) === homes.claude && (copyKind === "backup") === path.basename(copy).startsWith(".plugin-backup-");
+    const full = () => Object.assign(new Error("the settings recovery record is full"), { code: "ENOSPC" });
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      const target = String(to);
+      if (!interrupted && stop === "preparation" && path.dirname(target) === homes.packdeck && /^\.settings-write-plugin-.+\.json$/.test(path.basename(target))) {
+        const { stage } = JSON.parse(fs.readFileSync(from, "utf8"));
+        if (forThisCopy(stage.copy)) {
+          assert.equal(fs.existsSync(stage.copy), false);
+          assert.equal(fs.statSync(stage.anchor).size, 0);
+          if (didSave) renameSync(from, to);
+          interrupted = true;
+          throw full();
+        }
+      }
+      if (!interrupted && stop === "handoff" && to === path.join(homes.packdeck, ".plugin-write.json")) {
+        const { prepared = [] } = JSON.parse(fs.readFileSync(from, "utf8")) as { prepared?: { path: string; settings?: { stage?: { anchor: string } } }[] };
+        const copy = prepared.find((item) => item.settings?.stage && forThisCopy(item.path));
+        if (copy) {
+          assert.equal(fs.existsSync(copy.path), false);
+          assert.equal(fs.statSync(copy.settings!.stage!.anchor).size, 0);
+          if (didSave) renameSync(from, to);
+          interrupted = true;
+          throw full();
+        }
+      }
+      renameSync(from, to);
+    });
+    t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+      const place = String(target);
+      if (!interrupted && stop === "transfer" && path.dirname(place) === homes.packdeck && /^\.settings-write-plugin-.+\.json$/.test(path.basename(place))) {
+        const { stage } = JSON.parse(fs.readFileSync(place, "utf8"));
+        if (forThisCopy(stage.copy)) {
+          assert.equal(fs.existsSync(stage.copy), false);
+          assert.equal(fs.statSync(stage.anchor).size, 0);
+          if (didSave) unlinkSync(target);
+          interrupted = true;
+          throw full();
+        }
+      }
+      unlinkSync(target);
+    });
+    try {
+      assert.throws(() => engine.stagedSets.decide({ id, decision: "apply", digest, person: true }), /the settings recovery record is full/);
+    } finally { t.mock.restoreAll(); }
+    assert.equal(interrupted, true);
+    assert.equal(engine.stagedSets.list()[0].decision, undefined);
+    assert.deepEqual(filesIn(root), before);
+    assert.deepEqual(fs.readdirSync(homes.claude), ["settings.json"]);
+    assert.equal(readHistory(homes.packdeck).sets.length, 0);
+    assert.ok(engine.stagedSets.check({ id }).ok);
+  });
+}
+
+test("a plugin replacement changed during confirmation is not installed", (t) => {
+  const root = plainFolder("packdeck-swap-source-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "library");
+  const target = path.join(root, "installed.txt");
+  const source = path.join(root, "replacement.txt");
+  fs.mkdirSync(home);
+  fs.writeFileSync(target, "installed\n");
+  fs.writeFileSync(source, "prepared\n");
+  assert.throws(() => withPluginWrites(home, () => replacePluginPath(target, source, {
+    confirm: () => fs.writeFileSync(source, "edited after preparation\n"),
+  })), /or its replacement changed/);
+  assert.equal(fs.readFileSync(target, "utf8"), "installed\n");
+  assert.equal(fs.readFileSync(source, "utf8"), "edited after preparation\n");
+});
 
 // Source: the review of what a stopped set leaves on Windows, where a skill that was a link comes back as a junction.
 test("a stopped set takes away a link it prepared, also where the system removes such a link only as a folder", (t) => {

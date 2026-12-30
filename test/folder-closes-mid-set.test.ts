@@ -420,13 +420,32 @@ test("a drive that is mounted again under another device number gets its files b
     const before = shown(world);
     const { open } = closing(t, world, folder, ways["is empty"], written(world, file));
     open();
-    const lstat = fs.lstatSync;
-    const { mock } = t.mock.method(fs, "lstatSync", ((at: string, options?: fs.StatSyncOptions) => {
-      const info = lstat(at, options);
-      return info && options?.bigint && inside(String(at), [path.join(world.home, folder)]) ? Object.defineProperty(info, "dev", { value: (info as fs.BigIntStats).dev + 1n }) : info;
-    }) as typeof fs.lstatSync);
-    const remounted = shown(world);
-    mock.restore();
+    const mounted = path.join(world.home, folder);
+    const opened = new Set<number>();
+    const { lstatSync, fstatSync, openSync, closeSync } = fs;
+    const changeDevice = (stat: fs.BigIntStats) => Object.defineProperty(stat, "dev", { value: stat.dev + 1n });
+    const hooks = [
+      t.mock.method(fs, "lstatSync", ((at: string, options?: fs.StatSyncOptions) => {
+        const info = lstatSync(at, options);
+        return info && options?.bigint && inside(at, [mounted]) ? changeDevice(info as fs.BigIntStats) : info;
+      }) as typeof fs.lstatSync),
+      t.mock.method(fs, "openSync", (at: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+        const fd = openSync(at, flags, mode);
+        if (inside(String(at), [mounted])) opened.add(fd);
+        return fd;
+      }),
+      t.mock.method(fs, "fstatSync", ((fd: number, options?: fs.StatOptions) => {
+        const info = fstatSync(fd, options);
+        return options?.bigint && opened.has(fd) ? changeDevice(info as fs.BigIntStats) : info;
+      }) as typeof fs.fstatSync),
+      t.mock.method(fs, "closeSync", (fd: number) => {
+        opened.delete(fd);
+        closeSync(fd);
+      }),
+    ];
+    let remounted: ReturnType<typeof shown>;
+    try { remounted = shown(world); }
+    finally { for (const hook of hooks) hook.mock.restore(); }
     assert.deepEqual([remounted, owed(world), world.engine.recoveryNotices()], [before, [], []], folder);
     world.engine.restore();
     assert.deepEqual(agentFiles(world.home), world.original, folder);
