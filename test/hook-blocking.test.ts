@@ -226,11 +226,12 @@ test("bounded check: a tested hook blocks only where its agent documents it, rea
           if (configEntry.skippedAgents?.includes(dialect)) {
             return { blocks: false, note: 'Codex skips async command hooks configured with onFailure: "block".' };
           }
+          const note = `A background command hook cannot block ${spelled} in ${agent}`;
           return {
             blocks: false,
-            note: dialect === "codex"
-              ? `An async command hook cannot block ${spelled} in Codex.`
-              : `A background command hook cannot block ${spelled} in Claude Code.`,
+            note: dialect === "claude" && configEntry.config.asyncRewake && run.exitCode === 2
+              ? `${note}; exit code 2 still wakes Claude.`
+              : `${note}.`,
           };
         }
         const after = afterwards?.[event];
@@ -1628,7 +1629,7 @@ test("packdeck hooks test reports Claude Code and Codex background command hooks
   assert.deepEqual(lines(await run(claudeRewake.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code; exit code 2 still wakes Claude."]);
   assert.deepEqual(lines(await run(claudeRewakeJson.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
   assert.deepEqual(lines(await run(claudeAllow.id)), ["Verdict:  allow", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
-  assert.deepEqual(lines(await run(claudeCrash.id)), ["Verdict:  fail-closed (does not block)", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
+  assert.deepEqual(lines(await run(claudeCrash.id)), ["Verdict:  fail-open", "Blocking: A background command hook cannot block PreToolUse in Claude Code."]);
   assert.deepEqual(lines(await run(claudeSync.id)), ["Verdict:  deny (blocks action)"]);
   assert.deepEqual(lines(await run(claudeHttp.id, "--allow-http")), ["Verdict:  deny (blocks action)"]);
 
@@ -1641,7 +1642,7 @@ test("packdeck hooks test reports Claude Code and Codex background command hooks
 
   assert.deepEqual(lines(await run(codexAsync.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
   assert.deepEqual(lines(await run(codexAllow.id)), ["Verdict:  allow", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
-  assert.deepEqual(lines(await run(codexCrash.id)), ["Verdict:  fail-closed (does not block)", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
+  assert.deepEqual(lines(await run(codexCrash.id)), ["Verdict:  fail-open", "Blocking: A background command hook cannot block PreToolUse in Codex."]);
   assert.deepEqual(lines(await run(codexRewakeOnly.id)), ["Verdict:  deny (blocks action)"]);
   assert.deepEqual(lines(await run(codexSync.id)), ["Verdict:  deny (blocks action)"]);
   assert.deepEqual(lines(await run(codexPostAsync.id)), ["Verdict:  deny (does not block)", "Blocking: A background command hook cannot block PostToolUse in Codex."]);

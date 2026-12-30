@@ -9,7 +9,7 @@ export interface HookFailureConfig {
   failClosed?: boolean;
   onFailure?: HookFailureAction;
   enforced?: boolean;
-  prompt?: boolean;
+  prompt?: true;
   async?: boolean;
   asyncRewake?: boolean;
 }

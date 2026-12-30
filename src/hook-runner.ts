@@ -2365,6 +2365,7 @@ function hookFailureConfig(hook: HookRecord): HookFailureConfig {
     failClosed: hook.failClosed,
     onFailure: hook.onFailure,
     enforced: hook.enforced,
+    ...(hook.prompt ? { prompt: true } : {}),
     ...(hook.async ? { async: true } : {}),
     ...(hook.asyncRewake ? { asyncRewake: true } : {}),
   };
