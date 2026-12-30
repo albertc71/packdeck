@@ -1503,7 +1503,10 @@ test("bounded check: Claude Code and Codex background command hooks never block 
                 if (run.cancelled) {
                   assert.deepEqual([verdict.kind, verdict.blocksAction, verdict.blockNote], ["cancelled", false, undefined], context);
                 } else if (eventUnblockable) {
-                  assert.deepEqual([verdict.blocksAction, verdict.blockNote], [false, `A hook cannot block ${spelled} in ${agent}.`], context);
+                  const expectedNote = dialect === "codex" && event === "Interrupt" && how === "returns continue: false"
+                    ? `A hook cannot block ${spelled} in ${agent}. Codex refuses this answer: continue is not an accepted field.`
+                    : `A hook cannot block ${spelled} in ${agent}.`;
+                  assert.deepEqual([verdict.blocksAction, verdict.blockNote], [false, expectedNote], context);
                 } else if (background) {
                   const expectedNote = dialect === "claude" && flag.asyncRewake && run.exitCode === 2
                     ? `A background command hook cannot block ${spelled} in ${agent}; exit code 2 still wakes Claude.`
