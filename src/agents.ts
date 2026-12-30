@@ -8,6 +8,7 @@ import {
   readGrokCompatState,
   readGrokSubagentTogglesFromFile,
   SKIP_DIRS,
+  tomlScalarParts,
   type DedupeOverlap,
   type DedupeWarning,
 } from "./dedupe.ts";
@@ -309,6 +310,7 @@ function scanAgentDir(
           opts.state,
           opts.grokConfigFile,
           `toml-keyu:[subagents.toggle]/${encodeURIComponent(meta.name)}`,
+          (wrote) => wrote !== undefined && tomlScalarParts(wrote).value === "false",
         );
         const status: EntityStateStatus = disabled
           ? byPackdeck

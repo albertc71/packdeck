@@ -3456,7 +3456,7 @@ function scanStandardJsonHookFile(
             const disabledByExact = Boolean(grokHookName && opts.grokDisabledState?.names.has(grokHookName));
             if (disabledByExact && grokHookName) {
               const byPackdeck = opts.grokDisabledFile
-                ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`)
+                ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`, "present")
                 : false;
               const status: EntityStateStatus = byPackdeck ? "off-packdeck" : "off-external";
               const sharedInFile = (grokNameCounts.get(grokHookName) ?? 0) > 1;
@@ -3653,7 +3653,7 @@ function scanAntigravityHooksJson(
   for (const [groupName, groupVal] of Object.entries(doc)) {
     if (!isRecord(groupVal)) continue;
     const enabled = groupVal.enabled !== false;
-    const byPackdeck = !enabled && journalHasPointer(state, filePath, `jsonu:${encodeURIComponent(groupName)}/enabled`);
+    const byPackdeck = !enabled && journalHasPointer(state, filePath, `jsonu:${encodeURIComponent(groupName)}/enabled`, "false");
     const status: EntityStateStatus = enabled ? "on" : byPackdeck ? "off-packdeck" : "off-external";
     for (const { rawEvent, normEvent, matcher, groupIndex, hookIndex, flatEntry, details } of antigravityGroupHooks(groupVal)) {
       if (!Array.isArray(records)) {
@@ -3805,7 +3805,7 @@ function scanTomlHookFile(
       };
     } else if (grokHookName && opts.grokDisabledState?.names.has(grokHookName)) {
       const byPackdeck = opts.grokDisabledFile
-        ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`)
+        ? journalHasPointer(opts.state, opts.grokDisabledFile, `line:${encodeURIComponent(grokHookName)}`, "present")
         : false;
       const status: EntityStateStatus = byPackdeck ? "off-packdeck" : "off-external";
       if ((grokNameCounts.get(grokHookName) ?? 0) > 1) {
@@ -3989,7 +3989,7 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
     const relPath = path.relative(extDir, targetPath).split(path.sep).join("/");
     const matchedExcl = exclusions.find((entry) => piExtensionMatches(entry, targetPath, piHome));
     const disabled = matchedExcl !== undefined;
-    const byPackdeck = disabled && journalHasPointer(state, piSettingsFile, `jarrayu:extensions/${encodeURIComponent(matchedExcl)}`);
+    const byPackdeck = disabled && journalHasPointer(state, piSettingsFile, `jarrayu:extensions/${encodeURIComponent(matchedExcl)}`, "present");
     const status: EntityStateStatus = disabled ? (byPackdeck ? "off-packdeck" : "off-external") : "on";
     records.push({
       id: `pi:ext:${relPath}`,

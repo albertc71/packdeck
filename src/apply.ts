@@ -6850,21 +6850,24 @@ const bookKey = (file: string): string => copyKey(file);
 
 // Match the resolved folder and filename settingsPlace writes to, without re-resolving saved book paths
 // (so a folder later replaced by a link cannot lend its record to another file) and refusing a symlinked
-// settings file (which settingsPlace never writes through).
-export function journalHasPointer(state: StateFile, filePath: string, pointer: string): boolean {
+// settings file (which settingsPlace never writes through). Only an entry whose last recorded write matches
+// expectedWrote counts, so enabling an externally disabled item never claims a later manual switch-off.
+export function journalHasPointer(
+  state: StateFile,
+  filePath: string,
+  pointer: string,
+  expectedWrote: string | ((wrote: string | undefined) => boolean),
+): boolean {
   const file = path.resolve(filePath);
-  const folder = resolvedPlace(path.dirname(file));
-  if (folder === null) return false;
-  const place = path.join(folder, path.basename(file));
-  try {
-    if (fs.lstatSync(place, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
-  } catch {
-    return false;
-  }
+  const place = placeIf(file, [path.dirname(file)]);
+  if (place === null) return false;
   const target = normalizePath(place);
+  const matches = typeof expectedWrote === "function"
+    ? expectedWrote
+    : (wrote: string | undefined) => wrote === expectedWrote;
   for (const book of Object.values(state.files)) {
     if (normalizePath(book.path) !== target) continue;
-    if (book.entries.some((entry) => entry.pointer === pointer)) return true;
+    if (book.entries.some((entry) => entry.pointer === pointer && matches(entry.wrote))) return true;
   }
   return false;
 }
@@ -7057,8 +7060,11 @@ function rememberJsonArray(
     next = setJsonKey(next, keyPath, key, []);
   }
   const current = jsonArray(next, keyPath, key);
-  for (const item of [...add, ...remove]) {
-    remember(state, file, `${encoded ? "jarrayu" : "jarray"}:${[...keyPath, key].join("/")}/${encoded ? encodeURIComponent(item) : item}`, current.includes(item) ? "present" : "absent");
+  for (const item of remove) {
+    remember(state, file, `${encoded ? "jarrayu" : "jarray"}:${[...keyPath, key].join("/")}/${encoded ? encodeURIComponent(item) : item}`, current.includes(item) ? "present" : "absent", "absent");
+  }
+  for (const item of add) {
+    remember(state, file, `${encoded ? "jarrayu" : "jarray"}:${[...keyPath, key].join("/")}/${encoded ? encodeURIComponent(item) : item}`, current.includes(item) ? "present" : "absent", "present");
   }
   return editJsonStringArray(next, keyPath, key, add, remove);
 }

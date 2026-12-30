@@ -1,7 +1,8 @@
 // Intent: VISION.md and linked-home switch-off labels — every subagent or hook that Packdeck switched off in an
 // agent's settings reads as off-packdeck whether the agent's home folder is plain or reached through a link, while
-// one switched off outside Packdeck, reached through a link repointed to another folder, or read through a symlinked
-// settings file reads as off-external (or read-only when the reader refuses non-plain files).
+// one switched off outside Packdeck (including after Packdeck only enabled it), reached through a link repointed to
+// another folder, or read through a symlinked settings file reads as off-external (or read-only when the reader
+// refuses non-plain files).
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,7 +10,7 @@ import test, { type TestContext } from "node:test";
 import { journalHasPointer, switchNativeHooks } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
-import { loadState } from "../src/store.ts";
+import { loadState, saveState } from "../src/store.ts";
 import { commandHome } from "./command-home.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -74,7 +75,7 @@ function seedWorld(root: string, layout: HomeLayout) {
     path.join(grok.home, "config.toml"),
     [
       "[subagents.toggle]",
-      "ext-agent = false",
+      "ext-agent = false # keep external comment",
       "",
       "[[hooks.PreToolUse]]",
       'matcher = "Write"',
@@ -234,50 +235,50 @@ test("bounded check: Packdeck switch-offs read off-packdeck and external/repoint
     assert.equal(hookStatus(piOursId, "pi"), "on", `${layout}: pi returns to on`);
   }
 
-  {
-    const root = scratchFolder(t, "packdeck-linked-repoint-");
-    const { homes, options, engine, grok, gemini, pi } = seedWorld(root, "direct-link");
-    engine.toggleAgent("grok:agent:agents/audit.md", false, "grok");
-    switchNativeHooks(homes.packdeck, options, [{ agent: "grok", name: "global/audit:pre_tool_use[0].hooks[0]" }], false);
-    const agyId = engine.hooks().find((h) => h.command === "echo agy-ours")!.id;
-    engine.toggleHook(agyId, false, "antigravity");
-    engine.toggleHook("pi:ext:guard.ts", false, "pi");
+  const setupSwitchedOff = (prefix: string, layout: HomeLayout) => {
+    const root = scratchFolder(t, prefix);
+    const world = seedWorld(root, layout);
+    world.engine.toggleAgent("grok:agent:agents/audit.md", false, "grok");
+    switchNativeHooks(world.homes.packdeck, world.options, [{ agent: "grok", name: "global/audit:pre_tool_use[0].hooks[0]" }], false);
+    const agyId = world.engine.hooks().find((h) => h.command === "echo agy-ours")!.id;
+    world.engine.toggleHook(agyId, false, "antigravity");
+    world.engine.toggleHook("pi:ext:guard.ts", false, "pi");
+    return { root, ...world };
+  };
 
-    for (const [link, real] of [[grok.home, grok.real], [gemini.home, gemini.real], [pi.home, pi.real]] as const) {
+  const assertUnowned = (
+    world: ReturnType<typeof setupSwitchedOff>,
+    label: string,
+    grokHookStatus: "off-external" | "read-only" = "off-external",
+  ) => {
+    assert.equal(world.engine.agents().find((a) => a.id === "grok:agent:agents/audit.md")?.states[0].status, "off-external", `${label} grok subagent`);
+    assert.equal(world.engine.hooks().find((h) => h.command === "echo json-ours")?.states[0].status, grokHookStatus, `${label} grok hook`);
+    assert.equal(world.engine.hooks().find((h) => h.command === "echo agy-ours")?.states[0].status, "off-external", `${label} antigravity hook`);
+    assert.equal(world.engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", `${label} pi extension`);
+  };
+
+  {
+    const world = setupSwitchedOff("packdeck-linked-repoint-", "direct-link");
+    for (const [link, real] of [[world.grok.home, world.grok.real], [world.gemini.home, world.gemini.real], [world.pi.home, world.pi.real]] as const) {
       const other = `${real}-other`;
       fs.cpSync(real, other, { recursive: true });
       fs.rmSync(link);
       fs.symlinkSync(other, link, "junction");
     }
-
-    assert.equal(engine.agents().find((a) => a.id === "grok:agent:agents/audit.md")?.states[0].status, "off-external", "repointed grok subagent");
-    assert.equal(engine.hooks().find((h) => h.command === "echo json-ours")?.states[0].status, "off-external", "repointed grok hook");
-    assert.equal(engine.hooks().find((h) => h.command === "echo agy-ours")?.states[0].status, "off-external", "repointed antigravity hook");
-    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "repointed pi extension");
+    assertUnowned(world, "repointed");
     cases += 4;
   }
 
   // Saved book paths must stay unresolved so a plain folder later replaced by a link cannot lend its journal.
   {
-    const root = scratchFolder(t, "packdeck-plain-to-link-");
-    const { homes, options, engine, grok, gemini, pi } = seedWorld(root, "plain");
-    engine.toggleAgent("grok:agent:agents/audit.md", false, "grok");
-    switchNativeHooks(homes.packdeck, options, [{ agent: "grok", name: "global/audit:pre_tool_use[0].hooks[0]" }], false);
-    const agyId = engine.hooks().find((h) => h.command === "echo agy-ours")!.id;
-    engine.toggleHook(agyId, false, "antigravity");
-    engine.toggleHook("pi:ext:guard.ts", false, "pi");
-
-    for (const dir of [grok.home, gemini.home, pi.home]) {
+    const world = setupSwitchedOff("packdeck-plain-to-link-", "plain");
+    for (const dir of [world.grok.home, world.gemini.home, world.pi.home]) {
       const externalCopy = `${dir}-external-target`;
       fs.cpSync(dir, externalCopy, { recursive: true });
       fs.rmSync(dir, { recursive: true, force: true });
       fs.symlinkSync(externalCopy, dir, "junction");
     }
-
-    assert.equal(engine.agents().find((a) => a.id === "grok:agent:agents/audit.md")?.states[0].status, "off-external", "plain-to-link grok subagent");
-    assert.equal(engine.hooks().find((h) => h.command === "echo json-ours")?.states[0].status, "off-external", "plain-to-link grok hook");
-    assert.equal(engine.hooks().find((h) => h.command === "echo agy-ours")?.states[0].status, "off-external", "plain-to-link antigravity hook");
-    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "plain-to-link pi extension");
+    assertUnowned(world, "plain-to-link");
     cases += 4;
   }
 
@@ -285,41 +286,116 @@ test("bounded check: Packdeck switch-offs read off-packdeck and external/repoint
   {
     const root = scratchFolder(t, "packdeck-linked-settings-file-");
     if (canLinkFiles(t, root)) {
-      const { homes, options, engine, grok, gemini, pi } = seedWorld(root, "direct-link");
-      engine.toggleAgent("grok:agent:agents/audit.md", false, "grok");
-      switchNativeHooks(homes.packdeck, options, [{ agent: "grok", name: "global/audit:pre_tool_use[0].hooks[0]" }], false);
-      const agyId = engine.hooks().find((h) => h.command === "echo agy-ours")!.id;
-      engine.toggleHook(agyId, false, "antigravity");
-      engine.toggleHook("pi:ext:guard.ts", false, "pi");
-
-      const extDir = path.join(root, "external-files");
+      const world = setupSwitchedOff("packdeck-linked-settings-world-", "direct-link");
+      const extDir = path.join(world.root, "external-files");
       fs.mkdirSync(extDir, { recursive: true });
       for (const [label, file] of [
-        ["grok-config.toml", path.join(grok.real, "config.toml")],
-        ["grok-disabled-hooks", path.join(grok.real, "disabled-hooks")],
-        ["agy-hooks.json", path.join(gemini.real, "hooks.json")],
-        ["pi-settings.json", path.join(pi.real, "settings.json")],
+        ["grok-config.toml", path.join(world.grok.real, "config.toml")],
+        ["grok-disabled-hooks", path.join(world.grok.real, "disabled-hooks")],
+        ["agy-hooks.json", path.join(world.gemini.real, "hooks.json")],
+        ["pi-settings.json", path.join(world.pi.real, "settings.json")],
       ] as const) {
         const target = path.join(extDir, label);
         fs.copyFileSync(file, target);
         fs.rmSync(file);
         fs.symlinkSync(target, file);
       }
-
-      assert.equal(engine.agents().find((a) => a.id === "grok:agent:agents/audit.md")?.states[0].status, "off-external", "symlinked grok config.toml");
-      assert.equal(engine.hooks().find((h) => h.command === "echo json-ours")?.states[0].status, "read-only", "symlinked grok disabled-hooks is refused as unreadable");
+      assertUnowned(world, "symlinked", "read-only");
       assert.equal(
-        journalHasPointer(loadState(homes.packdeck), path.join(grok.home, "disabled-hooks"), `line:${encodeURIComponent("global/audit:pre_tool_use[0].hooks[0]")}`),
+        journalHasPointer(loadState(world.homes.packdeck), path.join(world.grok.home, "disabled-hooks"), `line:${encodeURIComponent("global/audit:pre_tool_use[0].hooks[0]")}`, "present"),
         false,
         "journalHasPointer refuses symlinked disabled-hooks",
       );
-      assert.equal(engine.hooks().find((h) => h.command === "echo agy-ours")?.states[0].status, "off-external", "symlinked antigravity hooks.json");
-      assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "symlinked pi settings.json");
       cases += 4;
     }
   }
 
-  assert.ok(cases === 76 || cases === 72, `expected 76 (or 72 without file symlinks) bounded cases, ran ${cases}`);
+  // Enabling an externally disabled item records an on-write for Restore; a later manual switch-off must still read
+  // off-external across all callers, without discarding the original before value that Restore needs.
+  for (const layout of ["plain", "direct-link"] as const) {
+    const root = scratchFolder(t, `packdeck-re-disable-${layout}-`);
+    const { engine, grok, gemini, pi, piExt } = seedWorld(root, layout);
+    const grokConfigFile = path.join(grok.home, "config.toml");
+    const grokDisabledFile = path.join(grok.home, "disabled-hooks");
+    const agyHooksFile = path.join(gemini.home, "hooks.json");
+    const piSettingsFile = path.join(pi.home, "settings.json");
+
+    const origGrokConfig = fs.readFileSync(grokConfigFile, "utf8");
+    const origGrokDisabled = fs.readFileSync(grokDisabledFile, "utf8");
+    const origAgyHooks = fs.readFileSync(agyHooksFile, "utf8");
+    const origPiSettings = fs.readFileSync(piSettingsFile, "utf8");
+
+    const extJsonId = engine.hooks().find((h) => h.command === "echo json-ext")!.id;
+    const extTomlId = engine.hooks().find((h) => h.command === "echo toml-ext")!.id;
+    const extReqId = engine.hooks().find((h) => h.command === "echo req-ext")!.id;
+    const extAgyId = engine.hooks().find((h) => h.command === "echo agy-ext")!.id;
+
+    engine.toggleAgent("grok:agent:agents/ext-agent.md", true, "grok");
+    engine.toggleHook(extJsonId, true, "grok");
+    engine.toggleHook(extTomlId, true, "grok");
+    engine.toggleHook(extReqId, true, "grok");
+    engine.toggleHook(extAgyId, true, "antigravity");
+    engine.toggleHook("pi:ext:manual.ts", true, "pi");
+
+    assert.equal(engine.agents().find((a) => a.id === "grok:agent:agents/ext-agent.md")?.states[0].status, "on", `${layout}: ext-agent enabled`);
+    assert.equal(engine.hooks().find((h) => h.id === extJsonId)?.states[0].status, "on", `${layout}: json-ext enabled`);
+    assert.equal(engine.hooks().find((h) => h.id === extTomlId)?.states[0].status, "on", `${layout}: toml-ext enabled`);
+    assert.equal(engine.hooks().find((h) => h.id === extReqId)?.states[0].status, "on", `${layout}: req-ext enabled`);
+    assert.equal(engine.hooks().find((h) => h.id === extAgyId)?.states[0].status, "on", `${layout}: agy-ext enabled`);
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:manual.ts")?.states[0].status, "on", `${layout}: manual.ts enabled`);
+
+    fs.writeFileSync(grokConfigFile, origGrokConfig);
+    fs.writeFileSync(grokDisabledFile, origGrokDisabled);
+    fs.writeFileSync(agyHooksFile, origAgyHooks);
+    fs.writeFileSync(piSettingsFile, json({ extensions: [`-${piExt}`] }));
+
+    assert.equal(engine.agents().find((a) => a.id === "grok:agent:agents/ext-agent.md")?.states[0].status, "off-external", `${layout}: re-disabled ext-agent reads off-external`);
+    assert.equal(engine.hooks().find((h) => h.id === extJsonId)?.states[0].status, "off-external", `${layout}: re-disabled json-ext reads off-external`);
+    assert.equal(engine.hooks().find((h) => h.id === extTomlId)?.states[0].status, "off-external", `${layout}: re-disabled toml-ext reads off-external`);
+    assert.equal(engine.hooks().find((h) => h.id === extReqId)?.states[0].status, "off-external", `${layout}: re-disabled req-ext reads off-external`);
+    assert.equal(engine.hooks().find((h) => h.id === extAgyId)?.states[0].status, "off-external", `${layout}: re-disabled agy-ext reads off-external`);
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:manual.ts")?.states[0].status, "off-external", `${layout}: re-disabled manual.ts reads off-external`);
+    cases += 6;
+
+    engine.toggleAgent("grok:agent:agents/ext-agent.md", true, "grok");
+    engine.toggleAgent("grok:agent:agents/ext-agent.md", false, "grok");
+    assert.equal(engine.agents().find((a) => a.id === "grok:agent:agents/ext-agent.md")?.states[0].status, "off-packdeck", `${layout}: Packdeck off with inline comment reads off-packdeck`);
+    engine.toggleHook("pi:ext:manual.ts", true, "pi");
+    engine.toggleHook("pi:ext:manual.ts", false, "pi");
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:manual.ts")?.states[0].status, "off-packdeck", `${layout}: Packdeck off on Pi reads off-packdeck`);
+    engine.toggleHook("pi:ext:manual.ts", true, "pi");
+    engine.restore(true);
+    assert.equal(fs.readFileSync(grokConfigFile, "utf8"), origGrokConfig, `${layout}: restore kept original grok config.toml`);
+    assert.equal(fs.readFileSync(grokDisabledFile, "utf8"), origGrokDisabled, `${layout}: restore kept original disabled-hooks`);
+    assert.equal(fs.readFileSync(agyHooksFile, "utf8"), origAgyHooks, `${layout}: restore kept original hooks.json`);
+    assert.deepEqual(JSON.parse(fs.readFileSync(piSettingsFile, "utf8")), JSON.parse(origPiSettings), `${layout}: restore kept original Pi settings.json`);
+  }
+
+  // An originally-on Pi extension switched off then back on by Packdeck must read off-external if later disabled
+  // by hand, and a legacy journal entry lacking wrote must not guess ownership from before.
+  {
+    const root = scratchFolder(t, "packdeck-pi-direction-");
+    const { homes, engine, pi, piOurs } = seedWorld(root, "direct-link");
+    const piSettingsFile = path.join(pi.home, "settings.json");
+    engine.toggleHook("pi:ext:guard.ts", false, "pi");
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-packdeck");
+    engine.toggleHook("pi:ext:guard.ts", true, "pi");
+    const doc = JSON.parse(fs.readFileSync(piSettingsFile, "utf8")) as { extensions: string[] };
+    doc.extensions.push(`-${piOurs}`);
+    fs.writeFileSync(piSettingsFile, json(doc));
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "pi off -> on -> manual off reads off-external");
+    cases += 1;
+
+    const state = loadState(homes.packdeck);
+    for (const book of Object.values(state.files)) {
+      for (const entry of book.entries) delete entry.wrote;
+    }
+    saveState(homes.packdeck, state);
+    assert.equal(engine.hooks().find((h) => h.id === "pi:ext:guard.ts")?.states[0].status, "off-external", "legacy pi journal without wrote does not guess off-packdeck");
+    cases += 1;
+  }
+
+  assert.ok(cases === 90 || cases === 86, `expected 90 (or 86 without file symlinks) bounded cases, ran ${cases}`);
 });
 
 test("CLI packdeck agents and hooks report off-packdeck for Packdeck switch-offs and off-external for external ones in a linked Grok home", async (t: TestContext) => {
