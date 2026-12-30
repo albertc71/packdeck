@@ -11,7 +11,9 @@ import { openEngine } from "../src/engine.ts";
 import { ignoredLinkPartNotice } from "../src/ignored-link-part.ts";
 import type { NetworkOptions } from "../src/net-guard.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
+import { existingGitRemote } from "../src/pack-recovery.ts";
 import { sanitizeRemoteSource } from "../src/profile-sync.ts";
+import { addPack, parseSource } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
 import { answer, fixtureGitEnv, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
 import { localGitTransport } from "./local-git-transport.ts";
@@ -183,6 +185,145 @@ test("packdeck add reads a relative folder as that folder when its name also rea
       assert.equal(pack.source, path.join(root, typed));
       assert.equal(pack.commit, null);
       assert.deepEqual(pack.skills.map(({ name }) => name), ["release-notes"]);
+    }
+  } finally {
+    process.chdir(before);
+  }
+});
+
+test("packdeck add uses a local checkout beneath github.com and still accepts GitHub links", async (t) => {
+  const { root, env, commits, library } = await repository(t);
+  const bare = `github.com/${packId}`;
+  const local = path.join(root, bare);
+  const skill = path.join("release-notes", "SKILL.md");
+  const text = "---\nname: release-notes\ndescription: Write release notes.\n---\n\nList local changes first.\n";
+  fs.mkdirSync(path.join(local, path.dirname(skill)), { recursive: true });
+  fs.writeFileSync(path.join(local, skill), text);
+  if (process.platform !== "win32") {
+    // On POSIX the filesystem can resolve https:// as a folder named https: followed by separators.
+    fs.mkdirSync(path.join(root, "https:", bare), { recursive: true });
+  }
+  const remoteOnly = path.join(root, "remote-only");
+  fs.mkdirSync(remoteOnly);
+
+  const add = (source: string, cwd = root) => {
+    const { home, saved } = library();
+    const result = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../src/bin.js"), "add", source], {
+      cwd, encoding: "utf8",
+      env: { ...fixtureGitEnv, ...env, HOME: root, USERPROFILE: root, PACKDECK_HOME: home, PACKDECK_REGISTER_CLI: "0" },
+    });
+    assert.equal(result.status, 0, `${source}: ${result.stderr}`);
+    return { home, saved, shown: JSON.parse(result.stdout) };
+  };
+  for (const source of [local, `./${bare}`, bare]) {
+    const { home, shown } = add(source);
+    assert.equal(shown.id, "skills", source);
+    const directory = packDir(home, shown.id);
+    const pack: PackRecord = JSON.parse(fs.readFileSync(path.join(directory, "pack.json"), "utf8"));
+    assert.equal(pack.source, local, source);
+    assert.equal(pack.commit, null, source);
+    assert.equal(fs.readFileSync(path.join(directory, "files", skill), "utf8"), text, source);
+  }
+  assert.equal(add(repoLink).saved().commit, commits.head);
+  assert.equal(add(`${bare}#v1.2`, remoteOnly).saved().commit, commits.tagged);
+});
+
+test("bare local github.com checkouts never collide with saved remote packs or break updates, and non-matching local paths fail locally", async (t) => {
+  const { root, advance, commits, library } = await repository(t);
+  const bare = `github.com/${packId}`;
+  const local = path.join(root, bare);
+  const skill = path.join("release-notes", "SKILL.md");
+  const text = "---\nname: release-notes\ndescription: Write release notes.\n---\n\nList local changes first.\n";
+  fs.mkdirSync(path.join(local, path.dirname(skill)), { recursive: true });
+  fs.writeFileSync(path.join(local, skill), text);
+  const broken = path.join(root, "github.com", "example", "broken");
+  fs.symlinkSync(path.join(root, "does-not-exist"), broken, "junction");
+  const regular = path.join(root, "github.com", "example", "regular");
+  fs.writeFileSync(regular, "not a folder\n");
+
+  const before = process.cwd();
+  process.chdir(root);
+  try {
+    // 1. A saved remote pack recorded as bare github.com/owner/repo must not intercept adding a local folder of that path.
+    for (const direct of [false, true]) for (const lostFiles of [false, true]) {
+      const { home, engine, saved, record } = library();
+      engine.add(packId);
+      const remoteRecord: PackRecord = { ...saved(), source: bare };
+      fs.writeFileSync(record, JSON.stringify(remoteRecord));
+      if (lostFiles) fs.rmSync(path.join(packDir(home, packId), "files"), { recursive: true });
+      const added = direct ? addPack(home, bare, ["release-notes"]) : engine.add(bare, ["release-notes"]);
+      assert.equal(added.id, "skills");
+      assert.equal(added.source, local);
+      assert.equal(added.commit, null);
+      assert.equal(fs.readFileSync(path.join(packDir(home, "skills"), "files", skill), "utf8"), text);
+      assert.deepEqual(saved(), remoteRecord);
+    }
+
+    // 2. Missing, broken-symlink, unexpanded and non-GitHub URL forms must not fall back to GitHub; a regular file stays local.
+    const localOnlyFailures = [
+      path.join(root, "missing", bare),
+      `./github.com/${packId}-missing`,
+      `../${path.basename(root)}/github.com/${packId}-missing`,
+      `~/src/${bare}`,
+      `./github.com/example/broken`,
+      `https://evil.example/${bare}`,
+    ];
+    for (const source of localOnlyFailures) {
+      assert.throws(() => parseSource(source), /cannot add .* not a GitHub pack or a folder/, source);
+    }
+    assert.deepEqual(
+      { git: parseSource("./github.com/example/regular").git, local: parseSource("./github.com/example/regular").local },
+      { git: null, local: regular },
+    );
+    assert.equal(existingGitRemote(local), null);
+    assert.equal(existingGitRemote(`http://evil.example/${bare}`), null);
+    for (const source of [bare, `git@github.com:${packId}.git`, `ssh://git@github.com/${packId}.git`, `${repoLink}?tab=readme`]) {
+      assert.equal(existingGitRemote(source)?.remote, `${repoLink}.git`, source);
+    }
+
+    // 3. Updating a recorded remote pack with source github.com/owner/repo must ignore a local folder of that name in cwd.
+    for (const legacy of [false, true]) {
+      const { engine, saved, record } = library();
+      engine.add(packId);
+      const prior: PackRecord = { ...saved(), source: bare };
+      if (legacy) delete prior.refresh;
+      fs.writeFileSync(record, JSON.stringify(prior));
+      const latest = advance(`Advance remote past ${commits.head.slice(0, 7)} (${legacy ? "legacy" : "refresh"}).`);
+      engine.setPackUpdates(true);
+      const updated = await engine.update(packId);
+      assert.equal(updated.after, latest);
+      assert.equal(saved().source, bare);
+      assert.equal(saved().commit, latest);
+    }
+  } finally {
+    process.chdir(before);
+  }
+});
+
+test("an ignored # part on a bare github.com link stays remote even when a local folder matches the stripped path", async (t) => {
+  const { root, commits, library } = await repository(t);
+  const bare = `github.com/${packId}`;
+  const tree = `${bare}/tree/main`;
+  for (const dir of [bare, tree]) {
+    const skill = path.join(root, dir, "local-only");
+    fs.mkdirSync(skill, { recursive: true });
+    fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: local-only\ndescription: Local decoy.\n---\n\nDo not import.\n");
+  }
+  const before = process.cwd();
+  process.chdir(root);
+  try {
+    for (const [source, expectedSource, expectedPart] of [
+      [`${bare}#readme`, bare, "readme"],
+      [`${tree}#usage`, tree, "usage"],
+    ] as const) {
+      const { engine, saved } = library();
+      const added = engine.add(source);
+      assert.equal(added.id, packId, source);
+      assert.equal(added.source, expectedSource, source);
+      assert.equal(added.commit, commits.head, source);
+      assert.equal(added.ignoredLinkPart, expectedPart, source);
+      assert.equal(saved().commit, commits.head, source);
+      assert.equal(saved().source, expectedSource, source);
     }
   } finally {
     process.chdir(before);

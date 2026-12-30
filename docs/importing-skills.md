@@ -22,7 +22,7 @@ Choosing one skill from a source, as with `owner/repo@skill`, saves none of its 
 
 ### A version at the end of a link
 
-These rules also hold for `packdeck add`, except that it reads `owner/repo#version` as a folder when a folder of exactly that name exists.
+These rules also hold for `packdeck add`. An existing folder path wins over GitHub shorthand, even if it is named `owner/repo#version` or contains `github.com/owner/repo`. Use an explicit GitHub URL to fetch the repository instead.
 
 - The part after `#` is a version only on `owner/repo` or a link to a whole GitHub repository. It is a branch or tag the repository has, as `v1.2` or `refs/tags/v1.2`, or a commit's full 40 characters.
 - Packdeck saves the version as GitHub's own link to it, such as `https://github.com/owner/repo/tree/v1.2`, so updates and exported profiles keep it.
