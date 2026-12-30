@@ -7,6 +7,7 @@ import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
+import type { Homes } from "../src/types.ts";
 import { installStandIns } from "./agent-env.ts";
 import { passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
@@ -830,7 +831,7 @@ async function setupRestoreLeftovers(
   const panel = await setup(t, undefined, (root) => {
     const cursorSkills = path.join(root, "cursor", "skills");
     if (blockedSkill) writeSkillFolder(cursorSkills, "mine");
-    const homes = {
+    const homes: Homes = {
       packdeck: path.join(root, "packdeck"),
       claude: path.join(root, "claude"),
       codex: path.join(root, "codex"),
@@ -941,7 +942,6 @@ test("the Restore window stays open with the short summary when Restore complete
   assert.equal(dialog.querySelector("h2")?.textContent, "Restore agent settings?");
   assert.ok(!doc.querySelector("#messages .notice"), "Notices behind the dialog does not dump the raw leftover wall");
   assert.ok(!doc.querySelector('[data-testid="undo-message"]'), "clean-success message stays hidden when leftovers remain");
-  assert.ok(reloadSteps(doc).some((step) => step.includes("Claude Code")), "reload step stays recorded after normal return with leftovers");
 
   const paths = [...dialog.querySelectorAll('[data-testid="restore-leftover-folders"] [data-leftover-path]')].map((el) => el.getAttribute("data-leftover-path"));
   assert.deepEqual(paths, [dailyCopy]);
@@ -950,6 +950,11 @@ test("the Restore window stays open with the short summary when Restore complete
   details.querySelector("summary")!.click();
   assert.equal(details.open, true);
   assert.ok(details.querySelectorAll("li").length >= 19);
+
+  // Closing the dialog preserves the Claude Code reload step in Needs you.
+  [...dialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Cancel")!.click();
+  await waitForDom(doc, "Restore window closes", () => !doc.querySelector('[role="dialog"]'));
+  assert.ok((await reloadSteps(doc)).includes("Claude Code: run /reload-plugins"), "reload step stays recorded after normal return with leftovers");
 });
 
 test("the Restore window never advises removing an unverified folder inside Claude Code's cache", async (t) => {
