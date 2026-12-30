@@ -116,7 +116,7 @@ export interface NativePluginReport extends PluginDiscovery {
   };
 }
 
-const MAX_JSON_BYTES = 256 * 1024;
+export const MAX_JSON_BYTES = 256 * 1024;
 const MAX_TOML_BYTES = 512 * 1024;
 const MAX_DIR_ENTRIES = 500;
 

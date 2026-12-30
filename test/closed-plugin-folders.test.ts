@@ -419,6 +419,35 @@ test("Deduplicate checks the agent folder named only by Antigravity's preferred 
   assert.notDeepEqual(files(), before, "the same fix writes once the folder opens");
 });
 
+for (const kind of ["blank", "oversized"] as const) test(`Deduplicate checks a copy revealed by rewriting ${kind} Antigravity settings before changing any file`, { skip }, (t) => {
+  const { at, engine, files } = daily(t, true, release);
+  const config = at(".gemini/config/config.json");
+  const folder = at(`${ANTIGRAVITY}/review`);
+  const manifest = at(`${ANTIGRAVITY}/plugin.json`);
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "agent.md"), "Review the changes.\n");
+  const large = "x".repeat(300 * 1024);
+  for (const revealed of [false, true]) {
+    fs.writeFileSync(manifest, JSON.stringify({ name: "pd-daily", disabled: kind === "oversized" || !revealed, agents: ["review/agent.md"] }));
+    const text = kind === "blank" ? " \t\n" : JSON.stringify({ plugins: {
+      "pd-daily": { enabled: true }, [revealed ? "pd-release" : "untouched"]: { padding: large },
+    } });
+    fs.writeFileSync(config, text);
+    const before = files();
+    closed([folder], () => {
+      const { warnings } = engine.dedupe();
+      assert.ok(warnings.some((w) => w.path === at(ANTIGRAVITY) && w.message.includes("Could not read config.json")), "current load remains unknown");
+      if (!revealed) assert.doesNotThrow(() => engine.dedupe({ fix: true }), "the copy stays disabled or settings stay oversized");
+      else assert.throws(() => engine.dedupe({ fix: true }), { message: cannotCheck(folder, "Antigravity", " and changed nothing") });
+    });
+    if (!revealed) continue;
+    assert.deepEqual(files(), before);
+    engine.dedupe({ fix: true });
+    assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")).plugins["pd-release"], { enabled: false });
+    closed([folder], () => assert.throws(() => engine.dedupe(), { message: cannotCheck(folder, "Antigravity") }));
+  }
+});
+
 test("Deduplicate checks a copy that disabling an earlier Antigravity takeover will reveal before changing any file", { skip }, (t) => {
   const { at, engine, files } = daily(t, true);
   const earlier = at(".gemini/config/plugins/alpha");

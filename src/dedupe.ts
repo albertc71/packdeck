@@ -3734,7 +3734,7 @@ export function loadedPlugins(
       extraConfigUnread: readingLibrary() && unreadInLibrary(config),
     });
   })();
-  const projected = agy && !agy.configUnread ? afterApply?.(agy) : undefined;
+  const projected = agy && afterApply?.(agy);
   const noteAntigravityUnknown = (entry: AntigravityPluginState | undefined, folder: string, slug: string) => {
     if (entry?.state === "unknown") {
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: folder, message: `${folder}: ${entry.stateDetail}` });
@@ -3757,7 +3757,8 @@ export function loadedPlugins(
       const slug = pluginSlug(profile.name);
       if (harness === "antigravity") {
         const current = agy?.states.get(slug);
-        const entry = current?.state === "off" ? projected?.get(slug) ?? current : current;
+        const next = projected?.get(slug);
+        const entry = next && (current?.state === "off" || next.state === "on") ? next : current;
         const folder = entry?.folder ?? path.join(homes.gemini, "plugins", slug);
         // Keep a closed current-profile copy visible so dedupe, hooks and blind-spots report or stop on the closed folder.
         if (entry?.state === "on" || (entry?.state === "unknown" && entry.folder && closedBy(folder))) {
@@ -4142,8 +4143,11 @@ export function assertPluginsOpen(home: string, registered: Homes): void {
   const homes = whileShowing(() => withPresentAgents(registered));
   const profiles = loadProfiles(home);
   const afterApply = (agy: AntigravityPluginInspection) => {
-    const off = profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => agy.states.get(slug)?.state === "off");
-    return off.length ? preview(home, homes.gemini, loadPacks(home), agy, new Set(off))(profiles) : agy.states;
+    const candidates = profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => {
+      const entry = agy.states.get(slug);
+      return agy.configUnread ? entry?.state === "unknown" && entry.manifestStatus === "checked" : entry?.state === "off";
+    });
+    return candidates.length ? preview(home, homes.gemini, loadPacks(home), agy, new Set(candidates))(profiles) : agy.states;
   };
   const outcome = " and changed nothing";
   for (const { harness, folder, profile, slug } of loadedPlugins(home, homes, loadProfiles(home), undefined, stopAt("grok", outcome)).plugins) {
