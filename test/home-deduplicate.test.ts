@@ -455,7 +455,8 @@ test("a new unrelated duplicate in a mixed list is not a repair, but losing one 
 });
 
 test("bounded check: Home offers Deduplicate exactly when running it changes a listed duplicate or leak", (t) => {
-  const declared = JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo hi" }] }] } });
+  const hooks = { PreToolUse: [{ hooks: [{ type: "command", command: "echo hi" }] }] };
+  const declared = JSON.stringify({ hooks });
   const cases: Array<{ name: string; expected: boolean; refusal?: RegExp; setupCase: (box: ReturnType<typeof makeSandbox>, t: TestContext) => boolean | void }> = [
     {
       name: "former-antigravity-only",
@@ -533,10 +534,10 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
         write(path.join(box.homes.claude, "settings.json"), declared);
       },
     },
-    {
-      name: "owned-off-antigravity",
-      expected: true,
-      setupCase(box) {
+    ...[false, true].map((ignored) => ({
+      name: ignored ? "ignored-antigravity-switch" : "owned-off-antigravity",
+      expected: !ignored,
+      setupCase(box: ReturnType<typeof makeSandbox>) {
         const pack = box.engine.add(hookPack(box.root, "guard", "echo hi"));
         box.allowAllHooks();
         box.engine.createProfile("Work");
@@ -549,10 +550,11 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
         assert.ok(custody);
         const current = loadState(box.homes.packdeck);
         saveState(box.homes.packdeck, { ...current, antigravityCopies: { ...current.antigravityCopies, [key]: custody } });
-        write(path.join(box.homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: true } } }));
+        const plugins = ignored ? { "pd-work": { enabled: false }, "team-lint": false } : { "pd-work": { enabled: true } };
+        write(path.join(box.homes.gemini, "config.json"), JSON.stringify({ plugins }));
         write(path.join(box.homes.gemini, "hooks.json"), declared);
       },
-    },
+    })),
     {
       name: "foreign-off-antigravity",
       expected: false,
@@ -719,7 +721,48 @@ test("bounded check: Home offers Deduplicate exactly when running it changes a l
   };
   for (const item of cases) {
     const box = makeSandbox(t);
-    if (item.setupCase(box, t) !== false) check(box, item.name, item.expected, item.refusal);
+    if (item.setupCase(box, t) === false) continue;
+    const before = check(box, item.name, item.expected, item.refusal);
+    if (item.name === "ignored-antigravity-switch") {
+      assert.ok(before.activeDuplicates.some((row) => row.harness === "antigravity"));
+      assert.equal(readJson(path.join(box.homes.gemini, "config.json")).plugins["team-lint"], false);
+    }
+  }
+
+  for (const { kind, input, published, personalFile, text } of [
+    { kind: "agent", input: "agents/reviewer.md", published: "agents/reviewer.md", personalFile: "agents/reviewer.md",
+      text: "---\nname: reviewer\ndescription: Reviews changes.\ntools: Read, Grep\n---\nReview the changes.\n" },
+    { kind: "command", input: "commands/draft-notes.md", published: "command-skills/draft-notes/SKILL.md", personalFile: "skills/draft-notes/SKILL.md",
+      text: "---\ndescription: Draft release notes.\n---\nSummarize the changes.\n" },
+    { kind: "skill", input: "skills/ship/SKILL.md", published: "skills/ship/SKILL.md", personalFile: "skills/ship/SKILL.md",
+      text: `---\nname: ship\ndescription: Ship a release.\nhooks: ${JSON.stringify(hooks)}\n---\nShip it.\n` },
+  ]) {
+    const box = makeSandbox(t);
+    const { root, homes, engine } = box;
+    const source = path.join(root, "notes");
+    const agent = kind === "agent";
+    write(path.join(source, ".claude-plugin/plugin.json"), JSON.stringify({ name: "notes" }));
+    write(path.join(source, input), text);
+    const helper = "skills/ship/examples.txt";
+    if (kind === "skill") write(path.join(source, helper), "First release.\n");
+    const pack = engine.add(source);
+    engine.createProfile("Work");
+    engine.addToProfile("Work", pack.id);
+    engine.on("Work");
+    const plugin = path.join(homes.packdeck, "generated/marketplace/plugins/pd-work");
+    const output = path.join(plugin, published);
+    const personal = path.join(agent ? homes.claude : homes.codex, personalFile);
+    const rendered = fs.readFileSync(output, "utf8");
+    assert.notEqual(rendered, text);
+    write(personal, rendered);
+    if (kind === "skill") fs.copyFileSync(path.join(plugin, helper), path.join(homes.codex, helper));
+    const listed = (report: HomeReport) => report.activeDuplicates.some((row) => row.kind === (agent ? "agent" : "skill") && row.harness === (agent ? "claude" : "codex"));
+    assert.ok(listed(check(box, `rendered-${kind}-retained`, false)));
+    assert.equal(fs.readFileSync(output, "utf8"), rendered);
+    fs.appendFileSync(path.join(homes.packdeck, "library", pack.id, "files", kind === "skill" ? helper : input), "Include examples.\n");
+    assert.ok(listed(check(box, `rendered-${kind}-stale`, true)));
+    assert.equal(listed(box.homeDedupe()), false);
+    assert.equal(fs.readFileSync(personal, "utf8"), rendered);
   }
 
   const malformed = makeSandbox(t);

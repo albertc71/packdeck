@@ -736,6 +736,13 @@ function hookIdentity(
   return { realPath, sha256: digest(scriptBytes), ...(scriptBytes && words ? { asWritten: digest(null) } : {}), isSymlink: false };
 }
 
+function fileDigest(bytes: Buffer): string {
+  const hash = createHash("sha256");
+  hashText(hash, "packdeck-file-v1");
+  hashField(hash, bytes);
+  return hash.digest("hex");
+}
+
 export function canonicalFileIdentity(
   filePath: string,
   warnings: DedupeWarning[],
@@ -758,15 +765,29 @@ export function canonicalFileIdentity(
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} exceeds the deduplication file size limit` });
       return null;
     }
-    const bytes = fs.readFileSync(realPath);
-    const hash = createHash("sha256");
-    hashText(hash, "packdeck-file-v1");
-    hashField(hash, bytes);
-    return { realPath, sha256: hash.digest("hex"), isSymlink, ...(symlinkTarget ? { symlinkTarget } : {}) };
+    return { realPath, sha256: fileDigest(fs.readFileSync(realPath)), isSymlink, ...(symlinkTarget ? { symlinkTarget } : {}) };
   } catch (error) {
     pushLinkWarning(warnings, filePath, error, harness, isSymlink);
     return null;
   }
+}
+
+function skillDigest<T extends { rel: string }>(files: T[], read: (item: T, remaining: number) => Buffer | null, tooLarge?: () => void): string | null {
+  const hash = createHash("sha256");
+  hashText(hash, "packdeck-skill-v1");
+  let totalBytes = 0;
+  for (const item of files) {
+    const bytes = read(item, MAX_DIR_BYTES - totalBytes);
+    if (!bytes) return null;
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_DIR_BYTES) {
+      tooLarge?.();
+      return null;
+    }
+    hashText(hash, item.rel);
+    hashField(hash, bytes);
+  }
+  return hash.digest("hex");
 }
 
 export function canonicalSkillIdentity(
@@ -901,26 +922,15 @@ export function canonicalSkillIdentity(
     sharedReads?.next.set(realRoot, known);
     return { realPath: realRoot, sha256: known.sha256, isSymlink, ...(symlinkTarget ? { symlinkTarget } : {}) };
   }
-  const hash = createHash("sha256");
-  hashText(hash, "packdeck-skill-v1");
-  let totalBytes = 0;
-  for (const item of files) {
-    let bytes: Buffer;
+  const sha256 = skillDigest(files, (item) => {
     try {
-      bytes = fs.readFileSync(item.real);
+      return fs.readFileSync(item.real);
     } catch (error) {
       pushLinkWarning(warnings, item.full, error, harness, item.isSymlink);
       return null;
     }
-    totalBytes += bytes.length;
-    if (totalBytes > MAX_DIR_BYTES) {
-      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication total byte limit` });
-      return null;
-    }
-    hashText(hash, item.rel);
-    hashField(hash, bytes);
-  }
-  const sha256 = hash.digest("hex");
+  }, () => pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication total byte limit` }));
+  if (!sha256) return null;
   if (signature !== null) sharedReads?.next.set(realRoot, { files: signature, sha256 });
   if (noted !== null && switchReads && !switchReads.reuse) switchReads.known.set(realRoot, { files: noted, sha256 });
   return {
@@ -1636,6 +1646,15 @@ function publishedManifestPath(boundary: PublishedBoundary, rel: string): string
   return undefined;
 }
 
+function publishedSkillRoots(manifest: Record<string, unknown> | null): string[] {
+  const rawSkillRoots = manifest?.skills;
+  return typeof rawSkillRoots === "string"
+    ? [rawSkillRoots]
+    : Array.isArray(rawSkillRoots)
+      ? rawSkillRoots.filter((entry): entry is string => typeof entry === "string")
+      : ["./skills/"];
+}
+
 function publishedSkillDirs(
   pluginDir: string,
   manifest: Record<string, unknown> | null,
@@ -1643,12 +1662,7 @@ function publishedSkillDirs(
   boundary?: PublishedBoundary,
   unopened?: (closed: ClosedFolder) => void,
 ) {
-  const rawSkillRoots = manifest?.skills;
-  const skillRoots = typeof rawSkillRoots === "string"
-    ? [rawSkillRoots]
-    : Array.isArray(rawSkillRoots)
-      ? rawSkillRoots.filter((entry): entry is string => typeof entry === "string")
-      : ["./skills/"];
+  const skillRoots = publishedSkillRoots(manifest);
   const seen = new Set<string>();
   const found: Array<{ absRoot: string; skill: ReturnType<typeof discoverSkills>[number] }> = [];
   const escaped = new Set<string>();
@@ -2866,9 +2880,6 @@ export function buildProfileItems(
           const claimKey = agent.name.toLowerCase();
           if (seenAgents.has(claimKey)) continue;
           seenAgents.add(claimKey);
-          const hash = createHash("sha256");
-          hashText(hash, "packdeck-file-v1");
-          hashField(hash, agent.bytes);
           items.push({
             id: `profile:${slug}:agent:${agent.name}`,
             kind: "agent",
@@ -2879,7 +2890,7 @@ export function buildProfileItems(
             slug,
             partId: agent.name,
             path: path.join(parts.root, agent.file),
-            identity: { realPath: null, sha256: hash.digest("hex"), isSymlink: false },
+            identity: { realPath: null, sha256: fileDigest(agent.bytes), isSymlink: false },
             targetHarnesses: ["claude", "antigravity", "grok"],
           });
         }
@@ -3414,7 +3425,12 @@ export type DedupeChangeTarget =
   | { kind: "grok-fallback"; slug: string }
   | { kind: "grok-compat" };
 
-type CopyChange = "refresh" | "disable" | undefined;
+type RenderedCopy = {
+  files: ReadonlyMap<string, Buffer>;
+  helpers: ReadonlyMap<string, { folder: string; from: string }>;
+  readHelper: (from: string, remaining: number) => Buffer;
+};
+type CopyChange = "settings" | "disable" | { preview: () => RenderedCopy } | undefined;
 export type DedupeCopyChange = (snapshot: {
   state: StateFile;
   homes: Homes;
@@ -3645,6 +3661,30 @@ function publishedHooks(
 ): DedupeItem[] {
   const parsed = readJsonSafe(file, warnings, harness);
   return parsed ? pluginHooks(parsed, manifest, file, pluginDir, harness, slug).map((hook) => ({ ...hook, sourceKind: "profile", profileName: profile?.name, slug, targetHarnesses: [harness] })) : [];
+}
+
+// Compare the actual output slot, not the source: the publisher renders subagent tools, filters skill text and
+// turns commands into skills. A file kept for another agent alone does not keep this duplicate.
+function keepsPublishedFile({ files, helpers, readHelper }: RenderedCopy, copy: LoadedPlugin, item: DedupeItem): boolean {
+  const relative = path.relative(copy.folder, item.path).split(path.sep).join("/");
+  const manifestFile = copy.harness === "codex" ? ".codex-plugin/plugin.json" : copy.harness === "claude" ? ".claude-plugin/plugin.json" : "plugin.json";
+  const manifest = JSON.parse(files.get(manifestFile)!.toString("utf8"));
+  if (item.kind === "agent") {
+    if (Array.isArray(manifest.agents) && !manifest.agents.includes(`./${relative}`)) return false;
+    const bytes = files.get(relative);
+    return !!bytes && fileDigest(bytes) === item.identity.sha256;
+  }
+  if (!publishedSkillRoots(manifest).some((root) => relative.startsWith(path.posix.join(root, "/")))) return false;
+  const text = files.get(`${relative}/SKILL.md`);
+  if (!text) return false;
+  const parts: { rel: string; from?: string }[] = [{ rel: "SKILL.md" }];
+  for (const [file, helper] of helpers) {
+    if (helper.folder !== relative) continue;
+    const rel = file.slice(relative.length + 1);
+    if (!rel.split("/").some((part) => SKIP_DIRS.has(part))) parts.push({ rel, from: helper.from });
+  }
+  parts.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
+  return skillDigest(parts, ({ from }, remaining) => from ? readHelper(from, remaining) : text) === item.identity.sha256;
 }
 
 function scanPublishedPluginForHarness(
@@ -4118,7 +4158,14 @@ export function runDedupeCheck(
           if (!copy) return false;
           const change = changeFor({ kind: "copy", harness: copyHarness, slug: copy.slug, profile: copy.profile, installedInCodex: copy.installedInCodex });
           if (change === "disable") return true;
-          if (change !== "refresh") return false;
+          if (!change || change === "settings") return false;
+          if (item.kind !== "hook") {
+            try {
+              return collectingSettingsErrors(undefined, () => !keepsPublishedFile(change.preview(), copy, item));
+            } catch {
+              return false;
+            }
+          }
           if (item.declaredBySkill !== undefined) return !writtenAgain;
           if (rootMatch && standby) return true;
           if (rootMatch && writtenAgain) return false;
@@ -4170,7 +4217,7 @@ export function runDedupeCheck(
         message: `${agentName("grok")} has an unmanaged plugin folder for ${fallback.slug}; Packdeck left it and its toggle untouched`,
       });
     } else if (fallback.leaked) {
-      const fixable = options?.copyChange ? changeFor({ kind: "grok-fallback", slug: fallback.slug }) === "refresh" : undefined;
+      const fixable = options?.copyChange ? changeFor({ kind: "grok-fallback", slug: fallback.slug }) === "settings" : undefined;
       if (fixable) fallback.fixable = true;
       warnings.push({
         code: "claude-fallback-plugin",
@@ -4220,7 +4267,7 @@ export function runDedupeCheck(
       const changesDuplicate = activeDuplicates.some((overlap) =>
         overlap.harness === "grok" &&
         overlap.items.some((item) => item.sourceKind === "root" && disablesRoot(overlap.kind, item.root)));
-      const canWrite = options?.copyChange ? changeFor({ kind: "grok-compat" }) === "refresh" : undefined;
+      const canWrite = options?.copyChange ? changeFor({ kind: "grok-compat" }) === "settings" : undefined;
       const fixable = options?.copyChange ? Boolean(canWrite && changesDuplicate) : undefined;
       warnings.push({
         code: "grok-compat-drift",

@@ -6,14 +6,14 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
-import { assertPluginsOpen, buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type DedupeCopyChange, type ProfilePluginDedupe } from "./dedupe.ts";
+import { antigravityPluginEnabled, assertPluginsOpen, buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type DedupeCopyChange, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
-import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
+import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readGrokDisabled, readJsonSettings, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, literal, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, PARTS_RECORD, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
@@ -2231,7 +2231,7 @@ export function publishedCommandName(subRel: string): string {
 // whose mcpServers entry names codex-mcp.json; Antigravity reads plugin.json, agents/, hooks.json and mcp_config.json,
 // and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
 // A preview never stages or writes files. For an install check it compares the complete entries, helpers included,
-// since any difference forgets a successful install. A dry map takes each file other than a skill's other files
+// since any difference forgets a successful install. A dry map takes each file other than skill helpers
 // by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
 // it is gone or because another has its name, of each skill, file or folder of a skill, subagent or command left out
@@ -2241,7 +2241,7 @@ export function publishedCommandName(subRel: string): string {
 // in the plugin of each unreadable file or folder of a skill it still holds; in helpers, by its place in the plugin, each
 // readable plain helper file of a skill it still holds; in nestedSkills, each nested SKILL.md for Restore to inspect only
 // when published; and in switchedOff, by its place in the plugin, each file made from a switched-off subagent or command,
-// with its name. Only Restore gives helpers, nestedSkills and switchedOff.
+// with its name. Only Restore gives nestedSkills and switchedOff.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
@@ -2674,6 +2674,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
               const rel = file.split(path.sep).join("/");
               unread.nestedSkills.set(`${folder}/${rel}`, { folder, from: path.join(skill.directory, file), file: rel, skill });
             }
+          } else if (unread?.helpers) {
+            // Home compares what the agent would load, not the unfiltered declarations in the pack.
+            for (const [file, nested] of nestedFiles) dry.set(`${folder}/${file.split(path.sep).join("/")}`, nested.bytes);
           }
           skillFolders?.add(folder);
           if (unread?.helpers) {
@@ -4873,23 +4876,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, skillFolders, home, undefined, switches, undefined, dedupe, grokOverrides, homes);
       const plugin = readPayload(filesSource(files));
       if (files.size === 0) return { plugin, grok: plugin };
-      const grokFiles = new Map<string, Buffer>();
-      const overrides = grokOverrides.get(slug);
-      const scopedGrok = [...skillFolders].some((dir) => dir.startsWith("grok-skills/"));
-      const scopedManifest = scopedGrok || [...skillFolders].some((dir) => dir.startsWith("claude-skills/") || dir.startsWith("antigravity-skills/"));
-      for (const [file, bytes] of files) {
-        if ([...GROK_SKIP_TOP_DIRS].some((dir) => file.startsWith(`${dir}/`))) continue;
-        if (overrides?.omitFiles?.has(file)) continue;
-        if (file === "hooks/hooks.json" && overrides?.hooksJson === null) continue;
-        if (GROK_MANIFEST_FILES.has(file) && (scopedManifest || hasManifestAgents(bytes))) {
-          grokFiles.set(file, grokSkillsManifest(bytes, scopedGrok));
-        } else if (file === "hooks/hooks.json" && Buffer.isBuffer(overrides?.hooksJson)) {
-          grokFiles.set(file, overrides.hooksJson);
-        } else {
-          grokFiles.set(file, bytes);
-        }
-      }
-      for (const [file, bytes] of overrides?.extraFiles ?? []) grokFiles.set(file, bytes);
+      const grokFiles = grokPreviewFiles(files, skillFolders, grokOverrides.get(slug));
       return { plugin, grok: readPayload(filesSource(grokFiles)) };
     };
     // When what Packdeck writes cannot be worked out, a copy may hold nothing at all, so everything in it is named.
@@ -5905,6 +5892,26 @@ function isPlainGrokFolder(options: ApplyOptions, dest: string): boolean {
   }
 }
 
+function grokPreviewFiles(files: Map<string, Buffer>, skillFolders: Set<string>, overrides?: GrokPluginOverrides): Map<string, Buffer> {
+  const grokFiles = new Map<string, Buffer>();
+  const scopedGrok = [...skillFolders].some((dir) => dir.startsWith("grok-skills/"));
+  const scopedManifest = scopedGrok || [...skillFolders].some((dir) => dir.startsWith("claude-skills/") || dir.startsWith("antigravity-skills/"));
+  for (const [file, bytes] of files) {
+    if ([...GROK_SKIP_TOP_DIRS].some((dir) => file.startsWith(`${dir}/`))) continue;
+    if (overrides?.omitFiles?.has(file)) continue;
+    if (file === "hooks/hooks.json" && overrides?.hooksJson === null) continue;
+    if (GROK_MANIFEST_FILES.has(file) && (scopedManifest || hasManifestAgents(bytes))) {
+      grokFiles.set(file, grokSkillsManifest(bytes, scopedGrok));
+    } else if (file === "hooks/hooks.json" && Buffer.isBuffer(overrides?.hooksJson)) {
+      grokFiles.set(file, overrides.hooksJson);
+    } else {
+      grokFiles.set(file, bytes);
+    }
+  }
+  for (const [file, bytes] of overrides?.extraFiles ?? []) grokFiles.set(file, bytes);
+  return grokFiles;
+}
+
 // A refused settings edit rolls the whole operation back, not just the rows for that agent.
 export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyChange {
   return ({ state: original, homes, profiles, packs, approvals, switches, grokMode, singleSkillSwitch }) => {
@@ -5935,6 +5942,7 @@ export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyCh
       return place;
     };
     let codexPlace: string;
+    let antigravityPlugins: unknown;
     try {
       assertPluginsOpen(home, base.homes);
       assertCommandsStopped(home, { readOnly: true });
@@ -5942,6 +5950,7 @@ export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyCh
       state.takeovers = discoverTakeovers(homes, packs, read, settingsEdit);
       ({ codexPlace } = writeAgentSettings(home, edit, options, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange,
         undefined, [], undefined, grokMode, undefined, undefined, (place, id) => switched.add(`${place}\0${id}`)));
+      if (!homes.inactiveAgents?.includes("antigravity")) antigravityPlugins = readJsonSettings(path.join(homes.gemini, "config.json"), read).plugins;
     } catch {
       return () => undefined;
     }
@@ -5949,19 +5958,38 @@ export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyCh
       (slug === undefined || foreignGrokFolder(options, state, slug) === null);
     const inventory: Inventory = new Map();
     let plan: ReturnType<typeof buildApplyDedupePlan> | undefined;
+    const forSlug = (slug: string) => {
+      plan ??= buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode,
+        settingsAfterSwitches(home, options, original, packs, switches, grokMode));
+      return plan.bySlug.get(slug);
+    };
+    const previews = new Map<string, { files: Map<string, Buffer>; grok: Map<string, Buffer>; helpers: Map<string, RestoreHelper> }>();
+    const rendered = (profile: Profile, slug: string) => {
+      const known = previews.get(slug);
+      if (known) return known;
+      const files = new Map<string, Buffer>();
+      const folders = new Set<string>();
+      const overrides = new Map<string, GrokPluginOverrides>();
+      const helpers = new Map<string, RestoreHelper>();
+      writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, folders, home, undefined, switches,
+        undefined, forSlug(slug), overrides, homes, options.allowRoots, { notices: [], places: [], helpers });
+      const result = { files, grok: grokPreviewFiles(files, folders, overrides.get(slug)), helpers };
+      previews.set(slug, result);
+      return result;
+    };
     return (target) => {
-      if (target.kind === "grok-compat") return grokReady() ? "refresh" : undefined;
-      if (target.kind === "grok-fallback") return grokReady(target.slug) ? "refresh" : undefined;
+      if (target.kind === "grok-compat") return grokReady() ? "settings" : undefined;
+      if (target.kind === "grok-fallback") return grokReady(target.slug) ? "settings" : undefined;
       const { harness, slug, profile, installedInCodex } = target;
       if (harness === "antigravity") {
-        // The generated plugin does not replace this copy. Only an owned current profile can switch it off.
+        // One refused entry makes Antigravity ignore the whole list, even an explicit disable of this copy.
         if (profile?.on !== false || homes.inactiveAgents?.includes("antigravity")) return;
-        if (desiredPlugins("antigravity", profiles, state.takeovers, singleSkillSwitch).get(slug) === false && mayChange(slug)) return "disable";
+        if (mayChange(slug) && !antigravityPluginEnabled(antigravityPlugins, slug)) return "disable";
         return;
       }
-      if (harness === "grok") return grokReady(slug) ? "refresh" : undefined;
+      if (!profile || (harness === "grok" && !grokReady(slug))) return;
       if (installedInCodex) {
-        if (!profile || !options.registerWithCli || !options.runner || !codexPlace || !isFolder(homes.codex)) return;
+        if (!options.registerWithCli || !options.runner || !codexPlace || !isFolder(homes.codex)) return;
         const id = `${slug}@packdeck`;
         if (desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch).get(id) !== true) return;
         const book = state.files[bookKey(codexPlace)];
@@ -5970,17 +5998,18 @@ export function dedupeCopyChange(home: string, base: ApplyOptions): DedupeCopyCh
           if (!marketplaceAsWritten(read(codexPlace), marketplace)) return;
           // Only a switch or a change to the generated files invalidates an otherwise current install.
           if (!switched.has(`${codexPlace}\0${id}`) && codexInstallCurrent(home, codexPlace, book, id, marketplace, () => {
-            plan ??= buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode,
-              settingsAfterSwitches(home, options, original, packs, switches, grokMode));
             const preview: { unchangedManifest?: string } = {};
-            writeProfilePlugin(home, profile, packs, approvals, inventory, preview, undefined, undefined, home, undefined, switches, undefined, plan.bySlug.get(slug), undefined, homes, options.allowRoots);
+            writeProfilePlugin(home, profile, packs, approvals, inventory, preview, undefined, undefined, home, undefined, switches, undefined, forSlug(slug), undefined, homes, options.allowRoots);
             return preview.unchangedManifest;
           })) return;
         } catch {
           return;
         }
       }
-      return "refresh";
+      return { preview: () => {
+        const { files, grok, helpers } = rendered(profile, slug);
+        return { files: harness === "grok" ? grok : files, helpers, readHelper: (from, remaining) => readPackFile(from, { remaining })!.bytes };
+      } };
     };
   };
 }
