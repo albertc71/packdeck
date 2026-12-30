@@ -433,6 +433,35 @@ for (const linked of [false, true]) test(`Restore protects personal cache entrie
   assert.deepEqual(leftovers.superseded, [earlier]);
 });
 
+function replaceCodexCopy({ homes, root, dailyCopy }: ReturnType<typeof openLeftoverScratch>) {
+  const profile = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily");
+  const replacement = path.join(profile, fs.readdirSync(profile)[0]);
+  fs.renameSync(replacement, path.join(root, "previous"));
+  fs.cpSync(dailyCopy, replacement, { recursive: true });
+  return replacement;
+}
+
+// A searchable cache can deny enumeration while allowing access to a known profile's copies.
+test("Restore retains readable Claude and Codex copy findings beside the two failed cache listings", (t) => {
+  const scratch = openLeftoverScratch(t, { blockedSkill: false });
+  const { engine, homes, cacheDir, dailyCopy } = scratch;
+  const codex = path.join(homes.codex, "plugins", "cache", "packdeck");
+  const replacement = replaceCodexCopy(scratch);
+  const open = fs.opendirSync;
+  t.mock.method(fs, "opendirSync", (...args: Parameters<typeof open>) => {
+    if ([cacheDir, codex].includes(String(args[0]))) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    return open(...args);
+  });
+  const { leftovers } = createPanelRequests(engine)["packdeck.restore"]({});
+  assert.ok(leftovers);
+  for (const [cache, copy] of [[cacheDir, dailyCopy], [codex, replacement]]) {
+    assert.ok(leftovers.folders.some((row) => row.folder === cache && !row.removable), cache);
+    assert.ok(leftovers.details.some((line) => line.includes(`copies Packdeck cannot list at ${cache}`)), cache);
+    assert.ok(leftovers.folders.some((row) => row.folder === copy), copy);
+    assert.ok(leftovers.details.some((line) => line.includes(path.join(copy, "hooks", "hooks.json"))), copy);
+  }
+});
+
 test("Restore names each listed Claude cache version once using the spelling on disk, including distinct case-sensitive siblings", (t) => {
   const { engine, cacheDir, dailyCopy, root } = openLeftoverScratch(t, { blockedSkill: false });
   const lower = path.dirname(dailyCopy);
@@ -606,16 +635,14 @@ test("Restore compares unrelated orphan folders once per audit, not once per par
 
 // Restore's copy audit can run before the install journals are processed, or without a journal at all.
 for (const early of [false, true]) test(`audit never recommends removing an unowned generated folder, Grok plugin or replaced Codex copy ${early ? "on early failure" : "on completion"}`, (t) => {
-  const { engine, homes, root, dailyCopy } = openLeftoverScratch(t, { blockedSkill: false });
+  const scratch = openLeftoverScratch(t, { blockedSkill: false });
+  const { engine, homes, dailyCopy } = scratch;
   const personal = path.join(homes.packdeck, "generated", "marketplace", "plugins", "personal");
   fs.mkdirSync(personal);
   fs.writeFileSync(path.join(personal, ".mcp.json"), JSON.stringify({ mcpServers: { notes: { command: "my-notes" } } }));
   const grok = path.join(homes.grok, "plugins", "pd-daily");
   fs.cpSync(path.join(dailyCopy, "hooks"), path.join(grok, "hooks"), { recursive: true });
-  const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily");
-  const codex = path.join(cache, fs.readdirSync(cache)[0]);
-  fs.renameSync(codex, path.join(root, "previous"));
-  fs.cpSync(dailyCopy, codex, { recursive: true });
+  const codex = replaceCodexCopy(scratch);
   if (early) {
     const read = fs.readFileSync;
     let stopped = false;

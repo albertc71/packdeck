@@ -4478,7 +4478,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       // Read under the same limit as a copy, so a folder of copies cannot make the audit read without end.
       if (!eachEntry(folder, (entry) => entries.push(entry) <= SOURCE_LIMITS.files)) {
         found.push({ id: `copies Packdeck does not list, since there are more than ${SOURCE_LIMITS.files}`, where: folder, unverified: true });
-        return [];
+        return undefined;
       }
       entries.sort(byName);
       if (keep) {
@@ -4501,8 +4501,9 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       }
       return entries.filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
-      return [];
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
+      return undefined;
     }
   };
   const there = (folder: string, within: string) => {
@@ -4561,16 +4562,19 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const cached = ({ agentHome, claude, cache }: (typeof caches)[number], folder: string) => claude ? mark("claude", () => children(folder, agentHome, false, cache)) : children(folder, agentHome);
   // Only the plain folders the checked listing of the generated plugins gave are read there under a name of the staging
   // form; another place may hold that name, as an agent's cache does, without the generated folder being looked at.
-  const listedGenerated = new Set(children(generated, home, true).map((folder) => path.basename(folder)));
-  // The profile and other caches may spell one entry differently on a case-insensitive volume.
-  // Use each cache's own spelling for both the inventory and the findings inside each version.
-  const listedCaches = caches.map((item) => ({ ...item, names: new Set(cached(item, item.cache).map((folder) => path.basename(folder))) }));
+  const listedGenerated = new Set(children(generated, home, true)?.map((folder) => path.basename(folder)));
+  // A complete listing supplies the spelling on disk. If the cache cannot be listed, it may still
+  // be searchable: probe known names through the same link checks without dropping its warning.
+  const listedCaches = caches.map((item) => {
+    const dirs = cached(item, item.cache);
+    return { ...item, names: dirs && new Set(dirs.map((folder) => path.basename(folder))) };
+  });
   const slugs = new Set([
     ...listedGenerated,
     ...profiles.map((profile) => pluginSlug(profile.name)),
     ...Object.keys(state.antigravityCopies ?? {}).map((copy) => path.basename(copy)),
     ...Object.keys(state.grokPlugins ?? {}).map((copy) => path.basename(copy)).filter(isPluginSlug),
-    ...listedCaches.flatMap((item) => [...item.names]),
+    ...listedCaches.flatMap((item) => item.names ? [...item.names] : []),
   ]);
   const packs = loadPacks(home);
   const { switches, error: switchesError } = readSwitches(home);
@@ -4641,8 +4645,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     // Grok Build load copies of their own.
     if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), reader: "claude", moved: false });
     for (const item of listedCaches) {
-      if (restore && !item.names.has(slug)) continue;
-      for (const folder of cached(item, path.join(item.cache, slug))) {
+      if (restore && item.names && !item.names.has(slug)) continue;
+      for (const folder of cached(item, path.join(item.cache, slug)) ?? []) {
         folders.push({ folder, reader: item.claude ? "claude" : "codex", moved: false, claude: item.claude });
       }
     }
