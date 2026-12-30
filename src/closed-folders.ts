@@ -423,7 +423,7 @@ function holdsNothing(folder: string): boolean {
 // Each gap that folder may be in, the wider one first, by the name its agent uses. The first counts only while empty holds
 // nothing: that is the folder itself, or the nearest one above it that is there, such as the one a drive is mounted on. The
 // second is the outermost missing folder for an ordinary path. For a link with an unread .. step, the surviving prefix
-// (there) is not an ancestor bound on where the link could lead, so matching checks ownership and destination state directly.
+// (there) still bounds untagged legacy journals, while confirmed owners check destination state directly beyond it.
 function gapsAt(folder: string): { path: string; within: string; empty?: string; link?: boolean; steppedBack?: true; suffix?: string[] }[] {
   const missing = missingFrom(folder);
   if (!missing) return [{ path: folder, within: folder, empty: folder }];
@@ -502,17 +502,18 @@ function lostAgentFolders(home: string, homes: Homes, showing = false, waiting?:
     const parts = dir.split(path.sep).filter((part) => part !== "");
     return parts.length >= expected.length && expected.every((part, index) => parts[parts.length - expected.length + index] === part);
   };
-  const ownedByLink = (entry: RecordedEntry, at: string, within: string, dir: string, steppedBack: boolean): boolean => {
+  const ownedByLink = (entry: RecordedEntry, at: string, within: string, dir: string): boolean => {
     if (typeof entry.owner === "string") return insideSource(entry.owner, at);
     if (entry.owner === null) return false;
-    // Earlier state files without FileJournal.agent: match only when a single compatible stepping link corroborates dir.
-    if (!entry.journal) return false;
+    // Earlier state files without FileJournal.agent: require location and unique suffix corroboration, never overriding a direct route.
+    if (!entry.journal || !insideSource(dir, within)) return false;
     const compatible = (Object.entries(JOURNAL_FILES) as [JournalAgent, readonly string[]][])
       .filter(([, names]) => names.includes(path.basename(entry.place)))
       .map(([agent]) => agent);
+    if (compatible.some((agent) => follow(resolved[agent]).place === dir)) return false;
     const corroborated = compatible.filter((agent) =>
       [...gapsByAt.entries()].some(([linkAt, gaps]) =>
-        gaps.some((gap) => gap.link && (steppedBack ? gap.steppedBack : gap.within === within) && corroborates(linkAt, gap.suffix, agent, dir))));
+        gaps.some((gap) => gap.link && insideSource(dir, gap.within) && corroborates(linkAt, gap.suffix, agent, dir))));
     return corroborated.length === 1 && insideSource(resolved[corroborated[0]], at);
   };
   const destinationState = (entry: RecordedEntry, homeDir: string, within: string): "emptied" | "missing" | undefined => {
@@ -527,7 +528,7 @@ function lostAgentFolders(home: string, homes: Homes, showing = false, waiting?:
     let emptied = false;
     for (const entry of entries) {
       const dir = path.dirname(entry.place);
-      if ((!steppedBack && !insideSource(dir, within)) || !ownedByLink(entry, at, within, dir, steppedBack)) continue;
+      if ((!steppedBack && !insideSource(dir, within)) || !ownedByLink(entry, at, within, dir)) continue;
       const homeDir = entry.nested && path.dirname(dir) !== dir && (steppedBack || insideSource(path.dirname(dir), within)) ? path.dirname(dir) : dir;
       if (!steppedBack) {
         matched.add(dir);

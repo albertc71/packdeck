@@ -592,6 +592,79 @@ test("a stepping link onto an empty mount or missing drive keeps standalone and 
     });
   }
 
+  for (const grokRoute of ["stepping-vs-vault", "direct-vs-vault", "direct-vs-same-mount"] as const) {
+    await t.test(`unrelated broken stepping link neither vetoes nor steals a pre-upgrade Grok journal (${grokRoute})`, (st) => {
+      const { home, homes, engine, skill, write, snapshot } = agentFolders(st);
+      const agentsDir = homes.agents!;
+      const away = path.join(home, "disconnected");
+      const grokDir = path.join(agentsDir, "home");
+      fs.mkdirSync(path.join(agentsDir, "real-team"), { recursive: true });
+      fs.renameSync(homes.grok, grokDir);
+      write(".agents/home/agents/my.reviewer.md", "---\nname: my.reviewer\ndescription: Reviews pull requests\n---\n\nCheck edge cases.\n");
+      const grokConfig = path.join(grokDir, "config.toml");
+      const originalConfig = 'model = "grok-4"\n';
+      fs.writeFileSync(grokConfig, originalConfig);
+      link(path.join(agentsDir, "team"), "real-team");
+      link(homes.grok, grokRoute === "stepping-vs-vault" ? ".agents/team/../home" : ".agents/home");
+      skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+      engine.createProfile("Daily");
+      engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+
+      const grokSubagent = engine.agents({ harness: "grok" }).find((agent) => agent.name === "my.reviewer");
+      assert.ok(grokSubagent, grokRoute);
+      engine.toggleAgent(grokSubagent.id, false);
+      engine.toggleAgent(grokSubagent.id, true);
+
+      const statePath = path.join(homes.packdeck, "state.json");
+      const raw = JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, { agent?: string }> };
+      for (const book of Object.values(raw.files)) delete book.agent;
+      fs.writeFileSync(statePath, JSON.stringify(raw, null, 2) + "\n");
+
+      const vault = path.join(home, "vault");
+      fs.mkdirSync(vault);
+      fs.rmSync(homes.codex, { recursive: true, force: true });
+      link(homes.codex, grokRoute === "direct-vs-same-mount" ? ".agents/team/../home" : "vault/missing/../home");
+      fs.renameSync(agentsDir, away);
+      fs.mkdirSync(agentsDir);
+
+      const opened: string[] = [];
+      const { opendirSync } = fs;
+      const openMock = st.mock.method(fs, "opendirSync", (...args: Parameters<typeof opendirSync>) => {
+        opened.push(String(args[0]));
+        return opendirSync(...args);
+      });
+      let shown: string[];
+      try {
+        shown = emptiedAgentFolders(homes.packdeck, homes, { showing: true }).map(({ path }) => path);
+      } finally {
+        openMock.mock.restore();
+      }
+      assert.ok(shown.includes(homes.grok), `${grokRoute}: expected ${homes.grok} in emptied folders: ${shown.join(", ")}`);
+      assert.equal(shown.includes(homes.codex), false, `${grokRoute}: unrelated Codex link should not be marked empty: ${shown.join(", ")}`);
+      assert.equal(opened.includes(vault), false, `${grokRoute}: unrecorded vault should not be opened`);
+      assert.ok(snapshot().agents.find((agent) => agent.id === "grok")?.emptiedFolders?.includes(homes.grok), grokRoute);
+
+      const claudeBefore = fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8");
+      const switched = engine.on("Daily");
+      assert.ok(switched.effects.some((line) => line.startsWith(`Packdeck found ${homes.grok} empty,`)), `${grokRoute}: ${switched.effects.join("\n")}`);
+      assert.equal(switched.effects.some((line) => line.startsWith(`Packdeck found ${homes.codex} `)), false, `${grokRoute}: ${switched.effects.join("\n")}`);
+      assert.notEqual(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8"), claudeBefore, grokRoute);
+
+      const restoreWhileAway = engine.restore();
+      assert.ok(restoreWhileAway.some((line) => line.startsWith(`Packdeck found ${homes.grok} empty,`)), `${grokRoute}: ${restoreWhileAway.join("\n")}`);
+      assert.equal(restoreWhileAway.some((line) => line.startsWith(`Packdeck found ${homes.codex} `)), false, `${grokRoute}: ${restoreWhileAway.join("\n")}`);
+      const whileAway = JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, { path: string }> };
+      assert.ok(Object.values(whileAway.files).some((book) => book.path === grokConfig), grokRoute);
+
+      fs.rmdirSync(agentsDir);
+      fs.renameSync(away, agentsDir);
+      const after = engine.restore();
+      assert.equal(after.some((line) => line.startsWith(`Packdeck found ${homes.grok} empty,`)), false, `${grokRoute}: ${after.join("\n")}`);
+      assert.equal(fs.readFileSync(grokConfig, "utf8"), originalConfig, grokRoute);
+      assert.deepEqual((JSON.parse(fs.readFileSync(statePath, "utf8")) as { files: Record<string, unknown> }).files, {}, grokRoute);
+    });
+  }
+
   await t.test("linked parent ending in .. keeps pre-upgrade Grok tail while refusing unrecorded parent links", (st) => {
     {
       const { home, skill, write } = agentFolders(st);
