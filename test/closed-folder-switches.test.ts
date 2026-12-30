@@ -1122,19 +1122,15 @@ test("packdeck hooks off and agents off with several ids switch none while one o
     }
   });
   // The Grok Build terminal's own folder decides which hooks and subagents in ~/.claude and ~/.cursor it loads, but not
-  // which of those in ~/.agents.
-  const [grok, check] = [path.join(home, ".grok"), hooks.find((hook) => hook.command === "npm run check-command")!.id];
+  // the shared subagent in ~/.agents.
+  const grok = path.join(home, ".grok");
   closed([grok], () => {
-    for (const [line, kind, shared, ids] of [
-      ["agents", "agent", "agents:agent:agents/researcher.md", [REVIEWER, PLANNER]],
-      ["hooks", "hook", check, [lint, format]],
-    ] as const) {
-      const { status, stdout, stderr } = packdeck(home, line, "off", shared, ...ids, "--harness", "grok");
-      assert.equal(status, 1);
-      assert.equal(stdout, "");
-      assert.ok(stderr.startsWith(`${kind} ${shared} comes from `), stderr);
-      assert.ok(stderr.endsWith(`cannot be switched for grok alone; ${refused(ids, grok, "grok").stderr}`), stderr);
-    }
+    const { status, stdout, stderr } = packdeck(home, "agents", "off", "agents:agent:agents/researcher.md", REVIEWER, PLANNER, "--harness", "grok");
+    assert.equal(status, 1);
+    assert.equal(stdout, "");
+    assert.ok(stderr.startsWith("agent agents:agent:agents/researcher.md comes from "), stderr);
+    assert.ok(stderr.endsWith(`cannot be switched for grok alone; ${refused([REVIEWER, PLANNER], grok, "grok").stderr}`), stderr);
+    assert.deepEqual(packdeck(home, "hooks", "off", lint, format, "--harness", "grok"), refused([lint, format], grok, "grok"));
   });
   assert.deepEqual(filesOf(home), before);
   closed([at], () => {
