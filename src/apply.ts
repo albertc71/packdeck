@@ -9,7 +9,7 @@ import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts"
 import { buildApplyDedupePlan, cannotCheckPlugins, copiesAfterUndo, copiesOutOfSight, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, installedAgentPlace, installedCommandPlace, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, installedAgentPlace, installedCommandPlace, isPluginSlug, linkedTargets, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
@@ -1775,15 +1775,15 @@ export interface ProfileOutcome {
   // own is the same for the person's own subagents and commands a profile holds, each read from the agent's folder.
   skills: {
     profile: string;
-    skills: { packId: string; name: string; files: string; shownAt: string }[];
-    own: { kind: "subagent" | "command"; packId: string; at: string; name: string; files: string; shownAt?: string }[];
+    skills: { packId: string; name: string; files: string; shownAt: string; shownTargets?: string[] }[];
+    own: { kind: "subagent" | "command"; packId: string; at: string; name: string; files: string; shownAt?: string; shownTargets?: string[] }[];
     ambiguousSkills?: ReturnType<typeof pluginContents>["ambiguousSkills"];
     trouble?: string;
   }[];
   // What a profile's plugin leaves out for an agent that loads a copy of its own.
-  omitted: { profile: string; agent: string; kind: "skill" | "hook" | "agent"; name: string; shownAt?: string }[];
+  omitted: { profile: string; agent: string; kind: "skill" | "hook" | "agent"; name: string; shownAt?: string; shownTargets?: string[] }[];
   // The hook stays in the plugin in both cases, but the fallback writes a different command.
-  standby?: { profile: string; agent: string; hook: string; shownAt?: string }[];
+  standby?: { profile: string; agent: string; hook: string; shownAt?: string; shownTargets?: string[] }[];
   // The lines the saved skill switches would put in an agent's settings file or take out of it.
   switched: { file: string; put: string[]; taken: string[] }[];
 }
@@ -1832,11 +1832,13 @@ export function profileOutcome(home: string, base: ApplyOptions, homes: Homes, p
       return { profile: profile.name, ambiguousSkills, skills: held.filter((skill) => installed.has(skill.packId)).map((skill) => {
         const files = cache.get(skill.directory) ?? skillFilesDigest(skill, excluded);
         cache.set(skill.directory, files);
-        return { packId: skill.packId, name: skill.name, files, shownAt: skill.directory };
+        const shownTargets = linkedTargets(skill.directory, skillTextFile(skill), skill.symlinkTarget);
+        return { packId: skill.packId, name: skill.name, files, shownAt: skill.directory, ...(shownTargets.length ? { shownTargets } : {}) };
       }), own: present.profile.members.flatMap(({ kind, packId, relativePath: at, memberName }) => {
         if (!((kind === "agent" || kind === "command") && at && packId.startsWith("installed:"))) return [];
         const shownAt = (kind === "agent" ? installedAgentPlace : installedCommandPlace)(homes, packId, at, base.allowRoots)?.file;
-        return [{ kind: kind === "agent" ? "subagent" as const : kind, packId, at, name: memberName ?? at, files: ownFileText(kind, home, homes, packId, at, base.allowRoots), ...(shownAt ? { shownAt } : {}) }];
+        const shownTargets = shownAt ? linkedTargets(shownAt, shownAt) : [];
+        return [{ kind: kind === "agent" ? "subagent" as const : kind, packId, at, name: memberName ?? at, files: ownFileText(kind, home, homes, packId, at, base.allowRoots), ...(shownAt ? { shownAt } : {}), ...(shownTargets.length ? { shownTargets } : {}) }];
       }) };
     } catch (error) { return { profile: profile.name, skills: [], own: [], trouble: errorMessage(error) }; }
   });
@@ -1863,13 +1865,13 @@ export function profileOutcome(home: string, base: ApplyOptions, homes: Homes, p
     const plan = bySlug.get(slug);
     if (!plan) continue;
     for (const [hook, agents] of plan.askHooks) for (const agent of agents) {
-      const shownAt = coveredAt?.get(`${slug}\0${agent}\0standby\0${hook}`);
-      standby.push({ profile: profile.name, agent, hook, ...(shownAt ? { shownAt } : {}) });
+      const [shownAt, ...shownTargets] = coveredAt?.get(`${slug}\0${agent}\0standby\0${hook}`) ?? [];
+      standby.push({ profile: profile.name, agent, hook, ...(shownAt ? { shownAt } : {}), ...(shownTargets.length ? { shownTargets } : {}) });
     }
     for (const [kind, found] of [["skill", plan.omitSkills], ["hook", plan.omitHooks], ["agent", plan.omitAgents]] as const) {
       for (const [key, agents] of found) for (const agent of agents) {
-        const shownAt = coveredAt?.get(`${slug}\0${agent}\0${kind}\0${key}`);
-        omitted.push({ profile: profile.name, agent, kind, name: names.get(key) ?? key, ...(shownAt ? { shownAt } : {}) });
+        const [shownAt, ...shownTargets] = coveredAt?.get(`${slug}\0${agent}\0${kind}\0${key}`) ?? [];
+        omitted.push({ profile: profile.name, agent, kind, name: names.get(key) ?? key, ...(shownAt ? { shownAt } : {}), ...(shownTargets.length ? { shownTargets } : {}) });
       }
     }
   }

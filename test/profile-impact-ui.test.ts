@@ -236,8 +236,7 @@ test('turning on a clashing off profile opens the preview and names the clash be
   await until('Undo back to Daily alone finishes quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on === true && !doc.querySelector('[role="dialog"]'));
 });
 
-// Intent: when an agent's own folder closes between opening the switch preview and pressing Turn on, the refusal shown
-// inside the dialog must say Packdeck could not open that folder and never say the skills in it are gone or unreadable.
+// Intent: task goal and VISION.md ("Failures are named, never guessed") for ProfileImpact dialog refusals.
 test('a switch preview refused when an agent folder closes names the closed folder instead of calling its skills gone', { skip: readsEverything || passesThrough }, async t => {
   const { requests, doc, button, until, dir, refresh } = await setup(t, undefined, (scratch) => {
     const claudeSkills = path.join(scratch, 'claude', 'skills');

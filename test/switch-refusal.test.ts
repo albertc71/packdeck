@@ -283,35 +283,51 @@ test("taking a whole folder out of a profile refuses and says why when its kept 
 });
 
 const skipClosed = readsEverything || passesThrough;
-const MISLEADING_CLOSED_WORDS = /(?:is no longer in |can no longer be read|no skill .+ in |no longer loads its own copy|would no longer be on standby|would no longer (?:both|all) have |would now (?:both|all) have |now change .+ in another way)/;
+const MISLEADING_CLOSED_WORDS = /(?:is no longer in |can no longer be read|no skill .+ in |no pack |repair its folders|no longer loads its own copy|would no longer be on standby|would no longer (?:both|all) have |would now (?:both|all) have |now change .+ in another way)/;
 
-// Intent: when an agent's own folder closes between the check and Apply, the refusal must say Packdeck could not open
-// that folder and must not call the skills in it gone (or unreadable), across every agent folder and both with and
-// without an intervening scan. VISION.md: "Failures are named, never guessed."
+// filesOf skips .packdeck outside generated/marketplace; include durable records so a refusal that saves state fails.
+function durableStateOf(home: string, shut: string[] = []): Map<string, string> {
+  const files = filesOf(home, shut);
+  const walkPackdeck = (at: string) => {
+    for (const entry of fs.readdirSync(path.join(home, at), { withFileTypes: true })) {
+      const name = path.posix.join(at, entry.name);
+      if (name === ".packdeck/generated/marketplace") continue;
+      if (entry.isDirectory()) walkPackdeck(name);
+      else files.set(name, (entry.isSymbolicLink() ? `link to ${fs.readlinkSync(path.join(home, name))}` : fs.readFileSync(path.join(home, name), "utf8")).replaceAll(home, "~"));
+    }
+  };
+  if (fs.existsSync(path.join(home, ".packdeck"))) walkPackdeck(".packdeck");
+  return files;
+}
+
+// Intent: task goal and VISION.md ("Failures are named, never guessed") across every agent folder kind, cross-folder links, and both scan states.
 test("bounded check: closing any agent's own folder between check and Apply refuses naming that folder and never calls its skills gone", { skip: skipClosed }, (t) => {
-  const folderCases: Array<[folder: string, packId: string, skill: string, settingsAgent?: string, link?: true]> = [
-    [".claude", "installed:claude", "code-review", "Claude Code"],
-    [".codex", "installed:codex", "deploy-checks", "Codex"],
-    [".grok", "installed:grok", "release-notes", "Grok Build terminal"],
-    [".gemini/config", "installed:gemini", "screenshots", "Antigravity"],
-    [".gemini", "installed:gemini", "screenshots", "Antigravity"],
-    [".pi/agent", "installed:pi", "changelog", "Pi"],
-    [".pi", "installed:pi", "changelog", "Pi"],
-    [".cursor", "installed:cursor", "refactor"],
-    [".agents", "installed:agents", "house-style"],
-    [".copilot", "installed:copilot", "issue-triage"],
-    [".kimi", "installed:kimi", "translate"],
-    [".kimi-code", "installed:kimi-code", "benchmarks"],
-    [".config/agents", "installed:config-agents", "onboarding"],
-    [".config/opencode", "installed:opencode", "migrations"],
-    [".config", "installed:opencode", "migrations"],
-    [".deepseek", "installed:agent-deepseek-0", "summaries"],
-    [".claude", "installed:claude", "code-review", "Claude Code", true],
+  type FolderCase = { folder: string; packId: string; skill: string; settingsAgent?: string; link?: "home" | "skill-dir" | "skill-md" };
+  const folderCases: FolderCase[] = [
+    { folder: ".claude", packId: "installed:claude", skill: "code-review", settingsAgent: "Claude Code" },
+    { folder: ".codex", packId: "installed:codex", skill: "deploy-checks", settingsAgent: "Codex" },
+    { folder: ".grok", packId: "installed:grok", skill: "release-notes", settingsAgent: "Grok Build terminal" },
+    { folder: ".gemini/config", packId: "installed:gemini", skill: "screenshots", settingsAgent: "Antigravity" },
+    { folder: ".gemini", packId: "installed:gemini", skill: "screenshots", settingsAgent: "Antigravity" },
+    { folder: ".pi/agent", packId: "installed:pi", skill: "changelog", settingsAgent: "Pi" },
+    { folder: ".pi", packId: "installed:pi", skill: "changelog", settingsAgent: "Pi" },
+    { folder: ".cursor", packId: "installed:cursor", skill: "refactor" },
+    { folder: ".agents", packId: "installed:agents", skill: "house-style" },
+    { folder: ".copilot", packId: "installed:copilot", skill: "issue-triage" },
+    { folder: ".kimi", packId: "installed:kimi", skill: "translate" },
+    { folder: ".kimi-code", packId: "installed:kimi-code", skill: "benchmarks" },
+    { folder: ".config/agents", packId: "installed:config-agents", skill: "onboarding" },
+    { folder: ".config/opencode", packId: "installed:opencode", skill: "migrations" },
+    { folder: ".config", packId: "installed:opencode", skill: "migrations" },
+    { folder: ".deepseek", packId: "installed:agent-deepseek-0", skill: "summaries" },
+    { folder: ".claude", packId: "installed:claude", skill: "code-review", settingsAgent: "Claude Code", link: "home" },
+    { folder: ".agents", packId: "installed:cursor", skill: "shared-target", link: "skill-dir" },
+    { folder: ".agents", packId: "installed:cursor", skill: "shared-target", link: "skill-md" },
   ];
   let checkedCases = 0;
-  for (const [folder, packId, skillName, settingsAgent, link] of folderCases) {
+  for (const { folder, packId, skill: skillName, settingsAgent, link } of folderCases) {
     for (const rescan of [false, true]) {
-      const label = `${folder}${link ? " (symlink)" : ""}, scan=${rescan}`;
+      const label = `${folder}${link ? ` (${link})` : ""}, scan=${rescan}`;
       const { home, engine, skill, snapshot } = agentFolders(t);
       if (folder === ".deepseek") {
         skill(".deepseek/skills/summaries", "Summarizes long discussions");
@@ -323,10 +339,17 @@ test("bounded check: closing any agent's own folder between check and Apply refu
           }],
         });
       }
-      if (link) {
+      if (link === "home") {
         fs.mkdirSync(path.join(home, "dotfiles"), { recursive: true });
         fs.renameSync(path.join(home, folder), path.join(home, "dotfiles", folder));
         fs.symlinkSync(path.join(home, "dotfiles", folder), path.join(home, folder));
+      } else if (link === "skill-dir") {
+        skill(".agents/skills/shared-target", "Shared skill reached through a Cursor link");
+        fs.symlinkSync(path.join(home, ".agents/skills/shared-target"), path.join(home, ".cursor/skills/linked-copy"));
+      } else if (link === "skill-md") {
+        skill(".agents/skills/shared-target", "Shared skill reached through a linked SKILL.md");
+        fs.mkdirSync(path.join(home, ".cursor/skills/linked-md"), { recursive: true });
+        fs.symlinkSync(path.join(home, ".agents/skills/shared-target/SKILL.md"), path.join(home, ".cursor/skills/linked-md/SKILL.md"));
       }
       snapshot();
       engine.createProfile("Focus");
@@ -334,16 +357,16 @@ test("bounded check: closing any agent's own folder between check and Apply refu
       const set = { operations: [{ op: "switch" as const, id: "profile:Focus", enabled: true }] };
       const shown = engine.plugins.check(set).digest;
       const at = path.join(home, folder);
-      const shut = link ? [folder, `dotfiles/${folder}`] : [folder];
+      const shut = link === "home" ? [folder, `dotfiles/${folder}`] : [folder];
       closed([at], () => {
         if (rescan) engine.scan();
-        const before = filesOf(home, shut);
+        const before = durableStateOf(home, shut);
         let refused = "";
         assert.throws(() => engine.plugins.apply(set, shown), (error: Error) => {
           refused = error.message;
           return true;
         }, label);
-        assert.deepEqual(filesOf(home, shut), before, `${label}: refused Apply wrote something`);
+        assert.deepEqual(durableStateOf(home, shut), before, `${label}: refused Apply wrote something`);
         assert.ok(refused.includes(`Packdeck could not open ${at} (EACCES)`), `${label}: expected closed folder in "${refused}"`);
         assert.doesNotMatch(refused, MISLEADING_CLOSED_WORDS, `${label}: misleading wording in "${refused}"`);
         if (settingsAgent) assert.ok(refused.includes(`${settingsAgent}'s settings would no longer be written`), `${label}: expected settings line in "${refused}"`);
@@ -356,17 +379,36 @@ test("bounded check: closing any agent's own folder between check and Apply refu
       checkedCases++;
     }
   }
-  assert.equal(checkedCases, folderCases.length * 2);
-  t.diagnostic(`${checkedCases} folder cases`);
+  assert.equal(checkedCases, 38);
+
+  // Open-folder deletion control for cross-folder links: deleting the target while .agents stays open must still report the skill gone.
+  for (const link of ["skill-dir", "skill-md"] as const) {
+    const { home, engine, skill, snapshot } = agentFolders(t);
+    skill(".agents/skills/shared-target", "Shared skill target");
+    if (link === "skill-dir") {
+      fs.symlinkSync(path.join(home, ".agents/skills/shared-target"), path.join(home, ".cursor/skills/linked-copy"));
+    } else {
+      fs.mkdirSync(path.join(home, ".cursor/skills/linked-md"), { recursive: true });
+      fs.symlinkSync(path.join(home, ".agents/skills/shared-target/SKILL.md"), path.join(home, ".cursor/skills/linked-md/SKILL.md"));
+    }
+    snapshot();
+    engine.createProfile("Focus");
+    engine.addToProfile("Focus", "installed:cursor", "shared-target");
+    const set = { operations: [{ op: "switch" as const, id: "profile:Focus", enabled: true }] };
+    const shown = engine.plugins.check(set).digest;
+    fs.rmSync(path.join(home, ".agents/skills/shared-target"), { recursive: true });
+    engine.scan();
+    let refused = "";
+    assert.throws(() => engine.plugins.apply(set, shown), (error: Error) => { refused = error.message; return true; }, link);
+    assert.ok(refused.includes(`the skill shared-target in Focus is no longer in ${path.join(home, ".cursor/skills")}`), `${link}: ${refused}`);
+    assert.ok(!refused.includes("Packdeck could not open"), `${link}: ${refused}`);
+  }
+  t.diagnostic(`${checkedCases} folder cases + 2 open-link controls`);
 });
 
-// Intent: covers the remaining shapes that can differ when an agent folder or subagent folder closes or empties between
-// check and Apply — whole-folder profiles, quarantined skills, subagents/commands, library-only profiles, switched-off
-// skills, dedupe omissions and hook standbys, profile clashes, mixed sets, concurrent open deletions, add-member,
-// quarantine restore, emptied folders, unrelated sets, cross-process checks, and NAMED truncation.
+// Intent: task goal and review findings across change-set shapes, clashes, copy diagnostics, early refusals, and unrelated sets.
 test("refusals across change-set shapes name the closed or emptied folder and never blame skills in it", { skip: skipClosed }, (t) => {
-  // 1. Whole-folder profile (5 skills in ~/.claude/skills so NAMED=4 would hide the folder if listed after skills),
-  //    plus a real deletion in open ~/.codex/skills at the same time.
+  // Five skills in ~/.claude/skills plus four open deletions test that closed folders precede other changes and are never truncated past NAMED=4.
   {
     const { home, engine, skill, snapshot } = agentFolders(t);
     for (const extra of ["s1", "s2", "s3", "s4"]) skill(`.claude/skills/${extra}`, `Extra skill ${extra}`);
@@ -387,11 +429,7 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
       });
       if (rescan) engine.scan();
     }
-    // Concurrent real deletion in open ~/.codex alongside closing ~/.claude: both reported, Claude skill not called gone.
-    // Four open changes at once also verify the closed folder comes first and is never truncated past NAMED=4.
-    for (const extra of ["o1", "o2", "o3"]) {
-      skill(`.codex/skills/${extra}`, `Open skill ${extra}`);
-    }
+    for (const extra of ["o1", "o2", "o3"]) skill(`.codex/skills/${extra}`, `Open skill ${extra}`);
     snapshot();
     for (const extra of ["o1", "o2", "o3"]) engine.addToProfile("Whole", "installed:codex", extra);
     const shown = engine.plugins.check(set).digest;
@@ -407,7 +445,7 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
   }
 
-  // 2. Quarantined skill in a closed manifest Agent folder (shownAt is in ~/.packdeck/disabled, pack.source is in ~/.deepseek).
+  // Quarantined skill lives in ~/.packdeck/disabled, so refusal attribution must fall back to its pack source in ~/.deepseek.
   {
     const { home, engine, skill, snapshot } = agentFolders(t);
     skill(".deepseek/skills/summaries", "Summarizes long discussions");
@@ -433,7 +471,6 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
   }
 
-  // 3. Profile holding subagent and command when ~/.claude/agents or ~/.claude closes, and mixed change set when ~/.cursor closes.
   {
     const { home, engine, write, snapshot } = agentFolders(t);
     write(".claude/commands/ship.md", "---\ndescription: Ships a release\n---\n\nRun checks.\n");
@@ -458,7 +495,6 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
       assert.ok(msg.includes(`Packdeck could not open ${claudeDir} (EACCES)`), msg);
       assert.ok(!msg.includes("would now be left out"), msg);
     });
-    // Mixed change set editing one profile and switching another holding ~/.cursor skill.
     engine.createProfile("Notes");
     engine.createProfile("CursorOnly");
     engine.addToProfile("CursorOnly", "installed:cursor", "refactor");
@@ -479,7 +515,6 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
   }
 
-  // 4. Library-only profile when ~/.claude closes, and Codex with a switched-off skill when ~/.codex closes.
   {
     const { home, engine, skill, snapshot } = agentFolders(t);
     skill("team/skills/sprint-notes", "Writes sprint notes");
@@ -505,7 +540,6 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     }
   }
 
-  // 5. Dedupe omission when ~/.agents closes (Codex stays open), and Grok hook standby covered by ~/.claude/settings.json when ~/.claude closes (Grok stays open).
   {
     const { home, engine, write, snapshot } = agentFolders(t);
     write("team/skills/house-style/SKILL.md", fs.readFileSync(path.join(home, ".agents/skills/house-style/SKILL.md"), "utf8"));
@@ -542,9 +576,30 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
   }
 
-  // 6. Profile clash (2-profile and 3-profile) when ~/.claude closes and scan runs.
+  // Linked-root dedupe omission: Codex loads linked-target only via a symlink into .agents (not a direct .agents/skills entry).
   {
-    const { home, engine, write, snapshot } = agentFolders(t);
+    const { home, engine, write, skill, snapshot } = agentFolders(t);
+    skill(".agents/linked-target", "Only reached through a Codex link");
+    write("team/skills/linked-target/SKILL.md", fs.readFileSync(path.join(home, ".agents/linked-target/SKILL.md"), "utf8"));
+    fs.mkdirSync(path.join(home, ".codex/skills/linked-target"), { recursive: true });
+    fs.symlinkSync(path.join(home, ".agents/linked-target/SKILL.md"), path.join(home, ".codex/skills/linked-target/SKILL.md"));
+    const team = engine.add(path.join(home, "team"));
+    snapshot();
+    engine.createProfile("LinkedOmit");
+    engine.addToProfile("LinkedOmit", team.id);
+    const set = { operations: [{ op: "switch" as const, id: "profile:LinkedOmit", enabled: true }] };
+    const agentsDir = path.join(home, ".agents");
+    const shown = engine.plugins.check(set).digest;
+    closed([agentsDir], () => {
+      let msg = "";
+      assert.throws(() => engine.plugins.apply(set, shown), (e: Error) => { msg = e.message; return true; });
+      assert.ok(msg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), msg);
+      assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, msg);
+    });
+  }
+
+  {
+    const { home, engine, write, skill, snapshot } = agentFolders(t);
     const copy = fs.readFileSync(path.join(home, ".claude/skills/code-review/SKILL.md"), "utf8");
     write("team/skills/code-review/SKILL.md", copy);
     write(".codex/skills/code-review/SKILL.md", copy);
@@ -573,9 +628,71 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
       });
       engine.scan();
     }
+
+    skill(".agents/skills/shared-clash", "Shared clashing skill");
+    fs.symlinkSync(path.join(home, ".agents/skills/shared-clash"), path.join(home, ".cursor/skills/shared-clash"));
+    write("other/skills/shared-clash/SKILL.md", fs.readFileSync(path.join(home, ".agents/skills/shared-clash/SKILL.md"), "utf8"));
+    const other = engine.add(path.join(home, "other"));
+    snapshot();
+    engine.createProfile("LinkA");
+    engine.addToProfile("LinkA", "installed:cursor");
+    engine.createProfile("LinkB");
+    engine.addToProfile("LinkB", other.id, "shared-clash");
+    engine.on("LinkA");
+    const linkSet = { operations: [{ op: "switch" as const, id: "profile:LinkB", enabled: true }] };
+    const linkChecked = engine.plugins.check(linkSet);
+    assert.ok(linkChecked.clashes?.some((item) => item.name === "shared-clash"), "expected linked skill clash");
+    const agentsDir = path.join(home, ".agents");
+    closed([agentsDir], () => {
+      engine.scan();
+      let msg = "";
+      assert.throws(() => engine.plugins.apply(linkSet, linkChecked.digest), (e: Error) => { msg = e.message; return true; });
+      assert.ok(msg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), msg);
+      assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, msg);
+    });
+    engine.scan();
   }
 
-  // 7. Folder already closed before check (without prior scan -> UNREAD_SKILL), then scan runs before Apply.
+  // Closing a skill folder must not suppress an independently vanishing (2-way) or shrinking (3-way) command clash with the same name.
+  for (const threeWay of [false, true]) {
+    const { home, homes, engine, write, snapshot } = agentFolders(t);
+    write("cmd-a/.claude-plugin/plugin.json", JSON.stringify({ name: "cmd-a", version: "1.0.0" }));
+    write("cmd-a/commands/code-review.md", "---\ndescription: Command A\n---\n\nRun A.\n");
+    write("cmd-b/.claude-plugin/plugin.json", JSON.stringify({ name: "cmd-b", version: "1.0.0" }));
+    write("cmd-b/commands/code-review.md", "---\ndescription: Command B\n---\n\nRun B.\n");
+    write("cmd-c/.claude-plugin/plugin.json", JSON.stringify({ name: "cmd-c", version: "1.0.0" }));
+    write("cmd-c/commands/code-review.md", "---\ndescription: Command C\n---\n\nRun C.\n");
+    const cmdA = engine.add(path.join(home, "cmd-a"));
+    const cmdB = engine.add(path.join(home, "cmd-b"));
+    const cmdC = engine.add(path.join(home, "cmd-c"));
+    snapshot();
+    engine.createProfile("CmdOne");
+    engine.addToProfile("CmdOne", "installed:claude");
+    engine.addToProfile("CmdOne", cmdA.id);
+    engine.createProfile("CmdTwo");
+    engine.addToProfile("CmdTwo", cmdB.id);
+    engine.createProfile("CmdThree");
+    engine.addToProfile("CmdThree", cmdC.id);
+    engine.on("CmdOne");
+    if (threeWay) engine.on("CmdThree");
+    const set = { operations: [{ op: "switch" as const, id: "profile:CmdTwo", enabled: true }] };
+    const checked = engine.plugins.check(set);
+    assert.ok(checked.clashes?.some((item) => item.kind === "command" && item.name === "code-review"), `threeWay=${threeWay}: expected command clash`);
+    fs.rmSync(path.join(homes.packdeck, "library", cmdA.id, "files", "commands", "code-review.md"));
+    const claudeDir = path.join(home, ".claude");
+    closed([claudeDir], () => {
+      engine.scan();
+      let msg = "";
+      assert.throws(() => engine.plugins.apply(set, checked.digest), (e: Error) => { msg = e.message; return true; });
+      assert.ok(msg.includes(`Packdeck could not open ${claudeDir} (EACCES)`), `threeWay=${threeWay}: ${msg}`);
+      const expected = threeWay
+        ? "CmdTwo and CmdThree would now both have code-review"
+        : "CmdOne and CmdTwo would no longer both have code-review";
+      assert.ok(msg.includes(expected), `threeWay=${threeWay}: command clash lost: ${msg}`);
+    });
+  }
+
+  // Folder closed before Check without a scan (UNREAD_SKILL), then scanned before Apply.
   {
     const { home, engine, snapshot } = agentFolders(t);
     snapshot();
@@ -593,7 +710,7 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
   }
 
-  // 8. PACKDECK_CLAUDE_SKILLS outside ~/.claude: closing ~/.claude names ~/.claude, and deleting a skill in ~/shared still reports that deletion.
+  // PACKDECK_CLAUDE_SKILLS outside ~/.claude: deleting a skill in ~/shared must still report that deletion when ~/.claude closes.
   {
     const root = scratchFolder(t, "packdeck-refusal-external-skills-");
     const shared = path.join(root, "shared");
@@ -621,7 +738,6 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
   }
 
-  // 9. Emptied agent folder (drive drop-out) between check and Apply.
   {
     const { home, engine, snapshot } = agentFolders(t);
     snapshot();
@@ -639,10 +755,11 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
   }
 
-  // 10. add-member of a specific skill (both built-in after scan and manifest Agent without scan) and remove pack with quarantined skill.
   {
     const { home, engine, skill, snapshot } = agentFolders(t);
     skill(".deepseek/skills/summaries", "Summarizes long discussions");
+    skill(".agents/skills/shared-link", "Shared linked skill for add-member");
+    fs.symlinkSync(path.join(home, ".agents/skills/shared-link"), path.join(home, ".cursor/skills/shared-link"));
     engine.plugins.apply({
       operations: [{
         op: "add",
@@ -652,31 +769,84 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
     snapshot();
     engine.createProfile("Empty");
+    const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
     const addClaude = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:claude", skill: "code-review" }] };
+    const setFile = path.join(home, "add-claude.json");
+    fs.writeFileSync(setFile, JSON.stringify(addClaude));
+    const cliCheck = spawnSync(process.execPath, [cliPath, "plugins", "check", setFile, "--json"], { env: fileOnlyEnv(home), encoding: "utf8" });
+    assert.equal(cliCheck.status, 0, cliCheck.stderr);
+    const cliDigest = (JSON.parse(cliCheck.stdout) as { digest: string }).digest;
     const shownAddClaude = engine.plugins.check(addClaude).digest;
+    const removeClaude = { operations: [{ op: "remove" as const, id: "pack:installed:claude" }] };
+    const shownRemoveClaude = engine.plugins.check(removeClaude).digest;
     const claudeDir = path.join(home, ".claude");
     closed([claudeDir], () => {
       engine.scan();
+      for (const [set, digest] of [[addClaude, shownAddClaude], [removeClaude, shownRemoveClaude]] as const) {
+        let msg = "";
+        assert.throws(() => engine.plugins.apply(set, digest), (e: Error) => { msg = e.message; return true; });
+        assert.ok(msg.includes(`Packdeck could not open ${claudeDir} (EACCES)`), msg);
+        assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, msg);
+      }
+      const cliApply = spawnSync(process.execPath, [cliPath, "plugins", "apply", setFile, "--digest", cliDigest], { env: fileOnlyEnv(home), encoding: "utf8" });
+      assert.equal(cliApply.status, 1);
+      assert.ok(cliApply.stderr.includes(`Packdeck could not open ${claudeDir} (EACCES)`), cliApply.stderr);
+      assert.doesNotMatch(cliApply.stderr, MISLEADING_CLOSED_WORDS, cliApply.stderr);
+    });
+    engine.scan();
+
+    const addLinked = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:cursor", skill: "shared-link" }] };
+    const shownAddLinked = engine.plugins.check(addLinked).digest;
+    const agentsDir = path.join(home, ".agents");
+    closed([agentsDir], () => {
+      engine.scan();
       let msg = "";
-      assert.throws(() => engine.plugins.apply(addClaude, shownAddClaude), (e: Error) => { msg = e.message; return true; });
-      assert.ok(msg.includes(`Packdeck could not open ${claudeDir} (EACCES)`), msg);
+      assert.throws(() => engine.plugins.apply(addLinked, shownAddLinked), (e: Error) => { msg = e.message; return true; });
+      assert.ok(msg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), msg);
       assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, msg);
-      // CLI add-member check/apply also names the closed folder cleanly.
-      const setFile = path.join(home, "add-claude.json");
-      fs.writeFileSync(setFile, JSON.stringify(addClaude));
-      const cli = spawnSync(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "plugins", "apply", setFile, "--digest", shownAddClaude], { env: fileOnlyEnv(home), encoding: "utf8" });
-      assert.equal(cli.status, 1);
-      assert.ok(cli.stderr.includes(`Packdeck could not open ${claudeDir} (EACCES)`), cli.stderr);
-      assert.doesNotMatch(cli.stderr, MISLEADING_CLOSED_WORDS, cli.stderr);
     });
     engine.scan();
 
     const addDeepseek = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:agent-deepseek-0", skill: "summaries" }] };
-    const shownAddDeepseek = engine.plugins.check(addDeepseek).digest;
+    const removeDeepseekPack = { operations: [{ op: "remove" as const, id: "pack:installed:agent-deepseek-0" }] };
+    const switchDeepseek = { operations: [{ op: "switch" as const, id: "agent:deepseek", enabled: false }] };
     const deepseekDir = path.join(home, ".deepseek");
+    for (const rescan of [false, true]) {
+      const shownAdd = engine.plugins.check(addDeepseek).digest;
+      const shownRemove = rescan ? engine.plugins.check(removeDeepseekPack).digest : undefined;
+      const shownSwitch = engine.plugins.check(switchDeepseek).digest;
+      closed([deepseekDir], () => {
+        if (rescan) engine.scan();
+        const cases = [[addDeepseek, shownAdd], ...(shownRemove ? [[removeDeepseekPack, shownRemove]] : []), [switchDeepseek, shownSwitch]] as const;
+        for (const [set, digest] of cases) {
+          let msg = "";
+          assert.throws(() => engine.plugins.apply(set, digest), (e: Error) => { msg = e.message; return true; });
+          assert.ok(msg.includes(`Packdeck could not open ${deepseekDir} (EACCES)`), `deepseek scan=${rescan}: ${msg}`);
+          assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, `deepseek scan=${rescan}: ${msg}`);
+        }
+      });
+      if (rescan) engine.scan();
+    }
+    const deepseekFile = path.join(home, "add-deepseek.json");
+    fs.writeFileSync(deepseekFile, JSON.stringify(addDeepseek));
+    const cliDeepseekCheck = spawnSync(process.execPath, [cliPath, "plugins", "check", deepseekFile, "--json"], { env: fileOnlyEnv(home), encoding: "utf8" });
+    assert.equal(cliDeepseekCheck.status, 0, cliDeepseekCheck.stderr);
+    const cliDeepseekDigest = (JSON.parse(cliDeepseekCheck.stdout) as { digest: string }).digest;
+    closed([deepseekDir], () => {
+      engine.scan();
+      const cliDeepseekApply = spawnSync(process.execPath, [cliPath, "plugins", "apply", deepseekFile, "--digest", cliDeepseekDigest], { env: fileOnlyEnv(home), encoding: "utf8" });
+      assert.equal(cliDeepseekApply.status, 1);
+      assert.ok(cliDeepseekApply.stderr.includes(`Packdeck could not open ${deepseekDir} (EACCES)`), cliDeepseekApply.stderr);
+      assert.doesNotMatch(cliDeepseekApply.stderr, MISLEADING_CLOSED_WORDS, cliDeepseekApply.stderr);
+    });
+    engine.scan();
+
+    engine.toggleInstalledSkill({ packId: "installed:agent-deepseek-0", relativePath: "summaries", enabled: false });
+    const removeDeepseekAgent = { operations: [{ op: "remove" as const, id: "agent:deepseek" }] };
+    const shownRemoveAgent = engine.plugins.check(removeDeepseekAgent).digest;
     closed([deepseekDir], () => {
       let msg = "";
-      assert.throws(() => engine.plugins.apply(addDeepseek, shownAddDeepseek), (e: Error) => { msg = e.message; return true; });
+      assert.throws(() => engine.plugins.apply(removeDeepseekAgent, shownRemoveAgent), (e: Error) => { msg = e.message; return true; });
       assert.ok(msg.includes(`Packdeck could not open ${deepseekDir} (EACCES)`), msg);
       assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, msg);
     });
@@ -691,10 +861,13 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
       assert.ok(msg.includes(`Packdeck could not open ${copilotDir} (EACCES)`), msg);
       assert.ok(!msg.includes("lstat"), msg);
     });
+
+    // Missing (not closed) manifest folder keeps its repair-folders refusal.
+    fs.rmSync(deepseekDir, { recursive: true });
+    assert.throws(() => engine.plugins.apply(switchDeepseek), /DeepSeek Harness: repair its folders before continuing/);
   }
 
-  // 11. Unrelated set (does not touch settings or closed folder) still applies cleanly when ~/.claude closes,
-  //     and a cross-process check keeps its generic mismatch message without guessing.
+  // Diagnostic metadata must stay out of boundDigest so unrelated sets still apply beside a closed folder, while cross-process checks keep generic wording.
   {
     const { home, homes, engine, snapshot } = agentFolders(t);
     snapshot();

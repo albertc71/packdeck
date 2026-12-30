@@ -3,11 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Finding } from "./checks.ts";
 import { assertCommandsStopped } from "./command-records.ts";
-import { couldNotOpen, currentLeftOut, isLeftOut, leftOutAt } from "./closed-folders.ts";
+import { couldNotOpen, isLeftOut, leftOutAt, type ClosedFolder } from "./closed-folders.ts";
 import { credentialIn } from "./draft-requests.ts";
 import { agentRegistry, manifestPlugin, storedAgent } from "./agent-plugins.ts";
 import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-logo.ts";
-import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
+import { manifestParents, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
@@ -468,6 +468,7 @@ function inspectChangeSet(
   settingsHomes = new Map<Operation, Homes>(),
   checkedTargets?: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> },
   sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>(),
+  shownPacks?: Record<string, string>,
 ): Checked & { bound: Bound } {
   const world = virtualWorld(loaded, library);
   // A hold this set ends takes its kept names with it, as saving the profiles will.
@@ -496,6 +497,23 @@ function inspectChangeSet(
   // or an agent, writes none, so its change is not in them.
   let written: { homes: Homes; profiles: Profile[]; packs: PackRecord[] } | undefined;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
+  const closedInstalledPack = (pack: string): ClosedFolder | undefined => {
+    if (!pack.startsWith("installed:")) return undefined;
+    const rootId = pack.slice("installed:".length);
+    const reg = registry();
+    const active = reg.all.find((item) => item.id === rootId);
+    if (active) return leftOutAt(active.path);
+    for (const [agentId, roots] of reg.unavailable) {
+      const index = roots.indexOf(rootId);
+      if (index < 0) continue;
+      const manifest = world.plugins.get(agentId)?.manifest;
+      const skill = manifest?.skills[index];
+      const folder = skill ? manifestParents({ ...manifest, skills: [skill], hooks: [], agents: [] }, library.homes).map(leftOutAt).find(Boolean) : undefined;
+      if (folder) return folder;
+    }
+    const checkedSource = shownPacks?.[pack];
+    return checkedSource ? leftOutAt(checkedSource) : undefined;
+  };
   const settings = (n: number, op: Operation, previousProfiles?: Profile[]) => {
     touchesSettings = true;
     try {
@@ -523,8 +541,7 @@ function inspectChangeSet(
       const pack = packIdOf(op.pack);
       const what = `${op.pack}${op.skill ? `/${op.skill}` : ""}`;
       if (pack === null || !world.packs.has(pack)) {
-        const root = pack?.startsWith("installed:") ? registry().homes.skillRoots.find((item) => `installed:${item.id}` === pack) : undefined;
-        const folder = root ? leftOutAt(root.path) : undefined;
+        const folder = pack ? closedInstalledPack(pack) : undefined;
         if (folder) return refuse(n, op.op === "add-member" ? `${op.profile} cannot take ${what}: ${couldNotOpen(folder)}` : couldNotOpen(folder));
         return refuse(n, `no pack ${op.pack}; add it earlier in this set`);
       }
@@ -614,7 +631,11 @@ function inspectChangeSet(
           const possible = HARNESSES.filter((item) => item.reads.includes(entry.rootId) && !item.configRoots.includes(entry.rootId));
           return possible.length === 1 && possible[0].id === key;
         });
-        if (!spec && (!remove || held.length)) throw new PackdeckError(`${known.name}: repair its folders before continuing`);
+        if (!spec && (!remove || held.length)) {
+          const closed = known.manifest ? manifestParents(known.manifest, library.homes).map(leftOutAt).find(Boolean) : undefined;
+          if (closed) throw new PackdeckError(`${known.name}: ${couldNotOpen(closed)}`);
+          throw new PackdeckError(`${known.name}: repair its folders before continuing`);
+        }
         const restores: NonNullable<AgentStep["restores"]> = [];
         const destinations: string[] = [];
         if (remove) {
@@ -694,7 +715,11 @@ function inspectChangeSet(
       }
       if (kind !== "pack") return refuse(n, `${id}: ${known?.locked ? "locked" : "a built-in part is switched off, not removed"}`);
       const pack = packIdOf(id)!;
-      if (!world.packs.has(pack)) return refuse(n, `no pack ${id}`);
+      if (!world.packs.has(pack)) {
+        const folder = closedInstalledPack(pack);
+        if (folder) return refuse(n, couldNotOpen(folder));
+        return refuse(n, `no pack ${id}`);
+      }
       if (library.switched.has(pack)) return refuse(n, `${id} still has switches in agent settings; use Restore settings first`);
       const holders = [...world.profiles.values()].filter((profile) => profile.members.some((member) => member.packId === pack)).map((profile) => `profile:${profile.name}`);
       if (holders.length) {
@@ -805,11 +830,11 @@ function inspectChangeSet(
   const shownHomes = writtenHomes
     ? Object.fromEntries(HARNESSES.flatMap((spec) => (spec.settings && writtenHomes[spec.settings.home] ? [[spec.id, writtenHomes[spec.settings.home]!]] : [])))
     : undefined;
-  const shownPacks = Object.fromEntries(library.packs.filter((pack) => pack.origin === "installed").map((pack) => [pack.id, pack.source]));
+  const checkedPacks = Object.fromEntries(library.packs.filter((pack) => pack.origin === "installed").map((pack) => [pack.id, pack.source]));
   const bound: Bound = {
     operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []),
     withdrawals, drafts: [...drafts].map(([id, stamp]) => ({ id, stamp })), restores: [...restores.values()], profiles, packs, kept, outcome, clashes: clashes ?? [],
-    leftOut: currentLeftOut(), ...(shownHomes ? { shownHomes } : {}), shownPacks,
+    ...(shownHomes ? { shownHomes } : {}), shownPacks: checkedPacks,
   };
   return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, ...(clashes ? { clashes } : {}), digest: boundDigest(bound), bound, ...(note ? { note } : {}) };
 }
@@ -943,7 +968,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const settingsHomes = new Map<Operation, Homes>();
   const checkedTargets = { files: new Map<string, "codex" | "antigravity" | undefined>(), grokCopies: new Set<string>() };
   const sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>();
-  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets, sameSkills);
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets, sameSkills, expected ? shown?.packsOf(expected) : undefined);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) {
     const changes = shown?.changesSince(expected, checked.bound);

@@ -1418,8 +1418,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
   assert.match(await said("claude"), /\bDetected/);
 });
 
-// Intent: when an agent's own folder closes between the check and Apply, the refusal in the switch preview dialog and
-// on the Plugins change card says Packdeck could not open that folder and never says that the skills in it are gone.
+// Intent: task goal and VISION.md ("Failures are named, never guessed") across the built desktop app.
 journey("closing an agent's own folder between check and Apply refuses naming that folder without calling its skills gone", {
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
 }, async (t) => {
@@ -1450,7 +1449,6 @@ journey("closing an agent's own folder between check and Apply refuses naming th
 
   const { page } = await launch(root, env);
   const dialog = page.getByTestId("switch-preview");
-  // 1. ProfileImpact dialog: ~/.claude closes between opening the preview and pressing Turn on (no intervening scan).
   await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
   await dialog.waitFor();
@@ -1479,8 +1477,7 @@ journey("closing an agent's own folder between check and Apply refuses naming th
   assert.equal(fs.readFileSync(claudeSettings, "utf8"), originalClaude, "closed Claude Code settings stay untouched");
   await rescan(page);
 
-  // 2. Plugins change card (immune to background watch refreshes): after closing + scanning, both settings-backed
-  //    (~/.claude) and non-settings (~/.cursor) folders name the closed folder instead of calling skills gone.
+  // Plugins does not re-check on background watch refreshes, so it isolates post-scan refusals for settings and non-settings folders.
   await tab(page, "Plugins");
   const pasteAndReview = async (set: object) => {
     await page.getByRole("button", { name: "Paste a change set", exact: true }).click();

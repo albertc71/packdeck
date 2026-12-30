@@ -14,7 +14,7 @@ import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
-import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
+import { insideRoot, insideSource, isPluginSlug, linkedTargets, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
@@ -119,7 +119,7 @@ export interface DedupeOmission {
   partId?: string;
   skillKey?: string;
   coveredBy: string;
-  coveredPath?: string;
+  coveredPaths?: string[];
   reason: string;
 }
 
@@ -204,8 +204,8 @@ export interface ProfilePluginDedupe {
 
 export interface ApplyDedupePlan {
   bySlug: Map<string, ProfilePluginDedupe>;
-  // Source file or folder of the installed copy that caused an omission or standby, keyed by slug, harness, kind and key.
-  coveredAt?: Map<string, string>;
+  // Source file or folder (and any linked target) of the installed copy that caused an omission or standby, keyed by slug, harness, kind and key.
+  coveredAt?: Map<string, string[]>;
   grokMode: GrokDedupeMode;
   claudePdSlugs: Set<string>;
   omissions: DedupeOmission[];
@@ -1254,6 +1254,10 @@ export function selectHarnessDedupe(
         ? emittedForKind.find((prior) => prior.slug === item.slug && sameIdentity(prior))
         : undefined;
       const identical = rootCover ?? sameProfileCover;
+      const coveredPathsOf = (entry: DedupeItem): string[] => [
+        entry.path,
+        ...linkedTargets(entry.path, entry.kind === "skill" ? path.join(entry.path, "SKILL.md") : entry.path, entry.identity.realPath ?? undefined),
+      ];
       if (identical) {
         omissions.push({
           harness,
@@ -1264,7 +1268,7 @@ export function selectHarnessDedupe(
           ...(item.partId ? { partId: item.partId } : {}),
           ...(item.skillKey ? { skillKey: item.skillKey } : {}),
           coveredBy: identical.id,
-          ...(identical.sourceKind === "root" ? { coveredPath: identical.path } : {}),
+          ...(identical.sourceKind === "root" ? { coveredPaths: coveredPathsOf(identical) } : {}),
           reason: identical.sourceKind === "root"
             ? `${harness} already loads identical ${kind} ${identical.name} from ${identical.root}`
             : `${harness} already receives identical ${kind} ${identical.name} in profile ${identical.profileName ?? identical.root}`,
@@ -1286,7 +1290,7 @@ export function selectHarnessDedupe(
           slug: item.slug ?? "",
           partId: item.partId!,
           coveredBy: started.id,
-          ...(started.sourceKind === "root" ? { coveredPath: started.path } : {}),
+          ...(started.sourceKind === "root" ? { coveredPaths: coveredPathsOf(started) } : {}),
           program: asks.program,
           reason: `${harness} starts the same script from ${started.root} wherever it finds ${asks.program}`,
         });
@@ -2953,7 +2957,7 @@ export function buildApplyDedupePlan(
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes, skillsOf);
   const activeSlugs = new Set(profiles.filter((profile) => profile.on).map((profile) => pluginSlug(profile.name)));
   const bySlug = new Map<string, ProfilePluginDedupe>();
-  const coveredAt = new Map<string, string>();
+  const coveredAt = new Map<string, string[]>();
   const omissions: DedupeOmission[] = [];
   const notices: string[] = [];
 
@@ -2980,17 +2984,17 @@ export function buildApplyDedupePlan(
         const set = bucket.omitSkills.get(omission.skillKey) ?? new Set<CopyHarness>();
         set.add(harness);
         bucket.omitSkills.set(omission.skillKey, set);
-        if (omission.coveredPath) coveredAt.set(`${omission.slug}\0${harness}\0skill\0${omission.skillKey}`, omission.coveredPath);
+        if (omission.coveredPaths) coveredAt.set(`${omission.slug}\0${harness}\0skill\0${omission.skillKey}`, omission.coveredPaths);
       } else if (omission.kind === "hook" && omission.partId) {
         const set = bucket.omitHooks.get(omission.partId) ?? new Set<CopyHarness>();
         set.add(harness);
         bucket.omitHooks.set(omission.partId, set);
-        if (omission.coveredPath) coveredAt.set(`${omission.slug}\0${harness}\0hook\0${omission.partId}`, omission.coveredPath);
+        if (omission.coveredPaths) coveredAt.set(`${omission.slug}\0${harness}\0hook\0${omission.partId}`, omission.coveredPaths);
       } else if (omission.kind === "agent" && omission.partId) {
         const set = bucket.omitAgents.get(omission.partId) ?? new Set<CopyHarness>();
         set.add(harness);
         bucket.omitAgents.set(omission.partId, set);
-        if (omission.coveredPath) coveredAt.set(`${omission.slug}\0${harness}\0agent\0${omission.partId}`, omission.coveredPath);
+        if (omission.coveredPaths) coveredAt.set(`${omission.slug}\0${harness}\0agent\0${omission.partId}`, omission.coveredPaths);
       }
       if (activeSlugs.has(omission.slug)) {
         omissions.push(omission);
@@ -3000,7 +3004,7 @@ export function buildApplyDedupePlan(
     for (const standby of selection.standbys) {
       const { askHooks } = ensureSlug(standby.slug);
       askHooks.set(standby.partId, new Set([...(askHooks.get(standby.partId) ?? []), harness]));
-      if (standby.coveredPath) coveredAt.set(`${standby.slug}\0${harness}\0standby\0${standby.partId}`, standby.coveredPath);
+      if (standby.coveredPaths) coveredAt.set(`${standby.slug}\0${harness}\0standby\0${standby.partId}`, standby.coveredPaths);
       if (activeSlugs.has(standby.slug)) notices.push(`${standby.profileName}: hook ${standby.name} runs for ${harness} only where it cannot find ${standby.program} (${standby.reason})`);
     }
   }
