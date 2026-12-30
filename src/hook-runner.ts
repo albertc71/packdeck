@@ -2957,8 +2957,8 @@ function parseClaudeFamilyJson(
           : hsoDec !== undefined
             ? hsoDec
             : topDec;
-  // Reuse codexJsonRefusal for all Codex invalid-json branches so malformed/unrecognized decisions and refused
-  // non-denials report one accurate field-naming refusal instead of generic or conflicting strings.
+  // Reuse codexJsonRefusal across Codex invalid-json branches on schema-modeled events so malformed/unrecognized
+  // decisions and refused non-denials report one accurate field-naming refusal instead of generic or conflicting strings.
   const codexInvalid = (): HookVerdict | null => {
     if (base.dialect !== "codex") return null;
     const refusal = codexJsonRefusal(docEvent, base.event, obj);
@@ -3009,8 +3009,10 @@ function parseClaudeFamilyJson(
       parsedJson: obj,
     };
   }
-  // Claude Code (and Codex events without a modeled output schema) validate hookSpecificOutput.hookEventName
-  // before honoring continue: false or non-denials (PreToolUse also matches PreSkillShellCommand in Claude Code).
+  // Claude Code validates hookSpecificOutput.hookEventName before honoring continue: false or non-denials (PreToolUse
+  // also matches PreSkillShellCommand). For Codex events without a modeled output schema (SessionEnd, PreModelRequest,
+  // PostModelRequest, or unknown events), Codex ignores observer stdout; Packdeck still checks hookEventName here
+  // before continue: false to preserve saved guardrail verdicts rather than turning malformed output into deny.
   if (hso !== null && (base.dialect === "claude" || (base.dialect === "codex" && !isCodexModeledEvent(docEvent)))) {
     const hsoNamed = hso.hookEventName === docEvent
       || (base.dialect === "claude" && docEvent === "PreSkillShellCommand" && hso.hookEventName === "PreToolUse");

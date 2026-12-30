@@ -588,12 +588,12 @@ const formatFieldSegment = (key: string) =>
     ? key
     : JSON.stringify(key).replace(/[\u007f-\u009f\u2028\u2029]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
-// Checks a Codex hook's exit-0 JSON object in Codex's own order: serde wire deserialization (schema.rs) before
-// event-specific semantic checks (output_parser.rs), naming the field that makes Codex refuse the answer.
 export function isCodexModeledEvent(event: string): boolean {
   return Object.hasOwn(CODEX_OUTPUT_SCHEMA, event);
 }
 
+// Checks a Codex hook's exit-0 JSON object in Codex's own order: serde wire deserialization (schema.rs) before
+// event-specific semantic checks (output_parser.rs), naming the field that makes Codex refuse the answer.
 export function codexJsonRefusal(event: string, spelled: string, json: Record<string, unknown>): string | null {
   const schema = isCodexModeledEvent(event) ? CODEX_OUTPUT_SCHEMA[event] : undefined;
   if (!schema) return null;
