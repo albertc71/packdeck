@@ -27,13 +27,14 @@ export interface Bound {
   outcome?: ProfileOutcome;
   // The clashes the preview named, which are those the whole set would leave.
   clashes: Clash[];
-  // Where each agent's settings and installed pack live when checked; used only to explain a refusal when a folder
-  // closes between Check and Apply, never part of the bound digest.
+  // Where each agent's settings, installed packs, and matched member skills live when checked; used only to explain
+  // a refusal when a folder closes between Check and Apply, never part of the bound digest.
   shownHomes?: Record<string, string>;
   shownPacks?: Record<string, string>;
+  shownMembers?: Record<string, string[][]>;
 }
 
-const DIAGNOSTIC_KEYS = new Set(["shownAt", "shownTargets", "ambiguousSkills", "shownHomes", "shownPacks"]);
+const DIAGNOSTIC_KEYS = new Set(["shownAt", "shownTargets", "ambiguousSkills", "shownHomes", "shownPacks", "shownMembers"]);
 
 export function boundDigest(bound: Bound): string {
   // Folder labels and closed-folder metadata explain a refusal without making an unrelated change refuse Apply.
@@ -55,8 +56,9 @@ export function createShownChecks() {
       kept.set(digest, bound);
       if (kept.size > KEPT) kept.delete(kept.keys().next().value!);
     },
-    packsOf(digest: string): Record<string, string> | undefined {
-      return kept.get(digest)?.shownPacks;
+    checkedOf(digest: string): { packs?: Record<string, string>; members?: Record<string, string[][]> } | undefined {
+      const bound = kept.get(digest);
+      return bound ? { packs: bound.shownPacks, members: bound.shownMembers } : undefined;
     },
     changesSince(digest: string, now: Bound): string {
       const shown = kept.get(digest);

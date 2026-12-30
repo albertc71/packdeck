@@ -1859,7 +1859,7 @@ export function profileOutcome(home: string, base: ApplyOptions, homes: Homes, p
   const standby: NonNullable<ProfileOutcome["standby"]> = [];
   // A profile whose skills could not be told stops the switch itself, with that reason.
   if (skills.some(({ trouble }) => trouble !== undefined)) return { skills, omitted, switched };
-  const { bySlug, coveredAt } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, new Map(), switches, mode, next);
+  const { bySlug, coveredAt } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, new Map(), switches, mode, next, undefined, true);
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
     const plan = bySlug.get(slug);

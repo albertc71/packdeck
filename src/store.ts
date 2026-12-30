@@ -5,7 +5,7 @@ import { couldNotOpen, insideClosed, isLeftOut, leftOutAt, type ClosedFolder } f
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { matchGithubSource, splitLinkPart, versionInPart, versionLink } from "./link-source.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
-import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, isDirectory, libraryRoot, linkedTargets, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
+import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, isDirectory, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { returnPlace, withSkillsBack } from "./returned-skills.ts";
@@ -1807,15 +1807,10 @@ function selectSkills(profile: Profile, packs: PackRecord[], selection: SkillSel
   return chosen;
 }
 
-function closedSkillLink(source: string, name: string): ClosedFolder | undefined {
-  const dir = path.join(source, name);
-  return linkedTargets(dir, path.join(dir, "SKILL.md")).map(leftOutAt).find(Boolean);
-}
-
 function copiesOf(pack: PackRecord, skillName: string, { within, leaveOut }: SkillSelection = {}, relativePath?: string): SkillRecord[] {
   const named = pack.skills.filter((skill) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath));
   if (named.length === 0) {
-    const folder = pack.origin === "installed" ? leftOutAt(pack.source) ?? closedSkillLink(pack.source, relativePath ?? skillName) : undefined;
+    const folder = pack.origin === "installed" ? leftOutAt(pack.source) : undefined;
     if (folder) throw new PackdeckError(couldNotOpen(folder));
     throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
   }

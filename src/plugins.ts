@@ -10,7 +10,8 @@ import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-log
 import { manifestParents, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
-import { packDir, pluginSlug } from "./paths.ts";
+import { linkedTargets, packDir, pluginSlug } from "./paths.ts";
+import { skillTextFile } from "./skills.ts";
 import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, foldersAwaitingCleanup, replacePluginPath, waitingRecord, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -468,7 +469,7 @@ function inspectChangeSet(
   settingsHomes = new Map<Operation, Homes>(),
   checkedTargets?: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> },
   sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>(),
-  shownPacks?: Record<string, string>,
+  prior?: { packs?: Record<string, string>; members?: Record<string, string[][]> },
 ): Checked & { bound: Bound } {
   const world = virtualWorld(loaded, library);
   // A hold this set ends takes its kept names with it, as saving the profiles will.
@@ -497,6 +498,15 @@ function inspectChangeSet(
   // or an agent, writes none, so its change is not in them.
   let written: { homes: Homes; profiles: Profile[]; packs: PackRecord[] } | undefined;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
+  const checkedMembers: Record<string, string[][]> = {};
+  const memberKey = (op: Extract<Operation, { op: "add-member" | "remove-member" }>) => JSON.stringify([op.pack, op.skill ?? null, op.op === "add-member" ? (op.relativePath ?? null) : null]);
+  const skillPaths = (skill: SkillRecord): string[] => [skill.directory, ...linkedTargets(skill.directory, skillTextFile(skill), skill.symlinkTarget)];
+  const closedMatchedSkills = (key: string): ClosedFolder | undefined => {
+    const matched = prior?.members?.[key];
+    if (!matched?.length) return undefined;
+    const folders = matched.map((paths) => paths.map(leftOutAt).find(Boolean));
+    return folders.every(Boolean) ? folders[0] : undefined;
+  };
   const closedInstalledPack = (pack: string): ClosedFolder | undefined => {
     if (!pack.startsWith("installed:")) return undefined;
     const rootId = pack.slice("installed:".length);
@@ -511,7 +521,7 @@ function inspectChangeSet(
       const folder = skill ? manifestParents({ ...manifest, skills: [skill], hooks: [], agents: [] }, library.homes).map(leftOutAt).find(Boolean) : undefined;
       if (folder) return folder;
     }
-    const checkedSource = shownPacks?.[pack];
+    const checkedSource = prior?.packs?.[pack];
     return checkedSource ? leftOutAt(checkedSource) : undefined;
   };
   const settings = (n: number, op: Operation, previousProfiles?: Profile[]) => {
@@ -541,23 +551,36 @@ function inspectChangeSet(
       const pack = packIdOf(op.pack);
       const what = `${op.pack}${op.skill ? `/${op.skill}` : ""}`;
       if (pack === null || !world.packs.has(pack)) {
-        const folder = pack ? closedInstalledPack(pack) : undefined;
+        const folder = (pack ? closedInstalledPack(pack) : undefined) ?? closedMatchedSkills(memberKey(op));
         if (folder) return refuse(n, op.op === "add-member" ? `${op.profile} cannot take ${what}: ${couldNotOpen(folder)}` : couldNotOpen(folder));
         return refuse(n, `no pack ${op.pack}; add it earlier in this set`);
       }
       affectedProfiles.add(profile.name);
       affectedPacks.add(pack);
+      const packRecord = world.packs.get(pack)!;
       if (op.op === "add-member") {
         if (profile.members.some((member) => isSkillMember(member) && member.packId === pack && (member.skillName === undefined || member.skillName === op.skill))) return refuse(n, `${op.profile} already holds ${what}`);
         const member: ProfileMember = { packId: pack, ...(op.skill === undefined ? {} : { skillName: op.skill, ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }) };
         const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()], heldNames));
-        if (trouble) return refuse(n, `${op.profile} cannot take ${what}: ${trouble}`);
+        if (trouble) {
+          const missing = op.skill !== undefined && !packRecord.skills.some((skill) => skill.name === op.skill && (!op.relativePath || skill.relativePath === op.relativePath));
+          const closed = missing ? closedMatchedSkills(memberKey(op)) : undefined;
+          return refuse(n, `${op.profile} cannot take ${what}: ${closed ? couldNotOpen(closed) : trouble}`);
+        }
+        if (packRecord.origin === "installed") {
+          const matched = op.skill === undefined ? packRecord.skills : packRecord.skills.filter((skill) => skill.name === op.skill && (!op.relativePath || skill.relativePath === op.relativePath));
+          if (matched.length) checkedMembers[memberKey(op)] = matched.map(skillPaths);
+        }
         profile.members.push(member);
         if (profile.on) settings(n, op);
         return step(`Add ${what} to ${op.profile}`);
       }
       const at = profile.members.findIndex((member) => isSkillMember(member) && member.packId === pack && member.skillName === op.skill);
       if (at < 0) return refuse(n, `${op.profile} does not hold ${what}`);
+      if (packRecord.origin === "installed") {
+        const matched = op.skill === undefined ? packRecord.skills : packRecord.skills.filter((skill) => skill.name === op.skill);
+        if (matched.length) checkedMembers[memberKey(op)] = matched.map(skillPaths);
+      }
       const previous = profile.on ? structuredClone([...world.profiles.values()]) : undefined;
       profile.members.splice(at, 1);
       if (op.skill === undefined) heldNames = heldNames.filter((entry) => entry.profile !== profile.name || entry.packId !== pack);
@@ -716,10 +739,12 @@ function inspectChangeSet(
       if (kind !== "pack") return refuse(n, `${id}: ${known?.locked ? "locked" : "a built-in part is switched off, not removed"}`);
       const pack = packIdOf(id)!;
       if (!world.packs.has(pack)) {
-        const folder = closedInstalledPack(pack);
+        const folder = closedInstalledPack(pack) ?? closedMatchedSkills(`remove:${pack}`);
         if (folder) return refuse(n, couldNotOpen(folder));
         return refuse(n, `no pack ${id}`);
       }
+      const packRecord = world.packs.get(pack)!;
+      if (packRecord.origin === "installed" && packRecord.skills.length) checkedMembers[`remove:${pack}`] = packRecord.skills.map(skillPaths);
       if (library.switched.has(pack)) return refuse(n, `${id} still has switches in agent settings; use Restore settings first`);
       const holders = [...world.profiles.values()].filter((profile) => profile.members.some((member) => member.packId === pack)).map((profile) => `profile:${profile.name}`);
       if (holders.length) {
@@ -834,7 +859,7 @@ function inspectChangeSet(
   const bound: Bound = {
     operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []),
     withdrawals, drafts: [...drafts].map(([id, stamp]) => ({ id, stamp })), restores: [...restores.values()], profiles, packs, kept, outcome, clashes: clashes ?? [],
-    ...(shownHomes ? { shownHomes } : {}), shownPacks: checkedPacks,
+    ...(shownHomes ? { shownHomes } : {}), shownPacks: checkedPacks, ...(Object.keys(checkedMembers).length ? { shownMembers: checkedMembers } : {}),
   };
   return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, ...(clashes ? { clashes } : {}), digest: boundDigest(bound), bound, ...(note ? { note } : {}) };
 }
@@ -968,7 +993,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const settingsHomes = new Map<Operation, Homes>();
   const checkedTargets = { files: new Map<string, "codex" | "antigravity" | undefined>(), grokCopies: new Set<string>() };
   const sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>();
-  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets, sameSkills, expected ? shown?.packsOf(expected) : undefined);
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets, sameSkills, expected ? shown?.checkedOf(expected) : undefined);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) {
     const changes = shown?.changesSince(expected, checked.bound);

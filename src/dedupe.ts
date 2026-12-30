@@ -119,7 +119,6 @@ export interface DedupeOmission {
   partId?: string;
   skillKey?: string;
   coveredBy: string;
-  coveredPaths?: string[];
   reason: string;
 }
 
@@ -1254,10 +1253,6 @@ export function selectHarnessDedupe(
         ? emittedForKind.find((prior) => prior.slug === item.slug && sameIdentity(prior))
         : undefined;
       const identical = rootCover ?? sameProfileCover;
-      const coveredPathsOf = (entry: DedupeItem): string[] => [
-        entry.path,
-        ...linkedTargets(entry.path, entry.kind === "skill" ? path.join(entry.path, "SKILL.md") : entry.path, entry.identity.realPath ?? undefined),
-      ];
       if (identical) {
         omissions.push({
           harness,
@@ -1268,7 +1263,6 @@ export function selectHarnessDedupe(
           ...(item.partId ? { partId: item.partId } : {}),
           ...(item.skillKey ? { skillKey: item.skillKey } : {}),
           coveredBy: identical.id,
-          ...(identical.sourceKind === "root" ? { coveredPaths: coveredPathsOf(identical) } : {}),
           reason: identical.sourceKind === "root"
             ? `${harness} already loads identical ${kind} ${identical.name} from ${identical.root}`
             : `${harness} already receives identical ${kind} ${identical.name} in profile ${identical.profileName ?? identical.root}`,
@@ -1290,7 +1284,6 @@ export function selectHarnessDedupe(
           slug: item.slug ?? "",
           partId: item.partId!,
           coveredBy: started.id,
-          ...(started.sourceKind === "root" ? { coveredPaths: coveredPathsOf(started) } : {}),
           program: asks.program,
           reason: `${harness} starts the same script from ${started.root} wherever it finds ${asks.program}`,
         });
@@ -2942,6 +2935,7 @@ export function buildApplyDedupePlan(
   grokMode: GrokDedupeMode,
   readSettings?: SettingsReader,
   skillsOf: typeof inventorySkills = pluginSkills,
+  trackCovered = false,
 ): ApplyDedupePlan {
   const closed = agentsLeftOut(homes);
   const recorded = copiesOutOfSight(home, homes, loadState(home).installedCopies);
@@ -2957,7 +2951,19 @@ export function buildApplyDedupePlan(
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes, skillsOf);
   const activeSlugs = new Set(profiles.filter((profile) => profile.on).map((profile) => pluginSlug(profile.name)));
   const bySlug = new Map<string, ProfilePluginDedupe>();
-  const coveredAt = new Map<string, string[]>();
+  const coveredAt = trackCovered ? new Map<string, string[]>() : undefined;
+  const rootById = trackCovered ? new Map(rootItems.map((item) => [item.id, item])) : undefined;
+  const coveredCache = trackCovered ? new Map<string, string[]>() : undefined;
+  const coveredPathsFor = (id: string): string[] | undefined => {
+    if (!coveredCache || !rootById) return undefined;
+    const cached = coveredCache.get(id);
+    if (cached) return cached;
+    const entry = rootById.get(id);
+    if (!entry) return undefined;
+    const paths = [entry.path, ...linkedTargets(entry.path, entry.kind === "skill" ? path.join(entry.path, "SKILL.md") : entry.path, entry.identity.realPath ?? undefined)];
+    coveredCache.set(id, paths);
+    return paths;
+  };
   const omissions: DedupeOmission[] = [];
   const notices: string[] = [];
 
@@ -2984,17 +2990,20 @@ export function buildApplyDedupePlan(
         const set = bucket.omitSkills.get(omission.skillKey) ?? new Set<CopyHarness>();
         set.add(harness);
         bucket.omitSkills.set(omission.skillKey, set);
-        if (omission.coveredPaths) coveredAt.set(`${omission.slug}\0${harness}\0skill\0${omission.skillKey}`, omission.coveredPaths);
+        const paths = coveredPathsFor(omission.coveredBy);
+        if (paths) coveredAt!.set(`${omission.slug}\0${harness}\0skill\0${omission.skillKey}`, paths);
       } else if (omission.kind === "hook" && omission.partId) {
         const set = bucket.omitHooks.get(omission.partId) ?? new Set<CopyHarness>();
         set.add(harness);
         bucket.omitHooks.set(omission.partId, set);
-        if (omission.coveredPaths) coveredAt.set(`${omission.slug}\0${harness}\0hook\0${omission.partId}`, omission.coveredPaths);
+        const paths = coveredPathsFor(omission.coveredBy);
+        if (paths) coveredAt!.set(`${omission.slug}\0${harness}\0hook\0${omission.partId}`, paths);
       } else if (omission.kind === "agent" && omission.partId) {
         const set = bucket.omitAgents.get(omission.partId) ?? new Set<CopyHarness>();
         set.add(harness);
         bucket.omitAgents.set(omission.partId, set);
-        if (omission.coveredPaths) coveredAt.set(`${omission.slug}\0${harness}\0agent\0${omission.partId}`, omission.coveredPaths);
+        const paths = coveredPathsFor(omission.coveredBy);
+        if (paths) coveredAt!.set(`${omission.slug}\0${harness}\0agent\0${omission.partId}`, paths);
       }
       if (activeSlugs.has(omission.slug)) {
         omissions.push(omission);
@@ -3004,7 +3013,8 @@ export function buildApplyDedupePlan(
     for (const standby of selection.standbys) {
       const { askHooks } = ensureSlug(standby.slug);
       askHooks.set(standby.partId, new Set([...(askHooks.get(standby.partId) ?? []), harness]));
-      if (standby.coveredPaths) coveredAt.set(`${standby.slug}\0${harness}\0standby\0${standby.partId}`, standby.coveredPaths);
+      const paths = coveredPathsFor(standby.coveredBy);
+      if (paths) coveredAt!.set(`${standby.slug}\0${harness}\0standby\0${standby.partId}`, paths);
       if (activeSlugs.has(standby.slug)) notices.push(`${standby.profileName}: hook ${standby.name} runs for ${harness} only where it cannot find ${standby.program} (${standby.reason})`);
     }
   }
@@ -3031,7 +3041,7 @@ export function buildApplyDedupePlan(
     return loadedBy.length ? [{ kind, name, root, path: at, realPath: identity.realPath, sha256: identity.sha256, loadedBy }] : [];
   });
 
-  return { bySlug, coveredAt, grokMode, claudePdSlugs, omissions, warnings, notices, installed };
+  return { bySlug, ...(coveredAt ? { coveredAt } : {}), grokMode, claudePdSlugs, omissions, warnings, notices, installed };
 }
 
 // What stops a check or a write that has to know what an agent's plugins folder, or one profile's plugin in it, holds. It

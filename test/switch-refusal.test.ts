@@ -406,7 +406,6 @@ test("bounded check: closing any agent's own folder between check and Apply refu
   t.diagnostic(`${checkedCases} folder cases + 2 open-link controls`);
 });
 
-// Intent: task goal and review findings across change-set shapes, clashes, copy diagnostics, early refusals, and unrelated sets.
 test("refusals across change-set shapes name the closed or emptied folder and never blame skills in it", { skip: skipClosed }, (t) => {
   // Five skills in ~/.claude/skills plus four open deletions test that closed folders precede other changes and are never truncated past NAMED=4.
   {
@@ -596,6 +595,10 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
       assert.ok(msg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), msg);
       assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, msg);
     });
+    engine.on("LinkedOmit");
+    const dedupe = engine.dedupe();
+    assert.ok(dedupe.omissions.length > 0, "expected dedupe omission for linked-target");
+    for (const omission of dedupe.omissions) assert.equal("coveredPaths" in omission, false, "dedupe JSON must stay free of preview diagnostics");
   }
 
   {
@@ -758,8 +761,8 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
   {
     const { home, engine, skill, snapshot } = agentFolders(t);
     skill(".deepseek/skills/summaries", "Summarizes long discussions");
-    skill(".agents/skills/shared-link", "Shared linked skill for add-member");
-    fs.symlinkSync(path.join(home, ".agents/skills/shared-link"), path.join(home, ".cursor/skills/shared-link"));
+    skill(".agents/skills/shared-target", "Shared skill whose link name differs from its skill name");
+    fs.symlinkSync(path.join(home, ".agents/skills/shared-target"), path.join(home, ".cursor/skills/linked-copy"));
     engine.plugins.apply({
       operations: [{
         op: "add",
@@ -795,17 +798,58 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
     });
     engine.scan();
 
-    const addLinked = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:cursor", skill: "shared-link" }] };
-    const shownAddLinked = engine.plugins.check(addLinked).digest;
+    // Differently named link (linked-copy -> shared-target, no relativePath), with a surviving sibling and without one.
+    const addLinked = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:cursor", skill: "shared-target" }] };
     const agentsDir = path.join(home, ".agents");
+    const shownWithSibling = engine.plugins.check(addLinked).digest;
     closed([agentsDir], () => {
       engine.scan();
       let msg = "";
-      assert.throws(() => engine.plugins.apply(addLinked, shownAddLinked), (e: Error) => { msg = e.message; return true; });
-      assert.ok(msg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), msg);
-      assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, msg);
+      assert.throws(() => engine.plugins.apply(addLinked, shownWithSibling), (e: Error) => { msg = e.message; return true; });
+      assert.ok(msg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), `with sibling: ${msg}`);
+      assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, `with sibling: ${msg}`);
+      // Proposal text with path traversal must never probe outside the pack or blame a closed folder.
+      const traversal = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:cursor", skill: "../../.agents/skills/shared-target" }] };
+      let bad = "";
+      assert.throws(() => engine.plugins.apply(traversal), (e: Error) => { bad = e.message; return true; });
+      assert.ok(bad.includes("no skill ../../.agents/skills/shared-target in installed:cursor"), bad);
+      assert.ok(!bad.includes("Packdeck could not open"), bad);
     });
     engine.scan();
+
+    // Remove the surviving sibling so closing .agents and scanning retires installed:cursor completely.
+    fs.rmSync(path.join(home, ".cursor/skills/refactor"), { recursive: true });
+    engine.scan();
+    const removeCursor = { operations: [{ op: "remove" as const, id: "pack:installed:cursor" }] };
+    const shownRetiredAdd = engine.plugins.check(addLinked).digest;
+    const shownRetiredRemove = engine.plugins.check(removeCursor).digest;
+    closed([agentsDir], () => {
+      engine.scan();
+      for (const [set, digest] of [[addLinked, shownRetiredAdd], [removeCursor, shownRetiredRemove]] as const) {
+        let msg = "";
+        assert.throws(() => engine.plugins.apply(set, digest), (e: Error) => { msg = e.message; return true; });
+        assert.ok(msg.includes(`Packdeck could not open ${agentsDir} (EACCES)`), `retired cursor: ${msg}`);
+        assert.doesNotMatch(msg, MISLEADING_CLOSED_WORDS, `retired cursor: ${msg}`);
+      }
+    });
+    engine.scan();
+
+    // Open-deletion controls for add-member: deleting the target while .agents stays open keeps missing-skill / no-pack refusals.
+    for (const withSibling of [true, false]) {
+      const { home: h2, engine: e2, skill: s2, snapshot: snap2 } = agentFolders(t);
+      s2(".agents/skills/shared-target", "Shared target");
+      fs.symlinkSync(path.join(h2, ".agents/skills/shared-target"), path.join(h2, ".cursor/skills/linked-copy"));
+      if (!withSibling) fs.rmSync(path.join(h2, ".cursor/skills/refactor"), { recursive: true });
+      snap2();
+      e2.createProfile("Empty");
+      const shownOpen = e2.plugins.check(addLinked).digest;
+      fs.rmSync(path.join(h2, ".agents/skills/shared-target"), { recursive: true });
+      e2.scan();
+      let msg = "";
+      assert.throws(() => e2.plugins.apply(addLinked, shownOpen), (e: Error) => { msg = e.message; return true; });
+      assert.ok(msg.includes(withSibling ? "no skill shared-target in installed:cursor" : "no pack pack:installed:cursor"), `open control sibling=${withSibling}: ${msg}`);
+      assert.ok(!msg.includes("Packdeck could not open"), msg);
+    }
 
     const addDeepseek = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:agent-deepseek-0", skill: "summaries" }] };
     const removeDeepseekPack = { operations: [{ op: "remove" as const, id: "pack:installed:agent-deepseek-0" }] };
