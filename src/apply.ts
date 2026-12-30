@@ -11,7 +11,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, entityAllowRoots, insideRoot, installedAgentPlace, installedCommandPlace, isPluginSlug, linkedTargets, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, indexFolderSpellings, sameFolderSpelledPlainly, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { closedBy, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, emptiedAgentFolders, foldersToLeaveOut, isLeftOut, leavingOut, leftOutAt, placesBesideJournals, refuseLeftOut, unopenedParent, unopenedTree, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { antigravityConfigFaults, antigravityRepeatedKeyLabels, normalizePath, readAntigravitySettings, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { modLeftOut, modsBesideParts } from "./mods.ts";
@@ -5272,6 +5272,107 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
   return { text, held, journal };
 }
 
+export function isGrokSettingsFile(home: string, homes: Homes, file: string): boolean {
+  if (sameFile(file, path.join(homes.grok, "config.toml"))) return true;
+  return (loadState(home).agentHomes?.grok ?? []).some((place) => sameFile(file, path.join(place, "config.toml")));
+}
+
+// Undo leaves a closed Grok Build plugin's setting in config.toml untouched while reverting every other Grok plugin and
+// setting, keeping the held plugin's journal entries (and matching raw list snapshot) so Restore and later Undos stay exact.
+export function safeUndoGrokSettings(
+  home: string,
+  file: string,
+  text: string,
+  heldSlugs: ReadonlySet<string>,
+): { text: string; held: boolean; extraClosed: Array<{ dest: string; closed: ClosedFolder }>; journal?: FileJournal } {
+  const active = undoSettingsText(file);
+  const itemsOf = (source: string, key: "enabled" | "disabled") => tomlStringArrayItems(source, "plugins", key);
+  const setOf = (source: string, key: "enabled" | "disabled") => new Set(itemsOf(source, key).map(({ value }) => value));
+  const activeEnabled = setOf(active, "enabled");
+  const targetEnabled = setOf(text, "enabled");
+  const activeDisabled = setOf(active, "disabled");
+  const targetDisabled = setOf(text, "disabled");
+  const changedSlugs = new Set<string>();
+  for (const slug of new Set([...activeEnabled, ...targetEnabled])) if (activeEnabled.has(slug) !== targetEnabled.has(slug)) changedSlugs.add(slug);
+  for (const slug of new Set([...activeDisabled, ...targetDisabled])) if (activeDisabled.has(slug) !== targetDisabled.has(slug)) changedSlugs.add(slug);
+
+  const state = loadState(home);
+  const grokHome = path.dirname(file);
+  const held = new Set<string>();
+  const extraClosed: Array<{ dest: string; closed: ClosedFolder }> = [];
+  for (const slug of changedSlugs) {
+    if (heldSlugs.has(slug)) {
+      held.add(slug);
+      continue;
+    }
+    const recordedDest = Object.keys(state.grokPlugins ?? {}).find((dest) => path.basename(dest) === slug && insideRoot(dest, [placeKey(grokHome)]));
+    if (!recordedDest) continue;
+    const found = grokUndoUnopened(home, recordedDest, false);
+    if (found) {
+      held.add(slug);
+      extraClosed.push({ dest: recordedDest, closed: found.closed });
+    }
+  }
+  if (held.size === 0) return { text, held: false, extraClosed: [] };
+
+  const book = state.files[bookKey(file)];
+  let result = text;
+  const heldKeys = new Set<"enabled" | "disabled">();
+  const heldPointers = new Set<string>();
+  for (const key of ["enabled", "disabled"] as const) {
+    const inActive = key === "enabled" ? activeEnabled : activeDisabled;
+    const inTarget = key === "enabled" ? targetEnabled : targetDisabled;
+    const add: string[] = [];
+    const remove: string[] = [];
+    for (const slug of held) {
+      if (inActive.has(slug) === inTarget.has(slug)) continue;
+      heldKeys.add(key);
+      heldPointers.add(`tarr:plugins.${key}/${slug}`);
+      if (inActive.has(slug)) add.push(slug);
+      else remove.push(slug);
+    }
+    if (add.length === 0 && remove.length === 0) continue;
+    const existing = itemsOf(result, key);
+    const activeItems = itemsOf(active, key);
+    const literal = existing.length > 0
+      ? existing.every((item) => item.literal)
+      : activeItems.length > 0 && activeItems.every((item) => item.literal);
+    result = editTomlStringArray(result, "plugins", key, add.map((value) => ({ value, literal })), remove);
+    const keyBefore = book?.entries.find((entry) => entry.pointer === `tarr-key:plugins/${key}`)?.before;
+    if (keyBefore === "absent" && tomlKeyExists(result, "plugins", key) && arrayIsBare(result, "plugins", key)) {
+      result = removeAssignment(result, "[plugins]", key);
+    }
+  }
+  const tableBefore = book?.entries.find((entry) => entry.pointer === "toml-present:[plugins]")?.before;
+  if (tableBefore === "absent" && tableIsBare(result, "[plugins]")) {
+    result = upsertTable(result, "[plugins]", null);
+  }
+
+  let journal: FileJournal | undefined;
+  if (book) {
+    const entries = book.entries.flatMap((entry) => {
+      if (heldPointers.has(entry.pointer)) return [{ ...entry, undoHeld: true as const }];
+      const madeKey = /^tarr-key:plugins\/(enabled|disabled)$/.exec(entry.pointer)?.[1] as "enabled" | "disabled" | undefined;
+      if (madeKey && heldKeys.has(madeKey) && tomlKeyExists(result, "plugins", madeKey)) {
+        return [{ ...entry, undoHeld: true as const }];
+      }
+      if (entry.pointer === "toml-present:[plugins]" && tableExists(result, "[plugins]")) {
+        return [{ ...entry, undoHeld: true as const }];
+      }
+      const rawKey = /^tarr-raw:plugins\/(enabled|disabled)$/.exec(entry.pointer)?.[1] as "enabled" | "disabled" | undefined;
+      if (rawKey && heldKeys.has(rawKey)) {
+        const wrote = entry.wrote === assignmentValue(active, "[plugins]", rawKey)
+          ? assignmentValue(result, "[plugins]", rawKey)
+          : entry.wrote;
+        return [{ ...entry, wrote, undoHeld: true as const }];
+      }
+      return [];
+    });
+    if (entries.length > 0) journal = { ...book, entries };
+  }
+  return { text: result, held: true, extraClosed, journal };
+}
+
 // What the writer put in a staged plugin: each file's digest and length, and every folder those files and the skills folder
 // sit in.
 type Staged = { files: Map<string, { sum: string; len: number }>; dirs: Set<string> };
@@ -6239,6 +6340,27 @@ export function dedupeCopyChange(fix: ReturnType<typeof draftDedupeFix> | undefi
 export function grokCustodyOf(home: string, dest: string): { key: string; custody: Custody | null; recorded: Custody | null } {
   const key = copyKey(dest);
   return { key, custody: pathExists(dest) ? antigravityCopy(dest) : null, recorded: loadState(home).grokPlugins?.[key] ?? null };
+}
+
+// Whether a Grok Build plugin folder Undo would touch cannot be opened while still matching Packdeck's ownership record
+// (or while ~/.grok/plugins itself cannot be opened). A folder replaced with another identity stays unowned, even if closed.
+export function grokUndoUnopened(home: string, dest: string, afterAbsent = false): { key: string; closed: ClosedFolder } | undefined {
+  const key = copyKey(dest);
+  if (afterAbsent) {
+    const closed = unopenedParent(dest);
+    return closed ? { key, closed } : undefined;
+  }
+  const recorded = loadState(home).grokPlugins?.[key];
+  if (!recorded) return undefined;
+  let closed: ClosedFolder | undefined;
+  try {
+    if (antigravityIdentity(fs.lstatSync(dest, { bigint: true })) !== recorded.identity) return undefined;
+  } catch {
+    closed = unopenedParent(dest);
+    return closed ? { key, closed } : undefined;
+  }
+  closed = unopenedTree(dest, SOURCE_LIMITS.files);
+  return closed ? { key, closed } : undefined;
 }
 
 // The Grok Build plugin folders a profile change can publish or take away: one per profile, and every one Packdeck
@@ -8048,7 +8170,7 @@ function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: stri
 
 // Restore keeps a previously verified record when it cannot inspect the cache. Undo must keep that same record
 // and its backup for retry; it never promotes a different or previously unverified copy.
-export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>, undoneHomes: () => Homes) {
+export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>, undoneHomes: () => Homes, heldGrok: ReadonlySet<string> = new Set()) {
   const current = loadState(home);
   const files: StateFile["files"] = {};
   for (const [file, book] of Object.entries(current.files)) {
@@ -8076,7 +8198,7 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
   const kept = (copies: NonNullable<StateFile["antigravityCopies"]> = {}) => Object.fromEntries(Object.entries(copies).filter((copy): copy is [string, Custody] => {
     const [folder, recorded] = copy;
     if (!recorded || typeof recorded !== "object" || typeof recorded.identity !== "string" || typeof recorded.hash !== "string") return false;
-    if (isLeftOut(folder)) return true;
+    if (isLeftOut(folder) || heldGrok.has(folder)) return true;
     const home = path.dirname(path.dirname(folder));
     if (resolvedPlace(home) !== home) return true;
     if (missingPlainly(folder, home)) return false;

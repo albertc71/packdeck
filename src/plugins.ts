@@ -10,7 +10,7 @@ import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-log
 import { manifestParents, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
-import { linkedTargets, packDir, pluginSlug } from "./paths.ts";
+import { insideSource, linkedTargets, packDir, pluginSlug } from "./paths.ts";
 import { skillTextFile } from "./skills.ts";
 import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, foldersAwaitingCleanup, replacePluginPath, waitingRecord, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
@@ -938,8 +938,12 @@ export interface Host {
   grokCopies(): (source: string, to: string) => string;
   // A published Grok Build folder as it stands now, with the key its ownership record uses.
   grokCustody(dest: string): { key: string; custody: { identity: string; hash: string } | null; recorded: { identity: string; hash: string } | null };
-  undoOwnership(reverting: ReadonlySet<string>): ReturnType<typeof undoNativeOwnership>;
+  // The closed folder keeping Undo from checking or updating a Grok Build plugin folder, if any.
+  grokUndoUnopened(dest: string, afterAbsent: boolean): { key: string; closed: ClosedFolder } | undefined;
+  isGrokSettings(file: string): boolean;
+  undoOwnership(reverting: ReadonlySet<string>, heldGrok?: ReadonlySet<string>): ReturnType<typeof undoNativeOwnership>;
   safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
+  safeUndoGrokSettings(file: string, text: string, heldSlugs: ReadonlySet<string>): { text: string; held: boolean; extraClosed: Array<{ dest: string; closed: ClosedFolder }>; journal?: StateFile["files"][string] };
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
   // made since the set, or null.
@@ -1279,8 +1283,11 @@ export function applyFileSet(home: string, summary: string, files: Array<string 
 }
 
 const changed = (item: Saved) => item.undo !== false && item.before !== item.after;
-// What Undo puts back: nothing in an agent's folder it cannot open.
-const reverted = (item: Saved) => changed(item) && !isLeftOut(item.path);
+
+const closedGrokNotice = (dest: string, closed: ClosedFolder): string =>
+  insideSource(closed.path, dest)
+    ? `${couldNotOpen(closed)}, so it left ${path.basename(dest)} in ${agentName("grok")} as it is. Once you can open it, your next profile switch brings it up to date.`
+    : `${couldNotOpen(closed)}, so it left ${agentName("grok")}'s plugins as they are. Once you can open it, your next profile switch brings them up to date.`;
 
 // Undo may leave out an agent's settings file or its Grok Build plugin, because the next switch with the folder open
 // writes them from the profiles. Nothing later moves a skill folder back or undoes a switch in one skill's own setting,
@@ -1339,7 +1346,7 @@ function journalView(file: string): JournalView | null {
 
 // Keep the write lock during preflight: checking a returning copy's name can briefly create
 // a folder in the library. Undo restores no files and consumes no History until this passes.
-function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | null {
+function undoTrouble(home: string, host: Host, entry: HistoryEntry, closedGrok: Map<string, { key: string; closed: ClosedFolder }>): string | null {
   const copies = path.join(saves(home, entry.id), "before");
   const removed: string[] = [];
   const restored = new Map<string, string>();
@@ -1350,11 +1357,46 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
       if (trouble) return trouble;
       continue;
     }
-    // A Grok folder a set switched off and on again can hold its old bytes under a new identity: Undo leaves its contents
-    // but still binds its ownership record, so it must be the folder Packdeck published.
-    if (item.grokCopy === true && !changed(item) && item.before !== "-" && grokRecordMoved(host, entry, copies, item)) {
+    if (item.grokCopy === true) {
+      // A Grok folder a set switched off and on again can hold its old bytes under a new identity: Undo leaves its contents
+      // but still binds its ownership record, so it must be the folder Packdeck published.
+      const moved = !changed(item) && item.before !== "-" && grokRecordMoved(host, entry, copies, item);
+      if (!changed(item) && !moved) continue;
+      checkWriteRoute(item.path);
+      const unopened = host.grokUndoUnopened(item.path, item.after === "-");
+      if (unopened) {
+        closedGrok.set(item.path, unopened);
+        continue;
+      }
+      if (moved) {
+        const notOwned = grokNotOwned(host, item);
+        if (notOwned) return notOwned;
+        continue;
+      }
+      const copy = savedCopy(copies, item, index);
+      checkWriteRoute(copy);
+      if (item.after === "-") {
+        if (fs.lstatSync(item.path, { throwIfNoEntry: false }) !== undefined) {
+          return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
+        }
+        if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
+        continue;
+      }
+      let found: string;
+      try {
+        found = digest(item.path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code) {
+          const notOwned = grokNotOwned(host, item);
+          if (notOwned) return notOwned;
+        }
+        throw error;
+      }
+      if (found !== item.after) return `${path.basename(item.path)} changed after this set (${item.path}); Undo would overwrite that change`;
+      if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
       const notOwned = grokNotOwned(host, item);
       if (notOwned) return notOwned;
+      continue;
     }
     // Re-registering a reader must not claim a slot filled outside History, even when it was empty.
     if (item.releasedRoot && item.pack) checkPackSlot(home, item.pack);
@@ -1374,8 +1416,6 @@ function undoTrouble(home: string, host: Host, entry: HistoryEntry): string | nu
       item.after = found;
     }
     if (item.before !== "-" && item.link === undefined && digest(copy) !== item.before) return `the saved copy of ${item.path} is gone or changed`;
-    const notOwned = item.grokCopy === true ? grokNotOwned(host, item) : null;
-    if (notOwned) return notOwned;
     if (item.pack !== undefined) {
       if (item.before === "-") removed.push(item.pack);
       else restored.set(item.pack, item.path);
@@ -1436,19 +1476,19 @@ function withGrokCustody(text: string | null, folders: Map<string, { key: string
 }
 
 // saved with everything about a place left out as it stands in now.
-const keepLeftOut = <T,>(saved: Record<string, T> = {}, now: Record<string, T> = {}): Record<string, T> => ({
-  ...Object.fromEntries(Object.entries(saved).filter(([place]) => !isLeftOut(place) || now[place] !== undefined)),
-  ...Object.fromEntries(Object.entries(now).filter(([place]) => isLeftOut(place))),
+const keepLeftOut = <T,>(saved: Record<string, T> = {}, now: Record<string, T> = {}, held: ReadonlySet<string> = new Set()): Record<string, T> => ({
+  ...Object.fromEntries(Object.entries(saved).filter(([place]) => !(isLeftOut(place) || held.has(place)) || now[place] !== undefined)),
+  ...Object.fromEntries(Object.entries(now).filter(([place]) => isLeftOut(place) || held.has(place))),
 });
 
-function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwnership"]>): string | undefined {
+function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwnership"]>, heldGrok: ReadonlySet<string>): string | undefined {
   const state = copy === null ? { version: 1, files: {}, takeovers: [] } as StateFile : JSON.parse(fs.readFileSync(copy, "utf8")) as StateFile;
   const before = JSON.stringify(state);
   // What the saved journal says about a folder left out is older than what is in it.
   native.restoreCopies(state);
   state.files = keepLeftOut(state.files, native.files);
   if (state.antigravityCopies) state.antigravityCopies = keepLeftOut(state.antigravityCopies, native.antigravityCopies);
-  if (state.grokPlugins || Object.keys(native.grokPlugins ?? {}).length) state.grokPlugins = { ...keepLeftOut(state.grokPlugins, native.grokPlugins), ...native.grokPlugins };
+  if (state.grokPlugins || Object.keys(native.grokPlugins ?? {}).length) state.grokPlugins = { ...keepLeftOut(state.grokPlugins, native.grokPlugins, heldGrok), ...native.grokPlugins };
   for (const [file, nativeBook] of Object.entries(native.files)) {
     const book = (state.files[file] ??= nativeBook);
     book.backup ??= nativeBook.backup;
@@ -1458,7 +1498,11 @@ function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwners
     }
     for (const entry of nativeBook.entries) {
       const at = book.entries.findIndex(({ pointer }) => pointer === entry.pointer);
-      if (at === -1) book.entries.push(entry);
+      // Keep raw list snapshots last so Restore undoes them before per-item entries.
+      if (entry.pointer.startsWith("tarr-raw:")) {
+        if (at !== -1) book.entries.splice(at, 1);
+        book.entries.push(entry);
+      } else if (at === -1) book.entries.push(entry);
       else book.entries[at] = entry;
     }
   }
@@ -1483,21 +1527,26 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   if (!newest) throw new PackdeckError("there is no set to undo");
   const entry = structuredClone(newest);
   if (expected !== undefined && expected !== entry.id) throw new PackdeckError("a newer set was applied since this History was read, so nothing changed; look at it again");
-  const trouble = undoTrouble(home, host, entry);
+  const closedGrok = new Map<string, { key: string; closed: ClosedFolder }>();
+  const trouble = undoTrouble(home, host, entry, closedGrok);
   if (trouble) throw new PackdeckError(`Undo is refused and nothing changed: ${trouble}`);
+  const isSkipped = (item: Saved) => isLeftOut(item.path) || closedGrok.has(item.path);
+  const reverted = (item: Saved) => changed(item) && !isSkipped(item);
+  const heldGrokKeys = new Set([...closedGrok.values()].map(({ key }) => key));
   const folder = saves(home, entry.id);
   const historyPath = path.join(home, HISTORY_FILE);
   const historyText = readText(historyPath);
   const earlier = readText(path.join(folder, "history.json"));
-  const ownership = host.undoOwnership(new Set(entry.targets.filter(reverted).map(({ path: file }) => path.resolve(file))));
+  const ownership = host.undoOwnership(new Set(entry.targets.filter(reverted).map(({ path: file }) => path.resolve(file))), heldGrokKeys);
   const effects: string[] = [];
   const restoredFiles: string[] = [];
   withPluginWrites(home, () => {
     const copies = path.join(folder, "before");
     // Undo sends no command, so after one that puts settings or plugins back, the next switch asks for every install again.
     if (entry.touchesSettings) forgetInstalls(home);
-    const special = (item: Saved) => Boolean(item.journal || item.backups || item.consent || item.agentSettings || item.grokCopy);
     const isSettings = (item: Saved) => isSettingsTarget(item, home);
+    const isGrokSettings = (item: Saved) => !item.agentSettings && isSettings(item) && host.isGrokSettings(item.path);
+    const special = (item: Saved) => Boolean(item.journal || item.backups || item.consent || item.agentSettings || isGrokSettings(item) || item.grokCopy);
     putBack(entry.targets, copies, (item) => !reverted(item) || special(item) || isSettings(item));
     putBackSettings(entry.targets, copies, (item) => !reverted(item) || special(item) || !isSettings(item));
     // The saved generated tree once Undo has checked or rebuilt it: what the plugins it puts back are verified against.
@@ -1550,9 +1599,16 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     const journal = entry.targets.find((item) => item.journal);
     let refreshedJournalView: string | undefined;
     for (const item of entry.targets) {
-      if (!journal || !item.grokCopy || changed(item) || item.before === "-" || isLeftOut(item.path)) continue;
+      if (!journal || !item.grokCopy || changed(item) || item.before === "-" || isSkipped(item)) continue;
       const expected = grokHooks.get(path.basename(item.path));
-      if (expected === undefined || grokNotOwned(host, item)) continue;
+      if (expected === undefined) continue;
+      const unopened = host.grokUndoUnopened(item.path, false);
+      if (unopened) {
+        closedGrok.set(item.path, unopened);
+        heldGrokKeys.add(unopened.key);
+        continue;
+      }
+      if (grokNotOwned(host, item)) continue;
       const hooks = path.join(item.path, "hooks", "hooks.json");
       const actual = readText(hooks);
       if ((expected?.toString("utf8") ?? null) === actual) continue;
@@ -1608,7 +1664,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     // What each Grok folder Undo leaves behind is, with the identity the ownership record must bind to.
     const grokBound = new Map<string, { key: string; custody: { identity: string; hash: string } | null }>();
     for (const item of entry.targets) {
-      if (item.grokCopy !== true || item.before === "-" || isLeftOut(item.path)) continue;
+      if (item.grokCopy !== true || item.before === "-" || isSkipped(item)) continue;
       const { key, custody: live } = host.grokCustody(item.path);
       const made = installed.get(item.path);
       if (made) {
@@ -1623,8 +1679,20 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
         grokBound.set(item.path, { key, custody: live });
       } else grokBound.set(item.path, { key, custody: live });
     }
-    putBackSettings(entry.targets, copies, (item) => !reverted(item) || !item.agentSettings, (item, copyBytes) => {
-      const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, copyBytes === undefined ? "" : copyBytes.toString("utf8"));
+    const heldGrokSlugs = new Set([...closedGrok.keys()].map((dest) => path.basename(dest)));
+    putBackSettings(entry.targets, copies, (item) => !reverted(item) || !(item.agentSettings || isGrokSettings(item)), (item, copyBytes) => {
+      const text = copyBytes === undefined ? "" : copyBytes.toString("utf8");
+      if (isGrokSettings(item)) {
+        const checked = host.safeUndoGrokSettings(item.path, text, heldGrokSlugs);
+        for (const { dest, closed } of checked.extraClosed) {
+          heldGrokKeys.add(dest);
+          effects.push(closedGrokNotice(dest, closed));
+        }
+        if (!checked.held) return undefined;
+        if (checked.journal) ownership.files[checked.journal.path] = checked.journal;
+        return checked.text;
+      }
+      const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, text);
       if (checked.held.length === 0) return undefined;
       effects.push(...checked.held);
       if (checked.journal) ownership.files[checked.journal.path] = checked.journal;
@@ -1635,7 +1703,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     putBack(entry.targets, copies, (item) => !restoring(item) || !(item.journal || item.backups), (item, copy, staged) => {
       if (item.journal) {
         const source = refresh.has(item) ? item.path : copy;
-        const restored = restoreJournal(item.before === "-" ? null : source, ownership);
+        const restored = restoreJournal(item.before === "-" ? null : source, ownership, heldGrokKeys);
         const base = restored ?? (item.before === "-" ? null : fs.readFileSync(source, "utf8"));
         const text = withGrokCustody(base, grokBound) ?? restored;
         if (text === undefined) return undefined;
@@ -1659,7 +1727,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     }, undefined, isRefresh);
     if (entry.touchesSettings) {
       for (const item of entry.targets.filter(restoring)) {
-        if (item.agentSettings && pluginExpectedDigest(item.path) === item.after) continue;
+        if ((item.agentSettings || isGrokSettings(item)) && pluginExpectedDigest(item.path) === item.after) continue;
         restoredFiles.push(item.path);
         if (item.grokCopy) effects.push(reloadLine(HARNESSES.find((spec) => spec.profile === "grok-copy")!));
         if (item.consent && Array.isArray(entry.marketplaceReaders)) {
@@ -1679,11 +1747,11 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       const nextJournal = journal && restoring(journal) ? journalView(journal.path) : null;
       const savedJournal = journal ? journalView(savedCopy(copies, journal, entry.targets.indexOf(journal))) : null;
       // An earlier set meets a file left out as this set left it.
-      const replacements = entry.targets.filter((item) => (restoring(item) && special(item)) || (changed(item) && isLeftOut(item.path))).map((item) => ({
+      const replacements = entry.targets.filter((item) => (restoring(item) && special(item)) || (changed(item) && isSkipped(item))).map((item) => ({
         ...item,
         beforeJournal: item.beforeJournal ?? (item === journal ? refreshedJournalView : undefined),
         beforeUnnamed: item === journal && savedJournal?.digest === item.before ? savedJournal.unnamed : undefined,
-        restored: isLeftOut(item.path) ? item.after! : pluginExpectedDigest(item.path),
+        restored: isSkipped(item) ? item.after! : pluginExpectedDigest(item.path),
       }));
       const usable = file.sets.filter((item) => fs.existsSync(saves(home, item.id))).map((item) => ({
         ...item,
@@ -1728,6 +1796,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     if (earlier === null) fs.rmdirSync(historyDir(home));
   } catch { /* other copies remain */ }
   effects.push(...awaitingCleanup(home));
+  for (const [dest, { closed }] of closedGrok) effects.push(closedGrokNotice(dest, closed));
   if (entry.touchesSettings) effects.push(...host.notices(restoredFiles));
   return { id: entry.id, steps: entry.summary, effects: [...new Set(effects)], commands: [] };
 }
