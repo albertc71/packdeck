@@ -2186,10 +2186,14 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
   // A yes alone runs nothing, and a still-active copy runs the pack's current hook only while that loaded copy still holds it.
   // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
   const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
-  // Antigravity and Codex ignore a settings hook whose event name they do not take, though the hook's own switch says on.
-  const takes: Partial<Record<HarnessId, (event: string) => boolean>> = { antigravity: antigravityRuns, codex: codexRuns };
+  // Antigravity and Codex ignore a settings hook whose event name they do not take, and Codex also ignores a flat entry
+  // written straight under an event without a hooks list, though the hook's own switch says on.
+  const takes: Partial<Record<HarnessId, (hook: HookRecord) => boolean>> = {
+    antigravity: (hook) => antigravityRuns(hook.rawEvent ?? hook.event),
+    codex: (hook) => codexRuns(hook.rawEvent ?? hook.event, hook.flatEntry),
+  };
   const readIn = (hook: HookRecord) =>
-    hook.states.filter((s) => isHookFile(hook) || parts.has(hook.id) || takes[s.harness]?.(hook.rawEvent ?? hook.event) !== false);
+    hook.states.filter((s) => isHookFile(hook) || parts.has(hook.id) || takes[s.harness]?.(hook) !== false);
   const runsIn = (hook: HookRecord) =>
     readIn(hook).filter((s) => {
       if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);

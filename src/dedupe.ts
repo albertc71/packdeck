@@ -1697,13 +1697,15 @@ export function antigravityRuns(event: string): boolean {
   return ANTIGRAVITY_RUNS.has(event.toLowerCase());
 }
 
-// Codex 0.180.0 lists a hook in its hooks.json only on one of its own events, spelled exactly so, and ignores any other.
-export function codexRuns(event: string): boolean {
-  return CODEX_EVENTS.has(event);
+// Codex 0.180.0 lists a hook in its hooks.json only inside a group ({ matcher?, hooks: [...] }) on one of its own
+// events, spelled exactly so, and ignores flat entries and any other event name.
+export function codexRuns(event: string, flatEntry = false): boolean {
+  return !flatEntry && CODEX_EVENTS.has(event);
 }
 
-function runHooks(group: object, runs: (event: string) => boolean): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(group).filter(([event]) => runs(event)));
+function runHooks(group: object, runs: (event: string, flat?: boolean) => boolean): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(group).flatMap(([event, value]) =>
+    !runs(event) ? [] : [[event, Array.isArray(value) ? value.filter((entry) => runs(event, !Array.isArray((entry as { hooks?: unknown } | null)?.hooks))) : value]]));
 }
 
 // agy plugin validate 1.6.4 reads a hooks.json with a $schema only as an Agent Plugins file whose plugin.json declares
