@@ -1,8 +1,9 @@
 // Library: one search box, one View button and one button for each type the person has, above the rows.
 import * as React from "react"
 
+import { HarnessIcon } from "@/components/harness-icons"
 import { LayoutGridIcon, LibraryIcon, ListIcon, PlusIcon, RefreshCwIcon, SearchIcon, SlidersHorizontalIcon, Table2Icon, TagIcon, XIcon } from "@/components/icons"
-import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -88,6 +89,7 @@ export function Library() {
   const typeCounts = useTypeCounts()
   const ready = Boolean(state.data)
   const kind = isLibraryKind(hubTab) ? hubTab : null
+  const rejection = kind === "hooks" ? state.data?.rejectedAntigravityHookFile : undefined
   const unreadLibrary = !ready && kind !== null
   const matrix = ready && kind !== null && layout === "matrix"
   const entries = useLibraryEntries(kind ?? "skills")
@@ -175,6 +177,18 @@ export function Library() {
         <ClosedAgentFolders />
         {kind === "skills" ? <UnreadNotices /> : null}
         <UnreadPackNotices tab={hubTab} />
+        {rejection ? (
+          <div className="mx-auto w-full max-w-[900px] px-8 pb-3 max-[700px]:pr-4">
+            <Alert variant="warning">
+              <HarnessIcon harness="antigravity" className="size-4" />
+              <AlertTitle>Antigravity did not load any hooks from this file</AlertTitle>
+              <AlertDescription className="text-xs [overflow-wrap:anywhere]">
+                <code>{rejection.file}</code>
+                <div>{rejection.reason}. Fix the file, then choose Refresh under View.</div>
+              </AlertDescription>
+            </Alert>
+          </div>
+        ) : null}
         {kind === "mcp" && state.data?.mcpStashError ? (
           <div className="mx-auto w-full max-w-[900px] px-8 pb-3 max-[700px]:pr-4">
             <Alert variant="destructive"><AlertDescription className="[overflow-wrap:anywhere]">{`Packdeck cannot read its record of the tool servers it switched off: ${state.data.mcpStashError}. Switches for installed tool servers stay locked until this is repaired.`}</AlertDescription></Alert>
@@ -184,7 +198,7 @@ export function Library() {
       {!kind ? (hubTab === "native-plugins" ? <ThirdPartyPluginsView search={deferred} setSearch={librarySearch.set} /> : <InstructionsView search={deferred} setSearch={librarySearch.set} />)
         : !ready ? <Unread embedded what="skills, hooks and tool servers" />
         : matrix ? <CoverageMatrixView kind={kind} search={deferred} setSearch={librarySearch.set} />
-        : !shown.length && !groups?.length ? <Nothing kind={kind} query={query} narrowed={narrowed} onClear={clear} />
+        : !shown.length && !groups?.length ? <Nothing kind={kind} query={query} narrowed={narrowed} rejection={Boolean(rejection)} onClear={clear} />
         : (
           <LibraryList kind={kind} entries={shown} groups={groups} heading={heading} tiles={layout === "grid"}
             resetKey={JSON.stringify([kind, deferred.trim().toLowerCase(), filters, onlyOn, grouped, layout])} openKey={openKey} aim={state.packAim} onAimed={onAimed} />
@@ -279,10 +293,17 @@ const UNREAD_EMPTY: Partial<Record<LibraryKind, string>> = {
   commands: "Pack command files could not be read",
 }
 
-function Nothing({ kind, query, narrowed, onClear }: { kind: LibraryKind; query: string; narrowed: boolean; onClear: () => void }) {
+function Nothing({ kind, query, narrowed, rejection, onClear }: { kind: LibraryKind; query: string; narrowed: boolean; rejection?: boolean; onClear: () => void }) {
   const { state, actions } = usePanel()
   const words = query.trim()
   const unreadPack = !narrowed && unreadPackFilesForTab(state.data?.unreadPackFiles, kind).length > 0 ? UNREAD_EMPTY[kind] : undefined
+  if (kind === "hooks" && !narrowed && !unreadPack && rejection) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto px-8 py-14">
+        <Button variant="brand" disabled={state.busy} onClick={actions.refresh}>Re-scan</Button>
+      </div>
+    )
+  }
   return (
     <div className="flex min-h-0 flex-1 flex-col items-center gap-3 overflow-auto px-8 py-14 text-center text-muted-foreground">
       <LibraryIcon aria-hidden="true" className="size-6" />

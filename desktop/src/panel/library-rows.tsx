@@ -88,7 +88,7 @@ function EntryControl({ entry, tile, latestActions }: { entry: LibraryEntry; til
   }
   if (control.type === "allowed") return <Pill tone="ok">Allowed</Pill>
   if (control.type === "refused") return <Pill tone="bad" title={control.why}>Refused</Pill>
-  return <Pill tone="plain" title={control.why} className={tile ? "shrink!" : ""}>{control.text}</Pill>
+  return <Pill tone={control.warn ? "warn" : "plain"} title={control.why} className={tile ? "shrink!" : ""}>{control.text}</Pill>
 }
 
 type ItemProps = Shared & { entry: LibraryEntry; tile: boolean; selected: boolean; open: boolean; position: number; size: number }

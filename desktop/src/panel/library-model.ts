@@ -21,7 +21,7 @@ export type RowControl =
   | { type: "waits"; text: string }
   | { type: "allowed" }
   | { type: "refused"; why?: string }
-  | { type: "fixed"; text: string; why?: string }
+  | { type: "fixed"; text: string; warn?: boolean; why?: string }
 
 type EntryBase = {
   key: string
@@ -151,10 +151,12 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
 
 export function hookEntry(hook: HookRecord, tags: string[], labels: Record<string, string>): LibraryEntry {
   const on = hookIsOn(hook)
+  const notLoaded = hook.states.find((s) => s.status === "not-loaded")
   return {
     kind: "hooks", record: hook, key: hook.id, name: hookTitle(hook), packId: hook.packId, line: hookLine(hook),
     agents: agentsShown(hook.harnesses, hook.states, on), on,
     control: hook.enforced ? { type: "fixed", text: "Always on", ...(hook.policyReason ? { why: hook.policyReason } : {}) }
+      : notLoaded ? { type: "fixed", text: entityStateLabel("not-loaded"), warn: true, ...(notLoaded.detail ? { why: notLoaded.detail } : {}) }
       : hook.sourceKind === "library" ? approvalControl(hook)
       : { type: "switch", on, locked: !hookCanDirectToggle(hook), idle: false, ...(hookCanDirectToggle(hook) ? {} : { why: hook.states.find((s) => s.detail)?.detail }) },
     waits: waitsForYes(hook), trouble: loadsTwice(hook.duplicateStatus), duplicate: hook.duplicateStatus,
@@ -254,6 +256,7 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
     if (status === "needs-approval") return agent === "all" ? entry.waits : entry.record.sourceKind === "library" && (approval === "needs-yes" || approval === "changed")
     if (status === "moved") return Boolean(entry.record.stashed || (entry.kind === "hooks" && entry.record.quarantined))
     if (status === "enforced") return entry.kind === "hooks" && Boolean(entry.record.enforced)
+    if (status === "not-loaded") return entry.kind === "hooks" && states.some((s) => s.status === "not-loaded")
     if (entry.record.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")
   }
   if (entry.kind === "commands" && status === "collision") return Boolean(entry.record.skillCollision)
@@ -266,7 +269,7 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
 
 const STATUSES: Record<LibraryKind, Array<[string, string]>> = {
   skills: [["on", "On"], ["idle", "No profile that is on uses it"], ["off", "Off"], ["external-off", "Off in the agent's settings"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"]],
-  hooks: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["enforced", "Always on"], ["duplicate", "More than one copy"]],
+  hooks: [["on", "On"], ["off", "Off"], ["not-loaded", "Not loaded"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["enforced", "Always on"], ["duplicate", "More than one copy"]],
   agents: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "More than one copy"]],
   mcp: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["duplicate", "More than one copy"]],
   commands: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "More than one copy"], ["collision", "Same name as a skill"]],

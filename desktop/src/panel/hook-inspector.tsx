@@ -109,6 +109,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
 
   const read = state.hookRead, title = hookTitle(hook)
   const isOn = hookIsOn(hook)
+  const notLoaded = hook.states.find((s) => s.status === "not-loaded")
   const library = hook.sourceKind === "library"
   const holds = (profile: Profile) => holdsMember(profile, hook.packId, (m) => m.kind === "hook" && (m.memberId === hook.id || (m.packId === hook.packId && m.memberName === hook.name)))
   // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers, drops unapproved still-active copies from
@@ -128,11 +129,12 @@ export function HookInspector({ hookId }: { hookId: string }) {
     <PanelShell name={title}>
       <Said>{hookLine(hook)}.</Said>
       {library ? <HookApproval hook={hook} activeIn={profiles.filter((profile) => profile.on && holds(profile)).map((profile) => profile.name)}>{runs}</HookApproval> : (
-        <StateBox tone={hook.enforced ? "warn" : "plain"} title={hook.enforced ? "Always on" : isOn ? "On" : hookStatusLabel(hook) === "Read-only" ? "Read-only" : "Off"} testId="hook-state"
+        <StateBox tone={hook.enforced || notLoaded ? "warn" : "plain"} title={hook.enforced ? "Always on" : notLoaded ? "Not loaded" : isOn ? "On" : hookStatusLabel(hook) === "Read-only" ? "Read-only" : "Off"} testId="hook-state"
           detail={hook.enforced ? hook.policyReason ?? "This hook is enforced by system policy and cannot be disabled by Packdeck."
+            : notLoaded ? notLoaded.detail ?? "Antigravity did not load any hooks from this file."
             : hook.stashed || hook.quarantined ? "Packdeck moved its files aside. Its switch puts them back."
             : hookCanDirectToggle(hook) ? undefined : hook.states.find((s) => s.detail)?.detail ?? "Packdeck cannot switch this hook."}>
-          {hook.enforced ? null : <PanelSwitch size="md" checked={isOn} focusKey="panel-switch" label={`Switch hook ${title}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
+          {hook.enforced || notLoaded ? null : <PanelSwitch size="md" checked={isOn} focusKey="panel-switch" label={`Switch hook ${title}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
         </StateBox>
       )}
       <DuplicateBox duplicate={hook.duplicateStatus} fixable={fixable} />
@@ -142,7 +144,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
         return {
           harness: s.harness, on, text: [entityStateLabel(s.status), s.detail].filter(Boolean).join(" · "),
           label: `Toggle ${title} for ${labels[s.harness] ?? s.harness}`,
-          onToggle: s.canToggle && !library && !hook.enforced ? () => actions.toggleHook(hook.id, !on, s.harness) : null,
+          onToggle: s.canToggle && !library && !hook.enforced && s.status !== "not-loaded" ? () => actions.toggleHook(hook.id, !on, s.harness) : null,
           ...(library ? { fixed: "Runs with your profiles once you allow it" } : {}),
         }
       })} />
@@ -169,8 +171,8 @@ export function HookInspector({ hookId }: { hookId: string }) {
         <Facts rows={[
           ["Event", hook.rawEvent && hook.rawEvent !== hook.event ? `${hook.event} (${hook.rawEvent})` : hook.event],
           ["For these tools", <Path key="matcher">{hook.matcher || "*"}</Path>],
-          ["If it fails", hook.failClosed ? "The agent stops" : "The agent goes on"],
-          ["Time limit", hook.timeout ? `${hook.timeout} seconds` : null],
+          ["If it fails", hookFailPolicyLabel(hook)],
+          ["Time limit", hook.timeout ? formatTimeoutLabel(hook.timeout * 1000) : null],
           ["Kind", `${hook.kind} · ${hook.storage}`],
         ]} />
       </Part>
