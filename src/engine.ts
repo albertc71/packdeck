@@ -2130,6 +2130,7 @@ export function openEngine(options: EngineOptions) {
       const activeAgentMembers: ProfileMember[] = [];
       const activeCommandMembers: ProfileMember[] = [];
       const activeLibrarySkills: Array<{ packId: string; name: string; relativePath?: string }> = [];
+      const goneFolders = new Set<string>();
 
       const librarySkillGloballyOff = (packId: string, skillName: string, relativePath?: string) =>
         switches.some((sw) =>
@@ -2154,8 +2155,10 @@ export function openEngine(options: EngineOptions) {
           if (skill.system || librarySkillGloballyOff(skill.packId, skill.name, skill.relativePath)) continue;
           activeLibrarySkills.push({ packId: skill.packId, name: skill.name, relativePath: skill.relativePath });
         }
-        presentSkills(profile, scannedPacks, (what, _pack, them, folder, name = what) =>
-          omitted.push({ reason: "gone-skill", kind: "skill", name, detail: `${profile.name} holds ${them}, but Packdeck could not find or open ${them} in ${folder}.` }));
+        presentSkills(profile, scannedPacks, (what, _pack, them, folder, name = what) => {
+          goneFolders.add(path.resolve(folder));
+          omitted.push({ reason: "gone-skill", kind: "skill", name, detail: `${profile.name} holds ${them}, but Packdeck could not find or open ${them} in ${folder}.` });
+        });
         for (const member of lostMembers(profile, scannedPacks)) {
           const name = member.skillName ?? member.memberName ?? member.memberId;
           omitted.push({
@@ -2432,7 +2435,10 @@ export function openEngine(options: EngineOptions) {
         });
       }
 
+      const leftOutPaths = new Set(leftOut.map((folder) => path.resolve(folder.path)));
       for (const folder of [...unopened.values()].sort((a, b) => a.path.localeCompare(b.path))) {
+        // An active profile's missing skill already names its own closed skill folder once via presentSkills.
+        if (!leftOutPaths.has(path.resolve(folder.path)) && goneFolders.has(path.resolve(folder.path))) continue;
         omitted.push(folder.emptied
           ? { reason: "emptied-folder", kind: "folder", name: folder.path, detail: `${couldNotOpen(folder)}, so anything it held is not included in this profile.` }
           : { reason: "unopened-folder", kind: "folder", name: folder.path, detail: `${couldNotOpen(folder)}, so anything inside it is not included in this profile.` });
