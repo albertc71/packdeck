@@ -444,6 +444,183 @@ test("tool servers in mcp.json are listed exactly when the agent reads that file
   }
 });
 
+test("each agent lists MCP names and file warnings only from the sources it selects for the plugin", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const pluginSchema = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
+  const mcpSchema = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
+  const server = { command: "node", args: ["server.js", SECRET] };
+  const inline = { "from-inline": server };
+  const files = [".mcp.json", "mcp_config.json", "codex-mcp.json", "mcp.json"] as const;
+  const serverNames = ["from-dot", "from-native", "from-explicit", "from-portable"] as const;
+  type Source = (typeof files)[number] | "inline";
+  type Layout = [label: string, manifest: string | undefined, fields: object, sources: Source[]];
+  const layouts = {
+    // Claude loads its default plus manifest declarations; Grok's path replaces the default, but inline data does not.
+    claude: [
+      ["default", ".claude-plugin/plugin.json", {}, [".mcp.json"]],
+      ["mixed", ".claude-plugin/plugin.json", { mcpServers: ["./codex-mcp.json", inline, "./.mcp.json"] }, [".mcp.json", "codex-mcp.json", "inline"]],
+      ["foreign", "plugin.json", { $schema: pluginSchema, mcpServers: inline }, [".mcp.json"]],
+    ],
+    grok: [
+      ["default", undefined, {}, [".mcp.json"]],
+      ["inline", ".grok-plugin/plugin.json", { mcpServers: inline }, [".mcp.json", "inline"]],
+      ["explicit", ".grok-plugin/plugin.json", { mcpServers: "./codex-mcp.json" }, ["codex-mcp.json"]],
+      ["rejected", ".grok-plugin/plugin.json", { name: "Not a slug", mcpServers: inline }, []],
+      ["rejected-convention", undefined, {}, []],
+    ],
+    // codex-cli mcp list and agy plugin validate select portable mcp.json instead of legacy sources.
+    codex: [
+      ["default", ".codex-plugin/plugin.json", {}, [".mcp.json"]],
+      ["inline", ".codex-plugin/plugin.json", { mcpServers: inline }, ["inline"]],
+      ["generated-layout", ".codex-plugin/plugin.json", { mcpServers: "./codex-mcp.json" }, ["codex-mcp.json"]],
+      ["bare-path", ".codex-plugin/plugin.json", { mcpServers: "codex-mcp.json" }, [".mcp.json"]],
+      ["empty-path", ".codex-plugin/plugin.json", { mcpServers: "" }, [".mcp.json"]],
+      ["root-path", ".codex-plugin/plugin.json", { mcpServers: "./" }, [".mcp.json"]],
+      ["rooted-path", ".codex-plugin/plugin.json", { mcpServers: ".//codex-mcp.json" }, [".mcp.json"]],
+      ["path-with-parent", ".codex-plugin/plugin.json", { mcpServers: "./subdir/../codex-mcp.json" }, [".mcp.json"]],
+      ["escaping-path", ".codex-plugin/plugin.json", { mcpServers: "./../codex-mcp.json" }, [".mcp.json"]],
+      ["claude-array", ".claude-plugin/plugin.json", { mcpServers: ["./codex-mcp.json", inline] }, [".mcp.json"]],
+      ["explicit-portable-filename", ".codex-plugin/plugin.json", { mcpServers: "./mcp.json" }, ["mcp.json"]],
+      ["portable", "plugin.json", { $schema: pluginSchema, mcpServers: "./codex-mcp.json" }, ["mcp.json"]],
+      ["unsupported", "plugin.json", { $schema: pluginSchema.replace("1.0.0", "9.9.9") }, []],
+      ["no-manifest", undefined, {}, []],
+    ],
+    antigravity: [
+      ["default", "plugin.json", { mcpServers: "./codex-mcp.json" }, ["mcp_config.json"]],
+      ["portable", "plugin.json", { $schema: pluginSchema, mcpServers: inline }, ["mcp.json"]],
+      ["rejected", "plugin.json", { disabled: "no" }, []],
+      ["no-manifest", undefined, {}, []],
+    ],
+  } satisfies Record<string, Layout[]>;
+  const states = ["absent", "valid", "malformed"] as const;
+  const mixes = states.flatMap((a) => states.flatMap((b) => states.flatMap((c) => states.map((d) => [a, b, c, d]))));
+  const installed: Record<string, unknown> = {};
+  const expected = new Map<string, { names: string[]; warnings: string[] }>();
+  for (const [agent, formats] of Object.entries(layouts)) {
+    for (const [label, manifest, fields, sources] of formats) {
+      for (const [index, states] of mixes.entries()) {
+        const name = `${label === "rejected-convention" ? "x".repeat(65) : label}-${index}`;
+        const market = `${label}-market`;
+        const folder = agent === "claude" ? path.join(homes.claude, "plugins", "cache", market, name, "1.0.0")
+          : agent === "codex" ? path.join(homes.codex, "plugins", "cache", market, name, "1.0.0")
+            : path.join(agent === "grok" ? homes.grok : homes.gemini, "plugins", name);
+        const id = agent === "claude" || agent === "codex" ? `${name}@${market}` : name;
+        fs.mkdirSync(folder, { recursive: true });
+        if (manifest) writeJson(path.join(folder, manifest), { name, ...fields });
+        if (agent === "claude") installed[id] = [{ scope: "user", installPath: folder, version: "1.0.0" }];
+        const names = new Set<string>();
+        const warnings = label === "unsupported" ? ["Unsupported Agent Plugins schema in plugin.json: https://agent-plugins.org/schemas/9.9.9/plugin.schema.json"] : [];
+        if (sources.includes("inline")) names.add("from-inline");
+        for (const [at, file] of files.entries()) {
+          const selected = sources.includes(file);
+          if (states[at] === "valid") {
+            writeJson(path.join(folder, file), {
+              ...(file === "mcp.json" ? { $schema: mcpSchema } : {}),
+              mcpServers: { [serverNames[at]]: { ...server, ...(file === "mcp.json" ? { type: "stdio" } : {}) } },
+            });
+            if (selected) names.add(serverNames[at]);
+          } else if (states[at] === "malformed") {
+            writeText(path.join(folder, file), "{ broken");
+            if (selected) warnings.push(`Invalid JSON in ${file}`);
+          }
+        }
+        expected.set(`${agent}:${id}`, { names: [...names].sort(), warnings: warnings.sort() });
+      }
+    }
+  }
+  writeJson(path.join(homes.claude, "plugins/installed_plugins.json"), { version: 2, plugins: installed });
+
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.equal(JSON.stringify(report).includes(SECRET), false);
+  assert.equal(report.plugins.length, expected.size);
+  for (const plugin of report.plugins) {
+    const row = expected.get(plugin.id);
+    assert.ok(row, plugin.id);
+    assert.deepEqual(plugin.parts.mcpServers, row.names, plugin.id);
+    const warnings = plugin.warnings.map((warning) => warning.replace("Invalid JSON in ./", "Invalid JSON in ")).sort();
+    assert.deepEqual(warnings, row.warnings, plugin.id);
+  }
+});
+
+test("declared MCP file paths follow each agent's path rules on this platform", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const windows = process.platform === "win32";
+  const servers = (name: string) => ({ [name]: { command: "node" } });
+  const installed: Record<string, unknown> = {};
+  const expected: Record<string, string[]> = {};
+  const add = (agent: "claude" | "codex" | "grok", name: string, mcpServers: unknown, names: string[]) => {
+    const folder = agent === "grok" ? path.join(homes.grok, "plugins", name)
+      : path.join(homes[agent], "plugins", "cache", "tools", name, "1.0.0");
+    const id = agent === "grok" ? name : `${name}@tools`;
+    writeJson(path.join(folder, `.${agent}-plugin`, "plugin.json"), { name, mcpServers });
+    if (agent === "claude") installed[id] = [{ scope: "user", installPath: folder }];
+    for (const [file, server] of [[".mcp.json", "default"], ["ok.json", "valid"], ["x.json", "parent-decoy"], ["assets/x.json", "slash-form"]]) {
+      writeJson(path.join(folder, file), { mcpServers: servers(server) });
+    }
+    if (!windows) {
+      writeJson(path.join(folder, "assets\\x.json"), { mcpServers: servers("literal-backslash") });
+      writeJson(path.join(folder, "assets\\..\\x.json"), { mcpServers: servers("literal-parent") });
+    }
+    expected[`${agent}:${id}`] = names;
+  };
+  add("claude", "parent-single", "./assets/../x.json", ["default"]);
+  add("claude", "parent-array", ["./assets/../x.json", "./ok.json", servers("inline")], ["default", "inline", "valid"]);
+  add("claude", "slash-single", "./assets\\x.json", windows ? ["default", "slash-form"] : ["default"]);
+  add("claude", "slash-array", ["./assets\\x.json", "./ok.json"], windows ? ["default", "slash-form", "valid"] : ["default", "valid"]);
+  for (const agent of ["codex", "grok"] as const) {
+    add(agent, "native-slash", "./assets\\x.json", [windows ? "slash-form" : "literal-backslash"]);
+    add(agent, "native-parent", "./assets\\..\\x.json", [windows ? agent === "codex" ? "default" : "parent-decoy" : "literal-parent"]);
+  }
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), { version: 2, plugins: installed });
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.deepEqual(Object.fromEntries(report.plugins.map(({ id, parts }) => [id, parts.mcpServers])), expected);
+});
+
+test("Claude plugin skills and hooks keep their portable manifest path rules", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const installed: Record<string, unknown> = {};
+  for (const [name, fields] of [
+    ["at-root", { skills: "./" }],
+    ["out-and-back", { skills: "../out-and-back/review", hooks: "../out-and-back/custom-hooks.json" }],
+  ] as const) {
+    const folder = path.join(homes.claude, "plugins", "cache", "tools", name);
+    installed[`${name}@tools`] = [{ scope: "user", installPath: folder }];
+    writeJson(path.join(folder, ".claude-plugin", "plugin.json"), { name, ...fields });
+    writeText(path.join(folder, "review", "SKILL.md"), "---\nname: review\n---\n");
+    writeJson(path.join(folder, "custom-hooks.json"), { hooks: { Stop: [{ hooks: [{ type: "command", command: "echo done" }] }] } });
+  }
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), { version: 2, plugins: installed });
+  const { plugins } = scanNativePlugins(homes, homes.packdeck);
+  assert.deepEqual(Object.fromEntries(plugins.map(({ id, parts, warnings }) => [id, [parts.skills, parts.hooks.count, warnings]])), {
+    "claude:at-root@tools": [["review"], 0, []],
+    "claude:out-and-back@tools": [[], 0, ["Skipped unsafe skill path in manifest: ../out-and-back/review"]],
+  });
+});
+
+test("a rejected Claude manifest contributes no MCP servers in either installed layout", (t) => {
+  const homes = defaultHomes(makeTemp(t));
+  const installed: Record<string, unknown> = {};
+  const expected: Record<string, [string[], boolean]> = {};
+  for (const inSkills of [false, true]) {
+    for (const kind of ["invalid", "not-a-file", "valid"]) {
+      const id = `${kind}@${inSkills ? "skills-dir" : "tools"}`;
+      const folder = inSkills ? path.join(homes.claude, "skills", kind)
+        : path.join(homes.claude, "plugins", "cache", "tools", kind, "1.0.0");
+      const manifest = path.join(folder, ".claude-plugin", "plugin.json");
+      writeJson(path.join(folder, ".mcp.json"), { mcpServers: { default: { command: "node" } } });
+      if (kind === "invalid") writeText(manifest, "{ broken");
+      else if (kind === "not-a-file") fs.mkdirSync(manifest, { recursive: true });
+      else writeJson(manifest, { name: kind, mcpServers: { inline: { command: "node" } } });
+      if (!inSkills) installed[id] = [{ scope: "user", installPath: folder }];
+      expected[`claude:${id}`] = [kind === "invalid" ? [] : kind === "valid" ? ["default", "inline"] : ["default"], kind === "invalid"];
+    }
+  }
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), { version: 2, plugins: installed });
+  const report = scanNativePlugins(homes, homes.packdeck);
+  assert.deepEqual(Object.fromEntries(report.plugins.map(({ id, parts, warnings }) => [id, [parts.mcpServers,
+    warnings.some((warning) => warning.startsWith("Invalid JSON in "))]])), expected);
+});
+
 test("Codex manifest lookup handles symlinks, non-dir manifest parents, empty manifest dirs, closed dirs, and direct cursor layout", (t) => {
   const root = makeTemp(t);
   const homes = defaultHomes(root);
@@ -580,7 +757,7 @@ test("an Antigravity plugin is listed by the first manifest Antigravity finds, f
     const first = [0, 1, 2].find((at) => mix.own[at] === "sound" || mix.own[at] === "broken");
     if (first === undefined) return [folder, folder, undefined, undefined, [], []];
     if (mix.own[first] === "broken") return [folder, folder, undefined, undefined, [], [`Invalid JSON in ${places[first]}`]];
-    return [folder, `named-${first}`, `${first + 1}.0.0`, `desc-${first}`, [`server-${first}`], []];
+    return [folder, `named-${first}`, `${first + 1}.0.0`, `desc-${first}`, [], []];
   });
 
   const report = scanNativePlugins(homes, homes.packdeck);
