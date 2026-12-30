@@ -171,7 +171,9 @@ console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: input.hook_eve
 
   const xUpd = await openByScript("codex-perm-updated.mjs");
   assert.equal(xUpd.badge, "Invalid JSON · does not block");
-  assert.match(xUpd.text, /Codex PermissionRequest does not support updatedInput/);
+  assert.match(xUpd.text, /Codex refuses this PermissionRequest answer: hookSpecificOutput\.decision\.updatedInput is not supported on PermissionRequest\./);
+  assert.doesNotMatch(xUpd.text, /Parse error:/);
+  assert.doesNotMatch(xUpd.text, /Reason:/);
   await close();
 
   const gDeny = await openByScript("copilot-perm-deny.mjs");
@@ -426,4 +428,176 @@ test("Test Run and Overview show each agent's documented failure setting, ignore
   const rCursor = await inspectHook(cursorShell.id);
   assert.equal(rCursor.badge, "Invalid JSON · blocks action");
   assert.match(rCursor.overviewText, /Fail policy & timeoutFail-open, invalid output blocks/);
+});
+
+test("Test Run refuses Codex JSON answers with bad fields, names the field once on denials, non-denials, running async commands, and Interrupt, honors onFailure: block, and shows refusal notes under saved guardrails", async (t) => {
+  const { dir, dom, mount } = panelWindow(t);
+  const homes = { ...defaultHomes(dir), grokSystem: path.join(dir, "etc-grok") };
+  const writeHook = (name: string, source: string, extra: Record<string, unknown> = {}) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, source);
+    return { hooks: [{ type: "command", command: `"${process.execPath}" "${file}"`, ...extra }] };
+  };
+  const jsonHook = (name: string, payload: object, extra: Record<string, unknown> = {}) =>
+    writeHook(name, `console.log(${JSON.stringify(JSON.stringify(payload))});\n`, extra);
+
+  const guardByCmd = writeHook(
+    "guard-by-cmd.mjs",
+    `import fs from "node:fs";
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const cmd = input?.tool_input?.command ?? "";
+console.log(JSON.stringify(cmd.includes("typo")
+  ? { decision: "block", reason: "Force push is frozen.", extraField: true }
+  : { decision: "block", reason: "Force push is frozen." }));
+`,
+  );
+
+  fs.mkdirSync(homes.codex, { recursive: true });
+  fs.writeFileSync(path.join(homes.codex, "hooks.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [
+        { matcher: "Bash", ...jsonHook("unknown-top.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Deploys are frozen." }, extra: true }) },
+        { matcher: "Bash", ...jsonHook("wrong-type.mjs", { decision: "block", reason: "Deploys are frozen.", systemMessage: 123 }) },
+        { matcher: "Bash", ...jsonHook("fail-open-ask.mjs", { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }) },
+        { matcher: "Bash", ...jsonHook("fail-closed-wrong-type.mjs", { systemMessage: 123 }, { onFailure: "block" }) },
+        { matcher: "Bash", ...jsonHook("async-unknown-deny.mjs", { decision: "block", reason: "Deploys are frozen.", extra: true }, { async: true }) },
+        { matcher: "Bash", ...jsonHook("async-wrong-type.mjs", { systemMessage: 123 }, { async: true }) },
+        { matcher: "Bash", ...jsonHook("async-skipped-extra.mjs", { decision: "block", reason: "Deploys are frozen.", extra: true }, { async: true, onFailure: "block" }) },
+        { matcher: "Bash", ...guardByCmd },
+      ],
+      PermissionRequest: [
+        jsonHook("fail-closed-perm-bad-decision.mjs", { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: 123 } }, { onFailure: "block" }),
+      ],
+      Interrupt: [
+        jsonHook("interrupt-bad-field.mjs", { extra: true }, { onFailure: "block" }),
+        jsonHook("interrupt-skipped-extra.mjs", { extra: true }, { async: true, onFailure: "block" }),
+      ],
+    },
+  }));
+
+  const engine = openEngine({ home: homes.packdeck, homes, crewEnv: { ...stripAgentEnv(), HOME: dir, USERPROFILE: dir }, allowRoots: [dir], registerWithCli: false });
+  const requests = createPanelRequests(engine);
+  mount(async (name, input) => requests[name](input));
+  const doc = dom.window.document;
+  const press = async (label: string, find: () => HTMLButtonElement | null | undefined) => {
+    await waitForDom(doc, label, () => find()?.disabled === false);
+    find()!.click();
+  };
+  const at = (selector: string) => () => doc.querySelector<HTMLButtonElement>(selector);
+  const openCard = async (scriptName: string) => {
+    await waitForDom(doc, scriptName, () => [...doc.querySelectorAll(".hook-card")].some((card) => card.textContent?.includes(scriptName)));
+    const card = [...doc.querySelectorAll(".hook-card")].find((el) => el.textContent?.includes(scriptName))!;
+    card.querySelector<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]')!.click();
+  };
+  const runCard = async (scriptName: string) => {
+    await openCard(scriptName);
+    await press("Run", at('[data-focus-key="hook-test-run"]'));
+    await waitForDom(doc, `${scriptName} result`, () => doc.querySelector('[data-testid="hook-test-result"]'));
+    const badge = doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent;
+    const text = doc.querySelector('[data-testid="hook-test-result"]')!.textContent!;
+    await press("Close inspector", at('button[aria-label="Close inspector"]'));
+    return { badge, text };
+  };
+
+  await press("Skills", at('#nav [data-focus-key="nav:skills"]'));
+  await press("Hooks", at('[data-focus-key="hub-tab:hooks"]'));
+
+  const unknownTop = await runCard("unknown-top.mjs");
+  assert.equal(unknownTop.badge, "Deny · does not block");
+  assert.match(unknownTop.text, /Codex refuses this PreToolUse answer: extra is not an accepted field\./);
+
+  const wrongType = await runCard("wrong-type.mjs");
+  assert.equal(wrongType.badge, "Deny · does not block");
+  assert.match(wrongType.text, /Codex refuses this PreToolUse answer: systemMessage must be a string or null\./);
+
+  const failOpenAsk = await runCard("fail-open-ask.mjs");
+  assert.equal(failOpenAsk.badge, "Invalid JSON · does not block");
+  assert.match(failOpenAsk.text, /Codex refuses this PreToolUse answer: hookSpecificOutput\.permissionDecision "ask" is not supported on PreToolUse\./);
+  assert.doesNotMatch(failOpenAsk.text, /Reason:|Parse error:/);
+
+  const failClosedBadDecision = await runCard("fail-closed-perm-bad-decision.mjs");
+  assert.equal(failClosedBadDecision.badge, "Invalid JSON · blocks action");
+  assert.match(failClosedBadDecision.text, /Codex blocks PermissionRequest because it refuses this answer: hookSpecificOutput\.decision must be an object or null\./);
+  assert.doesNotMatch(failClosedBadDecision.text, /must be a string|Reason:|Parse error:/);
+
+  const interruptBad = await runCard("interrupt-bad-field.mjs");
+  assert.equal(interruptBad.badge, "Invalid JSON · does not block");
+  assert.match(interruptBad.text, /A hook cannot block Interrupt in Codex\. Codex refuses this answer: extra is not an accepted field\./);
+  assert.doesNotMatch(interruptBad.text, /Reason:|Parse error:/);
+
+  const interruptSkipped = await runCard("interrupt-skipped-extra.mjs");
+  assert.equal(interruptSkipped.badge, "Invalid JSON · does not block");
+  assert.match(interruptSkipped.text, /A hook cannot block Interrupt in Codex\. Codex skips async command hooks configured with onFailure: "block"\./);
+  assert.doesNotMatch(interruptSkipped.text, /Codex refuses this answer/);
+
+  const asyncDeny = await runCard("async-unknown-deny.mjs");
+  assert.equal(asyncDeny.badge, "Deny · does not block");
+  assert.match(asyncDeny.text, /A background command hook cannot block PreToolUse in Codex\. Codex refuses this answer: extra is not an accepted field\./);
+
+  const asyncWrongType = await runCard("async-wrong-type.mjs");
+  assert.equal(asyncWrongType.badge, "Invalid JSON · does not block");
+  assert.match(asyncWrongType.text, /A background command hook cannot block PreToolUse in Codex\. Codex refuses this answer: systemMessage must be a string or null\./);
+  assert.doesNotMatch(asyncWrongType.text, /Reason:|Parse error:/);
+
+  const asyncSkipped = await runCard("async-skipped-extra.mjs");
+  assert.equal(asyncSkipped.badge, "Deny · does not block");
+  assert.match(asyncSkipped.text, /Codex skips async command hooks configured with onFailure: "block"\./);
+  assert.doesNotMatch(asyncSkipped.text, /extra is not an accepted field/);
+
+  const guardrails = () => doc.querySelector('section[aria-label="Saved guardrails"]');
+  const guardrailButton = (text: string) => () => [...(guardrails()?.querySelectorAll("button") ?? [])].find((button) => button.textContent === text);
+  const setField = (field: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string) => {
+    const proto = field.tagName === "SELECT" ? dom.window.HTMLSelectElement.prototype
+      : field.tagName === "TEXTAREA" ? dom.window.HTMLTextAreaElement.prototype
+        : dom.window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(field, value);
+    field.dispatchEvent(new dom.window.Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+  };
+
+  // A fail-closed (onFailure: "block") non-denial Codex refuses renders as Invalid JSON · blocks action once and fails an Expect allow guardrail.
+  await openCard("fail-closed-wrong-type.mjs");
+  await press("Run", at('[data-focus-key="hook-test-run"]'));
+  await waitForDom(doc, "fail-closed-wrong-type.mjs result", () => doc.querySelector('[data-testid="hook-test-result"]'));
+  assert.equal(doc.querySelector('[data-testid="hook-verdict-badge"]')!.textContent, "Invalid JSON · blocks action");
+  const failClosedText = doc.querySelector('[data-testid="hook-test-result"]')!.textContent!;
+  assert.match(failClosedText, /Codex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null\./);
+  assert.doesNotMatch(failClosedText, /Allowed by hook|Reason:|Parse error:/);
+  setField(guardrails()!.querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!, "Allow status");
+  setField(guardrails()!.querySelector<HTMLSelectElement>('[aria-label="Expected decision"]')!, "allow");
+  await press("Save case", guardrailButton("Save case"));
+  await waitForDom(doc, "saved allow case", () => guardrails()!.querySelectorAll('button[aria-label^="Remove "]').length === 1);
+  await press("Preview saved cases", guardrailButton("Preview saved cases"));
+  await press("Verify saved cases", guardrailButton("Verify saved cases"));
+  const closedResults = () => doc.querySelectorAll('ul[aria-label="Guardrail results"] li');
+  await waitForDom(doc, "fail-closed guardrail result", () => closedResults().length === 1);
+  assert.deepEqual([...closedResults()].map((row) => row.textContent), [
+    "FailAllow status · Expected allow, observed invalid-jsonCodex blocks PreToolUse because it refuses this answer: systemMessage must be a string or null.",
+  ]);
+  await press("Close inspector", at('button[aria-label="Close inspector"]'));
+
+  // Saved guardrails: both cases expect and observe deny, so only the row with the bad field shows the refusal note.
+  await openCard("guard-by-cmd.mjs");
+  await waitForDom(doc, "stdin editor", () => doc.querySelector<HTMLTextAreaElement>('[data-testid="hook-stdin-json"]')?.value);
+  const stdinEditor = () => doc.querySelector<HTMLTextAreaElement>('[data-testid="hook-stdin-json"]')!;
+
+  const saveCase = async (name: string, command: string, saved: number) => {
+    const parsed = JSON.parse(stdinEditor().value);
+    parsed.tool_input = { ...(parsed.tool_input ?? {}), command };
+    setField(stdinEditor(), JSON.stringify(parsed, null, 2));
+    setField(guardrails()!.querySelector<HTMLInputElement>('[aria-label="Guardrail name"]')!, name);
+    setField(guardrails()!.querySelector<HTMLSelectElement>('[aria-label="Expected decision"]')!, "deny");
+    await press("Save case", guardrailButton("Save case"));
+    await waitForDom(doc, `saved case ${name}`, () => guardrails()!.querySelectorAll('button[aria-label^="Remove "]').length === saved);
+  };
+
+  await saveCase("Clean denial", "git push --force", 1);
+  await saveCase("Unknown-field denial", "git push --force --typo", 2);
+  await press("Preview saved cases", guardrailButton("Preview saved cases"));
+  await press("Verify saved cases", guardrailButton("Verify saved cases"));
+  const results = () => doc.querySelectorAll('ul[aria-label="Guardrail results"] li');
+  await waitForDom(doc, "guardrail results", () => results().length === 2);
+  assert.deepEqual([...results()].map((row) => row.textContent), [
+    "PassClean denial · Expected deny, observed deny",
+    "PassUnknown-field denial · Expected deny, observed denyCodex refuses this PreToolUse answer: extraField is not an accepted field.",
+  ]);
 });
