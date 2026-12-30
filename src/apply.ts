@@ -28,6 +28,7 @@ import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transa
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, findTables, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
+import { outermostClosed } from "./closed-folders.ts";
 import type { RestoreRun } from "./restore-plan.ts";
 
 const GROK_NAME = agentName("grok");
@@ -1528,7 +1529,10 @@ function foreignGrokFolder(options: ApplyOptions, state: StateFile, slug: string
   if ("refusal" in checked) return `Packdeck left ${slug} as ${GROK_NAME} has it in config.toml: ${checked.refusal}`;
   const dest = path.join(checked.folder, slug);
   if (!pathExists(dest)) return null;
-  if (sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null)) return null;
+  const recorded = state.grokPlugins?.[copyKey(dest)];
+  if (sameCustody(antigravityCopy(dest), recorded ?? null)) return null;
+  const unopened = unopenedGrokCopy(dest, recorded);
+  if (unopened) return leftUnopened(unopened, slug, "run Restore");
   return `Packdeck left ${slug} as ${GROK_NAME} has it in config.toml: the folder at ${dest} is not one Packdeck published`;
 }
 
@@ -5146,6 +5150,48 @@ function pathExists(target: string): boolean {
   }
 }
 
+// The first part of a folder, by name, that cannot be opened, if there is one within the number of entries a copy is read
+// to. Links are not followed.
+function unopenedIn(folder: string): ClosedFolder | undefined {
+  let left = SOURCE_LIMITS.files;
+  let at = folder;
+  const open = (target: string): void => {
+    at = target;
+    const stat = fs.lstatSync(target);
+    if (stat.isFile()) fs.closeSync(fs.openSync(target, OPEN_PLAIN));
+    if (!stat.isDirectory()) return;
+    const names: string[] = [];
+    eachEntry(target, (entry) => {
+      if (left <= 0) return false;
+      left -= 1;
+      names.push(entry.name);
+      return true;
+    });
+    for (const name of names.sort()) open(path.join(target, name));
+  };
+  try {
+    open(folder);
+    return undefined;
+  } catch (error) {
+    if (isGone(error)) return undefined;
+    return outermostClosed(at) ?? { path: at, error: error as NodeJS.ErrnoException };
+  }
+}
+
+// The part of a folder Packdeck published for Grok Build that cannot be opened, so that a message can name it. Only the
+// words depend on this, since a folder that cannot be read whole never passes sameCustody. A folder seen to be another one
+// than Packdeck recorded is not Packdeck's, closed or not; with the plugins folder closed, nothing tells which one it is.
+function unopenedGrokCopy(dest: string, recorded: Custody | undefined): ClosedFolder | undefined {
+  if (!recorded) return undefined;
+  try {
+    if (antigravityIdentity(fs.lstatSync(dest, { bigint: true })) !== recorded.identity) return undefined;
+  } catch { /* unopenedIn names what keeps it from being looked at. */ }
+  return unopenedIn(dest);
+}
+
+const leftUnopened = (closed: ClosedFolder, slug: string, retry: "switch" | "run Restore"): string =>
+  `${couldNotOpen(closed)}, so it left ${slug} in ${GROK_NAME} as it is. Once you can open it, ${retry} again.`;
+
 // Grok's plugins folder as it leads now, or why Packdeck may not write there: it has to stay inside Grok's own home as
 // well as the folders Packdeck writes to, so a link cannot send a publish or a removal into another root.
 function grokPluginsFolder(options: ApplyOptions): { folder: string } | { refusal: string } {
@@ -5180,13 +5226,14 @@ export function grokCustodyOf(home: string, dest: string): { key: string; custod
 }
 
 // The Grok Build plugin folders a profile change can publish or take away: one per profile, and every one Packdeck
-// published. A folder Packdeck did not publish is no target, so an edit of a person's own plugin never blocks Undo.
+// published. What is there already is a target only while it is still that folder, by the check every write makes: a switch
+// leaves anything else as it is, so Undo needs no copy of it, and an edit of a person's own plugin never blocks Undo.
 export function grokPluginTargets(options: ApplyOptions, state: StateFile, profileNames: string[]): string[] {
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked) return [];
   const dests = new Set(profileNames.map((name) => path.join(checked.folder, pluginSlug(name))));
   for (const recorded of Object.keys(state.grokPlugins ?? {})) if (path.dirname(recorded) === checked.folder) dests.add(recorded);
-  return [...dests].filter((dest) => pathExists(dest) ? state.grokPlugins?.[copyKey(dest)] !== undefined : true);
+  return [...dests].filter((dest) => !pathExists(dest) || sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null));
 }
 
 // Throws when dest no longer lies where the checked plugins folder put it, or, given what it should hold, is no longer
@@ -5330,7 +5377,10 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
   if (pathExists(dest)) {
     if (!isPlainGrokFolder(options, dest)) return `${GROK_NAME} has ${dest}, which is not a plain folder Packdeck made, so Packdeck left it and did not switch ${slug} for ${GROK_NAME}`;
     before = antigravityCopy(dest);
-    if (!sameCustody(before, state.grokPlugins?.[key] ?? null)) {
+    const recorded = state.grokPlugins?.[key];
+    if (!sameCustody(before, recorded ?? null)) {
+      const unopened = unopenedGrokCopy(dest, recorded);
+      if (unopened) return leftUnopened(unopened, slug, "switch");
       return `${GROK_NAME} already has a plugin at ${dest} that Packdeck did not publish, so Packdeck left it and did not switch ${slug} for ${GROK_NAME}`;
     }
     // Read only once custody is established, so an outside folder is never read through; the write inside a set replaces only this.
@@ -5457,7 +5507,11 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
     recordGrok(state, key, null);
     return { gone: true };
   }
-  if (!sameCustody(antigravityCopy(dest), recorded)) return { gone: false, notice: `Packdeck left ${dest} in ${GROK_NAME}'s plugins: it is no longer exactly what Packdeck published there` };
+  if (!sameCustody(antigravityCopy(dest), recorded)) {
+    const unopened = unopenedGrokCopy(dest, recorded);
+    if (unopened) return { gone: false, notice: leftUnopened(unopened, path.basename(dest), changes ? "switch" : "run Restore") };
+    return { gone: false, notice: `Packdeck left ${dest} in ${GROK_NAME}'s plugins: it is no longer exactly what Packdeck published there` };
+  }
   assertGrokDest(options, dest, recorded);
   if (rehearse) return { gone: true };
   if (changes && !isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`);

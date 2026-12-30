@@ -1731,6 +1731,72 @@ journey("the closed folder of one profile's plugin is named in the Library, ever
   }
 });
 
+// Intent: a report that beside the closed folder of a profile's plugin, which Packdeck had published for Grok Build itself,
+// All off and Restore said that Packdeck did not publish it or that it had changed, and Home's switch dialog stopped on a raw
+// permission error. Each must go through, name the folder, say that Packdeck left the plugin, and finish once it opens.
+journey("beside the closed folder of a profile's plugin in Grok Build, a switch from Home, All off and Restore go through and say Packdeck could not open it, and Restore takes the plugin away once it opens", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const engine = engineFromEnv(env);
+  const { id: pack } = engine.add(path.join(root, "matt")) as { id: string };
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack, "tdd");
+  engine.on("Daily");
+  const plugin = path.join(env.PACKDECK_GROK_HOME!, "plugins", "pd-daily");
+  const files = () => fs.readdirSync(plugin, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
+    .map((entry) => path.join(entry.parentPath, entry.name)).sort().map((file) => [path.relative(plugin, file), fs.readFileSync(file, "utf8")]);
+  const published = files();
+  assert.ok(published.length > 1, "Grok Build has its copy of the profile's plugin");
+
+  const untrue = /did not publish|no longer exactly|is not one Packdeck published|permission denied/;
+  const reopen = denyRead(plugin);
+  try {
+    const { page } = await launch(root, env);
+    const leaves = async (what: string, retry: string, name: string) => {
+      await idle(page);
+      const said = await page.locator("#messages").innerText();
+      assert.equal(await page.locator("#messages .error").count(), 0, `${what}: ${said}`);
+      assert.ok(said.includes(`Packdeck could not open ${plugin} (EACCES), so it left pd-daily in Grok Build terminal as it is. Once you can open it, ${retry} again.`), `${what} names the folder: ${said}`);
+      assert.doesNotMatch(said, untrue, what);
+      await shot(page, `closed-profile-plugin-${name}`);
+      await click(page, "Dismiss notice");
+    };
+    await tab(page, "Home");
+    // A profile's first switch is previewed and goes through a change set. The next one goes straight to the engine.
+    await profileSwitch(page, "Daily").click();
+    await page.getByTestId("switch-preview").waitFor();
+    await confirmImpactIfOpen(page);
+    await leaves("the previewed switch", "switch", "switch");
+    assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "false");
+    await profileSwitch(page, "Daily").click();
+    await leaves("the switch back", "switch", "switch-back");
+    assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type("Turn off all profiles");
+    await page.getByRole("option", { name: /^Turn off all profiles/ }).click();
+    await click(page, "Turn off profiles");
+    await leaves("All off", "switch", "all-off");
+    await tab(page, "Settings");
+    await click(page, "Restore settings");
+    const listed = await page.getByTestId("restore-list").innerText();
+    assert.ok(listed.includes(`Packdeck could not open ${plugin} (EACCES), so it left pd-daily in Grok Build terminal as it is.`), `Restore's list names the folder: ${listed}`);
+    assert.doesNotMatch(listed, untrue, "Restore's list");
+    await click(page, "Restore");
+    await leaves("Restore", "run Restore", "restore");
+
+    reopen();
+    assert.deepEqual(files(), published, "the plugin is as it was");
+    await click(page, "Restore settings");
+    await click(page, "Restore");
+    await idle(page);
+    assert.ok(!fs.existsSync(plugin), "Restore takes the plugin away once its folder opens");
+  } finally {
+    if (fs.existsSync(plugin)) reopen();
+  }
+});
+
 // An unreadable agent plugins folder used to leave the tab claiming the inventory was empty.
 journey("Third-party plugins names a closed agent plugins folder instead of showing the empty state and recovers on Refresh", {
   skip: readsEverything, timeout: 90_000,
