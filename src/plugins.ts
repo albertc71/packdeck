@@ -498,16 +498,27 @@ function inspectChangeSet(
   // or an agent, writes none, so its change is not in them.
   let written: { homes: Homes; profiles: Profile[]; packs: PackRecord[] } | undefined;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
+  const own = <T,>(record: Record<string, T> | undefined, key: string): T | undefined =>
+    record && Object.hasOwn(record, key) ? record[key] : undefined;
   const checkedMembers: Record<string, string[][]> = {};
   const checkedRemovals: Record<string, { paths: string[]; stamp: string }[]> = {};
   const memberKey = (op: Extract<Operation, { op: "add-member" | "remove-member" }>) => JSON.stringify([op.pack, op.skill ?? null, op.op === "add-member" ? (op.relativePath ?? null) : null]);
   const skillPaths = (skill: SkillRecord): string[] => [skill.directory, ...linkedTargets(skill.directory, skillTextFile(skill), skill.symlinkTarget)];
-  const closedMatchedPaths = (matched: string[][] | undefined): ClosedFolder | undefined => {
+  // When every checked entry lies in a closed folder, closing alone explains the refusal; when an open sibling was also
+  // deleted and retired the inventory, keep both the closed folder and the fallback reason.
+  const closedReasonFor = (matched: string[][] | undefined, fallback: string): string | undefined => {
     if (!matched?.length) return undefined;
-    const folders = matched.map((paths) => paths.map(leftOutAt).find(Boolean));
-    return folders.every(Boolean) ? folders[0] : undefined;
+    const unique = new Map<string, ClosedFolder>();
+    let allClosed = true;
+    for (const paths of matched) {
+      const folder = paths.map(leftOutAt).find(Boolean);
+      if (folder) unique.set(folder.path, folder);
+      else allClosed = false;
+    }
+    if (!unique.size) return undefined;
+    const closedText = [...unique.values()].map(couldNotOpen).join("; ");
+    return allClosed ? closedText : `${closedText}; ${fallback}`;
   };
-  const closedMatchedSkills = (key: string): ClosedFolder | undefined => closedMatchedPaths(prior?.members?.[key]);
   const closedInstalledPack = (pack: string): ClosedFolder | undefined => {
     if (!pack.startsWith("installed:")) return undefined;
     const rootId = pack.slice("installed:".length);
@@ -522,7 +533,7 @@ function inspectChangeSet(
       const folder = skill ? manifestParents({ ...manifest, skills: [skill], hooks: [], agents: [] }, library.homes).map(leftOutAt).find(Boolean) : undefined;
       if (folder) return folder;
     }
-    const checkedSource = prior?.packs?.[pack];
+    const checkedSource = own(prior?.packs, pack);
     return checkedSource ? leftOutAt(checkedSource) : undefined;
   };
   const settings = (n: number, op: Operation, previousProfiles?: Profile[]) => {
@@ -552,9 +563,12 @@ function inspectChangeSet(
       const pack = packIdOf(op.pack);
       const what = `${op.pack}${op.skill ? `/${op.skill}` : ""}`;
       if (pack === null || !world.packs.has(pack)) {
-        const folder = (pack ? closedInstalledPack(pack) : undefined) ?? closedMatchedSkills(memberKey(op));
+        const folder = pack ? closedInstalledPack(pack) : undefined;
         if (folder) return refuse(n, op.op === "add-member" ? `${op.profile} cannot take ${what}: ${couldNotOpen(folder)}` : couldNotOpen(folder));
-        return refuse(n, `no pack ${op.pack}; add it earlier in this set`);
+        const fallback = `no pack ${op.pack}; add it earlier in this set`;
+        const reason = closedReasonFor(own(prior?.members, memberKey(op)), fallback);
+        if (reason) return refuse(n, op.op === "add-member" ? `${op.profile} cannot take ${what}: ${reason}` : reason);
+        return refuse(n, fallback);
       }
       affectedProfiles.add(profile.name);
       affectedPacks.add(pack);
@@ -565,8 +579,8 @@ function inspectChangeSet(
         const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()], heldNames));
         if (trouble) {
           const missing = op.skill !== undefined && !packRecord.skills.some((skill) => skill.name === op.skill && (!op.relativePath || skill.relativePath === op.relativePath));
-          const closed = missing ? closedMatchedSkills(memberKey(op)) : undefined;
-          return refuse(n, `${op.profile} cannot take ${what}: ${closed ? couldNotOpen(closed) : trouble}`);
+          const reason = missing ? closedReasonFor(own(prior?.members, memberKey(op)), trouble) : undefined;
+          return refuse(n, `${op.profile} cannot take ${what}: ${reason ?? trouble}`);
         }
         if (packRecord.origin === "installed") {
           const matched = op.skill === undefined ? packRecord.skills : packRecord.skills.filter((skill) => skill.name === op.skill && (!op.relativePath || skill.relativePath === op.relativePath));
@@ -740,12 +754,14 @@ function inspectChangeSet(
       if (kind !== "pack") return refuse(n, `${id}: ${known?.locked ? "locked" : "a built-in part is switched off, not removed"}`);
       const pack = packIdOf(id)!;
       if (!world.packs.has(pack)) {
-        const folder = closedInstalledPack(pack) ?? closedMatchedPaths(prior?.removals?.[pack]?.map((entry) => entry.paths));
+        const folder = closedInstalledPack(pack);
         if (folder) return refuse(n, couldNotOpen(folder));
-        return refuse(n, `no pack ${id}`);
+        const fallback = `no pack ${id}`;
+        const reason = pack.startsWith("installed:") ? closedReasonFor(own(prior?.removals, pack)?.map((entry) => entry.paths), fallback) : undefined;
+        return refuse(n, reason ?? fallback);
       }
       const packRecord = world.packs.get(pack)!;
-      if (packRecord.origin === "installed" && packRecord.skills.length) {
+      if (packRecord.origin === "installed") {
         checkedRemovals[pack] = packRecord.skills.map((skill) => ({ paths: skillPaths(skill), stamp: JSON.stringify(skill) }));
       }
       if (library.switched.has(pack)) return refuse(n, `${id} still has switches in agent settings; use Restore settings first`);

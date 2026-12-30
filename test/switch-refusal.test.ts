@@ -921,6 +921,126 @@ test("refusals across change-set shapes name the closed or emptied folder and ne
       assert.ok(!remMsg.includes("Packdeck could not open"), remMsg);
     }
 
+    // Linked SKILL.md retained with unreadable: true after scan, empty retained inventory held by an off profile,
+    // and concurrent open sibling deletion retiring the inventory alongside a closed link.
+    {
+      const { home: h3, engine: e3, skill: s3, snapshot: snap3 } = agentFolders(t);
+      s3(".agents/skills/shared-target", "Shared target for linked SKILL.md");
+      fs.mkdirSync(path.join(h3, ".cursor/skills/linked-md"), { recursive: true });
+      fs.symlinkSync(path.join(h3, ".agents/skills/shared-target/SKILL.md"), path.join(h3, ".cursor/skills/linked-md/SKILL.md"));
+      snap3();
+      const shownMdRemove = e3.plugins.check(removeCursor).digest;
+      const a3 = path.join(h3, ".agents");
+      closed([a3], () => {
+        e3.scan();
+        let msg = "";
+        assert.throws(() => e3.plugins.apply(removeCursor, shownMdRemove), (e: Error) => { msg = e.message; return true; });
+        assert.ok(msg.includes(`Packdeck could not open ${a3} (EACCES)`), `linked-md remove: ${msg}`);
+        assert.ok(!msg.includes("the pack installed:cursor changed"), `linked-md remove: ${msg}`);
+      });
+      e3.scan();
+
+      // Concurrent open sibling deletion + closed link retires installed:cursor: preserve both reasons.
+      const addWholeCursor = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:cursor" }] };
+      e3.createProfile("Empty");
+      fs.rmSync(path.join(h3, ".cursor/skills/linked-md"), { recursive: true });
+      fs.symlinkSync(path.join(h3, ".agents/skills/shared-target"), path.join(h3, ".cursor/skills/linked-copy"));
+      e3.scan();
+      const shownRetireRemove = e3.plugins.check(removeCursor).digest;
+      const shownRetireAdd = e3.plugins.check(addWholeCursor).digest;
+      fs.rmSync(path.join(h3, ".cursor/skills/refactor"), { recursive: true });
+      closed([a3], () => {
+        e3.scan();
+        let remMsg = "";
+        assert.throws(() => e3.plugins.apply(removeCursor, shownRetireRemove), (e: Error) => { remMsg = e.message; return true; });
+        assert.ok(remMsg.includes(`Packdeck could not open ${a3} (EACCES)`), `concurrent retire remove: ${remMsg}`);
+        assert.ok(remMsg.includes("no pack pack:installed:cursor"), `concurrent retire remove: ${remMsg}`);
+        let addMsg = "";
+        assert.throws(() => e3.plugins.apply(addWholeCursor, shownRetireAdd), (e: Error) => { addMsg = e.message; return true; });
+        assert.ok(addMsg.includes(`Packdeck could not open ${a3} (EACCES)`), `concurrent retire add: ${addMsg}`);
+        assert.ok(addMsg.includes("no pack pack:installed:cursor"), `concurrent retire add: ${addMsg}`);
+      });
+      e3.scan();
+
+      // Off profile still holding installed:cursor on disk makes scan retain pack.json with skills: [] instead of retiring it.
+      e3.createProfile("OffHold");
+      e3.addToProfile("OffHold", "installed:cursor");
+      const unlinkAndRemove = {
+        operations: [
+          { op: "remove-member" as const, profile: "profile:OffHold", pack: "pack:installed:cursor" },
+          { op: "remove" as const, id: "pack:installed:cursor" },
+        ],
+      };
+      const shownEmptyRetain = e3.plugins.check(unlinkAndRemove).digest;
+      closed([a3], () => {
+        e3.scan();
+        let msg = "";
+        assert.throws(() => e3.plugins.apply(unlinkAndRemove, shownEmptyRetain), (e: Error) => { msg = e.message; return true; });
+        assert.ok(msg.includes(`Packdeck could not open ${a3} (EACCES)`), `empty retained remove: ${msg}`);
+        assert.ok(!msg.includes("the pack installed:cursor changed"), `empty retained remove: ${msg}`);
+      });
+    }
+
+    // Local library pack named after Object.prototype properties (constructor) must keep ordinary library refusals without TypeError.
+    {
+      const { home: h4, homes: homes4, engine: e4, skill: s4, snapshot: snap4 } = agentFolders(t);
+      s4("constructor/skills/demo", "Pack named constructor");
+      const ctor = e4.add(path.join(h4, "constructor"));
+      assert.equal(ctor.id, "constructor");
+      snap4();
+      e4.createProfile("CtorProf");
+      e4.addToProfile("CtorProf", "constructor");
+      const switchCtor = { operations: [{ op: "switch" as const, id: "profile:CtorProf", enabled: true }] };
+      const shownSwitch = e4.plugins.check(switchCtor).digest;
+      const removeBoth = {
+        operations: [
+          { op: "remove-member" as const, profile: "profile:CtorProf", pack: "pack:constructor" },
+          { op: "remove" as const, id: "pack:constructor" },
+          { op: "remove" as const, id: "pack:installed:cursor" },
+        ],
+      };
+      const shownRemoveBoth = e4.plugins.check(removeBoth).digest;
+      const ctorFile = path.join(homes4.packdeck, "library", "constructor", "files", "skills", "demo", "SKILL.md");
+      fs.writeFileSync(ctorFile, fs.readFileSync(ctorFile, "utf8") + "\nExtra note.\n");
+      const claude4 = path.join(h4, ".claude");
+      closed([claude4], () => {
+        let switchMsg = "";
+        assert.throws(() => e4.plugins.apply(switchCtor, shownSwitch), (e: Error) => {
+          assert.equal(e.name, "PackdeckError", `unexpected error type: ${e.name}: ${e.message}`);
+          switchMsg = e.message;
+          return true;
+        });
+        assert.ok(switchMsg.includes("the pack constructor changed"), switchMsg);
+
+        let removeMsg = "";
+        assert.throws(() => e4.plugins.apply(removeBoth, shownRemoveBoth), (e: Error) => {
+          assert.equal(e.name, "PackdeckError", `unexpected error type: ${e.name}: ${e.message}`);
+          removeMsg = e.message;
+          return true;
+        });
+        assert.ok(removeMsg.includes("the pack constructor changed"), removeMsg);
+      });
+      // Also test missing-pack early exit when pack:constructor is gone on disk.
+      const removeOnlyCtor = {
+        operations: [
+          { op: "remove-member" as const, profile: "profile:CtorProf", pack: "pack:constructor" },
+          { op: "remove" as const, id: "pack:constructor" },
+          { op: "remove" as const, id: "pack:installed:cursor" },
+        ],
+      };
+      const shownMissingCtor = e4.plugins.check(removeOnlyCtor).digest;
+      fs.rmSync(path.join(homes4.packdeck, "library", "constructor"), { recursive: true });
+      closed([claude4], () => {
+        let msg = "";
+        assert.throws(() => e4.plugins.apply(removeOnlyCtor, shownMissingCtor), (e: Error) => {
+          assert.equal(e.name, "PackdeckError", `unexpected error type: ${e.name}: ${e.message}`);
+          msg = e.message;
+          return true;
+        });
+        assert.ok(msg.includes("no pack pack:constructor"), msg);
+      });
+    }
+
     const addDeepseek = { operations: [{ op: "add-member" as const, profile: "profile:Empty", pack: "pack:installed:agent-deepseek-0", skill: "summaries" }] };
     const removeDeepseekPack = { operations: [{ op: "remove" as const, id: "pack:installed:agent-deepseek-0" }] };
     const switchDeepseek = { operations: [{ op: "switch" as const, id: "agent:deepseek", enabled: false }] };

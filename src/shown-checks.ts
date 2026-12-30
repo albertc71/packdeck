@@ -79,6 +79,9 @@ const memberName = (member: ProfileMember) => {
 
 type NoteClosed = (folder: ClosedFolder | undefined) => boolean;
 
+const own = <T,>(record: Record<string, T> | undefined, key: string): T | undefined =>
+  record && Object.hasOwn(record, key) ? record[key] : undefined;
+
 const closedIn = (...targets: (string | undefined)[]): ClosedFolder | undefined => {
   for (const target of targets) {
     const folder = target ? leftOutAt(target) : undefined;
@@ -88,7 +91,7 @@ const closedIn = (...targets: (string | undefined)[]): ClosedFolder | undefined 
 };
 
 const skillFolder = (skill: { packId: string; shownAt: string; shownTargets?: string[] }, packs?: Record<string, string>): ClosedFolder | undefined =>
-  closedIn(skill.shownAt, ...(skill.shownTargets ?? []), packs?.[skill.packId]);
+  closedIn(skill.shownAt, ...(skill.shownTargets ?? []), own(packs, skill.packId));
 
 // Each value only in now, then each only in was, in words.
 function comings<T, L>(was: T[], now: T[], came: (item: T) => L, went: (item: T) => L, keyOf: (item: T) => string = (item) => JSON.stringify(item)): L[] {
@@ -207,7 +210,7 @@ function settingsChanges(was: Bound, now: Bound, agents: { was: Set<string>; now
   const byAgent = comings([...agents.was], [...agents.now],
     (id) => `${agentName(id)}'s settings would now be written too`,
     (id) => {
-      noteClosed(closedIn(was.shownHomes?.[id]));
+      noteClosed(closedIn(own(was.shownHomes, id)));
       return `${agentName(id)}'s settings would no longer be written`;
     });
   const files = (bound: Bound, key: "files" | "grokCopies") => [...new Set(bound.destinations.flatMap((item) => item[key]))];
@@ -223,24 +226,25 @@ function settingsChanges(was: Bound, now: Bound, agents: { was: Set<string>; now
   return [...byAgent, ...byFile, ...bySwitch.map((file) => `the skills you switched on or off now change ${file} in another way`)];
 }
 
-// Explains a removed installed pack's stamp change when every dropped entry points into a closed folder and no open
-// entry changed independently; when an open edit also happened, still notes the closed folder and keeps the pack line.
+// Explains a removed installed pack's stamp change when every dropped or changed entry (including a linked SKILL.md
+// retained as unreadable, or an inventory retained empty while an off profile still holds it on disk) points into a
+// closed folder and no open entry changed independently.
 function closedRemovalOnly(was: Bound, now: Bound, id: string, noteClosed: NoteClosed): boolean {
-  const before = was.shownRemovals?.[id];
-  const after = now.shownRemovals?.[id];
-  if (!before?.length || !after) return false;
+  const before = own(was.shownRemovals, id);
+  if (!before?.length) return false;
+  const after = own(now.shownRemovals, id) ?? [];
   const beforeByDir = new Map(before.map((entry) => [entry.paths[0], entry]));
   const afterByDir = new Map(after.map((entry) => [entry.paths[0], entry]));
   let closedAny = false;
   let unexplained = false;
   for (const [dir, entry] of beforeByDir) {
-    if (afterByDir.has(dir)) continue;
+    const current = afterByDir.get(dir);
+    if (current?.stamp === entry.stamp) continue;
     if (noteClosed(closedIn(...entry.paths))) closedAny = true;
     else unexplained = true;
   }
-  for (const [dir, entry] of afterByDir) {
-    const prior = beforeByDir.get(dir);
-    if (!prior || prior.stamp !== entry.stamp) unexplained = true;
+  for (const dir of afterByDir.keys()) {
+    if (!beforeByDir.has(dir)) unexplained = true;
   }
   return closedAny && !unexplained;
 }
@@ -251,7 +255,7 @@ function packChanges(was: Bound, now: Bound, noteClosed: NoteClosed): string[] {
     const old = before.get(id);
     if (!old) return [];
     return [
-      ...(old.stamp === stamp || noteClosed(closedIn(was.shownPacks?.[id])) || closedRemovalOnly(was, now, id, noteClosed) ? [] : [`the pack ${id} changed`]),
+      ...(old.stamp === stamp || noteClosed(closedIn(own(was.shownPacks, id))) || closedRemovalOnly(was, now, id, noteClosed) ? [] : [`the pack ${id} changed`]),
       ...comings(old.yeses, yeses, (part) => `${part} was given a yes`, (part) => `the yes for ${part} was taken back`),
     ];
   });
