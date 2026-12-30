@@ -12,6 +12,7 @@ import { comparableHookIdentity, needsShellExecution, verifyGrokInspect } from "
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
+import { previewHookTest, runHookTest } from "../src/hook-runner.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import { antigravityMatcher, PARTS_RECORD } from "../src/plugin-parts.ts";
 import { loadState, saveState } from "../src/store.ts";
@@ -319,6 +320,200 @@ test("bounded check: a settings hook that names its script through the home fold
   // sh starts the script from 11 of the 22 spellings, and from 8 in a home whose name holds a space, which splits a bare
   // $HOME. Each is tried with sh before it and without.
   assert.deepEqual([checked, same], [2 * 6 * 49, 6 * 2 * (11 + 8)]);
+});
+
+// Agents and folders: never omit an approved hook for a home path that the settings shell does not read as that folder.
+// The shell gets the declared HOME, not the one Packdeck used to find the settings. PowerShell's quoted path is text.
+test("bounded check: only a matching shell and home suppress a pack hook in the list and generated plugins", { skip: process.platform === "win32" && "uses the system sh" }, (t) => {
+  const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+  const at = ".claude/hooks/check.sh", plainAt = "check.sh", script = '#!/bin/sh\nprintf "checked:%s\\n" "$1"\n', away = path.join(home, "other");
+  for (const file of [at, plainAt]) {
+    write(path.join(home, file), script);
+    // A second command cannot execute this script directly. Only the interpreter can read it.
+    fs.chmodSync(path.join(home, file), 0o644);
+  }
+  // A fallback to reading the unexpanded word beside the settings would also find matching bytes.
+  for (const word of ["~", "$HOME"]) write(path.join(homes.claude, word, at), script);
+  const settings = path.join(homes.claude, "settings.json"), local = path.join(homes.claude, "settings.local.json");
+  type Entry = { command: string; shell?: string; env?: { HOME: string }; direct?: boolean; argument?: string };
+  const entries: Entry[] = [`~/${at}`, `"$HOME/${at}"`].flatMap((word) => [
+    { command: `sh ${word}` }, { command: `sh ${word}`, shell: "bash" }, { command: `sh ${word}`, env: { HOME: away } },
+    { command: `sh ${word} # don't start anything else` }, { command: `sh ${word}'` },
+  ]);
+  entries.push({ command: `"$HOME/${at}"`, shell: "powershell", direct: true }, { command: `sh "$HOME/${at}` },
+    { command: `sh "$HOME/${at}"\r\n# note` }, { command: `sh "$HOME/${at}" # note\r\n` },
+    { command: `sh # note\n"$HOME/${at}"` }, { command: `# note\nsh "$HOME/${at}"` },
+    { command: `sh \\\n~/${plainAt}` }, { command: `sh \\\n~/${at}` }, { command: `sh "${path.join(home, at)}" \\\n~/notes`, argument: " '~/notes'" });
+  for (const argument of ["", " '~/notes'", " text~/notes", ' "~/notes"']) {
+    entries.push({ command: `sh "${path.join(home, at)}"${argument}`, argument });
+  }
+  const expected = entries.map(({ argument = "" }) => {
+    const run = spawnSync("/bin/sh", ["-c", `sh "${path.join(home, at)}"${argument}`], { cwd: homes.claude, env: { PATH: "/usr/bin:/bin", HOME: home }, encoding: "utf8" });
+    assert.ifError(run.error);
+    assert.equal(run.status, 0);
+    return run.stdout;
+  });
+  const hooks = entries.map(({ command, shell, env }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command, shell, env }] }));
+  add("guard", hooks.map(({ matcher }, i) => ({ matcher, command: `${entries[i].direct ? "" : "sh "}"${ROOT}/check.sh"${entries[i].argument ?? ""}` })), { "check.sh": script });
+  allowAll();
+  profileOn();
+  const original = JSON.parse(fs.readFileSync(settings, "utf8")), grok = path.join(homes.grok, "config.toml");
+  for (const [file, folder] of [[settings, home], [settings, away], [local, home], [local, away], [grok, home]] as const) {
+    const env = { HOME: folder };
+    if (file === grok) {
+      // Claude Code's HOME does not reach commands in Grok Build's own settings.
+      write(settings, JSON.stringify({ ...original, env: { HOME: away } }));
+      for (const { matcher, hooks: [entry] } of hooks) {
+        const { command, shell, env } = entry;
+        fs.appendFileSync(grok, `\n[[hooks.pre_tool_use]]\nmatcher = "${matcher}"\ncommand = ${JSON.stringify(command)}\n`
+          + (shell ? `shell = "${shell}"\n` : "") + (env ? `env = { HOME = ${JSON.stringify(env.HOME)} }\n` : ""));
+      }
+    } else {
+      write(settings, JSON.stringify({ ...original, hooks: { PreToolUse: hooks }, env: file === settings ? env : undefined }));
+      write(local, JSON.stringify({ env: file === local ? env : undefined }));
+    }
+    const runs = entries.map(({ command, shell, env: own }, i) => {
+      if (shell === "powershell") return false;
+      const run = spawnSync(shell === "bash" ? "/bin/bash" : "/bin/sh", ["-c", command], { cwd: homes.claude, env: { PATH: "/usr/bin:/bin", ...env, ...own }, encoding: "utf8" });
+      assert.ifError(run.error);
+      return run.status === 0 && run.stdout === expected[i];
+    });
+    panel["packdeck.dedupe"]({ fix: true });
+    const packs = list("library");
+    const where = `${path.basename(file)} HOME=${folder}`;
+    for (const [i, { matcher }] of hooks.entries()) {
+      const pack = packs.find((item) => item.matcher === matcher)!;
+      assert.equal(pack.duplicateStatus.status, runs[i] ? "inactive-duplicate" : "unique", `${where} ${JSON.stringify(entries[i])}`);
+    }
+    for (const directory of [plugin, path.join(homes.grok, "plugins", "pd-work")]) {
+      const written = JSON.parse(fs.readFileSync(path.join(directory, "hooks", "hooks.json"), "utf8"));
+      const held = hooks.filter((_, i) => !runs[i] || (file === grok && directory === plugin));
+      assert.deepEqual(written.hooks.PreToolUse.map((group: Hook) => group.matcher).sort(), held.map(({ matcher }) => matcher).sort(), `${where} ${directory}`);
+    }
+  }
+  // Escaped $HOME inside double quotes stays literal even when HOME is overridden, so a genuine settings duplicate still matches.
+  const escaped = `sh "${path.join(home, at)}" "\\$HOME/notes"`, literal = `sh "${path.join(home, at)}" '$HOME/notes'`;
+  const runLiteral = (command: string, folder: string) => spawnSync("/bin/sh", ["-c", command], { cwd: homes.claude, env: { PATH: "/usr/bin:/bin", HOME: folder }, encoding: "utf8" }).stdout;
+  assert.equal(runLiteral(escaped, away), runLiteral(literal, home));
+  write(local, "{}");
+  write(settings, JSON.stringify({ ...original, env: { HOME: away }, hooks: { PreToolUse: [{ matcher: "EscapedDollar", hooks: [{ type: "command", command: escaped }] }] } }));
+  write(grok, `[[hooks.pre_tool_use]]\nmatcher = "EscapedDollar"\ncommand = ${JSON.stringify(literal)}\n`);
+  assert.deepEqual(list("installed").filter((item) => item.matcher === "EscapedDollar").map((item) => [item.rootId, item.duplicateStatus.status, item.duplicateStatus.harnesses]),
+    [["claude", "active-duplicate", ["grok"]], ["grok", "active-duplicate", ["grok"]]]);
+  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind, name }) => kind === "hook" && name.includes(":EscapedDollar:")).map(({ harness }) => harness), ["grok"]);
+});
+
+// The same handler can be written several ways in Grok's TOML. Only the one given the matching HOME may replace a pack copy.
+test("Grok handler tables keep each HOME with its command in Source, the hook list and the plugin", { skip: process.platform === "win32" && "POSIX home paths" }, (t) => {
+  const { home, homes, panel, add, allowAll, profileOn, list } = open(t);
+  const script = "#!/bin/sh\necho checked\n", file = path.join(homes.claude, "check.sh");
+  write(file, script);
+  const command = `command = 'sh ~/.claude/check.sh'`;
+  const forms = [
+    (value: string) => `${command}\nenv.HOME = ${value}`,
+    (value: string) => `${command}\nenv = { HOME = ${value}, DEBUG = true }`,
+    (value: string) => `${command}\n[hooks.pre_tool_use.env]\nHOME = ${value}\nDEBUG = true`,
+    (value: string) => `${command}\n[projects.${value}]\ntrust_level = 'trusted'\n[hooks.pre_tool_use.env]\nHOME = ${value}`,
+    (value: string) => `[[hooks.pre_tool_use.hooks]]\n${command}\nenv.HOME = ${value}`,
+    (value: string) => `[[hooks.pre_tool_use.hooks]]\n${command}\n[hooks.pre_tool_use.hooks.env]\nHOME = ${value}`,
+    (value: string) => `hooks = [{ ${command}, env.HOME = ${value}, env.DEBUG = true }]`,
+  ];
+  const handlers = forms.flatMap((form, i) => [home, path.join(home, "other")].map((folder, j) => ({
+    matcher: `Tool${2 * i + j}`, matches: folder === home, body: form(JSON.stringify(folder)),
+  })));
+  for (const body of [`${command}\nshell = 1`, `[[hooks.pre_tool_use.hooks]]\n${command}\nshell = false`, `hooks = [{ ${command}, shell = [] }]`]) {
+    handlers.push({ matcher: `Tool${handlers.length}`, matches: false, body });
+  }
+  const blocks = handlers.map(({ matcher, body }) => `[[hooks.pre_tool_use]]\nmatcher = "${matcher}"\n${body}\n`).join("\n");
+  const groups = [home, path.join(home, "other")].map((folder, i) => {
+    const matcher = `Array${i}`;
+    const body = `{ matcher = "${matcher}", hooks = [{ ${command}, env.HOME = ${JSON.stringify(folder)} }] }`;
+    handlers.push({ matcher, matches: folder === home, body });
+    return body;
+  });
+  write(path.join(homes.grok, "config.toml"), `hooks.PreToolUse = [${groups.join(", ")}]\n${blocks}`);
+  add("guard", handlers.map(({ matcher }) => ({ matcher, command: `sh "${ROOT}/check.sh"` })), { "check.sh": script });
+  allowAll();
+  profileOn();
+  const mine = list("installed"), packs = list("library");
+  for (const { matcher, matches, body } of handlers) {
+    const id = mine.find((item) => item.matcher === matcher)!.id;
+    assert.equal(panel["packdeck.hooks.read"]({ id }).scriptPath, matches ? file : undefined, body);
+    assert.equal(packs.find((item) => item.matcher === matcher)!.duplicateStatus.status, matches ? "inactive-duplicate" : "unique", body);
+  }
+  const written = JSON.parse(fs.readFileSync(path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json"), "utf8"));
+  assert.deepEqual(written.hooks.PreToolUse.map((group: Hook) => group.matcher).sort(), handlers.filter((item) => !item.matches).map((item) => item.matcher).sort());
+});
+
+// Grok's disabled list and saved guardrails depend on the handler indices and matcher, not just its command.
+test("checking a Grok child environment preserves the next hook's saved identity", { skip: process.platform === "win32" && "POSIX home paths" }, (t) => {
+  const { homes, panel, list } = open(t);
+  const saved = "user:pre_tool_use[0].hooks[1]";
+  write(path.join(homes.grok, "disabled-hooks"), `${saved}\n`);
+  write(path.join(homes.claude, "check.sh"), "#!/bin/sh\necho checked\n");
+  const config = (child: string) => write(path.join(homes.grok, "config.toml"), `[[hooks.pre_tool_use]]
+matcher = "Bash"
+[[hooks.pre_tool_use.hooks]]
+command = "sh ~/.claude/check.sh"
+${child}
+[[hooks.pre_tool_use.hooks]]
+command = "echo second"
+`);
+  config("");
+  const before = list("installed").find((hook) => hook.command === "echo second")!;
+  config('[hooks.pre_tool_use.hooks.env]\nHOME = "/another"');
+  const hooks = list("installed");
+  const second = hooks.find((hook) => hook.command === "echo second")!;
+  assert.deepEqual([second.id, second.tagKey, second.grokHookName, second.matcher, second.states[0].status],
+    [before.id, before.tagKey, saved, "Bash", "off-external"]);
+  const first = hooks.find((hook) => hook.command === "sh ~/.claude/check.sh")!;
+  assert.equal(first.env?.HOME, "/another");
+  assert.equal(panel["packdeck.hooks.read"]({ id: first.id }).scriptPath, undefined);
+});
+
+// The runner already reads attached child tables. Reading detached ones and dotted keys to compare HOME
+// must not give their values to the hook list or Test Hook.
+test("TOML home comparison keeps private settings out of hook JSON, previews and test processes", { skip: process.platform === "win32" && "uses the system sh" }, async (t) => {
+  const { homes, home, list } = open(t);
+  const marker = "private-test-value", options = { baseEnv: fileOnlyEnv(home) };
+  write(path.join(homes.grok, "check.sh"), 'if [ -n "$API_TOKEN" ]; then echo leaked; else echo private; fi\n');
+  const command = `command = '/bin/sh ./check.sh'`;
+  const bodies = [`${command}\nenv.API_TOKEN = '${marker}'`, `${command}\n[ui]\ntheme = 'dark'\n[hooks.pre_tool_use.env]\nAPI_TOKEN = '${marker}'`,
+    `hooks = [{ ${command}, env.API_TOKEN = '${marker}' }]`, `url = 'https://example.invalid/check'\nheaders.Authorization = '${marker}'`];
+  write(path.join(homes.grok, "config.toml"), bodies.map((body) => `[[hooks.pre_tool_use]]\n${body}\n`).join("\n"));
+  const hooks = list("installed");
+  assert.equal(hooks.length, bodies.length);
+  assert.equal(JSON.stringify(hooks).includes(marker), false);
+  for (const { id, kind } of hooks) {
+    const preview = previewHookTest(homes, homes.packdeck, id, options);
+    assert.equal(JSON.stringify(preview).includes(marker), false);
+    if (kind === "http") {
+      assert.equal(preview.httpRequest?.dryRun, true);
+      assert.equal(preview.httpRequest?.headers.Authorization, undefined);
+    } else {
+      const result = await runHookTest(homes, homes.packdeck, id, { ...options, previewHash: preview.previewHash, confirmed: true });
+      assert.equal(result.stdout, "private\n");
+    }
+  }
+});
+
+// Malformed settings cannot supply the shell or home a byte match requires, even though the runner accepts only string fields.
+test("malformed shell and HOME fields do not make a retained hook look like a duplicate", { skip: process.platform === "win32" && "POSIX home paths" }, (t) => {
+  const { homes, panel, add, allowAll, profileOn, list, held } = open(t);
+  const script = "#!/bin/sh\necho checked\n";
+  write(path.join(homes.claude, "check.sh"), script);
+  const entries = [{ shell: null }, { env: { HOME: null } }, { env: null }].map((entry) => ({ ...entry, command: "sh ~/.claude/check.sh" }));
+  const PreToolUse = [{ hooks: entries }];
+  write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse } }));
+  write(path.join(homes.gemini, "hooks.json"), JSON.stringify({ Guard: { PreToolUse } }));
+  add("guard", [{ command: `sh "${ROOT}/check.sh"` }], { "check.sh": script });
+  allowAll();
+  profileOn();
+  assert.equal(held("claude", "check.sh"), 1);
+  assert.equal(list("library")[0].duplicateStatus.status, "unique");
+  const installed = list("installed").filter((hook) => hook.command === entries[0].command);
+  assert.equal(installed.length, 2 * entries.length);
+  for (const { id } of installed) assert.equal(panel["packdeck.hooks.read"]({ id }).scriptPath, undefined);
 });
 
 // Intent: on Windows a pack's hook is left out of Claude Code's plugin only when the settings' copy of it will start, since a
@@ -662,7 +857,7 @@ test("bounded check: after a pack's hook changes, Claude Code and Grok Build mar
 });
 
 // Intent: when comparing a personal hook in Claude Code's settings against an old plugin copy, Claude Code must use its
-// own Windows home-path reading (Git Bash or PowerShell) rather than hookHome.everywhere, agreeing with packdeck dedupe --check.
+// own Windows home-path reading (Git Bash or PowerShell) rather than the shared reading, agreeing with packdeck dedupe --check.
 test("bounded check: on Windows, a changed pack's old plugin copy matches Claude Code settings hooks through Claude Code's own home-path reading only (64 combinations)", (t) => {
   const old = "process.exit(0);\n", edited = "process.exit(1);\n";
   const root = scratchFolder(t, "packdeck-changed-win-home-");
@@ -2573,7 +2768,14 @@ test("packdeck dedupe --verify-grok pairs a plugin's hooks with a settings hook 
       ],
       plugins: [{ name: "pd-work", enabled: true, path: plugin }],
     }));
-    assert.deepEqual(verifyGrokInspect(homes, { grokBin: grok }).duplicateHooks.map(({ matcher, sources }) => [matcher, sources]), [["Bash", [`user:${homes.claude}`, "plugin:pd-work"]], ["Grep", ["plugin:pd-work", `file:${mine}`]]], program);
+    const pairs = () => verifyGrokInspect(homes, { grokBin: grok }).duplicateHooks.map(({ matcher, sources }) => [matcher, sources]);
+    const grep = ["Grep", ["plugin:pd-work", `file:${mine}`]];
+    assert.deepEqual(pairs(), [["Bash", [`user:${homes.claude}`, "plugin:pd-work"]], grep], program);
+    if (program.startsWith("~/")) {
+      // A directory in Grok's report must inherit the same settings as a filename, but not affect Grok's own hooks.
+      write(path.join(homes.claude, "settings.local.json"), JSON.stringify({ env: { HOME: path.join(home, "elsewhere") } }));
+      assert.deepEqual(pairs(), [grep]);
+    }
   }
 });
 

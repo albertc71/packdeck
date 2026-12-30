@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
+import { keepsHome, unknownHome } from "./hook-home.ts";
 import type { HookFailureAction } from "./types.ts";
 
 export function upsertTable(text: string, header: string, assignments: Record<string, string> | null): string {
@@ -898,6 +899,7 @@ export interface ParsedTomlHook {
   matcher: string;
   type: string;
   command?: string;
+  [unknownHome]?: true;
   args?: string[];
   url?: string;
   timeout?: number;
@@ -1339,13 +1341,19 @@ export function tomlMcpServerDefinition(text: string, serverName: string): TomlM
 // Parses TOML hooks and their group structure in one pass for Grok Build styles
 // ([[hooks.<Event>]] with inline hooks=[{...}] or nested [[hooks.<Event>.hooks]], [hooks] table event arrays,
 // and top-level dotted hooks.<Event> = [...]) and Kimi Code style ([[hooks]]).
-export function parseTomlHookLayout(text: string): TomlHookLayout {
+export function parseTomlHookLayout(text: string, userHome?: string): TomlHookLayout {
   const results: ParsedTomlHook[] = [];
   const groups: TomlHookGroup[] = [];
   const eventArrays: Array<{ event: string; arrStart: number; arrEnd: number }> = [];
   if (!text.trim()) return { hooks: results, groups, eventArrays };
   const blocks = [...tableBlocks(text)];
   const eventGroupCounts = new Map<string, number>();
+  const envParents = new Map<string, ParsedTomlHook>();
+  // Dotted fields inform comparison only. They must not add variables or HTTP headers to Test Hook.
+  const addInline = (raw: string, hook: ParsedTomlHook) => {
+    if (userHome && !keepsHome(parseTomlInlineTableObject(raw) ?? {}, userHome)) hook[unknownHome] = true;
+    results.push(hook);
+  };
   let kimiIndex = 0;
 
   type EventGroupBlock = {
@@ -1443,7 +1451,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         const headers = isStringRecord(rec.headers) ? rec.headers : isStringRecord(rec.http_headers) ? rec.http_headers : undefined;
         const itemStart = hooksArrStart + iSpan.start;
         const itemEnd = hooksArrStart + iSpan.end;
-        results.push({
+        addInline(itemRaw, {
           style: "grok-table-array",
           event,
           matcher,
@@ -1508,6 +1516,24 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
     const segs = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
     const body = text.slice(block.headerEnd, block.end);
     const fields = readBlockFields(body);
+    // A child table belongs to the most recent element of its array, even across other tables. Still let the
+    // layout reader below attach adjacent fields and preserve the next handler's matcher and switch name.
+    if (userHome && !isArray && segs[0] === "hooks" && segs.at(-1) === "env") {
+      const parent = envParents.get(JSON.stringify(segs.slice(0, -1)));
+      if (parent && !keepsHome({ env: parseTomlTableEntries(body) }, userHome)) parent[unknownHome] = true;
+    }
+    const table = userHome && isArray && segs[0] === "hooks" ? JSON.stringify(segs) : undefined;
+    if (table) {
+      envParents.delete(table);
+      if (segs.length === 2) envParents.delete(JSON.stringify([...segs, "hooks"]));
+    }
+    const addHandler = (hook: ParsedTomlHook) => {
+      if (table) {
+        if (!keepsHome(parseTomlTableEntries(body), userHome)) hook[unknownHome] = true;
+        envParents.set(table, hook);
+      }
+      results.push(hook);
+    };
     const contentEnd = blockContentEnd(text, block.headerEnd, block.end);
 
     // [hooks] table with <Event> = [{ matcher = ..., hooks = [...] }]
@@ -1575,7 +1601,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
         canSpliceBlock: true,
         splice: { kind: "block", start: block.start, end: contentEnd },
       };
-      results.push(parsedKimi);
+      addHandler(parsedKimi);
       lastKimiHook = parsedKimi;
       lastHookRawEnd = block.end;
       kimiIndex += 1;
@@ -1690,7 +1716,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
                 }
               : {}),
           };
-          results.push(parsedInline);
+          addInline(itemRaw, parsedInline);
           currentEventBlock.groupResults.push(parsedInline);
           lastHookRawEnd = block.end;
         }
@@ -1730,7 +1756,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
           canSpliceBlock: true,
           splice: { kind: "block", start: block.start, end: contentEnd },
         };
-        results.push(parsedDirect);
+        addHandler(parsedDirect);
         currentEventBlock.groupResults.push(parsedDirect);
         lastHookRawEnd = block.end;
       }
@@ -1826,7 +1852,7 @@ export function parseTomlHookLayout(text: string): TomlHookLayout {
             }
           : {}),
       };
-      results.push(parsedHook);
+      addHandler(parsedHook);
       lastHookRawEnd = block.end;
       if (ownerBlock) ownerBlock.groupResults.push(parsedHook);
       continue;

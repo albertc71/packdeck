@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isRecord, parseJsonOrJsonc, safeReadText } from "./hook-settings.ts";
 import type { Homes } from "./types.ts";
 
 // How one shell reads its home folder in a command. written gives one word with the home folder it names written out, or
@@ -13,21 +14,34 @@ export interface HomeReader {
   written: (words: readonly string[], at: number) => string | null;
 }
 
-// everywhere holds in every agent that loads the hook, and claude in Claude Code alone, for a hook with that shell setting.
-export interface HookHome {
-  everywhere: HomeReader | null;
-  claude: (shell: unknown) => HomeReader | null;
-}
+// An unknown expansion is not a literal word: even a script with identical bytes may get different arguments.
+export type HomeReading = HomeReader | "unknown" | null;
+// This comparison flag survives a record spread but stays out of saved snapshots and CLI JSON.
+export const unknownHome = Symbol("unknownHome");
+type HomeCommand = { command?: string; words?: readonly string[]; sourceFile: string; shell?: unknown; env?: unknown; [unknownHome]?: true; explicitArgv?: boolean; prompt?: boolean };
+export type HookHome = (hook: HomeCommand) => { everywhere: HomeReading; claude: HomeReading };
 
 const quoted = (text: string) => `'${text.replaceAll("'", `'"'"'`)}'`;
+
+const variable = /\$HOME(?![A-Za-z0-9_])|\$\{HOME\}/g;
+const wordPart = /"([^"]*)"|'([^']*)'|[^"']+/g;
+
+// Changing HOME cannot change a literal argument, even when the word resembles a home path.
+function usesHome(word: string): boolean {
+  if (word.startsWith("~/") || word === "~") return true;
+  for (const [part, , single] of word.matchAll(wordPart)) {
+    if (single === undefined && part.search(variable) !== -1) return true;
+  }
+  return false;
+}
 
 // "~/a" and '$HOME/a' name no home folder. A home holding a space or a glob character makes an unquoted $HOME more than
 // one word, or another path, so it is left as written.
 function inPosixShell(home: string): HomeReader {
-  const named = (text: string, folder: string) => text.replace(/\$HOME(?![A-Za-z0-9_])|\$\{HOME\}/g, () => folder);
+  const named = (text: string, folder: string) => text.replace(variable, () => folder);
   const bare = (text: string) => (/[ \t\n*?[]/.test(home) ? text : named(text, quoted(home)));
   return { posix: true, written: (words, at) =>
-    words[at].replace(/"([^"]*)"|'([^']*)'|[^"']+/g, (part, dq: string | undefined, sq: string | undefined, start: number) =>
+    words[at].replace(wordPart, (part, dq: string | undefined, sq: string | undefined, start: number) =>
       dq !== undefined ? named(part, `"${quoted(home)}"`) : sq !== undefined ? part : start === 0 && (part.startsWith("~/") || words[at] === "~") ? quoted(home) + bare(part.slice(1)) : bare(part)) };
 }
 
@@ -108,9 +122,70 @@ export function shellHome(): string | null {
   return path.isAbsolute(home) ? home : null;
 }
 
-// How sh reads the home folder on macOS and Linux, and null on Windows, where the agents use different shells.
-export function readShHome(homes: Homes): HomeReader | null {
-  return process.platform === "win32" || homes.windowsEnv || !homes.userHome ? null : inPosixShell(homes.userHome);
+// The readers here remove quotes and no backslash, so a hook is compared with its backslashes respelled as sh reads them,
+// each in single quotes: the character after one that sh removes, or the backslash itself where double quotes keep it. In
+// PowerShell, or a shell that is not known, only the '\'' a generated plugin holds for an apostrophe is respelled, since
+// any other backslash can separate folders there. A quote that is never closed runs to the end, and is left as written.
+export function plainlyQuoted(command: string, posix: boolean): string {
+  return command.replace(/\\([^])|"((?:[^"\\]|\\[^])*)(?:(")|\\?$)|'[^']*(?:'(?:\\''[^']*')*)?/g, (part, escaped: string | undefined, inside: string, closed: string | undefined) => {
+    if (part.startsWith("'")) return part.replaceAll("'\\''", `'"'"'`);
+    if (!posix) return part;
+    if (escaped !== undefined) return escaped === "\n" ? "" : escaped === "'" ? `"'"` : `'${escaped}'`;
+    return closed ? `"${inside.replace(/\\(["\\$`\n])?/g, (_, char = "\\") => (char === "\n" ? "" : `"'${char}'"`))}"` : part;
+  });
+}
+
+const commentOrWord = /#[^\n]*|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\n;&|()<>'"\\])+/g;
+
+// What sh reads of a command: all but its comments, or null when a quote is left open, since sh then refuses the command.
+// quotedShellWords knows neither: it takes a comment for words and drops an open quote.
+export function withoutComments(command: string): string | null {
+  return /['"]/.test(command.replace(commentOrWord, "")) ? null : command.replace(commentOrWord, (part) => (part.startsWith("#") ? "" : part));
+}
+
+export function keepsHome({ shell, env }: { shell?: unknown; env?: unknown }, home: string | undefined): boolean {
+  return (shell === undefined || shell === "bash") && (env === undefined || (isRecord(env) && (env.HOME === undefined || env.HOME === home)));
+}
+
+// A Claude Code hook can inherit HOME from either user settings file. Check both once per scan, only for a
+// shell command that could use it. A missing file sets nothing; an unreadable one cannot establish a match.
+export function readShHome(homes: Homes): (hook: HomeCommand) => HomeReading {
+  const sh = process.platform !== "win32" && !homes.windowsEnv && homes.userHome ? inPosixShell(homes.userHome) : null;
+  const files = ["settings.json", "settings.local.json"].map((name) => path.join(homes.claude, name));
+  const settingsKeepHome = (file: string) => {
+    const text = safeReadText(file);
+    if (text === null) {
+      try {
+        return fs.lstatSync(file, { throwIfNoEntry: false }) === undefined;
+      } catch {
+        return false;
+      }
+    }
+    const settings = parseJsonOrJsonc(text.trim() || "{}")?.value;
+    return isRecord(settings) && keepsHome({ env: settings.env }, homes.userHome);
+  };
+  let claudeKeepsHome: boolean | undefined;
+  return ({ command = "", words, sourceFile, shell, env, [unknownHome]: uncertain, explicitArgv, prompt }) => {
+    if (!sh || explicitArgv || prompt) return null;
+    if (words) {
+      if (!words.some((word) => usesHome(plainlyQuoted(word, true)))) return null;
+    } else {
+      const possibleHome = /[~$]/.test(command);
+      if (!possibleHome && !command.includes("#")) return null;
+      const raw = withoutComments(command);
+      const text = raw === null ? null : plainlyQuoted(raw, true);
+      // Blank lines and comments around one command are harmless. A newline between words starts another command.
+      if (text === null || text.replace(commentOrWord, "w").trim().includes("\n")) return possibleHome ? "unknown" : null;
+      if (!text.match(commentOrWord)?.some(usesHome)) {
+        // A trailing comment must disappear from the full path just as it does from the ~/ spelling.
+        return raw !== command && !uncertain && (shell === undefined || shell === "bash") ? sh : null;
+      }
+    }
+    if (uncertain || !keepsHome({ shell, env }, homes.userHome)) return "unknown";
+    // Grok inspect can name the Claude directory rather than the file it read.
+    if ((sourceFile === homes.claude || files.includes(sourceFile)) && !(claudeKeepsHome ??= files.every(settingsKeepHome))) return "unknown";
+    return sh;
+  };
 }
 
 // How the shell that runs an agent's own hook reads its home folder. On Windows the agents use different shells, so
@@ -119,15 +194,18 @@ export function readShHome(homes: Homes): HomeReader | null {
 // whether Git Bash is there.
 export function readHookHome(homes: Homes, isFile = isPlainFile): HookHome {
   if (process.platform !== "win32" && !homes.windowsEnv) {
-    const everywhere = readShHome(homes);
-    return { everywhere, claude: () => everywhere };
+    const read = readShHome(homes);
+    return (hook) => {
+      const everywhere = read(hook);
+      return { everywhere, claude: everywhere };
+    };
   }
   const env = claudeEnv(homes);
   const home = env && windowsHome(env);
-  if (!home) return { everywhere: null, claude: () => null };
+  if (!home) return () => ({ everywhere: null, claude: null });
   const powershell = inPowerShell(home), { posix, written } = inPosixShell(home.replaceAll("\\", "/"));
   // Git Bash turns /c/Users/lee into a path Windows programs open, and Packdeck does not count on it for a path that also
   // holds a backslash.
   const gitBash = startsInGitBash(env, isFile) ? { posix, bash: true, written: (words: readonly string[], at: number) => (words[at].includes("\\") ? null : written(words, at)) } : null;
-  return { everywhere: null, claude: (shell) => (shell === "powershell" ? powershell : shell === undefined || shell === "bash" ? gitBash : null) };
+  return ({ shell }) => ({ everywhere: null, claude: shell === "powershell" ? powershell : shell === undefined || shell === "bash" ? gitBash : null });
 }
