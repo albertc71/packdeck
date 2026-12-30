@@ -439,6 +439,10 @@ function inferToolFromMatcher(
       : runtimeTool;
     return { toolName, argsTool: runtimeTool };
   }
+  // Codex takes Edit and Write as matchers for file edits, and still calls the tool apply_patch in the hook's input.
+  if (dialect === "codex" && (firstToken === "Edit" || firstToken === "Write")) {
+    return { toolName: "apply_patch", argsTool: "apply_patch" };
+  }
   const toolName = firstToken ?? "Bash";
   return { toolName, argsTool: toolName };
 }
@@ -483,6 +487,22 @@ function toolInputFor(toolName: string, cwd: string, dialect: HookDialect): Reco
   return { command: "echo hello" };
 }
 
+// A Codex hook gets the text the model sees, or for an MCP tool the MCP call's result.
+function codexToolResponse(toolName: string): unknown {
+  return toolName.startsWith("mcp__") ? { content: [{ type: "text", text: "hello\n" }] } : "hello\n";
+}
+
+// The model, turn and permission fields https://learn.chatgpt.com/docs/hooks gives each Codex event. The page lists model
+// among the common fields, but its SessionEnd example has none and Codex's released schema for SessionEnd refuses it.
+// Codex adds agent_id and agent_type to other events only from a subagent's thread; this sample stands for the main one.
+function codexTurnFields(event: string): Record<string, unknown> {
+  if (event === "SessionEnd" || !CODEX_EVENTS.has(event)) return {};
+  const model = { model: "gpt-6.1-terra" };
+  const mode = { permission_mode: "default" };
+  if (event === "SessionStart") return { ...model, ...mode };
+  const turn = { ...model, turn_id: "packdeck-test-turn" };
+  return ["PreModelRequest", "PostModelRequest", "PreCompact", "PostCompact"].includes(event) ? turn : { ...turn, ...mode };
+}
 export function buildHookStdinPreset(
   dialect: HookDialect,
   event: string,
@@ -828,21 +848,18 @@ export function buildHookStdinPreset(
     ...(dialect === "claude" ? { permission_mode: "default" } : {}),
     ...(dialect === "grok" ? { workspace_root: cwd } : {}),
     hook_event_name: canonicalEvent,
+    ...(dialect === "codex" ? codexTurnFields(canonicalEvent) : {}),
   };
   const labelPrefix = dialect === "grok" ? agentName("grok") : dialect === "codex" ? "Codex" : "Claude Code";
 
   if (dialect === "codex") {
-    // The fields https://learn.chatgpt.com/docs/hooks lists for these events. It gives permission_mode to Interrupt but
-    // not to model requests. Codex adds agent_id and agent_type to a model request only from a subagent's thread, and
-    // this sample stands for the main thread. The page leaves token_usage's members to Codex's generated schemas.
-    const turn = { ...common, model: "gpt-6.1-terra", turn_id: "packdeck-test-turn" };
     if (canonicalEvent === "PreModelRequest") {
       return {
         dialect,
         event: canonicalEvent,
         label: `${labelPrefix} PreModelRequest`,
         description: `Before ${labelPrefix} sends a model request, including each retry`,
-        payload: turn,
+        payload: common,
       };
     }
     if (canonicalEvent === "PostModelRequest") {
@@ -852,9 +869,10 @@ export function buildHookStdinPreset(
         label: `${labelPrefix} PostModelRequest`,
         description: `After a ${labelPrefix} model request completes, fails or is cancelled`,
         payload: {
-          ...turn,
+          ...common,
           status: "completed",
           error: null,
+          // The page leaves the counts to Codex's generated schemas.
           token_usage: {
             input_tokens: 24763,
             cached_input_tokens: 24448,
@@ -872,7 +890,7 @@ export function buildHookStdinPreset(
         event: canonicalEvent,
         label: `${labelPrefix} Interrupt`,
         description: `When a running ${labelPrefix} turn is interrupted`,
-        payload: { ...turn, permission_mode: "default" },
+        payload: common,
       };
     }
   }
@@ -888,7 +906,7 @@ export function buildHookStdinPreset(
         tool_name: toolName,
         tool_use_id: "toolu_packdeck_01",
         tool_input: toolInput,
-        tool_response: { stdout: "hello\n", stderr: "", exit_code: 0 },
+        tool_response: dialect === "codex" ? codexToolResponse(toolName) : { stdout: "hello\n", stderr: "", exit_code: 0 },
       },
     };
   }
@@ -941,7 +959,7 @@ export function buildHookStdinPreset(
       event: canonicalEvent,
       label: `${labelPrefix} Stop`,
       description: `When ${labelPrefix} finishes responding`,
-      payload: { ...common, stop_hook_active: false },
+      payload: { ...common, stop_hook_active: false, ...(dialect === "codex" ? { last_assistant_message: "The files are summarized." } : {}) },
     };
   }
   if (canonicalEvent === "SubagentStart") {
@@ -950,7 +968,7 @@ export function buildHookStdinPreset(
       event: canonicalEvent,
       label: `${labelPrefix} SubagentStart`,
       description: `When ${labelPrefix} launches a subagent`,
-      payload: { ...common, agent_id: "agent-test-01", agent_type: "general-purpose" },
+      payload: { ...common, agent_id: "agent-test-01", agent_type: dialect === "codex" ? "worker" : "general-purpose" },
     };
   }
   if (canonicalEvent === "SubagentStop") {
@@ -959,7 +977,16 @@ export function buildHookStdinPreset(
       event: canonicalEvent,
       label: `${labelPrefix} SubagentStop`,
       description: `When a ${labelPrefix} subagent finishes`,
-      payload: { ...common, agent_id: "agent-test-01", stop_hook_active: false },
+      payload: dialect === "codex"
+        ? {
+            ...common,
+            agent_id: "agent-test-01",
+            agent_type: "worker",
+            agent_transcript_path: path.join(cwd, ".codex-subagent-transcript.jsonl"),
+            stop_hook_active: false,
+            last_assistant_message: "The files are summarized.",
+          }
+        : { ...common, agent_id: "agent-test-01", stop_hook_active: false },
     };
   }
   if (canonicalEvent === "PermissionRequest") {
@@ -968,7 +995,12 @@ export function buildHookStdinPreset(
       event: canonicalEvent,
       label: `${labelPrefix} PermissionRequest`,
       description: `When ${labelPrefix} requests tool permission`,
-      payload: { ...common, tool_name: toolName, tool_input: toolInput },
+      payload: {
+        ...common,
+        tool_name: toolName,
+        // Codex gives its reason for asking with shell commands only.
+        tool_input: dialect === "codex" && toolName === "Bash" ? { ...toolInput, description: "Print a greeting" } : toolInput,
+      },
     };
   }
   if (canonicalEvent === "PreCompact" || canonicalEvent === "PostCompact") {
@@ -977,7 +1009,7 @@ export function buildHookStdinPreset(
       event: canonicalEvent,
       label: `${labelPrefix} ${canonicalEvent}`,
       description: `Around context compaction in ${labelPrefix}`,
-      payload: { ...common, trigger: "manual", custom_instructions: "" },
+      payload: { ...common, trigger: "manual", ...(dialect === "codex" ? {} : { custom_instructions: "" }) },
     };
   }
   if (canonicalEvent === "Notification") {
