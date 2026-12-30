@@ -28,7 +28,7 @@ import { atomicRemoveSettings, atomicWrite, atomicWriteSettings } from "./transa
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, findTables, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
-import { outermostClosed } from "./closed-folders.ts";
+import { closedBy, outermostClosed } from "./closed-folders.ts";
 import { withRestoreDetail, type RestoreLeftoverDetail, type RestoreLeftoverEntry, type RestoreLeftoverObserved, type RestoreRun } from "./restore-plan.ts";
 import { resolveLinks } from "./resolve-links.ts";
 
@@ -377,6 +377,7 @@ export function apply(
   let notices: string[];
   // A foreign copy protects its settings; once found foreign, it stays protected throughout this switch.
   const foreignNotices: string[] = [];
+  const deniedPaths = new Set<string>();
   // Grok Build plugin folders this switch changed, put back when it fails, and what it left alone.
   const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [], only, held: held.get("grok") };
   const foreign = new Set<string>();
@@ -387,7 +388,10 @@ export function apply(
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
     if (refusal) {
       foreign.add(slug);
-      foreignNotices.push(refusal.notice);
+      if (!refusal.denied || !deniedPaths.has(path.resolve(refusal.denied.path))) {
+        if (refusal.denied) deniedPaths.add(path.resolve(refusal.denied.path));
+        foreignNotices.push(refusal.notice);
+      }
     }
     return refusal === null;
   };
@@ -528,8 +532,8 @@ export function apply(
     `${agent} still has ${new Intl.ListFormat("en").format([...names].sort())} from its own plugin ${pluginId}: Packdeck switches an installed plugin only as a whole`);
   const report: ApplyReport = { clashes: clashes(home, profiles, switches, packs), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices, ...still, ...kept], commands: [] };
   const audit = (final = false) => report.effects.push(...(final
-    ? stillActive(home, withPresentAgents(rawOptions.homes), loadApprovals(home), undefined, loadProfiles(home))
-    : reads.check(() => stillActive(home, options.homes, approvals, inventory, profiles))));
+    ? stillActive(home, withPresentAgents(rawOptions.homes), loadApprovals(home), undefined, loadProfiles(home), false, [], [], undefined, deniedPaths)
+    : reads.check(() => stillActive(home, options.homes, approvals, inventory, profiles, false, [], [], undefined, deniedPaths))));
   const { runner } = options;
   if (options.registerWithCli && runner) {
     const journal = path.join(home, "state.json");
@@ -564,7 +568,7 @@ export function apply(
       for (const spec of [...writtenFor].reverse()) {
         if (spec.profile === "codex-marketplace") {
           if (!codexReady()) continue;
-          report.commands.push(...registerCodex(home, codexPlace, state, runner, ready, singleSkillSwitch, notices, options.allowRoots, marketplace, save));
+          report.commands.push(...registerCodex(home, codexPlace, state, runner, ready, singleSkillSwitch, notices, options.allowRoots, marketplace, save, deniedPaths));
         }
         if (spec.profile === "claude-marketplace") {
           if (!claudeReady()) continue;
@@ -596,7 +600,7 @@ export function apply(
 // not finish - a generated plugin it stopped in, or the whole generated plugins folder when it stopped before it had
 // looked at every plugin there - so nothing in it is said to be left as it was, and each is named whether or not the
 // audit finds anything in it.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], restoring = false, unverified: string[] = [], unfinished: string[] = [], run?: RestoreRun): string[] {
+export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], restoring = false, unverified: string[] = [], unfinished: string[] = [], run?: RestoreRun, coveredClosed?: ReadonlySet<string>): string[] {
   const unfinishedLines = unfinished.map((folder) => {
     const line = `Packdeck did not finish rewriting or checking ${folder}; parts of it may have been changed and it may still hold hooks or tool servers`;
     run?.leftover({ kind: "unfinished", folder }, line);
@@ -604,8 +608,11 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
   });
   try {
     const items = activeCopies(home, homes, approvals, inventory, profiles, undefined, run);
-    if (!restoring) return items.map(activeLine);
-    return [...restoreLines(items, unverified, unfinished, run), ...unfinishedLines];
+    if (!restoring) {
+      const visible = coveredClosed?.size ? items.filter((item) => !(item.unopened && coveredClosed.has(path.resolve(item.where)))) : items;
+      return visible.map(activeLine);
+    }
+    return [...restoreLines(items, unverified, unfinished, run, coveredClosed), ...unfinishedLines];
   } catch (error) {
     // The audit failed, so no previously recorded cache or copy folder may be marked safe to remove.
     run?.markAuditFailed();
@@ -623,7 +630,7 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
 }
 
 // What Restore says about audited copies and the generated plugins it left or did not finish.
-export function restoreLines(items: ReturnType<typeof activeCopies>, unverified: string[], unfinished: string[], run?: RestoreRun): string[] {
+export function restoreLines(items: ReturnType<typeof activeCopies>, unverified: string[], unfinished: string[], run?: RestoreRun, coveredClosed?: ReadonlySet<string>): string[] {
   const refused = unverified.length ? indexFolderSpellings(unverified) : undefined;
   const partial = unfinished.length ? indexFolderSpellings(unfinished) : undefined;
   const placeIn = (item: { where: string; copy?: string }, compare: typeof refused): "in" | "maybe" | "out" => {
@@ -656,7 +663,9 @@ export function restoreLines(items: ReturnType<typeof activeCopies>, unverified:
   // even a folder unrelated to any profile may contain hooks or servers of the person's own.
   const protectedCopies = new Set(items.filter((item) => item.antigravity || (item.reader && !item.claude)
     || (item.claude && (!item.copy || !isClaudeProfileVersion(item.copy)))).map(groupOf));
-  const lines = items.map((item) => {
+  const lines = items
+    .filter((item) => !(item.unopened && coveredClosed?.has(path.resolve(item.where))))
+    .map((item) => {
     const folder = groupOf(item);
     const emit = (kind: RestoreLeftoverEntry["kind"], line: string, observed?: RestoreLeftoverObserved) => {
       run?.leftover({ kind, folder, ...(observed ? { observed } : {}) }, line);
@@ -1005,6 +1014,15 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     return kept;
   };
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
+  // Permission-only Antigravity refusals are emitted once per closed path across profiles, settings and the final audit.
+  const deniedPaths = new Set<string>();
+  const noteDenied = (refusal: AntigravityRefusal): boolean => {
+    if (!refusal.denied) return true;
+    const key = path.resolve(refusal.denied.path);
+    if (deniedPaths.has(key)) return false;
+    deniedPaths.add(key);
+    return true;
+  };
   // Check each retained copy under the Antigravity home's place as Restore starts.
   const gemini = placeKey(options.homes.gemini);
   for (const profile of blockedByPlainFile(options.homes.gemini, options.homes.userHome ?? "") || isLeftOut(options.homes.gemini) ? [] : (profiles ?? loadProfiles(home))) {
@@ -1078,7 +1096,19 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     const stamped = copy === null ? null : copyStamp(copy);
     let problem = copy === null ? null : sourceProblem();
     const refusal = foreignAntigravityCopy(options.homes.gemini, gemini, state, slug);
-    if (refusal) leftCopy(refusal.notice);
+    if (refusal) {
+      if (refusal.denied) {
+        if (noteDenied(refusal)) {
+          notices.push(refusal.notice);
+          run?.note("kept", `Antigravity's copy of ${slug}`, path.join(options.homes.gemini, "config", "plugins", slug), "it may still run hooks or tool servers");
+          run?.leftover({ kind: "unverified", folder: closedPlace(refusal.denied, refusal.copy) }, refusal.notice);
+        } else {
+          run?.note("kept", `Antigravity's copy of ${slug}`, path.join(options.homes.gemini, "config", "plugins", slug), "it may still run hooks or tool servers");
+        }
+      } else {
+        leftCopy(refusal.notice);
+      }
+    }
     if (copy === null || refusal) continue;
     // A copy that has gone since it was read has nothing left to report.
     if (!fs.existsSync(copy) && missingPlainly(copy, path.join(gemini, "plugins"))) continue;
@@ -1266,8 +1296,15 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
             const refusal = foreignAntigravityCopy(antigravityHome, antigravityHome, state, plugin);
             if (refusal) {
               run?.note("kept", `Antigravity plugin ${plugin}`, journal.path, refusal.notice);
-              notices.push(refusal.notice);
-              run?.leftover({ kind: "antigravity-copy", folder: refusal.copy }, refusal.notice);
+              if (refusal.denied) {
+                if (noteDenied(refusal)) {
+                  notices.push(refusal.notice);
+                  run?.leftover({ kind: "unverified", folder: closedPlace(refusal.denied, refusal.copy) }, refusal.notice);
+                }
+              } else {
+                notices.push(refusal.notice);
+                run?.leftover({ kind: "antigravity-copy", folder: refusal.copy }, refusal.notice);
+              }
               if (refusal.status === "unchecked") {
                 // Only reinstating a previous value replaces the whole object. Guard that retry against intervening edits.
                 left.unshift(entry.before === "absent" ? entry : { ...entry, restoreIfUnchanged: true });
@@ -1372,7 +1409,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   if (run?.dry) return notices;
   saveState(home, state);
   // A copy named above also appears among the still active ones; each line is said once.
-  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished, run)])];
+  return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished, run, deniedPaths)])];
 }
 
 const LAST_ENDINGS = /(?:\r?\n)*$/;
@@ -1519,7 +1556,17 @@ function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: str
       return [line];
     }
     const copies = path.join(claude, "plugins", "cache", "packdeck");
-    if (listed.size > 0 || !isFolder(copies) || fs.readdirSync(copies).length === 0) return [];
+    if (listed.size > 0) return [];
+    let cached: string[];
+    try {
+      if (!isFolder(copies)) return [];
+      cached = fs.readdirSync(copies);
+    } catch (error) {
+      // installed_plugins.json was read; a closed cache folder is named once by stillActive without blaming it.
+      if (isPermissionError(error)) return [];
+      throw error;
+    }
+    if (cached.length === 0) return [];
     const line = `Claude Code clears old plugin copies only while it has a plugin installed, and it has none, so Packdeck's copies stay in ${copies}; you can delete that folder`;
     run?.leftover({ kind: "claude-cache", folder: copies, advice: line }, line);
     return [line];
@@ -4691,7 +4738,6 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       marking = outer;
     }
   };
-  const isPermissionError = (error: unknown): boolean => ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException)?.code ?? "");
   const unopened = new Map<string, (typeof found)[number]>();
   const nameUnopened = (closed: ClosedFolder, copy?: string, agent: { antigravity?: true; claude?: true } = marking ? { [marking]: true as const } : {}) => {
     const existing = unopened.get(closed.path);
@@ -4704,22 +4750,19 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     unopened.set(closed.path, row);
     found.push(row);
   };
-  const routeClosed = (folder: string, within: string): ClosedFolder | undefined => {
-    let error: unknown;
-    if (routeLeaf(folder, within, undefined, (err) => { error = err; }) !== null) return undefined;
-    if (!isPermissionError(error)) return undefined;
-    return outermostClosed(folder) ?? { path: folder, error: error as NodeJS.ErrnoException };
+  const reportDenied = (folder: string, error: unknown, forSlug = false): boolean => {
+    const closed = deniedFolder(folder, error);
+    if (closed === undefined) return false;
+    nameUnopened(closed, forSlug && insideRoot(closed.path, [folder]) ? folder : undefined);
+    return true;
   };
   // A folder of copies reached through a link from its agent's home is not followed, as no copy in it is, and one
   // missing counts as holding none only when the folders on the way to it were seen plainly.
   const linked = (folder: string, within: string, forSlug = false) => {
     if (missingPlainly(folder, within)) return false;
-    const closed = routeClosed(folder, within);
-    if (closed !== undefined) {
-      nameUnopened(closed, forSlug && insideRoot(closed.path, [folder]) ? folder : undefined);
-      return true;
-    }
-    if (!reachedThroughLink(folder, within)) return false;
+    let error: unknown;
+    if (routeLeaf(folder, within, undefined, (err) => { error = err; }) !== null) return false;
+    if (reportDenied(folder, error, forSlug)) return true;
     found.push({ id: fs.existsSync(folder) ? "copies Packdeck does not follow, since they are reached through a link" : "copies Packdeck cannot check, since a folder on the way to them is a link or cannot be read", where: folder, unverified: true });
     return true;
   };
@@ -4784,13 +4827,10 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       }
       return entries.filter((entry) => entry.isDirectory()).map((entry) => path.join(folder, entry.name));
     } catch (error) {
-      if (isPermissionError(error)) {
-        const closed = outermostClosed(folder) ?? { path: folder, error: error as NodeJS.ErrnoException };
-        nameUnopened(closed, forSlug && insideRoot(closed.path, [folder]) ? folder : undefined);
-        return undefined;
-      }
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
+      if (!reportDenied(folder, error, forSlug)) {
+        found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
+      }
       return undefined;
     }
   };
@@ -4800,10 +4840,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       fs.lstatSync(folder);
       return true;
     } catch (error) {
-      if (isPermissionError(error)) {
-        const closed = outermostClosed(folder) ?? { path: folder, error: error as NodeJS.ErrnoException };
-        nameUnopened(closed, forSlug && insideRoot(closed.path, [folder]) ? folder : undefined);
-      } else if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      if (!reportDenied(folder, error, forSlug) && (error as NodeJS.ErrnoException).code !== "ENOENT") {
         found.push({ id: "copies Packdeck cannot list", where: folder, unverified: true });
       }
       return false;
@@ -4968,12 +5005,17 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       const source = folderSource(folder);
       const copy = readPayload(source);
       const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
+      const closedParts = new Map<string, ClosedFolder | undefined>();
+      const closedFor = (file: string): ClosedFolder | undefined => {
+        if (!closedParts.has(file)) closedParts.set(file, closedPart(folder, file));
+        return closedParts.get(file);
+      };
       const unread = (row: { id: string; where: string }, file: string) => {
-        const closed = closedPart(folder, file);
+        const closed = closedFor(file);
         if (closed === undefined) found.push({ ...row, copy: folder, reader, unverified: true, ...agent });
         else nameUnopened(closed, insideRoot(closed.path, [folder]) ? folder : closed.path, agent);
       };
-      for (const { what, file, observed } of unexpectedPayload(copy, isGrok ? expected.grok : claude ? expectedClaude : expected.plugin, moved, { layouts: isGrok ? "grok" : "plugin", whole: isGrok ? whole.grok : whole.plugin, idle: claude === true || profile?.on !== true })) {
+      for (const { what, file, observed } of unexpectedPayload(copy, isGrok ? expected.grok : claude ? expectedClaude : expected.plugin, moved, { layouts: isGrok ? "grok" : "plugin", whole: isGrok ? whole.grok : whole.plugin, idle: claude === true || profile?.on !== true, closed: (file) => closedFor(file) !== undefined })) {
         const row = { id: what, where: path.join(folder, file) };
         if (unreadable.has(`${what}\0${file}`)) unread(row, file);
         else found.push({ ...row, copy: folder, reader, ...agent, ...(observed ? { observed } : {}) });
@@ -5041,10 +5083,11 @@ export function confirmUndoAntigravitySettings(home: string, file: string, text:
 }
 
 // Undo neither switches a foreign copy nor turns on a cached copy that the consent audit cannot clear.
-export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex" | "antigravity", file: string, text: string): { text: string; held: string[]; journal?: FileJournal } {
+export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex" | "antigravity", file: string, text: string): { text: string; held: string[]; journal?: FileJournal; denied?: string[] } {
   const place = path.dirname(file);
   const cache = path.join(place, ...(agent === "codex" ? ["plugins", "cache", "packdeck"] : ["plugins"]));
   const held: string[] = [];
+  const deniedPaths = new Set<string>();
   const active = undoSettingsText(file);
   let journal: FileJournal | undefined;
   if (agent === "antigravity") {
@@ -5055,7 +5098,10 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
       if (!refusal) continue;
       if (value !== undefined && jsonValue(text, [], "plugins") === undefined) text = setJsonKey(text, [], "plugins", {});
       if (value !== undefined || jsonValue(text, [], "plugins") !== undefined) text = setJsonKey(text, ["plugins"], slug, value);
-      held.push(refusal.notice);
+      if (!refusal.denied || !deniedPaths.has(path.resolve(refusal.denied.path))) {
+        if (refusal.denied) deniedPaths.add(path.resolve(refusal.denied.path));
+        held.push(refusal.notice);
+      }
       kept.add(`json:plugins/${slug}`);
     }
     // Restore must still recognise the settings Packdeck wrote but could not safely put back now.
@@ -5063,9 +5109,10 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
     const entries = book?.entries.filter(({ pointer }) => kept.has(pointer) || (kept.size > 0 && pointer === "json:plugins"));
     if (entries?.length) journal = { ...book, entries: entries.map((entry) => ({ ...entry, undoHeld: true })) };
   }
+  const denied = deniedPaths.size ? [...deniedPaths] : undefined;
   const hidesCache = (item: { where: string; unopened?: true }) => item.unopened === true && insideRoot(cache, [item.where]);
   const stale = activeCopies(home, homes, loadApprovals(home)).filter((item) => !item.kept && (insideRoot(item.copy ?? item.where, [cache]) || hidesCache(item)));
-  if (!stale.length) return { text, held, journal };
+  if (!stale.length) return { text, held, journal, denied };
   const unchecked = stale.some((item) => hidesCache(item) || path.relative(cache, item.copy ?? item.where) === "");
   const ids = new Set(stale.filter((item) => !hidesCache(item)).map((item) => path.relative(cache, item.copy ?? item.where).split(path.sep)[0]));
   for (const slug of loadProfiles(home).map((profile) => pluginSlug(profile.name))) {
@@ -5080,7 +5127,7 @@ export function safeUndoAgentSettings(home: string, homes: Homes, agent: "codex"
     }
     held.push(`${agent === "codex" ? "Codex" : "Antigravity"}: left ${slug} off because its installed copy still holds withdrawn parts or could not be checked`);
   }
-  return { text, held, journal };
+  return { text, held, journal, denied };
 }
 
 // What the writer put in a staged plugin: each file's digest and length, and every folder those files and the skills folder
@@ -5859,6 +5906,14 @@ function unopenedIn(folder: string, left: number = SOURCE_LIMITS.files): ClosedF
   }
 }
 
+const isPermissionError = (error: unknown): boolean => ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException)?.code ?? "");
+
+function deniedFolder(target: string, error: unknown): ClosedFolder | undefined {
+  if (!isPermissionError(error)) return undefined;
+  const closed = outermostClosed(target);
+  return closed && isPermissionError(closed.error) ? closed : { path: target, error: error as NodeJS.ErrnoException };
+}
+
 // The file or folder in a copy whose permissions keep one part of that copy from being read, if any do. A part that is a
 // link, is reached through one or is outside the copy is unread for that alone, and what is there may be somebody else's.
 // Only the part itself is tried, not what is in it, which would read past the limit the copy was read under.
@@ -5867,7 +5922,7 @@ function closedPart(copy: string, file: string): ClosedFolder | undefined {
   let stopped = false;
   if (routeLeaf(part, copy, undefined, () => { stopped = true; }) === null && !stopped) return undefined;
   const closed = unopenedIn(part, 0);
-  return ["EACCES", "EPERM"].includes(closed?.error.code ?? "") ? closed : undefined;
+  return closed && isPermissionError(closed.error) ? closed : undefined;
 }
 
 // The part of a folder Packdeck published for Grok Build that cannot be opened, so that a message can name it. Only the
@@ -7334,32 +7389,44 @@ function keptCodexTables(codex: string, book: FileJournal, deferred: string[], r
 // its place, and a version entry that is not a plain folder when looked at itself, are unchecked.
 const UNCHECKED = Symbol("unchecked");
 const codexCache = (home: string, slug: string) => path.join(home, "plugins", "cache", "packdeck", slug);
-function codexVersions(home: string, slug: string): string | null | typeof UNCHECKED {
+type CodexVersionsResult = { value: string | null | typeof UNCHECKED; denied?: ClosedFolder };
+function readCodexVersions(home: string, slug: string): CodexVersionsResult {
   const cache = codexCache(home, slug);
-  if (resolvedPlace(home) !== home) return UNCHECKED;
-  if (missingPlainly(cache, home)) return "";
-  if (reachedThroughLink(cache, home)) return UNCHECKED;
+  if (resolvedPlace(home) !== home) return { value: UNCHECKED };
+  if (missingPlainly(cache, home)) return { value: "" };
+  let routeError: unknown;
+  if (routeLeaf(cache, home, undefined, (error) => { routeError = error; }) === null) {
+    const denied = deniedFolder(cache, routeError);
+    return denied ? { value: UNCHECKED, denied } : { value: UNCHECKED };
+  }
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(cache, { withFileTypes: true });
-  } catch {
-    return UNCHECKED;
+  } catch (error) {
+    const denied = deniedFolder(cache, error);
+    return denied ? { value: UNCHECKED, denied } : { value: UNCHECKED };
   }
-  if (entries.some((entry) => !entry.isDirectory() && !entry.isFile())) return UNCHECKED;
+  if (entries.some((entry) => !entry.isDirectory() && !entry.isFile())) {
+    const denied = deniedFolder(cache, closedBy(cache));
+    return denied ? { value: UNCHECKED, denied } : { value: UNCHECKED };
+  }
   const versions: string[] = [];
   for (const entry of entries.filter((item) => item.isDirectory())) {
     let stat: fs.BigIntStats;
+    const child = path.join(cache, entry.name);
     try {
-      stat = fs.lstatSync(path.join(cache, entry.name), { bigint: true });
-    } catch {
-      return UNCHECKED;
+      stat = fs.lstatSync(child, { bigint: true });
+    } catch (error) {
+      const denied = deniedFolder(child, error);
+      return denied ? { value: UNCHECKED, denied } : { value: UNCHECKED };
     }
-    if (!stat.isDirectory()) return UNCHECKED;
-    if (stat.ino === 0n || stat.birthtimeNs === 0n) return null;
+    if (!stat.isDirectory()) return { value: UNCHECKED };
+    if (stat.ino === 0n || stat.birthtimeNs === 0n) return { value: null };
     versions.push(`${entry.name}/${stat.dev}/${stat.ino}/${stat.birthtimeNs}`);
   }
-  return versions.sort().join(",");
+  return { value: versions.sort().join(",") };
 }
+const codexVersions = (home: string, slug: string): string | null | typeof UNCHECKED => readCodexVersions(home, slug).value;
 
 function antigravityIdentity(stat: fs.BigIntStats): string | null {
   return stat.isDirectory() && stat.ino !== 0n && stat.birthtimeNs !== 0n ? `${stat.dev}/${stat.ino}/${stat.birthtimeNs}` : null;
@@ -7564,34 +7631,56 @@ function sameFile(a: string, b: string): boolean {
   }
 }
 
+type AntigravityRefusal = { status: "unchecked" | "foreign"; copy: string; notice: string; denied?: ClosedFolder };
+
 // A generated plugin name may also name an existing native plugin. Protect its setting unless its copy still matches
 // Packdeck's historical ownership record, and refuse a redirected home before any settings write.
-function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string) {
+function foreignAntigravityCopy(configured: string, home: string, state: StateFile, slug: string): AntigravityRefusal | null {
   // The copy is looked at from the home's place down, by the rule the audit reads copies by: a link on the way, even
   // one leading to a copy Packdeck installed, leaves it unchecked. The home itself is checked for every name, a native
   // plugin's too, so a takeover or release never switches a plugin in another home; only the ownership rule below is
   // for names a profile plugin can have.
   const copy = path.join(home, "plugins", slug);
-  const refuse = (status: "unchecked" | "foreign", reason: string) => ({
+  const refuse = (status: "unchecked" | "foreign", reason: string): AntigravityRefusal => ({
     status, copy,
     notice: `Antigravity's copy at ${copy} ${reason}, so Packdeck left it as it is; it may still run hooks or tool servers`,
+  });
+  const deny = (closed: ClosedFolder): AntigravityRefusal => ({
+    status: "unchecked",
+    copy,
+    denied: closed,
+    notice: `Packdeck could not check ${closed.path}, since it cannot open it; Antigravity's settings were left as they are, and it may still hold hooks or tool servers`,
   });
   const homeFault = antigravityHomeFault(configured, home);
   if (homeFault !== null) return refuse("unchecked", `could not be checked, since ${homeFault}`);
   if (!isPluginSlug(slug)) return null;
+  let stat: fs.BigIntStats;
   try {
-    fs.lstatSync(copy);
+    stat = fs.lstatSync(copy, { bigint: true });
   } catch (error) {
     // No copy, so nothing to leave alone, only when the plugins folder on the way was seen plainly.
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && missingPlainly(copy, path.join(home, "plugins"))) return null;
+    if (isPermissionError(error)) {
+      let routeError: unknown;
+      if (routeLeaf(copy, home, undefined, (err) => { routeError = err; }) === null && isPermissionError(routeError)) {
+        const closed = outermostClosed(path.dirname(copy));
+        if (closed && isPermissionError(closed.error)) return deny(closed);
+      }
+    }
     return refuse("unchecked", `could not be checked (${errorMessage(error)})`);
   }
   if (reachedThroughLink(copy, home)) return refuse("unchecked", "could not be checked, since a folder on the way to it is a link or could not be checked");
   const recorded = state.antigravityCopies?.[copyKey(copy)];
   if (recorded && typeof recorded === "object") {
     const now = antigravityCopy(copy);
-    if (now === null) return refuse("unchecked", "could not be read to confirm it is the one Packdeck installed");
     const { identity, hash } = recorded as { identity?: unknown; hash?: unknown };
+    if (now === null) {
+      if (antigravityIdentity(stat) === identity) {
+        const closed = unopenedIn(copy);
+        if (closed && isPermissionError(closed.error)) return deny(closed);
+      }
+      return refuse("unchecked", "could not be read to confirm it is the one Packdeck installed");
+    }
     if (now.identity === identity && now.hash === hash) return null;
   }
   return refuse("foreign", "is not the one Packdeck installed");
@@ -7675,7 +7764,11 @@ function antigravityHomeFault(configured: string, place: string): string | null 
 // file's own folder, already checked to be the place written.
 function confirmAntigravity(geminiHome: string, state: StateFile, slugs: string[]): void {
   const refusal = slugs.map((slug) => foreignAntigravityCopy(geminiHome, geminiHome, state, slug)).find((item) => item !== null);
-  if (refusal) throw new PackdeckError(`${refusal.notice}; Antigravity's settings were not written`);
+  if (refusal) {
+    throw new PackdeckError(refusal.denied
+      ? `Packdeck could not check ${refusal.denied.path}, since it cannot open it; Antigravity's settings were not written`
+      : `${refusal.notice}; Antigravity's settings were not written`);
+  }
 }
 
 function ownsAntigravityCopy(recorded: unknown, copy: string): boolean {
@@ -7697,21 +7790,23 @@ function assertCodexCopiesOwned(options: ApplyOptions, state: StateFile, place: 
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
     const id = `${slug}@packdeck`;
-    if (foreignCodexCopy(state.files[place], codex, id)) {
-      throw new PackdeckError(
-        `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`,
-      );
+    const problem = codexCopyProblem(state.files[place], codex, id);
+    if (problem) {
+      throw new PackdeckError(problem.denied
+        ? `Packdeck could not check ${problem.denied.path}, since it cannot open it, so Packdeck switches nothing with agent commands on while it stays closed; packdeck restore puts back Packdeck's other changes, or switch again once you can open it`
+        : `Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck switches nothing with agent commands on while it stays; ${codexChoices(codex, id)}`);
     }
   }
 }
 
 // A copy is there and not the one Packdeck's install left, from one reading of the cache: a copy Packdeck cannot check
-// is there and not Packdeck's.
-function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: string): boolean {
-  const copy = codexVersions(codex, id.split("@")[0]);
-  if (copy === "") return false;
+// is there and not Packdeck's. denied is set when only file permissions kept the cache from being checked.
+function codexCopyProblem(book: FileJournal | undefined, codex: string, id: string): { denied?: ClosedFolder } | null {
+  const { value: copy, denied } = readCodexVersions(codex, id.split("@")[0]);
+  if (copy === "") return null;
   const recorded = book?.codexCopies?.[id];
-  return !(book?.codexInstalls?.includes(id) && recorded && copy === recorded);
+  if (book?.codexInstalls?.includes(id) && recorded && copy === recorded) return null;
+  return denied ? { denied } : {};
 }
 
 // Restore keeps a previously verified record when it cannot inspect the cache. Undo must keep that same record
@@ -7859,12 +7954,24 @@ function registerCodex(
   roots: string[],
   marketplace: string,
   save: () => void,
+  deniedPaths?: Set<string>,
 ): ApplyReport["commands"] {
   const desired = desiredPlugins("codex", profiles, state.takeovers, singleSkillSwitch);
   const book = state.files[place] ?? (state.files[place] = { path: place, backup: null, created: false, entries: [], agent: "codex" });
   book.agent ??= "codex";
   const verified = path.dirname(place);
   const commands: ApplyReport["commands"] = [];
+  const noteCodexProblem = (slug: string, id: string, problem: { denied?: ClosedFolder }) => {
+    if (problem.denied) {
+      const key = path.resolve(problem.denied.path);
+      if (deniedPaths?.has(key)) return;
+      deniedPaths?.add(key);
+      const what = path.resolve(problem.denied.path) === path.resolve(codexCache(verified, slug)) ? id : "Codex plugins";
+      notices.push(`Packdeck could not check ${problem.denied.path}, since it cannot open it; Packdeck did not install ${what} over it, and it may still hold hooks or tool servers`);
+    } else {
+      notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
+    }
+  };
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
     const id = `${slug}@packdeck`;
@@ -7886,13 +7993,15 @@ function registerCodex(
     const first = reading();
     const asWritten = first !== null && marketplaceAsWritten(first.text, marketplace);
     if (asWritten && installsDone(home, place).has(id) && holdsCodexVersion(book, verified, id, marketplace)) continue;
-    if (foreignCodexCopy(book, verified, id)) {
-      notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
+    const firstProblem = codexCopyProblem(book, verified, id);
+    if (firstProblem) {
+      noteCodexProblem(slug, id, firstProblem);
       continue;
     }
     const last = reading();
-    if (foreignCodexCopy(book, verified, id)) {
-      notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
+    const lastProblem = codexCopyProblem(book, verified, id);
+    if (lastProblem) {
+      noteCodexProblem(slug, id, lastProblem);
       continue;
     }
     let unchanged = last !== null && marketplaceAsWritten(last.text, marketplace);
@@ -7923,7 +8032,7 @@ function registerCodex(
     // the plugin in Codex's cache, but so may an install by hand from the same marketplace, and nothing in the copy
     // tells them apart. Such a plugin is left alone, and a later switch refuses it as a copy Packdeck cannot verify.
     if (result.code === 0) {
-      const copy = codexVersions(verified, slug);
+      const { value: copy, denied } = readCodexVersions(verified, slug);
       if (typeof copy === "string" && copy) {
         if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
         book.codexCopies = { ...book.codexCopies, [id]: copy };
@@ -7934,18 +8043,23 @@ function registerCodex(
           forgetCodexInstall(book, id);
           save();
         }
-        // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
-        // copy is there but this file system gives it no lasting identity, and UNCHECKED that Packdeck could not read it,
-        // both of which a later switch refuses.
-        const why =
-          copy === null
-            ? "this file system gives it no lasting identity"
-            : "Packdeck could not check it, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read";
-        notices.push(
-          copy !== ""
-            ? `Codex: installed ${id}, but Packdeck has no way to recognise that copy later, since ${why}, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(verified, id)}`
-            : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${verified}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
-        );
+        if (denied) {
+          deniedPaths?.add(path.resolve(denied.path));
+          notices.push(`Codex: installed ${id}, but Packdeck could not check ${denied.path}, since it cannot open it, so Packdeck does not manage it and switches nothing with agent commands on while it stays closed; it may still hold hooks or tool servers, and you can switch again once you can open it`);
+        } else {
+          // An empty listing means Codex left no cached copy at all, which a later switch does not refuse; null means a
+          // copy is there but this file system gives it no lasting identity, and UNCHECKED that Packdeck could not read it,
+          // both of which a later switch refuses.
+          const why =
+            copy === null
+              ? "this file system gives it no lasting identity"
+              : "Packdeck could not check it, since the Codex home now leads elsewhere, a folder on the way to it is a link, or its folder in Codex's cache cannot be read";
+          notices.push(
+            copy !== ""
+              ? `Codex: installed ${id}, but Packdeck has no way to recognise that copy later, since ${why}, so Packdeck does not manage it and switches nothing with agent commands on while it stays; ${codexChoices(verified, id)}`
+              : `Codex: reported installing ${id}, but Packdeck found no copy of it in the Codex home ${verified}, so Packdeck does not manage it and packdeck restore will not uninstall it`,
+          );
+        }
       }
     }
   }

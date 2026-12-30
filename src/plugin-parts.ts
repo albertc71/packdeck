@@ -2297,8 +2297,9 @@ const SKILL_FOLDERS: Record<LayoutSet, Record<string, string[][]>> = (() => {
 
 // How a copy may differ from what Packdeck writes now and still be Packdeck's own. whole is what Packdeck would write were
 // no hook left out because an agent already loads it from its own settings. idle marks a copy no agent runs, one of a
-// profile that is off or in Claude Code's cache, which can stay behind what Packdeck writes.
-export type OwnLayouts = { layouts: LayoutSet; whole: Payload; idle: boolean };
+// profile that is off or in Claude Code's cache, which can stay behind what Packdeck writes. closed reports a path in
+// the copy whose probe failed only for file permissions, so a closed empty hooks folder is not mistaken for a hook file.
+export type OwnLayouts = { layouts: LayoutSet; whole: Payload; idle: boolean; closed?: (file: string) => boolean };
 
 const CODEX_MANIFEST = ".codex-plugin/plugin.json";
 
@@ -2327,10 +2328,12 @@ function ownLayout(manifest: string, route: string, expected: string | undefined
 
 // Whether a copy's Codex manifest names no hooks file while the copy holds one. Codex then reads hooks/hooks.json, which is
 // Claude Code's, instead of its own. Packdeck leaves the name out only of a plugin with neither file, except in Grok
-// Build's copy, which Codex does not read.
-function leavesOutCodexHooks(manifest: string, route: string, copy: Payload, layouts: LayoutSet): boolean {
-  if (manifest !== CODEX_MANIFEST || layouts !== "plugin" || (JSON.parse(route) as { hooks: unknown }).hooks !== null) return false;
-  return [...copy.declarations, ...copy.unreadable].some(({ file }) => /^hooks\/(?:codex-)?hooks\.json$/i.test(file));
+// Build's copy, which Codex does not read. Permission-only default probes are excluded because a closed empty hooks folder
+// proves no hook file is there; that closed folder is reported on its own.
+function leavesOutCodexHooks(manifest: string, route: string, copy: Payload, own: OwnLayouts): boolean {
+  if (manifest !== CODEX_MANIFEST || own.layouts !== "plugin" || (JSON.parse(route) as { hooks: unknown }).hooks !== null) return false;
+  return copy.declarations.some(({ file }) => /^hooks\/(?:codex-)?hooks\.json$/i.test(file))
+    || copy.unreadable.some(({ file }) => /^hooks\/(?:codex-)?hooks\.json$/i.test(file) && !own.closed?.(file));
 }
 
 // Each hook, tool server or part file in a copy of a generated plugin beyond what Packdeck writes for that profile now,
@@ -2353,7 +2356,7 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
       const route = copy.routes?.get(manifest);
       if (route === undefined) {
         if (!copy.unreadable.some((item) => item.file === manifest)) found.push({ what: "a missing plugin manifest, so an agent looks elsewhere than Packdeck writes", file: manifest, observed: "manifest" });
-      } else if (own ? !ownLayout(manifest, route, expected.routes.get(manifest), own) || leavesOutCodexHooks(manifest, route, copy, own.layouts) : expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest, observed: "manifest" });
+      } else if (own ? !ownLayout(manifest, route, expected.routes.get(manifest), own) || leavesOutCodexHooks(manifest, route, copy, own) : expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest, observed: "manifest" });
     }
   }
   // A reference decides which server a command or subagent starts, so it is matched in the file that declares it even

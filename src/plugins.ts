@@ -850,13 +850,13 @@ export interface Host {
   // A published Grok Build folder as it stands now, with the key its ownership record uses.
   grokCustody(dest: string): { key: string; custody: { identity: string; hash: string } | null; recorded: { identity: string; hash: string } | null };
   undoOwnership(reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes">;
-  safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string] };
+  safeUndoAgentSettings(agent: NonNullable<Target["agentSettings"]>, file: string, text: string): { text: string; held: string[]; journal?: StateFile["files"][string]; denied?: string[] };
   confirmUndoAntigravitySettings(file: string, text: string): void;
   // Why taking some packs away, bringing others back and putting this older profiles.json in place would break something
   // made since the set, or null.
   undoTrouble(removed: string[], restored: ReadonlyMap<string, string>, profiles: string | null | undefined, existingQuarantine: Set<string>, existingSwitches: Set<string>): string | null;
   // What a person should do or know after agent settings went back.
-  notices(files: string[]): string[];
+  notices(files: string[], coveredClosed?: ReadonlySet<string>): string[];
 }
 
 export interface HistoryEntry {
@@ -1362,6 +1362,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   const ownership = host.undoOwnership(new Set(entry.targets.filter(changed).map(({ path: file }) => path.resolve(file))));
   const effects: string[] = [];
   const restoredFiles: string[] = [];
+  const deniedClosed = new Set<string>();
   withPluginWrites(home, () => {
     const copies = path.join(folder, "before");
     // Undo sends no command, so after one that puts settings or plugins back, the next switch asks for every install again.
@@ -1496,6 +1497,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     putBackSettings(entry.targets, copies, (item) => !changed(item) || !item.agentSettings, (item, copyBytes) => {
       const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, copyBytes === undefined ? "" : copyBytes.toString("utf8"));
       if (checked.held.length === 0) return undefined;
+      for (const closed of checked.denied ?? []) deniedClosed.add(closed);
       effects.push(...checked.held);
       if (checked.journal) ownership.files[checked.journal.path] = checked.journal;
       return checked.text;
@@ -1595,7 +1597,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     if (earlier === null) fs.rmdirSync(historyDir(home));
   } catch { /* other copies remain */ }
   effects.push(...awaitingCleanup(home));
-  if (entry.touchesSettings) effects.push(...host.notices(restoredFiles));
+  if (entry.touchesSettings) effects.push(...host.notices(restoredFiles, deniedClosed));
   return { id: entry.id, steps: entry.summary, effects: [...new Set(effects)], commands: [] };
 }
 

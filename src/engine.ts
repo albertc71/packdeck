@@ -905,10 +905,10 @@ export function openEngine(options: EngineOptions) {
       return null;
     },
     // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
-    notices: (files) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => [
+    notices: (files, coveredClosed) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => [
       ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
-      ...stillActive(options.home, undoneHomes(), loadApprovals(options.home)),
+      ...stillActive(options.home, undoneHomes(), loadApprovals(options.home), undefined, undefined, false, [], [], undefined, coveredClosed),
     ]),
   });
   const crewEnv = options.crewEnv ?? process.env;
