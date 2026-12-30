@@ -73,7 +73,7 @@ const insidePlaces = (places: string[], target: string): boolean => places.some(
 
 // The literal path segments after the last unread .., followed by any unresolved tail.
 function steppedSuffix(led: string, rest: string): string[] {
-  const parts = led.split(/[\\/]+/);
+  const parts = led.split(path.sep);
   const lastBack = parts.lastIndexOf("..");
   const after = lastBack >= 0 ? parts.slice(lastBack + 1) : [];
   const tail = rest ? rest.split(path.sep) : [];
@@ -109,7 +109,7 @@ function follow(target: string, lookingForGap = false): { place: string; there?:
           place: path.join(real, rest),
           ...(entry && !entry.isDirectory() ? {} : { there: real }),
           ...(steppedBack ? { steppedBack } : {}),
-          ...(suffix?.length ? { suffix } : {}),
+          ...(suffix !== undefined ? { suffix } : {}),
         };
       }
       // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
@@ -232,8 +232,8 @@ export function closedAgentFolders(homes: Homes): ClosedFolder[] {
 
 type OwnerAgent = Exclude<keyof ReturnType<typeof resolveHarnessHomes>, "userHome" | "grokSystem">;
 type JournalAgent = "claude" | "codex" | "gemini" | "grok" | "pi";
-type RecordedEntry = { place: string; owner?: string | null; journal?: true; waiting?: true };
-type RawBesideEntry = { place: string; rootId?: string; skill?: true };
+type RecordedEntry = { place: string; owner?: string | null; journal?: true; waiting?: true; nested?: true };
+type RawBesideEntry = { place: string; rootId?: string; skill?: true; nested?: true };
 
 const ROOT_ID_OWNER: Record<string, OwnerAgent> = {
   claude: "claude",
@@ -280,11 +280,11 @@ function rawBesideJournals(home: string): RawBesideEntry[] {
   return [
     ...entriesIn<unknown[]>(home, "disabled/manifest.json", (items) => Array.isArray(items) ? items.flatMap((item) => {
       const rec = asRecord(item);
-      return typeof rec?.originalPath === "string" ? [{ place: rec.originalPath, rootId: nonEmptyString(rec.rootId), skill: true as const }] : [];
+      return typeof rec?.originalPath === "string" ? [{ place: rec.originalPath, rootId: nonEmptyString(rec.rootId), skill: true as const, nested: true as const }] : [];
     }) : []),
     ...entriesIn<unknown[]>(home, "disabled/entities.json", (items) => Array.isArray(items) ? items.flatMap((item) => {
       const rec = asRecord(item);
-      return typeof rec?.originalPath === "string" ? [{ place: rec.originalPath, rootId: nonEmptyString(rec.rootId) }] : [];
+      return typeof rec?.originalPath === "string" ? [{ place: rec.originalPath, rootId: nonEmptyString(rec.rootId), nested: true as const }] : [];
     }) : []),
     ...entriesIn<unknown[]>(home, "disabled-hooks.json", (items) => Array.isArray(items) ? items.flatMap((item) => {
       const rec = asRecord(item);
@@ -373,9 +373,9 @@ function recordedEntries(home: string, homes: Homes, resolved: ReturnType<typeof
       const owner = journalOwner(book, book.path);
       return [{ place: book.path, owner: owner ? resolved[owner] : undefined, journal: true as const }];
     }) : []),
-    ...(grokPlugins ? Object.keys(grokPlugins).map((place): RecordedEntry => ({ place, owner: resolved.grok })) : []),
-    ...(antigravityCopies ? Object.keys(antigravityCopies).map((place): RecordedEntry => ({ place, owner: resolved.gemini })) : []),
-    ...rawBesideJournals(home).map((entry): RecordedEntry => ({ place: entry.place, owner: ownerFolderOf(entry, homes, resolved) })),
+    ...(grokPlugins ? Object.keys(grokPlugins).map((place): RecordedEntry => ({ place, owner: resolved.grok, nested: true })) : []),
+    ...(antigravityCopies ? Object.keys(antigravityCopies).map((place): RecordedEntry => ({ place, owner: resolved.gemini, nested: true })) : []),
+    ...rawBesideJournals(home).map((entry): RecordedEntry => ({ place: entry.place, owner: ownerFolderOf(entry, homes, resolved), ...(entry.nested ? { nested: true as const } : {}) })),
   ];
 }
 
@@ -422,22 +422,22 @@ function holdsNothing(folder: string): boolean {
 
 // Each gap that folder may be in, the wider one first, by the name its agent uses. The first counts only while empty holds
 // nothing: that is the folder itself, or the nearest one above it that is there, such as the one a drive is mounted on. The
-// second is the outermost folder that is missing. within is the folder that holds nothing now, and link is set when path is
-// a link that leads nowhere.
-function gapsAt(folder: string): { path: string; within: string; empty?: string; link?: boolean; missingOnly?: true; suffix?: string[] }[] {
+// second is the outermost missing folder for an ordinary path, or the deepest existing ancestor (there) for a link with an
+// unread .. step, which may be nonempty and therefore checks owner and recorded-destination state before matching.
+function gapsAt(folder: string): { path: string; within: string; empty?: string; link?: boolean; steppedBack?: true; suffix?: string[] }[] {
   const missing = missingFrom(folder);
   if (!missing) return [{ path: folder, within: folder, empty: folder }];
   const { place, there, steppedBack, suffix } = follow(missing, true);
   if (!there) return [];
   const link = entryAt(missing) !== undefined;
+  const stepped = suffix !== undefined ? { suffix } : {};
   // On Windows a drive that is out takes its root with it, so nothing on it is there, whichever folder a link leads to.
-  if (!entryAt(there)) return [{ path: missing, within: there, link, ...(suffix ? { suffix } : {}) }];
+  if (!entryAt(there)) return [{ path: missing, within: there, link, ...stepped }];
   const above = path.dirname(missing);
-  const narrower = path.join(there, path.relative(there, place).split(path.sep)[0]);
+  const narrower = steppedBack ? there : path.join(there, path.relative(there, place).split(path.sep)[0]);
   return [
-    link ? { path: missing, within: there, empty: there, link, ...(suffix ? { suffix } : {}) } : { path: above, within: there, empty: above },
-    { path: missing, within: narrower, link, ...(steppedBack ? { missingOnly: true as const } : {}), ...(suffix ? { suffix } : {}) },
-    ...(steppedBack && narrower !== there ? [{ path: missing, within: there, link, missingOnly: true as const, ...(suffix ? { suffix } : {}) }] : []),
+    link ? { path: missing, within: there, empty: there, link, ...stepped } : { path: above, within: there, empty: above },
+    { path: missing, within: narrower, link, ...(steppedBack ? { steppedBack } : {}), ...stepped },
   ];
 }
 
@@ -495,50 +495,74 @@ function lostAgentFolders(home: string, homes: Homes, showing = false, waiting?:
     }
   }
   const corroborates = (at: string, suffix: string[] | undefined, agent: JournalAgent, dir: string): boolean => {
-    if (!suffix?.length || !insideSource(resolved[agent], at)) return false;
+    if (suffix === undefined || !insideSource(resolved[agent], at)) return false;
     const rel = path.relative(at, resolved[agent]);
     const expected = [...suffix, ...(rel ? rel.split(path.sep).filter((part) => part !== "" && part !== ".") : [])];
+    if (expected.length === 0) return false;
     const parts = dir.split(path.sep).filter((part) => part !== "");
     return parts.length >= expected.length && expected.every((part, index) => parts[parts.length - expected.length + index] === part);
   };
-  const missingOk = (entry: RecordedEntry, dir: string, within: string, missingOnly: boolean): boolean =>
-    !missingOnly || isAbsent(dir) || Boolean(entry.waiting) || (Boolean(entry.journal) && dir === within && isAbsent(entry.place));
-  const aliasesForLink = (at: string, within: string, missingOnly: boolean): string[] => {
+  const ownedByLink = (entry: RecordedEntry, at: string, within: string, dir: string): boolean => {
+    if (typeof entry.owner === "string") return insideSource(entry.owner, at);
+    if (entry.owner === null) return false;
+    // Earlier state files without FileJournal.agent: match only when a single compatible stepping link corroborates dir.
+    if (!entry.journal) return false;
+    const compatible = (Object.entries(JOURNAL_FILES) as [JournalAgent, readonly string[]][])
+      .filter(([, names]) => names.includes(path.basename(entry.place)))
+      .map(([agent]) => agent);
+    const corroborated = compatible.filter((agent) =>
+      [...gapsByAt.entries()].some(([linkAt, gaps]) =>
+        gaps.some((gap) => gap.link && gap.within === within && corroborates(linkAt, gap.suffix, agent, dir))));
+    return corroborated.length === 1 && insideSource(resolved[corroborated[0]], at);
+  };
+  const destinationState = (entry: RecordedEntry, homeDir: string, within: string): "emptied" | "missing" | undefined => {
+    if (isAbsent(homeDir)) return "missing";
+    if (!holdsKnown(homeDir) && isEmpty(homeDir)) return "emptied";
+    if (entry.waiting) return "missing";
+    if (entry.journal && homeDir === within && isAbsent(entry.place)) return "missing";
+    return undefined;
+  };
+  const aliasesForLink = (at: string, within: string, steppedBack: boolean): { aliases: string[]; emptied: boolean } => {
     const matched = new Set<string>();
+    let emptied = false;
     for (const entry of entries) {
       const dir = path.dirname(entry.place);
-      if (!insideSource(dir, within) || !missingOk(entry, dir, within, missingOnly)) continue;
-      if (typeof entry.owner === "string") {
-        if (insideSource(entry.owner, at)) matched.add(dir);
+      if (!insideSource(dir, within) || !ownedByLink(entry, at, within, dir)) continue;
+      const homeDir = entry.nested && path.dirname(dir) !== dir && insideSource(path.dirname(dir), within) ? path.dirname(dir) : dir;
+      if (!steppedBack) {
+        matched.add(dir);
         continue;
       }
-      if (entry.owner === null) continue;
-      // Earlier state files without FileJournal.agent: match only when a single compatible stepping link corroborates dir.
-      if (entry.journal) {
-        const compatible = (Object.entries(JOURNAL_FILES) as [JournalAgent, readonly string[]][])
-          .filter(([, names]) => names.includes(path.basename(entry.place)))
-          .map(([agent]) => agent);
-        const corroborated = compatible.filter((agent) =>
-          [...gapsByAt.entries()].some(([linkAt, gaps]) =>
-            gaps.some((gap) => gap.link && gap.within === within && corroborates(linkAt, gap.suffix, agent, dir))));
-        if (corroborated.length === 1 && insideSource(resolved[corroborated[0]], at)) matched.add(dir);
-      }
+      const stateOf = destinationState(entry, homeDir, within);
+      if (!stateOf) continue;
+      matched.add(homeDir);
+      if (stateOf === "emptied") emptied = true;
     }
     for (const { agent, place } of written) {
-      if (insideSource(homes[agent], at) && insideSource(place, within)
-        && entries.some((entry) => entry.owner === undefined && insideSource(path.dirname(entry.place), place) && missingOk(entry, path.dirname(entry.place), within, missingOnly))) {
+      if (!insideSource(homes[agent], at) || !insideSource(place, within)) continue;
+      const relevant = entries.filter((entry) => entry.owner === undefined && insideSource(path.dirname(entry.place), place));
+      if (relevant.length === 0) continue;
+      if (!steppedBack) {
         matched.add(place);
+        continue;
+      }
+      for (const entry of relevant) {
+        const stateOf = destinationState(entry, place, within);
+        if (!stateOf) continue;
+        matched.add(place);
+        if (stateOf === "emptied") emptied = true;
       }
     }
-    return [...matched];
+    return { aliases: [...matched], emptied };
   };
   const lost = (gaps: ReturnType<typeof gapsAt>): ClosedFolder | undefined => {
-    for (const { path: at, within, empty, link, missingOnly } of gaps) {
-      const recordedAt = link ? aliasesForLink(at, within, Boolean(missingOnly)) : [];
+    for (const { path: at, within, empty, link, steppedBack } of gaps) {
+      const { aliases: recordedAt, emptied } = link ? aliasesForLink(at, within, Boolean(steppedBack)) : { aliases: [], emptied: false };
+      const isEmptied = Boolean(empty || emptied);
       const found: ClosedFolder = {
         path: at,
-        error: Object.assign(new Error(`${at} is ${empty ? "empty" : "missing"}`), { code: "ENOENT" }),
-        ...(empty ? { emptied: true } : { missing: true }),
+        error: Object.assign(new Error(`${at} is ${isEmptied ? "empty" : "missing"}`), { code: "ENOENT" }),
+        ...(isEmptied ? { emptied: true } : { missing: true }),
         // A link that is itself on a drive that is out cannot be followed, so the record says where it led.
         ...(recordedAt.length ? { recordedAt } : {}),
       };
