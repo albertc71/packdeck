@@ -222,7 +222,7 @@ test("a hook switched off by hand where Packdeck cannot switch it counts as off,
   assert.equal(status().get(ids.codex), "stashed");
   const reasons: Array<[string, string[], Array<[string, string]>]> = [
     ["on", [byHand[0], ids.codex, byHand[1]], [[byHand[0], "also matches a hook in"], [byHand[1], "comments"]]],
-    ["off", [ids.guard, ids.commented], [[ids.commented, "comments"]]],
+    ["off", [ids.log, ids.commented], [[ids.commented, "comments"]]],
   ];
   for (const [action, named, why] of reasons) {
     const before = files();

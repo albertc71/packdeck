@@ -327,6 +327,7 @@ export function atomicWrite(file: string, contents: string | Buffer, confirm?: (
 export interface AtomicWriteSettingsOptions {
   confirm?: () => void;
   checkFolder?: () => void;
+  onPublishedStat?: (stat: fs.BigIntStats) => void;
   createMode?: number;
   restoreAccess?: SettingsAccess;
   expectedAccess?: SettingsAccess;
@@ -419,6 +420,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}),
     });
     stage?.finish();
+    options.onPublishedStat?.(stagedStat);
     return priorAccess;
   } catch (error) { refuse(error); }
 }
