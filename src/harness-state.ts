@@ -534,63 +534,70 @@ export function readJsonSettings(file: string, read: SettingsReader = readIf, on
   }
 }
 
-export interface AntigravityRepeatedKeys {
-  pluginsMap: boolean;
-  pluginIds: string[];
-  enabledIn: string[];
+interface AntigravityRepeatedKeys {
+  fields: Set<string>;
+  pluginIds: Set<string>;
+  enabledIn: Set<string>;
 }
 
-// agy 1.6.6 accepts one leading UTF-8 byte order mark in config.json. JSON.parse refuses it before we can check keys.
-export function antigravityConfigText(text: string): string {
-  return text.startsWith("\uFEFF") ? text.slice(1) : text;
+// agy 1.6.6 accepts one leading UTF-8 byte order mark in config.json, but not comments or trailing commas.
+export function parseAntigravityConfig(raw: string): { settings: Record<string, unknown>; repeated?: AntigravityRepeatedKeys } | null {
+  const text = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  const settings = JSON.parse(text);
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) return null;
+  return { settings, repeated: antigravityRepeatedKeys(text) };
 }
 
-// agy 1.6.6 rejects repeats only at these three positions, even for plugins with no folder. Compare the decoded
-// keys in the original text: JSON.parse keeps only the last occurrence, including differently escaped spellings.
-export function antigravityRepeatedKeys(text: string): AntigravityRepeatedKeys {
-  const none: AntigravityRepeatedKeys = { pluginsMap: false, pluginIds: [], enabledIn: [] };
-  if (!text.trim()) return none;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return none;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return none;
-  let pluginsCount = 0;
-  let pluginsSpan: { open: number; close: number } | undefined;
-  for (const { key, span } of jsonObjectEntries(text)) {
-    if (key !== "plugins") continue;
-    pluginsCount += 1;
-    if (pluginsCount > 1) return { pluginsMap: true, pluginIds: [], enabledIn: [] };
-    if (text[span.valueStart] === "{") pluginsSpan = { open: span.valueStart, close: span.valueEnd - 1 };
-  }
-  if (!pluginsSpan) return none;
-  const seenIds = new Set<string>();
+// Compare the decoded keys in the original text: JSON.parse keeps only the last occurrence, including differently
+// escaped spellings. Even a plugin without a folder can cause agy to ignore all plugin settings.
+function antigravityRepeatedKeys(text: string): AntigravityRepeatedKeys | undefined {
+  const fields = new Set<string>();
   const pluginIds = new Set<string>();
   const enabledIn = new Set<string>();
-  for (const { key: id, span: entrySpan } of jsonObjectEntries(text, pluginsSpan)) {
-    if (seenIds.has(id)) pluginIds.add(id);
-    else seenIds.add(id);
-    if (text[entrySpan.valueStart] !== "{") continue;
-    let seenEnabled = false;
-    for (const { key: field } of jsonObjectEntries(text, { open: entrySpan.valueStart, close: entrySpan.valueEnd - 1 })) {
-      if (field !== "enabled") continue;
-      if (seenEnabled) enabledIn.add(id);
-      else seenEnabled = true;
+  const seen = new Set<string>();
+  for (const { key, span } of jsonObjectEntries(text)) {
+    if (key !== "plugins" && key !== "userSettings") continue;
+    if (seen.has(key)) fields.add(key);
+    seen.add(key);
+    if (text[span.valueStart] !== "{") continue;
+    const nested = jsonObjectEntries(text, { open: span.valueStart, close: span.valueEnd - 1 });
+    if (key === "userSettings") {
+      let preset = false;
+      for (const { key: field } of nested) {
+        if (field !== "permissionPreset") continue;
+        if (preset) fields.add("userSettings.permissionPreset");
+        preset = true;
+      }
+      continue;
+    }
+    const seenIds = new Set<string>();
+    for (const { key: id, span: entrySpan } of nested) {
+      if (seenIds.has(id)) pluginIds.add(id);
+      seenIds.add(id);
+      if (text[entrySpan.valueStart] !== "{") continue;
+      let seenEnabled = false;
+      for (const { key: field } of jsonObjectEntries(text, { open: entrySpan.valueStart, close: entrySpan.valueEnd - 1 })) {
+        if (field !== "enabled") continue;
+        if (seenEnabled) enabledIn.add(id);
+        seenEnabled = true;
+      }
     }
   }
-  return { pluginsMap: false, pluginIds: [...pluginIds], enabledIn: [...enabledIn] };
+  if (fields.size || pluginIds.size || enabledIn.size) return { fields, pluginIds, enabledIn };
 }
 
-export function hasAntigravityRepeatedKeys(repeated: AntigravityRepeatedKeys): boolean {
-  return repeated.pluginsMap || repeated.pluginIds.length > 0 || repeated.enabledIn.length > 0;
-}
-
-export function readAntigravitySettings(file: string, read: SettingsReader = readIf): { plugins: unknown; repeated: boolean } {
-  const text = antigravityConfigText(read(file));
-  const { plugins } = readJsonSettings(file, () => text);
-  return { plugins, repeated: plugins !== undefined && hasAntigravityRepeatedKeys(antigravityRepeatedKeys(text)) };
+// The duplicate and hook scans need only the effective settings, not the invalid entries the plugin list explains.
+export function readAntigravitySettings(file: string, read: SettingsReader = readIf): Record<string, unknown> {
+  const text = read(file);
+  if (!text.trim()) return {};
+  try {
+    const parsed = parseAntigravityConfig(text);
+    if (!parsed) throw new Error("expected a JSON object");
+    return parsed.repeated ? {} : parsed.settings;
+  } catch (error) {
+    unreadSetting(file, error);
+    return {};
+  }
 }
 
 export function readClaudeOverrides(file: string, read: SettingsReader = readIf): Record<string, unknown> {

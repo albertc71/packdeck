@@ -152,6 +152,10 @@ test("repeated unrelated keys, distinct cases, separate objects, and key-like st
   const switched = '"plugins":{"pd-daily":{"enabled":false},"pd-weekly":{"enabled":true}}';
   const accepted = [
     `{"note":1,"note":2,${switched}}`,
+    `{"userSettings":{"permissionPreset":"ask"},${switched}}`,
+    `{"userSettings":{"other":1,"other":2},${switched}}`,
+    `{"userSettings":{"plugins":{},"plugins":{}},${switched}}`,
+    `{"permissionPreset":"ask","permissionPreset":"ask",${switched}}`,
     `\uFEFF{"note":1,"note":2,${switched}}`,
     `{"note":{"x":1,"x":2},${switched}}`,
     `{"note":[{"x":1,"x":2}],${switched}}`,
@@ -180,6 +184,26 @@ test("repeated unrelated keys, distinct cases, separate objects, and key-like st
     assert.equal(plugins.get("pd-weekly")!.state, "on", text);
     assert.equal(loadedAntigravity(homes, profiles, false).includes("pd-daily"), false, text);
     assert.equal(loadedAntigravity(homes, profiles, true).includes("pd-daily"), false, text);
+  }
+
+  for (const [extra, field] of [
+    ['"userSettings":{},"userSettings":{}', "userSettings"],
+    ['"user\\u0053ettings":{},"userSettings":{"permissionPreset":"ask"}', "userSettings"],
+    ['"userSettings":{"permissionPreset":"ask","permissionPreset":"ask"}', "userSettings.permissionPreset"],
+    ['"userSettings":{"permissionPreset":"ask","permission\\u0050reset":"ask"}', "userSettings.permissionPreset"],
+  ]) {
+    for (const text of [`{${extra},${switched}}`, `{${switched},${extra}}`]) {
+      fs.writeFileSync(path.join(homes.gemini, "config.json"), text);
+      const report = scanNativePlugins(homes, homes.packdeck);
+      const plugins = new Map(report.plugins.map((found) => [found.pluginId, found]));
+      assert.equal(report.incomplete, undefined, text);
+      assert.ok(report.warnings.some((w) => w.includes(`repeats "${field}"`)), text);
+      assert.equal(plugins.get("pd-daily")!.state, "on", text);
+      assert.equal(plugins.get("pd-weekly")!.state, "off", text);
+      assert.ok(plugins.get("pd-daily")!.stateDetail.includes(`a repeated key ("${field}")`), text);
+      assert.equal(loadedAntigravity(homes, profiles, false).includes("pd-daily"), true, text);
+      assert.equal(loadedAntigravity(homes, profiles, true).includes("pd-daily"), true, text);
+    }
   }
 
   const ignored = [
@@ -241,6 +265,8 @@ test("the Hooks audit for an unapproved Antigravity copy follows repeated keys i
     ['{"plugins":{"pd-work":{"enabled":true,"enabled":false}}}', true],
     ['{"plugins":{"pd-work":{"en\\u0061bled":true,"enabled":false}}}', true],
     ['{"plugins":{},"plugins":{"pd-work":{"enabled":false}}}', true],
+    ['{"userSettings":{},"userSettings":{},"plugins":{"pd-work":{"enabled":false}}}', true],
+    ['{"userSettings":{"permissionPreset":"ask","permissionPreset":"ask"},"plugins":{"pd-work":{"enabled":false}}}', true],
     ['\uFEFF{"plugins":{"pd-work":{"enabled":true,"enabled":false}}}', true],
     ['\uFEFF{"note":1,"note":2,"plugins":{"pd-work":{"enabled":false}}}', false],
     ['{"note":1,"note":2,"plugins":{"pd-work":{"enabled":false}}}', false],
@@ -257,6 +283,19 @@ test("the Hooks audit for an unapproved Antigravity copy follows repeated keys i
     assert.equal(dedupe, runs, `dedupe: ${text}`);
   }
 
+  const repeated = '"plugins":{"pd-work":{"enabled":true,"enabled":false}}';
+  const malformed = [`{/* comment */${repeated}}`, `{${repeated},}`, '\uFEFF\uFEFF{"plugins":{"pd-work":{"enabled":false}}}'];
+  for (const text of malformed) {
+    fs.writeFileSync(path.join(homes.gemini, "config.json"), text);
+    const report = scanNativePlugins(homes, homes.packdeck);
+    assert.equal(report.incomplete, true, text);
+    assert.ok(report.warnings.some((warning) => warning.includes("Invalid JSON in config.json")), text);
+    assert.equal(report.plugins.find((p) => p.id === "antigravity:pd-work")!.state, "unknown", text);
+    assert.ok(engine.dedupe().activeDuplicates.some((entry) => entry.harness === "antigravity"), text);
+    assert.match(panel["packdeck.snapshot"]().settingsError ?? "", /config\.json could not be read: invalid JSON/, text);
+  }
+  fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+
   // A copy in a second Antigravity home recorded in state.agentHomes.gemini is skipped by loadedPlugins,
   // so only the audited-copy branch in src/hooks.ts checks repeated keys in that home's config.json.
   const secondGemini = path.join(root, "second-gemini");
@@ -271,5 +310,10 @@ test("the Hooks audit for an unapproved Antigravity copy follows repeated keys i
     const snapLib = panel["packdeck.snapshot"]().hooks.filter((h) => h.sourceKind === "library" && h.duplicateStatus.status === "active-duplicate");
     assert.equal(directLib.length > 0, runs, `audited direct library hooks: ${text}`);
     assert.equal(snapLib.length > 0, runs, `audited snapshot library hooks: ${text}`);
+  }
+  for (const text of malformed) {
+    write(path.join(secondGemini, "config.json"), text);
+    assert.ok(engine.hooks({ sourceKind: "library" }).some((hook) => hook.duplicateStatus.status === "active-duplicate"), text);
+    assert.match(panel["packdeck.snapshot"]().settingsError ?? "", /config\.json could not be read: invalid JSON/, text);
   }
 });

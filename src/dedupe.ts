@@ -1432,13 +1432,13 @@ export function isInterpreterName(token: string): boolean {
   return interpreterName(token) !== null;
 }
 
-function readJsonTextSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string): string | null {
+function readJsonTextSafe(filePath: string, warnings: DedupeWarning[] | undefined, harness?: HarnessId, within?: string): string | null {
   const lstat = within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
   if (!lstat) return null;
   try {
     return fs.readFileSync(filePath, "utf8");
   } catch (error) {
-    pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
+    if (warnings) pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
     return null;
   }
 }
@@ -3336,8 +3336,8 @@ export function antigravityPluginSetting(setting: unknown): boolean | undefined 
   return enabled === undefined ? true : typeof enabled === "boolean" ? enabled : undefined;
 }
 
-export function antigravityPluginEnabled(plugins: unknown, slug: string, repeated = false): boolean {
-  if (repeated || antigravityRefusedEntries(plugins).length > 0) return true;
+export function antigravityPluginEnabled(plugins: unknown, slug: string): boolean {
+  if (antigravityRefusedEntries(plugins).length > 0) return true;
   return (plugins as Record<string, { enabled?: unknown }> | null | undefined)?.[slug]?.enabled !== false;
 }
 
@@ -3477,12 +3477,13 @@ export function loadedPlugins(
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings, unopened);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
   const config = path.join(homes.gemini, "config.json");
-  const agyConfig = readAntigravitySettings(config, readingLibrary() ? undefined : (file) => readJsonTextSafe(file, [], "antigravity", homes.userHome ?? "") ?? "");
+  const agyConfig = readAntigravitySettings(config, readingLibrary() ? undefined :
+    (file) => readJsonTextSafe(file, undefined, "antigravity", homes.userHome ?? "") ?? "");
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const places: Record<CopyHarness, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
     claude: { root: generated, loads: (_, on) => on },
     codex: { root: generated, loads: (_, on) => on },
-    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agyConfig.plugins, slug, agyConfig.repeated) },
+    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agyConfig.plugins, slug) },
     grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
   };
   const plugins: LoadedPlugin[] = COPY_HARNESSES
