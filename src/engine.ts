@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
+import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, checkDedupeFix, clashes, codexSkillAvailability, dedupeCopyChange, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -3177,8 +3177,14 @@ export function openEngine(options: EngineOptions) {
         }
       });
     },
-    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: UnopenedGrokFolder; unopenedPlugin?: UnopenedPlugin }): DedupeReport & { applied?: ApplyReport } {
-      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin, unopened: opts?.unopened, unopenedPlugin: opts?.unopenedPlugin });
+    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: UnopenedGrokFolder; unopenedPlugin?: UnopenedPlugin; homeActions?: boolean }): DedupeReport & { applied?: ApplyReport } {
+      const check = (homes: Homes) => runDedupeCheck(options.home, homes, {
+        verifyGrok: opts?.verifyGrok,
+        grokBin: opts?.grokBin,
+        unopened: opts?.unopened,
+        unopenedPlugin: opts?.unopenedPlugin,
+        copyChange: opts?.homeActions ? dedupeCopyChange({ ...options, homes }) : undefined,
+      });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
       // out absent agents, including any whose own folder is closed, while leavingOut skips the closed folders themselves.

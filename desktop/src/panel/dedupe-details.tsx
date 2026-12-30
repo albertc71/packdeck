@@ -12,6 +12,10 @@ export function DedupeDetails() {
   const { state, dedupe, labels, actions } = usePanel()
   if (!dedupe) return null
   const leaked = dedupe.grokFallbacks.filter((f) => f.leaked)
+  const canFix =
+    dedupe.activeDuplicates.some((item) => item.fixable) ||
+    leaked.some((item) => item.fixable) ||
+    dedupe.warnings.some((item) => item.fixable)
   return (
     <div data-testid="dedupe-details" className="flex flex-col gap-1.5 text-xs">
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -44,7 +48,7 @@ export function DedupeDetails() {
           </Badge>
           <b className="font-mono font-semibold [overflow-wrap:anywhere]">{item.slug}</b>
           <span className="min-w-0 flex-auto text-muted-foreground [overflow-wrap:anywhere]">
-            {`Claude plugin slug is reachable by ${agentName("grok")} without an explicit override in ~/.grok/config.toml. Click Deduplicate to sync its plugin list.`}
+            {`Claude plugin slug is reachable by ${agentName("grok")} without an explicit override in ~/.grok/config.toml. ${item.fixable ? "Click Deduplicate to sync its plugin list." : "Packdeck leaves this plugin setting in place."}`}
           </span>
         </div>
       ))}
@@ -74,11 +78,13 @@ export function DedupeDetails() {
           <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{warning.message}</span>
         </div>
       ))}
-      <div>
-        <Button variant="outline" className={SMALL} data-focus-key="dedupe-fix" disabled={state.busy} onClick={actions.runDeduplicate}>
-          <GitCompareIcon data-icon="inline-start" />Deduplicate
-        </Button>
-      </div>
+      {canFix ? (
+        <div>
+          <Button variant="outline" className={SMALL} data-focus-key="dedupe-fix" disabled={state.busy} onClick={actions.runDeduplicate}>
+            <GitCompareIcon data-icon="inline-start" />Deduplicate
+          </Button>
+        </div>
+      ) : null}
     </div>
   )
 }

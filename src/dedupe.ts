@@ -23,7 +23,7 @@ import type { FolderView } from "./returned-skills.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
 import { type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
-import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
+import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export type DedupeKind = "skill" | "hook" | "agent";
 export type CopyHarness = (typeof COPY_HARNESSES)[number];
@@ -94,6 +94,7 @@ export interface DedupeWarning {
   code: DedupeWarningCode;
   harness?: HarnessId;
   path?: string;
+  fixable?: true;
   message: string;
   // The settings the next write turns off, such as compat.cursor.agents.
   settings?: string[];
@@ -105,6 +106,7 @@ export interface DedupeOverlap {
   kind: DedupeKind;
   name: string;
   items: [DedupeItem, DedupeItem];
+  fixable?: true;
   sameContent: boolean;
   sameRealPath: boolean;
   detail: string;
@@ -165,6 +167,7 @@ export interface GrokFallbackStatus {
   inGrokDisabled: boolean;
   foreign?: boolean;
   leaked: boolean;
+  fixable?: true;
 }
 
 export interface GrokInspectVerification {
@@ -3404,6 +3407,21 @@ interface LoadedPlugin {
   installedInCodex: boolean;
 }
 
+// What Deduplicate can act on in place: refresh a plugin copy, switch off a copy it does not replace, update Grok's
+// fallback list or disable-compat keys, or leave the entry alone.
+export type DedupeChangeTarget =
+  | { kind: "copy"; harness: CopyHarness; slug: string; profile?: Profile; installedInCodex: boolean }
+  | { kind: "grok-fallback"; slug: string }
+  | { kind: "grok-compat" };
+
+export type DedupeCopyChange = (
+  target: DedupeChangeTarget,
+  state: StateFile,
+  homes: Homes,
+  profiles: readonly Profile[],
+  singleSkillSwitch: boolean,
+) => "refresh" | "disable" | undefined;
+
 function probeAntigravityEntry(
   target: string,
   kind: "dir" | "file",
@@ -3787,19 +3805,19 @@ function scanPublishedPluginForHarness(
   return items;
 }
 
-function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean): string {
+function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean, writtenAgain: boolean, fixable?: boolean): string {
   const what = `${pub.kind} ${pub.name}`;
-  if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} ${writtenAgain ? "declares" : "still declares"} ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; ${writtenAgain ? "Packdeck leaves both in place" : "run packdeck dedupe --fix to regenerate"}`;
+  const blocked = fixable === false;
+  if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} ${writtenAgain ? "declares" : "still declares"} ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; ${writtenAgain || blocked ? "Packdeck leaves both in place" : "run packdeck dedupe --fix to regenerate"}`;
   if (twin.sourceKind === "root") {
     if (writtenAgain && harness !== "antigravity") return `${installedInCodex ? `The copy of ${pub.slug} installed in Codex` : `Published plugin ${pub.slug}`} carries ${what}, which ${harness} also loads from ${twin.root}; Packdeck leaves both in place`;
-    if (installedInCodex) return `The copy of ${pub.slug} installed in Codex still carries ${what} while Codex also loads it from ${twin.root}; run packdeck dedupe --fix to install the plugin again`;
-    return harness === "antigravity"
-      ? `The copy of ${pub.slug} installed in Antigravity still carries ${what} while Antigravity also loads it from ${twin.root}; Packdeck leaves that copy in place`
-      : `Published plugin ${pub.slug} still carries ${what} for ${harness} while ${harness} also loads it from ${twin.root}; run packdeck dedupe --fix to regenerate`;
+    if (installedInCodex) return `The copy of ${pub.slug} installed in Codex still carries ${what} while Codex also loads it from ${twin.root}; ${blocked ? "Packdeck leaves that copy in place" : "run packdeck dedupe --fix to install the plugin again"}`;
+    if (harness === "antigravity") return `The copy of ${pub.slug} installed in Antigravity still carries ${what} while Antigravity also loads it from ${twin.root}; ${fixable ? "click Deduplicate to switch it off in Antigravity" : "Packdeck leaves that copy in place"}`;
+    return `Published plugin ${pub.slug} still carries ${what} for ${harness} while ${harness} also loads it from ${twin.root}; ${blocked ? "Packdeck leaves that copy in place" : "run packdeck dedupe --fix to regenerate"}`;
   }
-  if (harness === "antigravity") return `The copy of ${pub.slug} installed in Antigravity carries ${what}, which Antigravity also loads from ${twin.root}; Packdeck leaves both in place`;
+  if (harness === "antigravity") return `The copy of ${pub.slug} installed in Antigravity carries ${what}, which Antigravity also loads from ${twin.root}; ${fixable ? "click Deduplicate to switch it off in Antigravity" : "Packdeck leaves both in place"}`;
   return twin.slug === pub.slug
-    ? `Published plugin ${pub.slug} carries ${what} twice for ${harness}; run packdeck dedupe --fix to regenerate`
+    ? `Published plugin ${pub.slug} carries ${what} twice for ${harness}; ${blocked ? "Packdeck leaves both in place" : "run packdeck dedupe --fix to regenerate"}`
     : `Profile ${pub.profileName ?? pub.slug} emits the same ${what} as profile ${twin.profileName ?? twin.slug} for ${harness}`;
 }
 
@@ -3857,7 +3875,7 @@ export function runDedupeCheck(
   // one above it, that could not be looked inside. A check that does not only show stops there instead, except at the copy
   // installed in Codex, one kept for a former profile, a folder above Codex's or Antigravity's copy, or a folder of skills
   // or subagents in any copy. It warns about those and goes on.
-  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: UnopenedGrokFolder; unopenedPlugin?: UnopenedPlugin },
+  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: UnopenedGrokFolder; unopenedPlugin?: UnopenedPlugin; copyChange?: DedupeCopyChange },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
   // scan below names it, and still stops at an agent's own closed folder unless the caller is showing.
@@ -3879,6 +3897,13 @@ export function runDedupeCheck(
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes, pluginSkills, skillHooks);
 
   const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, isShowing() ? options?.unopened : stopAt("grok"), isShowing() ? options?.unopenedPlugin : undefined);
+  const changeCache = new Map<string, ReturnType<DedupeCopyChange>>();
+  const changeFor = (target: DedupeChangeTarget): ReturnType<DedupeCopyChange> => {
+    if (!options?.copyChange || switchesError) return undefined;
+    const key = target.kind === "copy" ? `copy:${target.harness}:${target.slug}` : target.kind === "grok-fallback" ? `grok-fallback:${target.slug}` : "grok-compat";
+    if (!changeCache.has(key)) changeCache.set(key, options.copyChange(target, state, homes, profiles, settings.singleSkillSwitch === "on"));
+    return changeCache.get(key);
+  };
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
@@ -4077,15 +4102,38 @@ export function runDedupeCheck(
             item.slug === pub.slug && item.identity.startedDirectly === startedDirectly &&
             !selection.standbys.some(({ slug, partId }) => slug === item.slug && partId === item.partId));
         }
+        const copyWouldChange = (item: DedupeItem): boolean => {
+          const copy = mine.find(({ slug }) => slug === item.slug);
+          if (!copy) return false;
+          const change = changeFor({ kind: "copy", harness: copyHarness, slug: copy.slug, profile: copy.profile, installedInCodex: copy.installedInCodex });
+          if (change === "disable") return true;
+          if (change !== "refresh") return false;
+          if (item.declaredBySkill !== undefined) return !writtenAgain;
+          if (rootMatch && standby) return true;
+          if (rootMatch && writtenAgain) return false;
+          const next = selection.emittedProfileItems.filter(({ slug }) => slug === copy.slug);
+          const other = item === pub ? twin : pub;
+          const matching = next.filter((part) => part.kind === item.kind && (
+            sameRealPath(part.identity.realPath, other.identity.realPath) ||
+            sameContentIn(copyHarness, part, other) ||
+            (loadedMatch === twin && (sameContent(part.identity, other.identity) || part.name === other.name)) ||
+            (rootMatch === other && part.identity.startedDirectly !== undefined &&
+              identityIn(copyHarness, other).sha256 === part.identity.startedDirectly &&
+              !selection.standbys.some(({ slug, partId }) => slug === part.slug && partId === part.partId))
+          ));
+          return matching.length < (item.slug === other.slug ? 2 : 1);
+        };
+        const fixable = options?.copyChange ? (copyWouldChange(pub) || (!rootMatch && copyWouldChange(twin))) : undefined;
         selection.activeDuplicates.push({
           classification: "active-duplicate",
           harness: copyHarness,
           kind: pub.kind,
           name: pub.name,
           items: [twin, pub],
+          ...(fixable ? { fixable: true } : {}),
           sameContent: matches(twin),
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
-          detail: publishedTwinDetail(copyHarness, twin, pub, installed, writtenAgain),
+          detail: publishedTwinDetail(copyHarness, twin, pub, installed, writtenAgain, fixable),
         });
       }
     }
@@ -4107,10 +4155,15 @@ export function runDedupeCheck(
         message: `${agentName("grok")} has an unmanaged plugin folder for ${fallback.slug}; Packdeck left it and its toggle untouched`,
       });
     } else if (fallback.leaked) {
+      const fixable = options?.copyChange ? changeFor({ kind: "grok-fallback", slug: fallback.slug }) === "refresh" : undefined;
+      if (fixable) fallback.fixable = true;
       warnings.push({
         code: "claude-fallback-plugin",
         harness: "grok",
-        message: `${agentName("grok")} can fall through to Claude Code plugin ${fallback.slug}; run packdeck dedupe --fix to explicitly disable it in ~/.grok/config.toml`,
+        ...(fixable ? { fixable: true } : {}),
+        message: fixable === false
+          ? `${agentName("grok")} can fall through to Claude Code plugin ${fallback.slug}; Packdeck leaves its setting in ~/.grok/config.toml in place`
+          : `${agentName("grok")} can fall through to Claude Code plugin ${fallback.slug}; run packdeck dedupe --fix to explicitly disable it in ~/.grok/config.toml`,
       });
     }
   }
@@ -4145,11 +4198,15 @@ export function runDedupeCheck(
       }
     }
     if (missingDisable.length > 0 && !unreadInLibrary(grokConfig)) {
+      const fixable = options?.copyChange ? changeFor({ kind: "grok-compat" }) === "refresh" : undefined;
       warnings.push({
         code: "grok-compat-drift",
         harness: "grok",
         path: grokConfig,
-        message: `~/.grok/config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; run packdeck dedupe --fix`,
+        ...(fixable ? { fixable: true } : {}),
+        message: fixable === false
+          ? `~/.grok/config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; Packdeck leaves ~/.grok/config.toml as it is`
+          : `~/.grok/config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; run packdeck dedupe --fix`,
         settings: missingDisable,
       });
     }

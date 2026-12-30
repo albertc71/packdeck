@@ -463,6 +463,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       const { harnesses, ...dedupe } = engine.dedupe({
         unopened: named({ pluginFolder: true }),
         unopenedPlugin: (folder, error, above, blocksFix) => named(above ? { pluginFolder: true, switchesGoOn: true } : { profilePlugin: true })(folder, error, blocksFix),
+        homeActions: true,
       });
       // One refusal stops the whole rebuild, including a fix for a different agent.
       fixBlocked ||= engine.dedupeFixRefused();

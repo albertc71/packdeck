@@ -250,20 +250,18 @@ test("Sidebar and Settings render offline SVG icons for Copilot, Kimi, OpenCode,
   assert.equal(grokSelect.value, "disable-compat");
 });
 
-test("Skills | Hooks | Agents top-level switcher shares Grid/List, tags, batch toolbar and Ctrl+K, and Home offers Deduplicate", async (t) => {
+test("Skills | Hooks | Agents top-level switcher shares Grid/List, tags, batch toolbar and Ctrl+K, and Home leaves personal duplicates without Deduplicate", async (t) => {
   const { doc, dom, packdeckHome, nav, type, idle } = await setupHub(t, { grokDesktop: true });
 
   // The Grok Build desktop app loads both copies of shared-review, the terminal's and the one in .agents: Home says so once, in Needs you
   const duplicates = await waitForDom(doc, "the duplicates row", () => doc.querySelector('[data-need="duplicates"]')).then(() => doc.querySelector('[data-need="duplicates"]')!);
   assert.match(duplicates.textContent!, /^1 thing may load twice/);
 
-  // Expand details and click Deduplicate
+  // Expand details and verify personal copies are explained without offering Deduplicate
   doc.querySelector<HTMLButtonElement>('[data-focus-key="dedupe-details-toggle"]')!.click();
   await waitForDom(doc, "dedupe details open", () => doc.querySelector('[data-testid="dedupe-details"]'));
   assert.ok(doc.querySelector('[data-testid="dedupe-details"]')!.textContent!.includes(`Duplicate load${agentName("cursor")}skillshared-review`));
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="dedupe-fix"]')!.click();
-  await idle();
-  assert.match(doc.querySelector("#messages")!.textContent!, /Deduplication/);
+  assert.equal(doc.querySelectorAll('[data-focus-key="dedupe-fix"]').length, 0, "personal copies cannot be fixed by Deduplicate");
   nav("skills");
 
   // Switch to Hooks tab

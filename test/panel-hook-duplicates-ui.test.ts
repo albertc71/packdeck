@@ -91,7 +91,26 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
 // Intent source: the report that Codex runs a hook twice after it could not install a profile again. Deduplicate must then
 // say what is left without calling Codex's copy of the profile, which Packdeck had installed, a manual one.
 test("Deduplicate says how many duplicate loads remain when Codex's old copy still holds your hook, and Home's Show lists that copy", async (t) => {
-  const { dir, requests, doc, refresh } = await setup(t);
+  let failCodex = false;
+  let root = "";
+  const { dir, requests, doc, refresh } = await setup(t, undefined, (dir) => {
+    root = dir;
+    return {
+      registerWithCli: true,
+      runner: {
+        run(command, args) {
+          if (command !== "codex" || args[1] !== "add") return { code: 0, stdout: "", stderr: "" };
+          if (failCodex) return { code: 1, stdout: "", stderr: "Error: failed to install plugin" };
+          const [slug] = args[2].split("@");
+          const target = path.join(root, "codex", "plugins", "cache", "packdeck", slug, "1.0.0");
+          fs.rmSync(target, { recursive: true, force: true });
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.cpSync(path.join(root, "packdeck", "generated", "marketplace", "plugins", slug), target, { recursive: true });
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    };
+  });
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
   const declared = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo hi" }] }] } });
   const pack = path.join(dir, "guard");
@@ -102,8 +121,7 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   requests["packdeck.profile.create"]({ name: "Work" });
   requests["packdeck.profile.add"]({ name: "Work", pack: "guard" });
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
-  // Agent commands are off here, so what Codex installed stays as it is, as when it cannot install.
-  fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "codex", "plugins", "cache", "packdeck", "pd-work", "1.0.0"), { recursive: true });
+  failCodex = true;
   write(path.join(dir, "codex", "hooks.json"), declared);
   refresh();
   const press = async (key: string) => {
