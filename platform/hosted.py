@@ -1,4 +1,4 @@
-"""Keep public logs to fixed status records. Only the summary may also carry an encrypted test report for the owner."""
+"""Keep public logs to fixed status records. Only the summary and an optional report file may also carry an encrypted test report for the owner."""
 import json
 import os
 from pathlib import Path
@@ -14,6 +14,7 @@ from output import checked, parse_root_shard
 
 # The stages whose failed tests the check names privately.
 SUITES = ('guards', 'worker', 'portable-release', 'root', 'icons', 'ui', 'e2e')
+CMS_PEM = re.compile(r'\A-----BEGIN CMS-----\n[A-Za-z0-9+/=\n]+-----END CMS-----\n\Z')
 
 
 def target():
@@ -76,10 +77,44 @@ def seal(report):
         result = subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-aes-256-gcm', '-outform', 'PEM',
                                  '-recip', certificate.name, '-keyopt', 'rsa_padding_mode:oaep', '-keyopt', 'rsa_oaep_md:sha256'],
                                 input=report, capture_output=True, check=True)
-    return result.stdout.decode('ascii')
+    encrypted = result.stdout.decode('ascii')
+    if not CMS_PEM.fullmatch(encrypted):
+        raise ValueError('Invalid encrypted report')
+    return encrypted
 
 
-def publish(result, out, failures, tree):
+def clear_report_file(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def write_report_file(path, encrypted):
+    if not CMS_PEM.fullmatch(encrypted):
+        raise ValueError('Invalid encrypted report')
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Write to a temp file and replace atomically so no partial report or followed symlink is exposed.
+    fd, temporary = tempfile.mkstemp(prefix='.report-', dir=target.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='ascii') as handle:
+            fd = -1
+            handle.write(encrypted)
+        os.replace(temporary, target)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def publish(result, out, failures, tree, report_path=None):
+    if report_path:
+        clear_report_file(report_path)
     for line in result.stdout.splitlines():
         if line.startswith('CHECK '):
             record = checked(line)
@@ -94,15 +129,25 @@ def publish(result, out, failures, tree):
                 print('No failed test identity available.', file=out)
             else:
                 encrypted = seal(report)
+                if not CMS_PEM.fullmatch(encrypted):
+                    raise ValueError('Invalid encrypted report')
                 print('\n<details><summary>Encrypted test report</summary>\n\n```', file=out)
                 print(encrypted, end='', file=out)
                 print('```\n\n</details>', file=out)
+                if report_path:
+                    try:
+                        write_report_file(report_path, encrypted)
+                    except (OSError, ValueError):
+                        print('Encrypted report file unavailable.', file=out)
         except (KeyError, OSError, ValueError, subprocess.CalledProcessError):
             print('Encrypted report unavailable.', file=out)
     result.check_returncode()
 
 
 def main(out):
+    report_path = os.environ.get('ENCRYPTED_REPORT_FILE') or None
+    if report_path:
+        clear_report_file(report_path)
     mode = os.environ['MODE']
     shard = os.environ.get('ROOT_SHARD') or None
     if shard is not None:
@@ -139,7 +184,7 @@ def main(out):
             if shard is not None:
                 cmd.extend(['--root-shard', shard])
             result = subprocess.run(cmd, pass_fds=(fd,), capture_output=True, text=True)
-            publish(result, out, failures, tree)
+            publish(result, out, failures, tree, report_path=report_path)
 
 
 if __name__ == '__main__':
