@@ -224,6 +224,12 @@ export function HookInspector({ hookId }: { hookId: string }) {
       <div className="doc-scroll min-h-0 flex-1 overflow-auto p-4">
         {tab === "overview" ? (
           <div data-testid="hook-overview" className="flex flex-col gap-4">
+            {hook.duplicateStatus.status === "check-incomplete" ? (
+              <Alert variant="warning">
+                <TriangleAlertIcon className="size-4" />
+                <AlertDescription className="text-xs">{hook.duplicateStatus.detail}</AlertDescription>
+              </Alert>
+            ) : null}
             {state.hookRead?.reach ? <CapabilityReach reach={state.hookRead.reach} scope="This check reads the hook declaration and any script shown in Source." /> : null}
 
             {hook.sourceKind === "library" || hook.approvalHash || hook.approvalStatus ? (
@@ -315,7 +321,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
               </Alert>
             ) : null}
 
-            {hook.duplicateStatus.status !== "unique" ? (
+            {hook.duplicateStatus.status !== "unique" && hook.duplicateStatus.status !== "check-incomplete" ? (
               <section className="flex flex-col gap-2">
                 <Cap>Duplicate / shadow status</Cap>
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft p-3 text-xs text-warning-foreground">

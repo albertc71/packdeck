@@ -1,0 +1,83 @@
+// Intent: a reported PostToolUse pair became unique and not loaded when a profile plugin's skills folder closed.
+// VISION.md: name the failed read instead of guessing. A confirmed duplicate must not disappear with its neighbour.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileOnlyEnv } from "./agent-env.ts";
+import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
+import { denyEntry, denyList, denyRead, readsEverything } from "./deny-read.ts";
+import { skillHookProfile } from "./skill-hook-profile.ts";
+
+const skip = readsEverything || passesThrough;
+
+test("bounded check: a closed skill folder leaves only the hidden Claude Code hook pairs unchecked", { skip }, (t) => {
+  const { home, homes, engine } = agentFolders(t);
+  const plugin = skillHookProfile(t, engine, home, homes.claude, homes.packdeck, homes.codex);
+  const settings = path.join(homes.claude, "settings.json");
+  const config = JSON.parse(fs.readFileSync(settings, "utf8"));
+  config.hooks.PostToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: "echo build complete" }] });
+  fs.writeFileSync(settings, JSON.stringify(config));
+  const routes = ["skills/ship", "skills/audit", "claude-skills/review"];
+  const folders = ["skills", "claude-skills", ...routes, "grok-skills", "grok-skills/review"];
+  const read = (folder?: string, canEnter = false) => {
+    const warnings: string[] = [];
+    const rows = engine.hooks({ event: "PostToolUse" }, undefined, undefined, (name) => warnings.push(name));
+    const affected = routes.filter((route) => route === folder || route.split("/")[0] === folder);
+    assert.deepEqual(warnings, affected.length ? [path.join(plugin, folder!)] : [], folder);
+    assert.equal(rows.find(({ command }) => command === "echo build complete")?.duplicateStatus.status, "unique", folder);
+    for (const route of routes) {
+      const pair = rows.filter(({ command }) => command?.endsWith(` ${path.basename(route)} complete`));
+      const status = !canEnter && affected.includes(route) ? "check-incomplete" : "active-duplicate";
+      assert.deepEqual(pair.map((item) => item.sourceKind).sort(), ["installed", "library"], route);
+      for (const row of pair) {
+        assert.deepEqual([row.duplicateStatus.status, row.duplicateStatus.harnesses], [status, ["claude"]], `${row.sourceKind} ${route}, ${folder ?? "all open"}`);
+      }
+    }
+  };
+  read();
+  for (const folder of folders) {
+    const dir = path.join(plugin, folder);
+    assert.ok(fs.statSync(dir).isDirectory());
+    // With only listing denied, Packdeck can still read each recorded skill by name.
+    for (const deny of [denyRead, denyEntry, denyList]) closed([dir], () => read(folder, deny === denyList), deny);
+  }
+  read();
+  closed([path.join(plugin, "skills/ship/SKILL.md")], () => {
+    const warnings: string[] = [];
+    engine.hooks(undefined, undefined, undefined, (name) => warnings.push(name));
+    assert.deepEqual(warnings, [], "a file denial is not a folder denial");
+  });
+});
+
+// After a library edit the generated copy can still run the old command. Only that copy can settle the match.
+test("the settings row does not turn unique when a closed skill holds the previous command", { skip }, (t) => {
+  const { home, homes, engine } = agentFolders(t);
+  const plugin = skillHookProfile(t, engine, home, homes.claude, homes.packdeck);
+  const [ship] = engine.hooks({ sourceKind: "library" });
+  fs.writeFileSync(ship.sourceFile, fs.readFileSync(ship.sourceFile, "utf8").replace("ship complete", "shipping"));
+  const status = () => engine.hooks({ sourceKind: "installed", harness: "claude" }).find(({ command }) => command === "echo ship complete")?.duplicateStatus.status;
+  assert.equal(status(), "active-duplicate");
+  closed([path.join(plugin, "skills/ship")], () => assert.equal(status(), "check-incomplete"));
+  assert.equal(status(), "active-duplicate");
+});
+
+test("packdeck hooks warns once beside plain and filtered JSON results without hiding either start", { skip }, (t) => {
+  const { home, homes, engine } = agentFolders(t);
+  const folder = path.join(skillHookProfile(t, engine, home, homes.claude, homes.packdeck), "skills");
+  const hooks = (...args: string[]) => spawnSync(process.execPath, [path.join(import.meta.dirname, "../src/bin.js"), "hooks", ...args, "--harness", "claude"], {
+    env: fileOnlyEnv(home), cwd: home, encoding: "utf8",
+  });
+  closed([folder], () => {
+    const plain = hooks("--event", "PostToolUse");
+    const json = hooks("list", "--source", "installed", "--event", "PostToolUse", "--json");
+    for (const { status, stderr } of [plain, json]) {
+      assert.equal(status, 0, stderr);
+      assert.equal(stderr.split(folder).length, 2, stderr);
+      assert.match(stderr, /EACCES.*could not check.*hooks.*Claude Code.*skills/);
+    }
+    assert.equal(plain.stdout.match(/check-incomplete$/gm)?.length, 2, plain.stdout);
+    assert.deepEqual(JSON.parse(json.stdout).map((row: { duplicateStatus: { status: string } }) => row.duplicateStatus.status), ["check-incomplete"]);
+  });
+});

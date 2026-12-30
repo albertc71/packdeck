@@ -1715,19 +1715,30 @@ function publishedSkillDirs(
   return found;
 }
 
+function readSkillHooksFile(file: string): Buffer | null {
+  try {
+    return fs.readFileSync(file);
+  } catch {
+    return null;
+  }
+}
+
 // Claude Code alone reads the hooks a published skill's front matter declares.
 export function pluginSkillHooks(
   pluginDir: string, slug: string, anyLauncher = false, manifest?: Record<string, unknown> | null,
+  unopened?: (closed: ClosedFolder) => void,
 ): DedupeItem[] {
   const resolvedManifest = manifest !== undefined ? manifest : readJsonSafe(path.join(pluginDir, ".claude-plugin/plugin.json"), [], "claude");
   const items: DedupeItem[] = [];
-  for (const { skill } of publishedSkillDirs(pluginDir, resolvedManifest, slug)) {
-    if (skill.unreadable) continue;
+  for (const { skill } of publishedSkillDirs(pluginDir, resolvedManifest, slug, undefined, unopened)) {
     const file = path.join(skill.directory, "SKILL.md");
-    let bytes: Buffer;
-    try {
-      bytes = fs.readFileSync(file);
-    } catch {
+    const bytes = skill.unreadable ? null : readSkillHooksFile(file);
+    if (!bytes) {
+      // A folder can list SKILL.md yet deny entry. A closed file alone is not a closed folder.
+      if (unopened) {
+        const closed = outermostClosed(skill.directory);
+        if (closed) unopened(closed);
+      }
       continue;
     }
     const declared = gateFrontMatter(bytes)?.values.get("hooks");
