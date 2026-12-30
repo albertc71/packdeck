@@ -3457,8 +3457,8 @@ export function openEngine(options: EngineOptions) {
         return true;
       }).map(publicHookRecord);
     },
-    readHook(id: string): HookSourceRead {
-      return readHookSource(options.homes, options.home, id);
+    readHook(id: string, unopened?: DiscoverOptions["unopened"]): HookSourceRead {
+      return readHookSource(options.homes, options.home, id, unopened);
     },
     previewHookTest(id: string, hookOptions: HookTestOptions = {}): HookTestPreview {
       return previewHookTest(options.homes, options.home, id, {
@@ -3472,8 +3472,8 @@ export function openEngine(options: EngineOptions) {
         baseEnv: hookOptions.baseEnv ?? options.crewEnv,
       });
     },
-    hookGuardrails(id: string) {
-      return hookGuardrails(options.homes, options.home, id);
+    hookGuardrails(id: string, unopened?: DiscoverOptions["unopened"]) {
+      return hookGuardrails(options.homes, options.home, id, unopened);
     },
     saveHookGuardrail(id: string, input: HookGuardrailInput) {
       return draftStep("save a hook guardrail", () => saveHookGuardrail(options.homes, options.home, id, input, options.crewEnv));
@@ -3525,8 +3525,8 @@ export function openEngine(options: EngineOptions) {
         return true;
       });
     },
-    readAgent(id: string): AgentSourceRead {
-      return readAgentSource(options.homes, options.home, id);
+    readAgent(id: string, unopened?: DiscoverOptions["unopened"]): AgentSourceRead {
+      return readAgentSource(options.homes, options.home, id, unopened);
     },
     toggleAgent(id: string, enabled: boolean, harness?: HarnessId, mode?: "named", told?: HarnessId[]): AgentToggleResult {
       return toggleAgent(options.home, options, id, enabled, harness, mode, told);

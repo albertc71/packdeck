@@ -206,9 +206,15 @@ function mergeClosedFolders(
   emptied = engine.emptiedAgentFolders(),
 ): ClosedFolder[] {
   const closed = [...engine.closedAgentFolders(), ...emptied];
-  const seen = new Map<string, ClosedFolder>(closed.map((folder) => [folder.path, folder]));
-  for (const folder of extra) {
-    if (!insideClosed(closed, folder.path) && !seen.has(folder.path)) seen.set(folder.path, folder);
+  const seen = new Map<string, ClosedFolder>();
+  const add = (folder: ClosedFolder) => {
+    const key = path.resolve(folder.path);
+    if (!seen.has(key)) seen.set(key, folder);
+  };
+  for (const folder of closed) add(folder);
+  const extras = [...extra].sort((a, b) => path.resolve(a.path).length - path.resolve(b.path).length);
+  for (const folder of extras) {
+    if (!insideClosed([...seen.values()], folder.path)) add(folder);
   }
   return [...seen.values()];
 }
@@ -219,8 +225,23 @@ function showingClosed<T>(
 ): { result: T; leftOut: ClosedFolder[] } {
   const emptied = engine.emptiedAgentFolders();
   const extra: ClosedFolder[] = [];
-  const result = whileShowing(() => work((folder, error) => extra.push({ path: folder, error })), emptied);
+  const record: DiscoverOptions["unopened"] = (folder, error) => extra.push({ path: folder, error });
+  const result = whileShowing(() => work(record), emptied, record);
   return { result, leftOut: mergeClosedFolders(engine, extra, emptied) };
+}
+
+function withClosedNotices<T>(
+  engine: ReturnType<typeof engineFromEnv>,
+  work: (unopened: DiscoverOptions["unopened"]) => T,
+): T {
+  const emptied = engine.emptiedAgentFolders();
+  const extra: ClosedFolder[] = [];
+  const record: DiscoverOptions["unopened"] = (folder, error) => extra.push({ path: folder, error });
+  try {
+    return whileShowing(() => work(record), emptied, record);
+  } finally {
+    printClosedFolders(mergeClosedFolders(engine, extra, emptied));
+  }
 }
 
 function printClosedFolders(folders: readonly ClosedFolder[]): void {
@@ -791,7 +812,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "read") {
       const id = required(positionalArgs(rest.slice(1))[0], "hooks read needs a hook id");
-      const result = whileShowing(() => engine.readHook(id), engine.emptiedAgentFolders());
+      const result = withClosedNotices(engine, (unopened) => engine.readHook(id, unopened));
       if (asJson) {
         emit(result);
       } else {
@@ -818,7 +839,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         return;
       }
       if (parsed.listCases) {
-        const cases = whileShowing(() => engine.hookGuardrails(parsed.id), engine.emptiedAgentFolders());
+        const cases = withClosedNotices(engine, (unopened) => engine.hookGuardrails(parsed.id, unopened));
         if (asJson) emit(cases);
         else if (!cases.length) console.log("No saved guardrails for this hook.");
         else for (const fixture of cases) console.log(`${fixture.id}  ${visible(fixture.name)}  (expect ${fixture.expect})`);
@@ -1060,7 +1081,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "read") {
       const id = required(positionalArgs(rest.slice(1))[0], "agents read needs an agent id");
-      const result = whileShowing(() => engine.readAgent(id), engine.emptiedAgentFolders());
+      const result = withClosedNotices(engine, (unopened) => engine.readAgent(id, unopened));
       if (asJson) {
         emit(result);
       } else {
