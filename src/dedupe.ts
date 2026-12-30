@@ -10,16 +10,18 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { antigravityRefusedEntries, buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
+import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
 import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, packParts, PARTS_RECORD, PLAIN_WORD, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, firstLineProgram, gateFrontMatter, installedAt, isSafeRelativeCommandPath, packParts, PARTS_RECORD, PLAIN_WORD, readCommandRecord, ROOT_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
+import type { FolderView } from "./returned-skills.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
-import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 
@@ -771,6 +773,7 @@ export function canonicalSkillIdentity(
   baseRoot?: string,
   // Where a link in a folder a switch moved led before it.
   ledTo: (file: string) => string = (file) => file,
+  boundary?: string,
 ): CanonicalIdentity | null {
   let isSymlink = false;
   let symlinkTarget: string | undefined;
@@ -793,6 +796,10 @@ export function canonicalSkillIdentity(
       isSymlink = true;
     }
     realRoot = resolveLinks(directory);
+    if (boundary !== undefined && !insideRoot(realRoot, [boundary])) {
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} links outside the plugin copy` });
+      return null;
+    }
     if (isSymlink) symlinkTarget = realRoot;
     if (!fs.statSync(realRoot).isDirectory()) {
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} is not a directory` });
@@ -845,6 +852,10 @@ export function canonicalSkillIdentity(
         let stat: fs.Stats;
         try {
           target = resolveLinks(ledTo(full));
+          if (boundary !== undefined && !insideRoot(target, [boundary])) {
+            pushWarningOnce(warnings, { code: "unreadable-path", harness, path: full, message: `${full} links outside the plugin copy` });
+            continue;
+          }
           stat = fs.statSync(target);
         } catch (error) {
           pushLinkWarning(warnings, full, error, harness);
@@ -1571,7 +1582,30 @@ export function pluginHooks(
   return items;
 }
 
-function publishedSkillDirs(pluginDir: string, manifest: Record<string, unknown> | null, slug: string) {
+function boundedFolderView(realRoot: string, warn: (place: string) => void): FolderView {
+  const checked = (place: string): string => {
+    const real = resolveLinks(place);
+    if (!insideRoot(real, [realRoot])) {
+      warn(place);
+      throw Object.assign(new Error(`EACCES: path outside plugin copy, '${place}'`), { code: "EACCES" });
+    }
+    return real;
+  };
+  return {
+    real: checked,
+    list: (place) => fs.readdirSync(checked(place), { withFileTypes: true }),
+    stat: (place) => fs.statSync(checked(place)),
+    isLink: (place) => fs.lstatSync(place).isSymbolicLink(),
+    textAt: checked,
+  };
+}
+
+function publishedSkillDirs(
+  pluginDir: string,
+  manifest: Record<string, unknown> | null,
+  slug: string,
+  boundary?: { root: string; realRoot: string; warnings: DedupeWarning[]; harness: HarnessId },
+) {
   const rawSkillRoots = manifest?.skills;
   const skillRoots = typeof rawSkillRoots === "string"
     ? [rawSkillRoots]
@@ -1580,14 +1614,83 @@ function publishedSkillDirs(pluginDir: string, manifest: Record<string, unknown>
       : ["./skills/"];
   const seen = new Set<string>();
   const found: Array<{ absRoot: string; skill: ReturnType<typeof discoverSkills>[number] }> = [];
+  const escaped = new Set<string>();
+  const view = boundary
+    ? boundedFolderView(boundary.realRoot, (place) => {
+        escaped.add(place);
+        pushWarningOnce(boundary.warnings, { code: "unreadable-path", harness: boundary.harness, path: place, message: `${place} links outside ${pluginDir}` });
+      })
+    : undefined;
   for (const relRoot of skillRoots) {
-    const absRoot = path.resolve(pluginDir, relRoot);
-    if (!insideRoot(absRoot, [pluginDir]) || !fs.existsSync(absRoot)) continue;
-    for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, { keepUnreadable: true })) {
-      const resolved = normalizePath(skill.directory);
-      if (seen.has(resolved)) continue;
-      seen.add(resolved);
-      found.push({ absRoot, skill });
+    let absRoot = path.resolve(pluginDir, relRoot);
+    if (boundary) {
+      const checked = resolveManifestSubpath(pluginDir, relRoot, boundary.realRoot);
+      if (checked.status !== "inside") {
+        if (checked.status === "outside" || checked.status === "invalid" || checked.status === "closed") {
+          pushWarningOnce(boundary.warnings, {
+            code: "unreadable-path",
+            harness: boundary.harness,
+            path: absRoot,
+            message: checked.status === "closed"
+              ? `${absRoot} could not be opened (${checked.error.code ?? "error"})`
+              : `${relRoot} points outside ${pluginDir}`,
+          });
+        }
+        continue;
+      }
+      absRoot = checked.full;
+    } else if (!insideRoot(absRoot, [pluginDir])) {
+      continue;
+    }
+    try {
+      if (!fs.existsSync(absRoot)) continue;
+      for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, {
+        keepUnreadable: true,
+        ...(view ? { view } : {}),
+        ...(boundary ? {
+          unopened: (place: string, error: NodeJS.ErrnoException) => {
+            if (escaped.has(place)) return;
+            pushWarningOnce(boundary.warnings, {
+              code: "unreadable-path",
+              harness: boundary.harness,
+              path: place,
+              message: `${place} could not be opened (${error.code ?? "error"})`,
+            });
+          },
+        } : {}),
+      })) {
+        if (boundary) {
+          if (skill.unreadable) {
+            const file = path.join(skill.directory, "SKILL.md");
+            if (!escaped.has(file)) {
+              pushWarningOnce(boundary.warnings, {
+                code: "unreadable-path",
+                harness: boundary.harness,
+                path: file,
+                message: `${file} could not be read (${skill.unreadable})`,
+              });
+            }
+            continue;
+          }
+          const checkedSkill = resolveWithinPlugin(skill.directory, boundary.root, boundary.realRoot);
+          if (checkedSkill.status !== "inside") {
+            if (checkedSkill.status === "outside" || checkedSkill.status === "closed") {
+              pushWarningOnce(boundary.warnings, { code: "unreadable-path", harness: boundary.harness, path: skill.directory, message: checkedSkill.status === "outside" ? `${skill.directory} links outside ${pluginDir}` : `${skill.directory} could not be opened (${checkedSkill.error.code ?? "error"})` });
+            }
+            continue;
+          }
+        }
+        const resolved = normalizePath(skill.directory);
+        if (seen.has(resolved)) continue;
+        seen.add(resolved);
+        found.push({ absRoot, skill });
+      }
+    } catch (error) {
+      if (boundary) {
+        pushWarningOnce(boundary.warnings, { code: "unreadable-path", harness: boundary.harness, path: absRoot, message: `${absRoot} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+        continue;
+      }
+      throw error;
     }
   }
   return found;
@@ -1828,7 +1931,17 @@ function scanAgentDirectory(
   warnings: DedupeWarning[],
   harness?: HarnessId,
   within?: string,
+  boundary?: { root: string; realRoot: string },
 ): void {
+  if (boundary) {
+    const checked = resolveWithinPlugin(dir, boundary.root, boundary.realRoot);
+    if (checked.status !== "inside") {
+      if (checked.status === "outside" || checked.status === "closed") {
+        pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: checked.status === "outside" ? `${dir} links outside the plugin copy` : `${dir} could not be opened (${checked.error.code ?? "error"})` });
+      }
+      return;
+    }
+  }
   const dirLstat = within !== undefined ? lstatIf(dir) : fs.lstatSync(dir, { throwIfNoEntry: false });
   if (!dirLstat) return;
   if (dirLstat.isSymbolicLink()) {
@@ -1843,16 +1956,26 @@ function scanAgentDirectory(
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch (error) {
-    warnings.push({ code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+    pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     return;
   }
+  const checkBound = (target: string): boolean => {
+    if (!boundary) return true;
+    const checked = resolveWithinPlugin(target, boundary.root, boundary.realRoot);
+    if (checked.status === "inside") return true;
+    if (checked.status === "outside" || checked.status === "closed") {
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: target, message: checked.status === "outside" ? `${target} links outside the plugin copy` : `${target} could not be opened (${checked.error.code ?? "error"})` });
+    }
+    return false;
+  };
   const scanNestedAgent = (parent: string, fallbackName: string): void => {
     const nested = path.join(parent, "agent.md");
+    if (!checkBound(nested)) return;
     try {
       if (fs.lstatSync(nested, { throwIfNoEntry: false }) === undefined) return;
     } catch (error) {
-      if (!isShowing()) throw error;
-      warnings.push({ code: "unreadable-path", harness, path: parent, message: `${parent} could not be opened (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+      if (!boundary && !isShowing()) throw error;
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: parent, message: `${parent} could not be opened (${(error as NodeJS.ErrnoException).code ?? "error"})` });
       return;
     }
     const identity = canonicalFileIdentity(nested, warnings, harness);
@@ -1864,10 +1987,12 @@ function scanAgentDirectory(
     const full = path.join(dir, entry.name);
     if (SKIP_DIRS.has(entry.name) || isLeftOut(full)) continue;
     if (entry.isDirectory()) {
+      if (!checkBound(full)) continue;
       scanNestedAgent(full, entry.name);
       continue;
     }
     if (entry.isSymbolicLink()) {
+      if (!checkBound(full)) continue;
       try {
         const stat = fs.statSync(full);
         if (stat.isDirectory()) {
@@ -1880,6 +2005,7 @@ function scanAgentDirectory(
       }
     }
     if (!SUBAGENT_FILE.test(entry.name)) continue;
+    if (!checkBound(full)) continue;
     const identity = canonicalFileIdentity(full, warnings, harness);
     if (!identity) continue;
     const fallbackName = entry.name.replace(SUBAGENT_FILE, "");
@@ -3246,7 +3372,8 @@ function probeAntigravityEntry(
 // three things must tie the copy to Packdeck. Its own list of parts is often the only one left: removing a pack takes the
 // generated plugin away, and a copy the person installed has no record. A closed copy hides that list, so dedupe warns on any
 // closed pd-* copy it cannot inspect, while a caller watching unopened folders hears of it only when that folder itself is
-// closed and one of the other two ties it to Packdeck.
+// closed and one of the other two ties it to Packdeck. Only the duplicate check needs copies without hooks.json; the
+// hook readers, including Loadout, must not start opening their metadata.
 export function formerAntigravityCopies(
   home: string,
   gemini: string,
@@ -3254,6 +3381,7 @@ export function formerAntigravityCopies(
   recorded: readonly string[],
   warnings?: DedupeWarning[],
   onClosed?: (slug: string, folder: string, error: NodeJS.ErrnoException) => void,
+  parts: "hooks" | "all" = "hooks",
 ): { slug: string; folder: string }[] {
   const root = path.join(gemini, "plugins");
   const generated = path.join(home, "generated", "marketplace", "plugins");
@@ -3276,13 +3404,11 @@ export function formerAntigravityCopies(
       if (!probeAntigravityEntry(folder, "dir", folder, warnings)) continue;
       if (!probeAntigravityEntry(path.join(folder, "hooks.json"), "file", folder, warnings)) {
         // Reuse the probe's warning above and report only when this folder itself is closed and tied outside it.
-        if (onClosed && !closedBy(root)) {
-          const error = closedBy(folder);
-          if (error && (known.has(normalizePath(path.join(place, slug))) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings))) {
-            onClosed(slug, folder, error);
-          }
+        const error = closedBy(folder);
+        if (error && onClosed && !closedBy(root) && (known.has(normalizePath(path.join(place, slug))) || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings))) {
+          onClosed(slug, folder, error);
         }
-        continue;
+        if (error || parts === "hooks") continue;
       }
       const tied = known.has(normalizePath(path.join(place, slug)))
         || probeAntigravityEntry(path.join(generated, slug), "dir", path.join(generated, slug), warnings)
@@ -3337,6 +3463,7 @@ export function loadedPlugins(
   warnings?: DedupeWarning[],
   unopened?: DiscoverOptions["unopened"],
   unopenedPlugin?: UnopenedPlugin,
+  formerParts: "hooks" | "all" = "all",
 ): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const state = loadState(home);
@@ -3378,7 +3505,7 @@ export function loadedPlugins(
     const onClosed = unopenedPlugin && ((slug: string, folder: string, error: NodeJS.ErrnoException) => {
       if (enabled(slug)) unopenedPlugin(folder, error);
     });
-    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed)) {
+    for (const { slug, folder } of formerAntigravityCopies(home, homes.gemini, current, recorded, warnings, onClosed, formerParts)) {
       if (enabled(slug)) plugins.push({ harness: "antigravity", slug, folder, installedInCodex: false });
     }
   }
@@ -3394,13 +3521,25 @@ function publishedHooks(
 
 function scanPublishedPluginForHarness(
   pluginDir: string,
-  profile: Profile,
+  profile: Profile | undefined,
   slug: string,
   harness: CopyHarness,
   warnings: DedupeWarning[],
+  options: { itemsManifest?: Record<string, unknown> | null; enforceBoundary?: boolean; scanItems?: boolean } = {},
 ): DedupeItem[] {
   if (!fs.existsSync(pluginDir)) return [];
   const items: DedupeItem[] = [];
+  const enforceBoundary = options.enforceBoundary === true;
+  let realRoot: string | undefined;
+  if (enforceBoundary) {
+    try {
+      realRoot = resolveLinks(pluginDir);
+    } catch (error) {
+      pushLinkWarning(warnings, pluginDir, error, harness, false);
+      return [];
+    }
+  }
+  const boundary = enforceBoundary && realRoot ? { root: pluginDir, realRoot, warnings, harness } : undefined;
   const manifestRel = harness === "codex"
     ? ".codex-plugin/plugin.json"
     : harness === "antigravity"
@@ -3408,68 +3547,118 @@ function scanPublishedPluginForHarness(
       : harness === "grok" && fs.lstatSync(path.join(pluginDir, "plugin.json"), { throwIfNoEntry: false })
         ? "plugin.json"
         : ".claude-plugin/plugin.json";
-  const manifest = readJsonSafe(path.join(pluginDir, manifestRel), warnings, harness);
+  const isFormerAgy = !profile && harness === "antigravity";
+  const agyHooksFile = path.resolve(pluginDir, "hooks.json");
+  // Hook-free former copies keep skipping hook metadata reads so rejected links never open plugin.json.
+  const readHookMeta = !isFormerAgy || (
+    (!boundary || resolveWithinPlugin(agyHooksFile, boundary.root, boundary.realRoot).status === "inside") &&
+    probeAntigravityEntry(agyHooksFile, "file", agyHooksFile, warnings)
+  );
+  const manifestPath = path.join(pluginDir, manifestRel);
+  const rootManifest = readHookMeta && (!boundary || resolveWithinPlugin(manifestPath, boundary.root, boundary.realRoot).status === "inside")
+    ? readJsonSafe(manifestPath, warnings, harness)
+    : null;
+  const itemsManifest = options.itemsManifest !== undefined ? options.itemsManifest : rootManifest;
+  const scanItems = options.scanItems !== false;
 
   // 1. Published skills from the harness's manifest roots.
-  for (const { absRoot, skill } of publishedSkillDirs(pluginDir, manifest, slug)) {
-    const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot);
-    if (!identity) continue;
-    items.push({
-      id: `published:${slug}:skill:${skill.name}`,
-      kind: "skill",
-      name: skill.name,
-      root: `published:${slug}`,
-      sourceKind: "profile",
-      profileName: profile.name,
-      slug,
-      path: skill.directory,
-      identity,
-      targetHarnesses: [harness],
-    });
-  }
-  if (harness === "claude") {
-    for (const hook of pluginSkillHooks(pluginDir, slug, false, manifest)) {
-      items.push({ ...hook, sourceKind: "profile", profileName: profile.name, slug, targetHarnesses: [harness] });
+  if (scanItems) {
+    for (const { absRoot, skill } of publishedSkillDirs(pluginDir, itemsManifest, slug, boundary)) {
+      const identity = canonicalSkillIdentity(skill.directory, warnings, harness, absRoot, undefined, boundary?.realRoot);
+      if (!identity) continue;
+      items.push({
+        id: `published:${slug}:skill:${skill.name}`,
+        kind: "skill",
+        name: skill.name,
+        root: `published:${slug}`,
+        sourceKind: "profile",
+        profileName: profile?.name,
+        slug,
+        path: skill.directory,
+        identity,
+        targetHarnesses: [harness],
+      });
+    }
+    if (harness === "claude") {
+      for (const hook of pluginSkillHooks(pluginDir, slug, false, itemsManifest)) {
+        items.push({ ...hook, sourceKind: "profile", profileName: profile?.name, slug, targetHarnesses: [harness] });
+      }
     }
   }
 
-  // 2. Published hooks for this harness.
-  const hooksRel = harness === "antigravity" ? "hooks.json"
-    : harness === "codex" && typeof manifest?.hooks === "string" ? manifest.hooks : "hooks/hooks.json";
-  items.push(...publishedHooks(path.resolve(pluginDir, hooksRel), manifest, pluginDir, harness, slug, warnings, profile));
+  // 2. Published hooks keep the bounded root manifest so hooks.ts and dedupe agree on hook eligibility.
+  if (readHookMeta) {
+    const hooksRel = harness === "antigravity" ? "hooks.json"
+      : harness === "codex" && typeof rootManifest?.hooks === "string" ? rootManifest.hooks : "hooks/hooks.json";
+    const hooksFile = path.resolve(pluginDir, hooksRel);
+    const hooksInside = !boundary || resolveWithinPlugin(hooksFile, boundary.root, boundary.realRoot).status === "inside";
+    if (hooksInside) {
+      items.push(...publishedHooks(hooksFile, rootManifest, pluginDir, harness, slug, warnings, profile));
+    }
+  }
 
   // 3. Published agents for harnesses that read plugin agents.
-  if (harness === "claude" || harness === "antigravity" || harness === "grok") {
-    const rawAgents = (harness === "claude" || harness === "antigravity") && Array.isArray(manifest?.agents)
-      ? manifest.agents.filter((entry): entry is string => typeof entry === "string")
+  if (scanItems && (harness === "claude" || harness === "antigravity" || harness === "grok")) {
+    const rawAgents = (harness === "claude" || harness === "antigravity") && Array.isArray(itemsManifest?.agents)
+      ? itemsManifest.agents.filter((entry): entry is string => typeof entry === "string")
       : null;
     if (rawAgents !== null) {
       for (const relAgent of rawAgents) {
-        const full = path.resolve(pluginDir, relAgent);
-        if (fs.lstatSync(full, { throwIfNoEntry: false }) === undefined) continue;
-        const identity = canonicalFileIdentity(full, warnings, harness);
+        let agentPath = path.resolve(pluginDir, relAgent);
+        if (boundary) {
+          const checked = resolveManifestSubpath(pluginDir, relAgent, boundary.realRoot);
+          if (checked.status !== "inside") {
+            if (checked.status === "outside" || checked.status === "invalid" || checked.status === "closed") {
+              pushWarningOnce(warnings, {
+                code: "unreadable-path",
+                harness,
+                path: agentPath,
+                message: checked.status === "closed"
+                  ? `${agentPath} could not be opened (${checked.error.code ?? "error"})`
+                  : `${relAgent} points outside ${pluginDir}`,
+              });
+            }
+            continue;
+          }
+          agentPath = checked.full;
+        }
+        try {
+          if (fs.lstatSync(agentPath, { throwIfNoEntry: false }) === undefined) continue;
+        } catch (error) {
+          pushWarningOnce(warnings, { code: "unreadable-path", harness, path: agentPath, message: `${agentPath} could not be read (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+          continue;
+        }
+        const identity = canonicalFileIdentity(agentPath, warnings, harness);
         if (!identity) continue;
-        const fallbackName = path.basename(full).replace(/\.md$/i, "");
-        const name = readAgentName(full, fallbackName);
+        const fallbackName = path.basename(agentPath).replace(/\.md$/i, "");
+        const name = readAgentName(agentPath, fallbackName);
         items.push({
           id: `published:${slug}:agent:${name}`,
           kind: "agent",
           name,
           root: `published:${slug}`,
           sourceKind: "profile",
-          profileName: profile.name,
+          profileName: profile?.name,
           slug,
-          path: full,
+          path: agentPath,
           identity,
           targetHarnesses: [harness],
         });
       }
     } else {
       const before = items.length;
-      scanAgentDirectory(path.join(pluginDir, "agents"), `published:${slug}`, items, warnings, harness);
+      scanAgentDirectory(
+        path.join(pluginDir, "agents"),
+        `published:${slug}`,
+        items,
+        warnings,
+        harness,
+        undefined,
+        boundary ? { root: boundary.root, realRoot: boundary.realRoot } : undefined,
+      );
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";
-        items[i].profileName = profile.name;
+        items[i].profileName = profile?.name;
         items[i].slug = slug;
         items[i].targetHarnesses = [harness];
       }
@@ -3567,19 +3756,97 @@ export function runDedupeCheck(
       const loadsBoth = (items: readonly DedupeItem[]) => items.every((item) => mine.some(({ slug }) => slug === item.slug));
       selection.activeDuplicates = selection.activeDuplicates.filter(({ kind, items }) =>
         items.some((item) => item.sourceKind === "root") || (kind !== "hook" && loadsBoth(items)));
-      const commandSkills = new Set<string>();
-      const publishedItems = mine.flatMap(({ folder, profile, slug, installedInCodex }) => {
-        try {
-          // A former profile's copy is compared by its hooks only, not by its skills or subagents.
-          if (!profile) {
-            const manifest = readJsonSafe(path.join(folder, "plugin.json"), warnings, copyHarness);
-            return publishedHooks(path.join(folder, "hooks.json"), manifest, folder, copyHarness, slug, warnings);
+      const publishedSkillItems: DedupeItem[] = [];
+      const agyLoadResult = copyHarness === "antigravity" && mine.some(({ profile }) => !profile)
+        ? readAntigravityPluginLoads(homes.gemini, homes.userHome ?? "")
+        : null;
+      if (agyLoadResult) {
+        const pluginsDir = path.join(homes.gemini, "plugins");
+        for (const message of agyLoadResult.warnings) {
+          pushWarningOnce(warnings, { code: "unreadable-path", harness: "antigravity", path: pluginsDir, message });
+        }
+      }
+      const readCopyCommandSkills = (folder: string, bounded: boolean): Set<string> => {
+        const local = new Set<string>();
+        const commandsFile = path.join(folder, COMMANDS_RECORD);
+        let commands: unknown[] | undefined;
+        if (bounded) {
+          let realRoot: string;
+          try {
+            realRoot = resolveLinks(folder);
+          } catch (error) {
+            pushLinkWarning(warnings, folder, error, copyHarness, false);
+            return local;
           }
-          const items = scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings);
+          // Match routeLeaf's prefix walk against the resolved root while keeping the displayed folder for item matching.
+          const record = readCommandRecord(path.join(realRoot, COMMANDS_RECORD), realRoot);
+          if (record.status === "unreadable") {
+            pushWarningOnce(warnings, {
+              code: "unreadable-path",
+              harness: copyHarness,
+              path: commandsFile,
+              message: `${commandsFile} could not be read (${record.reason})`,
+            });
+            return local;
+          }
+          commands = record.status === "ok" ? record.commands : undefined;
+        } else {
+          const parsed = readJsonSafe(commandsFile, [], copyHarness);
+          commands = Array.isArray(parsed?.commands) ? parsed.commands : undefined;
+        }
+        if (!commands) return local;
+        for (const item of commands) {
+          const skillFile = (item as { skillFile?: unknown } | null)?.skillFile;
+          if (!isSafeRelativeCommandPath(skillFile) || !COMMAND_SKILL_FILE_RE.test(skillFile)) continue;
+          local.add(normalizePath(path.join(folder, path.dirname(skillFile))));
+        }
+        return local;
+      };
+      const rawPublishedItems = mine.flatMap(({ folder, profile, slug, installedInCodex }) => {
+        try {
+          const isFormerAgy = !profile && copyHarness === "antigravity";
+          const agyLoad = isFormerAgy ? agyLoadResult?.loads.get(slug) : undefined;
+          if (isFormerAgy) {
+            for (const message of agyLoad?.warnings ?? []) {
+              pushWarningOnce(warnings, {
+                code: "unreadable-path",
+                harness: "antigravity",
+                path: folder,
+                message: message.includes(slug) ? message : `${slug}: ${message}`,
+              });
+            }
+            if (!agyLoad || (agyLoad.state === "unknown" && agyLoad.warnings.length === 0)) {
+              pushWarningOnce(warnings, {
+                code: "unreadable-path",
+                harness: "antigravity",
+                path: folder,
+                message: `${slug}: ${agyLoad?.stateDetail ?? `${folder} could not be checked`}`,
+              });
+            }
+          }
+          const agyAdmitted = Boolean(
+            agyLoad &&
+            agyLoad.state === "on" &&
+            agyLoad.folder !== null &&
+            normalizePath(agyLoad.folder) === normalizePath(folder) &&
+            agyLoad.manifestStatus === "checked" &&
+            agyLoad.manifest !== null,
+          );
+          const items = isFormerAgy
+            ? scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings, {
+                itemsManifest: agyAdmitted ? agyLoad!.manifest : null,
+                enforceBoundary: true,
+                scanItems: agyAdmitted,
+              })
+            : scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings);
           // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
-          // skill. Where one of the two agents has the skill, the command sits among the other's skills.
-          const written = readJsonSafe(path.join(folder, COMMANDS_RECORD), [], copyHarness)?.commands;
-          if (Array.isArray(written)) for (const item of written) if (typeof item?.skillFile === "string") commandSkills.add(normalizePath(path.join(folder, path.dirname(item.skillFile))));
+          // skill. Keep each record local so one copy cannot hide a sibling copy's skill.
+          const commandSkills = isFormerAgy && !agyAdmitted ? new Set<string>() : readCopyCommandSkills(folder, isFormerAgy);
+          for (const item of items) {
+            if (item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" && !commandSkills.has(normalizePath(item.path))) {
+              publishedSkillItems.push(item);
+            }
+          }
           return items;
         } catch (error) {
           const { code } = error as NodeJS.ErrnoException;
@@ -3594,7 +3861,23 @@ export function runDedupeCheck(
           return [];
         }
       });
-      selection.publishedSkills = publishedItems.flatMap((item) => item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" && !commandSkills.has(normalizePath(item.path)) ? [item.name] : []);
+      let agyExcludesUnread = false;
+      const agyExcludes = copyHarness === "antigravity" && rawPublishedItems.some((item) => item.kind === "skill")
+        ? antigravityExcludes(homes, entrySettingsText, (message) => {
+            agyExcludesUnread = true;
+            pushWarningOnce(warnings, {
+              code: "unreadable-path",
+              harness: "antigravity",
+              path: path.join(homes.gemini, "skills.json"),
+              message,
+            });
+          })
+        : [];
+      const excludedSkill = (item: DedupeItem) =>
+        item.kind === "skill" && (agyExcludesUnread || agyExcludes.some((entry) => isExactExcludeMatch(entry, path.basename(item.path))));
+      const filterAgySkills = copyHarness === "antigravity" && (agyExcludesUnread || agyExcludes.length > 0);
+      const publishedItems = filterAgySkills ? rawPublishedItems.filter((item) => !excludedSkill(item)) : rawPublishedItems;
+      selection.publishedSkills = (filterAgySkills ? publishedSkillItems.filter((item) => !excludedSkill(item)) : publishedSkillItems).map((item) => item.name);
       const loadedHooks: DedupeItem[] = [];
       const startsSame = (hook: DedupeItem, item: DedupeItem) => sameContentIn(copyHarness, item, hook) ||
         (hook.identity.startedDirectly !== undefined && !hook.asksFirst && identityIn(copyHarness, item).sha256 === hook.identity.startedDirectly);

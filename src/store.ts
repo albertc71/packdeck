@@ -41,11 +41,9 @@ export function collectingSettingsErrors<T>(reads: LibraryReads | undefined, rea
   finally { library = outer; }
 }
 
-// existsSync hides a denied lookup behind a settings link. In Library, only an absent entry or
-// a folder already named by the scan can be skipped without a file notice.
-export function settingsText(file: string): string {
-  if (!library) return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-  if (insideClosed(library.closed, file)) return "";
+// Opens a settings file by its own entry so a dangling link or a link into a closed folder throws instead of looking absent.
+export function entrySettingsText(file: string): string {
+  if (library && insideClosed(library.closed, file)) return "";
   try {
     if (!fs.lstatSync(file, { throwIfNoEntry: false })) return "";
   } catch (error) {
@@ -53,6 +51,13 @@ export function settingsText(file: string): string {
     throw error;
   }
   return fs.readFileSync(file, "utf8");
+}
+
+// existsSync hides a denied lookup behind a settings link. In Library, only an absent entry or
+// a folder already named by the scan can be skipped without a file notice.
+export function settingsText(file: string): string {
+  if (!library) return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  return entrySettingsText(file);
 }
 
 // Readers that already tolerate invalid input can still name it in the Library without changing
