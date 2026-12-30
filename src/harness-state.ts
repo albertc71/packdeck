@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
+import { jsonObjectEntries } from "./json-edit.ts";
 import { pluginSlug, readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
@@ -530,6 +531,68 @@ export function readJsonSettings(file: string, read: SettingsReader = readIf, on
     const message = unreadSetting(file, error);
     onUnread?.(message);
     return {};
+  }
+}
+
+export interface AntigravityRepeatedKeys {
+  pluginsMap: boolean;
+  pluginIds: string[];
+  enabledIn: string[];
+}
+
+// agy 1.6.4, 1.6.5 and 1.6.6 ignore all config.json plugin entries when the file repeats "plugins", a plugin ID inside
+// "plugins", or "enabled" inside a plugin entry (including JSON-escaped spellings and entries with no folder). Repeated
+// keys outside those positions are accepted.
+export function antigravityRepeatedKeys(text: string): AntigravityRepeatedKeys {
+  const none: AntigravityRepeatedKeys = { pluginsMap: false, pluginIds: [], enabledIn: [] };
+  if (!text.trim()) return none;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return none;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return none;
+  let pluginsCount = 0;
+  let pluginsSpan: { open: number; close: number } | undefined;
+  for (const { key, span } of jsonObjectEntries(text)) {
+    if (key !== "plugins") continue;
+    pluginsCount += 1;
+    if (pluginsCount > 1) return { pluginsMap: true, pluginIds: [], enabledIn: [] };
+    if (text[span.valueStart] === "{") pluginsSpan = { open: span.valueStart, close: span.valueEnd - 1 };
+  }
+  if (!pluginsSpan) return none;
+  const seenIds = new Set<string>();
+  const pluginIds = new Set<string>();
+  const enabledIn = new Set<string>();
+  for (const { key: id, span: entrySpan } of jsonObjectEntries(text, pluginsSpan)) {
+    if (seenIds.has(id)) pluginIds.add(id);
+    else seenIds.add(id);
+    if (text[entrySpan.valueStart] !== "{") continue;
+    let seenEnabled = false;
+    for (const { key: field } of jsonObjectEntries(text, { open: entrySpan.valueStart, close: entrySpan.valueEnd - 1 })) {
+      if (field !== "enabled") continue;
+      if (seenEnabled) enabledIn.add(id);
+      else seenEnabled = true;
+    }
+  }
+  return { pluginsMap: false, pluginIds: [...pluginIds], enabledIn: [...enabledIn] };
+}
+
+export function hasAntigravityRepeatedKeys(repeated: AntigravityRepeatedKeys): boolean {
+  return repeated.pluginsMap || repeated.pluginIds.length > 0 || repeated.enabledIn.length > 0;
+}
+
+export function readAntigravitySettings(file: string, read: SettingsReader = readIf): { plugins: unknown; repeated: boolean } {
+  const text = read(file);
+  if (!text.trim()) return { plugins: undefined, repeated: false };
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
+    return { plugins: (parsed as Record<string, unknown>).plugins, repeated: hasAntigravityRepeatedKeys(antigravityRepeatedKeys(text)) };
+  } catch (error) {
+    unreadSetting(file, error);
+    return { plugins: undefined, repeated: false };
   }
 }
 

@@ -10,7 +10,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, outermostClosed, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
-import { antigravityExcludes, antigravityRefusedEntries, buildInstalledInventory, isExactExcludeMatch, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
+import { antigravityExcludes, antigravityRefusedEntries, antigravityRepeatedKeys, buildInstalledInventory, hasAntigravityRepeatedKeys, isExactExcludeMatch, normalizePath, readAntigravitySettings, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { normalizeHookEvent } from "./hook-blocking.ts";
 import { plainlyQuoted, readHookHome, unknownHome, withoutComments, type HomeReading, type HookHome } from "./hook-home.ts";
 import { readAntigravityPluginLoads, resolveManifestSubpath, resolveWithinPlugin } from "./native-plugins.ts";
@@ -3332,9 +3332,30 @@ export function antigravityPluginSetting(setting: unknown): boolean | undefined 
   return enabled === undefined ? true : typeof enabled === "boolean" ? enabled : undefined;
 }
 
-export function antigravityPluginEnabled(plugins: unknown, slug: string): boolean {
-  if (antigravityRefusedEntries(plugins).length > 0) return true;
+export function antigravityPluginEnabled(plugins: unknown, slug: string, repeated = false): boolean {
+  if (repeated || antigravityRefusedEntries(plugins).length > 0) return true;
   return (plugins as Record<string, { enabled?: unknown }> | null | undefined)?.[slug]?.enabled !== false;
+}
+
+function readAntigravityConfig(filePath: string): { plugins: unknown; repeated: boolean } {
+  if (readingLibrary()) return readAntigravitySettings(filePath);
+  const lstat = lstatIf(filePath);
+  if (!lstat) return { plugins: undefined, repeated: false };
+  let text: string;
+  try {
+    text = fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    pushLinkWarning([], filePath, error, "antigravity", lstat.isSymbolicLink());
+    return { plugins: undefined, repeated: false };
+  }
+  try {
+    const raw = JSON.parse(text);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { plugins: undefined, repeated: false };
+    return { plugins: (raw as Record<string, unknown>).plugins, repeated: hasAntigravityRepeatedKeys(antigravityRepeatedKeys(text)) };
+  } catch (error) {
+    pushWarningOnce([], { code: "unreadable-path", harness: "antigravity", path: filePath, message: `${filePath} is not valid JSON (${(error as Error).message})` });
+    return { plugins: undefined, repeated: false };
+  }
 }
 
 interface LoadedPlugin {
@@ -3473,12 +3494,12 @@ export function loadedPlugins(
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings, unopened);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
   const config = path.join(homes.gemini, "config.json");
-  const agySettings = (readingLibrary() ? readJsonSettings(config) : readJsonSafe(config, [], "antigravity", homes.userHome ?? ""))?.plugins;
+  const agyConfig = readAntigravityConfig(config);
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const places: Record<CopyHarness, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
     claude: { root: generated, loads: (_, on) => on },
     codex: { root: generated, loads: (_, on) => on },
-    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agySettings, slug) },
+    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agyConfig.plugins, slug, agyConfig.repeated) },
     grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
   };
   const plugins: LoadedPlugin[] = COPY_HARNESSES

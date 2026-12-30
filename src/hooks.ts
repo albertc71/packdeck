@@ -48,7 +48,7 @@ import {
   type DedupeWarning,
 } from "./dedupe.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
-import { normalizePath, readJsonSettings, type SettingsReader } from "./harness-state.ts";
+import { antigravityRepeatedKeys, hasAntigravityRepeatedKeys, normalizePath, readAntigravitySettings, type SettingsReader } from "./harness-state.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, unknownHome, type HomeReader, type HomeReading } from "./hook-home.ts";
 import { isRecord, MAX_SCAN_FILE_BYTES, parseJsonOrJsonc } from "./hook-settings.ts";
@@ -4393,14 +4393,30 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     if (!files.has(file)) files.set(file, read(file));
     return files.get(file)!;
   };
+  const agyConfigs = new Map<string, { plugins: unknown; repeated: boolean }>();
+  const auditedAntigravityConfig = (file: string) => {
+    if (!agyConfigs.has(file)) {
+      if (readingLibrary()) {
+        agyConfigs.set(file, readAntigravitySettings(file));
+      } else {
+        const text = safeReadText(file) ?? "";
+        const value = parseJsonOrJsonc(text)?.value;
+        agyConfigs.set(file, {
+          plugins: isRecord(value) ? value.plugins : undefined,
+          repeated: hasAntigravityRepeatedKeys(antigravityRepeatedKeys(text)),
+        });
+      }
+    }
+    return agyConfigs.get(file)!;
+  };
   for (const { id, where, reader } of audited) {
     if (reader !== "antigravity" || !declaredEntries.has(id) || approved.has(id)) continue;
     const slug = path.basename(where);
     if (loaded.get(id)?.some((copy) => copy.harness === "antigravity" && copy.slug === slug)) continue;
     const agentHome = path.dirname(path.dirname(where));
     const config = path.join(agentHome, "config.json");
-    const settings = auditedJson(config, readingLibrary() ? readJsonSettings : pluginJson);
-    if (unreadInLibrary(config) || !antigravityPluginEnabled(settings.plugins, slug)) continue;
+    const settings = auditedAntigravityConfig(config);
+    if (unreadInLibrary(config) || !antigravityPluginEnabled(settings.plugins, slug, settings.repeated)) continue;
     const hooksFile = path.join(where, "hooks.json");
     const groups = auditedJson(hooksFile);
     if (!enabledAntigravityGroup(groups[id])) continue;
