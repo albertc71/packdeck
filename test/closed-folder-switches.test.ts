@@ -1089,7 +1089,7 @@ test("packdeck hooks with --harness refuses a change Grok Build may also read wh
           const named = (what: string) => packdeck(home, "hooks", what, ...ids, "--harness", harness);
           const refusal = named(action);
           assert.equal(refusal.status, 1, refusal.stderr);
-          assert.ok(refusal.stderr.includes(at) && ids.every((id) => refusal.stderr.includes(id)), refusal.stderr);
+          assert.ok(refusal.stderr.includes(`which ${harness} and grok read, so it cannot be switched for ${harness} alone`) && ids.every((id) => refusal.stderr.includes(id)), refusal.stderr);
           assert.deepEqual(filesOf(home, [".grok"]), before);
           const noop = named(action === "on" ? "off" : "on");
           assert.equal(noop.status, 0, noop.stderr);

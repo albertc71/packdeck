@@ -4894,12 +4894,9 @@ function sharedHookReaders(readBy: HookReaders[], hook: HookRecord, enabled: boo
   return agents.every((agent) => agent === harness) ? null : agents;
 }
 
-function sharedHookHarness(homes: Homes, readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): string | null {
+function sharedHookHarness(readBy: HookReaders[], hook: HookRecord, enabled: boolean, harness: HarnessId): string | null {
   const matching = hookFileReaders(readBy, hook, enabled, harness);
   if (!matching) return null;
-  // Grok Build drops out of the scan when its settings are left out, not necessarily out of the hook's readers.
-  const grok = leftOutSwitch(homes, hook.id, "grok");
-  if (grok) return `${couldNotOpen(grok)}, so it cannot tell whether the ${agentName("grok")} also reads hook ${hook.id}`;
   const agents = new Set(matching.flatMap(({ agents }) => agents));
   if ([...agents].every((agent) => agent === harness)) return null;
   return `hook ${hook.id} comes from ${hook.sourceFile}, which ${hookAgentList.format(agents)} read${agents.size === 1 ? "s" : ""}, so it cannot be switched for ${harness} alone`;
@@ -5399,7 +5396,7 @@ function switchHook(
   if (harness && mode) {
     const readBy = hookReaders(options.homes, home);
     if (mode === "named") {
-      const shared = sharedHookHarness(options.homes, readBy, hook, enabled, harness);
+      const shared = sharedHookHarness(readBy, hook, enabled, harness);
       if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
     } else {
       const readers = sharedHookReaders(readBy, hook, enabled, harness);
@@ -5780,7 +5777,7 @@ export function switchNamedHooks(
         if (enabled ? on : state.status === "off-external" || state.status === "off-packdeck") continue;
         throw new PackdeckError(state.detail ?? "Packdeck cannot switch it");
       }
-      const shared = harness && sharedHookHarness(options.homes, readBy, hook, enabled, harness);
+      const shared = harness && sharedHookHarness(readBy, hook, enabled, harness);
       if (shared) {
         reasons.push(shared);
         continue;

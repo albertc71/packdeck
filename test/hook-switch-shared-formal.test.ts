@@ -241,9 +241,10 @@ for (const [title, layout] of Object.entries(LAYOUTS)) {
               assert.equal(stderr, `hook ${hook.id} does not apply to harness ${agent}`, context);
               counts.notListed += 1;
             } else if (layout.grokEmptied && agent === "grok" && !hook.id.startsWith("agents:")) {
+              const empty = `Packdeck found ${at(".grok")} empty`;
               const expected = ids.length > 1
-                ? `${[...new Set(ids)].map((id) => `${id} is not loaded by grok`).join("; ")}; nothing was switched`
-                : `hook ${hook.id} does not apply to harness grok`;
+                ? `${[...new Set(ids)].map((id) => `${id} cannot be switched for grok: ${empty}`).join("; ")}; nothing was switched`
+                : `${empty}, so it cannot switch hooks for Grok Build terminal`;
               assert.equal(stderr, expected, context);
               counts.notListed += 1;
             } else if (typeof readers === "string" && readers !== agent) {
@@ -287,6 +288,7 @@ test("hooks switched off before ~/.grok is emptied still refuse --harness on for
   for (const hook of targets) await ok("off", hook.id);
   await emptyGrok();
   const start = seen();
+  const empty = `Packdeck found ${at(".grok")} empty`;
   for (const hook of targets) {
     const owner = hook.id.startsWith("claude:") ? "claude" : "cursor";
     const readers = `${owner} and grok`;
@@ -294,7 +296,12 @@ test("hooks switched off before ~/.grok is emptied still refuse --harness on for
       for (const ids of [[hook.id], [hook.id, hook.id]]) {
         const { status, stdout, stderr } = await packdeck("hooks", "on", ...ids, "--harness", agent);
         const nothing = ids.length > 1 ? "nothing was switched" : "nothing was changed";
-        assert.equal(stderr, `hook ${hook.id} comes from ${hook.sourceFile}, which ${readers} read, so it cannot be switched for ${agent} alone; ${nothing}`);
+        const expected = agent === "grok"
+          ? (ids.length > 1
+              ? `${hook.id} cannot be switched for grok: ${empty}; nothing was switched`
+              : `${empty}, so it cannot switch hooks for Grok Build terminal`)
+          : `hook ${hook.id} comes from ${hook.sourceFile}, which ${readers} read, so it cannot be switched for ${agent} alone; ${nothing}`;
+        assert.equal(stderr, expected);
         assert.deepEqual([status, stdout, seen()], [1, "", start]);
       }
     }
@@ -351,10 +358,13 @@ test("system allow_managed_hooks_only still applies beside emptied ~/.grok, whil
       );
     });
   }
+  const scannedWhileLeftOut = leavingOut(leftOut, () => engine.hooks());
   for (const hook of suppressedOwn) {
+    const shown = scannedWhileLeftOut.find((item) => item.id === hook.id);
+    assert.ok(shown && shown.states.every((state) => !state.canToggle && /Suppressed by allow_managed_hooks_only/.test(state.detail ?? "")));
     leavingOut(leftOut, () => {
-      assert.throws(() => engine.toggleHook(hook.id, false), /Suppressed by allow_managed_hooks_only/);
-      assert.equal(engine.switchNamedHooks([hook.id], false).changed, false);
+      assert.throws(() => engine.toggleHook(hook.id, false), /still has to put back what a stopped change wrote/);
+      assert.throws(() => engine.switchNamedHooks([hook.id], false), /still has to put back what a stopped change wrote.*nothing was switched$/);
     });
   }
   assert.equal(fs.readFileSync(at(".grok/config.toml"), "utf8"), standInConfig);
