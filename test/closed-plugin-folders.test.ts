@@ -619,9 +619,9 @@ test("with its one profile off and no pack hook allowed, packdeck hooks names a 
 
 // Intent: a report that with ~/.grok/plugins itself closed, turning a profile off and All off said that Grok Build has a plugin
 // there which Packdeck did not publish, for a profile that was never on. Bounded check of one rule on the real engine: whatever
-// lies in that folder, a switch that leaves no profile on names the closed folder once and nothing in it, Restore names it for
-// each plugin whose setting it leaves, and Packdeck's record, Grok's settings and the folder stay as they were. Tried with and
-// without Packdeck's own plugin, a person's plugin under a profile's name and a plugin only Claude Code lists.
+// lies in that folder, a switch that leaves no profile on names the closed folder once and nothing in it, Restore and its list
+// name it for each plugin whose setting is left, and Packdeck's record, Grok's settings and the folder stay as they were. Tried
+// with and without Packdeck's own plugin, a person's plugin under a profile's name and a plugin only Claude Code lists.
 test("with Grok Build's plugins folder closed, a profile off, All off and Restore say Packdeck could not open it, whatever lies in it, and finish once it opens", { skip }, (t) => {
   const folder = ".grok/plugins";
   const person = `${folder}/pd-release`;
@@ -650,7 +650,10 @@ test("with Grok Build's plugins folder closed, a profile off, All off and Restor
       "a skill on": () => skill(true),
       "All off": () => engine.allProfilesOff(),
     };
-    const restore = { Restore: () => ({ effects: engine.restore() }) };
+    const restore = {
+      "Restore's list": () => ({ effects: [...new Set(engine.restorePlan().changes.flatMap(({ reason }) => reason ?? []))] }),
+      Restore: () => ({ effects: engine.restore() }),
+    };
     const found = () => ({ files: tree(at(folder)), custody: custody(home), lists: lists() });
     const before = found();
     assert.equal(before.custody !== undefined, own);
@@ -661,7 +664,7 @@ test("with Grok Build's plugins folder closed, a profile off, All off and Restor
       closed([at(folder)], () => {
         const { effects } = step();
         const said = effects.filter((line) => line.includes("could not open") || NOT_PACKDECKS.test(line) || /permission denied/.test(line));
-        assert.deepEqual(said.sort(), name === "Restore" ? ["pd-daily", ...(listed ? ["pd-retired"] : [])].map((slug) => leftClosed(at(folder), "run Restore", slug)) : [once], label);
+        assert.deepEqual(said.sort(), name in restore ? ["pd-daily", ...(listed ? ["pd-retired"] : [])].map((slug) => leftClosed(at(folder), "run Restore", slug)) : [once], label);
       }, deny);
       assert.deepEqual(found(), before, label);
     }
