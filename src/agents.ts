@@ -600,7 +600,8 @@ function annotateAgentDuplicates(records: AgentRecord[]): void {
 }
 
 // Regeneration leaves installed subagents where they are, so it can change their warnings only by turning off a setting
-// that makes Grok Build read Cursor's. The warning is compared, not the load: a third copy can keep it as it was.
+// that makes the Grok Build terminal read the subagents of Grok Build desktop (formerly Cursor). The warning is compared,
+// not the load: a third copy can keep it as it was.
 export function markRemovableAgentLoads(records: AgentRecord[], warnings: readonly DedupeWarning[]): void {
   if (!warnings.some(({ settings }) => settings?.includes("compat.cursor.agents"))) return;
   const after = records.map((agent) => agent.rootId === "cursor"
