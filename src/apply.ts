@@ -1956,8 +1956,12 @@ function isSkillMdFile(relative: string): boolean {
   return path.posix.basename(relative.replaceAll("\\", "/")).toLowerCase() === "skill.md";
 }
 
-// Nested SKILL.md inside another skill's folder (depth >= 4 under a skills root).
-const NESTED_SKILL_PATH = /^(?:(?:claude|codex|antigravity|grok)-)?skills\/[^/]+\/.+\/skill\.md$/i;
+const SKILL_ROOT_FOLDERS = new Set(["skills", "claude-skills", "codex-skills", "antigravity-skills", "grok-skills"]);
+
+function isNestedSkillPath(relative: string): boolean {
+  const parts = relative.split("/");
+  return parts.length >= 4 && SKILL_ROOT_FOLDERS.has(parts[0]) && isSkillMdFile(parts[parts.length - 1]);
+}
 
 export type GrokPluginOverrides = {
   hooksJson?: Buffer | null;
@@ -4266,14 +4270,11 @@ export function refreshWithdrawnGrokCopies(
   const check = plainUnder(home);
   const effects: string[] = [];
   let anyChanged = false;
-  let stateSaved = true;
   const trySaveState = (): unknown | null => {
     try {
       saveState(home, state);
-      stateSaved = true;
       return null;
     } catch (error) {
-      stateSaved = false;
       return error;
     }
   };
@@ -4282,16 +4283,27 @@ export function refreshWithdrawnGrokCopies(
     const slug = pluginSlug(profile.name);
     if (!writtenSlugs.has(slug)) continue;
     const dest = path.join(checked.folder, slug);
-    if (isLeftOut(dest)) continue;
-    const recorded = state.grokPlugins?.[copyKey(dest)];
-    if (!recorded || !pathExists(dest) || !isPlainGrokFolder(options, dest)) continue;
-    if (!sameCustody(antigravityCopy(dest), recorded)) continue;
-    const copyPayload = readPayload(folderSource(dest));
-    if (![...copyPayload.declarations, ...copyPayload.unreadable].some(({ file }) => NESTED_SKILL_PATH.test(file))) continue;
-    const source = path.join(home, "generated", "marketplace", "plugins", slug);
-    if (!publishedAsWritten(home, slug, source, check)) continue;
-    const hash = wholeCopyHash(source);
-    if (hash === null || !publishedAsWritten(home, slug, source, check)) continue;
+    let recorded: Custody | undefined;
+    let hash: string | null = null;
+    try {
+      if (isLeftOut(dest)) continue;
+      recorded = state.grokPlugins?.[copyKey(dest)];
+      if (!recorded || !pathExists(dest) || !isPlainGrokFolder(options, dest)) continue;
+      let hasNestedPayload = false;
+      const current = antigravityCopy(dest, (file, bytes) => {
+        if (hasNestedPayload || !isNestedSkillPath(file)) return;
+        const gated = gateFrontMatter(bytes);
+        if (!gated || gated.removed.length > 0) hasNestedPayload = true;
+      });
+      if (!sameCustody(current, recorded) || !hasNestedPayload) continue;
+      const source = path.join(home, "generated", "marketplace", "plugins", slug);
+      if (!publishedAsWritten(home, slug, source, check)) continue;
+      hash = wholeCopyHash(source);
+      if (hash === null || !publishedAsWritten(home, slug, source, check)) continue;
+    } catch (error) {
+      effects.push(`Packdeck could not check ${slug} for ${GROK_NAME}: ${errorMessage(error)}`);
+      continue;
+    }
     const perProfile: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
     const beforeKeys = new Set(Object.keys(state.grokPlugins ?? {}));
     let refused: string | null = null;
@@ -4309,6 +4321,7 @@ export function refreshWithdrawnGrokCopies(
       continue;
     }
     if (failed !== null) {
+      if (perProfile.changed) anyChanged = true;
       const saveErr = trySaveState();
       const addedFolders = Object.keys(state.grokPlugins ?? {}).filter((key) => !beforeKeys.has(key));
       effects.push(`Packdeck could not finish refreshing ${slug} for ${GROK_NAME}: ${errorMessage(failed)}`);
@@ -4326,8 +4339,7 @@ export function refreshWithdrawnGrokCopies(
       const left = settle();
       if (left) perProfile.notices.push(left);
     }
-    const finalSaveErr = perProfile.settle.length > 0 || firstSaveErr !== null ? trySaveState() : null;
-    const saveErr = finalSaveErr ?? (stateSaved ? null : firstSaveErr);
+    const saveErr = perProfile.settle.length > 0 || firstSaveErr !== null ? trySaveState() : null;
     if (saveErr !== null) {
       effects.push(`Packdeck refreshed ${dest} for ${GROK_NAME}, but could not update its ownership record: ${errorMessage(saveErr)}`);
     }
@@ -5414,11 +5426,17 @@ function grokUnreachable(folder: string): string | null {
 
 // Takes away the earlier copy a switch set aside, once the switch has succeeded.
 function dropGrokAside(state: StateFile, folder: string, aside: string, custody: Custody): string | null {
-  const ours = sameCustody(antigravityCopy(aside), custody);
+  const observed = antigravityCopy(aside);
+  const ours = sameCustody(observed, custody);
   if (ours) removeTree(aside, true);
   // Asked last, since a copy in a folder that went away meanwhile is taken for removed.
   const unreachable = grokUnreachable(folder);
   if (unreachable) return `Packdeck left ${aside}: ${unreachable}`;
+  // Retain the expected custody when an existing aside cannot be read, so a later Restore can still verify and remove it.
+  if (!ours && observed === null && pathExists(aside)) {
+    const unopened = unopenedGrokCopy(aside, custody);
+    return unopened ? leftUnopened(unopened, path.basename(aside), "run Restore") : `Packdeck left ${aside}: it could not be read to confirm it is the earlier copy it set aside`;
+  }
   recordGrok(state, aside, null);
   return ours ? null : `Packdeck left ${aside}: it is no longer the earlier copy it set aside`;
 }
@@ -5749,6 +5767,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
         asideReplaced = before;
         fs.renameSync(dest, aside);
         moved = true;
+        if (replaceOnly) changes.changed = true;
         recordGrok(state, key, null);
         recordGrok(state, aside, asideReplaced);
       }
@@ -5762,9 +5781,12 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
       }
     }
     recordGrok(state, key, staged);
-    if (!sameCustody(antigravityCopy(dest), staged)) {
+    const installed = antigravityCopy(dest);
+    if (!sameCustody(installed, staged)) {
       if (replaceOnly) {
-        recordGrok(state, key, null);
+        // Keep the expected staged custody on a transient read failure so Restore can still remove it once readable;
+        // drop custody only when a different folder was positively observed at dest.
+        if (installed !== null) recordGrok(state, key, null);
         if (asideReplaced) changes.notices.push(`Packdeck left the earlier copy at ${aside}`);
       }
       throw new PackdeckError(`the folder at ${dest} is not the copy of ${slug} Packdeck staged`);
@@ -6876,11 +6898,11 @@ function antigravityIdentity(stat: fs.BigIntStats): string | null {
 }
 
 // A copy put back by hand with the same bytes is another folder, so it is not Packdeck's.
-function antigravityCopy(copy: string): { identity: string; hash: string } | null {
+function antigravityCopy(copy: string, onFile?: (relative: string, bytes: Buffer) => void): { identity: string; hash: string } | null {
   try {
     const identity = antigravityIdentity(fs.lstatSync(copy, { bigint: true }));
     if (identity === null) return null;
-    const hash = wholeCopyHash(copy);
+    const hash = wholeCopyHash(copy, undefined, onFile);
     return hash === null ? null : { identity, hash };
   } catch {
     return null;
@@ -6910,7 +6932,7 @@ function projectFile(grok: GrokProjection, child: string, bytes: Buffer): void {
 }
 
 // Both digests must cover the same read, even when the destination needs a scoped manifest or per-harness overrides.
-function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
+function wholeCopyHash(copy: string, grok?: GrokProjection, onFile?: (relative: string, bytes: Buffer) => void): string | null {
   let scopedGrok = false, scopedManifest = false;
   const source = folderSource(copy);
   const hash = createHash("sha256");
@@ -6981,6 +7003,7 @@ function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
       const bytes = source.read(child);
       if (bytes === null || bytes === "unreadable") return false;
       hash.update(`${child}\0${bytes.length}\0`).update(bytes);
+      onFile?.(child, bytes);
       if (grok) {
         if (grok.overrides?.omitFiles?.has(child)) continue;
         if (child === "hooks/hooks.json" && grok.overrides?.hooksJson === null) continue;

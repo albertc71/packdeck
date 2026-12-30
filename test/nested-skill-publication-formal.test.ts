@@ -701,9 +701,184 @@ test("parent-only approval withdrawal refreshes owned legacy Grok copies across 
   assert.equal(fs.existsSync(grokDir), false, "revoked copy must not be restored to dest");
   assert.equal(fs.existsSync(seenAside), true, "failed stage rename must not run settlement on the only earlier copy");
   assert.ok(loadState(homes.packdeck).grokPlugins?.[seenAside], "aside custody must be saved in state.json");
-  assert.equal(failedMoveRes.effects.includes(GROK_EFFECT), false, failedMoveRes.effects.join("\n"));
+  assert.equal(failedMoveRes.effects.includes(GROK_EFFECT), true, failedMoveRes.effects.join("\n"));
   assert.ok(failedMoveRes.effects.some((line) => line.includes(seenAside)), failedMoveRes.effects.join("\n"));
   fs.rmSync(seenAside, { recursive: true, force: true });
+
+  // Transient read failure right after rename keeps staged custody so Restore can remove the copy once readable.
+  engine.on("Work");
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  let placedForTransient = false;
+  let failedPostRead = false;
+  const origRenameT = fs.renameSync;
+  const origOpendirT = fs.opendirSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === grokDir && String(from).includes(".pd-work.packdeck-")) placedForTransient = true;
+    return origRenameT(from, to);
+  }) as typeof fs.renameSync;
+  fs.opendirSync = ((dir: fs.PathLike, ...args: unknown[]) => {
+    if (placedForTransient && !failedPostRead && String(dir) === grokDir) {
+      failedPostRead = true;
+      throw Object.assign(new Error("transient read failure"), { code: "EIO" });
+    }
+    return (origOpendirT as (...args: unknown[]) => fs.Dir)(dir, ...args);
+  }) as typeof fs.opendirSync;
+  let transientRes: { effects: string[] };
+  try {
+    transientRes = engine.denyPart(hook.id!);
+  } finally {
+    fs.renameSync = origRenameT;
+    fs.opendirSync = origOpendirT;
+  }
+  assert.equal(failedPostRead, true);
+  assert.equal(transientRes.effects.includes(GROK_EFFECT), true, transientRes.effects.join("\n"));
+  assert.ok(loadState(homes.packdeck).grokPlugins?.[grokDir], "staged custody must stay recorded after transient post-rename read failure");
+  const transientRestored = engine.restore();
+  assertRestoreSucceeded(transientRestored, "pd-work", "restore after transient post-rename failure");
+  assert.equal(fs.existsSync(grokDir), false, "Restore must remove owned copy once readable again");
+  assertNoAsideLeft();
+
+  // Genuinely foreign replacement right after rename drops custody so Restore leaves the foreign folder untouched.
+  engine.on("Work");
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  let swappedForeign = false;
+  let foreignSwapInode = 0n;
+  const origRenameF = fs.renameSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    origRenameF(from, to);
+    if (!swappedForeign && String(to) === grokDir && String(from).includes(".pd-work.packdeck-")) {
+      swappedForeign = true;
+      fs.rmSync(grokDir, { recursive: true, force: true });
+      writeFile(path.join(grokDir, "plugin.json"), '{"name":"foreign"}\n');
+      foreignSwapInode = fs.lstatSync(grokDir, { bigint: true }).ino;
+    }
+  }) as typeof fs.renameSync;
+  try {
+    engine.denyPart(hook.id!);
+  } finally {
+    fs.renameSync = origRenameF;
+  }
+  assert.equal(swappedForeign, true);
+  assert.equal(loadState(homes.packdeck).grokPlugins?.[grokDir], undefined);
+  engine.restore();
+  assert.equal(fs.existsSync(grokDir), true);
+  assert.equal(fs.lstatSync(grokDir, { bigint: true }).ino, foreignSwapInode);
+  assert.equal(fs.readFileSync(path.join(grokDir, "plugin.json"), "utf8"), '{"name":"foreign"}\n');
+  fs.rmSync(grokDir, { recursive: true, force: true });
+
+  // Unreadable aside during dropGrokAside retains aside custody so Restore can remove it once readable.
+  engine.on("Work");
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  let failedAsideRead = false;
+  let unreadableAsidePath = "";
+  const origOpendirA = fs.opendirSync;
+  fs.opendirSync = ((dir: fs.PathLike, ...args: unknown[]) => {
+    const p = String(dir);
+    if (!failedAsideRead && p.endsWith(".old") && p.includes(".pd-work.packdeck-")) {
+      failedAsideRead = true;
+      unreadableAsidePath = p;
+      throw Object.assign(new Error("transient aside read failure"), { code: "EACCES" });
+    }
+    return (origOpendirA as (...args: unknown[]) => fs.Dir)(dir, ...args);
+  }) as typeof fs.opendirSync;
+  let asideFailRes: { effects: string[] };
+  try {
+    asideFailRes = engine.denyPart(hook.id!);
+  } finally {
+    fs.opendirSync = origOpendirA;
+  }
+  assert.equal(failedAsideRead, true);
+  assert.equal(fs.existsSync(unreadableAsidePath), true);
+  assert.ok(loadState(homes.packdeck).grokPlugins?.[unreadableAsidePath], "aside custody must stay recorded when aside read fails");
+  assert.ok(asideFailRes.effects.some((line) => line.includes(unreadableAsidePath)), asideFailRes.effects.join("\n"));
+  engine.restore();
+  assert.equal(fs.existsSync(unreadableAsidePath), false, "Restore must clean retained aside once readable");
+  assert.equal(loadState(homes.packdeck).grokPlugins?.[unreadableAsidePath], undefined);
+
+  // Small file-count boundary where the Grok tree fits wholeCopyHash while readPayload's extra conventional checks exceed it,
+  // plus a legal line separator in a nested directory name.
+  const savedFilesLimit = SOURCE_LIMITS.files;
+  t.after(() => { SOURCE_LIMITS.files = savedFilesLimit; });
+  writeFile(otherLibNotes, "v1 notes\n");
+  engine.on("Other");
+  engine.on("Work");
+  const libParentDir = path.join(packFilesRoot(homes.packdeck, pack.id), "skills", "parent");
+  for (let i = 0; i < 10; i += 1) writeFile(path.join(libParentDir, `h${i}.txt`), `h${i}\n`);
+  if (process.platform !== "win32") {
+    writeFile(path.join(libParentDir, "sub\nline", "SKILL.md"), runnerHookSkill);
+  }
+  engine.on("Work");
+  writeFile(otherLibNotes, "v2 unpublished edit\n");
+  engine.allowPart(hook.id!, hook.hash!);
+  seedBothOwned();
+  if (process.platform !== "win32") {
+    seedLegacyPublishedFile(homes.packdeck, "pd-work", "skills/parent/sub\nline/SKILL.md", runnerHookSkill);
+    seedLegacyGrokFile(homes.packdeck, grokDir, "skills/parent/sub\nline/SKILL.md", runnerHookSkill, true);
+  }
+  // Find the smallest file limit where antigravityCopy still verifies the whole Grok tree (readPayload charges more).
+  let minFiles = 1;
+  SOURCE_LIMITS.files = minFiles;
+  while (grokCustodyOf(homes.packdeck, grokDir).custody === null && minFiles < 200) {
+    minFiles += 1;
+    SOURCE_LIMITS.files = minFiles;
+  }
+  assert.ok(grokCustodyOf(homes.packdeck, grokDir).custody !== null);
+  const partialAudit = readPayload(folderSource(grokDir));
+  assert.ok(partialAudit.unreadable.length > 0, "minFiles must push readPayload past its file limit while wholeCopyHash still fits");
+  assert.equal(partialAudit.declarations.some((item) => item.file === "skills/parent/child/SKILL.md"), false, "readPayload must miss the nested hook at minFiles");
+  const boundaryRes = engine.denyPart(hook.id!);
+  SOURCE_LIMITS.files = savedFilesLimit;
+  assert.equal(fs.readFileSync(grokChild, "utf8"), strippedRunnerSkill);
+  if (process.platform !== "win32") {
+    assert.equal(fs.readFileSync(path.join(grokDir, "skills", "parent", "sub\nline", "SKILL.md"), "utf8"), strippedRunnerSkill);
+  }
+  assert.equal(boundaryRes.effects.includes(GROK_EFFECT), true, boundaryRes.effects.join("\n"));
+  assert.equal(fs.readFileSync(otherGrokNotes, "utf8"), "v1 notes\n");
+  for (let i = 0; i < 10; i += 1) fs.rmSync(path.join(libParentDir, `h${i}.txt`), { force: true });
+  if (process.platform !== "win32") fs.rmSync(path.join(libParentDir, "sub\nline"), { recursive: true, force: true });
+  engine.on("Work");
+
+  // Preflight failure on a middle profile must preserve earlier effects and still clean later profiles.
+  const multiEnv = setupHomes(t, "packdeck-nested-multi-");
+  multiEnv.engine.setPackageRunners(true);
+  const multiPack = multiEnv.engine.add(packSrc);
+  for (const name of ["First", "Middle", "Third"]) {
+    multiEnv.engine.createProfile(name);
+    multiEnv.engine.addToProfile(name, multiPack.id, "parent");
+    multiEnv.engine.on(name);
+  }
+  const multiHook = (multiEnv.engine.parts() as { id?: string; hash?: string; kind: string }[]).find((part) => part.kind === "hook")!;
+  multiEnv.engine.allowPart(multiHook.id!, multiHook.hash!);
+  const grokFirst = path.join(multiEnv.homes.grok, "plugins", "pd-first");
+  const grokMiddle = path.join(multiEnv.homes.grok, "plugins", "pd-middle");
+  const grokThird = path.join(multiEnv.homes.grok, "plugins", "pd-third");
+  for (const [slug, dir] of [["pd-first", grokFirst], ["pd-middle", grokMiddle], ["pd-third", grokThird]] as const) {
+    seedLegacyPublishedFile(multiEnv.homes.packdeck, slug, "skills/parent/child/SKILL.md", runnerHookSkill);
+    seedLegacyGrokFile(multiEnv.homes.packdeck, dir, "skills/parent/child/SKILL.md", runnerHookSkill, true);
+  }
+  const origLstat = fs.lstatSync;
+  let brokeMiddle = false;
+  fs.lstatSync = ((target: fs.PathLike, ...args: unknown[]) => {
+    if (String(target) === grokMiddle) {
+      brokeMiddle = true;
+      throw Object.assign(new Error("simulated preflight stat error"), { code: "EIO" });
+    }
+    return (origLstat as (...args: unknown[]) => fs.Stats)(target, ...args);
+  }) as typeof fs.lstatSync;
+  let multiRes: { effects: string[] };
+  try {
+    multiRes = multiEnv.engine.denyPart(multiHook.id!);
+  } finally {
+    fs.lstatSync = origLstat;
+  }
+  assert.equal(brokeMiddle, true);
+  assert.equal(fs.readFileSync(path.join(grokFirst, "skills", "parent", "child", "SKILL.md"), "utf8"), strippedRunnerSkill);
+  assert.equal(fs.readFileSync(path.join(grokThird, "skills", "parent", "child", "SKILL.md"), "utf8"), strippedRunnerSkill);
+  assert.equal(multiRes.effects.includes(GROK_EFFECT), true, multiRes.effects.join("\n"));
+  assert.ok(multiRes.effects.some((line) => line.includes("pd-middle") && line.includes("EIO")), multiRes.effects.join("\n"));
 
   // Failed saveState after a committed replacement must still settle the old aside and report the unsaved ownership record.
   engine.on("Work");
