@@ -1917,6 +1917,8 @@ journey("a closed skills folder in Grok Build's copy of a profile's plugin is na
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
 }, async (t) => {
   const { root, env, plugin, agentFiles } = dailyTwiceInGrok(t, "pi");
+  // Keep a readable duplicate for Codex so a watch refresh while Grok Build's skills folder is closed does not hide Deduplicate.
+  fs.cpSync(path.join(env.PACKDECK_PI_SKILLS!, "deploy-checks"), path.join(env.PACKDECK_CODEX_SKILLS!, "deploy-checks"), { recursive: true });
   const skills = path.join(plugin, "skills");
   assert.ok(fs.existsSync(path.join(skills, "deploy-checks")), "the copy holds the skill in the folder that closes");
   let reopen = denyRead(skills);
@@ -1931,10 +1933,13 @@ journey("a closed skills folder in Grok Build's copy of a profile's plugin is na
     await click(page, "Refresh");
     await closedNotice(page, "Profile plugin").waitFor({ state: "detached" });
 
-    await tab(page, "Home");
-    await click(page, "Show duplicates");
     const before = agentFiles();
     reopen = denyRead(skills);
+    await click(page, "Refresh");
+    await closedNotice(page, "Profile plugin").waitFor();
+    await namesClosed(page, "Profile plugin", skills, "Refresh with the folder closed again");
+    await tab(page, "Home");
+    await click(page, "Show duplicates");
     await page.locator('[data-focus-key="dedupe-fix"]').click();
     await messages.getByText(`Packdeck could not open ${skills} (EACCES), so it cannot check which skills Grok Build terminal loads from there`).waitFor();
     await messages.getByText("no active duplicate loads remain in what Packdeck could check.").waitFor();
